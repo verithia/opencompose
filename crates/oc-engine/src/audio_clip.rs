@@ -62,6 +62,13 @@ pub(crate) fn decode_packets(
     Ok(progress.sample_rate)
 }
 
+/// Count a source whose container does not declare an exact duration.
+/// Discard each decoded packet instead of retaining a whole-file buffer.
+pub fn decoded_seconds(path: &Path) -> Result<f64, String> {
+    let result = decode_until(path, |_, _, _| Ok(true))?;
+    Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
+}
+
 /// A decoded window of an audio clip.
 pub struct DecodedPassage {
     pub audio: DecodedAudio,

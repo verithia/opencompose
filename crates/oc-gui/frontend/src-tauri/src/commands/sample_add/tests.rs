@@ -40,7 +40,16 @@ fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
         Ok(Input::Local(source.clone()))
     })
     .unwrap();
-    assert!(!project.path().join("media").exists());
+    assert!(
+        project
+            .path()
+            .join("media/local-samples/Snare-Tight.wav")
+            .is_file()
+    );
+    assert!(state.lock_inner().undo.undo_entries().is_empty());
+    // Finishing needs the verified project copy only, never the library.
+    let bytes = std::fs::read(&source).unwrap();
+    std::fs::remove_file(&source).unwrap();
     let outcome = complete(&state, &prepared).unwrap();
     assert_eq!(outcome["track"], "Paper");
     assert_eq!(
@@ -48,10 +57,7 @@ fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
         Some("sample_add_stale")
     );
     let file = project.path().join("media/local-samples/Snare-Tight.wav");
-    assert_eq!(
-        std::fs::read(&file).unwrap(),
-        std::fs::read(source).unwrap()
-    );
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
     {
         let inner = state.lock_inner();
         assert!(inner.dsl_source.contains("// Honor this comment."));
@@ -224,6 +230,9 @@ fn provider_resolution_cannot_retarget_an_add_and_epoch_changes_refuse_prepared_
     })
     .unwrap_err();
     assert_eq!(error.code, Some("sample_add_stale"));
+    assert!(!project.path().join("media").exists());
+    assert!(!other.path().join("media").exists());
+    state.lock_inner().file_path = Some(project.path().join("song.ocp"));
     for change in [
         |inner: &mut AppStateInner| inner.content_epoch += 1,
         |inner: &mut AppStateInner| inner.save_epoch += 1,
@@ -234,14 +243,33 @@ fn provider_resolution_cannot_retarget_an_add_and_epoch_changes_refuse_prepared_
         let error = complete(&state, &pending).unwrap_err();
         assert_eq!(error.code, Some("sample_add_stale"));
     }
+    // A stale watchdog must never withdraw the next ticket's copy.
+    let retired = prepare(&state, None, None, download).unwrap();
+    let retired_id = retired["ticket"].as_str().unwrap().parse().unwrap();
     let cancelled = prepare(&state, None, None, download).unwrap();
+    assert!(state.sample_add.pending.take(retired_id).is_none());
+    assert!(
+        project
+            .path()
+            .join(local::PROJECT_DIR)
+            .read_dir()
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "wav"))
+    );
     let id = cancelled["ticket"].as_str().unwrap();
     assert_eq!(finish(&state, id, false).unwrap()["status"], "cancelled");
     assert_eq!(
         complete(&state, &cancelled).unwrap_err().code,
         Some("sample_add_stale")
     );
-    assert!(!project.path().join("media").exists());
+    let local = project.path().join("media/local-samples");
+    if local.exists() {
+        assert!(std::fs::read_dir(local).unwrap().next().is_none());
+    }
     assert!(!other.path().join("media").exists());
     assert!(state.lock_inner().undo.undo_entries().is_empty());
 }

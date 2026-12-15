@@ -2,7 +2,7 @@
 //! accept the project-owned media only when the placement can commit.
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -348,29 +348,59 @@ struct Prepared {
     ticket: Ticket,
     input: Input,
     directory: PathBuf,
+    copy: ProjectCopy,
+    candidate: Placement,
+    track: String,
+    file: String,
 }
 
-/// Hold at most one pending source per desktop instance. It lives outside
-/// the project until a separately admitted completion consumes its ticket.
+struct Pending {
+    id: u64,
+    stage: Prepared,
+    /// Dropping the sender retires the watchdog immediately on completion.
+    _watch: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Handoff(Mutex<Option<Pending>>);
+
+impl Handoff {
+    fn take(&self, ticket: u64) -> Option<Prepared> {
+        let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        pending
+            .take_if(|item| item.id == ticket)
+            .map(|item| item.stage)
+    }
+
+    fn offer(self: &Arc<Self>, id: u64, stage: Prepared) {
+        let (watch, finished) = tokio::sync::oneshot::channel();
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(Pending {
+            id,
+            stage,
+            _watch: watch,
+        });
+        // Only the round trip to the panel is timed. A lost webview must
+        // not reserve a project directory indefinitely. Drop the reversible
+        // copy off the async worker because rollback can read the file.
+        let slot = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            if tokio::time::timeout(std::time::Duration::from_secs(30), finished)
+                .await
+                .is_err()
+                && let Some(slot) = slot.upgrade()
+            {
+                tauri::async_runtime::spawn_blocking(move || drop(slot.take(id)));
+            }
+        });
+    }
+}
+
+/// One reversible placement may await the panel's final draft check.
 #[derive(Default)]
 pub(crate) struct SampleAddSlot {
     serial: AtomicU64,
     preparing: Mutex<()>,
-    pending: Mutex<Option<(u64, Prepared)>>,
-}
-
-impl SampleAddSlot {
-    fn take(&self, ticket: u64) -> Option<Prepared> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if pending.as_ref().is_some_and(|(id, _)| *id == ticket) {
-            pending.take().map(|(_, stage)| stage)
-        } else {
-            None
-        }
-    }
+    pending: Arc<Handoff>,
 }
 
 pub(super) fn prepare(
@@ -384,9 +414,10 @@ pub(super) fn prepare(
         code: Some("sample_add_busy"),
         message: "Wait for the current sample to finish preparing.".into(),
     })?;
-    let ticket = Ticket::capture(&state.lock_inner(), track, base)?;
+    let mut ticket = Ticket::capture(&state.lock_inner(), track, base)?;
     let previous = slot
         .pending
+        .0
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take();
@@ -396,38 +427,6 @@ pub(super) fn prepare(
         .canonicalize()
         .map_err(|error| error.to_string())?;
     let input = resolve()?;
-    ticket.check(&state.lock_inner())?;
-    let id = slot.serial.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot
-        .pending
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some((
-        id,
-        Prepared {
-            ticket,
-            input,
-            directory,
-        },
-    ));
-    Ok(json!({ "ticket": id.to_string() }))
-}
-
-fn duration(path: &Path) -> Result<f64, String> {
-    if let Some(seconds) = oc_engine::audio_clip::probe_seconds(path) {
-        return Ok(seconds);
-    }
-    let decoded = oc_engine::audio_clip::decode(path)?;
-    Ok(decoded.frames() as f64 / f64::from(decoded.sample_rate))
-}
-
-fn publish(
-    state: &AppState,
-    Prepared {
-        mut ticket,
-        input,
-        directory,
-    }: Prepared,
-) -> Result<Value, SampleCommandError> {
     ticket.check(&state.lock_inner())?;
     if ticket.root.canonicalize().as_ref().ok() != Some(&directory) {
         return Err(stale());
@@ -439,6 +438,42 @@ fn publish(
         .join(copy.path.strip_prefix(&directory).map_err(|_| stale())?);
     let (candidate, track) = ticket.candidate(&logical_path, &input.name(), seconds)?;
     let file = logical_path.to_string_lossy().into_owned();
+    ticket.check(&state.lock_inner())?;
+    let id = slot.serial.fetch_add(1, Ordering::Relaxed) + 1;
+    slot.pending.offer(
+        id,
+        Prepared {
+            ticket,
+            input,
+            directory,
+            copy,
+            candidate,
+            track,
+            file,
+        },
+    );
+    Ok(json!({ "ticket": id.to_string() }))
+}
+
+fn duration(path: &Path) -> Result<f64, String> {
+    if let Some(seconds) = oc_engine::audio_clip::probe_seconds(path) {
+        return Ok(seconds);
+    }
+    oc_engine::audio_clip::decoded_seconds(path)
+}
+
+fn publish(
+    state: &AppState,
+    Prepared {
+        ticket,
+        input,
+        directory,
+        copy,
+        candidate,
+        track,
+        file,
+    }: Prepared,
+) -> Result<Value, SampleCommandError> {
     let snapshot = {
         let mut inner = state.lock_inner();
         ticket.check(&inner)?;
@@ -474,7 +509,10 @@ fn finish(
     ticket: &str,
     publish_sample: bool,
 ) -> Result<Value, SampleCommandError> {
-    let prepared = ticket.parse().ok().and_then(|id| state.sample_add.take(id));
+    let prepared = ticket
+        .parse()
+        .ok()
+        .and_then(|id| state.sample_add.pending.take(id));
     if !publish_sample {
         return Ok(json!({ "status": "cancelled" }));
     }

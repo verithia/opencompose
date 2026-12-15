@@ -139,8 +139,10 @@ updated by another writer.
 
 The Samples panel captures the document base, media directory, track and
 playhead before resolving a sample. The desktop document decision checks for
-unapplied input again after the provider returns. A one-use ticket links that
-decision to the prepared source, and the backend checks document, content,
+unapplied input again after the provider, copy, duration check and placement
+validation finish. This work runs outside the document lock. A reversible
+copy reserves the destination until the panel answers. A lost reply expires
+after 30 seconds. A one-use ticket links that decision to the prepared placement, and the backend checks document, content,
 save and workspace epochs at publication. Sample Add adopts the copy and any
 credit file with one placement and undo entry. The market pull index records
 standalone pulls.
