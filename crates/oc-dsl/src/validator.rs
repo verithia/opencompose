@@ -16,6 +16,7 @@ use crate::error::{
     UnsupportedControlReason, ValidationError,
 };
 use crate::source_map::{EventContainer, ReferenceKind, SourceOwner, SourcePart, SourceSubject};
+use crate::timing::PROJECT_TEMPO_BPM;
 mod diagnostics;
 use diagnostics::Emissions;
 use std::collections::{HashMap, HashSet};
@@ -672,7 +673,13 @@ fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<
             value: error.to_string(),
         });
     }
-    validate_finite_range("tempo", properties.tempo, 1.0, 400.0, errors);
+    validate_finite_range(
+        "tempo",
+        properties.tempo,
+        *PROJECT_TEMPO_BPM.start(),
+        *PROJECT_TEMPO_BPM.end(),
+        errors,
+    );
     validate_time_signature(
         properties.time_signature.numerator,
         properties.time_signature.denominator,
@@ -762,7 +769,13 @@ fn validate_project_properties(properties: &ProjectProperties, errors: &mut Vec<
             Some(properties),
             errors,
         );
-        validate_finite_range("tempo_map.bpm", point.bpm, 1.0, 400.0, errors);
+        validate_finite_range(
+            "tempo_map.bpm",
+            point.bpm,
+            *PROJECT_TEMPO_BPM.start(),
+            *PROJECT_TEMPO_BPM.end(),
+            errors,
+        );
     }
     for point in &properties.time_sig_map {
         validate_bar_beat(

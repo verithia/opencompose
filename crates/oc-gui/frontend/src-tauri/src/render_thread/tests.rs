@@ -4268,6 +4268,56 @@ fn failed_replacement_never_commits_partial_render_state() {
 }
 
 #[test]
+fn streaming_and_offline_playback_agree_across_a_fast_tempo_change() {
+    let authored = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 522
+    @1:2 999
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.4}
+@clip line
+  - voice | preset: tone
+    rest q
+    C4 q fff
+@track tone
+  clip: line [1:1 - 1:3]
+"#,
+    )
+    .unwrap();
+    let project = authored.lower().unwrap();
+    let rate = 8_000;
+    let change = (f64::from(rate) * 60.0 / 522.0).round() as usize;
+    let mut state = RenderState::new(rate);
+    state.load_project(&project, PathBuf::new()).unwrap();
+
+    let comparison_end = change + 128;
+    let mut streamed = Vec::new();
+    while streamed.len() < comparison_end * 2 {
+        let block = state.render_chunk(127);
+        assert!(!block.is_empty(), "{:?}", state.render_error);
+        streamed.extend(block);
+    }
+    let offline = oc_engine::render_cache::RenderCache::new()
+        .render_incremental(
+            &project,
+            std::path::Path::new(""),
+            rate,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+    assert!(streamed[..change * 2].iter().all(|sample| *sample == 0.0));
+    assert!(
+        streamed[change * 2..comparison_end * 2]
+            .iter()
+            .any(|sample| sample.abs() > 0.02)
+    );
+    assert_eq!(
+        streamed[..comparison_end * 2],
+        offline[..comparison_end * 2]
+    );
+}
+
+#[test]
 fn streaming_graph_seek_uses_absolute_mapped_automation_time() {
     let project = oc_dsl::parse(
         "@project\n  tempo: 120\n    @1:3 60\n@track a | instrument: piano/acoustic_grand\n@master\n  gain_automation: linear [1:1 - 3:1] {1:1=0, 3:1=1}\n",

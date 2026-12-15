@@ -108,6 +108,51 @@ impl PluginTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn musical_snapshot_tracks_both_maps_after_a_backward_seek() {
+        let project = oc_dsl::parse(
+            "@project\n  tempo: 120\n    @1:2 60\n  time_signature: 4/4\n    @2:1 3/4\n",
+        )
+        .unwrap();
+        let transport = PluginTransport::from_project(0, 48_000, &project.properties).unwrap();
+        for (sample, quarter, tempo, numerator, start, bar, next_beat) in [
+            (168_000, 4.0, 60.0, 3, 4.0, 1, 48_000),
+            (48_000, 1.5, 60.0, 4, 0.0, 0, 24_000),
+            (0, 0.0, 120.0, 4, 0.0, 0, 24_000),
+        ] {
+            let position = transport.at_sample(sample);
+            let snapshot = position.musical_snapshot();
+            assert_eq!(
+                snapshot,
+                crate::PluginMusicalPosition {
+                    quarter_notes: quarter,
+                    tempo,
+                    time_sig_numerator: numerator,
+                    time_sig_denominator: 4,
+                    bar_start_quarter: start,
+                    bar_number: bar,
+                }
+            );
+            assert_eq!(position.frames_to_next_beat_at(snapshot), next_beat);
+        }
+    }
+
+    #[test]
+    fn musical_snapshot_advances_from_the_translated_host_origin() {
+        let transport = PluginTransport::new(192_000, 48_000, 60.0)
+            .with_time_signature(3, 4)
+            .with_musical_position(6.75, 4.0, 1);
+        let origin = transport.musical_snapshot();
+        assert_eq!(origin.quarter_notes, 6.75);
+        assert_eq!(origin.bar_number, 1);
+        assert_eq!(transport.frames_to_next_beat_at(origin), 12_000);
+        let following = transport.at_sample(204_000).musical_snapshot();
+        assert_eq!(following.quarter_notes, 7.0);
+        assert_eq!(following.bar_start_quarter, 7.0);
+        assert_eq!(following.bar_number, 2);
+    }
+
     #[test]
     fn process_clock_admission_preserves_valid_and_empty_range_boundaries() {
         let transport = PluginTransport::new(u64::MAX - 2, 48_000, 120.0);

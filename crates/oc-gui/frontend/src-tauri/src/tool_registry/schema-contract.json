@@ -656,10 +656,10 @@
     "name": "picture_clock_set"
   },
   {
-    "description": "Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-400 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.",
+    "description": "Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-999 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-400 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.",
+      "description": "Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-999 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.",
       "properties": {
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",
@@ -682,6 +682,8 @@
               },
               "bpm": {
                 "description": "Tempo from this point on",
+                "maximum": 999.0,
+                "minimum": 1.0,
                 "type": "number"
               },
               "subdivision": {

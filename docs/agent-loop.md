@@ -1267,7 +1267,7 @@ unchanged; six of the seven are panel-enabled.
   what the project now holds, so a call either lands the change or explains it.
   An empty list clears the map (back to the project tempo / base meter). The
   engine's clock validates the map — ascending unique positions, tempo
-  1–400 BPM, meter numerator 1–32 over 1/2/4/8/16/32/64 — and the tool appends
+  1–999 BPM, meter numerator 1–32 over 1/2/4/8/16/32/64 — and the tool appends
   the points that were sent to the refusal, e.g.
   `Invalid tempo map: tempo map must have unique ascending positions and valid tempos (points: 13:1 = 140 BPM, 9:1 = 90 BPM)`.
   A refused map leaves the project, the undo stack and the revision untouched.

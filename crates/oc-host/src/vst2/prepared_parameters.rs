@@ -63,7 +63,7 @@ impl Vst2Instance {
             self.note_process_error(error);
             return PreparedParameterOutcome::Failed;
         }
-        self.set_param_index(index, value);
+        self.write_admitted_parameter(index, value.clamp(0.0, 1.0) as f32);
         if let Err(error) = self.check_callback_route() {
             self.note_process_error(error);
             return PreparedParameterOutcome::Failed;

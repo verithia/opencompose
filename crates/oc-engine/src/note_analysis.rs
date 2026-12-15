@@ -9,6 +9,7 @@
 use std::f64::consts::TAU;
 use std::path::Path;
 
+use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
 use oc_dsp::vocal_analysis::{self, DetectorParams};
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
@@ -79,9 +80,11 @@ impl Default for BeatGrid {
 impl BeatGrid {
     /// Reject a grid the engine's clock would reject.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.tempo_bpm.is_finite() || !(1.0..=400.0).contains(&self.tempo_bpm) {
+        if !valid_tempo(self.tempo_bpm) {
             return Err(format!(
-                "tempo must be inside 1..=400 BPM, got {}",
+                "tempo must be inside {}..={} BPM, got {}",
+                PROJECT_TEMPO_BPM.start(),
+                PROJECT_TEMPO_BPM.end(),
                 self.tempo_bpm
             ));
         }
@@ -1098,6 +1101,14 @@ mod tests {
             (actual - expected).abs() <= tolerance,
             "{what}: {actual} is not within {tolerance} of {expected}"
         );
+    }
+
+    #[test]
+    fn fast_grid_uses_the_project_clock_bounds() {
+        let fast = grid(999.0, 4, 4);
+        assert!(fast.validate().is_ok());
+        assert_eq!(fast.beat_seconds(), 60.0 / 999.0);
+        assert!(grid(1000.0, 4, 4).validate().is_err());
     }
 
     #[test]

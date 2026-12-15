@@ -206,6 +206,46 @@ fn native_vst3_tail_preparation_uses_the_normal_cli_main_executor() {
 }
 
 #[test]
+fn consecutive_native_vst3_instruments_keep_their_own_rendered_audio() {
+    let result = snapshot_render(
+        r#"@project
+  tempo: 120
+@preset first
+  source: vst3
+  plugin: "test.fake.one_bus"
+  params: {Gain: 0.25}
+@preset second
+  source: vst3
+  plugin: "test.fake.one_bus"
+  params: {Gain: 0.75}
+@track early | preset: first, instrument: synth/lead
+  @phrase opening [1:1 - 1:3]
+    C4 q mf
+@track late | preset: second, instrument: synth/lead
+  @phrase response [2:1 - 2:3]
+    C4 q mf
+"#,
+        true,
+    );
+    assert!(
+        result.output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.output.stderr)
+    );
+    assert!(result.exists);
+    assert_eq!(result.stems.len(), 2, "{:?}", result.stems.keys());
+    let early = &result.stems["early"];
+    let late = &result.stems["late"];
+    assert_eq!(early.len(), result.samples.len());
+    assert_eq!(late.len(), result.samples.len());
+    assert!(early.iter().any(|sample| *sample != 0.0));
+    assert!(late.iter().any(|sample| *sample != 0.0));
+    for ((&mix, &a), &b) in result.samples.iter().zip(early).zip(late) {
+        assert!((mix - a - b).abs() < 1e-6, "mix={mix}, stems={a}, {b}");
+    }
+}
+
+#[test]
 fn native_vst3_tail_preparation_refuses_unknown_authored_parameters_before_output() {
     let (output, wav) = vst3_tail_render("Gain: 0.75, missing_native_control: 0.25");
     let error = String::from_utf8_lossy(&output.stderr);

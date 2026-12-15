@@ -170,12 +170,12 @@ mod tests {
         assert_eq!(inner.dsl_source, SONG);
         assert_eq!(inner.undo.applied_level(), 0);
 
-        let tempo = request(&inner, ClockEdit::Tempo { tempo: 123.5 });
+        let tempo = request(&inner, ClockEdit::Tempo { tempo: 999.0 });
         let next = stage(&inner, tempo);
         let snapshot = tempo.publish(&mut inner, next).unwrap();
-        assert_eq!(snapshot.project.properties.tempo, 123.5);
+        assert_eq!(snapshot.project.properties.tempo, 999.0);
         assert_eq!(snapshot.project.properties.tempo_map[0].bpm, 115.0);
-        assert_eq!(snapshot.dsl_source, SONG.replace("94.00", "123.5"));
+        assert_eq!(snapshot.dsl_source, SONG.replace("94.00", "999"));
         let meter = request(
             &inner,
             ClockEdit::Meter {
@@ -197,7 +197,7 @@ mod tests {
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, SONG);
         inner.redo_step().unwrap();
-        assert_eq!(inner.project.properties.tempo, 123.5);
+        assert_eq!(inner.project.properties.tempo, 999.0);
     }
 
     #[test]
@@ -231,7 +231,7 @@ mod tests {
         }
         let project = &inner.authored.as_ref().unwrap().project;
         for edit in [
-            ClockEdit::Tempo { tempo: 401.0 },
+            ClockEdit::Tempo { tempo: 1000.0 },
             ClockEdit::Meter {
                 numerator: 3,
                 denominator: 3,

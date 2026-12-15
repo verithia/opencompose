@@ -89,7 +89,8 @@ content is not touched.
   summary reports the residual: the largest tick error and how many events
   moved.
 - A tempo change is written at its exact tick. A tempo change inside a note
-  does not split the note.
+  does not split the note. Import clamps tempos above 999 BPM and reports
+  them in the summary.
 - When two notes of the same pitch overlap, the later note-on ends the earlier
   note. The summary counts these overlaps.
 - **Expand sustain pedal** (on by default) extends note ends to the pedal
@@ -112,7 +113,9 @@ the loss list described below.
 ### What is written
 
 - Format 1 with a conductor track that holds the tempo map, meter map, key map
-  and track names. Format 0 is available for older hardware.
+  and track names. Format 0 is available for older hardware. MIDI stores tempo
+  in whole microseconds per quarter note. Export refuses tempos too slow for
+  the 24-bit field, below about 3.58 BPM.
 - 480 PPQ by default. The dialog also offers 960, and `ocp midi export --ppq`
   accepts any value from 96 to 960.
 - One SMF track per project track. Melodic tracks get channels in track order

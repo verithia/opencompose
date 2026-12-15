@@ -6871,3 +6871,7 @@ export const DEVICE_CATALOG: DevicesCatalog = {
     }
   ]
 };
+
+export const PROJECT_TEMPO_MIN_BPM = 1;
+export const PROJECT_TEMPO_MAX_BPM = 999;
+export const SCORE_TEMPO_EDIT_MIN_BPM = 20;

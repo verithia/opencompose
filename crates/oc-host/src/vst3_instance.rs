@@ -5442,8 +5442,7 @@ impl Drop for Vst3Instance {
 }
 
 fn vst3_process_context(transport: PluginTransport) -> ProcessContext {
-    let quarter_notes = transport.quarter_notes();
-    let (numerator, denominator, bar_position, _) = transport.musical_position();
+    let position = transport.musical_snapshot();
     let mut state = StatesAndFlags_::kProjectTimeMusicValid
         | StatesAndFlags_::kBarPositionValid
         | StatesAndFlags_::kTempoValid
@@ -5462,13 +5461,13 @@ fn vst3_process_context(transport: PluginTransport) -> ProcessContext {
         projectTimeSamples: transport.sample_pos as i64,
         systemTime: 0,
         continousTimeSamples: transport.sample_pos as i64,
-        projectTimeMusic: quarter_notes,
-        barPositionMusic: bar_position,
+        projectTimeMusic: position.quarter_notes,
+        barPositionMusic: position.bar_start_quarter,
         cycleStartMusic: 0.0,
         cycleEndMusic: 0.0,
-        tempo: transport.current_tempo(),
-        timeSigNumerator: numerator as int32,
-        timeSigDenominator: denominator as int32,
+        tempo: position.tempo,
+        timeSigNumerator: position.time_sig_numerator as int32,
+        timeSigDenominator: position.time_sig_denominator as int32,
         chord: Chord {
             keyNote: 0,
             rootNote: 0,

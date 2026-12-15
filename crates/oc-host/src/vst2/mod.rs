@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use oc_audio::{AudioEffect, PluginTransport};
+use oc_audio::{AudioEffect, AudioProcessContext, AudioProcessInput, PluginTransport};
 
 use crate::PluginCategory;
 use crate::ports::AudioPort;
@@ -293,14 +293,14 @@ impl HostContext {
             ..abi::VstTimeInfo::default()
         };
         if let Some(transport) = transport {
-            let (numerator, denominator, bar_start_quarter, _) = transport.musical_position();
+            let position = transport.musical_snapshot();
             info.sample_pos = transport.sample_pos as f64;
             info.sample_rate = f64::from(transport.sample_rate);
-            info.ppq_pos = transport.quarter_notes();
-            info.tempo = transport.current_tempo();
-            info.bar_start_pos = bar_start_quarter;
-            info.time_sig_numerator = i32::from(numerator);
-            info.time_sig_denominator = i32::from(denominator);
+            info.ppq_pos = position.quarter_notes;
+            info.tempo = position.tempo;
+            info.bar_start_pos = position.bar_start_quarter;
+            info.time_sig_numerator = i32::from(position.time_sig_numerator);
+            info.time_sig_denominator = i32::from(position.time_sig_denominator);
             info.flags = abi::TIME_PPQ_POS_VALID
                 | abi::TIME_TEMPO_VALID
                 | abi::TIME_BARS_VALID
@@ -1455,7 +1455,11 @@ impl Vst2Instance {
         if !(0..self.num_params).contains(&index) || !value.is_finite() {
             return;
         }
-        let value = value.clamp(0.0, 1.0) as f32;
+        self.write_admitted_parameter(index, value.clamp(0.0, 1.0) as f32);
+    }
+
+    /// Write a normalized value after route and index admission.
+    fn write_admitted_parameter(&self, index: i32, value: f32) {
         // SAFETY: Callback admission succeeded and this retained live descriptor remains borrowed while its setter pointer is copied.
         if let Some(set) = unsafe { (*self.effect).set_parameter } {
             self.write_parameter_callback(set, index, value);
@@ -1767,6 +1771,7 @@ impl Vst2Instance {
             .chain(&mut self.output_channels)
         {
             reserve(channel, frames as usize)?;
+            channel.resize(frames as usize, 0.0);
         }
         reserve(&mut self.pending_midi, MAX_PENDING_MIDI)?;
         reserve(&mut self.midi_events, MAX_PENDING_MIDI)?;
@@ -1851,7 +1856,7 @@ impl Vst2Instance {
                 .input_channels
                 .iter()
                 .chain(&self.output_channels)
-                .any(|channel| channel.capacity() < frames)
+                .any(|channel| channel.len() < frames)
         {
             return Err(Vst2ProcessError::CapacityExceeded);
         }
@@ -1934,11 +1939,6 @@ impl Vst2Instance {
         sample_rate: u32,
         transport: Option<PluginTransport>,
     ) -> Result<(), Vst2ProcessError> {
-        if key.len() != buffer.len() || !self.supports_sidechain() {
-            let error = Vst2ProcessError::InvalidAuxiliaryInput;
-            self.note_process_error(error);
-            return Err(error);
-        }
         self.process_prepared(buffer, sample_rate, transport.as_ref(), true, Some(key))
     }
 
@@ -1950,6 +1950,11 @@ impl Vst2Instance {
         input: bool,
         key: Option<&[f32]>,
     ) -> Result<(), Vst2ProcessError> {
+        if key.is_some_and(|key| key.len() != buffer.len() || !self.supports_sidechain()) {
+            let error = Vst2ProcessError::InvalidAuxiliaryInput;
+            self.note_process_error(error);
+            return Err(error);
+        }
         if let Err(error) = self.preflight_block(buffer.len(), sample_rate) {
             self.note_process_error(error);
             return Err(error);
@@ -1978,6 +1983,7 @@ impl Vst2Instance {
             self.note_process_error(Vst2ProcessError::TopologyChanged);
             return Err(Vst2ProcessError::TopologyChanged);
         }
+        let main_inputs = self.input_channels.len().min(2);
         if let Some(buffer) = input {
             if self.num_inputs == 1 {
                 super::ports::write_stereo_input(
@@ -1992,12 +1998,22 @@ impl Vst2Instance {
                     self.input_channels[1][frame] = sample[1];
                 }
             }
+        } else {
+            for channel in &mut self.input_channels[..main_inputs] {
+                channel[..frames].fill(0.0);
+            }
         }
-        if let Some(key) = key {
+        let connected_inputs = if let Some(key) = key {
             for (frame, sample) in key.chunks_exact(2).enumerate() {
                 self.input_channels[2][frame] = sample[0];
                 self.input_channels[3][frame] = sample[1];
             }
+            4
+        } else {
+            main_inputs
+        };
+        for channel in &mut self.input_channels[connected_inputs..] {
+            channel[..frames].fill(0.0);
         }
         self.run_process(frames);
         if let Err(error) = self.check_callback_route() {
@@ -2158,29 +2174,12 @@ impl Vst2Instance {
     }
 
     fn prepare_without_events(&mut self, frames: usize, transport: Option<&PluginTransport>) {
-        if frames as u32 > self.max_block_frames {
-            self.set_block_size(frames as u32);
-        }
-        self.allocate_block(frames);
-        for channel in &mut self.input_channels {
-            channel.fill(0.0);
+        // Legacy accumulating callbacks add to these buffers. Inactive or
+        // missing callbacks also expose this silence to the caller.
+        for channel in &mut self.output_channels {
+            channel[..frames].fill(0.0);
         }
         self.last_time_info = self.host.set_time(transport);
-    }
-
-    fn allocate_block(&mut self, frames: usize) {
-        if self.output_channels.len() != self.num_outputs.max(0) as usize {
-            self.allocate_channels();
-        }
-        for channel in &mut self.input_channels {
-            if channel.len() != frames {
-                channel.resize(frames, 0.0);
-            }
-        }
-        for channel in &mut self.output_channels {
-            channel.clear();
-            channel.resize(frames, 0.0);
-        }
     }
 
     fn send_events(&mut self) {
@@ -2220,9 +2219,6 @@ impl Vst2Instance {
 
     fn run_process(&mut self, frames: usize) {
         if !self.active {
-            for channel in &mut self.output_channels {
-                channel.fill(0.0);
-            }
             return;
         }
         let effect = self.effect;
@@ -2235,16 +2231,7 @@ impl Vst2Instance {
         let accumulating = unsafe { (*effect).process };
         let use_replacing = can_replacing && replacing.is_some();
         if !use_replacing && accumulating.is_none() {
-            for channel in &mut self.output_channels {
-                channel.fill(0.0);
-            }
             return;
-        }
-        if !use_replacing {
-            // Accumulating mode adds into the output bus; start from silence.
-            for channel in &mut self.output_channels {
-                channel.fill(0.0);
-            }
         }
         // Fixed pointer arrays keep the audio path allocation-free.
         let mut input_pointers: [*const f32; MAX_CHANNELS as usize] =
@@ -2612,6 +2599,14 @@ impl AudioEffect for Vst2Instance {
     }
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         let _ = self.process_effect_into(buffer, sample_rate, None);
+    }
+
+    fn process_with_context(&mut self, buffer: &mut [f32], context: AudioProcessContext<'_>) {
+        let key = match context.input {
+            AudioProcessInput::Sidechain(key) => Some(key),
+            AudioProcessInput::Main | AudioProcessInput::Control(_) => None,
+        };
+        let _ = self.process_prepared(buffer, context.sample_rate, context.transport, true, key);
     }
 
     fn process_with_transport(

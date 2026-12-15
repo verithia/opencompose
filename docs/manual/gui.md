@@ -28,7 +28,8 @@ sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 ## Transport
 
 The toolbar holds stop and play/pause, a beat-position readout, a tempo field
-(20–999 BPM) and a meter menu. Press **Space** to start and stop playback.
+and a meter menu. The tempo field accepts 1–999 BPM in clip documents and
+20–999 BPM in score documents. Press **Space** to start and stop playback.
 Click the timeline ruler to scrub and seek. The timeline follows the cursor
 during playback until you scroll it by hand; the next play resumes following.
 
@@ -352,7 +353,7 @@ height. The sticky header shows the tempo and meter at the playhead.
   modifier turns snapping off here. Bar numbers come from the meter map, so the
   ruler numbers bars the same way the engine counts them.
 - Double-click a point, or right-click it and choose **Set value…**, to type a
-  value. Tempo accepts 20–400 BPM. A meter numerator is 1–32, and the
+  value. The score tempo lane accepts 20–999 BPM. A meter numerator is 1–32, and the
   denominator is 1, 2, 4, 8, 16 or 32. Invalid values and duplicate positions
   are refused and the project is left untouched.
 - Delete removes the focused point, and the context menu can also clear a whole
