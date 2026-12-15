@@ -15,6 +15,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 pub mod resize;
+mod riff_vorbis;
 
 /// Decoded stereo PCM at its native rate. Shared so cached entries are cloned cheaply.
 pub struct DecodedAudio {
@@ -278,9 +279,13 @@ fn probe_file(
     file: std::fs::File,
     enable_gapless: bool,
 ) -> Result<Box<Format>, String> {
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let (source, embedded_ogg) = riff_vorbis::open(file)
+        .map_err(|error| format!("unsupported or invalid container: {error}"))?;
+    let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+    if embedded_ogg {
+        hint.with_extension("ogg");
+    } else if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
         hint.with_extension(extension);
     }
     let probed = symphonia::default::get_probe()
@@ -1598,7 +1603,7 @@ mod tests {
     }
 
     #[test]
-    fn stereo_offset_precedes_trim_loop_and_clip_fade_even_after_seek() {
+    fn stereo_offset_precedes_trim_loop_and_clip_fade_with_reverse_even_after_seek() {
         use super::mix_into_track;
 
         const RATE: u32 = 48_000;
@@ -1619,15 +1624,18 @@ mod tests {
         }
         wav.finalize().unwrap();
 
-        for (seconds, delayed, trim, loop_frames) in [
-            ("1ms", 0, 0, 0),
-            ("-1ms", 1, 24, 4_800),
-            ("1ms", 0, 72, 4_800),
+        for (seconds, delayed, trim, loop_frames, reverse) in [
+            ("1ms", 0, 0, 0, false),
+            ("-1ms", 1, 24, 4_800, false),
+            ("1ms", 0, 72, 4_800, false),
+            ("1ms", 0, 0, 0, true),
+            ("-1ms", 1, 24, 4_800, true),
+            ("1ms", 0, 72, 4_800, true),
         ] {
             let project = oc_dsl::parse(&format!(
                 "@project \"Test\"\n  tempo: 120\n\
                  @audio_clip hit [1:1 - 2:1] | track: tape\n  file: \"hit.wav\"\n  \
-                 stereo_offset: {seconds}\n  offset: {}s\n  loop: {}s\n  \
+                 stereo_offset: {seconds}\n  offset: {}s\n  loop: {}s\n  reverse: {reverse}\n  \
                  placement_end: -1.8s\n  fade_out: 2ms\n\
                  @track tape | instrument: audio/clip\n",
                 trim as f64 / f64::from(RATE),
@@ -1665,6 +1673,18 @@ mod tests {
             )
             .unwrap();
             assert_ne!(key.hash(), unshifted_key.hash());
+            let pass = if loop_frames == 0 { 9600 } else { loop_frames };
+            assert_eq!(analysis_audio.len(), 2 * pass);
+            let at_source = |frame: usize, channel| {
+                // Mirror a single pass about its trimmed endpoints. A stereo
+                // delay can reach beyond its far endpoint into adjacent media.
+                let frame = if reverse {
+                    trim + pass - 1 + trim - frame
+                } else {
+                    frame
+                };
+                media[frame * 2 + channel]
+            };
             for (frame, pair) in mixed.chunks_exact(2).enumerate() {
                 let source = trim
                     + if loop_frames == 0 {
@@ -1677,12 +1697,12 @@ mod tests {
                     let delay = if channel == delayed { 48 } else { 0 };
                     let expected = source
                         .checked_sub(delay)
-                        .map_or(0.0, |source| media[source * 2 + channel] * fade);
+                        .map_or(0.0, |source| at_source(source, channel) * fade);
                     assert_eq!(sample, expected, "frame {frame}, channel {channel}");
                     if frame < loop_frames || loop_frames == 0 {
                         let dry = source
                             .checked_sub(delay)
-                            .map_or(0.0, |source| media[source * 2 + channel]);
+                            .map_or(0.0, |source| at_source(source, channel));
                         assert_eq!(analysis_audio[frame * 2 + channel], dry);
                     }
                 }

@@ -204,7 +204,14 @@ pub fn clip_stereo_playback(
     }
     let (_, length) = audio_clip::range_frames(project, clip, target_rate)
         .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
-    let frames = (length as usize).min(media_frames - offset);
+    // Analyse a single source pass. Repetition belongs to the placement,
+    // and the end of this pass is also the mirror point for a reverse read.
+    let pass = audio_clip::loop_frames(clip, target_rate, media_frames, offset);
+    let frames = if pass > 0 {
+        pass
+    } else {
+        (length as usize).min(media_frames - offset)
+    };
     if frames == 0 {
         return Err(format!("audio clip '{}': range is empty", clip.name));
     }

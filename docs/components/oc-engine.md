@@ -6,6 +6,8 @@ audio.
 
 ## What it owns
 
+Audio clip probing, verified source duration and packet decoding share one format reader. For mode 1 Vorbis in RIFF/WAVE, a bounded seekable view exposes only the embedded Ogg data on the original file handle. The reader checks declared chunk sizes and padding before passing the view to the codec.
+
 The pipeline described in [The engine pipeline](../architecture.md):
 `interpret` builds the timeline, `block_source` and the soundfont, sampler and
 plugin paths produce audio, `graph` sums it, `render` applies loudness and the

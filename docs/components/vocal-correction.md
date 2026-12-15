@@ -1,5 +1,7 @@
 # Vocal correction in the engine
 
+The analysis window covers one source pass. A reversed pass mirrors the trimmed range, including when the placement repeats. A printed take already contains the selected source, reversal, channel delay and pitch processing. The new clip keeps its placement gain, fades and repetition and reads those printed samples directly.
+
 The vocal analyzer and shifter operate on decoded windows in the engine's score model. These notes document that pipeline and measurements made with score fixtures. See [Vocal tuning](../vocal-tune.md) for project syntax and playback support. For one untrimmed placement, the CLI resolves the tuning decisions against the original recording. Reused or processed takes require a separate print. Measurements below describe the engine test setup.
 
 ## Only decisions are stored

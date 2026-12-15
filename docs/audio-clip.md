@@ -73,6 +73,8 @@ The score editor exposes **Bounce track to audio…** and **Consolidate selectio
 
 ## Import, preview and recovery
 
+You can import a WAVE file that stores an intact Ogg Vorbis stream in a mode 1 data chunk. OpenCompose reads only that stream. A missing, repeated or truncated data chunk fails the import.
+
 For aligned import use an empty destination without sections. Every stem starts at bar one. MIDI supplies the clock and muted editable parts. Without MIDI the existing clock remains. Save after import. Routing, insert settings and mixer moves need separate transfer.
 
 | Problem | What to check |

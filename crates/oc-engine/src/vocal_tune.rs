@@ -2003,6 +2003,15 @@ fn baked_project(
         .find(|clip| clip.name == clip_name)
         .ok_or_else(|| format!("audio clip '{clip_name}' disappeared"))?;
     clip.file = file.to_string();
+    // The printed samples already include the source selection and transforms.
+    // Keep placement gain, fades and loop playback on the destination.
+    clip.source_slice = None;
+    clip.reverse = false;
+    clip.pitch = 0.0;
+    clip.formant = 0.0;
+    clip.preserve_formants = false;
+    clip.warp_markers.clear();
+    clip.bypass_processing = false;
     clip.offset_seconds = 0.0;
     clip.stereo_offset_seconds = 0.0;
     clip.stretch = 1.0;
@@ -2233,6 +2242,34 @@ mod tests {
             gain_envelope: Vec::new(),
             gain_envelope_interpolation: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_bake_consumes_source_transforms_once_and_keeps_the_placement() {
+        let mut project = oc_dsl::parse(
+            "@project \"Test\"\n  tempo: 120\n@audio_clip lead [1:1 - 2:1] | track: vocal\n  file: \"take.wav\"\n  reverse: true\n  offset: 0.2s\n  fade_out: 40ms\n@track vocal | instrument: audio/clip\n",
+        ).unwrap();
+        let clip = project.audio_clips_mut().next().unwrap();
+        clip.source_slice = Some(oc_dsl::ast::AudioSourceSlice {
+            range: Some(oc_dsl::authored::SourceRange {
+                start: oc_dsl::units::ExactDecimal::new(1, 1).unwrap(),
+                end: oc_dsl::units::ExactDecimal::new(25, 1).unwrap(),
+            }),
+            reverse: true,
+        });
+        clip.pitch = 2.0;
+        clip.formant = 1.0;
+        let printed = baked_project(&project, "lead", "adjust", "processed.wav").unwrap();
+        let clip = printed.audio_clip(0).unwrap();
+        assert_eq!(clip.file, "processed.wav");
+        assert!(clip.source_slice.is_none());
+        assert!(!clip.reverse);
+        assert_eq!(
+            (clip.pitch, clip.formant, clip.offset_seconds),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(clip.fade_out_seconds, 0.04);
+        assert!(project.audio_clip(0).unwrap().reverse);
     }
 
     #[test]
