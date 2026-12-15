@@ -582,16 +582,10 @@ impl ClipLanes {
             samples: ClipPcm,
             pin: Option<Arc<PlaybackPin>>,
         }
-        enum Prepared {
-            Muted {
-                track: usize,
-            },
-            Loaded {
-                track: usize,
-                media: MediaKey,
-                plan: stretch::StretchPlan,
-                source: Option<Pinned>,
-            },
+        struct PreparedSource {
+            media: MediaKey,
+            plan: stretch::StretchPlan,
+            source: Option<Pinned>,
         }
         let inspect = |clip: &AudioClip| {
             let path = crate::audio_clip::media_path(clip, root)?;
@@ -613,7 +607,7 @@ impl ClipLanes {
             cancellation.check()?;
             let track = Self::destination(project, clip)?;
             if clip.muted {
-                prepared.push(Prepared::Muted { track });
+                prepared.push((track, None));
                 continue;
             }
             let source = inspect(clip)?;
@@ -625,15 +619,17 @@ impl ClipLanes {
                 let pin = cache
                     .pin_playback(&samples, cancellation)
                     .map_err(|error| error.context(format!("Audio clip '{}'", clip.name)))?;
-                prepared.push(Prepared::Loaded {
+                prepared.push((
                     track,
-                    media,
-                    plan,
-                    source: Some(Pinned {
-                        samples: samples.pinned(pin.as_deref()),
-                        pin,
+                    Some(PreparedSource {
+                        media,
+                        plan,
+                        source: Some(Pinned {
+                            samples: samples.pinned(pin.as_deref()),
+                            pin,
+                        }),
                     }),
-                });
+                ));
                 continue;
             }
             // Only the source identity and plan survive preflight. Holding
@@ -654,12 +650,14 @@ impl ClipLanes {
                     requires_disk = requires_disk.saturating_add(bytes);
                 }
             }
-            prepared.push(Prepared::Loaded {
+            prepared.push((
                 track,
-                media,
-                plan,
-                source: None,
-            });
+                Some(PreparedSource {
+                    media,
+                    plan,
+                    source: None,
+                }),
+            ));
         }
         let spill_resident = required > derived.memory_cap();
         let disk_bytes = requires_disk.saturating_add(if spill_resident { required } else { 0 });
@@ -674,20 +672,16 @@ impl ClipLanes {
         };
         let mut spooled: HashMap<StretchKey, ClipPcm> = HashMap::new();
         let mut lanes = Vec::with_capacity(clips.len());
-        for (index, entry) in prepared.into_iter().enumerate() {
+        for (&clip, (track, source)) in clips.iter().zip(prepared) {
             cancellation.check()?;
-            let clip = &clips[index];
-            let (track, media, plan, source) = match entry {
-                Prepared::Muted { track } => {
-                    lanes.push(ClipLane::muted(clip, track));
-                    continue;
-                }
-                Prepared::Loaded {
-                    track,
-                    media,
-                    plan,
-                    source,
-                } => (track, media, plan, source),
+            let Some(PreparedSource {
+                media,
+                plan,
+                source,
+            }) = source
+            else {
+                lanes.push(ClipLane::muted(clip, track));
+                continue;
             };
             let Pinned { samples, pin } = if let Some(input) = source {
                 input
