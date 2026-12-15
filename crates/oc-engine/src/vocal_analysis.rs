@@ -14,6 +14,7 @@ use oc_dsl::ast::{AudioClip, Project};
 use oc_dsp::vocal_analysis::{self as dsp, DetectorParams, VocalAnalysis};
 
 use crate::audio_clip;
+use crate::clip_pcm::PlacementSource;
 use crate::derived_cache::StretchKey;
 
 /// Bump when a change upstream can move any analysis bit.

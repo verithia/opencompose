@@ -24,13 +24,16 @@ impl From<ClipLane> for PlaybackLane {
 
 impl PlaybackLane {
     fn overlap(&self, block: &Range<u64>) -> Range<u64> {
-        let start = self.lane.start;
-        start.max(block.start)..start.saturating_add(self.lane.frames as u64).min(block.end)
+        let start = self.lane.start_frame();
+        start.max(block.start)
+            ..start
+                .saturating_add(self.lane.length_frames() as u64)
+                .min(block.end)
     }
 
     /// A graph job must never fall through to the file reader on a miss.
     pub fn mix_into(&self, start: u64, output: &mut [f32]) -> Result<(), String> {
-        if self.lane.samples.is_resident() {
+        if self.lane.audio.samples.is_resident() {
             return self.lane.mix_into(start, output);
         }
         let range = self.overlap(&(start..start.saturating_add((output.len() / 2) as u64)));
@@ -44,7 +47,7 @@ impl PlaybackLane {
             .ok_or_else(|| {
                 format!(
                     "Audio clip '{}': playback window is not prepared",
-                    self.lane.name
+                    self.lane.audio.name
                 )
             })?;
         let offset = (range.start - start) as usize * 2;
@@ -141,7 +144,7 @@ pub(super) struct PlaybackWindows {
 
 impl PlaybackWindows {
     pub(super) fn register(&mut self, index: usize, lane: &ClipLane) {
-        if !lane.samples.is_resident() {
+        if !lane.audio.samples.is_resident() {
             self.spooled.push(index);
         }
     }
@@ -297,25 +300,27 @@ mod tests {
             .unwrap();
         let pcm = ClipPcm::temporary_file(file.try_clone().unwrap(), samples.len(), 0, lease);
         let lane = ClipLane {
-            name: "tape".into(),
             track: 0,
-            start: 0,
-            frames: 64_000,
-            placement: PcmPlacement {
-                offset: 12,
-                loop_frames: 3200,
+            audio: PlacementMix {
+                name: "tape".into(),
+                start: 0,
                 frames: 64_000,
-                reverse: true,
+                placement: PcmPlacement {
+                    offset: 12,
+                    loop_frames: 3200,
+                    frames: 64_000,
+                    reverse: true,
+                },
+                stereo_offset: [0, 17],
+                gain: 0.75,
+                fades: Default::default(),
+                points: Default::default(),
+                clock: crate::audio_clip::SourceClock::bypass(8000),
+                samples: pcm,
+                muted: false,
             },
-            stereo_offset: [0, 17],
-            gain: 0.75,
-            fades: Default::default(),
-            points: Default::default(),
-            clock: crate::audio_clip::SourceClock::bypass(8000),
-            samples: pcm,
             playback_pin: None,
             media: None,
-            muted: false,
         };
         (ClipLanes::with_lanes(vec![lane], None), file)
     }

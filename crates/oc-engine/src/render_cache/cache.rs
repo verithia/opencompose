@@ -1519,75 +1519,78 @@ impl RenderCache {
             post_fx: &empty,
             capture: false,
         });
-        let mut witness = Vec::new();
-        for (i, dirty) in self.track_dirty.iter_mut().enumerate() {
-            if !*dirty {
-                continue;
+        if let Some(window) = &mut direct {
+            let pass = direct_audio::Pass {
+                project,
+                clips: &audio,
+                start: timeline_start,
+                frames: total_samples,
+                skip: 0,
+                sample_rate,
+                root: self.resource_root.as_deref(),
+                cancel: cancel.as_ref(),
+            };
+            for (i, output) in pass
+                .render(worker_options.workers())?
+                .into_iter()
+                .enumerate()
+            {
+                window.widths[i] = output.width;
+                self.track_buffers[i] = Some(output.samples);
+                self.track_source_latencies[i] = 0;
+                self.track_dirty[i] = false;
             }
-            if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
-            }
-            let clips: &[&oc_dsl::ast::AudioClip] = audio
-                .get(project.tracks[i].name.as_str())
-                .map_or(&[], Vec::as_slice);
-            if let Some(window) = &mut direct {
-                let pass = direct_audio::Pass {
-                    project,
-                    start: timeline_start,
-                    frames: total_samples,
-                    sample_rate,
-                    root: self.resource_root.as_deref(),
-                    cancel: cancel.as_ref(),
-                };
-                let result = pass.track(i, clips, &mut witness);
+        } else {
+            for (i, dirty) in self.track_dirty.iter_mut().enumerate() {
+                if !*dirty {
+                    continue;
+                }
                 if crate::render_cancel::stopped(cancel.as_ref()) {
                     return Err(crate::render_cancel::cancelled());
                 }
-                let (samples, width) = result?;
-                window.widths[i] = width;
-                self.track_buffers[i] = Some(samples);
-                self.track_source_latencies[i] = 0;
+                let clips: &[&oc_dsl::ast::AudioClip] = audio
+                    .get(project.tracks[i].name.as_str())
+                    .map_or(&[], Vec::as_slice);
+                if self.track_buffers[i].is_none() {
+                    self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
+                    self.track_source_latencies[i] = 0;
+                }
+                let mut clip_buffer = None;
+                for clip in clips {
+                    {
+                        let buffer =
+                            clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
+                        if scope.window().is_some() {
+                            crate::audio_clip::mix_into_track_window(
+                                buffer,
+                                timeline_start,
+                                project,
+                                clip,
+                                sample_rate,
+                                self.resource_root.as_deref(),
+                            )?;
+                        } else {
+                            crate::audio_clip::mix_into_track(
+                                buffer,
+                                project,
+                                clip,
+                                sample_rate,
+                                self.resource_root.as_deref(),
+                            )?;
+                        }
+                    }
+                }
+                if let Some(mut clips) = clip_buffer {
+                    crate::source_lanes::align(&mut clips, self.track_source_latencies[i])?;
+                    if let Some(buffer) = self.track_buffers[i].as_mut() {
+                        buffer.resize(buffer.len().max(clips.len()), 0.0);
+                        for (out, sample) in buffer.iter_mut().zip(clips) {
+                            *out += sample;
+                        }
+                    }
+                }
                 *dirty = false;
-                continue;
             }
-            if self.track_buffers[i].is_none() {
-                self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
-                self.track_source_latencies[i] = 0;
-            }
-            let mut clip_buffer = None;
-            for clip in clips {
-                {
-                    let buffer = clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
-                    if scope.window().is_some() {
-                        crate::audio_clip::mix_into_track_window(
-                            buffer,
-                            timeline_start,
-                            project,
-                            clip,
-                            sample_rate,
-                            self.resource_root.as_deref(),
-                        )?;
-                    } else {
-                        crate::audio_clip::mix_into_track(
-                            buffer,
-                            project,
-                            clip,
-                            sample_rate,
-                            self.resource_root.as_deref(),
-                        )?;
-                    }
-                }
-            }
-            if let Some(mut clips) = clip_buffer {
-                crate::source_lanes::align(&mut clips, self.track_source_latencies[i])?;
-                if let Some(buffer) = self.track_buffers[i].as_mut() {
-                    buffer.resize(buffer.len().max(clips.len()), 0.0);
-                    for (out, sample) in buffer.iter_mut().zip(clips) {
-                        *out += sample;
-                    }
-                }
-            }
-            *dirty = false;
         }
         crate::stage_log::push("audio clips", clips_start);
 

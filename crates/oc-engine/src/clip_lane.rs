@@ -13,34 +13,20 @@ use std::time::{Duration, Instant};
 
 use oc_dsl::ast::{AudioClip, Project};
 
-use crate::clip_pcm::{ClipCancellation, ClipPcm, ClipPreparationError, PcmPlacement, PlaybackPin};
+use crate::clip_pcm::{
+    ClipCancellation, ClipPcm, ClipPreparationError, PcmPlacement, PlacementSource, PlaybackPin,
+};
 use crate::derived_cache::{DerivedCache, StretchKey};
 use crate::media_cache::{MediaCache, MediaKey};
 use crate::stretch;
 
 /// One clip pinned to the media version read when the project was loaded.
 pub struct ClipLane {
-    name: String,
+    audio: PlacementMix<ClipPcm>,
     /// Project track index whose buffer receives this clip.
     track: usize,
-    /// Absolute start frame and playable length at the project rate.
-    start: u64,
-    frames: usize,
-    /// Trim, loop and direction of the read over the project-rate media.
-    placement: PcmPlacement,
-    stereo_offset: [usize; 2],
-    gain: f32,
-    fades: crate::audio_clip::ClipFades,
-    /// Optional point envelope in original-file seconds.
-    points: crate::audio_clip::ClipGainEnvelope,
-    /// Conversion from processed frames back to original-file seconds.
-    clock: crate::audio_clip::SourceClock,
-    /// Project-rate interleaved stereo owned for the whole project load.
-    samples: ClipPcm,
     playback_pin: Option<Arc<PlaybackPin>>,
     media: Option<MediaKey>,
-    /// A muted take keeps its identity here but contributes no samples.
-    muted: bool,
 }
 
 impl ClipLane {
@@ -54,22 +40,92 @@ impl ClipLane {
         samples: ClipPcm,
         clock: crate::audio_clip::SourceClock,
     ) -> Result<Self, String> {
+        Ok(Self {
+            audio: PlacementMix::new(project, clip, sample_rate, samples, clock)?,
+            track,
+            playback_pin: None,
+            media: Some(media),
+        })
+    }
+
+    /// A muted clip's lane: it keeps its index and name but mixes nothing.
+    fn muted(clip: &AudioClip, track: usize) -> Self {
+        Self {
+            audio: PlacementMix {
+                name: clip.name.clone(),
+                start: 0,
+                frames: 0,
+                placement: PcmPlacement::default(),
+                stereo_offset: [0; 2],
+                gain: 1.0,
+                fades: Default::default(),
+                points: Default::default(),
+                clock: crate::audio_clip::SourceClock::bypass(1),
+                samples: ClipPcm::Resident(Arc::new(Vec::new())),
+                muted: true,
+            },
+            track,
+            playback_pin: None,
+            media: None,
+        }
+    }
+
+    /// First absolute frame this clip can write.
+    pub fn start_frame(&self) -> u64 {
+        self.audio.start
+    }
+
+    /// Playable length in frames, after offset and media-end clipping.
+    pub fn length_frames(&self) -> usize {
+        self.audio.frames
+    }
+
+    /// Project track index whose buffer receives this clip.
+    pub fn track(&self) -> usize {
+        self.track
+    }
+
+    /// Add the clip's contribution to a chunk starting at `chunk_start`.
+    ///
+    /// The destination is interleaved stereo. This may read from disk.
+    /// Live graph jobs use [PlaybackLane::mix_into] after admission.
+    pub fn mix_into(&self, chunk_start: u64, output: &mut [f32]) -> Result<(), String> {
+        self.audio.mix_into(chunk_start, output)
+    }
+}
+
+/// The same placement and gain law for prepared PCM and direct offline reads.
+/// Only the source differs. Playback lanes always use pinned PCM.
+pub(crate) struct PlacementMix<S> {
+    name: String,
+    /// Absolute start frame and playable length at the project rate.
+    start: u64,
+    frames: usize,
+    /// Trim, loop and direction of the read over the project-rate media.
+    placement: PcmPlacement,
+    stereo_offset: [usize; 2],
+    gain: f32,
+    fades: crate::audio_clip::ClipFades,
+    /// Optional point envelope in original-file seconds.
+    points: crate::audio_clip::ClipGainEnvelope,
+    /// Conversion from processed frames back to original-file seconds.
+    clock: crate::audio_clip::SourceClock,
+    samples: S,
+    /// A muted take keeps its identity here but contributes no samples.
+    muted: bool,
+}
+
+impl<S: PlacementSource> PlacementMix<S> {
+    pub(crate) fn new(
+        project: &Project,
+        clip: &AudioClip,
+        sample_rate: u32,
+        samples: S,
+        clock: crate::audio_clip::SourceClock,
+    ) -> Result<Self, String> {
         let (start, length) = crate::audio_clip::range_frames(project, clip, sample_rate)
             .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
-        if !clip.gain_db.is_finite()
-            || !clip.offset_seconds.is_finite()
-            || !clip.fade_in_seconds.is_finite()
-            || !clip.fade_out_seconds.is_finite()
-            || !clip.crossfade_seconds.is_finite()
-            || clip.crossfade_seconds < 0.0
-            || !clip.loop_seconds.is_finite()
-            || clip.loop_seconds < 0.0
-        {
-            return Err(format!(
-                "audio clip '{}': non-finite or negative gain, offset, fade, crossfade or loop",
-                clip.name
-            ));
-        }
+        crate::audio_clip::validate_mix(clip)?;
         let media_frames = samples.frames();
         let offset = (clip.offset_seconds * f64::from(sample_rate)).round() as usize;
         let loop_frames = crate::audio_clip::loop_frames(clip, sample_rate, media_frames, offset);
@@ -81,7 +137,6 @@ impl ClipLane {
         };
         Ok(Self {
             name: clip.name.clone(),
-            track,
             start,
             frames: playable as usize,
             placement: PcmPlacement {
@@ -96,52 +151,34 @@ impl ClipLane {
             points: crate::audio_clip::ClipGainEnvelope::new(clip),
             clock,
             samples,
-            playback_pin: None,
-            media: Some(media),
             muted: false,
         })
     }
 
-    /// A muted clip's lane: it keeps its index and name but mixes nothing.
-    fn muted(clip: &AudioClip, track: usize) -> Self {
-        Self {
-            name: clip.name.clone(),
-            track,
-            start: 0,
-            frames: 0,
-            placement: PcmPlacement::default(),
-            stereo_offset: [0; 2],
-            gain: 1.0,
-            fades: Default::default(),
-            points: Default::default(),
-            clock: crate::audio_clip::SourceClock::bypass(1),
-            samples: ClipPcm::Resident(Arc::new(Vec::new())),
-            playback_pin: None,
-            media: None,
-            muted: true,
+    /// Poll by destination frames as well as source reads. A delayed
+    /// channel can traverse many entire loops without reading any PCM.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn mix_cancellable(
+        &self,
+        start: u64,
+        buffer: &mut [f32],
+        cancel: ClipCancellation<'_>,
+    ) -> Result<(), String> {
+        const CHUNK: usize = 16_384;
+        let end = self.start.saturating_add(self.frames as u64);
+        let index =
+            |frame: u64| frame.saturating_sub(start).min((buffer.len() / 2) as u64) as usize;
+        let first = index(self.start);
+        let last = index(end);
+        for frame in (first..last).step_by(CHUNK) {
+            cancel.check()?;
+            let next = last.min(frame + CHUNK);
+            self.mix_into(start + frame as u64, &mut buffer[frame * 2..next * 2])?;
         }
+        Ok(())
     }
 
-    /// First absolute frame this clip can write.
-    pub fn start_frame(&self) -> u64 {
-        self.start
-    }
-
-    /// Playable length in frames, after offset and media-end clipping.
-    pub fn length_frames(&self) -> usize {
-        self.frames
-    }
-
-    /// Project track index whose buffer receives this clip.
-    pub fn track(&self) -> usize {
-        self.track
-    }
-
-    /// Add the clip's contribution to a chunk starting at `chunk_start`.
-    ///
-    /// The destination is interleaved stereo. This may read from disk.
-    /// Live graph jobs use [PlaybackLane::mix_into] after admission.
-    pub fn mix_into(&self, chunk_start: u64, output: &mut [f32]) -> Result<(), String> {
+    pub(crate) fn mix_into(&self, chunk_start: u64, output: &mut [f32]) -> Result<(), String> {
         if self.muted || self.frames == 0 || !output.len().is_multiple_of(2) {
             return Ok(());
         }
@@ -463,7 +500,7 @@ impl ClipLanes {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     for (index, range) in loading.ranges.iter_mut().enumerate() {
                         if let Some((start, end)) = range.take() {
-                            let name = &self.lanes[index].lane.name;
+                            let name = &self.lanes[index].lane.audio.name;
                             loading.failures.push((
                                 start,
                                 end,
@@ -725,7 +762,7 @@ impl ClipLanes {
                 lane.lane
                     .media
                     .clone()
-                    .map(|media| (lane.lane.name.clone(), media))
+                    .map(|media| (lane.lane.audio.name.clone(), media))
             })
             .collect()
     }

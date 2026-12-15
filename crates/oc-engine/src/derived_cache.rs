@@ -31,6 +31,7 @@ const CACHE_VERSION: u8 = 1;
 /// magic, version, flags, access stamp, rate, frames.
 const CACHE_HEADER_BYTES: usize = 26;
 const ACCESS_OFFSET: u64 = 6;
+const BLOCK_BAKE: u32 = 1 << 31;
 
 /// Identity of one baked variant.
 ///
@@ -198,8 +199,13 @@ pub struct DerivedStats {
     pub evictions: u64,
 }
 
+#[cfg(feature = "plugin-host")]
+pub(crate) mod tape;
+
 #[derive(Default)]
 struct Inner {
+    #[cfg(feature = "plugin-host")]
+    tape: tape::History,
     entries: HashMap<StretchKey, Arc<Vec<f32>>>,
     lru: VecDeque<StretchKey>,
     bytes: usize,
@@ -282,9 +288,14 @@ impl DerivedCache {
         self.memory_cap
     }
 
-    /// Resident bytes.
+    /// Resident bytes, including any retained partial tape reads.
     pub fn memory_bytes(&self) -> usize {
-        self.lock_inner().bytes
+        let inner = self.lock_inner();
+        #[cfg(feature = "plugin-host")]
+        let bytes = inner.bytes + inner.tape.bytes;
+        #[cfg(not(feature = "plugin-host"))]
+        let bytes = inner.bytes;
+        bytes
     }
 
     /// Cache counters snapshot.
@@ -419,6 +430,31 @@ impl DerivedCache {
         }
     }
 
+    // A continuous window may use spare RAM only on a complete variant miss.
+    // Existing files (even damaged ones) belong to the ordinary cache reader.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn resident_bake_missing(&self, key: &StretchKey) -> bool {
+        if self.lock_inner().entries.contains_key(key) {
+            return false;
+        }
+        self.disk_cap == 0
+            || self
+                .disk_path(key)
+                .is_none_or(|path| matches!(path.try_exists(), Ok(false)))
+    }
+
+    // Keep complete disk hits, validation and any repair on the normal
+    // spool path. The direct window reader never publishes a partial file.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn block_spool_missing(&self, key: &StretchKey, bytes: usize) -> bool {
+        let Some(dir) = self.spool_dir(bytes) else {
+            return false;
+        };
+        let mut key = key.clone();
+        key.algo_version |= BLOCK_BAKE;
+        matches!(dir.join(key.file_name()).try_exists(), Ok(false))
+    }
+
     pub(crate) fn spool_stretch(
         &self,
         dir: &Path,
@@ -433,7 +469,7 @@ impl DerivedCache {
         let frames = plan.output_frames(source.frames(), key.target_rate);
         let continuous = source.is_resident() && frames.saturating_mul(8) <= self.memory_cap;
         if !continuous {
-            key.algo_version |= 1 << 31;
+            key.algo_version |= BLOCK_BAKE;
         }
         let gate = self.bake_gates.for_key(&key);
         let _bake = cancellation.lock(&gate)?;
@@ -610,6 +646,11 @@ impl DerivedCache {
                 inner.bytes = inner.bytes.saturating_sub(dropped.len() * 4);
                 inner.stats.evictions += 1;
             }
+        }
+        #[cfg(feature = "plugin-host")]
+        {
+            let slack = self.memory_cap.saturating_sub(inner.bytes);
+            inner.tape.trim(slack);
         }
         Ok(())
     }
@@ -791,6 +832,10 @@ impl DerivedCache {
         inner.entries.clear();
         inner.lru.clear();
         inner.bytes = 0;
+        #[cfg(feature = "plugin-host")]
+        {
+            inner.tape = tape::History::default();
+        }
         inner.stats = DerivedStats::default();
         drop(inner);
         if let Some(dir) = &self.dir

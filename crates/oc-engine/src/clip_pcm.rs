@@ -1234,8 +1234,37 @@ impl ClipPcm {
         }
         Ok(())
     }
+}
 
-    pub(crate) fn visit_placement(
+impl PlacementSource for ClipPcm {
+    fn frames(&self) -> usize {
+        ClipPcm::frames(self)
+    }
+
+    fn visit(
+        &self,
+        source: usize,
+        frames: usize,
+        visit: impl FnMut(usize, &[f32]),
+    ) -> Result<(), String> {
+        ClipPcm::visit(self, source, frames, visit)
+    }
+}
+
+/// Interleaved, processed stereo in ascending source order. A source may
+/// provide multiple blocks. Their offsets are relative to the requested span.
+/// Placement reversal, channel delay and loops use the same addressing for
+/// baked PCM and independently read windows.
+pub(crate) trait PlacementSource {
+    fn frames(&self) -> usize;
+    fn visit(
+        &self,
+        source: usize,
+        frames: usize,
+        visit: impl FnMut(usize, &[f32]),
+    ) -> Result<(), String>;
+
+    fn visit_placement(
         &self,
         placement: PcmPlacement,
         range: std::ops::Range<usize>,

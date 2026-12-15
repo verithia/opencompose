@@ -67,30 +67,49 @@ impl MediaKey {
 
 /// Resolve a media file to its cache key; fails when the file is missing.
 pub fn media_key(path: &Path) -> Result<MediaKey, String> {
-    let absolute = fs::canonicalize(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("file not found: {}", path.display())
-        } else {
-            format!("cannot stat {}: {error}", path.display())
-        }
-    })?;
-    let metadata = fs::metadata(&absolute)
-        .map_err(|error| format!("cannot stat {}: {error}", absolute.display()))?;
+    source_version(path).map(|(key, _)| key)
+}
+
+#[cfg(any(feature = "plugin-host", test))]
+mod validation;
+mod variants;
+use variants::Variants;
+
+fn source_version(path: &Path) -> Result<(MediaKey, fs::Metadata), String> {
+    let absolute = fs::canonicalize(path).map_err(|e| audio_clip::source_io("stat", path, e))?;
+    let metadata =
+        fs::metadata(&absolute).map_err(|e| audio_clip::source_io("stat", &absolute, e))?;
     let modified = metadata
         .modified()
-        .map_err(|error| format!("cannot read mtime of {}: {error}", absolute.display()))?;
+        .map_err(|e| audio_clip::source_io("read mtime of", &absolute, e))?;
     let since_epoch = modified
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
-    Ok(MediaKey {
-        path: absolute,
-        mtime: (since_epoch.as_secs(), since_epoch.subsec_nanos()),
-        size: metadata.len(),
-    })
+    Ok((
+        MediaKey {
+            path: absolute,
+            mtime: (since_epoch.as_secs(), since_epoch.subsec_nanos()),
+            size: metadata.len(),
+        },
+        metadata,
+    ))
 }
 
-mod variants;
-use variants::Variants;
+fn source_window(
+    native_rate: u32,
+    native_frames: usize,
+    slice: Option<oc_dsl::ast::AudioSourceSlice>,
+    rate: u32,
+) -> Result<(Option<crate::clip_pcm::SourceWindow>, usize), ClipPreparationError> {
+    let window = slice
+        .map(|s| crate::clip_pcm::SourceWindow::resolve(s, native_rate, native_frames))
+        .transpose()?;
+    let frames = window.map_or(native_frames, |w| w.frames());
+    Ok((
+        window,
+        crate::resample::converted_frames(frames, native_rate, rate),
+    ))
+}
 
 /// Native source inspected during budget preflight. Keep this handle only
 /// until the current clip has been planned or its playback PCM pinned.
@@ -103,6 +122,21 @@ pub(crate) struct PlaybackSource {
 }
 
 impl PlaybackSource {
+    /// Immutable cropped, oriented media before project-rate conversion.
+    pub(crate) fn native_view(&self) -> (ClipPcm, u32) {
+        let pcm = match self.window {
+            Some(window) => ClipPcm::Selected(Arc::new(self.entry.pcm.clone()), window),
+            None => self.entry.pcm.clone(),
+        };
+        (pcm, self.entry.sample_rate)
+    }
+
+    /// Match a specific decoded version without keeping its PCM or spool alive.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn weak_owner(&self) -> std::sync::Weak<MediaEntry> {
+        Arc::downgrade(&self.entry)
+    }
+
     pub(crate) fn key(&self) -> &MediaKey {
         &self.entry.key
     }
@@ -233,6 +267,8 @@ pub struct CacheStats {
 
 #[derive(Default)]
 struct Inner {
+    #[cfg(any(feature = "plugin-host", test))]
+    validated: HashMap<MediaKey, validation::Checked>,
     entries: HashMap<MediaKey, Arc<MediaEntry>>,
     lru: VecDeque<MediaKey>,
     stats: CacheStats,
@@ -442,11 +478,7 @@ impl MediaCache {
             return Err("resample rates must be positive".into());
         }
         let entry = self.decode_at_generation(path, self.generation.current(), cancellation)?;
-        let window = slice
-            .map(|s| crate::clip_pcm::SourceWindow::resolve(s, entry.sample_rate, entry.frames()))
-            .transpose()?;
-        let native_frames = window.map_or_else(|| entry.frames(), |w| w.frames());
-        let frames = crate::resample::converted_frames(native_frames, entry.sample_rate, rate);
+        let (window, frames) = source_window(entry.sample_rate, entry.frames(), slice, rate)?;
         let resident = if rate == entry.sample_rate {
             entry.pcm.is_resident()
         } else {
@@ -468,6 +500,7 @@ impl MediaCache {
         quality: ResampleQuality,
         cancellation: ClipCancellation<'_>,
     ) -> Result<(MediaKey, ClipPcm), ClipPreparationError> {
+        let (pcm, _) = source.native_view();
         let PlaybackSource {
             entry,
             window,
@@ -475,10 +508,6 @@ impl MediaCache {
             frames,
             resident,
         } = source;
-        let pcm = match window {
-            Some(window) => ClipPcm::Selected(Arc::new(entry.pcm.clone()), window),
-            None => entry.pcm.clone(),
-        };
         if rate == entry.sample_rate {
             return Ok((entry.key.clone(), pcm));
         }
@@ -551,6 +580,8 @@ impl MediaCache {
     pub fn clear(&self) {
         let _commit = self.generation.advance();
         let mut inner = self.lock_inner();
+        #[cfg(any(feature = "plugin-host", test))]
+        inner.validated.clear();
         inner.entries.clear();
         inner.lru.clear();
         inner.stats = CacheStats::default();
@@ -581,6 +612,8 @@ impl MediaCache {
 
     fn insert(&self, key: MediaKey, entry: Arc<MediaEntry>) {
         let mut inner = self.lock_inner();
+        #[cfg(any(feature = "plugin-host", test))]
+        inner.validated.remove(&key);
         inner.entries.insert(key.clone(), entry);
         if let Some(index) = inner.lru.iter().position(|candidate| *candidate == key) {
             inner.lru.remove(index);
@@ -605,6 +638,8 @@ impl MediaCache {
                 break;
             };
             if let Some(dropped) = inner.entries.remove(&oldest) {
+                #[cfg(any(feature = "plugin-host", test))]
+                inner.validated.remove(&oldest);
                 resident = resident.saturating_sub(dropped.memory_bytes());
                 spooled = spooled.saturating_sub(dropped.spooled_bytes());
                 inner.stats.evictions += 1;
