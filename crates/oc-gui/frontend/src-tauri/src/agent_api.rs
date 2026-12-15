@@ -7479,8 +7479,10 @@ providers:
         let dir = temp_dir("notes-grid-args");
         let path = dir.join("pulse.wav");
         write_sine_wav(&path, &[(220.0, 0.2, 0.5)], 1.0);
+        std::fs::write(crate::render_grid::sidecar_path(&path), "malformed").unwrap();
         let value = analyze_notes_tool(&json!({
             "path": path.to_string_lossy(),
+            "project": dir.join("missing.ocp"),
             "tempo": 90,
             "time_signature": "3/4",
         }))

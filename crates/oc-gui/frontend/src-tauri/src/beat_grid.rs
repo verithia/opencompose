@@ -26,33 +26,35 @@ pub(crate) fn resolve(
     signature_arg: Option<String>,
     project_arg: Option<String>,
 ) -> Result<Resolved, String> {
-    let inferred = match crate::render_grid::read(std::path::Path::new(path)) {
-        Some(render) => Some((render, GridOrigin::Render)),
-        None => match project_arg {
-            Some(project_path) => {
-                let source = std::fs::read_to_string(&project_path)
-                    .map_err(|error| format!("could not read project '{project_path}': {error}"))?;
-                let project = oc_dsl::parse(&source).map_err(|error| {
-                    format!("could not parse project '{project_path}': {error}")
-                })?;
-                Some((
-                    crate::render_grid::RenderGrid::from_project(&project),
-                    GridOrigin::Project(project_path),
-                ))
-            }
-            None => None,
-        },
+    // An explicit grid is independent of any sidecar or project on disk.
+    let inferred = if tempo_arg.is_some() && signature_arg.is_some() {
+        None
+    } else if let Some(render) = crate::render_grid::read(std::path::Path::new(path)) {
+        Some((render, GridOrigin::Render))
+    } else if let Some(project_path) = project_arg {
+        let limits = oc_dsl::source_map::SourceLimits::default().document;
+        let limit = limits.max_encoded_bytes.min(limits.max_decoded_bytes);
+        let bytes = oc_audio::bounded_file::read_regular_file(std::path::Path::new(&project_path), limit)
+            .map_err(|error| match error {
+                oc_audio::bounded_file::ReadError::Io(_, message) => format!("could not read project '{project_path}': {message}"),
+                oc_audio::bounded_file::ReadError::Invalid(_) => format!("could not read project '{project_path}': expected a stable regular file of at most {limit} bytes"),
+            })?;
+        let source = std::str::from_utf8(&bytes)
+            .map_err(|error| format!("could not read project '{project_path}': {error}"))?;
+        let project = oc_dsl::parse(source)
+            .map_err(|error| format!("could not parse project '{project_path}': {error}"))?;
+        Some((
+            crate::render_grid::RenderGrid::from_project(&project),
+            GridOrigin::Project(project_path),
+        ))
+    } else {
+        None
     };
-    let inferred_tempo = inferred.as_ref().map(|(render, _)| render.tempo_bpm);
-    let inferred_signature = inferred
-        .as_ref()
-        .map(|(render, _)| parse_time_signature(&render.time_signature))
-        .transpose()?;
     let default = oc_engine::note_analysis::BeatGrid::default();
     let (tempo, tempo_origin) = match tempo_arg {
         Some(tempo) => (tempo, GridOrigin::Argument),
-        None => match inferred_tempo {
-            Some(tempo) => (tempo, inferred_origin(&inferred)),
+        None => match &inferred {
+            Some((render, origin)) => (render.tempo_bpm, origin.clone()),
             None => (default.tempo_bpm, GridOrigin::Default),
         },
     };
@@ -61,8 +63,11 @@ pub(crate) fn resolve(
             let (numerator, denominator) = parse_time_signature(&text)?;
             (numerator, denominator, GridOrigin::Argument)
         }
-        None => match inferred_signature {
-            Some((numerator, denominator)) => (numerator, denominator, inferred_origin(&inferred)),
+        None => match &inferred {
+            Some((render, origin)) => {
+                let (numerator, denominator) = parse_time_signature(&render.time_signature)?;
+                (numerator, denominator, origin.clone())
+            }
             None => (default.numerator, default.denominator, GridOrigin::Default),
         },
     };
@@ -138,13 +143,6 @@ pub(crate) fn resolve(
     Ok(Resolved { grid, warnings })
 }
 
-fn inferred_origin(inferred: &Option<(crate::render_grid::RenderGrid, GridOrigin)>) -> GridOrigin {
-    inferred
-        .as_ref()
-        .map(|(_, origin)| origin.clone())
-        .unwrap_or(GridOrigin::Default)
-}
-
 fn grid_assumption(field: &str, value: &str, origin: &GridOrigin) -> String {
     let argument = field.replace(' ', "_");
     match origin {
@@ -177,4 +175,48 @@ fn parse_time_signature(text: &str) -> Result<(u8, u8), String> {
         .parse::<u8>()
         .map_err(|_| format!("time_signature denominator must be a number, got '{text}'"))?;
     Ok((numerator, denominator))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_grid::{self, RenderGrid};
+
+    #[test]
+    fn only_missing_grid_fields_use_their_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("range.wav");
+        let path = wav.to_str().unwrap();
+        let missing = Some(
+            dir.path()
+                .join("missing.ocp")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut grid = RenderGrid {
+            tempo_bpm: 96.0,
+            time_signature: "invalid".into(),
+            tempo_changes: 0,
+            meter_changes: 0,
+        };
+        render_grid::write(&wav, &grid);
+        let result = resolve(path, None, Some("3/4".into()), missing.clone()).unwrap();
+        assert_eq!(result.grid.tempo_bpm, 96.0);
+        assert_eq!(result.grid.time_signature(), "3/4");
+        assert_eq!(result.warnings.len(), 1);
+        grid.time_signature = "6/8".into();
+        render_grid::write(&wav, &grid);
+        let result = resolve(path, Some(120.0), None, missing.clone()).unwrap();
+        assert_eq!(result.grid.tempo_bpm, 120.0);
+        assert_eq!(result.grid.time_signature(), "6/8");
+        assert_eq!(result.warnings.len(), 1);
+        let mut bytes = serde_json::to_vec(&grid).unwrap();
+        bytes.resize(render_grid::MAX_GRID_BYTES, b' ');
+        std::fs::write(render_grid::sidecar_path(&wav), &bytes).unwrap();
+        assert_eq!(render_grid::read(&wav), Some(grid));
+        bytes.push(b' ');
+        std::fs::write(render_grid::sidecar_path(&wav), bytes).unwrap();
+        assert!(render_grid::read(&wav).is_none());
+        assert!(resolve(path, Some(120.0), None, missing).is_err());
+    }
 }

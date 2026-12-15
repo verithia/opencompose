@@ -603,7 +603,10 @@ and averages all channels. A window entirely past the end returns no notes.
 Invalid samples outside a selected passage do not affect it. Omit both bounds
 to analyze the whole file. `min_confidence` drops weak detector
 readings; `max_notes` caps the result earliest-first. A `project` path supplies
-tempo and meter when the WAV did not come from a render.
+missing grid fields when there is no usable render sidecar. Set both
+`tempo` and `time_signature` to skip reading either fallback. An unreadable
+sidecar or one larger than 4 KiB is ignored. If a missing field requires
+the supplied project, an unreadable project returns an error.
 
 Each note carries:
 

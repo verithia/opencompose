@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+// The writer emits four scalars. Leave room for whitespace and future fields.
+pub(super) const MAX_GRID_BYTES: usize = 4096;
 const SUFFIX: &str = ".grid.json";
 
 /// What one render assumed. `tempo_changes`/`meter_changes` are counts, not
@@ -57,6 +59,7 @@ pub(crate) fn write(wav: &Path, grid: &RenderGrid) {
 }
 
 pub(crate) fn read(wav: &Path) -> Option<RenderGrid> {
-    let text = std::fs::read_to_string(sidecar_path(wav)).ok()?;
-    serde_json::from_str(&text).ok()
+    let bytes =
+        oc_audio::bounded_file::read_regular_file(&sidecar_path(wav), MAX_GRID_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
