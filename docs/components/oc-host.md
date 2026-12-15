@@ -31,6 +31,11 @@ receipt supplies its class list while the executable retains its recorded file
 identity and change stamp. Another class sharing the alias makes the state
 ambiguous.
 
+Translated scans also record the worker executable's identity and revision.
+Replacing or removing that worker invalidates its matching scan results and
+quarantine receipts. An older translated VST3 receipt without the worker stamp
+keeps a crash or timeout quarantine, while other outcomes require a new scan.
+
 For each processing block, the native CLAP, VST3, VST2 and AudioUnit adapters
 read tempo, quarter-note position, bar and meter from one musical clock
 snapshot. Translated VST2 and VST3 workers carry those coordinates through
