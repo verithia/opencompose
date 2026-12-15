@@ -54,7 +54,10 @@ The fallback SoundFont renderer keeps its source buffers. If the sources and
 returned mix fit but whole-song graph scratch would exceed the limit, it runs
 the same prepared graph in blocks of up to 8,192 frames. The absolute project
 clock advances with each block, delay state carries across blocks and offline
-effects process silence. Bus routing scratch is charged once per destination
+effects process silence. Track effects write back into source storage before
+the mixer measures the post-insert width and routes the blocks. Projects
+with external inserts or control followers require a whole-span mix on
+this path. Bus routing scratch is charged once per destination
 that receives another bus, including when multiple sends converge there.
 
 For a full mix with compatible source devices and mixer routing, an oversized

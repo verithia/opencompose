@@ -497,6 +497,20 @@ impl AudioGraph {
             .chain(self.master_chain.sidechain_sources())
             .collect();
         budget.stereo(frames, sidechains.len())?;
+        // Published taps are shared. Each keyed insert still reserves a
+        // private alignment buffer capped by its own processing quantum.
+        for chain in self
+            .track_chains
+            .iter()
+            .chain(self.bus_chains.values().map(|bus| &bus.chain))
+            .chain(std::iter::once(&self.master_chain))
+        {
+            for effect in &chain.effects {
+                if effect.sidechain_source().is_some() {
+                    budget.stereo(EffectChain::preparation_frames(effect.as_ref(), frames), 1)?;
+                }
+            }
+        }
         // Each control has a runtime reader and a prepared graph signal.
         budget.stereo(frames, self.control_runtimes.len())?;
         if let Some(capture) = capture {
@@ -653,7 +667,7 @@ impl AudioGraph {
         &mut self,
         block: PreparedGraphBlock<'_>,
     ) -> Result<(), PreparationError> {
-        self.process_prepared_on(block, None, true)
+        self.process_prepared_on(block, None)
     }
 
     /// Process like [`Self::process_prepared`], running independent track and
@@ -663,23 +677,13 @@ impl AudioGraph {
         block: PreparedGraphBlock<'_>,
         workers: &mut crate::block_workers::BlockWorkers,
     ) -> Result<(), PreparationError> {
-        self.process_prepared_on(block, Some(workers), true)
-    }
-
-    /// Keep offline tail and detector processing active even during silence.
-    #[cfg(feature = "plugin-host")]
-    pub(crate) fn process_offline_block(
-        &mut self,
-        block: PreparedGraphBlock<'_>,
-    ) -> Result<(), PreparationError> {
-        self.process_prepared_on(block, None, false)
+        self.process_prepared_on(block, Some(workers))
     }
 
     fn process_prepared_on(
         &mut self,
         block: PreparedGraphBlock<'_>,
         mut workers: Option<&mut crate::block_workers::BlockWorkers>,
-        streaming: bool,
     ) -> Result<(), PreparationError> {
         let PreparedGraphBlock {
             tracks,
@@ -716,7 +720,7 @@ impl AudioGraph {
             macros.latch();
         }
         let mut prepared = self.prepared.take().unwrap();
-        self.set_streaming_idle_gate(streaming);
+        self.set_streaming_idle_gate(true);
         match workers.as_deref_mut() {
             Some(workers) if workers.parallelism() > 1 => {
                 self.process_track_effects_parallel(tracks, transport, &mut prepared, workers);

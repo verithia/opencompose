@@ -380,17 +380,57 @@ fn bus_scratch_counts_shared_destinations_once_and_skips_master_returns() {
 
 #[test]
 fn offline_prepared_blocks_match_the_whole_graph_across_a_short_final_block() {
-    let project = builtin_project(220);
+    use oc_dsl::ast::{Effect, EffectType, ParamValue};
+    let mut project = builtin_project(220);
+    project.tracks[0].effects.push(Effect {
+        label: None,
+        effect_type: EffectType::StereoWidth,
+        params: vec![("amount".into(), ParamValue::Percentage(0.0))],
+        bypass: false,
+        sidechain_source: None,
+    });
     let graph =
         || super::AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
     let size = crate::render_memory::BLOCK_FRAMES;
     let frames = size * 2 + 17;
     let transport = crate::render_cache::project_transport(&project, 0, 8000);
-    let sources = vec![(0..frames * 2).map(|i| (i % 19) as f32 / 32.0).collect()];
+    let mut sources = vec![(0..frames * 2).map(|i| (i % 19) as f32 / 32.0).collect()];
     let expected = graph().mix_with_transport(&mut sources.clone(), Some(transport.clone()));
     let mut prepared = graph();
     prepared.prepare(size).unwrap();
     let actual =
-        super::mix_offline_blocks(&mut prepared, &sources, frames * 2, &transport).unwrap();
+        super::mix_offline_blocks(&mut prepared, &mut sources, frames * 2, Some(&transport))
+            .unwrap();
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn two_compressors_share_one_published_key_but_need_two_alignment_buffers() {
+    use crate::render_memory::PcmBudget;
+    use oc_dsl::ast::{Effect, EffectType};
+    let mut project = builtin_project(220);
+    let mut keyed = project.tracks[0].clone();
+    keyed.name = "keyed".into();
+    keyed.effects = vec![
+        Effect {
+            label: None,
+            effect_type: EffectType::Compression,
+            params: vec![],
+            bypass: false,
+            sidechain_source: Some(project.tracks[0].name.clone())
+        };
+        2
+    ];
+    project.tracks.push(keyed);
+    let graph =
+        super::AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+    // A stereo frame for the master, one tap, and two insert buffers.
+    assert!(
+        graph
+            .admit_offline_pcm(&mut PcmBudget::with_limit(31), 1, None)
+            .is_err()
+    );
+    graph
+        .admit_offline_pcm(&mut PcmBudget::with_limit(32), 1, None)
+        .unwrap();
 }

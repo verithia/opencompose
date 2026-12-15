@@ -3,13 +3,12 @@
 use super::*;
 use crate::clip_pcm::{ClipPcm, PcmBuilder, ScratchDisk};
 use crate::render_cancel::{self, RenderStage};
-use crate::render_memory::PcmBudget;
+use crate::render_memory::{BLOCK_FRAMES, PcmBudget};
 use crate::render_parallel::RenderWorkerOptions;
 use oc_dsl::ast::{Effect, EffectType};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use crate::render_memory::BLOCK_FRAMES;
 const SPOOL_WRITE_FRAMES: usize = 1 << 17;
 const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 

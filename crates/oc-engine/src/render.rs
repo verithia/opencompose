@@ -739,12 +739,18 @@ fn render_to_buffer_per_track_raw(
     // mix_with_transport returns its own master and retains graph scratch.
     memory.stereo(render_frames, 1)?;
     let mut whole_span = memory;
-    let blocked = graph
-        .admit_offline_pcm(&mut whole_span, render_frames, None)
-        .is_err();
+    let full = graph.admit_offline_pcm(&mut whole_span, render_frames, None);
+    let blocked = full.is_err();
     if blocked {
+        // A two-pass mix cannot rewind a live control follower or assume
+        // an external insert supports a different processing quantum.
+        if !project.properties.control_sources.is_empty()
+            || crate::graph::hosted_effect_count(project) != 0
+        {
+            full?;
+        }
         let block = render_frames.min(crate::render_memory::BLOCK_FRAMES);
-        memory.stereo(block, project.tracks.len())?;
+        memory.stereo(block, project.tracks.len() + 1)?;
         graph.admit_offline_pcm(&mut memory, block, None)?;
         graph.prepare(block).map_err(|error| error.to_string())?;
     }
@@ -818,21 +824,24 @@ fn render_to_buffer_per_track_raw(
             )?);
         }
         let mut buffer = renderer.try_render_events(&track_events, total_duration_seconds)?;
+        buffer
+            .try_reserve_exact(render_samples.saturating_sub(buffer.len()))
+            .map_err(|_| "Cannot reserve the padded SoundFont output")?;
         buffer.resize(render_samples, 0.0);
         track_buffers.push(buffer);
     }
     crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    let transport = (!project.properties.tempo_map.is_empty()
+        || !project.properties.time_sig_map.is_empty())
+    .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
     let mix_result = if blocked {
         mix_offline_blocks(
             &mut graph,
-            &track_buffers,
+            &mut track_buffers,
             render_samples,
-            &crate::render_cache::project_transport(project, 0, sample_rate),
+            transport.as_ref(),
         )
     } else {
-        let transport = (!project.properties.tempo_map.is_empty()
-            || !project.properties.time_sig_map.is_empty())
-        .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
         Ok(graph.mix_with_transport(&mut track_buffers, transport))
     };
     // This legacy source path still owns its native graph inserts. Stop their
@@ -854,32 +863,54 @@ fn render_to_buffer_per_track_raw(
 
 fn mix_offline_blocks(
     graph: &mut AudioGraph,
-    sources: &[Vec<f32>],
+    sources: &mut [Vec<f32>],
     samples: usize,
-    transport: &oc_audio::PluginTransport,
+    transport: Option<&oc_audio::PluginTransport>,
 ) -> Result<Vec<f32>, String> {
     let block = crate::render_memory::BLOCK_FRAMES * 2;
     let mut tracks: Vec<_> = sources
         .iter()
         .map(|_| Vec::with_capacity(block.min(samples)))
         .collect();
-    let mut output = vec![0.0; samples];
     let aux = HashMap::new();
-    graph.detect_track_widths(sources);
-    for (index, chunk) in output.chunks_mut(block).enumerate() {
-        let start = index * block;
+    let mut output = Vec::with_capacity(samples);
+    graph.set_streaming_idle_gate(false);
+    // Use the source storage for post-insert PCM. A later stereo passage
+    // determines the pan law even for the first otherwise mono block.
+    let read = |tracks: &mut [Vec<f32>], sources: &[Vec<f32>], start: usize| {
+        let end = (start + block).min(samples);
         for (input, source) in tracks.iter_mut().zip(sources) {
             input.clear();
-            input.extend_from_slice(&source[start..start + chunk.len()]);
+            input.extend_from_slice(&source[start..end]);
         }
-        graph
-            .process_offline_block(crate::graph::PreparedGraphBlock {
-                tracks: &mut tracks,
-                transport: Some(&transport.at_sample((start / 2) as u64)),
-                aux: &aux,
-                output: chunk,
-            })
-            .map_err(|error| error.to_string())?;
+        (
+            end,
+            transport.map(|base| base.at_sample((start / 2) as u64)),
+        )
+    };
+    if graph
+        .track_chains
+        .iter()
+        .any(|chain| !chain.effects.is_empty())
+    {
+        for start in (0..samples).step_by(block) {
+            let (end, clock) = read(&mut tracks, sources, start);
+            graph.process_track_effects(&mut tracks, clock);
+            crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
+            for (samples, source) in tracks.iter().zip(sources.iter_mut()) {
+                source[start..end].copy_from_slice(samples);
+            }
+        }
+    }
+    graph.detect_track_widths(sources);
+    for start in (0..samples).step_by(block) {
+        let (end, clock) = read(&mut tracks, sources, start);
+        let mixed = graph.mix_processed_in_pool(&mut tracks, clock, None, &aux, 1, None);
+        crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
+        if mixed.len() != end - start {
+            return Err("The offline graph did not render a complete block".into());
+        }
+        output.extend_from_slice(&mixed);
     }
     Ok(output)
 }

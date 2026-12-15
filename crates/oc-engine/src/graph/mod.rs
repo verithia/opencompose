@@ -849,13 +849,17 @@ impl EffectChain {
         report
     }
 
+    fn preparation_frames(effect: &dyn AudioEffect, max_frames: usize) -> usize {
+        max_frames.min(effect.max_block_frames().max(1) as usize)
+    }
+
     /// Reserve each device's block scratch before the chain reaches playback.
     pub fn prepare_block(
         &mut self,
         max_frames: usize,
     ) -> Result<(), oc_audio::BlockPreparationError> {
         for effect in &mut self.effects {
-            let frames = max_frames.min(effect.max_block_frames().max(1) as usize);
+            let frames = Self::preparation_frames(effect.as_ref(), max_frames);
             effect.prepare_block(frames)?;
         }
         self.boundary.clear();
