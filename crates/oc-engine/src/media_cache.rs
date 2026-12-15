@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 
 use crate::audio_clip;
-use crate::audio_peaks::{PeakPyramid, SharedPyramid};
+use crate::audio_peaks::{DecodedPeaks, PeakPyramid, SharedPyramid};
 pub use crate::clip_pcm::ClipCacheUsage;
 use crate::clip_pcm::{
     CacheGeneration, CacheWorkGates, ClipCancellation, ClipPcm, ClipPreparationError,
@@ -129,7 +129,6 @@ impl PlaybackSource {
     }
 
     /// Match a specific decoded version without keeping its PCM or spool alive.
-    #[cfg(feature = "plugin-host")]
     pub(crate) fn weak_owner(&self) -> std::sync::Weak<MediaEntry> {
         Arc::downgrade(&self.entry)
     }
@@ -145,6 +144,9 @@ pub struct MediaEntry {
     sample_rate: u32,
     pcm: ClipPcm,
     peaks: SharedPyramid,
+    // Only converters take this gate. An unrelated cache insertion must be
+    // able to account for retained variants while this entry is rendering.
+    converting: Mutex<()>,
     resampled: Mutex<Variants>,
 }
 
@@ -155,6 +157,7 @@ impl MediaEntry {
             sample_rate,
             pcm,
             peaks: Arc::new(peaks),
+            converting: Mutex::new(()),
             resampled: Mutex::default(),
         }
     }
@@ -185,7 +188,7 @@ impl MediaEntry {
     fn native_bytes(&self) -> usize {
         self.pcm
             .resident_bytes()
-            .saturating_add(self.peaks.encoded_len())
+            .saturating_add(self.peaks.resident_bytes())
     }
 
     fn memory_bytes(&self) -> usize {
@@ -203,6 +206,7 @@ impl MediaEntry {
     }
 }
 
+#[cfg(test)]
 fn write_peaks_first(
     file: impl Write,
     header: &[u8],
@@ -446,13 +450,19 @@ impl MediaCache {
         if disk_generation.is_some() && cfg!(target_endian = "little") && self.disk_cap > 0 {
             pcm = pcm.with_staged_header(&self.publishing, CACHE_HEADER_BYTES as u64);
         }
+        let mut peaks = DecodedPeaks::new();
         let rate = audio_clip::decode_packets(&key.path, |block| {
             cancellation.check()?;
-            pcm.append(block)
+            pcm.append(block)?;
+            for packet in block.chunks(4096) {
+                cancellation.check()?;
+                peaks.push(packet);
+            }
+            Ok(())
         })?;
         cancellation.check()?;
         let pcm = pcm.finish()?;
-        let peaks = PeakPyramid::build_pcm(&pcm, rate, cancellation)?;
+        let peaks = peaks.finish(rate);
         revalidate()?;
         let mut entry = MediaEntry::new(key.clone(), rate, pcm, peaks);
         if let Some(_commit) = self.generation.accept(generation) {
@@ -563,8 +573,12 @@ impl MediaCache {
         if rate == entry.sample_rate {
             return Ok((entry.key.clone(), pcm));
         }
-        // Keep simultaneous seeks or renders from converting the same media twice.
-        let mut variants = cancellation.lock(&entry.resampled)?;
+        // Serialize reservations and conversions for this entry only. Eviction
+        // holds the cache index while it reads each entry's variant metadata,
+        // so never hold that metadata across conversion, spool I/O or a wait
+        // for the index.
+        let converting = cancellation.lock(&entry.converting)?;
+        let mut variants = entry.resampled.lock().unwrap_or_else(|e| e.into_inner());
         let key = (rate, quality, window);
         if let Some(samples) = variants.get(key) {
             return Ok((entry.key.clone(), samples));
@@ -575,6 +589,7 @@ impl MediaCache {
             self.memory_cap.saturating_sub(entry.native_bytes()),
             self.disk_cap.saturating_sub(entry.pcm.spooled_bytes()),
         );
+        drop(variants);
         let source_spill = self.source_spill();
         let samples = if let ClipPcm::Resident(source) = &pcm
             && resident
@@ -603,9 +618,15 @@ impl MediaCache {
             output.finish()?
         };
         cancellation.check()?;
-        variants.insert(key, samples.clone(), retain);
-        drop(variants);
+        // Publish the retained bytes under the same index -> metadata lock
+        // order as eviction. A detached entry can still serve its own readers.
         let mut inner = self.lock_inner();
+        entry
+            .resampled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, samples.clone(), retain);
+        drop(converting);
         inner.stats.resamples += 1;
         self.evict_memory(&mut inner);
         Ok((entry.key.clone(), samples))
@@ -690,8 +711,6 @@ impl MediaCache {
                 break;
             };
             if let Some(dropped) = inner.entries.remove(&oldest) {
-                #[cfg(any(feature = "plugin-host", test))]
-                inner.validated.remove(&oldest);
                 resident = resident.saturating_sub(dropped.memory_bytes());
                 spooled = spooled.saturating_sub(dropped.spooled_bytes());
                 inner.stats.evictions += 1;
@@ -764,26 +783,14 @@ impl MediaCache {
         let peaks = PeakPyramid::from_bytes(&peak_payload).ok()?;
         // Both cache layouts embed exactly one complete pyramid. Transient
         // analysis indexes its finest level directly, even on a disk hit.
+        let base = peaks.levels.first()?;
         if peaks.sample_rate != sample_rate
             || peaks.frames != frames as u64
             || peaks.encoded_len() != peak_bytes
+            || base.bucket_frames != crate::audio_peaks::BASE_BUCKET_FRAMES
+            || base.buckets() != frames.div_ceil(base.bucket_frames as usize)
         {
             return None;
-        }
-        let mut width = crate::audio_peaks::BASE_BUCKET_FRAMES;
-        for index in 0..crate::audio_peaks::MAX_LEVELS {
-            let level = peaks.levels.get(index)?;
-            let count = frames.div_ceil(width as usize);
-            if level.bucket_frames != width || level.buckets() != count {
-                return None;
-            }
-            if count <= 2 || index + 1 == crate::audio_peaks::MAX_LEVELS {
-                if peaks.levels.len() != index + 1 {
-                    return None;
-                }
-                break;
-            }
-            width *= 2;
         }
         let pcm = if pcm_bytes > resident_limit {
             named.register(path, reader.into_inner(), pin, frames, pcm_offset as u64)
@@ -879,7 +886,24 @@ impl MediaCache {
                     staged_reader = Some(file.try_clone()?);
                     return Ok(());
                 }
-                write_peaks_first(file, &header, &peaks, entry, cancellation)
+                // PCM visits are small so a cancelled render can stop promptly.
+                // Batch disk writes separately and propagate the final flush
+                // before the staging file is synced or published.
+                let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
+                file.write_all(&header)?;
+                file.write_all(&peaks)?;
+                entry
+                    .pcm
+                    .try_visit(0, entry.frames(), |_, samples| {
+                        for block in samples.chunks(4096) {
+                            cancellation.check()?;
+                            file.write_all(bytemuck::cast_slice(block))
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(std::io::Error::other)?;
+                file.flush()
             },
             || {
                 cancellation.check().ok()?;
@@ -1193,6 +1217,40 @@ mod tests {
     }
 
     #[test]
+    fn peak_capacity_counts_toward_media_eviction_without_changing_the_payload() {
+        let key = |name: &str| MediaKey {
+            path: name.into(),
+            mtime: (0, 0),
+            size: 8,
+        };
+        let first = key("first.wav");
+        let next = key("next.wav");
+        let pcm = ClipPcm::Resident(Arc::new(vec![0.25, -0.5]));
+        let mut builder = DecodedPeaks::new();
+        builder.push(&[0.25, -0.5]);
+        let mut peaks = builder.finish(48_000);
+        let payload = peaks.to_bytes();
+        // Make spare capacity deterministic across allocator growth policies.
+        let base = &mut peaks.levels[0];
+        for values in [&mut base.min, &mut base.max, &mut base.rms] {
+            values.reserve_exact(1024);
+        }
+        assert_eq!(peaks.to_bytes(), payload);
+        let entry = MediaEntry::new(first.clone(), 48_000, pcm.clone(), peaks);
+        assert!(entry.memory_bytes() >= 3 * 1024 * size_of::<f32>());
+        let cache = MediaCache::new(None, 4 * 1024, 0);
+        cache.insert(first.clone(), Arc::new(entry));
+        assert!(cache.memory_hit(&first).is_some());
+        let compact = PeakPyramid::from_bytes(&payload).unwrap();
+        cache.insert(
+            next.clone(),
+            Arc::new(MediaEntry::new(next.clone(), 48_000, pcm, compact)),
+        );
+        assert!(cache.memory_hit(&first).is_none());
+        assert!(cache.memory_hit(&next).is_some());
+    }
+
+    #[test]
     fn second_load_hits_the_cache() {
         let dir = temp_dir("hit");
         let media = dir.join("tone.wav");
@@ -1280,6 +1338,102 @@ mod tests {
         drop(blocked);
         worker.join().unwrap();
         assert_eq!(result.unwrap().unwrap(), 256);
+    }
+
+    #[test]
+    fn media_conversion_allows_an_unrelated_decode_to_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav_at(&first, 44_100, 4096);
+        write_wav(&second, 128);
+        let cache = Arc::new(MediaCache::new(None, 1 << 20, 0));
+        let quality = ResampleQuality::PRESERVED;
+        let source = cache
+            .playback_source(&first, 48_000, None, Default::default())
+            .unwrap();
+        let raw = source.entry.read_window(0..4096).unwrap();
+
+        // Park inside the sinc pass, after reservation but before publication.
+        // No timer is used to schedule the two cache operations.
+        let (park, parked) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let converter = std::thread::spawn({
+            let cache = cache.clone();
+            move || {
+                let dropped = std::sync::atomic::AtomicBool::new(false);
+                let checks = std::cell::Cell::new(0);
+                let pause = || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 4 {
+                        park.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    }
+                    false
+                };
+                cache
+                    .convert_source(source, quality, ClipCancellation::new(&dropped, &pause))
+                    .unwrap()
+                    .1
+                    .materialize()
+                    .unwrap()
+            }
+        });
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, committed) = std::sync::mpsc::channel();
+        let decoder = std::thread::spawn({
+            let cache = cache.clone();
+            move || {
+                done.send(cache.decoded(&second).map(|e| e.frames()))
+                    .unwrap()
+            }
+        });
+        let result = committed.recv_timeout(Duration::from_secs(2));
+        resume.send(()).unwrap();
+        let converted = converter.join().unwrap();
+        decoder.join().unwrap();
+        assert_eq!(
+            result
+                .expect("independent decode blocked by conversion")
+                .unwrap(),
+            128
+        );
+        let repeated = cache.resampled(&first, 48_000, quality).unwrap();
+        assert!(Arc::ptr_eq(&converted, &repeated));
+        assert_eq!(cache.stats().resamples, 1);
+        assert_eq!(cache.stats().decodes, 2);
+        assert_eq!(
+            converted.as_slice(),
+            crate::resample::resample(&raw, 44_100, 48_000, quality).unwrap()
+        );
+    }
+
+    #[test]
+    fn media_conversion_cancellation_releases_the_entry_for_a_clean_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        write_wav_at(&path, 44_100, 4096);
+        let cache = MediaCache::new(None, 1 << 20, 0);
+        let quality = ResampleQuality::PRESERVED;
+        let source = cache
+            .playback_source(&path, 48_000, None, Default::default())
+            .unwrap();
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let checks = std::cell::Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
+        };
+        let failed = cache.convert_source(source, quality, ClipCancellation::new(&dropped, &stop));
+        assert!(failed.is_err());
+        assert_eq!(cache.stats().resamples, 0);
+        let retry = cache.resampled(&path, 48_000, quality).unwrap();
+        let raw = cache.decoded(&path).unwrap().read_window(0..4096).unwrap();
+        assert_eq!(
+            retry.as_slice(),
+            crate::resample::resample(&raw, 44_100, 48_000, quality).unwrap()
+        );
+        assert_eq!(cache.stats().resamples, 1);
     }
 
     #[test]

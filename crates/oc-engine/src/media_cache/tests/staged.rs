@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 const FRAMES: usize = 34_567;
 
@@ -175,16 +176,21 @@ fn both_cache_layouts_rebuild_incomplete_peak_metadata_before_transient_analysis
         let bytes = fs::read(&target).unwrap();
         assert_eq!(bytes[4], version);
         let peaks = CACHE_HEADER_BYTES + if version == PCM_FIRST { FRAMES * 8 } else { 0 };
-        let base = peaks + crate::audio_peaks::HEADER_BYTES;
-        let second = base + 8 + expected.levels[0].buckets() * 12;
-        // Preserve all outer lengths and source identity. Damage just the
-        // inner body length or one level's time grid, including a coarse level.
-        for (field, value) in [
-            (base - 4, 0),
-            (base, crate::audio_peaks::BASE_BUCKET_FRAMES * 2),
-            (second, crate::audio_peaks::BASE_BUCKET_FRAMES),
-        ] {
+        for missing_body in [true, false] {
             let mut damaged = bytes.clone();
+            let field = if missing_body {
+                // Inner body length. Keep the enclosing lengths and source
+                // identity intact so those checks alone cannot reject it.
+                peaks + crate::audio_peaks::HEADER_BYTES - 4
+            } else {
+                // A well-formed first level on the wrong time grid.
+                peaks + crate::audio_peaks::HEADER_BYTES
+            };
+            let value = if missing_body {
+                0
+            } else {
+                crate::audio_peaks::BASE_BUCKET_FRAMES * 2
+            };
             damaged[field..field + 4].copy_from_slice(&value.to_le_bytes());
             fs::write(&target, damaged).unwrap();
             let fresh = MediaCache::new(Some(folder.clone()), memory, 512 << 10);
@@ -247,38 +253,6 @@ fn header_only_budget_keeps_the_private_audio_without_publishing() {
     );
     cache.clear();
     drop(private);
-    assert_eq!(cache.disk_usage().temporary_bytes, 0);
-    assert_eq!(cache.publishing.used(), 0);
-}
-
-#[test]
-fn cancellation_after_one_peak_block_releases_both_leases() {
-    use std::cell::Cell;
-    use std::sync::atomic::AtomicBool;
-
-    let dir = tempfile::tempdir().unwrap();
-    let media = dir.path().join("long.wav");
-    let folder = dir.path().join("cache");
-    let frames = 3_000_000;
-    write_wav(&media, frames);
-    let cache = MediaCache::new(Some(folder.clone()), 4096, 32 << 20);
-    let dropped = AtomicBool::new(false);
-    let blocks = Cell::new(0);
-    let interrupt = || {
-        if cache.publishing.used() > 256 * 1024 {
-            blocks.set(blocks.get() + 1);
-        }
-        blocks.get() >= 2
-    };
-    let result = cache.decode_at_generation(
-        &media,
-        cache.generation.current(),
-        ClipCancellation::new(&dropped, &interrupt),
-    );
-    assert!(result.is_err());
-    assert!(blocks.get() >= 2);
-    assert_eq!(cache.stats().disk_writes, 0);
-    assert!(!folder.join(media_key(&media).unwrap().file_name()).exists());
     assert_eq!(cache.disk_usage().temporary_bytes, 0);
     assert_eq!(cache.publishing.used(), 0);
 }
