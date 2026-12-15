@@ -276,8 +276,6 @@ impl Mixer<'_, '_, '_> {
                             (Receiver::Inserts(self.nodes.inserts[&owner]), slot, support)
                         }
                         DetectorReceiver::Clip {
-                            clip,
-                            instrument,
                             use_id,
                             port,
                             slot,
@@ -304,7 +302,12 @@ impl Mixer<'_, '_, '_> {
                                     Receiver::Inserts(index)
                                 }
                                 UseId::Placement { .. } if !scoped => continue,
-                                _ => Receiver::Dormant { clip, instrument },
+                                _ => Receiver::Dormant {
+                                    use_id,
+                                    port: port
+                                        .number
+                                        .ok_or_else(|| unsupported(PlaybackGap::OutputSelector))?,
+                                },
                             };
                             (receiver, slot, support)
                         }

@@ -356,8 +356,11 @@ fn dormant_detector_has_identity_without_a_live_receiver() {
     assert!(map.sources().is_empty());
     assert!(map.stages().contains(&Stage::Detector {
         receiver: Receiver::Dormant {
-            clip: doc.clips[0].id,
-            instrument: c.instruments[0].id
+            use_id: routing::UseId::Definition {
+                clip: doc.clips[0].id,
+                instrument: c.instruments[0].id,
+            },
+            port: 1,
         },
         slot: 0,
         input: 1,

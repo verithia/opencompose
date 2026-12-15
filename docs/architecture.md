@@ -59,6 +59,8 @@ formats can use numbered outputs where their renderer supports them. Named
 routes require the preparation path to verify the preset state and bus layout.
 Editing can defer a route or automation binding that depends on a native port
 name. Preparation checks the binding against the loaded layout before rendering.
+A detector send keeps its port identity even when its receiving clip has no
+active placement. Its tap can appear in a stem export without an audible return.
 Hosted parameter lanes require receiver identity and value-domain facts,
 including the value to restore when a lane ends.
 

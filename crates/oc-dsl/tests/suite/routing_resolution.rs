@@ -431,3 +431,49 @@ fn playback_projects_a_scoped_key_and_automation_to_independent_auxiliary_insert
             .is_err()
     );
 }
+
+#[test]
+fn native_output_preparation_includes_dormant_detector_receivers() {
+    use oc_dsl::authored::{lowering::ScorePurpose, validation::Severity};
+
+    for (chain, selected, destination) in [
+        ("2", "out2", "\"Snare\""),
+        ("2", "Snare", "out2"),
+        ("\"Snare\"", "out2", "out2"),
+    ] {
+        for placement in ["", "\n@track row\n  clip: c [0 - 1], mute"] {
+            let doc = parse(&format!(
+                r#"@preset p | source: vst3, plugin: "instrument"
+  effects:
+    out({chain}):
+      - duck | compression: ratio=2:1
+@clip c
+  - i | preset: p
+    C4 q
+  - i.{selected}
+@bus key | routes: [clip(c).i.out({destination}).fx1.sidechain1]{placement}"#,
+            ))
+            .unwrap();
+            assert!(doc.lower().is_err());
+            let probes = doc.native_output_probes().unwrap();
+            assert_eq!(probes.len(), 1);
+            assert_eq!(probes[0].0, doc.presets[0].id);
+
+            let mut caps = Capabilities::default();
+            for (id, _) in probes {
+                caps.native_outputs
+                    .insert(id, two_ports(vec![(1, None), (2, Some("Snare"))]));
+            }
+            assert!(
+                doc.validate_with(&caps)
+                    .iter()
+                    .all(|finding| { finding.severity() != Severity::Error })
+            );
+            let score = doc
+                .lower_with_capabilities(ScorePurpose::Playback, &caps)
+                .unwrap();
+            assert!(score.tracks.is_empty());
+            assert_eq!(score.buses[0].route_target_count(), 1);
+        }
+    }
+}

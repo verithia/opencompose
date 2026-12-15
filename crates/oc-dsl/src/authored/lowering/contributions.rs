@@ -120,10 +120,7 @@ pub enum MixOwner {
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Receiver {
     Inserts(usize),
-    Dormant {
-        clip: ClipId,
-        instrument: InstrumentId,
-    },
+    Dormant { use_id: routing::UseId, port: u32 },
 }
 
 /// Indexed by score bus. Split stages point straight to the input of

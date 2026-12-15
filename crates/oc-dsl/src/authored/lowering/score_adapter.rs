@@ -4,6 +4,26 @@ use super::*;
 use crate::{ast::ParamValue, controller::BendInterval};
 use contributions::{ExportScore, NoteOrigin, PassId, Performance, Source};
 
+fn detector_targets<'a>(mix: &'a OutputMix, targets: &mut BTreeMap<(&'a str, &'a str), bool>) {
+    if let AuthoredRoutes::Explicit(routes) = &mix.routes {
+        for route in routes {
+            if let RouteDestination::Sidechain {
+                owner:
+                    crate::address::SidechainOwner::Clip {
+                        clip,
+                        instrument,
+                        output,
+                    },
+                ..
+            } = &route.destination
+            {
+                *targets.entry((clip, instrument)).or_default() |=
+                    matches!(output, OutputSelector::Port(_));
+            }
+        }
+    }
+}
+
 impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
@@ -25,45 +45,6 @@ impl Project {
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
     pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
-        let mut scoped = BTreeSet::new();
-        let mut preset_targets = BTreeSet::new();
-        let mut named = |mix: &OutputMix| {
-            if let AuthoredRoutes::Explicit(routes) = &mix.routes {
-                for route in routes {
-                    if let RouteDestination::Sidechain {
-                        owner:
-                            crate::address::SidechainOwner::Clip {
-                                clip,
-                                instrument,
-                                output: OutputSelector::Port(_),
-                            },
-                        ..
-                    } = &route.destination
-                    {
-                        scoped.insert((clip.clone(), instrument.clone()));
-                    }
-                }
-            }
-        };
-        for bus in &self.buses {
-            named(&bus.mix);
-        }
-        for clip in self.definitions() {
-            match &clip.content {
-                ClipContent::Instrument(content) => {
-                    for part in &content.instruments {
-                        if let Some(mix) = &part.main_mix {
-                            named(mix);
-                        }
-                    }
-                    for output in &content.outputs {
-                        named(&output.mix);
-                    }
-                }
-                ClipContent::Sample(sample) => named(&sample.mix),
-                ClipContent::Automation(_) => {}
-            }
-        }
         let mut active = BTreeSet::new();
         for row in self.tracks.iter().filter(|row| !row.muted) {
             for placement in row.placements.iter().filter(|placement| !placement.muted) {
@@ -77,9 +58,30 @@ impl Project {
                 }
             }
         }
+        let mut detectors = BTreeMap::new();
+        let mut clip_targets = BTreeSet::new();
+        let mut preset_targets = BTreeSet::new();
+        for bus in &self.buses {
+            detector_targets(&bus.mix, &mut detectors);
+        }
         for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
-            let ClipContent::Automation(lane) = &clip.content else {
-                continue;
+            let lane = match &clip.content {
+                ClipContent::Instrument(content) => {
+                    for part in &content.instruments {
+                        if let Some(mix) = &part.main_mix {
+                            detector_targets(mix, &mut detectors);
+                        }
+                    }
+                    for output in &content.outputs {
+                        detector_targets(&output.mix, &mut detectors);
+                    }
+                    continue;
+                }
+                ClipContent::Sample(sample) => {
+                    detector_targets(&sample.mix, &mut detectors);
+                    continue;
+                }
+                ClipContent::Automation(lane) => lane,
             };
             if !matches!(lane.target.output_selector(), Some(OutputSelector::Port(_))) {
                 continue;
@@ -93,7 +95,7 @@ impl Project {
                     instrument: Some(instrument),
                     ..
                 } => {
-                    scoped.insert((clip.clone(), instrument.clone()));
+                    clip_targets.insert((clip.as_str(), instrument.as_str()));
                 }
                 Address::PresetOutputEffect { preset, .. } => {
                     preset_targets.insert(preset.as_str());
@@ -112,10 +114,11 @@ impl Project {
             work: limits.max_index_entries,
             payload: limits.document.max_decoded_bytes,
         };
-        for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
+        for clip in self.definitions() {
             let ClipContent::Instrument(content) = &clip.content else {
                 continue;
             };
+            let placed = active.contains(&clip.id);
             let configured: BTreeSet<_> = content
                 .outputs
                 .iter()
@@ -127,6 +130,13 @@ impl Project {
                 let Some(&def) = presets.get(part.preset.as_str()) else {
                     continue;
                 };
+                let target = (clip.name.as_str(), part.name.as_str());
+                let detector = detectors.get(&target);
+                // A live send keeps its receiver's port identity even if
+                // the receiver has no active placements.
+                if !placed && detector.is_none() {
+                    continue;
+                }
                 if matches!(
                     def.source,
                     PresetSource::Device {
@@ -134,8 +144,10 @@ impl Project {
                         ..
                     }
                 ) && (configured.contains(&part.id)
-                    || preset_targets.contains(def.name.as_str())
-                    || scoped.contains(&(clip.name.clone(), part.name.clone()))
+                    || detector == Some(&true)
+                    || (placed
+                        && (preset_targets.contains(def.name.as_str())
+                            || clip_targets.contains(&target)))
                     || def
                         .effects
                         .iter()

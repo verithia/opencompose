@@ -207,3 +207,52 @@ fn selective_stems_render_only_requested_taps_and_optional_manifest_analysis() {
     assert!(manifest["stems"][0]["rms_dbfs"].is_null());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
 }
+
+#[test]
+fn dormant_detector_stems_preserve_distinct_output_ports() {
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@preset target | source: vst3, plugin: "unused"
+  effects:
+    out(2):
+      - compression: ratio=2:1
+    out(3):
+      - compression: ratio=2:1
+@clip drum
+  - i | preset: target
+    C4 q
+  - i.out2
+  - i.out3
+@bus key | routes: [clip(drum).i.out(out2).fx1.sidechain1, clip(drum).i.out(out3).fx1.sidechain1]
+@track row
+  @clip source [0q - 1q]
+    - i | preset: tone, routes: [key]
+      C4 q
+"#,
+    )
+    .unwrap();
+    let (score, groups) = super::StemGroups::lower(&project, &Default::default()).unwrap();
+    let export = super::render_with_stem_groups(
+        &score,
+        Path::new("unused.sf2"),
+        &mut HashMap::new(),
+        super::RenderOptions::new(8000, Default::default()),
+        Default::default(),
+        Some(&groups),
+    )
+    .unwrap();
+    let key = export.stems.iter().find(|stem| stem.name == "key").unwrap();
+    assert!(key.samples.iter().any(|sample| sample.abs() > 0.01));
+    let taps: Vec<_> = key.output.as_deref().unwrap().split(',').collect();
+    assert_eq!(taps.len(), 2);
+    assert_ne!(taps[0], taps[1]);
+    for name in taps {
+        let detector = export.stems.iter().find(|stem| stem.name == name).unwrap();
+        assert_eq!(detector.samples, key.samples);
+        assert!(!detector.mix_sum_member);
+    }
+    assert!(export.mix.iter().all(|sample| *sample == 0.0));
+}
