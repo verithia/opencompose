@@ -167,6 +167,48 @@ pub fn file_transients(
     })
 }
 
+/// Accumulate the finest buckets in decoder order. Packet boundaries do
+/// not restart the waveform grid. Retain less than one stereo bucket.
+pub(crate) struct DecodedPeaks {
+    base: PeakLevel,
+    partial: Vec<f32>,
+    frames: usize,
+}
+
+impl DecodedPeaks {
+    pub(crate) fn new() -> Self {
+        Self {
+            base: PeakLevel::with_capacity(BASE_BUCKET_FRAMES, 0),
+            partial: Vec::new(),
+            frames: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, mut samples: &[f32]) {
+        const WIDTH: usize = BASE_BUCKET_FRAMES as usize * 2;
+        debug_assert!(samples.len().is_multiple_of(2));
+        self.frames += samples.len() / 2;
+        if !self.partial.is_empty() {
+            let take = samples.len().min(WIDTH - self.partial.len());
+            self.partial.extend_from_slice(&samples[..take]);
+            if self.partial.len() < WIDTH {
+                return;
+            }
+            self.base.extend_samples(&self.partial);
+            self.partial.clear();
+            samples = &samples[take..];
+        }
+        let (whole, tail) = samples.as_chunks::<WIDTH>();
+        self.base.extend_samples(whole.as_flattened());
+        self.partial.extend_from_slice(tail);
+    }
+
+    pub(crate) fn finish(mut self, rate: u32) -> PeakPyramid {
+        self.base.extend_samples(&self.partial);
+        PeakPyramid::from_base(self.base, rate, self.frames)
+    }
+}
+
 impl PeakPyramid {
     /// Build from interleaved stereo frames. Buckets span both channels.
     pub fn build(samples: &[f32], sample_rate: u32) -> Result<Self, String> {
@@ -182,26 +224,6 @@ impl PeakPyramid {
             sample_rate,
             frames,
         ))
-    }
-
-    pub(crate) fn build_pcm(
-        pcm: &crate::clip_pcm::ClipPcm,
-        sample_rate: u32,
-        cancellation: crate::clip_pcm::ClipCancellation<'_>,
-    ) -> Result<Self, String> {
-        let frames = pcm.frames();
-        let mut base = PeakLevel::with_capacity(BASE_BUCKET_FRAMES, frames);
-        // PCM visits use a 2048-frame scratch buffer, an exact multiple of the
-        // finest peak bucket. Only the final visit can end inside a bucket.
-        pcm.try_visit(0, frames, |offset, samples| {
-            debug_assert!(offset.is_multiple_of(BASE_BUCKET_FRAMES as usize));
-            for block in samples.chunks(4096) {
-                cancellation.check()?;
-                base.extend_samples(block);
-            }
-            Ok(())
-        })?;
-        Ok(Self::from_base(base, sample_rate, frames))
     }
 
     fn from_base(base: PeakLevel, sample_rate: u32, frames: usize) -> Self {
@@ -259,6 +281,19 @@ impl PeakPyramid {
                 })
                 .collect(),
         })
+    }
+
+    /// Count retained storage even when streamed decoder packets grow
+    /// the finest level past its final number of buckets.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        let samples: usize = self
+            .levels
+            .iter()
+            .map(|level| level.min.capacity() + level.max.capacity() + level.rms.capacity())
+            .sum();
+        size_of::<Self>()
+            + self.levels.capacity() * size_of::<PeakLevel>()
+            + samples * size_of::<f32>()
     }
 
     /// Bytes for one file: header plus every level's three arrays.
@@ -467,6 +502,29 @@ pub type SharedPyramid = Arc<PeakPyramid>;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn decoder_boundaries_do_not_change_the_peak_bytes() {
+        let values: Vec<f32> = (0..24_578)
+            .map(|i| ((i * 73 % 223) as f32 - 111.0) / 111.0)
+            .collect();
+        for length in [2, 510, 512, 514, 24_576, values.len()] {
+            let samples = &values[..length];
+            let reference = PeakPyramid::build(samples, 44_100).unwrap().to_bytes();
+            for frames in [1, 127, 256, 257, 1152, 2048, 8192] {
+                let mut peaks = DecodedPeaks::new();
+                for packet in samples.chunks(frames * 2) {
+                    peaks.push(packet);
+                    assert!(peaks.partial.len() < 2 * BASE_BUCKET_FRAMES as usize);
+                }
+                assert_eq!(
+                    peaks.finish(44_100).to_bytes(),
+                    reference,
+                    "{length} / {frames}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn source_transients_rank_stereo_attacks_and_bound_the_window() {
         let mut stereo = vec![0.0; 48_000 * 2];

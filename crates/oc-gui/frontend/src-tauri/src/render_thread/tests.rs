@@ -102,7 +102,8 @@ fn natural_playback_drains_effects_without_extending_the_timeline_or_preview() {
     let playback = streaming_playback(rtrb::RingBuffer::new(32).1);
     state.publish_ends(&playback);
     playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(state.total_frames, Ordering::Release);
     assert_eq!(
         playback.total_frames.load(Ordering::Acquire),
@@ -110,7 +111,8 @@ fn natural_playback_drains_effects_without_extending_the_timeline_or_preview() {
     );
     assert!(!playback.has_played_out());
     playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(state.playback_end(), Ordering::Release);
     assert!(playback.has_played_out());
 
@@ -845,10 +847,7 @@ fn progressive_clip_playback_reports_a_missing_file_at_its_range() {
         "{error}"
     );
     assert!(!handle.playback.active.load(Ordering::Acquire));
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        missing_start
-    );
+    assert_eq!(handle.playback.timeline_frames(), missing_start);
     // A repair before the first transport poll must not hide the interrupted run.
     handle.send(RenderCommand::ProjectChanged {
         project: Box::new(tone_project()),
@@ -942,7 +941,7 @@ fn streaming_seeks_past_a_busy_warp_and_resumes_the_requested_samples() {
             let started = Instant::now();
             loop {
                 crate::audio::streaming_audio_callback(output, &handle.playback);
-                let cursor = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+                let cursor = handle.playback.timeline_frames();
                 if cursor == frame + (output.len() / 2) as u64 {
                     return;
                 }
@@ -1001,15 +1000,12 @@ fn streaming_seeks_past_a_busy_warp_and_resumes_the_requested_samples() {
             "the destination must play before the held bake ends"
         );
 
-        let paused_at = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let paused_at = handle.playback.timeline_frames();
         handle.send(RenderCommand::Pause);
         let mut paused = [1.0; 256];
         crate::audio::streaming_audio_callback(&mut paused, &handle.playback);
         assert!(paused.iter().all(|sample| *sample == 0.0));
-        assert_eq!(
-            handle.playback.play_cursor_frames.load(Ordering::Acquire),
-            paused_at
-        );
+        assert_eq!(handle.playback.timeline_frames(), paused_at);
 
         let back = 913;
         handle.send(RenderCommand::Seek { frame: back });
@@ -1024,10 +1020,7 @@ fn streaming_seeks_past_a_busy_warp_and_resumes_the_requested_samples() {
             &replay[fade..],
             &expected[back as usize * 2 + fade..back as usize * 2 + replay.len()]
         );
-        assert_eq!(
-            handle.playback.play_cursor_frames.load(Ordering::Acquire),
-            back + 128
-        );
+        assert_eq!(handle.playback.timeline_frames(), back + 128);
         assert!(handle.load_error().is_none());
 
         drop(handle);
@@ -1091,7 +1084,7 @@ fn recorded_drum_warp_matches_offline_after_streaming_seeks() {
                 || ring_slots(&handle) >= output.len()
             {
                 crate::audio::streaming_audio_callback(&mut output, playback);
-                if playback.play_cursor_frames.load(Ordering::Acquire) == (frame + frames) as u64 {
+                if playback.timeline_frames() == (frame + frames) as u64 {
                     break;
                 }
             }
@@ -1120,15 +1113,12 @@ fn recorded_drum_warp_matches_offline_after_streaming_seeks() {
     pull(target + 128, 97, 0);
     pull(target + 225, 1024, 0);
 
-    let paused_at = playback.play_cursor_frames.load(Ordering::Acquire);
+    let paused_at = playback.timeline_frames();
     handle.send(RenderCommand::Pause);
     let mut paused = [1.0; 256];
     crate::audio::streaming_audio_callback(&mut paused, playback);
     assert_eq!(paused, [0.0; 256]);
-    assert_eq!(
-        playback.play_cursor_frames.load(Ordering::Acquire),
-        paused_at
-    );
+    assert_eq!(playback.timeline_frames(), paused_at);
 
     let back = 72_960 - 119;
     handle.send(RenderCommand::Seek { frame: back as u64 });
@@ -1717,6 +1707,136 @@ fn authored_sustain_survives_key_up_during_a_zero_budget_seek() {
     assert_eq!(at_target(true), expected);
 }
 
+/// Run the producer's seek loop with a zero wall-clock budget. The ordinary
+/// path abandons immediately; an exact-history plan must still replay.
+fn finish_seek_with_zero_budget(state: &mut RenderState) -> u64 {
+    let mut frames = 0;
+    while state.seek_target.is_some() {
+        if state.preroll_expired() {
+            state.abandon_preroll().unwrap();
+            continue;
+        }
+        frames += state.preroll_chunk();
+    }
+    frames
+}
+
+fn sustain_project(with_pedal: bool, beyond_target: bool) -> Project {
+    let pedal = if !with_pedal {
+        String::new()
+    } else if beyond_target {
+        "\n    @3 cc64 127".to_string()
+    } else {
+        "\n    @0 cc64 127".to_string()
+    };
+    oc_dsl::authored::parse(&format!(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 C4 w{pedal}
+@track t
+  clip: c [0 - 4]"#
+    ))
+    .unwrap()
+    .lower()
+    .unwrap()
+}
+
+fn two_lane_sustain_project(with_pedal: bool) -> Project {
+    let pedal = if with_pedal { "\n    @3 cc64 127" } else { "" };
+    oc_dsl::authored::parse(&format!(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip dense
+  - keys | preset: p
+    @0 C4 w
+@clip far
+  - keys | preset: p
+    @0 C3 h{pedal}
+@track lead
+  clip: dense [0 - 4]
+@track pad
+  clip: far [0 - 8]"#
+    ))
+    .unwrap()
+    .lower()
+    .unwrap()
+}
+
+#[test]
+fn a_pedal_after_the_target_keeps_the_ordinary_seek_budget_and_control_signal() {
+    let target = 10_000;
+    let seek = |project: Project| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(target).unwrap();
+        state.start_playing();
+        assert!(state.preroll_deadline.is_some());
+        assert_eq!(
+            finish_seek_with_zero_budget(&mut state),
+            0,
+            "a pedal beyond the target must not replay the gap"
+        );
+        assert_eq!(state.render_cursor, target);
+        state.render_chunk(512)
+    };
+    let control = seek(sustain_project(false, true));
+    let pedal = seek(sustain_project(true, true));
+    assert_eq!(pedal, control);
+}
+
+#[test]
+fn a_pedal_lifted_before_the_target_keeps_the_ordinary_seek_budget() {
+    use super::*;
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 cc64 127
+    @0 C4 q
+    @2 cc64 0
+@track t
+  clip: c [0 - 4]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let mut state = RenderState::new(8000);
+    state.preroll_budget = std::time::Duration::ZERO;
+    state.load_project(&project, PathBuf::new()).unwrap();
+    state.seek_to(12_000).unwrap();
+    state.start_playing();
+    assert!(state.preroll_deadline.is_some());
+    assert_eq!(finish_seek_with_zero_budget(&mut state), 0);
+    assert_eq!(state.render_cursor, 12_000);
+}
+
+#[test]
+fn a_pedal_on_another_lane_beyond_the_target_does_not_scope_this_seek() {
+    use super::*;
+    let target = 10_000;
+    let seek = |project: Project| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(target).unwrap();
+        state.start_playing();
+        assert!(state.preroll_deadline.is_some());
+        assert_eq!(finish_seek_with_zero_budget(&mut state), 0);
+        state.render_chunk(512)
+    };
+    assert_eq!(
+        seek(two_lane_sustain_project(true)),
+        seek(two_lane_sustain_project(false))
+    );
+}
+
 #[test]
 fn playing_during_a_paused_seek_limits_preroll() {
     let project = tone_project();
@@ -1734,7 +1854,7 @@ fn playing_during_a_paused_seek_limits_preroll() {
     assert!(deadline <= std::time::Instant::now() + super::SEEK_PREROLL_BUDGET);
     state.preroll_deadline = Some(std::time::Instant::now());
     assert!(state.preroll_expired());
-    state.abandon_preroll();
+    state.abandon_preroll().unwrap();
     assert_eq!(state.render_cursor, 8_000);
     assert_eq!(state.dsp_cursor, 8_000);
     assert!(state.seek_target.is_none());
@@ -2025,14 +2145,11 @@ fn pause_intent_silences_callback_even_if_queued_play_sets_active() {
         assert!(handle.playback.output_suspended.load(Ordering::Acquire));
         // A previously queued Play may finish after the newer pause intent.
         handle.playback.active.store(true, Ordering::Release);
-        let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let before = handle.playback.timeline_frames();
         let mut output = [1.0; 128];
         crate::audio::streaming_audio_callback(&mut output, &handle.playback);
         assert!(output.iter().all(|sample| *sample == 0.0));
-        assert_eq!(
-            handle.playback.play_cursor_frames.load(Ordering::Acquire),
-            before
-        );
+        assert_eq!(handle.playback.timeline_frames(), before);
     }
     handle.send(RenderCommand::Play {
         start_frame: 0,
@@ -2440,10 +2557,7 @@ fn measure_streamed_plugin_test_frames(
         std::thread::sleep(Duration::from_millis(1));
     }
     crate::audio::streaming_audio_callback(&mut audio, &handle.playback);
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        512
-    );
+    assert_eq!(handle.playback.timeline_frames(), 512);
     assert!(handle.load_error().is_none());
     (audio, load, start.elapsed())
 }
@@ -2539,7 +2653,7 @@ fn chain_change_patches_the_graph_without_reloading_sources() {
         .instrument_instantiations
         .load(Ordering::Acquire);
     let generation = handle.playback.seek_generation.load(Ordering::Acquire);
-    let cursor = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+    let cursor = handle.playback.timeline_frames();
     let total = handle.playback.total_frames.load(Ordering::Acquire);
     let voices = handle.playback.sounding_voices.load(Ordering::Acquire);
     assert_eq!(instruments, 1);
@@ -2570,7 +2684,7 @@ fn chain_change_patches_the_graph_without_reloading_sources() {
         "a chain edit must not invalidate the ring"
     );
     assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
+        handle.playback.timeline_frames(),
         cursor,
         "a chain edit must not move the playhead"
     );
@@ -2703,8 +2817,8 @@ fn delayed_seek_ack_skips_only_the_old_prefix_and_keeps_the_count_in() {
     write_ring_chunk(&playback, &mut producer, &[-0.75; 4]);
     invalidate_playback_buffer(&playback);
     playback.active.store(false, Ordering::Release);
-    playback.play_cursor_frames.store(40, Ordering::Release);
-    playback.count_in_remaining.store(4, Ordering::Release);
+    playback.progress().cursor.store(40, Ordering::Release);
+    playback.progress().remaining.store(4, Ordering::Release);
     write_ring_chunk(&playback, &mut producer, &[0.5; 8]);
     write_ring_chunk(&playback, &mut producer, &[0.75; 8]);
     playback.ready.store(true, Ordering::Release);
@@ -2720,7 +2834,7 @@ fn delayed_seek_ack_skips_only_the_old_prefix_and_keeps_the_count_in() {
     );
     streaming_audio_callback(&mut out, &playback);
     assert_eq!(out, [0.0; 8]);
-    assert_eq!(playback.count_in_remaining.load(Ordering::Acquire), 4);
+    assert_eq!(playback.progress().remaining.load(Ordering::Acquire), 4);
     playback.active.store(true, Ordering::Release);
     assert_eq!(
         crate::test_alloc::operations(|| streaming_audio_callback(&mut out, &playback)),
@@ -2965,7 +3079,7 @@ fn a_warm_opening_is_replaced_by_the_armed_count_in() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(pb.seek_generation.load(Ordering::Acquire) > generation);
-    assert_eq!(pb.count_in_remaining.load(Ordering::Acquire), frames);
+    assert_eq!(pb.progress().remaining.load(Ordering::Acquire), frames);
 }
 
 #[test]
@@ -2995,10 +3109,7 @@ fn playing_from_a_seeked_frame_reuses_the_warm_sources() {
         end_frame: None,
     });
     assert!(handle.wait_ready(std::time::Duration::from_secs(2)));
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        4000
-    );
+    assert_eq!(handle.playback.timeline_frames(), 4000);
     assert_eq!(handle.playback.project_loads.load(Ordering::Acquire), loads);
     assert_eq!(
         handle
@@ -3697,7 +3808,7 @@ fn native_first_block_is_bounded_and_matches_offline_without_soundfont() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     let generation = handle.playback.seek_generation.load(Ordering::Acquire);
-    let position = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+    let position = handle.playback.timeline_frames();
     handle.send(super::RenderCommand::Play {
         start_frame: position,
         resume: true,
@@ -3794,7 +3905,8 @@ fn paused_seek_callback_case(from: u64, target: u64, warm: bool) {
     // Play(false), while the ring still contained the previous position.
     handle
         .playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(target, Ordering::Release);
     handle.send(super::RenderCommand::Play {
         start_frame: target,
@@ -3844,16 +3956,13 @@ fn immediate_play_after_pause_does_not_consume_stale_audio_before_worker_applies
         end_frame: None,
     });
     let mut output = [0.0; 256];
-    let cursor = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+    let cursor = handle.playback.timeline_frames();
     crate::audio::streaming_audio_callback(&mut output, &handle.playback);
     assert!(
         output.iter().all(|v| *v == 0.0),
         "immediate Play leaked the previous ring before worker applied seek"
     );
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        cursor
-    );
+    assert_eq!(handle.playback.timeline_frames(), cursor);
     release_tx.send(()).unwrap();
     assert_eq!(consume_first_audible(&handle), expected_seek_block(16000));
 }
@@ -3891,7 +4000,8 @@ fn stopped_warm_seek_later_consumes_requested_audio_not_opening_ring() {
     }
     handle
         .playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(16000, Ordering::Release);
     handle.send(super::RenderCommand::Play {
         start_frame: 16000,
@@ -4065,10 +4175,7 @@ fn soundfont_seek_and_restart_match_continuous_render() {
     assert!(handle.wait_ready(std::time::Duration::from_secs(2)));
     crate::audio::streaming_audio_callback(&mut output, &handle.playback);
     assert_eq!(output, continuous[..512]);
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        256
-    );
+    assert_eq!(handle.playback.timeline_frames(), 256);
     let previous_generation = handle.playback.seek_generation.load(Ordering::Acquire);
     handle.send(RenderCommand::Seek { frame: 4001 });
     let start = std::time::Instant::now();
@@ -4088,10 +4195,7 @@ fn soundfont_seek_and_restart_match_continuous_render() {
         "the resume ramp starts near silence"
     );
     assert_eq!(output[fade..], continuous[8002 + fade..8514]);
-    assert_eq!(
-        handle.playback.play_cursor_frames.load(Ordering::Acquire),
-        4257
-    );
+    assert_eq!(handle.playback.timeline_frames(), 4257);
 }
 
 #[test]
@@ -4462,18 +4566,18 @@ fn record_live_from(
             stream.len() / 2,
             frames
         );
-        let before = playback.play_cursor_frames.load(Ordering::Acquire);
+        let before = playback.timeline_frames();
         let starved_before = playback.underruns.load(Ordering::Acquire);
-        let faded_before = playback.resume_fade.load(Ordering::Acquire) > 0;
+        let faded_before = playback.progress().fade.load(Ordering::Acquire) > 0;
         crate::audio::streaming_audio_callback(&mut block, &playback);
-        let after = playback.play_cursor_frames.load(Ordering::Acquire);
+        let after = playback.timeline_frames();
         let committed = (((after - before) as usize) * 2).min(block.len());
         stream.extend_from_slice(&block[..committed]);
         intact &= delivered_unfaded(
             faded_before,
             starved_before,
             playback.underruns.load(Ordering::Acquire),
-            playback.resume_fade.load(Ordering::Acquire),
+            playback.progress().fade.load(Ordering::Acquire),
         );
         if committed > 0 {
             tallies.push(BlockTally {
@@ -4760,13 +4864,13 @@ fn audible_position_trails_the_ring_by_the_monitor_latency() {
     playback
         .chain_latency_frames
         .store(4_224, Ordering::Release);
-    playback.play_cursor_frames.store(4_480, Ordering::Release);
+    playback.progress().cursor.store(4_480, Ordering::Release);
     assert_eq!(playback.monitor_latency_frames(), 4_480);
     assert_eq!(playback.audible_frames(), 0);
-    playback.play_cursor_frames.store(52_480, Ordering::Release);
+    playback.progress().cursor.store(52_480, Ordering::Release);
     assert_eq!(playback.audible_frames(), 48_000);
     playback.chain_latency_frames.store(0, Ordering::Release);
-    playback.play_cursor_frames.store(1_000, Ordering::Release);
+    playback.progress().cursor.store(1_000, Ordering::Release);
     assert_eq!(playback.audible_frames(), 744);
 }
 
@@ -5195,14 +5299,16 @@ fn the_count_in_holds_the_playhead_at_the_record_start() {
     playback.active.store(true, Ordering::Release);
     playback.ready.store(true, Ordering::Release);
     playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(RECORD_START, Ordering::Release);
     playback
         .count_in_start
         .store(RECORD_START, Ordering::Release);
     playback.count_in_frames.store(COUNT_IN, Ordering::Release);
     playback
-        .count_in_remaining
+        .progress()
+        .remaining
         .store(COUNT_IN, Ordering::Release);
     playback
         .total_frames
@@ -5213,7 +5319,7 @@ fn the_count_in_holds_the_playhead_at_the_record_start() {
     super::write_ring_chunk(&playback, &mut producer, &audio);
 
     let mut output = [0.0f32; (BLOCK * 2) as usize];
-    while playback.count_in_remaining.load(Ordering::Acquire) > 0 {
+    while playback.progress().remaining.load(Ordering::Acquire) > 0 {
         crate::audio::streaming_audio_callback(&mut output, &playback);
         assert_eq!(
             playback.timeline_frames(),
@@ -5270,14 +5376,16 @@ fn the_count_in_holds_a_nonzero_record_start() {
     playback.active.store(true, Ordering::Release);
     playback.ready.store(true, Ordering::Release);
     playback
-        .play_cursor_frames
+        .progress()
+        .cursor
         .store(RECORD_START, Ordering::Release);
     playback
         .count_in_start
         .store(RECORD_START, Ordering::Release);
     playback.count_in_frames.store(COUNT_IN, Ordering::Release);
     playback
-        .count_in_remaining
+        .progress()
+        .remaining
         .store(COUNT_IN, Ordering::Release);
     playback
         .total_frames
@@ -5286,7 +5394,7 @@ fn the_count_in_holds_a_nonzero_record_start() {
     super::write_ring_chunk(&playback, &mut producer, &audio);
 
     let mut output = [0.0f32; 512];
-    while playback.count_in_remaining.load(Ordering::Acquire) > 0 {
+    while playback.progress().remaining.load(Ordering::Acquire) > 0 {
         crate::audio::streaming_audio_callback(&mut output, &playback);
         assert_eq!(playback.audible_frames(), RECORD_START);
     }
@@ -5309,8 +5417,8 @@ fn take_progress_counts_the_device_frames_even_after_a_loop_wrap() {
         start: 1_000,
         end: 2_000,
     }));
-    playback.play_cursor_frames.store(1_990, Ordering::Release);
-    playback.count_in_remaining.store(8, Ordering::Release);
+    playback.progress().cursor.store(1_990, Ordering::Release);
+    playback.progress().remaining.store(8, Ordering::Release);
     playback.publish_play_run(1_990, 1);
     playback.active.store(true, Ordering::Release);
     super::write_ring_chunk(&playback, &mut producer, &[0.25; 256]);
@@ -5324,7 +5432,7 @@ fn take_progress_counts_the_device_frames_even_after_a_loop_wrap() {
 
     let retired = playback.play_applied.load(Ordering::Acquire);
     playback.publish_play_run(500, 2);
-    playback.count_take_device_frames(retired, 32);
+    playback.progress().count_take(retired, 32);
     assert_eq!(playback.unwrapped_take_frame(), 0);
 }
 
@@ -5488,7 +5596,7 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
         state.sounding.iter().any(|word| *word != 0),
         "the note is still held when the preroll expires"
     );
-    state.abandon_preroll();
+    state.abandon_preroll().unwrap();
     assert!(
         state.sounding.iter().all(|word| *word == 0),
         "the destination starts with every note released"
@@ -5725,12 +5833,12 @@ fn loop_seam_run(length: u64) -> Option<String> {
             deadline.elapsed() < std::time::Duration::from_secs(20),
             "the loop never wrapped twice"
         );
-        let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
-        let fade_before = handle.playback.resume_fade.load(Ordering::Acquire);
+        let before = handle.playback.timeline_frames();
+        let fade_before = handle.playback.progress().fade.load(Ordering::Acquire);
         let underruns_before = handle.playback.underruns.load(Ordering::Acquire);
         output.fill(0.0);
         crate::audio::streaming_audio_callback(&mut output, &handle.playback);
-        let after = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let after = handle.playback.timeline_frames();
         // A starve once the tone is flowing rewrites the samples this check
         // reads: the callback goes silent and the audio after it fades in. That
         // is the machine, so start over. A starve before the first audio only
@@ -5740,7 +5848,7 @@ fn loop_seam_run(length: u64) -> Option<String> {
                 fade_before,
                 underruns_before,
                 handle.playback.underruns.load(Ordering::Acquire),
-                handle.playback.resume_fade.load(Ordering::Acquire),
+                handle.playback.progress().fade.load(Ordering::Acquire),
             )
         {
             return Some(format!("the ring ran out at frame {before}"));
@@ -5927,7 +6035,7 @@ fn disabling_loop_discards_wrapped_pass(pause: bool) {
             deadline.elapsed() < std::time::Duration::from_secs(20),
             "the loop never wrapped"
         );
-        let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let before = handle.playback.timeline_frames();
         output.fill(0.0);
         crate::audio::streaming_audio_callback(&mut output, &handle.playback);
         blocks.push((before, output.clone()));
@@ -5939,7 +6047,7 @@ fn disabling_loop_discards_wrapped_pass(pause: bool) {
             // Let the producer write that head into the ring.
             for _ in 0..4 {
                 std::thread::sleep(period);
-                let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+                let before = handle.playback.timeline_frames();
                 output.fill(0.0);
                 crate::audio::streaming_audio_callback(&mut output, &handle.playback);
                 blocks.push((before, output.clone()));
@@ -5975,11 +6083,11 @@ fn disabling_loop_discards_wrapped_pass(pause: bool) {
             deadline.elapsed() < std::time::Duration::from_secs(20),
             "the forward timeline never reached the marker"
         );
-        let before = handle.playback.play_cursor_frames.load(Ordering::Acquire);
+        let before = handle.playback.timeline_frames();
         output.fill(0.0);
         crate::audio::streaming_audio_callback(&mut output, &handle.playback);
         blocks.push((before, output.clone()));
-        if handle.playback.play_cursor_frames.load(Ordering::Acquire) >= horizon {
+        if handle.playback.timeline_frames() >= horizon {
             break;
         }
         std::thread::sleep(period);
@@ -6036,7 +6144,7 @@ fn a_starve_fades_back_into_the_waveform() {
         crate::audio::streaming_audio_callback(&mut output, &playback);
         assert!(output[0].abs() > 0.5, "the first blocks play in full");
     }
-    assert_eq!(playback.resume_fade.load(Ordering::Relaxed), 0);
+    assert_eq!(playback.progress().fade.load(Ordering::Relaxed), 0);
 
     // The ring is empty: this callback is the starve.
     crate::audio::streaming_audio_callback(&mut output, &playback);
@@ -6046,7 +6154,7 @@ fn a_starve_fades_back_into_the_waveform() {
     );
     assert_eq!(playback.underruns.load(Ordering::Relaxed), 1);
     assert_eq!(
-        playback.resume_fade.load(Ordering::Relaxed),
+        playback.progress().fade.load(Ordering::Relaxed),
         crate::audio::RESUME_FADE_FRAMES,
         "the next audio is marked for a fade-in"
     );
@@ -6067,7 +6175,7 @@ fn a_starve_fades_back_into_the_waveform() {
         reached > 0.9 * natural,
         "the fade did not reach the program: {reached} of {natural}"
     );
-    assert_eq!(playback.resume_fade.load(Ordering::Relaxed), 0);
+    assert_eq!(playback.progress().fade.load(Ordering::Relaxed), 0);
 }
 
 /// Audio that runs short fades its tail out, so the gap after it is a dip
@@ -6101,7 +6209,7 @@ fn a_short_read_fades_out() {
         "the remainder is silent"
     );
     assert_eq!(
-        playback.resume_fade.load(Ordering::Relaxed),
+        playback.progress().fade.load(Ordering::Relaxed),
         crate::audio::RESUME_FADE_FRAMES,
         "the audio after the gap fades in"
     );
@@ -6158,7 +6266,7 @@ fn the_end_of_a_pass_is_not_an_underrun() {
         "the end of the pass was counted as a starve"
     );
     assert_eq!(
-        playback.resume_fade.load(Ordering::Relaxed),
+        playback.progress().fade.load(Ordering::Relaxed),
         0,
         "the next play would fade in from a remembered starve"
     );

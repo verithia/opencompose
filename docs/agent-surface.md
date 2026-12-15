@@ -91,8 +91,10 @@ open document.
    Check `valid` and inspect the diagnostic span on failure. In the panel,
    propose `edit_subtree` with `path` and `new_dsl`. Check `applied`.
    External clients use `project_edit` with `path`, `dsl`, `expected_revision`
-   and the full current source as `expected_dsl`. Inspect the tool result
-   even when the transport accepted the request.
+   and the `base` returned by `project_extract`, `project_context`,
+   `project_get`, or `project_dsl`. You can also send the full current
+   source as `expected_dsl`. Choose one form per call. Check the receipt and
+   call `project_get` again when you need refreshed targets.
 5. A valid clip can still have a `playback_gap`. Resolve it before rendering.
    Compare the same window before and after the edit using distinct paths.
    Save the returned paths and `clip_evidence`. Check levels with

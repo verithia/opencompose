@@ -522,11 +522,19 @@ fn hash_position(hash: &mut u64, position: &oc_dsl::ast::BarBeat) {
 fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&std::path::Path>) {
     hash_bytes(hash, clip.name.as_bytes());
     hash_bytes(hash, clip.file.as_bytes());
-    match crate::audio_clip::media_stamp(&clip.file, root) {
-        Some((length, modified)) => {
+    // Exclude the absolute parent to allow a whole-folder move. The file
+    // identity and change clock also cover replacements with restored mtimes.
+    let version = crate::audio_clip::resolve_path(&clip.file, root)
+        .and_then(|path| crate::media_cache::media_key(&path))
+        .ok()
+        .and_then(|key| key.version);
+    match version {
+        Some(stamp) => {
+            use std::hash::{Hash, Hasher};
+            let mut identity = std::hash::DefaultHasher::new();
+            stamp.hash(&mut identity);
             hash_u64(hash, 1);
-            hash_u64(hash, length);
-            hash_time(hash, modified);
+            hash_u64(hash, identity.finish());
         }
         None => hash_u64(hash, 0),
     }
@@ -628,17 +636,6 @@ fn hash_u64(hash: &mut u64, value: u64) {
     }
 }
 
-/// Hash a file timestamp at full resolution, with its sign relative to the epoch.
-fn hash_time(hash: &mut u64, time: std::time::SystemTime) {
-    let (sign, elapsed) = match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(elapsed) => (1, elapsed),
-        Err(error) => (0, error.duration()),
-    };
-    hash_u64(hash, sign);
-    hash_u64(hash, elapsed.as_secs());
-    hash_u64(hash, u64::from(elapsed.subsec_nanos()));
-}
-
 fn hash_preset(hash: &mut u64, preset: Option<&str>) {
     match preset {
         Some(name) => {
@@ -713,10 +710,16 @@ mod tests {
             "an unchanged media file must keep the identity"
         );
 
-        // A same-length replacement is only visible through the modification
-        // time, and an in-place sample swap usually keeps the length.
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        std::fs::write(&media, b"take two!!").unwrap();
+        let time = std::fs::metadata(&media).unwrap().modified().unwrap();
+        let replacement = root.join("new.wav");
+        std::fs::write(&replacement, b"take two!!").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        std::fs::rename(&replacement, &media).unwrap();
         assert_eq!(std::fs::metadata(&media).unwrap().len(), 10);
         let replaced = fingerprint(&project, Some(&root));
         assert_ne!(

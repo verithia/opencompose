@@ -160,6 +160,17 @@ pub fn validate_args(def: &ToolSpec, args: &Value) -> Result<(), String> {
 }
 
 fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String> {
+    if let Some(options) = schema.get("oneOf").and_then(Value::as_array)
+        && options
+            .iter()
+            .filter(|option| validate_node(option, value, tool).is_ok())
+            .count()
+            != 1
+    {
+        return Err(format!(
+            "'{tool}': arguments must match exactly one schema alternative"
+        ));
+    }
     if let Some(enum_values) = schema.get("enum").and_then(Value::as_array)
         && !enum_values.contains(value)
     {
@@ -211,6 +222,8 @@ fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String
                 validate_node(property, inner, tool)?;
             }
         }
+    }
+    if let Some(object) = value.as_object() {
         for required in schema
             .get("required")
             .and_then(Value::as_array)
@@ -349,7 +362,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.",
         ),
         arguments::tool::<crate::agent_tools::project_mutation::EditArgs>(
-            "Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.",
+            "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
         ),
         arguments::tool::<crate::agent_tools::project_query::ExtractArgs>(
             "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",

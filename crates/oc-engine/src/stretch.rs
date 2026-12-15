@@ -43,6 +43,69 @@ pub struct StretchPlan {
     pub warp: Vec<(usize, usize)>,
 }
 
+pub(crate) const BLOCK_FRAMES: usize = 48_000 * 4;
+pub(crate) const OVERLAP_FRAMES: usize = 1024;
+
+/// The integer boundaries used by the disk bake, before placement trim.
+/// A window must use the ratio of the whole segment, including its rounding.
+pub(crate) struct SpoolSegment {
+    pub source: std::ops::Range<usize>,
+    pub output: usize,
+}
+
+impl SpoolSegment {
+    pub fn block(
+        &self,
+        plan: &StretchPlan,
+        start: usize,
+        target_rate: u32,
+        cancellation: ClipCancellation<'_>,
+        read: impl FnOnce(std::ops::Range<usize>) -> Result<Vec<f32>, String>,
+    ) -> Result<Vec<f32>, String> {
+        cancellation.check()?;
+        let ratio = self.output as f64 / self.source.len() as f64;
+        let source_at = |frame: usize| {
+            self.source.start + ((frame as f64 / ratio).round() as usize).min(self.source.len())
+        };
+        let end = (start + BLOCK_FRAMES).min(self.output);
+        let padded_end = (end + OVERLAP_FRAMES).min(self.output);
+        let input_start = source_at(start);
+        let input_end = source_at(padded_end)
+            .max(input_start + 1)
+            .min(self.source.end);
+        let input = read(input_start..input_end)?;
+        let mut block = render_cancellable(
+            &input,
+            ratio.clamp(MIN_RATIO, MAX_RATIO),
+            plan.mode,
+            cancellation,
+        )?;
+        block.resize((padded_end - start) * 2, 0.0);
+        oc_dsp::vocal_shift::shift_stereo_formants_while(
+            &mut block,
+            target_rate,
+            plan.formant_cents,
+            || !cancellation.is_cancelled(),
+        );
+        cancellation.check()?;
+        Ok(block)
+    }
+}
+
+pub(crate) fn blend_overlap(block: &mut [f32], tail: &[f32]) {
+    let overlap = tail.len() / 2;
+    for (frame, (head, earlier)) in block
+        .chunks_exact_mut(2)
+        .zip(tail.chunks_exact(2))
+        .enumerate()
+    {
+        let weight = frame as f32 / overlap as f32;
+        for ch in 0..2 {
+            head[ch] = earlier[ch] * (1.0 - weight) + head[ch] * weight;
+        }
+    }
+}
+
 impl StretchPlan {
     /// A plan without a pitch step; the ratio goes straight to the stretcher.
     pub fn stretched(ratio: f64, mode: StretchMode) -> Self {
@@ -140,8 +203,6 @@ impl StretchPlan {
         mut emit: impl FnMut(&[f32]) -> Result<(), String>,
     ) -> Result<(), String> {
         cancellation.check()?;
-        const BLOCK_FRAMES: usize = 48_000 * 4;
-        const OVERLAP_FRAMES: usize = 1024;
 
         if self.is_linked() {
             return self.bake_varispeed(
@@ -179,57 +240,30 @@ impl StretchPlan {
         let mut output_start = 0;
         let mut previous = None;
         for &(source_end, output_end) in boundaries {
-            let source_len = source_end - source_start;
-            let output_len = output_end - output_start;
-            let ratio = output_len as f64 / source_len as f64;
-            let source_at = |frame: usize| {
-                source_start + ((frame as f64 / ratio).round() as usize).min(source_len)
+            let segment = SpoolSegment {
+                source: source_start..source_end,
+                output: output_end - output_start,
             };
             let mut tail = Vec::new();
-            for start in (0..output_len).step_by(BLOCK_FRAMES) {
-                cancellation.check()?;
-                let end = (start + BLOCK_FRAMES).min(output_len);
-                let padded_end = (end + OVERLAP_FRAMES).min(output_len);
-                let input_start = source_at(start);
-                let input_end = source_at(padded_end).max(input_start + 1).min(source_end);
-                let input = crate::resample::resample_pcm_window(
-                    samples,
-                    target_rate,
-                    pitch_rate,
-                    quality,
-                    input_start..input_end,
-                    cancellation,
-                )?;
-                let mut block = render_cancellable(
-                    &input,
-                    ratio.clamp(MIN_RATIO, MAX_RATIO),
-                    self.mode,
-                    cancellation,
-                )?;
-                block.resize((padded_end - start) * 2, 0.0);
-                oc_dsp::vocal_shift::shift_stereo_formants_while(
-                    &mut block,
-                    target_rate,
-                    self.formant_cents,
-                    || !cancellation.is_cancelled(),
-                );
-                cancellation.check()?;
+            for start in (0..segment.output).step_by(BLOCK_FRAMES) {
+                let end = (start + BLOCK_FRAMES).min(segment.output);
+                let mut block =
+                    segment.block(self, start, target_rate, cancellation, |frames| {
+                        crate::resample::resample_pcm_window(
+                            samples,
+                            target_rate,
+                            pitch_rate,
+                            quality,
+                            frames,
+                            cancellation,
+                        )
+                    })?;
                 if start == 0
                     && let Some(previous) = previous
                 {
                     splice_head(&mut block, previous);
                 }
-                let overlap = tail.len() / 2;
-                for (frame, (head, earlier)) in block
-                    .chunks_exact_mut(2)
-                    .zip(tail.chunks_exact(2))
-                    .enumerate()
-                {
-                    let weight = frame as f32 / overlap as f32;
-                    for ch in 0..2 {
-                        head[ch] = earlier[ch] * (1.0 - weight) + head[ch] * weight;
-                    }
-                }
+                blend_overlap(&mut block, &tail);
                 let written = (end - start) * 2;
                 emit(&block[..written])?;
                 previous = Some([block[written - 2], block[written - 1]]);
@@ -505,7 +539,7 @@ fn render_cancellable(
     }
 }
 
-fn varispeed_rates(frames: usize, ratio: f64) -> Result<(u32, u32), String> {
+pub(crate) fn varispeed_rates(frames: usize, ratio: f64) -> Result<(u32, u32), String> {
     if !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
         return Err(format!(
             "Varispeed ratio must be between {MIN_RATIO} and {MAX_RATIO}"

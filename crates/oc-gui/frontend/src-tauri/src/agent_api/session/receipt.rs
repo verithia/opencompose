@@ -1,13 +1,19 @@
 //! Durable reservations and compact mutation results. Large, reproducible
 //! reads have their own cache so inspecting a project cannot exhaust write
 //! storage. Eviction never releases an id for a second execution.
-use super::{Binding, Error, Result, Store, Value, json, policy::Call};
+use super::{
+    Binding, Deserialize, Error, Result, Serialize, Store, Value, json,
+    outcome::{Commit, Stage},
+    policy::Call,
+};
 use crate::tool_registry::ToolId;
 use oc_audio::private_fs;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
-pub(super) const MAX_RESULT: usize = 12 * 1024 * 1024;
+mod ledger;
+
+pub(super) use super::MAX_RESULT_BYTES as MAX_RESULT;
 const MAX_RECEIPTS: usize = 4096;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 const READ_CACHE: u64 = 64 * 1024 * 1024;
@@ -15,6 +21,34 @@ const INLINE: usize = 8192;
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BEFORE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Reserved,
+    Started,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Record {
+    hash: String,
+    scope: String,
+    tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed: Option<Commit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply: Option<Value>,
 }
 
 struct Entry {
@@ -38,40 +72,59 @@ impl Entry {
         Ok(Self { path, scope })
     }
 
-    fn load(&self, hash: Option<&str>, authorize: impl Fn(ToolId) -> Result<()>) -> Result<Value> {
+    fn load(&self, hash: Option<&str>, authorize: impl Fn(ToolId) -> Result<()>) -> Result<Record> {
+        #[cfg(test)]
+        if let Some(signal) = BEFORE_READ.take() {
+            signal();
+        }
         let bytes = private_fs::read_private(&self.path, MAX_RESULT + 4096)
             .map_err(|_| Error::Indeterminate)?;
-        let mut entry: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Indeterminate)?;
-        if entry["scope"] != self.scope {
+        let entry: Record = serde_json::from_slice(&bytes).map_err(|_| Error::Indeterminate)?;
+        if entry.scope != self.scope {
             return Err(Error::Binding);
         }
-        if hash.is_some_and(|hash| entry["hash"] != hash) {
+        if hash.is_some_and(|hash| entry.hash != hash) {
             return Err(Error::RequestConflict);
         }
-        let tools = entry["tools"].as_array().ok_or(Error::Indeterminate)?;
-        for name in tools {
-            authorize(
-                name.as_str()
-                    .and_then(ToolId::parse)
-                    .ok_or(Error::Unavailable)?,
-            )?;
+        if entry
+            .committed
+            .as_ref()
+            .is_some_and(|commit| !commit.reply.is_object())
+        {
+            return Err(Error::Indeterminate);
         }
-        if let Some(key) = entry["cache"].as_str() {
+        if entry.tools.len() > 16 {
+            return Err(Error::Indeterminate);
+        }
+        for name in &entry.tools {
+            authorize(ToolId::parse(name).ok_or(Error::Unavailable)?)?;
+        }
+        Ok(entry)
+    }
+
+    fn reply(&self, entry: &Record) -> Result<Option<Value>> {
+        if let Some(key) = &entry.cache {
             if !crate::project_data::is_sha256(key) {
                 return Err(Error::Indeterminate);
             }
             let bytes = private_fs::read_private(&self.cache()?.join(key), MAX_RESULT)
                 .map_err(|_| Error::ResultExpired)?;
-            if digest(&bytes) != key {
+            if digest(&bytes) != *key {
                 return Err(Error::Indeterminate);
             }
             return serde_json::from_slice(&bytes).map_err(|_| Error::Indeterminate);
         }
-        if entry["reply"]["ok"].is_boolean() {
-            Ok(entry["reply"].take())
-        } else {
-            Err(Error::Indeterminate)
+        if let Some(reply) = &entry.reply {
+            if !reply["ok"].is_boolean() {
+                return Err(Error::Indeterminate);
+            }
+            return Ok(Some(reply.clone()));
         }
+        if entry.committed.is_some() || matches!(entry.phase, Some(Phase::Reserved)) {
+            return Ok(None);
+        }
+        // Legacy reservations do not say whether execution already began.
+        Err(Error::Indeterminate)
     }
 
     fn cache(&self) -> Result<PathBuf> {
@@ -130,12 +183,20 @@ pub(super) fn read(
     if !entry.path.try_exists().map_err(|_| Error::SessionStore)? {
         return Err(Error::NotFound);
     }
-    entry.load(None, authorize)
+    let record = entry.load(None, authorize)?;
+    if let Some(reply) = entry.reply(&record)? {
+        return Ok(reply);
+    }
+    record
+        .committed
+        .as_ref()
+        .map(|commit| commit.response(true, commit.acknowledged))
+        .ok_or(Error::Indeterminate)
 }
 
 pub(super) struct Receipt {
     entry: Entry,
-    record: Value,
+    record: Record,
     cacheable: bool,
     pub completed: Option<Value>,
 }
@@ -156,9 +217,13 @@ impl Receipt {
         let tools = calls.iter().filter_map(Call::identity).collect::<Vec<_>>();
         let cacheable =
             tools.len() == 1 && !tools[0].metadata().mutation && tools[0] != ToolId::AuditionRange;
-        let record = json!({"hash":hash,"scope":entry.scope,"tools":tools.iter().map(|id|id.name()).collect::<Vec<_>>()});
         if entry.path.try_exists().map_err(|_| Error::SessionStore)? {
-            let completed = Some(entry.load(Some(&hash), authorize)?);
+            let record = entry.load(Some(&hash), authorize)?;
+            let completed = if record.committed.is_some() {
+                None
+            } else {
+                entry.reply(&record)?
+            };
             return Ok(Self {
                 entry,
                 record,
@@ -166,50 +231,86 @@ impl Receipt {
                 completed,
             });
         }
-        let dir = entry.path.parent().ok_or(Error::SessionStore)?;
-        let io = |_| Error::SessionStore;
-        private_fs::ensure_dir(dir).map_err(io)?;
-        let mut used = 0u64;
-        let mut count = 0;
-        for file in std::fs::read_dir(dir).map_err(io)? {
-            let file = file.map_err(io)?;
-            if file.file_name() == "reads" {
-                continue;
-            }
-            count += 1;
-            used = used.saturating_add(file.metadata().map_err(io)?.len());
-            if count >= MAX_RECEIPTS || used.saturating_add(MAX_RESULT as u64 + 4096) > MAX_TOTAL {
-                return Err(Error::TooLarge);
-            }
-        }
-        // The exclusive conversation lock and process-local request slot
-        // serialize this check and durable reservation across all clients.
-        private_fs::write_atomic(&entry.path, record.to_string().as_bytes()).map_err(io)?;
-        Ok(Self {
+        let record = Record {
+            hash,
+            scope: entry.scope.clone(),
+            tools: tools.iter().map(|id| id.name().to_owned()).collect(),
+            phase: Some(Phase::Reserved),
+            committed: None,
+            cache: None,
+            reply: None,
+        };
+        let receipt = Self {
             entry,
             record,
             cacheable,
             completed: None,
-        })
+        };
+        receipt.write(true)?;
+        Ok(receipt)
     }
 
-    pub fn finish(mut self, reply: Value) -> Result<Value> {
-        if self.cacheable && reply.to_string().len() > INLINE {
-            let key = cache_read(
-                &self.entry.cache()?,
-                reply.to_string().as_bytes(),
-                READ_CACHE,
-            )?;
-            self.record["cache"] = json!(key);
-        } else {
-            self.record["reply"] = reply.clone();
-        }
-        let bytes = self.record.to_string();
+    pub fn start(&mut self) -> Result<()> {
+        self.record.phase = Some(Phase::Started);
+        self.write(false)
+    }
+
+    pub fn commit(&mut self, commit: Commit) -> Result<()> {
+        self.record.committed = Some(commit);
+        self.write(false)
+    }
+
+    pub fn committed(&self) -> Option<Commit> {
+        self.record.committed.clone()
+    }
+
+    pub fn operation(&self) -> String {
+        let key = self
+            .entry
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("receipt id is a digest");
+        digest(json!([self.entry.scope, key]).to_string())
+    }
+
+    fn write(&self, new: bool) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.record).map_err(|_| Error::Indeterminate)?;
         if bytes.len() > MAX_RESULT + 4096 {
             return Err(Error::Indeterminate);
         }
-        private_fs::write_atomic(&self.entry.path, bytes.as_bytes())
-            .map_err(|_| Error::Indeterminate)?;
+        ledger::write(&self.entry.path, &bytes, new)
+    }
+
+    pub fn acknowledge(mut self, mut commit: Commit, recorded: bool) -> Value {
+        commit.acknowledged = Stage::Done;
+        let reply = commit.response(true, commit.acknowledged);
+        if commit.unfinished() {
+            self.record.committed = Some(commit.clone());
+            self.record.reply = None;
+        } else {
+            self.record.committed = None;
+            self.record.reply = Some(reply.clone());
+        }
+        #[cfg(test)]
+        if FAIL_ACK.replace(false) {
+            return commit.response(recorded, Stage::Failed(Error::Indeterminate));
+        }
+        match self.write(false) {
+            Ok(()) => reply,
+            Err(_) => commit.response(recorded, Stage::Failed(Error::Indeterminate)),
+        }
+    }
+
+    pub fn finish(mut self, reply: Value) -> Result<Value> {
+        let bytes = serde_json::to_vec(&reply).map_err(|_| Error::Indeterminate)?;
+        if self.cacheable && bytes.len() > INLINE {
+            let key = cache_read(&self.entry.cache()?, &bytes, READ_CACHE)?;
+            self.record.cache = Some(key);
+        } else {
+            self.record.reply = Some(reply.clone());
+        }
+        self.write(false).map_err(|_| Error::Indeterminate)?;
         Ok(reply)
     }
 }
@@ -232,12 +333,13 @@ mod tests {
         };
         private_fs::write_atomic(
             &entry.path,
-            json!({"scope":"scope","tools":["project_get"],"cache":first})
+            json!({"hash":"hash","scope":"scope","tools":["project_get"],"cache":first})
                 .to_string()
                 .as_bytes(),
         )
         .unwrap();
-        assert_eq!(entry.load(None, |_| Ok(())), Err(Error::ResultExpired));
+        let record = entry.load(None, |_| Ok(())).unwrap();
+        assert_eq!(entry.reply(&record), Err(Error::ResultExpired));
         assert!(entry.path.exists());
     }
 }

@@ -2448,6 +2448,7 @@ mod tests {
                 crate::media_cache::MediaKey {
                     path: PathBuf::from("/tmp/take.wav"),
                     mtime: (1_700_000_000, 7),
+                    version: None,
                     size: 4_096,
                 },
                 48_000,
@@ -2539,6 +2540,7 @@ mod tests {
                 crate::media_cache::MediaKey {
                     path: PathBuf::from("/tmp/take.wav"),
                     mtime: (1_700_000_000, 7),
+                    version: None,
                     size: 4_096,
                 },
                 48_000,
@@ -2691,6 +2693,7 @@ mod tests {
                     crate::media_cache::MediaKey {
                         path: PathBuf::from("/tmp/take.wav"),
                         mtime: (1_700_000_000, 7),
+                        version: None,
                         size: 4_096,
                     },
                     48_000,
@@ -2749,6 +2752,7 @@ mod tests {
                     crate::media_cache::MediaKey {
                         path: PathBuf::from("/tmp/take.wav"),
                         mtime: (1_700_000_000, 7),
+                        version: None,
                         size: 4_096,
                     },
                     48_000,

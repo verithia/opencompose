@@ -44,6 +44,7 @@ struct ChaseState {
     voices: HashMap<VoiceKey, Voice>,
     native_tokens: VecDeque<u64>,
     pedal: [bool; SOUNDING_CHANNELS],
+    voice_counts: [usize; SOUNDING_CHANNELS],
     all_sound_off_clears_sustain: bool,
 }
 
@@ -74,7 +75,7 @@ impl ChaseState {
                 if self.native_tokens.len() == MAX_VOICES
                     && let Some(old) = self.native_tokens.pop_front()
                 {
-                    self.voices.remove(&VoiceKey::Native(old));
+                    self.remove_voice(VoiceKey::Native(old));
                 }
                 self.native_tokens.push_back(*token);
                 self.note_on(VoiceKey::Native(*token), *channel, index);
@@ -158,6 +159,10 @@ impl ChaseState {
     }
 
     fn note_on(&mut self, key: VoiceKey, channel: u8, index: usize) {
+        self.remove_voice(key);
+        if let Some(count) = self.voice_counts.get_mut(usize::from(channel)) {
+            *count += 1;
+        }
         self.voices.insert(
             key,
             Voice {
@@ -169,12 +174,20 @@ impl ChaseState {
         );
     }
 
+    fn remove_voice(&mut self, key: VoiceKey) {
+        if let Some(voice) = self.voices.remove(&key)
+            && let Some(count) = self.voice_counts.get_mut(usize::from(voice.channel))
+        {
+            *count -= 1;
+        }
+    }
+
     fn note_off(&mut self, key: VoiceKey, index: usize) {
         if let Some(voice) = self.voices.get_mut(&key) {
             if self.pedal.get(usize::from(voice.channel)) == Some(&true) {
                 voice.off.get_or_insert(index);
             } else {
-                self.voices.remove(&key);
+                self.remove_voice(key);
                 if let VoiceKey::Native(token) = key {
                     self.native_tokens.retain(|&stored| stored != token);
                 }
@@ -196,7 +209,13 @@ impl ChaseState {
     }
 
     fn retain_voices(&mut self, mut retain: impl FnMut(&mut Voice) -> bool) {
-        self.voices.retain(|_, voice| retain(voice));
+        self.voices.retain(|_, voice| {
+            let keep = retain(voice);
+            if !keep && let Some(count) = self.voice_counts.get_mut(usize::from(voice.channel)) {
+                *count -= 1;
+            }
+            keep
+        });
         self.native_tokens
             .retain(|&token| self.voices.contains_key(&VoiceKey::Native(token)));
     }
@@ -261,6 +280,11 @@ fn performance_message(command: &ScheduledCommand) -> MidiMessage {
         },
     }
 }
+
+mod seek_controls;
+mod sustain;
+pub(super) use seek_controls::SeekControls;
+pub(super) use sustain::SustainHistory;
 
 const EVENTS_PER_TURN: usize = 512;
 
@@ -461,6 +485,8 @@ impl RenderState {
             self.render_cursor = frame;
             self.dsp_cursor = frame;
             self.seek_target = None;
+            self.history_gaps.fill(true);
+            self.history_graph_gap = true;
         } else {
             self.loop_replay = Some(cursor);
         }

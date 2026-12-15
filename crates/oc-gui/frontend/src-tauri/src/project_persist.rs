@@ -194,7 +194,18 @@ fn flush_ordinary(
     inner: MutexGuard<'_, AppStateInner>,
 ) -> Result<Option<usize>, String> {
     let writer = state.project_flush.try_lock().map_err(|_| BUSY)?;
-    flush_worker(state, inner, &writer, None)
+    flush_worker(state, inner, &writer, None, None)
+}
+
+/// Standalone terminal publication uses the same file expectation and worker
+/// as other saves. Its caller checks the terminal commit before capture.
+pub(crate) fn flush_terminal(
+    state: &AppState,
+    inner: MutexGuard<'_, AppStateInner>,
+    expected: &str,
+) -> Result<Option<usize>, String> {
+    let writer = state.project_flush.try_lock().map_err(|_| BUSY)?;
+    flush_worker(state, inner, &writer, None, Some(expected))
 }
 
 fn flush_worker(
@@ -202,6 +213,7 @@ fn flush_worker(
     mut inner: MutexGuard<'_, AppStateInner>,
     _writer: &MutexGuard<'_, ()>,
     exit: Option<ExitTarget>,
+    expected: Option<&str>,
 ) -> Result<Option<usize>, String> {
     let Some(publication) = snapshot_for_publish(&inner)? else {
         return Ok(None);
@@ -211,7 +223,7 @@ fn flush_worker(
     inner.saved_clip.start_write();
     drop(inner);
 
-    let result = publish_captured(Some(publication), None, Some(&permit));
+    let result = publish_captured(Some(publication), expected, Some(&permit));
     // Both disk guards are gone. No other worker can claim our slot until
     // settlement, but Save, discard or replacement could have revoked it.
     let mut inner = state.lock_inner();
@@ -369,7 +381,7 @@ fn flush_exit_if(state: &AppState, require_answer: bool) {
         if attempt == 0 {
             inner.sync_history();
         }
-        let Err(reason) = flush_worker(state, inner, &writer, Some(target)) else {
+        let Err(reason) = flush_worker(state, inner, &writer, Some(target), None) else {
             return;
         };
         // An unsuccessful New may have retired our claim without changing

@@ -387,6 +387,7 @@ impl super::RenderState {
             .prepare_block(super::CHUNK_FRAMES)
             .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
         self.renderers[lane] = source;
+        self.sustain_history[lane] = self.sustain_for_lane(lane);
         self.source_chains[lane] = chain;
         self.source_specs[lane] = spec;
 
@@ -413,7 +414,15 @@ impl super::RenderState {
                 std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
             self.admit_lane_outputs(&project, lane, planned);
         }
-        self.replay_channel_state(lane)
+        if self.dsp_cursor != 0 {
+            self.history_gaps[lane] = true;
+        }
+        if self.exact_seek.is_some() && self.seek_target.is_some() {
+            // Exact replay waits at the origin until its sources are ready.
+            self.replan_exact_seek()
+        } else {
+            self.replay_channel_state(lane)
+        }
     }
 
     /// Plan the admitted lane's output pairs and their delay lines without

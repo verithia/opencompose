@@ -29,6 +29,8 @@ struct SavedRow<'a> {
     role: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_meta: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_operation: Option<&'a str>,
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<&'a Value>,
@@ -90,6 +92,13 @@ pub(super) fn saved_message(message: &Value) -> Option<Value> {
     let row = SavedRow {
         role,
         message_meta,
+        terminal_operation: message["terminal_operation"].as_str().filter(|value| {
+            crate::project_data::is_sha256(value)
+                && matches!(
+                    message_protocol::kind(message),
+                    Some(MessageKind::HostNotice | MessageKind::Audition)
+                )
+        }),
         content,
         context: message
             .get("context")

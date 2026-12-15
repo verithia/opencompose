@@ -480,6 +480,7 @@ fn the_window_pages_from_disk_and_memory_stays_bounded() {
     }
     inner.sync_history();
     assert_eq!(inner.undo.total_levels(), edits);
+    let last = inner.undo.mark().at.unwrap();
     assert!(inner.undo.undo_entries().len() <= MAX_UNDO);
     for _ in 0..edits {
         inner.undo_step().unwrap();
@@ -488,6 +489,9 @@ fn the_window_pages_from_disk_and_memory_stays_bounded() {
     }
     assert_eq!(inner.project.properties.tempo, 100.0);
     assert!(inner.undo_step().is_err());
+    // The last edit now lies beyond the in-memory redo window.
+    assert!(inner.undo.redo_entries().len() < edits);
+    assert_eq!(inner.undo.level_of(last), Some(edits));
     for _ in 0..edits {
         inner.redo_step().unwrap();
         inner.sync_history();

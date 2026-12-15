@@ -8,6 +8,9 @@ pub(in crate::render_cache) struct WidthReference {
 
 impl RenderCache {
     /// Resolve only audible mono prefixes against their full source/insert
+    /// history. This is a whole-program correctness pass, not a playback DAG
+    /// node: it runs only for ambiguous tracks, omits buses and master, and
+    /// proves a property of the full program that the requested slice cannot.
     /// history. Routing and master processing do not participate in a track's
     /// width and are omitted from this witness pass.
     #[allow(clippy::too_many_arguments)]

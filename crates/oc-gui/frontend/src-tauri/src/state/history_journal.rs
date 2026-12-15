@@ -290,25 +290,27 @@ impl UndoStack {
     }
 
     /// Where a zero-based position in the whole history lives.
-    fn slot(&self, position: usize) -> Slot {
+    fn slot(&self, position: usize) -> Option<Slot> {
         if position < self.below {
-            return Slot::Below(position);
+            return Some(Slot::Below(position));
         }
         let applied = self.below + self.undo.len();
         if position < applied {
-            return Slot::Undo(position - self.below);
+            return Some(Slot::Undo(position - self.below));
         }
         let after = applied + self.redo.len();
         if position < after {
-            return Slot::Redo(self.redo.len() - 1 - (position - applied));
+            return Some(Slot::Redo(self.redo.len() - 1 - (position - applied)));
         }
-        Slot::Above(position - after)
+        // Journal positions are absolute on both sides of the memory window.
+        // A cursor at the history tip has no following entry.
+        (position - after < self.above).then_some(Slot::Above(position))
     }
 
     /// The id at a zero-based position in the whole history, from the window
     /// where it holds the entry and from the journal elsewhere.
     fn id_at_level(&self, position: usize) -> Option<u64> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) | Slot::Above(position) => self.journal.as_ref()?.id_at(position),
             Slot::Undo(index) => self.undo.get(index).map(|entry| entry.id),
             Slot::Redo(index) => self.redo.get(index).map(|entry| entry.id),
@@ -455,7 +457,7 @@ impl UndoStack {
     /// One applied entry as its author, cause and forward-oriented patches.
     /// Applied positions live in the window or below it, never on the redo side.
     fn applied_entry_at(&self, position: usize) -> Option<(Author, EditCause, Vec<u8>, Vec<u8>)> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) => {
                 let entry = self
                     .journal
@@ -480,7 +482,7 @@ impl UndoStack {
 
     /// The author at any history level, from the window or the journal.
     fn author_at(&self, position: usize) -> Option<Author> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) | Slot::Above(position) => self
                 .journal
                 .as_ref()?
@@ -776,12 +778,54 @@ impl UndoStack {
     }
 }
 
+/// Adjacent stable entry identities identify a committed history cursor.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct HistoryCursor {
+    applied: usize,
+    total: usize,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl HistoryCursor {
+    pub(crate) fn captured(undo: &UndoStack) -> Option<Self> {
+        let applied = undo.applied_level();
+        undo.journaled().then(|| Self {
+            applied,
+            total: undo.total_levels(),
+            before: applied
+                .checked_sub(1)
+                .and_then(|index| undo.id_at_level(index)),
+            after: undo.id_at_level(applied),
+        })
+    }
+
+    /// Match the journal state validated on open. A journal repaired against
+    /// different project contents has a new cursor or new entry identity.
+    pub(crate) fn matches(&self, undo: &UndoStack) -> bool {
+        undo.journal.as_ref().is_some_and(|journal| {
+            journal.head().is_some()
+                && journal.applied() == self.applied
+                && journal.len() == self.total
+                && self
+                    .applied
+                    .checked_sub(1)
+                    .and_then(|index| journal.id_at(index))
+                    == self.before
+                && journal.id_at(self.applied) == self.after
+        })
+    }
+}
+
 impl AppStateInner {
     /// Write the history's changes to disk. Skipped while a batch
     /// is open (its entries are provisional until it commits) and while a
     /// preview holds the document (neither side is at a history cursor).
     pub(crate) fn sync_history(&mut self) {
-        if let Err(error) = self.try_sync_history() {
+        // The terminal records its commit marker before the checked sync.
+        if self.terminal_writer.is_none()
+            && let Err(error) = self.try_sync_history()
+        {
             log::warn!("[history] {error}");
         }
     }

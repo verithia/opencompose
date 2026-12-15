@@ -1259,17 +1259,46 @@
     "name": "project_validate"
   },
   {
-    "description": "Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.",
+    "description": "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.",
+      "description": "Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
       "properties": {
+        "base": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Published base supplied by clip document inspection.",
+          "properties": {
+            "content_epoch": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "document_start": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "revision": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "source_sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "content_epoch",
+            "document_start",
+            "revision",
+            "source_sha256"
+          ],
+          "type": "object"
+        },
         "dsl": {
           "description": "Complete replacement DSL",
           "type": "string"
         },
         "expected_dsl": {
-          "description": "Full project_dsl text. Required with expected_revision for clip documents.",
+          "description": "Exact project_dsl text, a legacy alternative to base in clip documents.",
           "type": "string"
         },
         "expected_revision": {

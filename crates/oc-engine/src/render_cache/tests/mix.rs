@@ -574,3 +574,56 @@ fn offline_failure_boundary_vst2_source_refuses_warm_cache_stems_and_wav_publica
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"existing export");
 }
+
+#[test]
+fn full_offline_mix_uses_the_graph_dag_schedule() {
+    let project = oc_dsl::parse(
+        r#"@ocp "0.2.0"
+@project "dag schedule"
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.open_synth"
+@track a | preset: tone, instrument: synth/lead_square
+  performance: { @1 ch0 note_on 60 100; @3 ch0 note_off 60 0; }
+@track b | preset: tone, instrument: synth/lead_square
+  performance: { @2 ch0 note_on 67 100; @4 ch0 note_off 67 0; }
+"#,
+    )
+    .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_worker_options(crate::render_parallel::RenderWorkerOptions::new(
+        std::num::NonZeroUsize::new(2).unwrap(),
+    ));
+    let before = cache.render_counters();
+    let audio = cache
+        .render_full(
+            &project,
+            Path::new("unused.sf2"),
+            8000,
+            &mut std::collections::HashMap::new(),
+        )
+        .unwrap();
+    let after = cache.render_counters();
+    assert_eq!(after.offline_graph_dag, before.offline_graph_dag + 1);
+    assert!(audio.iter().any(|sample| *sample != 0.0));
+
+    let mut serial = RenderCache::new();
+    serial.set_worker_options(crate::render_parallel::RenderWorkerOptions::new(
+        std::num::NonZeroUsize::new(1).unwrap(),
+    ));
+    let serial_before = serial.render_counters();
+    let serial_audio = serial
+        .render_full(
+            &project,
+            Path::new("unused.sf2"),
+            8000,
+            &mut std::collections::HashMap::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        serial.render_counters().offline_graph_dag,
+        serial_before.offline_graph_dag
+    );
+    assert_eq!(audio, serial_audio);
+}

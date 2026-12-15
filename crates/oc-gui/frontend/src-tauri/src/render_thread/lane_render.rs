@@ -25,6 +25,7 @@ struct LaneBlock<'a> {
     chunk_start: u64,
     source_end: u64,
     actual_frames: usize,
+    suspended: &'a [bool],
 }
 
 /// One lane's mutable state for one block.
@@ -292,6 +293,11 @@ impl RenderState {
         Option<&'a mut AudioGraph>,
     ) {
         let lanes = self.renderers.len();
+        let suspended = self
+            .exact_seek
+            .as_ref()
+            .filter(|_| self.seek_target.is_some())
+            .map_or(&[][..], |history| history.suspended_lanes());
         let sources = LaneSources {
             block: LaneBlock {
                 events: &self.events,
@@ -302,6 +308,7 @@ impl RenderState {
                 chunk_start,
                 source_end,
                 actual_frames,
+                suspended,
             },
             renderers: DisjointSlice::new(&mut self.renderers),
             outputs: DisjointSlice::new(&mut self.source_outputs),
@@ -504,12 +511,12 @@ pub(super) struct TrackSources {
 
 /// One clip lane, addressed for one block only.
 #[derive(Clone, Copy)]
-struct ClipRef(*const oc_engine::clip_lane::ClipLane);
+struct ClipRef(*const oc_engine::clip_lane::PlaybackLane);
 
 // A clip lane is shared by reference with the track job that mixes it.
 const _: () = {
     const fn shared<T: Sync>() {}
-    shared::<oc_engine::clip_lane::ClipLane>();
+    shared::<oc_engine::clip_lane::PlaybackLane>();
 };
 
 // SAFETY: an address is set only while the clip lanes are borrowed for one
@@ -593,10 +600,12 @@ impl TrackSources {
                 .map(|clip| (clip, clip_lanes.get(clip).map_or(0, |lane| lane.track()))),
         );
         self.clip_lanes.clear();
-        self.clip_lanes.extend(
-            (0..clip_lanes.len())
-                .filter_map(|clip| clip_lanes.get(clip).map(|lane| ClipRef(lane as *const _))),
-        );
+        self.clip_lanes
+            .extend((0..clip_lanes.len()).filter_map(|clip| {
+                clip_lanes
+                    .playback_lane(clip)
+                    .map(|lane| ClipRef(lane as *const _))
+            }));
         self.aux_starts.clear();
         self.aux_starts.resize(tracks + 1, 0);
         for &(track, _) in aux_buffers.keys() {
@@ -702,6 +711,16 @@ impl BlockSources for LaneSources<'_> {
     }
 
     unsafe fn render(&self, lane: usize) {
+        if self.block.suspended.get(lane) == Some(&true) {
+            // SAFETY: this job owns these lane outputs. Empty buffers
+            // contribute silence in both the staged and scheduled mix.
+            unsafe {
+                self.audio.get(lane).clear();
+                self.aux.get(lane).iter_mut().for_each(Vec::clear);
+                *self.errors.get(lane) = None;
+            }
+            return;
+        }
         let started = std::time::Instant::now();
         // SAFETY: the caller renders each lane once per block and touches
         // none of its state concurrently, so every element is borrowed by
