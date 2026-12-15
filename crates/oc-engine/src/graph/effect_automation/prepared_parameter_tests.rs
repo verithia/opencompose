@@ -188,7 +188,8 @@ mod prepared_parameter_tests {
             let mut left = [0.125; 256];
             let mut right = left;
             let key = [0.25; 256];
-            let clock = PluginTransport::new(0, 48000, 120.);
+            let document = project("@project\n  tempo: 120\n    @1:2 60\n");
+            let clock = PluginTransport::from_project(32, 48_000, &document.properties).unwrap();
             let input = match detector {
                 1 => Detector::Key(&key),
                 2 => Detector::Control(&key[..128]),
@@ -207,6 +208,15 @@ mod prepared_parameter_tests {
             );
             assert_eq!(after.resolved.load(Ordering::Relaxed), 2);
             assert_eq!(after.named.load(Ordering::Relaxed), 0);
+            let segments = after.segments.lock().unwrap();
+            let mut next = 32;
+            for &(start, frames, _, kind, key_length) in segments.iter() {
+                assert_eq!(start, next);
+                assert_eq!(kind, detector);
+                assert_eq!(key_length, frames * [0, 2, 1][usize::from(detector)]);
+                next += frames as u64;
+            }
+            assert_eq!(next, 160);
             assert!(
                 after.writes.lock().unwrap().len() > 200,
                 "f64 changes sharing f32 payloads are not coalesced"

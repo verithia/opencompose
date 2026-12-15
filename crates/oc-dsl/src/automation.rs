@@ -767,6 +767,40 @@ impl LaneCurve {
         }
     }
 
+    /// Leading samples of a held envelope value, ending at the next knot or
+    /// the end of the clip. Moving segments and LFOs use the usual evaluator.
+    pub fn constant_envelope_prefix(&self, start: u64, frames: u64, value: f64) -> u64 {
+        if self.is_lfo()
+            || !value.is_finite()
+            || frames == 0
+            || start
+                .checked_add(frames)
+                .is_none_or(|end| end > (1_u64 << 53))
+        {
+            return 0;
+        }
+        let sample = start as f64;
+        let clip_end = self.span.map_or(f64::INFINITY, |(_, end)| end);
+        let next_index = self
+            .points
+            .partition_point(|point| point.position <= sample);
+        let next = self.points.get(next_index);
+        if let (Some(index), Some(next)) = (next_index.checked_sub(1), next) {
+            let current = &self.points[index];
+            if current.curve != Curve::Stairs
+                && (current.value.to_bits() != next.value.to_bits()
+                    || current.value.to_bits() == (-0.0_f64).to_bits())
+            {
+                return 0;
+            }
+        }
+        if self.envelope_value(sample).map(f64::to_bits) != Some(value.to_bits()) {
+            return 0;
+        }
+        let boundary = next.map_or(clip_end, |point| clip_end.min(point.position));
+        ((boundary - sample).ceil() as u64).min(frames)
+    }
+
     /// Envelope value at an absolute sample.
     ///
     /// `None` means the lane writes nothing: outside a clip's span, or before
@@ -1241,6 +1275,89 @@ mod tests {
         let lfo = curve(Some((10.0, 30.0)), vec![point], LaneMode::Lfo);
         assert_eq!(lfo.inactive_envelope_prefix(0, 100), 0);
     }
+
+    #[test]
+    fn constant_envelope_prefix_stops_at_jumps_curves_and_clip_edges() {
+        let point = |position, value, curve| LanePoint {
+            position,
+            value,
+            curve,
+            tension: 1.0,
+            curvature: 0.0,
+            curvature_scale: 1.0,
+        };
+        let curve = LaneCurve {
+            value_mapping: None,
+            points: vec![
+                point(12.0, 0.2, Curve::Stairs),
+                point(20.0, 0.2, Curve::Linear),
+                point(20.0, 0.9, Curve::Linear),
+                point(29.0, 0.9, Curve::Exponential),
+                point(40.0, 0.1, Curve::Linear),
+            ],
+            mode: LaneMode::Envelope,
+            lfo: None,
+            smoothing_ms: 0.0,
+            sample_rate: 48_000,
+            span: Some((8.0, 43.0)),
+        };
+        for (start, value, length) in [
+            (7, 0.2, 0),
+            (8, 0.2, 4),
+            (12, 0.2, 8),
+            (20, 0.9, 9),
+            (29, 0.9, 0),
+            (40, 0.1, 3),
+            (43, 0.1, 0),
+            (1_u64 << 53, 0.1, 0),
+        ] {
+            assert_eq!(curve.constant_envelope_prefix(start, 50, value), length);
+            for sample in start..start + length {
+                assert_eq!(curve.envelope_value(sample as f64), Some(value));
+            }
+        }
+    }
+    #[test]
+    fn cursor_matches_random_access_across_seek_clip_edges_and_double_knots() {
+        let lane = |span| LaneCurve {
+            value_mapping: None,
+            points: [
+                (12.0, 0.2, Curve::Stairs, 0.0),
+                (20.0, 0.2, Curve::Linear, 0.0),
+                (20.0, 0.9, Curve::Exponential, 3.0_f64),
+                (30.0, 0.3, Curve::Smooth, 0.0),
+                (40.0, 0.5, Curve::Linear, 0.0),
+            ]
+            .into_iter()
+            .map(|(position, value, curve, curvature)| LanePoint {
+                position,
+                value,
+                curve,
+                tension: 0.75,
+                curvature,
+                curvature_scale: 1.0 / curvature.exp_m1(),
+            })
+            .collect(),
+            mode: LaneMode::Envelope,
+            lfo: None,
+            smoothing_ms: 0.0,
+            sample_rate: 48_000,
+            span,
+        };
+        let mut cursor = usize::MAX;
+        for curve in [lane(Some((8.0, 43.0))), lane(None)] {
+            for sample in (0..47).chain([21, 20, 39, 12, 19, 35, 11, 23, u64::MAX]) {
+                assert_eq!(
+                    curve
+                        .envelope_value_cached(sample as f64, &mut cursor)
+                        .map(f64::to_bits),
+                    curve.envelope_value(sample as f64).map(f64::to_bits),
+                    "sample {sample}"
+                );
+            }
+        }
+    }
+
     use crate::ast::{EffectType, ParamValue};
 
     fn effect(effect_type: EffectType) -> Effect {

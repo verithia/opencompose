@@ -91,6 +91,7 @@ pub(super) struct ParamLane {
     smoothing: Option<f64>,
     /// Next sample to evaluate.
     cursor: u64,
+    envelope_cursor: usize,
     /// Smoother output; meaningful once the lane has started.
     filtered: f64,
     started: bool,
@@ -132,12 +133,19 @@ impl ParamLane {
         }
     }
 
-    fn curve_at(&self, sample: u64, tempo: Option<SampleTempo>) -> Option<f64> {
-        let curve = self.input.timeline()?;
+    fn curve_at(
+        input: &ParamInput,
+        sample: u64,
+        tempo: Option<SampleTempo>,
+        envelope_cursor: Option<&mut usize>,
+    ) -> Option<f64> {
+        let curve = input.timeline()?;
         if curve.is_lfo() {
             let quarter = tempo.map_or(0.0, |tempo| tempo.quarter_at(sample));
             let cycles = curve.lfo_cycles(quarter, sample)?;
             curve.lfo_value(cycles)
+        } else if let Some(cursor) = envelope_cursor {
+            curve.envelope_value_cached(sample as f64, cursor)
         } else {
             curve.envelope_value(sample as f64)
         }
@@ -146,7 +154,7 @@ impl ParamLane {
     /// Target at `sample`; absent before a lane or CC source starts writing.
     fn target_at(&self, sample: u64, tempo: Option<SampleTempo>) -> Option<f64> {
         self.held_target().or_else(|| {
-            let value = self.curve_at(sample, tempo)?;
+            let value = Self::curve_at(&self.input, sample, tempo, None)?;
             Some(self.link.as_ref().map_or(value, |link| link.apply(value)))
         })
     }
@@ -162,7 +170,8 @@ impl ParamLane {
         let target = if let Some(held) = held {
             held
         } else {
-            let mut target = self.curve_at(sample, tempo)?;
+            let mut target =
+                Self::curve_at(&self.input, sample, tempo, Some(&mut self.envelope_cursor))?;
             if let Some(link) = &mut self.link {
                 if let Some(alpha) = link.source_smoothing {
                     target = link
@@ -293,6 +302,7 @@ impl CompiledAutomation {
                     )
                 }),
                 cursor: 0,
+                envelope_cursor: usize::MAX,
                 filtered: 0.0,
                 started: false,
                 applied: None,
@@ -514,19 +524,16 @@ impl AutomatedEffect {
                 }
                 let mut next_step = 0;
                 while next_step < span {
-                    let inactive = lane.input.timeline().map_or(0, |curve| {
-                        curve.inactive_envelope_prefix(lane.cursor, span - next_step)
-                    });
-                    if inactive > 0 {
-                        // An absent target leaves both smoothing and the last
-                        // applied value untouched, including during touch release.
-                        lane.cursor += inactive;
-                        next_step += inactive;
-                        continue;
-                    }
                     let step = next_step;
                     next_step += 1;
                     let Some(lane_value) = lane.next_value(tempo, held) else {
+                        // Only query the next inactive boundary once an
+                        // envelope has confirmed there is no write here.
+                        let inactive = lane.input.timeline().map_or(0, |curve| {
+                            curve.inactive_envelope_prefix(lane.cursor, span - next_step)
+                        });
+                        lane.hold(inactive);
+                        next_step += inactive;
                         continue;
                     };
                     if step < fade_end {
@@ -547,6 +554,20 @@ impl AutomatedEffect {
                     if lane.applied != Some(lane_value) {
                         events.push((offset + step, index, lane_value));
                         lane.applied = Some(lane_value);
+                    } else if matches!(plan, TouchPlan::Lane)
+                        && lane.link.is_none()
+                        && let Some(curve) = lane.input.timeline()
+                    {
+                        // The last evaluated value already settled here. Skip
+                        // only while the target itself equals that value, so
+                        // a one-pole that is still moving keeps every step.
+                        let held = curve.constant_envelope_prefix(
+                            lane.cursor,
+                            span - next_step,
+                            lane_value,
+                        );
+                        lane.cursor += held;
+                        next_step += held;
                     }
                 }
             }
@@ -574,10 +595,13 @@ impl AutomatedEffect {
         let limit =
             (self.inner.max_block_frames().max(1) as usize).min(MAX_AUTOMATION_BLOCK_FRAMES);
         let mut position = 0usize;
+        let start = transport.map_or(0, |transport| transport.sample_pos);
+        let mut chunk_transport = transport.cloned();
         while position < frames {
             let chunk_end = (position + limit).min(frames);
-            let chunk_transport = transport
-                .map(|transport| transport.at_sample(transport.sample_pos + position as u64));
+            if let Some(transport) = &mut chunk_transport {
+                transport.sample_pos = start + position as u64;
+            }
             self.process_span(
                 &mut buffer[position * 2..chunk_end * 2],
                 input.slice(position, chunk_end),
@@ -616,13 +640,18 @@ impl AutomatedEffect {
         events.clear();
         debug_assert!(events.capacity() >= self.lanes.len() * frames);
         self.collect_events(&mut events, start, frames as u64, sample_rate);
-        // Lanes emit at most one event per sample. Lane index preserves the
-        // declared writer order at equal offsets without a stable-sort buffer.
-        events.sort_unstable_by_key(|(offset, lane, _)| (*offset, *lane));
+        // A single lane already emits in sample order. With multiple lanes,
+        // the lane index preserves writer order at equal offsets.
+        if self.lanes.len() > 1 {
+            events.sort_unstable_by_key(|(offset, lane, _)| (*offset, *lane));
+        }
         if let Some(slot) = &mut self.slot {
             slot.capture(buffer, &mut events, &self.lanes);
         }
 
+        // Each call still sees its exact position. Reuse the retained clock
+        // across subblocks, which may be as short as one audio sample.
+        let mut segment_transport = transport.cloned();
         if self.inner.supports_param_offsets() {
             // Queue points per device-sized chunk: hosts only accept offsets
             // inside the block they are about to process.
@@ -630,8 +659,9 @@ impl AutomatedEffect {
             let mut position = 0usize;
             let mut index = 0usize;
             while position < frames {
-                let segment_transport =
-                    transport.map(|transport| transport.at_sample(start + position as u64));
+                if let Some(transport) = &mut segment_transport {
+                    transport.sample_pos = start + position as u64;
+                }
                 let maximum = limit.min(frames - position);
                 let chunk_frames = segment_transport
                     .as_ref()
@@ -682,40 +712,16 @@ impl AutomatedEffect {
                 .map_or(frames, |(offset, _, _)| (*offset as usize).min(frames));
             let segment_end = next.max(position + 1);
             let segment = &mut buffer[position * 2..segment_end * 2];
-            let segment_transport =
-                transport.map(|transport| transport.at_sample(start + position as u64));
-            match input {
-                Detector::Key(sidechain) if sidechain.len() >= segment_end * 2 => {
-                    let key = &sidechain[position * 2..segment_end * 2];
-                    self.inner.process_with_context(
-                        segment,
-                        AudioProcessContext {
-                            sample_rate,
-                            transport: segment_transport.as_ref(),
-                            input: AudioProcessInput::Sidechain(key),
-                        },
-                    );
-                }
-                Detector::Control(control) => {
-                    let span = control.get(position..segment_end).unwrap_or(&[]);
-                    self.inner.process_with_context(
-                        segment,
-                        AudioProcessContext {
-                            sample_rate,
-                            transport: segment_transport.as_ref(),
-                            input: AudioProcessInput::Control(span),
-                        },
-                    );
-                }
-                _ => self.inner.process_with_context(
-                    segment,
-                    AudioProcessContext {
-                        sample_rate,
-                        transport: segment_transport.as_ref(),
-                        input: AudioProcessInput::Main,
-                    },
-                ),
+            if let Some(transport) = &mut segment_transport {
+                transport.sample_pos = start + position as u64;
             }
+            self.process_chunk(
+                segment,
+                input,
+                position,
+                segment_end,
+                segment_transport.as_ref(),
+            );
             position = segment_end;
         }
         self.events = events;
@@ -802,6 +808,7 @@ fn compile_lane(
         link: None,
         smoothing,
         cursor: 0,
+        envelope_cursor: usize::MAX,
         filtered: 0.0,
         started: false,
         applied: None,

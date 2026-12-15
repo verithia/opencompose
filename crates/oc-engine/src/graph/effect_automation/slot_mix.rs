@@ -58,25 +58,14 @@ impl SlotMix {
         if frames > MAX_DRY_DELAY_FRAMES {
             return Err(BlockPreparationError::CapacityExceeded);
         }
-        let size = frames as usize * 2;
-        if size != self.delay.buffer.len() {
-            let mut buffer = Vec::new();
-            buffer
-                .try_reserve_exact(size)
-                .map_err(|_| BlockPreparationError::CapacityExceeded)?;
-            buffer.resize(size, 0.0);
-            self.delay = StereoDelayCompensator {
-                buffer,
-                position: 0,
-            };
-        }
-        Ok(())
+        self.delay
+            .try_set_frames(frames)
+            .map_err(|_| BlockPreparationError::CapacityExceeded)
     }
 
     pub(super) fn reset(&mut self) {
         self.current = self.initial;
-        self.delay.position = 0;
-        self.delay.buffer.fill(0.0);
+        self.delay.reset();
     }
 
     pub(super) fn seek(
@@ -206,8 +195,7 @@ mod tests {
             None
         }
         fn reset(&mut self) {
-            self.0.buffer.fill(0.0);
-            self.0.position = 0;
+            self.0.reset();
         }
         fn name(&self) -> &str {
             "latent gain"

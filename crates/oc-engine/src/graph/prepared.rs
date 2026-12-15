@@ -478,11 +478,7 @@ impl AudioGraph {
         {
             return Err(SeekHistoryGraph::ExternalTrackInputs);
         }
-        if self
-            .direct_delays
-            .iter()
-            .any(|delay| !delay.buffer.is_empty())
-        {
+        if self.direct_delays.iter().any(|delay| !delay.is_empty()) {
             return Err(SeekHistoryGraph::RouteDelay);
         }
         if self.spectrum.is_some() {
@@ -688,31 +684,55 @@ impl AudioGraph {
         stems: &mut Option<&mut StemCapture>,
     ) {
         for route in &plan.routes {
-            routed.clear();
-            routed.extend_from_slice(source);
-            if let Some(delay) = self.bus_route_delays.get_mut(&route.delay_key) {
+            let to_master = route.target == "master";
+            let capture = if to_master {
+                stems.as_deref_mut()
+            } else {
+                None
+            };
+            let mut target = if to_master {
+                Some(&mut *master)
+            } else {
+                self.bus_chains
+                    .get_mut(&route.target)
+                    .map(|bus| bus.buffer.as_mut_slice())
+            };
+            let delay = self.bus_route_delays.get_mut(&route.delay_key);
+            let signal = if let Some(delay) = delay.filter(|delay| !delay.is_empty()) {
+                if capture.is_none()
+                    && let Some(target) = target.as_deref_mut()
+                    && target.len() >= source.len()
+                {
+                    delay.mix_into(source, target);
+                    continue;
+                }
+                // A captured stem needs the delayed samples separately. A
+                // short or missing destination still consumes the full block.
+                routed.clear();
+                routed.extend_from_slice(source);
                 delay.process(routed);
-            }
-            if route.target == "master" {
-                if let Some(capture) = stems.as_deref_mut() {
-                    if capture.capture_master_inputs {
-                        capture
-                            .master_inputs
-                            .push((format!("bus:{}", plan.name), routed.clone()));
-                    }
-                    if capture.align_master_exports && capture.selection.captures_bus(&plan.name) {
-                        if let Some((name, samples)) = capture.buses.last_mut()
-                            && *name == plan.name
-                        {
-                            sum_buffer(samples, routed, 1.0);
-                        } else {
-                            capture.buses.push((plan.name.clone(), routed.clone()));
-                        }
+                routed.as_slice()
+            } else {
+                source
+            };
+            if let Some(capture) = capture {
+                if capture.capture_master_inputs {
+                    capture
+                        .master_inputs
+                        .push((format!("bus:{}", plan.name), signal.to_vec()));
+                }
+                if capture.align_master_exports && capture.selection.captures_bus(&plan.name) {
+                    if let Some((name, samples)) = capture.buses.last_mut()
+                        && *name == plan.name
+                    {
+                        sum_buffer(samples, signal, 1.0);
+                    } else {
+                        capture.buses.push((plan.name.clone(), signal.to_vec()));
                     }
                 }
-                sum_buffer(master, routed, 1.0);
-            } else if let Some(target) = self.bus_chains.get_mut(&route.target) {
-                sum_buffer(&mut target.buffer, routed, 1.0);
+            }
+            if let Some(target) = target {
+                sum_buffer(target, signal, 1.0);
             }
         }
     }
