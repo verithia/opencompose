@@ -39,8 +39,23 @@ impl std::fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
-struct Held {
+// A child created during the hold can share the description until exec.
+// Release the reservation at our ownership boundary even in that interval.
+struct Reservation {
     _file: File,
+}
+
+#[cfg(unix)]
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Err(error) = crate::private_fs::unlock(&self._file) {
+            log::warn!("Could not release the process lock: {error}");
+        }
+    }
+}
+
+struct Held {
+    _reservation: Reservation,
     holders: usize,
 }
 
@@ -60,8 +75,8 @@ pub struct ProcessLock {
 /// Cleanup must never share a live project's lock, even in the same process.
 /// Separate file descriptions also prevent an open while removal is underway.
 pub(crate) struct CleanupLock {
-    _shared: File,
-    _local: File,
+    _shared: Reservation,
+    _local: Reservation,
 }
 
 impl CleanupLock {
@@ -77,16 +92,16 @@ impl CleanupLock {
     }
 }
 
-fn lock_file(path: &Path) -> Result<File, LockError> {
+fn lock_file(path: &Path) -> Result<Reservation, LockError> {
     if let Some(parent) = path.parent() {
         crate::private_fs::ensure_dir(parent).map_err(LockError::Io)?;
     }
-    crate::private_fs::lock(path, LockMode::Exclusive, LockWait::NoWait).map_err(
-        |error| match error.kind() {
+    crate::private_fs::lock(path, LockMode::Exclusive, LockWait::NoWait)
+        .map(|file| Reservation { _file: file })
+        .map_err(|error| match error.kind() {
             io::ErrorKind::WouldBlock => LockError::InUse,
             _ => LockError::Io(error),
-        },
-    )
+        })
 }
 
 impl ProcessLock {
@@ -177,11 +192,11 @@ impl ProcessLock {
                 _shared: None,
             });
         }
-        let file = lock_file(&path)?;
+        let reservation = lock_file(&path)?;
         held.insert(
             path.clone(),
             Held {
-                _file: file,
+                _reservation: reservation,
                 holders: 1,
             },
         );
@@ -199,7 +214,7 @@ impl Drop for ProcessLock {
         if let Some(entry) = held.get_mut(&self.path) {
             entry.holders = entry.holders.saturating_sub(1);
             if entry.holders == 0 {
-                // Dropping the last description releases the lock.
+                // Release once, after the last local owner leaves.
                 held.remove(&self.path);
             }
         }
@@ -210,11 +225,11 @@ impl Drop for ProcessLock {
 mod tests {
     use super::*;
 
-    fn other_process(path: &Path) -> File {
+    fn other_process(path: &Path) -> Reservation {
         // A separate open is a separate file description, which is what a
         // second process presents to the lock; the same process can hold the
         // key again through the registry while this description stays locked.
-        crate::private_fs::lock(path, LockMode::Exclusive, LockWait::NoWait).unwrap()
+        lock_file(path).unwrap()
     }
 
     #[test]
@@ -269,6 +284,29 @@ mod tests {
             .status().unwrap();
         assert!(status.success());
         assert!(root.join("refused").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_description_cannot_extend_a_project_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("locks/song.lock");
+        let first = ProcessLock::acquire(&path).unwrap();
+        let last = ProcessLock::acquire(&path).unwrap();
+        // A concurrent process launch can retain this description until exec.
+        let inherited = held().lock().unwrap()[&path]
+            ._reservation
+            ._file
+            .try_clone()
+            .unwrap();
+        drop(first);
+        assert!(matches!(lock_file(&path), Err(LockError::InUse)));
+        drop(last);
+        let new_writer = lock_file(&path).unwrap();
+        drop(inherited);
+        assert!(matches!(ProcessLock::acquire(&path), Err(LockError::InUse)));
+        drop(new_writer);
+        ProcessLock::acquire(&path).unwrap();
     }
 
     #[test]
