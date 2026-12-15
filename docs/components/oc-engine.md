@@ -52,6 +52,11 @@ grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
 only the mix and requested taps.
 
+For a static clip-only window the decoder writes directly into the track
+buffer. The graph takes that buffer after width classification. The request
+reserves up to eight width probes of 8 MiB each against the source budget.
+Block callers borrow the completed master until the next graph operation.
+
 A sampler-only audition can retain an exact prefix across forward and backward
 requests. The admission check charges a 32,768-frame stereo block for each
 placement source and the graph scratch against 64 MiB. The retained master

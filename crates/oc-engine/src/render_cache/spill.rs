@@ -347,7 +347,7 @@ impl RenderCache {
                     capture,
                 )?;
             }
-            master.extend(block);
+            master.extend_from_slice(block);
             self.report_progress(RenderStage::Mixing, end, layout.render_total);
         }
         if render_cancel::stopped(cancel) {

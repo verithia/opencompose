@@ -217,7 +217,7 @@ impl SamplerPrefix {
         for event in events {
             lanes[event.track_index].events.push(event.clone());
         }
-        let graph = cache.graph_for(expanded, cache.sample_rate, None)?;
+        let mut graph = cache.graph_for(expanded, cache.sample_rate, None)?;
         if !fits_sampler_block(&graph, lanes.len()) {
             return Ok(None);
         }
@@ -231,6 +231,9 @@ impl SamplerPrefix {
         {
             return Ok(None);
         }
+        // Later extensions can grow to a whole block. Reserve once so an
+        // odd-sized first request cannot double the routing buffers.
+        graph.prepare(BLOCK).map_err(|error| error.to_string())?;
         Ok(Some(Self {
             project: requested.clone(),
             root: cache.resource_root.clone(),
@@ -613,7 +616,7 @@ impl SamplerPrefix {
                 if buffers.iter().all(Vec::is_empty) {
                     buffers[0].resize(samples, 0.0);
                 }
-                output.copy_from_slice(&graph.mix_processed_in_pool(
+                output.copy_from_slice(graph.mix_processed_in_pool(
                     &mut buffers,
                     Some(transport.clone()),
                     None,

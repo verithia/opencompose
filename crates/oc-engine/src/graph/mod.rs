@@ -2999,6 +2999,7 @@ impl AudioGraph {
             bus_workers,
             None,
         )
+        .to_vec()
     }
 
     /// Reuse an offline request's source workers for independent bus chains.
@@ -3011,7 +3012,7 @@ impl AudioGraph {
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
         block_workers: Option<&mut crate::block_workers::BlockWorkers>,
-    ) -> Vec<f32> {
+    ) -> &[f32] {
         let Some(prepared) = self.mix_to_scratch(
             track_buffers,
             transport,
@@ -3020,11 +3021,9 @@ impl AudioGraph {
             bus_workers,
             block_workers,
         ) else {
-            return Vec::new();
+            return &[];
         };
-        let output = prepared.master.clone();
-        self.prepared = Some(prepared);
-        output
+        &self.prepared.insert(prepared).master
     }
 
     /// Final mix on a disposable offline graph. Move its completed master

@@ -601,6 +601,9 @@ impl RenderCache {
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
         scratch.mix_pcm_budget = self.mix_pcm_budget;
+        // Direct clips publish width evidence separately. No later stage
+        // reads the source buffers after the mix takes ownership.
+        scratch.consume_source_buffers = matches!(purpose, ScratchPurpose::DirectClips { .. });
         if stems {
             // A pre-fader request keeps its tap point on the scratch pass.
             if self.pre_fader_capture() {

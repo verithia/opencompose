@@ -2103,6 +2103,22 @@ fn direct_clip_windows_keep_early_stereo_proof_and_mix_only_the_suffix() {
 }
 
 #[test]
+fn direct_clip_windows_move_the_source_into_the_mix_within_budget() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32000, 0.25, 18000);
+    let project = direct_clip_project(true);
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    // A 1,000-frame range plus guard fits one stereo track and the master.
+    // Retaining a second copy of the track would force a whole-song spill.
+    cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(9000 * 8 * 2);
+    let output = sample_window(&mut cache, &project, 50123, 51123).unwrap();
+    assert!(output.audio.iter().any(|sample| sample.abs() > 0.01));
+    assert_eq!(cache.render_counters().direct_clip_mix_frames, 9000);
+    assert_eq!(cache.render_counters().full_render_calls, 0);
+}
+
+#[test]
 fn direct_clip_terminal_windows_keep_width_gain_and_full_horizon() {
     for mono_frames in [18_000, usize::MAX] {
         let root = tempfile::tempdir().unwrap();

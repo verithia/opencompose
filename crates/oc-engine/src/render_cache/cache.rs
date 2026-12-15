@@ -651,7 +651,9 @@ impl RenderCache {
             let extra = u64::from(chain.latency_samples())
                 .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
                 .ok_or("Source insert render length overflow")?;
-            if included(track) {
+            // Direct clips decode straight into the already charged track
+            // buffer. They have no separate instrument or insert lane PCM.
+            if included(track) && !matches!(scope, RenderScope::DirectClips(..)) {
                 let frames = total_frames
                     .checked_add(extra)
                     .and_then(|frames| usize::try_from(frames).ok())
@@ -663,6 +665,14 @@ impl RenderCache {
             extra_frames.push(extra);
         }
         let mut source_memory = PcmBudget::default();
+        if matches!(scope, RenderScope::DirectClips(..)) {
+            direct_audio::admit_width_probes(
+                &mut source_memory,
+                worker_options.workers(),
+                num_tracks,
+            )
+            .map_err(ScopedRenderError::PcmBudget)?;
+        }
         if let Err(error) = track_frames
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
