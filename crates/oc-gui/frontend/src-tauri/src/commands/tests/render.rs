@@ -2238,13 +2238,15 @@ fn disconnected_authored_track_survives_stem_exports_without_reaching_the_mix() 
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
+@clip a
+  - first | preset: tone, routes: []
+    C4 q
 @track row
-  @clip a [0q - 1q]
-    - first | preset: tone, routes: []
-      C4 q
+  clip: a [0q - 1q]
   @clip b [1q - 2q]
     - second | preset: tone
       E4 q
+  clip: a [2q - 3q]
 "#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
@@ -2290,13 +2292,25 @@ fn disconnected_authored_track_survives_stem_exports_without_reaching_the_mix() 
             .map(Result::unwrap)
             .collect::<Vec<_>>()
     };
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join("stems.json")).unwrap()).unwrap();
+    let names: Vec<_> = manifest["stems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stem| stem["role"] == "track")
+        .map(|stem| stem["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["clip.a.first", "clip.b.second"]);
     let track = read("duet-clip-a-first.wav");
     let mix = read("duet-mix.wav");
-    // At 120 bpm the disconnected note occupies the first half-second.
+    // At 120 bpm the disconnected notes occupy the first and third half-seconds.
     assert!(track[9600..38400].iter().any(|v| v.abs() > 0.01));
     assert!(track[57600..86400].iter().all(|v| v.abs() < 1e-6));
     assert!(mix[9600..38400].iter().all(|v| v.abs() < 1e-6));
     assert!(mix[57600..86400].iter().any(|v| v.abs() > 0.01));
+    assert!(track[105600..134400].iter().any(|v| v.abs() > 0.01));
+    assert!(mix[105600..134400].iter().all(|v| v.abs() < 1e-6));
 
     let agent = dir.path().join("agent");
     std::fs::create_dir(&agent).unwrap();

@@ -45,6 +45,16 @@ const DEFAULT_RENDER_TAIL_SECONDS: u32 = 2;
 pub const MAX_DECLARED_PLUGIN_TAIL_SECONDS: u32 = 30;
 
 type AuxOutputBuffers = HashMap<(usize, usize), Vec<f32>>;
+pub(crate) type StemBlockSink = Box<
+    dyn FnMut(
+            &Project,
+            std::ops::Range<usize>,
+            usize,
+            &mut crate::graph::StemCapture,
+        ) -> Result<(), String>
+        + Send
+        + Sync,
+>;
 
 mod builtin;
 mod cache;
@@ -64,6 +74,8 @@ pub(crate) use vst2_runtime::encode_vst2_score;
 #[cfg(target_os = "macos")]
 pub(crate) use vst2_runtime::queue_translated_score;
 mod source_horizon;
+mod spill;
+pub(crate) use spill::disk_pool as render_disk_pool;
 mod vst2_batch;
 mod vst2_group;
 mod vst2_prepare;
@@ -208,6 +220,8 @@ enum RenderScope<'a> {
     Tracks(&'a [usize]),
     /// Full source and post-track-FX history for width witnesses, without a mix.
     TrackWidths(&'a [usize]),
+    /// Render an admitted subset of sources and their inserts at the full horizon.
+    SourceBatch { tracks: &'a [usize], frames: u64 },
     /// A time window of the timeline from silence; previews only.
     Window(&'a RangeRenderRequest),
     /// A cold full-mix prefix eligible for a sampler continuation. The request
@@ -223,7 +237,9 @@ impl<'a> RenderScope<'a> {
     fn tracks(&self) -> Option<&'a [usize]> {
         match self {
             Self::Full => None,
-            Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
+            Self::Tracks(tracks) | Self::TrackWidths(tracks) | Self::SourceBatch { tracks, .. } => {
+                Some(tracks)
+            }
             Self::Window(request) | Self::DirectClips(request, _) => request.tracks.as_deref(),
             Self::SamplerWindow(fallback, _) => fallback.and_then(|r| r.tracks.as_deref()),
         }
@@ -243,6 +259,10 @@ impl<'a> RenderScope<'a> {
 
     fn widths_only(&self) -> bool {
         matches!(self, Self::TrackWidths(_))
+    }
+
+    fn retains_selected_sources_only(&self) -> bool {
+        self.widths_only() || matches!(self, Self::SourceBatch { .. })
     }
 }
 
@@ -264,6 +284,7 @@ struct RenderPass<'a> {
 /// The offline graph stage a pass needs to complete.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GraphMixPurpose {
+    FullAudio,
     Audio,
     TrackWidths,
 }
@@ -277,6 +298,12 @@ struct GraphMixOptions<'a> {
     selection: Option<&'a [usize]>,
     window: Option<&'a WindowMix<'a>>,
     workers: crate::render_parallel::RenderWorkerOptions,
+}
+
+struct GraphMixOutput {
+    master: Vec<f32>,
+    layout: MixLayout,
+    spilled: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -340,6 +367,8 @@ pub struct RenderCache {
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
     consume_source_buffers: bool,
+    mix_pcm_budget: crate::render_memory::PcmBudget,
+    pub(crate) stem_block_sink: Option<StemBlockSink>,
     /// Directory used to resolve relative external plugin-state resources.
     /// CLI/GUI callers should bind this to the containing project directory.
     resource_root: Option<PathBuf>,
@@ -442,6 +471,8 @@ impl RenderCache {
             master_buffer: None,
             stem_capture: None,
             consume_source_buffers: false,
+            mix_pcm_budget: crate::render_memory::PcmBudget::default(),
+            stem_block_sink: None,
             resource_root: None,
             pre_roll_seconds: 0.0,
             native_state_stamps: HashMap::new(),
@@ -699,10 +730,22 @@ impl RenderCache {
         sample_rate: u32,
     ) -> Result<(Vec<f32>, crate::graph::StemCapture), String> {
         self.capture_export_stems();
+        let (audio, stems) =
+            self.render_once(project, soundfont, sample_rate, &mut HashMap::new())?;
+        Ok((audio, stems.ok_or("missing export stems")?))
+    }
+
+    /// Move source PCM into the mixer when no later command can reuse it.
+    pub(crate) fn render_once(
+        mut self,
+        project: &Project,
+        soundfont: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+    ) -> Result<(Vec<f32>, Option<crate::graph::StemCapture>), String> {
         self.consume_source_buffers = true;
-        let audio = self.render_full(project, soundfont, sample_rate, &mut HashMap::new())?;
-        let stems = self.stem_capture.take().ok_or("missing export stems")?;
-        Ok((audio, stems))
+        let audio = self.render_full(project, soundfont, sample_rate, plugin_instances)?;
+        Ok((audio, self.take_stems()))
     }
 
     /// Explicit offline export bounds, processed through the complete graph.

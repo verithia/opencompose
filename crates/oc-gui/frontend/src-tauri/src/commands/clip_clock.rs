@@ -68,14 +68,16 @@ impl ClipClockRequest {
         if mapped {
             return Err(ClipClockError::Mapped);
         }
+        let mut project = previous.clone();
         let next = if unchanged {
             source
         } else {
+            self.edit.apply(&mut project.clock);
             self.edit
                 .splice(source)
                 .map_err(|error| ClipClockError::Invalid(error.to_string()))?
         };
-        Candidate::parse_edit(next, previous)
+        Candidate::from_edit(project, |_| Ok(next))
             .map_err(|error| ClipClockError::Invalid(error.message))
     }
 

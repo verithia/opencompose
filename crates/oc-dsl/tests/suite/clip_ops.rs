@@ -169,7 +169,12 @@ fn split_partitions_the_note_and_keeps_only_outer_fades() {
     assert!(parts[0].fades.fade_in.is_some() && parts[0].fades.fade_out.is_none());
     assert!(parts[1].fades.fade_out.is_some() && parts[1].fades.fade_in.is_none());
     let plan = e.project().schedule().unwrap();
-    let events = &plan.instances["clip.song.x"].events;
+    let mut events: Vec<_> = plan
+        .instances
+        .values()
+        .flat_map(|instance| instance.events.iter())
+        .collect();
+    events.sort_by_key(|event| event.start);
     assert_eq!(
         events
             .iter()
@@ -339,12 +344,13 @@ fn rename_and_delete_resolve_definitions_by_identity() {
     );
     assert_eq!(e.project().presets.len(), 1);
     assert!(e.selection().contains(&id));
-    assert_eq!(
-        e.project().schedule().unwrap().instances["clip.melody.x"]
-            .preset
-            .name,
-        "bright"
-    )
+    let plan = e.project().schedule().unwrap();
+    assert_eq!(plan.instances.len(), 2);
+    assert!(
+        plan.instances
+            .values()
+            .all(|instance| instance.preset.name == "bright")
+    );
 }
 
 #[test]
@@ -389,8 +395,17 @@ fn clones_remap_owned_ids_control_targets_and_sidechain_scopes() {
         }],
     );
     let plan = e.project().schedule().unwrap();
-    assert_eq!(plan.instances["clip.copy.x"].preset.name, "sound");
-    assert_eq!(plan.instances["clip.song.x"].preset.name, "p");
+    assert!(
+        plan.instances
+            .values()
+            .any(|instance| instance.clip.name == "copy" && instance.preset.name == "sound")
+    );
+    assert!(
+        plan.instances
+            .values()
+            .filter(|instance| instance.clip.name == "song")
+            .all(|instance| instance.preset.name == "p")
+    );
     e.undo().unwrap();
     e.undo().unwrap();
     assert_eq!(e.project().tracks, original.tracks);

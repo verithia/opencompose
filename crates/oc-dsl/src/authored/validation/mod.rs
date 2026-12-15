@@ -204,6 +204,11 @@ pub struct Capabilities {
     pub max_expansion_bytes: Option<usize>,
     pub song_end: Option<Rational>,
     pub outputs: BTreeMap<PresetId, Vec<OutputPortDeclaration>>,
+    /// Full native facts for an endpoint: bus/pair identity and whether this
+    /// renderer can deliver it. Takes precedence over `outputs` while callers
+    /// migrate; a missing entry falls back to `outputs`, then to the source's
+    /// own declared ports.
+    pub native_outputs: BTreeMap<PresetId, Vec<crate::authored::routing::NativeOutputPort>>,
     pub hosted_parameters: BTreeMap<Device, BTreeSet<u32>>,
     pub sidechain_inputs: BTreeMap<EffectId, u32>,
 }
@@ -285,6 +290,8 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("output {} needs the loaded device's port names", selector.canonical_text())]
+    OutputFacts { selector: OutputSelector },
     #[error("inactive Dynamic EQ automation target '{target}': {kind}")]
     InactiveDynamicEq {
         target: Address,
@@ -421,6 +428,11 @@ impl Finding {
                 Output,
                 "Configure each resolved output once and put main on the instrument.",
             ),
+            OutputFacts { .. } => (
+                "authored.output_facts",
+                Output,
+                "Load the device to verify its selected output and insert chain.",
+            ),
             UnknownTarget { .. } => (
                 "authored.unknown_target",
                 Automation,
@@ -491,7 +503,7 @@ impl Finding {
         let mut rule = Rule::error(code, category, hint);
         if matches!(
             self.kind,
-            ShortLength | PresetUnused { .. } | HoldSuperseded { .. }
+            ShortLength | PresetUnused { .. } | HoldSuperseded { .. } | OutputFacts { .. }
         ) {
             rule.severity = Severity::Warning;
         }
@@ -584,7 +596,7 @@ struct Context<'a> {
     pad_notes: HashMap<PresetId, HashMap<&'a str, &'a Pitch>>,
     placements: HashMap<&'a str, &'a Placement>,
     buses: HashMap<&'a str, &'a Bus>,
-    ports: HashMap<PresetId, PortIndex<'a>>,
+    ports: routing::PortCatalog,
     active: HashSet<ClipId>,
     windows: HashMap<PlacementId, (Rational, Rational)>,
     local: HashSet<Key<'a>>,
@@ -609,7 +621,7 @@ fn run(project: &Project, caps: &Capabilities, document: Option<&Document>) -> V
             .map(|c| (c.name.as_str(), c))
             .collect(),
         buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
-        ports: HashMap::new(),
+        ports: routing::PortCatalog::new(project, caps),
         windows: HashMap::new(),
         active: HashSet::new(),
         local: HashSet::new(),

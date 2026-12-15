@@ -2504,17 +2504,17 @@ pub struct OutputPortDeclaration {
     pub name: Option<String>,
 }
 
-/// Resolve repeated selectors without copying display names. Missing and
+/// Index repeated selectors once per declared inventory. Missing and
 /// ambiguous selectors defer diagnostic allocation to the reporting owner.
 #[derive(Default)]
-pub(crate) struct PortIndex<'a> {
-    ordered: Vec<(u32, Option<&'a str>)>,
+pub(crate) struct PortIndex {
+    ordered: Vec<(u32, Option<std::sync::Arc<str>>)>,
     numbers: std::collections::HashSet<u32>,
-    names: std::collections::HashMap<&'a str, Option<u32>>,
+    names: std::collections::HashMap<std::sync::Arc<str>, Option<u32>>,
 }
 
-impl<'a> PortIndex<'a> {
-    pub fn new(ports: &'a [OutputPortDeclaration]) -> Self {
+impl PortIndex {
+    pub fn new(ports: &[OutputPortDeclaration]) -> Self {
         let mut index = Self::default();
         for port in ports {
             index.add(port.number, port.name.as_deref());
@@ -2522,8 +2522,9 @@ impl<'a> PortIndex<'a> {
         index
     }
 
-    pub fn add(&mut self, number: u32, name: Option<&'a str>) {
-        self.ordered.push((number, name));
+    pub fn add(&mut self, number: u32, name: Option<&str>) {
+        let name = name.map(std::sync::Arc::<str>::from);
+        self.ordered.push((number, name.clone()));
         if number != 0 {
             self.numbers.insert(number);
             if let Some(name) = name {
@@ -2544,12 +2545,16 @@ impl<'a> PortIndex<'a> {
         self.numbers.contains(&number).then_some(number)
     }
 
-    pub fn entries(&self) -> &[(u32, Option<&str>)] {
+    pub fn entries(&self) -> &[(u32, Option<std::sync::Arc<str>>)] {
         &self.ordered
     }
 
     pub fn error(&self, selector: &OutputSelector) -> OutputSelectorError {
-        resolve_ports(selector, self.ordered.iter().copied()).expect_err("unresolved port")
+        resolve_ports(
+            selector,
+            self.ordered.iter().map(|(n, name)| (*n, name.as_deref())),
+        )
+        .expect_err("unresolved port")
     }
 }
 

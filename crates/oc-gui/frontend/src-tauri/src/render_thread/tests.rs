@@ -525,6 +525,61 @@ fn streaming_captures_a_plugin_aux_pair_and_mixes_its_return() {
 }
 
 #[test]
+fn authored_auxiliary_insert_automation_reaches_the_streaming_graph() {
+    let candidate = crate::state::clip_document::Candidate::parse(
+        r#"@project "Auxiliary automation"
+  tempo: 120
+@preset p | source: vst3, plugin: "test.fake.two_bus_unity"
+  effects:
+    out("Bus 2"):
+      - gain: factor=0.5
+@clip c
+  - i | preset: p
+    C4 q
+  - i."Bus 2" | routes: [return]
+@clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
+  @0 0.25
+  @1 0.25
+@track t
+  clip: c [0 - 1]
+  clip: automation [0 - 1]
+@bus return"#
+            .into(),
+    )
+    .unwrap();
+    assert!(candidate.document.playback_gap.is_some());
+    let root = tempfile::tempdir().unwrap();
+    let app = crate::state::AppState::new();
+    {
+        let mut inner = app.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            root.path().join("aux.ocp"),
+            candidate,
+            true,
+        )
+        .unwrap();
+    }
+    let prepared = crate::commands::plugin_host::prepare_clap_playback(&app).unwrap();
+    assert!(prepared.matches(&app.lock_inner()));
+    let offline =
+        crate::commands::capture_offline_snapshot(&app, None, &Default::default()).unwrap();
+    assert_eq!(prepared.project, offline.project);
+    let mut state = super::RenderState::new(48_000);
+    state
+        .load_project(&prepared.project, PathBuf::new())
+        .unwrap();
+    assert_eq!(state.renderers[0].output_ports().len(), 2);
+    assert_eq!(state.source_outputs[0].aux_pairs(), &[1]);
+    let mixed = state.render_chunk(super::CHUNK_FRAMES);
+    for [left, right] in mixed[..256].as_chunks::<2>().0 {
+        assert!((*left - 0.5).abs() < 1e-6, "left {left}");
+        assert!((*right - 0.625).abs() < 1e-6, "right {right}");
+    }
+}
+
+#[test]
 fn streaming_reads_the_track_output_port() {
     use super::*;
     let text = "@project\n  tempo: 120\n@preset fake\n  source: vst3\n  plugin: \"test.fake.four_bus\"\n@track host | preset: fake, instrument: keys/kontakt, port: 2\n  @phrase line [1:1 - 2:1]\n    C4 q\n";

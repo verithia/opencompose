@@ -240,6 +240,16 @@ fn consecutive_native_vst3_instruments_keep_their_own_rendered_audio() {
     assert_eq!(late.len(), result.samples.len());
     assert!(early.iter().any(|sample| *sample != 0.0));
     assert!(late.iter().any(|sample| *sample != 0.0));
+    let peak = |stem: &[f32]| {
+        stem.iter()
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let ratio = peak(late) / peak(early);
+    assert!(
+        (ratio - 3.0).abs() < 0.001,
+        "expected distinct gains of 0.25 and 0.75, got peak ratio {ratio}"
+    );
     for ((&mix, &a), &b) in result.samples.iter().zip(early).zip(late) {
         assert!((mix - a - b).abs() < 1e-6, "mix={mix}, stems={a}, {b}");
     }
@@ -863,4 +873,39 @@ fn independent_performance_tracks_can_reuse_a_vst3_preset_without_sharing_an_ins
 }
 fn snapshot_render(source: &str, with_stems: bool) -> ComponentRender {
     component_render_bytes(&crate::snapshot(source), with_stems, true)
+}
+
+#[test]
+fn authored_auxiliary_insert_automation_reaches_the_real_cli_render() {
+    let result = component_render(
+        r#"@project "Auxiliary automation"
+  tempo: 120
+@preset p | source: vst3, plugin: "test.fake.two_bus"
+  effects:
+    out("Bus 2"):
+      - gain: factor=0.5
+@clip c
+  - i | preset: p
+    C4 q
+  - i.out2 | routes: [return]
+@clip automation | automation: clip(c).i.out("Bus 2").fx1.factor, hold
+  @0 0.25
+  @1 0.25
+@track t
+  clip: c [0 - 1]
+  clip: automation [0 - 1]
+@bus return"#,
+        false,
+    );
+    assert!(
+        result.output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.output.stderr)
+    );
+    assert!(result.exists);
+    assert!(result.samples.len() >= 256);
+    for [left, right] in result.samples[..256].as_chunks::<2>().0 {
+        assert!((*left - 0.5).abs() < 1e-6, "left {left}");
+        assert!((*right - 0.625).abs() < 1e-6, "right {right}");
+    }
 }

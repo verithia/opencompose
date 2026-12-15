@@ -7,7 +7,10 @@
 //! separate where their contributing inputs differ.
 
 use super::*;
-use crate::address::{EffectSelector, SidechainOwner};
+use lowering::PerformanceId;
+use routing::{
+    DetectorReceiver, DetectorRequest, OutputLookup, PortCatalog, ReceiverExpansion, UseId,
+};
 use std::collections::BTreeMap;
 
 /// Cap the request before deduplication, then independently cap the graph
@@ -26,8 +29,6 @@ pub enum PreviewError {
     Invalid,
     #[error("preview requires control receiver expansion")]
     Control,
-    #[error("preview requires a clip output detector context")]
-    ClipDetector,
 }
 
 type Result<T> = std::result::Result<T, PreviewError>;
@@ -70,7 +71,10 @@ pub struct RouteRef {
     /// Zero-based within that mix on this snapshot. None is implicit master.
     pub index: Option<usize>,
     pub to: Node,
-    /// Exact bus insert and its one-based auxiliary port, never a main sum.
+    /// A clip detector identifies the performance receiving the key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<PerformanceId>,
+    /// Exact insert and its one-based auxiliary port.
     pub detector: Option<Detector>,
 }
 
@@ -94,23 +98,31 @@ pub struct Plan {
 }
 
 struct Receivers<'a> {
-    buses: BTreeMap<&'a str, &'a Bus>,
-    labels: BTreeMap<(BusId, &'a str), EffectId>,
+    buses: BTreeMap<&'a str, BusId>,
+    presets: BTreeMap<&'a str, PresetId>,
+    lookup: OutputLookup<'a>,
+    catalog: &'a PortCatalog,
 }
 
 impl<'a> Receivers<'a> {
-    fn new(project: &'a Project) -> Self {
-        let mut labels = BTreeMap::new();
-        for bus in &project.buses {
-            for fx in &bus.effects {
-                if let Some(label) = fx.label.as_deref() {
-                    labels.insert((bus.id, label), fx.id);
-                }
-            }
-        }
+    fn new(
+        project: &'a Project,
+        catalog: &'a PortCatalog,
+        caps: &'a validation::Capabilities,
+    ) -> Self {
         Self {
-            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
-            labels,
+            buses: project
+                .buses
+                .iter()
+                .map(|bus| (bus.name.as_str(), bus.id))
+                .collect(),
+            presets: project
+                .presets
+                .iter()
+                .map(|p| (p.name.as_str(), p.id))
+                .collect(),
+            lookup: OutputLookup::new(project, catalog, caps),
+            catalog,
         }
     }
 
@@ -127,6 +139,7 @@ impl<'a> Receivers<'a> {
             index: None,
             to: Node::Master,
             detector: None,
+            receiver: None,
         };
         let Some(AuthoredRoutes::Explicit(routes)) = mix.map(|m| &m.routes) else {
             if paths.len() >= MAX_PREVIEW_ITEMS {
@@ -140,46 +153,70 @@ impl<'a> Receivers<'a> {
         }
         let bus = |name: &str| self.buses.get(name).copied().ok_or(PreviewError::Invalid);
         for (index, route) in routes.iter().enumerate() {
-            let (to, detector) = match &route.destination {
-                RouteDestination::Master => (Node::Master, None),
-                RouteDestination::Bus(name) => (Node::Bus(bus(name)?.id), None),
+            let entry = RouteRef {
+                index: Some(index),
+                ..implicit
+            };
+            match &route.destination {
+                RouteDestination::Master => paths.push(entry),
+                RouteDestination::Bus(name) => paths.push(RouteRef {
+                    to: Node::Bus(bus(name)?),
+                    ..entry
+                }),
                 RouteDestination::Sidechain {
                     owner,
                     effect,
                     input,
                 } => {
-                    if matches!(route.scope, Some(RouteScope::Placement(_))) {
-                        return Err(PreviewError::ClipDetector);
-                    }
-                    let SidechainOwner::Bus(name) = owner else {
-                        return Err(PreviewError::ClipDetector);
-                    };
-                    let bus = bus(name)?;
-                    let fx = match effect {
-                        EffectSelector::Position(n) => n
-                            .checked_sub(1)
-                            .and_then(|i| bus.effects.get(i))
-                            .map(|fx| fx.id),
-                        EffectSelector::Label(label) => {
-                            self.labels.get(&(bus.id, label.as_str())).copied()
-                        }
-                    }
-                    .ok_or(PreviewError::Invalid)?;
-                    (
-                        Node::Bus(bus.id),
-                        Some(Detector {
-                            effect: fx,
+                    let receivers = self
+                        .lookup
+                        .detectors(DetectorRequest {
+                            owner,
+                            effect,
                             input: *input,
-                        }),
-                    )
+                            scope: route.scope.as_ref(),
+                            layout: route.layout.as_deref(),
+                            expansion: ReceiverExpansion::Uses,
+                        })
+                        .map_err(|_| PreviewError::Invalid)?;
+                    if receivers.len() > MAX_PREVIEW_ITEMS - paths.len() {
+                        return Err(PreviewError::Limit);
+                    }
+                    for receiver in receivers {
+                        let (to, performance, effect) = match receiver {
+                            DetectorReceiver::Bus { bus, effect, .. } => {
+                                (Node::Bus(bus), None, effect)
+                            }
+                            DetectorReceiver::Clip {
+                                use_id:
+                                    UseId::Placement {
+                                        placement,
+                                        instrument,
+                                    },
+                                effect,
+                                ..
+                            } => (
+                                Node::Placement(placement),
+                                Some(PerformanceId {
+                                    placement,
+                                    instrument,
+                                }),
+                                effect,
+                            ),
+                            _ => return Err(PreviewError::Invalid),
+                        };
+                        paths.push(RouteRef {
+                            to,
+                            receiver: performance,
+                            detector: Some(Detector {
+                                effect,
+                                input: *input,
+                            }),
+                            ..entry
+                        });
+                    }
                 }
-            };
-            paths.push(RouteRef {
-                index: Some(index),
-                to,
-                detector,
-                ..implicit
-            });
+            }
         }
         Ok(())
     }
@@ -189,28 +226,26 @@ impl<'a> Receivers<'a> {
         match &clip.content {
             ClipContent::Sample(s) => self.mix(&mut paths, None, None, Some(&s.mix))?,
             ClipContent::Instrument(c) => {
-                let mut explicit = BTreeSet::new();
-                for output in &c.outputs {
-                    explicit.insert(output.instrument);
-                    self.mix(
-                        &mut paths,
-                        Some(output.instrument),
-                        Some(output.id),
-                        Some(&output.mix),
-                    )?;
-                }
                 for instrument in &c.instruments {
-                    if instrument.main_mix.is_some() || !explicit.contains(&instrument.id) {
+                    let preset = *self
+                        .presets
+                        .get(instrument.preset.as_str())
+                        .ok_or(PreviewError::Invalid)?;
+                    for output in self
+                        .catalog
+                        .selected_outputs(c, instrument.id, preset)
+                        .map_err(|_| PreviewError::Invalid)?
+                    {
                         self.mix(
                             &mut paths,
                             Some(instrument.id),
-                            None,
-                            instrument.main_mix.as_ref(),
+                            output.configuration,
+                            output.mix,
                         )?;
                     }
                 }
             }
-            ClipContent::Automation(_) => return Err(PreviewError::Control),
+            ClipContent::Automation(_) => {}
         }
         Ok(paths)
     }
@@ -319,6 +354,21 @@ pub fn resolve(
     tracks: &[TrackId],
     placements: &[PlacementId],
 ) -> std::result::Result<Option<Plan>, PreviewError> {
+    resolve_with(
+        project,
+        tracks,
+        placements,
+        &validation::Capabilities::default(),
+    )
+}
+
+/// Use locally prepared native output facts when resolving a preview selection.
+pub fn resolve_with(
+    project: &Project,
+    tracks: &[TrackId],
+    placements: &[PlacementId],
+    capabilities: &validation::Capabilities,
+) -> Result<Option<Plan>> {
     if tracks.is_empty() && placements.is_empty() {
         return Ok(None);
     }
@@ -327,7 +377,7 @@ pub fn resolve(
     }
     if project.check_session().is_err()
         || project
-            .validate()
+            .validate_with(capabilities)
             .iter()
             .any(|f| f.severity() == validation::Severity::Error)
     {
@@ -341,7 +391,8 @@ pub fn resolve(
     let mut unknown_tracks = tracks.clone();
     let mut unknown_placements = placements.clone();
     let mut roots = BTreeSet::new();
-    let receivers = Receivers::new(project);
+    let catalog = PortCatalog::new(project, capabilities);
+    let receivers = Receivers::new(project, &catalog, capabilities);
     let mut graph = Graph::default();
     graph.add(Node::Master, false, &[])?;
     for bus in &project.buses {
@@ -367,9 +418,6 @@ pub fn resolve(
                     .ok_or(PreviewError::Invalid)?,
             };
             if matches!(clip.content, ClipContent::Automation(_)) {
-                if !muted && (selected || direct) {
-                    return Err(PreviewError::Control);
-                }
                 continue;
             }
             if !muted && (selected || direct) {

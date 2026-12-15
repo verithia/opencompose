@@ -3,6 +3,7 @@
 use super::*;
 use crate::block_workers::BlockWorkers;
 use crate::graph::BlockSources;
+use crate::render_memory::PcmBudget;
 
 /// Whole-window sources prepared by the offline cache, submitted to the graph
 /// flow as the track inputs. Source decoding, decode caches, source inserts and
@@ -31,13 +32,22 @@ impl BlockSources for PreparedTrackSources {
 
 /// A full-span schedule retains an additional tap per pre-fader source
 /// and at most one routing scratch buffer per bus. Decline it before
-/// preparing the graph when that incremental storage exceeds 128 MiB.
-fn fits_offline_flow(samples: usize, pre_fader_tracks: usize, buses: usize) -> bool {
-    const MAX_EXTRA_SAMPLES: usize = (128 * 1024 * 1024) / size_of::<f32>();
-    pre_fader_tracks
-        .saturating_add(buses)
-        .saturating_mul(samples)
-        <= MAX_EXTRA_SAMPLES
+/// preparing the graph when that storage exceeds 128 MiB or the remaining
+/// whole-span PCM budget.
+fn fits_offline_flow(
+    mut budget: PcmBudget,
+    frames: usize,
+    pre_fader_tracks: usize,
+    buses: usize,
+) -> bool {
+    const MAX_EXTRA_BYTES: usize = 128 * 1024 * 1024;
+    let Some(buffers) = pre_fader_tracks.checked_add(buses) else {
+        return false;
+    };
+    PcmBudget::with_limit(MAX_EXTRA_BYTES)
+        .stereo(frames, buffers)
+        .is_ok()
+        && budget.stereo(frames, buffers).is_ok()
 }
 
 impl RenderCache {
@@ -107,7 +117,7 @@ impl RenderCache {
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
             if let Err(error) = crate::processing_failure::effect(instance, self.cancel.as_ref()) {
-                self.invalidate_failed_render();
+                self.discard_cached_pcm();
                 return Err(error.to_string());
             }
         }
@@ -121,14 +131,14 @@ impl RenderCache {
             &mut state_files,
         );
         if result.is_err() {
-            self.invalidate_failed_render();
+            self.discard_cached_pcm();
         } else {
             self.vst_state_files = state_files;
         }
         result
     }
 
-    fn invalidate_failed_render(&mut self) {
+    pub(super) fn discard_cached_pcm(&mut self) {
         self.render_horizon_samples = 0;
         self.duration_seconds = 0.0;
         self.mark_all_dirty();
@@ -499,19 +509,6 @@ impl RenderCache {
             .map(|event| event.sample)
             .max();
         crate::stage_log::push("interpret", interpret_start);
-        // Interpret/check timing before allocating any preview audio.
-        let t0 = std::time::Instant::now();
-        if scope.is_full() && self.pattern_previews {
-            let preview_start = std::time::Instant::now();
-            self.render_patterns(
-                project,
-                soundfont_path,
-                sample_rate,
-                project.properties.tempo,
-            )?;
-            crate::stage_log::push("pattern previews", preview_start);
-        }
-        log::info!("Pattern render took {:.2}s", t0.elapsed().as_secs_f64());
         let mut audio_end = crate::audio_clip::project_end_frame(project, sample_rate)?;
         for track in &lane_project.tracks {
             let preset = lane_project
@@ -537,7 +534,9 @@ impl RenderCache {
             self.render_horizon_samples = 0;
             return Err("No events to render".into());
         }
-        let total_frames = if let Some(scope) = scope.window() {
+        let total_frames = if let RenderScope::SourceBatch { frames, .. } = scope {
+            frames
+        } else if let Some(scope) = scope.window() {
             scope.end_sample - scope.start_sample
         } else {
             let mut ends = vec![0; num_lanes];
@@ -584,6 +583,73 @@ impl RenderCache {
         let total_samples = usize::try_from(total_frames)
             .map_err(|_| "instrument tail render length exceeds platform size".to_string())?;
 
+        // Source lanes and cached track PCM can coexist while their outputs
+        // are folded. Include each independently captured auxiliary pair.
+        let selected = scope.tracks();
+        let included = |track| selected.is_none_or(|tracks| tracks.contains(&track));
+        let mut track_frames = vec![0usize; num_tracks];
+        for (track, frames) in track_frames.iter_mut().enumerate() {
+            if !scope.retains_selected_sources_only() || included(track) {
+                *frames = total_samples;
+            }
+        }
+        for (track, pairs) in self.aux_pairs.iter().enumerate() {
+            if included(track) {
+                track_frames[track] = total_samples
+                    .checked_mul(pairs.len())
+                    .and_then(|extra| track_frames[track].checked_add(extra))
+                    .ok_or("Auxiliary output render length overflow")?;
+            }
+        }
+        let mut extra_frames = Vec::with_capacity(num_lanes);
+        for (&track, chain) in targets.iter().zip(&source_chains) {
+            let extra = u64::from(chain.latency_samples())
+                .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
+                .ok_or("Source insert render length overflow")?;
+            if included(track) {
+                let frames = total_frames
+                    .checked_add(extra)
+                    .and_then(|frames| usize::try_from(frames).ok())
+                    .ok_or("Source insert render length exceeds platform size")?;
+                track_frames[track] = track_frames[track]
+                    .checked_add(frames)
+                    .ok_or("Source PCM render length overflow")?;
+            }
+            extra_frames.push(extra);
+        }
+        let mut source_memory = PcmBudget::default();
+        if let Err(error) = track_frames
+            .iter()
+            .try_for_each(|&frames| source_memory.stereo(frames, 1))
+        {
+            if scope.is_full()
+                && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
+                && spill::eligible(project)
+            {
+                return self.render_spilled_mix(
+                    requested_project,
+                    project,
+                    soundfont_path,
+                    spill::Plan {
+                        frames: total_frames,
+                        track_frames: &track_frames,
+                        workers: worker_options,
+                    },
+                );
+            }
+            return Err(error);
+        }
+        if scope.is_full() && self.pattern_previews {
+            let preview_start = std::time::Instant::now();
+            self.render_patterns(
+                project,
+                soundfont_path,
+                sample_rate,
+                project.properties.tempo,
+            )?;
+            crate::stage_log::push("pattern previews", preview_start);
+        }
+
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
@@ -620,11 +686,11 @@ impl RenderCache {
                 if tracks.contains(&index) {
                     self.track_dirty[index] = true;
                 } else {
-                    self.track_buffers[index] = Some(if scope.widths_only() {
-                        Vec::new()
+                    self.track_buffers[index] = if scope.retains_selected_sources_only() {
+                        None
                     } else {
-                        vec![0.0; total_samples * 2]
-                    });
+                        Some(vec![0.0; total_samples * 2])
+                    };
                     self.track_source_latencies[index] = 0;
                     self.track_dirty[index] = false;
                 }
@@ -1469,14 +1535,6 @@ impl RenderCache {
         // latency in the lane's identity before aligning independent sources.
         let instrument_latencies = lane_latencies.clone();
         let source_insert_stage = crate::stage_log::stage("source insert chains");
-        let extra_frames = source_chains
-            .iter()
-            .map(|chain| {
-                u64::from(chain.latency_samples())
-                    .checked_add(bounded_tail_samples(chain.tail_samples(), sample_rate))
-                    .ok_or("Source insert render length overflow")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let source_transport = project_transport(project, timeline_start, sample_rate);
         crate::source_lanes::process_source_inserts(
             crate::source_lanes::SourceInsertLanes {
@@ -1651,6 +1709,9 @@ impl RenderCache {
             }
         }
         crate::stage_log::push("audio clips", clips_start);
+        if matches!(scope, RenderScope::SourceBatch { .. }) {
+            return Ok(Vec::new());
+        }
 
         // Mix all track buffers through the audio graph
         if self.mix_dirty || dirty_count > 0 {
@@ -1682,6 +1743,8 @@ impl RenderCache {
                 GraphMixOptions {
                     purpose: if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
+                    } else if scope.is_full() {
+                        GraphMixPurpose::FullAudio
                     } else {
                         GraphMixPurpose::Audio
                     },
@@ -1699,7 +1762,11 @@ impl RenderCache {
                 &mut capture,
             );
             self.stem_capture = capture;
-            let (master, layout) = mixed?;
+            let GraphMixOutput {
+                master,
+                layout,
+                spilled,
+            } = mixed?;
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(crate::render_cancel::cancelled());
             }
@@ -1711,11 +1778,13 @@ impl RenderCache {
                 self.mix_dirty = true;
                 return Ok(master);
             }
-            self.render_horizon_samples = layout.output_total;
             self.duration_seconds = layout.output_total as f64 / f64::from(sample_rate);
-            self.mix_dirty = false;
-            if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
-                self.master_buffer = Some(master.clone());
+            if !spilled {
+                self.render_horizon_samples = layout.output_total;
+                self.mix_dirty = false;
+                if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
+                    self.master_buffer = Some(master.clone());
+                }
             }
             self.report_progress(
                 crate::render_cancel::RenderStage::Mixing,
@@ -1772,7 +1841,7 @@ impl RenderCache {
         project: &Project,
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let graph = self.graph_for(
             project,
             options.sample_rate,
@@ -1793,10 +1862,10 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         graph: AudioGraph,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let result = self.mix_graph_inner(project, options, stems, graph);
         if result.is_err() {
-            self.invalidate_failed_render();
+            self.discard_cached_pcm();
             if let Some(capture) = stems {
                 clear_failed_capture(capture);
             }
@@ -1810,7 +1879,7 @@ impl RenderCache {
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
         mut graph: AudioGraph,
-    ) -> Result<(Vec<f32>, MixLayout), String> {
+    ) -> Result<GraphMixOutput, String> {
         let GraphMixOptions {
             purpose,
             sample_rate,
@@ -1871,6 +1940,42 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
+        let admit = || -> Result<PcmBudget, String> {
+            let mut mix_memory = self.mix_pcm_budget;
+            let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
+            mix_memory.stereo(layout.render_total, selected_tracks)?;
+            if !self.consume_source_buffers {
+                for samples in self.track_buffers.iter().flatten() {
+                    mix_memory.mono(samples.capacity(), 1)?;
+                }
+            }
+            if purpose != GraphMixPurpose::TrackWidths {
+                mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
+                if selection.is_some() {
+                    for samples in self.aux_buffers.values() {
+                        mix_memory.mono(samples.capacity(), 1)?;
+                    }
+                }
+                graph.admit_offline_pcm(&mut mix_memory, layout.render_total, stems.as_ref())?;
+            }
+            Ok(mix_memory)
+        };
+        let mix_memory = match admit() {
+            Ok(memory) => memory,
+            Err(_)
+                if purpose == GraphMixPurpose::FullAudio
+                    && (stems.is_none() || self.stem_block_sink.is_some())
+                    && spill::eligible(project) =>
+            {
+                let master = self.spill_cached_mix(project, &layout, stems, graph)?;
+                return Ok(GraphMixOutput {
+                    master,
+                    layout,
+                    spilled: true,
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let mut track_bufs: Vec<Vec<f32>> = Vec::with_capacity(self.track_buffers.len());
         for (index, buffer) in self.track_buffers.iter_mut().enumerate() {
             if crate::render_cancel::stopped(cancel.as_ref()) {
@@ -1901,7 +2006,7 @@ impl RenderCache {
             .min(track_bufs.len() + graph.bus_chains.len());
         let hosted = crate::graph::hosted_effect_count(project) > 0;
         let mut scheduled = None;
-        if purpose == GraphMixPurpose::Audio
+        if purpose == GraphMixPurpose::FullAudio
             && selection.is_none()
             && window.is_none()
             && control_only.is_empty()
@@ -1910,7 +2015,8 @@ impl RenderCache {
             && !hosted
             && workers > 1
             && fits_offline_flow(
-                layout.render_stereo(),
+                mix_memory,
+                layout.render_total,
                 graph
                     .routing
                     .iter()
@@ -2036,7 +2142,11 @@ impl RenderCache {
         if purpose == GraphMixPurpose::TrackWidths {
             graph.detect_track_widths(&track_bufs);
             self.full_mix_widths = graph.track_widths().to_vec();
-            return Ok((Vec::new(), layout));
+            return Ok(GraphMixOutput {
+                master: Vec::new(),
+                layout,
+                spilled: false,
+            });
         }
 
         // A window keeps what it just processed for the next window on the
@@ -2128,7 +2238,11 @@ impl RenderCache {
             oc_diag::counter_in("render.cache.source_renders", "sources")
                 .add(self.counters.source_renders as u64);
         }
-        Ok((master_buf, layout))
+        Ok(GraphMixOutput {
+            master: master_buf,
+            layout,
+            spilled: false,
+        })
     }
 
     /// Render a window. Without `tracks` it is an exact slice of the cached
@@ -2152,7 +2266,7 @@ impl RenderCache {
             Ok(Some(output)) => return Ok(output),
             Ok(None) => {}
             Err(error) => {
-                self.invalidate_failed_render();
+                self.discard_cached_pcm();
                 return Err(error);
             }
         }
@@ -2234,7 +2348,7 @@ impl RenderCache {
                 Ok(Some(output)) => return Ok(output),
                 Ok(None) => {}
                 Err(error) => {
-                    self.invalidate_failed_render();
+                    self.discard_cached_pcm();
                     return Err(error);
                 }
             }
@@ -2372,6 +2486,11 @@ fn validate_range(project: &Project, request: &RangeRenderRequest) -> Result<usi
             return Err(format!("track {index} out of range"));
         }
     }
+    let mut memory = PcmBudget::default();
+    memory.stereo(frames, 1)?;
+    if request.stems {
+        memory.stereo(frames, project.tracks.len())?;
+    }
     Ok(frames)
 }
 
@@ -2408,10 +2527,17 @@ fn clear_failed_capture(capture: &mut crate::graph::StemCapture) {
 #[cfg(test)]
 #[test]
 fn offline_admission_limits_extra_full_span_buffers_before_preparation() {
-    let ten_minutes = 600 * 48_000 * 2;
-    assert!(fits_offline_flow(ten_minutes, 0, 0));
-    assert!(!fits_offline_flow(ten_minutes, 64, 1));
-    assert!(!fits_offline_flow(ten_minutes, 0, 1));
-    assert!(fits_offline_flow(48_000 * 2, 64, 16));
-    assert!(!fits_offline_flow(usize::MAX, 1, 1));
+    let budget = PcmBudget::default();
+    let ten_minutes = 600 * 48_000;
+    assert!(fits_offline_flow(budget, ten_minutes, 0, 0));
+    assert!(!fits_offline_flow(budget, ten_minutes, 64, 1));
+    assert!(!fits_offline_flow(budget, ten_minutes, 0, 1));
+    assert!(fits_offline_flow(budget, 48_000, 64, 16));
+    assert!(!fits_offline_flow(budget, usize::MAX, 1, 1));
+    assert!(!fits_offline_flow(budget, 1, usize::MAX, 1));
+
+    let mut tight_budget = PcmBudget::with_limit(2 * 1024);
+    tight_budget.stereo(128, 1).unwrap();
+    assert!(fits_offline_flow(tight_budget, 128, 0, 1));
+    assert!(!fits_offline_flow(tight_budget, 129, 0, 1));
 }

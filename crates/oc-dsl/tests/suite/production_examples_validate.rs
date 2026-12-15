@@ -44,7 +44,8 @@ fn every_example_is_semantically_valid() {
         oc_dsl::validate(&score).unwrap();
         if path.ends_with(super::parse_examples::BENCHMARK) {
             assert_eq!(project.tracks.len(), 20);
-            assert_eq!(score.tracks.len(), 20);
+            // Each instrument placement in the benchmark owns one score track.
+            assert_eq!(score.tracks.len(), 96);
         }
     }
 }

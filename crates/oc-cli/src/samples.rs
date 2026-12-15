@@ -382,12 +382,35 @@ pub fn apply(
 
 /// The engine's tune coordinates are relative to the measured window.
 /// Only a single untrimmed, unwarped placement shares original-file time.
-pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> {
+pub fn render(
+    project: &Project,
+    purpose: ScorePurpose,
+    capabilities: &oc_dsl::authored::validation::Capabilities,
+) -> Result<ast::Project> {
+    let (score, ()) = render_with_tuning(project, |project| {
+        Ok((project.lower_with_capabilities(purpose, capabilities)?, ()))
+    })?;
+    Ok(score)
+}
+
+pub fn render_stems(
+    project: &Project,
+    capabilities: &oc_dsl::authored::validation::Capabilities,
+) -> Result<(ast::Project, oc_engine::render::StemGroups)> {
+    render_with_tuning(project, |project| {
+        Ok(oc_engine::render::StemGroups::lower(project, capabilities)?)
+    })
+}
+
+fn render_with_tuning<T>(
+    project: &Project,
+    lower: impl FnOnce(&Project) -> Result<(ast::Project, T)>,
+) -> Result<(ast::Project, T)> {
     if !project
         .definitions()
         .any(|c| matches!(&c.content,ClipContent::Sample(s) if s.tune.is_some()))
     {
-        return Ok(project.lower_for(purpose)?);
+        return lower(project);
     }
     let mut playback = project.clone();
     let mut tunes = Vec::new();
@@ -433,7 +456,7 @@ pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> 
         }
         tunes.push((instance_key(&c.name, "sample"), tune(&c.name, &settings)));
     }
-    let mut score = playback.lower_for(purpose)?;
+    let (mut score, metadata) = lower(&playback)?;
     let mut clips = HashMap::new();
     for clip in score.audio_clips_mut() {
         clips
@@ -461,5 +484,5 @@ pub fn render(project: &Project, purpose: ScorePurpose) -> Result<ast::Project> 
         score.properties.vocal_tunes.push(settings);
     }
     oc_dsl::validate(&score).map_err(|errors| anyhow!("Invalid tuning: {errors:?}"))?;
-    Ok(score)
+    Ok((score, metadata))
 }

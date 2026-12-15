@@ -1,7 +1,11 @@
 //! Prepared scratch and preflight for bounded graph blocks.
 
 use super::*;
+#[cfg(feature = "plugin-host")]
+use crate::render_memory::PcmBudget;
 use std::cell::UnsafeCell;
+#[cfg(feature = "plugin-host")]
+use std::collections::HashSet;
 
 /// Why independent tracks cannot be suspended during exact history replay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -457,6 +461,94 @@ pub struct PreparedGraphBlock<'a> {
 }
 
 impl AudioGraph {
+    /// Count the graph's whole-span PCM before the offline mixer sizes scratch
+    /// or captures physical taps. Streaming block preparation has its own bound.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn admit_offline_pcm(
+        &self,
+        budget: &mut PcmBudget,
+        frames: usize,
+        capture: Option<&StemCapture>,
+    ) -> Result<(), String> {
+        let has_buses = !self.bus_chains.is_empty();
+        budget.stereo(frames, 1 + 2 * usize::from(has_buses))?;
+        budget.stereo(frames, self.bus_chains.len())?;
+        // BusPlan allocates one routing span per distinct destination of
+        // another bus. Track sends are already in the bus buffer here. The
+        // optional combined source/track plan has its own admission check.
+        if self.bus_chains.len() > 1 {
+            let targets: HashSet<_> = self
+                .bus_chains
+                .values()
+                .flat_map(|bus| bus.routes.iter())
+                .filter(|name| self.bus_chains.contains_key(*name))
+                .collect();
+            budget.stereo(frames, targets.len())?;
+        }
+        budget.stereo(
+            frames,
+            usize::from(self.routing.iter().any(|route| !route.sends.is_empty())),
+        )?;
+        budget.stereo(frames, self.key_plan.tapped_tracks().count())?;
+        let sidechains: HashSet<_> = self
+            .bus_chains
+            .values()
+            .flat_map(|bus| bus.chain.sidechain_sources())
+            .chain(self.master_chain.sidechain_sources())
+            .collect();
+        budget.stereo(frames, sidechains.len())?;
+        // Published taps are shared. Each keyed insert still reserves a
+        // private alignment buffer capped by its own processing quantum.
+        for chain in self
+            .track_chains
+            .iter()
+            .chain(self.bus_chains.values().map(|bus| &bus.chain))
+            .chain(std::iter::once(&self.master_chain))
+        {
+            for effect in &chain.effects {
+                if effect.sidechain_source().is_some() {
+                    budget.stereo(EffectChain::preparation_frames(effect.as_ref(), frames), 1)?;
+                }
+            }
+        }
+        // Each control has a runtime reader and a prepared graph signal.
+        budget.stereo(frames, self.control_runtimes.len())?;
+        if let Some(capture) = capture {
+            if capture.selection.tracks {
+                budget.stereo(frames, self.routing.len())?;
+            }
+            budget.stereo(
+                frames,
+                self.bus_chains
+                    .keys()
+                    .filter(|name| capture.selection.captures_bus(name))
+                    .count(),
+            )?;
+            if capture.capture_master_inputs {
+                budget.stereo(
+                    frames,
+                    self.routing
+                        .iter()
+                        .filter(|route| route.direct_to_master)
+                        .count(),
+                )?;
+                for bus in self.bus_chains.values() {
+                    budget.stereo(
+                        frames,
+                        effective_bus_routes(bus)
+                            .iter()
+                            .filter(|target| target.as_str() == "master")
+                            .count(),
+                    )?;
+                }
+            }
+            if capture.capture_master_inputs || capture.selection.pre_master {
+                budget.stereo(frames, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Admit suspension only where every track owns its entire signal path
     /// before the stateless master sum. Sidechains and control inputs use the
     /// graph's resolved dependencies.

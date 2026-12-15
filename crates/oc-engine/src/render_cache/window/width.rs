@@ -386,7 +386,7 @@ mod tests {
         let mut cache = RenderCache::new();
         cache.track_buffers = vec![Some([0.25, -0.25].repeat(128))];
         let mut capture = None;
-        let (audio, _) = cache
+        let output = cache
             .mix_graph(
                 &project,
                 GraphMixOptions {
@@ -402,7 +402,7 @@ mod tests {
                 graph,
             )
             .unwrap();
-        assert!(audio.is_empty());
+        assert!(output.master.is_empty());
         assert_eq!(cache.full_mix_widths, [SourceWidth::Stereo]);
         assert!(track_calls.load(Ordering::Relaxed) > 0);
         assert_eq!(bus_calls.load(Ordering::Relaxed), 0);
@@ -473,7 +473,7 @@ mod tests {
             witness.track_source_tails[1],
             reference.track_source_tails[1]
         );
-        assert!(witness.track_buffers[1].as_ref().unwrap().is_empty());
+        assert!(witness.track_buffers[1].is_none());
         assert!(witness.master_buffer().is_none());
         assert_eq!(witness.render_horizon_samples, 0);
         assert!(witness.is_dirty());

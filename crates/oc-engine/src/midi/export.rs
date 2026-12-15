@@ -18,16 +18,35 @@ use super::{
 use super::{gm, smf};
 
 mod bend;
+mod public_channels;
 
 const RANK_META: u8 = 0;
 const RANK_PROGRAM: u8 = 1;
 const RANK_CONTROL: u8 = 2;
 const RANK_NOTE_OFF: u8 = 3;
-const RANK_SUSTAIN: u8 = 4;
-const RANK_NOTE_ON: u8 = 5;
+const RANK_SUSTAIN_OFF: u8 = 4;
+const RANK_SUSTAIN: u8 = 5;
+const RANK_NOTE_ON: u8 = 6;
 
 /// Export a project as an SMF.
 pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportResult, MidiError> {
+    export(project, options, false)
+}
+
+/// Export independent authored performances onto the file's public MIDI
+/// channels. Performances sharing a channel must agree on its state.
+pub fn export_authored_smf(
+    project: &Project,
+    options: &ExportOptions,
+) -> Result<ExportResult, MidiError> {
+    export(project, options, true)
+}
+
+fn export(
+    project: &Project,
+    options: &ExportOptions,
+    authored: bool,
+) -> Result<ExportResult, MidiError> {
     if !matches!(options.format, 0 | 1) {
         return Err(MidiError::InvalidExport {
             message: format!("format {} is not 0 or 1", options.format),
@@ -190,7 +209,7 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
 
     // Separate synth instances can share a public channel. An SMF player
     // would let one performance's pedal release the other's held voices.
-    if !pedal_owners.is_empty() {
+    if !authored && !pedal_owners.is_empty() {
         for (index, payload) in selected.iter().zip(&payloads) {
             if payload.events.iter().any(|e| {
                 pedal_owners
@@ -214,6 +233,12 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
     }
     collect_selection_losses(project, &selected, &mut losses);
     collect_unplaced_pattern_losses(project, &mut losses);
+
+    let payloads = if authored {
+        public_channels::coalesce(payloads, &mut reports)?
+    } else {
+        payloads
+    };
 
     let format = if options.format == 0 {
         Format::SingleTrack
@@ -239,9 +264,13 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
             names.push(payload.name.as_bytes().to_vec());
         }
         tracks.push(encode_track(events, &names[0])?);
-        for (index, payload) in payloads.iter().enumerate() {
-            reports[index].smf_track = index + 1;
-            tracks.push(encode_track(payload.events.clone(), &names[index + 1])?);
+        if !authored {
+            for (index, report) in reports.iter_mut().enumerate() {
+                report.smf_track = index + 1;
+            }
+        }
+        for (index, payload) in payloads.into_iter().enumerate() {
+            tracks.push(encode_track(payload.events, &names[index + 1])?);
         }
     } else {
         names.push(
@@ -251,14 +280,17 @@ pub fn export_smf(project: &Project, options: &ExportOptions) -> Result<ExportRe
                 .unwrap_or_else(|| "OpenCompose".to_string())
                 .into_bytes(),
         );
-        for payload in &payloads {
-            for event in &payload.events {
+        for report in &mut reports {
+            report.smf_track = 0;
+        }
+        for payload in payloads {
+            for event in payload.events {
                 events.push(PayloadEvent::new(
                     event.tick,
                     event.rank,
                     &mut sequence,
                     event.channel,
-                    event.kind.clone(),
+                    event.kind,
                 ));
             }
         }

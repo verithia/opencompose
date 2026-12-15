@@ -1606,6 +1606,7 @@ pub struct Vst3Instance {
     pending_events: Vec<Vst3PendingEvent>,
     note_ids: Vst3NoteIds,
     output_layout: ManuallyDrop<Vst3OutputLayout>,
+    output_bus_names: Vec<Option<String>>,
     #[cfg(target_os = "macos")]
     editor_handles: Arc<Vst3EditorHandles>,
     #[cfg(target_os = "macos")]
@@ -1642,6 +1643,11 @@ pub struct Vst3Instance {
 ///
 /// The bus descriptors and pointer arrays point into `channels`, which never
 /// moves after construction; rebuild the layout instead of resizing in place.
+struct Vst3OutputBusMetadata {
+    channels: Vec<i32>,
+    names: Vec<Option<String>>,
+}
+
 struct Vst3OutputLayout {
     bus_channel_counts: Vec<i32>,
     channels: Vec<Vec<f32>>,
@@ -2505,6 +2511,11 @@ impl Vst3Instance {
         ports::ports_from_channels(&self.output_layout.bus_channel_counts)
     }
 
+    /// Names captured with the active layout, in declared output order.
+    pub fn output_port_names(&self) -> impl Iterator<Item = Option<&str>> {
+        self.output_bus_names.iter().map(Option::as_deref)
+    }
+
     /// Declared audio input ports, in VST3 bus order; empty for instruments.
     pub fn input_ports(&self) -> Vec<AudioPort> {
         if self.input_bus_channels.is_empty() {
@@ -2532,13 +2543,31 @@ impl Vst3Instance {
         component: &Vst3ForeignRef<IComponent>,
         direction: int32,
     ) -> Result<Vec<i32>, Vst3ProcessError> {
+        Self::query_audio_buses(component, direction, |info| {
+            if direction == BusDirections_::kInput as int32 {
+                info.channelCount.max(0)
+            } else {
+                info.channelCount
+            }
+        })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "bounded native causes remain inline for allocation-free failure publication"
+    )]
+    fn query_audio_buses<T>(
+        component: &Vst3ForeignRef<IComponent>,
+        direction: int32,
+        read: impl Fn(&BusInfo) -> T,
+    ) -> Result<Vec<T>, Vst3ProcessError> {
         // SAFETY: retained component and primitive query arguments are valid.
         let count = unsafe {
             vst3_guard::bus_count(component.as_ptr(), MediaTypes_::kAudio as int32, direction)
         }
         .map_err(|fault| Vst3ProcessError::native(Operation::BusCount, fault))?
         .max(0);
-        let mut channels = Vec::new();
+        let mut buses = Vec::new();
         for index in 0..count {
             // SAFETY: BusInfo consists only of primitive fields and fixed character arrays.
             let mut info = unsafe { std::mem::zeroed::<BusInfo>() };
@@ -2555,14 +2584,10 @@ impl Vst3Instance {
             .map_err(|fault| Vst3ProcessError::native(Operation::BusInfo, fault))?
                 == kResultOk
             {
-                channels.push(if direction == BusDirections_::kInput as int32 {
-                    info.channelCount.max(0)
-                } else {
-                    info.channelCount
-                });
+                buses.push(read(&info));
             }
         }
-        Ok(channels)
+        Ok(buses)
     }
 
     /// Input bus shape the effect path renders into.
@@ -2626,15 +2651,19 @@ impl Vst3Instance {
         clippy::result_large_err,
         reason = "bounded native causes remain inline for allocation-free failure publication"
     )]
-    fn query_output_bus_channels(
+    fn query_output_bus_metadata(
         component: &Vst3ForeignRef<IComponent>,
-    ) -> Result<Vec<i32>, Vst3ProcessError> {
-        let channels = Self::query_bus_channels(component, BusDirections_::kOutput as int32)?;
-        Ok(if channels.is_empty() {
-            vec![2]
-        } else {
-            channels
-        })
+    ) -> Result<Vst3OutputBusMetadata, Vst3ProcessError> {
+        let mut layout =
+            Self::query_audio_buses(component, BusDirections_::kOutput as int32, |bus| {
+                let name = char16_to_string(&bus.name);
+                (bus.channelCount, (!name.is_empty()).then_some(name))
+            })?;
+        if layout.is_empty() {
+            layout.push((2, None));
+        }
+        let (channels, names) = layout.into_iter().unzip();
+        Ok(Vst3OutputBusMetadata { channels, names })
     }
 
     /// Re-negotiate buses after a state load. Runs once per state apply, never
@@ -2643,7 +2672,8 @@ impl Vst3Instance {
         if self.failed() {
             return;
         }
-        let Some(channels) = self.native_result(Self::query_output_bus_channels(&self.component))
+        let Some(Vst3OutputBusMetadata { channels, names }) =
+            self.native_result(Self::query_output_bus_metadata(&self.component))
         else {
             return;
         };
@@ -2660,6 +2690,7 @@ impl Vst3Instance {
             self.input_bus_channels = input_channels;
         }
         if channels == self.output_layout.bus_channel_counts {
+            self.output_bus_names = names;
             return;
         }
         for index in 0..channels.len() {
@@ -2685,6 +2716,7 @@ impl Vst3Instance {
             .frames
             .max(self.max_frames.max(1) as usize);
         *self.output_layout = Vst3OutputLayout::new(channels, frames);
+        self.output_bus_names = names;
     }
 
     /// Sidechain inputs declared after the main one.
@@ -3345,13 +3377,13 @@ impl Vst3Instance {
                 true,
             )
         });
-        let output_layout = Vst3OutputLayout::new(
-            native_load!(
-                @typed,
-                Self::query_output_bus_channels(&component)
-            ),
-            max_frames as usize,
+        let Vst3OutputBusMetadata {
+            channels: output_channels,
+            names: output_bus_names,
+        } = native_load!(
+            @typed, Self::query_output_bus_metadata(&component)
         );
+        let output_layout = Vst3OutputLayout::new(output_channels, max_frames as usize);
         let input_bus_channels = native_load!(
             @typed,
             Self::query_input_bus_channels(&component)
@@ -3405,6 +3437,7 @@ impl Vst3Instance {
             pending_events: Vec::new(),
             note_ids: Vst3NoteIds::default(),
             output_layout: ManuallyDrop::new(output_layout),
+            output_bus_names,
             #[cfg(target_os = "macos")]
             editor_handles,
             #[cfg(target_os = "macos")]
@@ -3438,11 +3471,12 @@ impl Vst3Instance {
         let failure = Arc::new(Vst3Failure::default());
         let component = Vst3ForeignRef::adopt(component, Arc::clone(&failure));
         let processor = Vst3ForeignRef::adopt(processor, Arc::clone(&failure));
-        let output_layout = Vst3OutputLayout::new(
-            Self::query_output_bus_channels(&component)
-                .expect("healthy test component bus metadata"),
-            max_frames as usize,
-        );
+        let Vst3OutputBusMetadata {
+            channels: output_channels,
+            names: output_bus_names,
+        } = Self::query_output_bus_metadata(&component)
+            .expect("healthy test component bus metadata");
+        let output_layout = Vst3OutputLayout::new(output_channels, max_frames as usize);
         let input_bus_channels =
             Self::query_input_bus_channels(&component).expect("healthy test input bus metadata");
         let input_layout = Vst3InputLayout::new(
@@ -3474,6 +3508,7 @@ impl Vst3Instance {
             pending_events: Vec::new(),
             note_ids: Vst3NoteIds::default(),
             output_layout: ManuallyDrop::new(output_layout),
+            output_bus_names,
             #[cfg(target_os = "macos")]
             editor_handles: Arc::new(Vst3EditorHandles::new(Arc::clone(&failure))),
             #[cfg(target_os = "macos")]

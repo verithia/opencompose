@@ -148,8 +148,9 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--resample-quality STEP` | Resampling quality step, 0 (fastest) to 7 (best). |
 | `--report` | Print peak, true peak, RMS, crest and integrated loudness of the rendered file. |
 
-One playlist row can feed several playback channels. Instrument inserts can
-also generate extra bus stems. Use `mix_sum_member` in `stems.json` to choose
+One playlist row can feed several playback channels. Placements of the same
+clip instrument share a channel stem, after their independent audio and tails
+have been processed. Instrument inserts can also generate extra bus stems. Use `mix_sum_member` in `stems.json` to choose
 which files to sum and avoid doubling a source and its processed signal.
 Review latency compensation warnings on stderr even when export succeeds.
 

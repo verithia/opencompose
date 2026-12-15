@@ -657,6 +657,7 @@ pub struct PluginParam {
 /// array it was given.
 #[derive(Debug, Clone, Default)]
 struct AudioPortInfo {
+    name: Option<std::sync::Arc<str>>,
     channels: u32,
     flags: u32,
 }
@@ -1120,10 +1121,12 @@ impl ClapInstance {
         let Some(get_extension) = (unsafe { (*self.plugin).get_extension }) else {
             return AudioPortLayout {
                 inputs: vec![AudioPortInfo {
+                    name: None,
                     channels: 2,
                     flags: CLAP_AUDIO_PORT_IS_MAIN,
                 }],
                 outputs: vec![AudioPortInfo {
+                    name: None,
                     channels: 2,
                     flags: CLAP_AUDIO_PORT_IS_MAIN,
                 }],
@@ -1138,10 +1141,12 @@ impl ClapInstance {
         if extension.is_null() {
             return AudioPortLayout {
                 inputs: vec![AudioPortInfo {
+                    name: None,
                     channels: 2,
                     flags: CLAP_AUDIO_PORT_IS_MAIN,
                 }],
                 outputs: vec![AudioPortInfo {
+                    name: None,
                     channels: 2,
                     flags: CLAP_AUDIO_PORT_IS_MAIN,
                 }],
@@ -1173,9 +1178,21 @@ impl ClapInstance {
                             clap_guard::audio_port(get, self.plugin, index, is_input, &mut info)
                         })
                         .unwrap_or(false))
-                    .then_some(AudioPortInfo {
-                        channels: info.channel_count,
-                        flags: info.flags,
+                    .then(|| {
+                        let name: Vec<_> = info
+                            .name
+                            .iter()
+                            .copied()
+                            .take_while(|byte| *byte != 0)
+                            .map(|byte| byte as u8)
+                            .collect();
+                        AudioPortInfo {
+                            name: (!name.is_empty()).then(|| {
+                                std::sync::Arc::from(String::from_utf8_lossy(&name).as_ref())
+                            }),
+                            channels: info.channel_count,
+                            flags: info.flags,
+                        }
                     })
                 })
                 .collect()
@@ -1207,6 +1224,14 @@ impl ClapInstance {
                 .map(|port| port.channels)
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Names captured with the active layout, in declared output order.
+    pub fn output_port_names(&self) -> impl Iterator<Item = Option<&str>> {
+        self.audio_ports
+            .outputs
+            .iter()
+            .map(|port| port.name.as_deref())
     }
 
     /// Declared audio input ports, in extension order; empty for instruments.

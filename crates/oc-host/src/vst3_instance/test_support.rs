@@ -384,6 +384,13 @@ impl IComponentTrait for FakePlugin {
         } else {
             BusTypes_::kAux as int32
         };
+        for (target, character) in info
+            .name
+            .iter_mut()
+            .zip(format!("Bus {}", index + 1).encode_utf16())
+        {
+            *target = character as _;
+        }
         let flags = BusFlags_::kDefaultActive;
         // The Windows bindings represent this enum as signed.
         #[cfg(windows)]

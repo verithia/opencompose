@@ -1,4 +1,9 @@
-use oc_dsl::authored::{Project, lowering::LowerError, parse, validation::Severity};
+use oc_dsl::authored::{
+    Project,
+    lowering::{LowerError, performance_key},
+    parse,
+    validation::Severity,
+};
 
 fn checked(source: &str) -> Project {
     let doc = parse(source).unwrap();
@@ -29,7 +34,10 @@ fn muting_the_last_use_releases_only_its_automation_and_unmute_restores_it() {
     let mut doc = checked(source);
     let muted = doc.lower().unwrap();
     assert_eq!(muted.tracks.len(), 1);
-    assert_eq!(muted.tracks[0].name, "clip.b.lead");
+    assert_eq!(
+        muted.tracks[0].name,
+        performance_key("b", "lead", doc.tracks[1].placements[0].id)
+    );
     assert_eq!(muted.tracks[0].phrases[0].events.len(), 1);
     assert!(muted.tracks[0].gain_automation.is_empty());
 

@@ -250,6 +250,7 @@ impl Editor {
             candidate.apply(edit)?;
             candidate.snapshot.project.revision = actual;
         }
+        candidate.snapshot.project.identity_high_water = candidate.ids.last;
         let p = &candidate.snapshot.project;
         p.check_session().map_err(|_| EditError::Invalid)?;
         // Only the completed gesture is a publication candidate. Intermediate
@@ -291,6 +292,7 @@ impl Editor {
         let revision = self.next()?;
         let mut prior = self.undo.pop_back().ok_or(EditError::Target)?;
         prior.project.revision = revision;
+        prior.project.identity_high_water = self.last_id;
         self.redo.push(std::mem::replace(&mut self.active, prior));
         Ok(revision)
     }
@@ -298,6 +300,7 @@ impl Editor {
         let revision = self.next()?;
         let mut next = self.redo.pop().ok_or(EditError::Target)?;
         next.project.revision = revision;
+        next.project.identity_high_water = self.last_id;
         self.undo
             .push_back(std::mem::replace(&mut self.active, next));
         Ok(revision)

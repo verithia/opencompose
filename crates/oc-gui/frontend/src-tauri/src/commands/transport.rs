@@ -572,14 +572,12 @@ fn play_with_take_policy(
 ) -> Result<TransportSnapshot, String> {
     {
         let inner = state.lock_inner();
-        inner.require_playback()?;
         if !starting_take {
             inner.audio.refuse_during_take("starting playback again")?;
         }
     }
     let prepared = prepare_clap_playback(state)?;
     let mut inner = state.lock_inner();
-    inner.require_playback()?;
     if !prepared.matches(&inner) {
         return Err("The project changed during native playback preparation; retry".into());
     }
@@ -588,7 +586,7 @@ fn play_with_take_policy(
     }
     state.transport_pause_intent.store(false, Ordering::Release);
     state.audition.cancel_all();
-    let mut warnings = collect_plugin_render_warnings(&inner.project);
+    let mut warnings = collect_plugin_render_warnings(&prepared.project);
     warnings.extend(prepared.warnings);
     let resource_root = inner
         .file_path

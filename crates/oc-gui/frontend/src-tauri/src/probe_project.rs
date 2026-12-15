@@ -42,10 +42,18 @@ fn external_probes_load_the_showcase_as_playback_instances() {
         .map(|track| track.name.as_str())
         .collect();
     names.sort_unstable();
-    assert_eq!(
-        names,
-        ["clip.bassline.bass", "clip.harmony.pad", "clip.motif.pluck"]
-    );
+    assert_eq!(names.len(), 3);
+    let prefixes = [
+        "clip.bassline.bass@",
+        "clip.harmony.pad@",
+        "clip.motif.pluck@",
+    ];
+    for name in names {
+        assert!(
+            prefixes.iter().any(|prefix| name.starts_with(*prefix)),
+            "unexpected performance name {name}"
+        );
+    }
 }
 
 #[test]
@@ -62,5 +70,5 @@ fn offline_smoke_reopens_shared_definitions_before_playback() {
     let saved = oc_dsl::authored::parse(&text).unwrap();
     assert_eq!(saved.clips.len(), 1);
     assert_eq!(saved.tracks[0].placements.len(), 2);
-    assert_eq!(score.tracks.len(), 1);
+    assert_eq!(score.tracks.len(), 2);
 }

@@ -1298,11 +1298,15 @@ fn run() -> Result<()> {
             // Bus-only exports also capture insert stages before a disconnected
             // output reaches its muted sink.
             let purpose = if stems.is_some() {
-                ScorePurpose::FullPerformance
+                project::RenderPurpose::Stems
             } else {
-                ScorePurpose::Playback
+                project::RenderPurpose::Score(ScorePurpose::Playback)
             };
-            let (mut project, _) = project::render(&input, purpose)?;
+            let project::RenderInput {
+                score: mut project,
+                stem_groups,
+                ..
+            } = project::render(&input, purpose, sample_rate)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1312,15 +1316,20 @@ fn run() -> Result<()> {
             }
             oc_dsl::validate(&project)
                 .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
-            let selective_stems = !stem_bus.is_empty() || no_track_stems || stem_pre_master;
             let stem_selection = oc_engine::graph::StemCaptureSelection {
                 tracks: !no_track_stems,
                 buses: (!stem_bus.is_empty()).then_some(stem_bus),
                 pre_master: stem_pre_master,
             };
+            let stem_selection = match &stem_groups {
+                Some(groups) => groups
+                    .capture_selection(stem_selection)
+                    .map_err(anyhow::Error::msg)?,
+                None => stem_selection,
+            };
             stem_selection
                 .validate(&project)
-                .map_err(|error| anyhow::anyhow!(error))?;
+                .map_err(anyhow::Error::msg)?;
             // The flag wins, then the project header, then the historical WAV.
             let container = format
                 .or_else(|| project.properties.export.map(|export| export.container))
@@ -1463,24 +1472,6 @@ fn run() -> Result<()> {
                     progress: None,
                     workers: oc_engine::render_parallel::RenderWorkerOptions::default(),
                 };
-                let rendered = if selective_stems {
-                    oc_engine::render::render_with_selected_stems_with_options(
-                        &project,
-                        &soundfont,
-                        &mut plugin_instances,
-                        options,
-                        stem_selection,
-                    )
-                } else {
-                    oc_engine::render::render_with_stems_with_options(
-                        &project,
-                        &soundfont,
-                        &mut plugin_instances,
-                        options,
-                    )
-                };
-                let export = rendered.map_err(|e| anyhow::anyhow!("Render error: {}", e))?;
-                render_output::print_warnings();
                 let song = project
                     .name
                     .clone()
@@ -1491,29 +1482,35 @@ fn run() -> Result<()> {
                             .map(|stem| stem.to_string_lossy().to_string())
                             .unwrap_or_else(|| "untitled".into())
                     });
-                let publication = oc_engine::render::write_stems_export_batch(
+                let written = oc_engine::render::render_stems_to_files(
                     &project,
-                    stem_dir,
-                    &song,
-                    &export,
-                    spec,
-                    oc_engine::render::StemPublicationOptions {
-                        manifest: oc_engine::render::StemManifestOptions {
-                            analyze_levels: !no_stem_analysis,
+                    &soundfont,
+                    &mut plugin_instances,
+                    stem_groups.as_ref(),
+                    oc_engine::render::StemFileExportOptions {
+                        directory: stem_dir,
+                        song: &song,
+                        render: options,
+                        selection: stem_selection,
+                        spec,
+                        publication: oc_engine::render::StemPublicationOptions {
+                            manifest: oc_engine::render::StemManifestOptions {
+                                analyze_levels: !no_stem_analysis,
+                            },
+                            mix_output: Some(&output),
                         },
-                        mix_output: Some(&output),
                     },
-                )
-                .map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
+                );
                 render_output::print_warnings();
+                let written = written.map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
                 println!(
                     "  Stems: mix + {} stem(s) at {} Hz, {} frames; manifest {}",
-                    export.stems.len(),
+                    written.stems,
                     sample_rate,
-                    export.mix.len() / 2,
-                    render_output::path(&publication.manifest)
+                    written.frames,
+                    render_output::path(&written.publication.manifest)
                 );
-                exported = Some(publication.mix_report);
+                exported = Some(written.publication.mix_report);
             } else {
                 let render_once =
                     |target: &std::path::Path| -> Result<oc_engine::encode::EncodeReport, String> {
@@ -1645,7 +1642,15 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let (mut project, document) = project::render(&input, ScorePurpose::FullPerformance)?;
+            let project::RenderInput {
+                score: mut project,
+                document,
+                ..
+            } = project::render(
+                &input,
+                project::RenderPurpose::Score(ScorePurpose::FullPerformance),
+                sample_rate,
+            )?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -2720,14 +2725,21 @@ fn export_midi_file(
         scope,
         channels: Vec::new(),
     };
-    let result = oc_engine::midi::export_smf(&project, &options)?;
+    let result = oc_engine::midi::export_authored_smf(&project, &options)?;
     project::publish(out, &result.bytes)?;
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);
     } else {
+        let stream_count = result
+            .report
+            .written
+            .iter()
+            .map(|track| track.smf_track)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         println!(
             "Exported {} track(s), {} note(s) → {} ({} bytes)",
-            result.report.written.len(),
+            stream_count,
             result
                 .report
                 .written

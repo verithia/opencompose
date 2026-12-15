@@ -67,6 +67,9 @@ pub struct NoteOrigin {
 #[derive(Debug, PartialEq)]
 pub enum Performance {
     Instrument {
+        /// The placement owns one performance. Another placement of the same
+        /// clip and instrument is a different performance with its own tail.
+        placement: PlacementId,
         id: InstrumentId,
         preset: PresetId,
         /// One per score note in phrase order, including every chord tone.
@@ -86,7 +89,7 @@ pub struct Source {
     pub main: Option<Routing>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Routing {
     ImplicitMaster,
     Disconnected,
@@ -103,7 +106,7 @@ impl From<&OutputMix> for Routing {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum MixOwner {
     Bus(BusId),
     Main(usize),
@@ -114,18 +117,15 @@ pub enum MixOwner {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Receiver {
     Inserts(usize),
-    Dormant {
-        clip: ClipId,
-        instrument: InstrumentId,
-    },
+    Dormant { use_id: routing::UseId, port: u32 },
 }
 
 /// Indexed by score bus. Split stages point straight to the input of
 /// the same output mix, even when inserts and fader both split off.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Stage {
     Input {
         owner: MixOwner,
@@ -203,8 +203,7 @@ impl ContributionMap {
     pub fn placements(&self) -> &BTreeMap<PlacementId, PlacementOrigin> {
         &self.placements
     }
-    /// The complete set of active rows for this voice, including silent passes.
-    /// Multiple owners share one signal for its whole lifetime.
+    /// The complete set of active rows using this clip, including silent passes.
     pub fn owners(&self, clip: ClipId) -> Option<&BTreeSet<TrackId>> {
         self.owners.get(&clip)
     }

@@ -14,30 +14,53 @@ fn lower(body: &str) -> Project {
 }
 
 #[test]
-fn nonadjacent_uses_share_one_source_across_rows_without_sharing_another_clip() {
-    let score = lower(
-        "@clip a\n  - voice | preset: p\n    C4 q\n@clip b\n  - voice | preset: p\n    G4 q\n@track one\n  clip: a [0 - 1]\n  clip: b [1 - 2]\n@track two\n  clip: a [2 - 3]",
-    );
+fn nonadjacent_uses_keep_independent_sources_across_rows() {
+    let doc = authored::parse(&format!(
+        "{SOURCE}@clip a\n  - voice | preset: p\n    C4 q\n@clip b\n  - voice | preset: p\n    G4 q\n@track one\n  clip: a [0 - 1]\n  clip: b [1 - 2]\n@track two\n  clip: a [2 - 3]"
+    ))
+    .unwrap();
+    let score = doc.lower().unwrap();
     let plan = oc_engine::source_lanes::plan(&score).unwrap();
-    assert_eq!(plan.targets, [0, 1]);
+    assert_eq!(plan.targets, [0, 1, 2]);
     let tracks = &plan.tracks().tracks;
-    assert_eq!(tracks.len(), 2);
-    for (i, (key, starts)) in [
-        ("clip.a.voice", vec![0.0, 2.0]),
-        ("clip.b.voice", vec![1.0]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let t = &tracks[i];
-        assert_eq!(t.name, key);
-        assert_eq!(t.preset.as_deref(), Some(key));
-        assert_eq!(score.presets[i].name, key);
+    assert_eq!(tracks.len(), 3);
+    let expected = [
+        (
+            oc_dsl::authored::lowering::performance_key(
+                "a",
+                "voice",
+                doc.tracks[0].placements[0].id,
+            ),
+            vec![0.0],
+        ),
+        (
+            oc_dsl::authored::lowering::performance_key(
+                "b",
+                "voice",
+                doc.tracks[0].placements[1].id,
+            ),
+            vec![1.0],
+        ),
+        (
+            oc_dsl::authored::lowering::performance_key(
+                "a",
+                "voice",
+                doc.tracks[1].placements[0].id,
+            ),
+            vec![2.0],
+        ),
+    ];
+    for (key, starts) in expected {
+        let track = tracks
+            .iter()
+            .find(|track| track.name == key)
+            .unwrap_or_else(|| panic!("missing performance track {key}"));
+        assert_eq!(track.preset.as_deref(), Some(key.as_str()));
         assert_eq!(
-            t.phrases[0]
+            track.phrases[0]
                 .events
                 .iter()
-                .map(|n| n.start_beat)
+                .map(|note| note.start_beat)
                 .collect::<Vec<_>>(),
             starts
         );
@@ -92,6 +115,58 @@ fn render(project: &Project) -> Vec<f32> {
             &mut Default::default(),
         )
         .unwrap()
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn overlapping_placements_match_separate_instrument_instances() {
+    // One clip used twice must sound like two clips of the same instrument.
+    // A shared mutable instance would refuse the same-key overlap or produce a
+    // different release and tail shape.
+    let shared = lower(
+        "@clip a\n  - x | preset: p\n    @0 A4 h\n@track row\n  clip: a [0 - 2]\n  clip: a [1 - 3]",
+    );
+    let separate = lower(
+        "@clip a\n  - x | preset: p\n    @0 A4 h\n@clip b\n  - x | preset: p\n    @0 A4 h\n@track row\n  clip: a [0 - 2]\n  clip: b [1 - 3]",
+    );
+    let shared = render(&shared);
+    let separate = render(&separate);
+    assert!(shared.iter().any(|sample| sample.abs() > 0.001));
+    assert_eq!(shared.len(), separate.len());
+    assert_eq!(
+        shared
+            .iter()
+            .zip(separate)
+            .position(|(a, b)| a.to_bits() != b.to_bits()),
+        None
+    );
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn overlapping_pedals_keep_the_other_placement_audible_after_release() {
+    let clip = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 A4 q";
+    let render_rows = |rows| {
+        let document = authored::parse(&format!("{clip}\n@track row\n{rows}")).unwrap();
+        render(&document.lower().unwrap())
+    };
+    let together = render_rows("  clip: a [0 - 2]\n  clip: a [1 - 3]");
+    let second = render_rows("  clip: a [1 - 3]");
+    // The note has already ended in both performances. The second pedal
+    // retains its note after the first placement releases and its tail clears.
+    let surviving = 126_000..138_000;
+    assert!(
+        together[surviving.clone()]
+            .iter()
+            .any(|value| value.abs() > 0.001)
+    );
+    assert_eq!(together[surviving.clone()], second[surviving]);
+    // Following the last pedal release, the surviving placement has its own tail.
+    assert!(
+        together[144_000..144_128]
+            .iter()
+            .any(|value| value.abs() > 0.001)
+    );
 }
 
 #[cfg(feature = "plugin-host")]

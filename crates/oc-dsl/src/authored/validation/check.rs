@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    address::{CanonicalParameter, output_canonical},
-    midi,
-};
+use crate::{address::CanonicalParameter, midi};
 use FindingKind as F;
 use window::Clock;
 
@@ -182,14 +179,8 @@ impl<'a> Context<'a> {
         &self,
         preset: PresetId,
         selector: &OutputSelector,
-    ) -> Result<CanonicalOutput, &PortIndex<'a>> {
-        match self.ports.get(&preset) {
-            Some(index) => index
-                .lookup(selector)
-                .map(CanonicalOutput::Port)
-                .ok_or(index),
-            None => Ok(output_canonical(selector)),
-        }
+    ) -> Result<CanonicalOutput, &PortIndex> {
+        self.ports.canonical(preset, selector)
     }
     fn selected(
         &self,
@@ -207,7 +198,7 @@ impl<'a> Context<'a> {
                 if matches!(selector, OutputSelector::Port(_)) {
                     r.expand::<String>(entries.len(), site)?;
                     for (_, name) in entries {
-                        r.reserve(name.map_or(0, str::len), site)?;
+                        r.reserve(name.as_deref().map_or(0, str::len), site)?;
                     }
                 } else {
                     r.expand::<u32>(entries.len(), site)?;
@@ -226,57 +217,44 @@ impl<'a> Context<'a> {
         }
     }
     fn preset(&mut self, p: &'a PresetDefinition, site: Site, r: &mut Report) -> Check {
-        let declared = self.caps.outputs.get(&p.id);
-        if let Some(ports) = declared {
-            r.charge(ports.len(), site)?;
-            self.ports.insert(p.id, PortIndex::new(ports));
+        if let Some(count) = self
+            .caps
+            .native_outputs
+            .get(&p.id)
+            .map(Vec::len)
+            .or_else(|| self.caps.outputs.get(&p.id).map(Vec::len))
+        {
+            r.charge(count, site)?;
         }
-        match &p.source {
-            PresetSource::Kit { pads, layers, .. } => {
-                let mut notes = HashMap::new();
-                let mut ports = PortIndex::default();
-                ports.add(1, None);
-                let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
-                let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
-                for pad in pads {
-                    let at = site.at(rows.next().map(|l| l.span));
-                    match notes.entry(pad.name.as_str()) {
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(&pad.note);
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {
-                            r.issue(
-                                at,
-                                F::DuplicateName {
-                                    namespace: "pad",
-                                    name: pad.name.clone(),
-                                },
-                            )?;
-                        }
+        if let PresetSource::Kit { pads, layers, .. } = &p.source {
+            let mut notes = HashMap::new();
+            let lines = r.line(p.id.0).map_or(&[][..], |l| l.children.as_slice());
+            let mut rows = lines.iter().filter(|l| l.text.starts_with("pad "));
+            for pad in pads {
+                let at = site.at(rows.next().map(|l| l.span));
+                match notes.entry(pad.name.as_str()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(&pad.note);
                     }
-                    if declared.is_none() {
-                        ports.add(ports.entries().len() as u32 + 1, Some(&pad.name));
+                    std::collections::hash_map::Entry::Occupied(_) => {
+                        r.issue(
+                            at,
+                            F::DuplicateName {
+                                namespace: "pad",
+                                name: pad.name.clone(),
+                            },
+                        )?;
                     }
-                }
-                let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
-                for layer in layers {
-                    let span = rows.next().map(|l| l.span);
-                    if !notes.contains_key(layer.pad.as_str()) {
-                        unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
-                    }
-                }
-                self.pad_notes.insert(p.id, notes);
-                if declared.is_none() {
-                    self.ports.insert(p.id, ports);
                 }
             }
-            PresetSource::Device {
-                kind: DeviceKind::Builtin | DeviceKind::Sample | DeviceKind::Soundfont,
-                ..
-            } if declared.is_none() => {
-                self.ports.entry(p.id).or_default().add(1, None);
+            let mut rows = lines.iter().filter(|l| l.text.starts_with("layer "));
+            for layer in layers {
+                let span = rows.next().map(|l| l.span);
+                if !notes.contains_key(layer.pad.as_str()) {
+                    unknown_pad(p, pads, &layer.pad, site.at(span), r)?;
+                }
             }
-            _ => {}
+            self.pad_notes.insert(p.id, notes);
         }
         self.assignments(
             Device::Preset(p.id),

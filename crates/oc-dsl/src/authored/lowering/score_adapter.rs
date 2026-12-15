@@ -4,6 +4,26 @@ use super::*;
 use crate::{ast::ParamValue, controller::BendInterval};
 use contributions::{ExportScore, NoteOrigin, PassId, Performance, Source};
 
+fn detector_targets<'a>(mix: &'a OutputMix, targets: &mut BTreeMap<(&'a str, &'a str), bool>) {
+    if let AuthoredRoutes::Explicit(routes) = &mix.routes {
+        for route in routes {
+            if let RouteDestination::Sidechain {
+                owner:
+                    crate::address::SidechainOwner::Clip {
+                        clip,
+                        instrument,
+                        output,
+                    },
+                ..
+            } = &route.destination
+            {
+                *targets.entry((clip, instrument)).or_default() |=
+                    matches!(output, OutputSelector::Port(_));
+            }
+        }
+    }
+}
+
 impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
@@ -12,14 +32,149 @@ impl Project {
     }
     /// Keep disconnected voices when a consumer reads the source performance.
     pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
-        self.project_score(purpose, None, None)
+        self.lower_with_capabilities(purpose, &validation::Capabilities::default())
     }
+    /// Resolve outputs and detector inputs using locally available native facts.
+    pub fn lower_with_capabilities(
+        &self,
+        purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
+    ) -> Result<score::Project> {
+        self.project_score(purpose, capabilities, None, None)
+    }
+    /// Build only the native presets needed to bind authored output names.
+    /// Each reusable preset is inspected once for the current projection.
+    pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
+        let mut active = BTreeSet::new();
+        for row in self.tracks.iter().filter(|row| !row.muted) {
+            for placement in row.placements.iter().filter(|placement| !placement.muted) {
+                match &placement.content {
+                    PlacedContent::Inline(clip) => {
+                        active.insert(clip.id);
+                    }
+                    PlacedContent::Shared(reference) => {
+                        active.extend(reference.id);
+                    }
+                }
+            }
+        }
+        let mut detectors = BTreeMap::new();
+        let mut clip_targets = BTreeSet::new();
+        let mut preset_targets = BTreeSet::new();
+        for bus in &self.buses {
+            detector_targets(&bus.mix, &mut detectors);
+        }
+        for clip in self.definitions().filter(|clip| active.contains(&clip.id)) {
+            let lane = match &clip.content {
+                ClipContent::Instrument(content) => {
+                    for part in &content.instruments {
+                        if let Some(mix) = &part.main_mix {
+                            detector_targets(mix, &mut detectors);
+                        }
+                    }
+                    for output in &content.outputs {
+                        detector_targets(&output.mix, &mut detectors);
+                    }
+                    continue;
+                }
+                ClipContent::Sample(sample) => {
+                    detector_targets(&sample.mix, &mut detectors);
+                    continue;
+                }
+                ClipContent::Automation(lane) => lane,
+            };
+            if !matches!(lane.target.output_selector(), Some(OutputSelector::Port(_))) {
+                continue;
+            }
+            match &lane.target {
+                Address::ClipOutputEffect {
+                    clip, instrument, ..
+                }
+                | Address::ClipMix {
+                    clip,
+                    instrument: Some(instrument),
+                    ..
+                } => {
+                    clip_targets.insert((clip.as_str(), instrument.as_str()));
+                }
+                Address::PresetOutputEffect { preset, .. } => {
+                    preset_targets.insert(preset.as_str());
+                }
+                _ => {}
+            }
+        }
+        let presets: BTreeMap<_, _> = self
+            .presets
+            .iter()
+            .map(|def| (def.name.as_str(), def))
+            .collect();
+        let mut probes = BTreeMap::new();
+        let limits = crate::source_map::SourceLimits::default();
+        let mut budget = Budget {
+            work: limits.max_index_entries,
+            payload: limits.document.max_decoded_bytes,
+        };
+        for clip in self.definitions() {
+            let ClipContent::Instrument(content) = &clip.content else {
+                continue;
+            };
+            let placed = active.contains(&clip.id);
+            let configured: BTreeSet<_> = content
+                .outputs
+                .iter()
+                .filter_map(|o| {
+                    matches!(o.selector, OutputSelector::Port(_)).then_some(o.instrument)
+                })
+                .collect();
+            for part in &content.instruments {
+                let Some(&def) = presets.get(part.preset.as_str()) else {
+                    continue;
+                };
+                let target = (clip.name.as_str(), part.name.as_str());
+                let detector = detectors.get(&target);
+                // A live send keeps its receiver's port identity even if
+                // the receiver has no active placements.
+                if !placed && detector.is_none() {
+                    continue;
+                }
+                if matches!(
+                    def.source,
+                    PresetSource::Device {
+                        kind: DeviceKind::Clap | DeviceKind::Vst3,
+                        ..
+                    }
+                ) && (configured.contains(&part.id)
+                    || detector == Some(&true)
+                    || (placed
+                        && (preset_targets.contains(def.name.as_str())
+                            || clip_targets.contains(&target)))
+                    || def
+                        .effects
+                        .iter()
+                        .any(|group| matches!(group.selector, OutputSelector::Port(_))))
+                    && let std::collections::btree_map::Entry::Vacant(entry) = probes.entry(def.id)
+                {
+                    entry.insert(preset(&def.name, def, ScorePurpose::Playback, &mut budget)?);
+                }
+            }
+        }
+        Ok(probes.into_iter().collect())
+    }
+
     /// Keep the complete source performance and record its authored owners
     /// alongside the score. Validation precedes publication of either part.
     pub fn lower_with_contributions(&self) -> Result<ExportScore> {
+        self.lower_with_contributions_and_capabilities(&validation::Capabilities::default())
+    }
+    /// Keep export provenance when using facts captured by the native host.
+    pub fn lower_with_contributions_and_capabilities(
+        &self,
+        capabilities: &validation::Capabilities,
+    ) -> Result<ExportScore> {
         let mut contributions = ContributionMap::default();
         let score = self.project_score(
             ScorePurpose::FullPerformance,
+            capabilities,
             None,
             Some(&mut contributions),
         )?;
@@ -30,11 +185,17 @@ impl Project {
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        self.project_score(ScorePurpose::Playback, mpe, None)
+        self.project_score(
+            ScorePurpose::Playback,
+            &validation::Capabilities::default(),
+            mpe,
+            None,
+        )
     }
     fn project_score(
         &self,
         purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
         mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
     ) -> Result<score::Project> {
@@ -56,43 +217,49 @@ impl Project {
         if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
             return Err(gap("swing", PlaybackGap::PlacementProcessing));
         }
-        if let Some(s) = self.controls.sources.first() {
-            return Err(gap(&s.name, PlaybackGap::ClipControlTap));
-        }
-        if let Some(l) = self.controls.links.first() {
-            return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
+        if purpose != ScorePurpose::Midi {
+            if let Some(s) = self.controls.sources.first() {
+                return Err(gap(&s.name, PlaybackGap::ClipControlTap));
+            }
+            if let Some(l) = self.controls.links.first() {
+                return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
+            }
         }
         // A pass may end in rests or contain no notes after a slip. Its
         // authored end still counts towards the arrangement's written length.
-        let mut passes = BTreeMap::<ClipId, Vec<&Occurrence>>::new();
+        // Passes belong to one placement's performance. Another placement of
+        // the same clip keeps a separate window list and instrument state.
+        let mut passes = BTreeMap::<(ClipId, PlacementId), Vec<&Occurrence>>::new();
         for occurrence in &plan.occurrences {
             if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
                 continue;
             }
             if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
                 passes
-                    .entry(occurrence.clip.id)
+                    .entry((occurrence.clip.id, occurrence.placement.id))
                     .or_default()
                     .push(occurrence);
             }
             let p = occurrence.placement;
             let f = &p.fades;
-            if f.fade_in.is_some()
-                || f.fade_out.is_some()
-                || f.crossfade.is_some()
-                || p.trim.is_some()
-                || p.stereo_offset.is_some()
+            if purpose != ScorePurpose::Midi
+                && (f.fade_in.is_some()
+                    || f.fade_out.is_some()
+                    || f.crossfade.is_some()
+                    || p.trim.is_some()
+                    || p.stereo_offset.is_some())
             {
                 return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
         }
         let mut clock = None;
-        for (key, instance) in &plan.instances {
+        for instance in plan.instances.values() {
+            let key = instance.name.as_str();
             output
                 .presets
-                .push(preset(key, instance.preset, &mut plan.budget)?);
+                .push(preset(key, instance.preset, purpose, &mut plan.budget)?);
             let windows = passes
-                .get(&instance.clip.id)
+                .get(&(instance.clip.id, instance.id.placement))
                 .ok_or(LowerError::InvalidProject)?;
             let end = windows
                 .iter()
@@ -118,20 +285,37 @@ impl Project {
                 }
                 let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
-                    sustain::project(instance, windows, clock, &mut plan.budget, key, mpe)?;
+                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?;
             }
             output.tracks.push(source);
         }
-        let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
-        let nodes = mixer::project(
+        let catalog = routing::PortCatalog::new(self, capabilities);
+        let lookup = routing::OutputLookup::new(self, &catalog, capabilities);
+        let nodes = if purpose == ScorePurpose::Midi {
+            mixer::Nodes::default()
+        } else {
+            let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
+            mixer::project(
+                self,
+                &mut plan,
+                &lookup,
+                &mut output,
+                &samples,
+                purpose,
+                contributions,
+            )?
+        };
+        lanes::project(
             self,
             &mut plan,
             &mut output,
-            &samples,
-            purpose,
-            contributions,
+            lanes::Projection {
+                nodes: &nodes,
+                lookup: &lookup,
+                capabilities,
+                purpose,
+            },
         )?;
-        lanes::project(self, &mut plan, &mut output, &nodes)?;
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
             if track.automation().next().is_some()
@@ -141,7 +325,7 @@ impl Project {
                     .iter()
                     .any(|e| matches!(e.kind, EventKind::Controller(_)))
             {
-                return Err(gap(&track.name, PlaybackGap::ControllerEvent));
+                return Err(gap(instance.label(), PlaybackGap::ControllerEvent));
             }
             ownership::check(track, &output.presets[i], instance, mpe)?;
         }
@@ -209,9 +393,43 @@ fn device_params(
         .collect()
 }
 
-fn preset(key: &str, p: &PresetDefinition, budget: &mut Budget) -> Result<score::PresetDef> {
+fn preset(
+    key: &str,
+    p: &PresetDefinition,
+    purpose: ScorePurpose,
+    budget: &mut Budget,
+) -> Result<score::PresetDef> {
     // Preset, track, reference and phrase each retain the instance key.
     budget.payload(key.len() * 4)?;
+    if purpose == ScorePurpose::Midi {
+        let (source, plugin, program) = match &p.source {
+            PresetSource::Device {
+                kind,
+                plugin,
+                program,
+                ..
+            } => {
+                budget.payload(plugin.as_ref().map_or(0, String::len))?;
+                (Some(kind.token().into()), plugin.clone(), *program)
+            }
+            PresetSource::Kit { .. } => (None, None, None),
+        };
+        return Ok(score::PresetDef {
+            name: key.into(),
+            source,
+            plugin,
+            program,
+            bend_range: p.bend_range,
+            patch: None,
+            file: None,
+            root_note: None,
+            params: vec![],
+            effects: vec![],
+            extends: None,
+            create_from: None,
+            state: None,
+        });
+    }
     if let Some(state) = &p.state {
         budget.payload(state.len())?;
     }
@@ -298,7 +516,7 @@ fn track(
                 (std::borrow::Cow::Owned(notes), performance)
             }
             EventKind::Controller(_) => continue,
-            _ => return Err(gap(key, PlaybackGap::ClipSource)),
+            _ => return Err(gap(instance.label(), PlaybackGap::ClipSource)),
         };
         budget.charge(pitches.len())?;
         let off = scheduled.end.ok_or(LowerError::InvalidProject)?;
@@ -308,7 +526,7 @@ fn track(
         let exact_start =
             controlled && scheduled.start.to_f64() + duration.to_f64() != off.to_f64();
         let available = scheduled.window_end.checked_sub(scheduled.start)?.to_f64();
-        let unsupported = || gap(key, PlaybackGap::ClipExpression);
+        let unsupported = || gap(instance.label(), PlaybackGap::ClipExpression);
         if !performance.expression.is_empty() {
             return Err(unsupported());
         }
@@ -388,6 +606,7 @@ fn track(
         map.sources.push(Source {
             clip: instance.clip.id,
             performance: Performance::Instrument {
+                placement: instance.id.placement,
                 id: entry.id,
                 preset: instance.preset.id,
                 notes,

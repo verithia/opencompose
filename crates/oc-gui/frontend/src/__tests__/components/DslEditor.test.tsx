@@ -250,7 +250,7 @@ it("keeps the same placement and keyboard focus across consecutive moves", async
   ]);
 });
 
-it("requires a new choice when a source edit reuses a deleted placement's ID", async () => {
+it("requires a new choice when a source edit deletes the selected placement", async () => {
   const revision = store.projectRevision + 1;
   const initial = twoUses(revision);
   initial.authored.project.tracks[0].placements.push({ id: 45, name: "Third" });
@@ -264,7 +264,7 @@ it("requires a new choice when a source edit reuses a deleted placement's ID", a
   fireEvent.input(position, { target: { value: "4:1" } });
 
   const edited = twoUses(revision + 1);
-  edited.authored.project.tracks[0].placements[1].name = "Third";
+  edited.authored.project.tracks[0].placements[1] = { id: 45, name: "Third" };
   edited.dsl_source = "First and Third";
   fireEvent.input(source, { target: { value: edited.dsl_source } });
   fireEvent.click(view.getByRole("button", { name: i18n.t("dialog.cancel") }));
@@ -278,17 +278,17 @@ it("requires a new choice when a source edit reuses a deleted placement's ID", a
   fireEvent.submit(form);
   expect(moves()).toHaveLength(0);
 
-  fireEvent.change(select, { target: { value: "33" } });
+  fireEvent.change(select, { target: { value: "45" } });
   fireEvent.input(position, { target: { value: "5:1" } });
   invokeMock.mockResolvedValueOnce({ ...edited, revision: revision + 2 });
   fireEvent.submit(form);
   await vi.waitFor(() => expect(position).toBeEnabled());
   expect(moves()).toEqual([["clip_operation", {
-    request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision + 1 },
+    request: { action: "move", placement_id: 45, track_id: 7, start: "5:1", expected_revision: revision + 1 },
   }]]);
 });
 
-it.each([false, true])("checks placement identity across panel switches (source changed=%s)", async changed => {
+it.each([false, true])("keeps a surviving placement across panel switches (source changed=%s)", async changed => {
   const { view, revision } = prepareSecondMove();
   view.unmount();
   const snapshot = twoUses(revision + 1);
@@ -298,11 +298,8 @@ it.each([false, true])("checks placement identity across panel switches (source 
   const form = restored.container.querySelector("form")!;
   const position = form.querySelector("input")!;
   expect(position).toHaveValue("");
-  expect(form.querySelector("select")).toHaveValue(changed ? "" : "33");
-  if (changed) {
-    expect(position).toBeDisabled();
-    return;
-  }
+  expect(form.querySelector("select")).toHaveValue("33");
+  expect(position).toBeEnabled();
   fireEvent.input(position, { target: { value: "6:1" } });
   invokeMock.mockResolvedValueOnce(twoUses(revision + 2));
   fireEvent.submit(form);
@@ -340,13 +337,16 @@ it.each(["replace", "remove", "revision", "select"])("clears a pending position 
     store.applyPreviewSnapshot(clipSnapshot(revision + 1));
   }
   const target = action === "revision" ? 33 : 21;
-  expect(select).toHaveValue(String(target));
+  expect(select).toHaveValue(action === "remove" ? "" : String(target));
   expect(position).toHaveValue("");
   expect(move).toBeDisabled();
   fireEvent.submit(form);
   expect(moves()).toHaveLength(0);
 
-  // A select can display the first option even with a stale internal pick.
+  if (action === "remove") {
+    expect(position).toBeDisabled();
+    fireEvent.change(select, { target: { value: String(target) } });
+  }
   const expected = store.documentRevision();
   invokeMock.mockResolvedValueOnce(action === "remove" ? clipSnapshot(expected + 1) : twoUses(expected + 1));
   fireEvent.input(position, { target: { value: "5:1" } });
@@ -415,7 +415,8 @@ it.each(["move", "error"])("ignores a delayed %s when a replacement reuses the I
 it.each(["move", "rewrite"])("restores only the surviving placement edit after Open fails (%s)", async change => {
   const { position, select, revision, finish } = pendingMove();
   const moved = { ...twoUses(revision + 1), dsl_source: "Second moved" };
-  const live = change === "move" ? { ...moved } : { ...twoUses(revision + 2), dsl_source: "Rewritten" };
+  const rewritten = { ...clipSnapshot(revision + 2), dsl_source: "Rewritten" };
+  const live = change === "move" ? moved : rewritten;
   let finishOpen!: () => void;
   const waiting = new Promise<void>(resolve => { finishOpen = resolve; });
   invokeMock.mockImplementation(async command => {

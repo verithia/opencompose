@@ -42,6 +42,42 @@ generation also rechecks load eligibility and the executable digest. A lost
 or refused bundle invalidates retained PCM even when its executable bytes
 still match.
 
+## Offline PCM allocation
+
+The whole-span renderer checks a 1 GiB PCM budget before allocating source
+buffers and again before mixing and capturing stems. Placement performances
+and auxiliary outputs count individually. The mix check also includes routing
+scratch, delay compensation, effect tails and physical stem taps before
+grouping. Range renders with a bounded execution path use their actual window
+or prefix. One-shot stem export moves source PCM into the mixer and retains
+only the mix and requested taps.
+
+The fallback SoundFont renderer keeps its source buffers. If the sources and
+returned mix fit but whole-song graph scratch would exceed the limit, it runs
+the same prepared graph in blocks of up to 8,192 frames. The absolute project
+clock advances with each block, delay state carries across blocks and offline
+effects process silence. Track effects write back into source storage before
+the mixer measures the post-insert width and routes the blocks. Projects
+with external inserts or control followers require a whole-span mix on
+this path. Bus routing scratch is charged once per destination
+that receives another bus, including when multiple sends converge there.
+
+For a full mix with compatible source devices and mixer routing, an oversized
+source pass renders batches to temporary PCM. When source preparation fits
+and the whole-span mixer exceeds its budget, the renderer moves the prepared
+sources to temporary PCM. Both paths replay through the same graph in blocks
+and release the source PCM from the render cache. This path supports static
+Gain, Stereo Matrix and Limiter inserts and gain envelopes on buses and the
+master. The source pass measures each track's width over its full signal, and
+the replay preserves routing delays. CLI stem exports can spool the grouped
+taps from the same block pass.
+The publisher reads one stem at a time and stages the complete set before
+replacing any export files.
+
+Temporary PCM shares a 16 GiB process budget and is removed when the render
+ends, including on error or cancellation. Renders that require a whole-span
+pass return an error if its PCM exceeds the budget.
+
 ## Key types
 
 | Type | Role |
@@ -62,8 +98,9 @@ jobs and makes no second copy of the tracks. The track chains, sends, buses
 and master follow the graph's dependency order. Both paths share failure
 checks, width publication and latency trimming. A one-shot schedule transfers
 the master buffer directly. Before preparation the renderer budgets one extra
-stereo buffer per pre-fader source and per bus. Above 128 MiB of extra
-storage it uses the separate passes with shared routing scratch.
+stereo buffer per pre-fader source and per bus. When that scratch exceeds
+128 MiB or the remaining whole-span PCM budget, it uses separate insert and
+routing passes.
 
 A selection, width proof, stem capture or auxiliary-output pass can require
 pre-routing buffers. Hosted inserts can require thread-owned teardown and

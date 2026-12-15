@@ -60,7 +60,7 @@ fn export(doc: &Project) -> ContributionMap {
 }
 
 #[test]
-fn shared_voice_keeps_each_note_and_sample_pass_without_splitting_lifetimes() {
+fn contributions_separate_instrument_placements_and_keep_each_pass() {
     let mut doc = parse(
         r#"@preset p | source: builtin, plugin: "builtin.open_synth"
 @clip motif
@@ -107,44 +107,50 @@ fn shared_voice_keeps_each_note_and_sample_pass_without_splitting_lifetimes() {
             origin: q(4)
         }
     );
-    assert_eq!(map.sources().len(), 3);
-    let Performance::Instrument { id, preset, notes } = &map.sources()[0].performance else {
-        panic!()
-    };
-    assert_eq!(*id, parts.instruments[0].id);
-    assert_eq!(*preset, doc.presets[0].id);
-    assert_eq!(notes.len(), 6);
-    assert!(
-        notes
-            .iter()
-            .all(|n| n.channel == 3 && n.event == parts.instruments[0].events[0].id)
-    );
-    assert_eq!(notes[0].occurrence.placement, second.placements[0].id);
-    assert_eq!(
-        notes[5].occurrence,
-        PassId {
-            placement: p,
-            pass: 1
+    assert_eq!(map.sources().len(), 5);
+    for (placement, passes) in [(p, 2), (second.placements[0].id, 1)] {
+        for (part, channel, chord_size) in
+            [(&parts.instruments[0], 3, 2), (&parts.instruments[1], 1, 1)]
+        {
+            let notes = (0..passes)
+                .flat_map(|pass| {
+                    (0..chord_size).map(move |_| NoteOrigin {
+                        occurrence: PassId { placement, pass },
+                        event: part.events[0].id,
+                        channel,
+                    })
+                })
+                .collect();
+            assert!(map.sources().contains(&Source {
+                clip: clip.id,
+                performance: Performance::Instrument {
+                    placement,
+                    id: part.id,
+                    preset: doc.presets[0].id,
+                    notes,
+                },
+                main: Some(Routing::ImplicitMaster),
+            }));
         }
-    );
+    }
     let sample = first.placements[1].id;
     assert_eq!(map.placements()[&sample].passes[1].origin, q(6));
-    assert_eq!(map.sources()[2].clip, doc.clips[1].id);
-    assert_eq!(
-        map.sources()[2].performance,
-        Performance::Sample {
+    assert!(map.sources().contains(&Source {
+        clip: doc.clips[1].id,
+        performance: Performance::Sample {
             clips: vec![
                 PassId {
                     placement: sample,
-                    pass: 0
+                    pass: 0,
                 },
                 PassId {
                     placement: sample,
-                    pass: 1
-                }
-            ]
-        }
-    );
+                    pass: 1,
+                },
+            ],
+        },
+        main: Some(Routing::ImplicitMaster),
+    }));
     doc.tracks[0].name = "renamed".into();
     doc.tracks.swap(0, 1);
     assert_eq!(map, export(&doc));
@@ -350,8 +356,11 @@ fn dormant_detector_has_identity_without_a_live_receiver() {
     assert!(map.sources().is_empty());
     assert!(map.stages().contains(&Stage::Detector {
         receiver: Receiver::Dormant {
-            clip: doc.clips[0].id,
-            instrument: c.instruments[0].id
+            use_id: routing::UseId::Definition {
+                clip: doc.clips[0].id,
+                instrument: c.instruments[0].id,
+            },
+            port: 1,
         },
         slot: 0,
         input: 1,

@@ -1,6 +1,7 @@
 //! A base clock edit changes just its value token. Reparse the proposed source
 //! against the new clock before publishing it, since an anchor can become invalid.
 use super::syntax::{Diagnostic, header, scan, span, split_tokens};
+use super::{ProjectClockSpec, TimeSignature};
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -10,6 +11,22 @@ pub enum ClockEdit {
 }
 
 impl ClockEdit {
+    /// Change the same base value on a typed editor snapshot.
+    pub fn apply(self, clock: &mut ProjectClockSpec) {
+        match self {
+            Self::Tempo { tempo } => clock.tempo = Some(tempo),
+            Self::Meter {
+                numerator,
+                denominator,
+            } => {
+                clock.time_signature = Some(TimeSignature {
+                    numerator,
+                    denominator,
+                });
+            }
+        }
+    }
+
     /// Splice a proposal into the source of a parsed clip document. The caller
     /// validates the complete document, including the tempo and meter maps.
     pub fn splice(self, mut source: String) -> Result<String, Diagnostic> {

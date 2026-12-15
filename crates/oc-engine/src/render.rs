@@ -20,6 +20,12 @@ use serde::Serialize;
 use crate::analysis;
 use crate::dsp::AudioEffect;
 use crate::dsp::limiter::Limiter;
+#[path = "render/stem_groups.rs"]
+mod stem_groups;
+pub use stem_groups::StemGroups;
+#[path = "render/stem_spill.rs"]
+mod stem_spill;
+pub use stem_spill::{StemFileExportOptions, StemFileExportReceipt, render_stems_to_files};
 #[path = "render/stem_publication.rs"]
 mod stem_publication;
 use crate::encode::{self, EncodeReport, EncodeSpec};
@@ -494,8 +500,9 @@ pub(crate) fn render_to_wav_with_options_and_cache(
     Ok(report)
 }
 
-/// Full mix for export: normalised samples plus the clean per-track cache.
-/// Callers own the cache, so they can publish it after an off-lock render.
+/// Full mix for export: normalised samples plus the per-track cache.
+/// Callers can publish the cache after an off-lock render. A disk-backed mix
+/// returns an invalidated cache because it releases its source PCM.
 #[allow(clippy::too_many_arguments)]
 pub fn render_full_for_export(
     project: &Project,
@@ -721,8 +728,33 @@ fn render_to_buffer_per_track_raw(
         None,
     )?;
     // Render the master chain's latency as extra frames, then shift it back.
-    let master_shift = graph.master_chain.latency_samples() as usize * 2;
-    let render_frames = total_frames + master_shift / 2;
+    let master_latency = graph.master_chain.latency_samples() as usize;
+    let render_frames = total_frames
+        .checked_add(master_latency)
+        .ok_or("master PDC render length overflow")?;
+    let mut memory = crate::render_memory::PcmBudget::default();
+    memory.stereo(render_frames, project.tracks.len())?;
+    // The fallback bank needs whole source buffers. Keep the graph working
+    // set bounded independently when those fit but full bus returns do not.
+    // mix_with_transport returns its own master and retains graph scratch.
+    memory.stereo(render_frames, 1)?;
+    let mut whole_span = memory;
+    let full = graph.admit_offline_pcm(&mut whole_span, render_frames, None);
+    let blocked = full.is_err();
+    if blocked {
+        // A two-pass mix cannot rewind a live control follower or assume
+        // an external insert supports a different processing quantum.
+        if !project.properties.control_sources.is_empty()
+            || crate::graph::hosted_effect_count(project) != 0
+        {
+            full?;
+        }
+        let block = render_frames.min(crate::render_memory::BLOCK_FRAMES);
+        memory.stereo(block, project.tracks.len() + 1)?;
+        graph.admit_offline_pcm(&mut memory, block, None)?;
+        graph.prepare(block).map_err(|error| error.to_string())?;
+    }
+    let master_shift = master_latency * 2;
     let render_samples = render_frames * 2;
     let mut track_buffers = Vec::with_capacity(project.tracks.len());
     for track_index in 0..project.tracks.len() {
@@ -792,16 +824,26 @@ fn render_to_buffer_per_track_raw(
             )?);
         }
         let mut buffer = renderer.try_render_events(&track_events, total_duration_seconds)?;
+        buffer
+            .try_reserve_exact(render_samples.saturating_sub(buffer.len()))
+            .map_err(|_| "Cannot reserve the padded SoundFont output")?;
         buffer.resize(render_samples, 0.0);
         track_buffers.push(buffer);
     }
-    // The legacy path renders instruments itself, but plugin effects in the
-    // graph still need the mapped clock when the project has one.
+    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
     let transport = (!project.properties.tempo_map.is_empty()
         || !project.properties.time_sig_map.is_empty())
     .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
-    crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
-    let mut mixed = graph.mix_with_transport(&mut track_buffers, transport);
+    let mix_result = if blocked {
+        mix_offline_blocks(
+            &mut graph,
+            &mut track_buffers,
+            render_samples,
+            transport.as_ref(),
+        )
+    } else {
+        Ok(graph.mix_with_transport(&mut track_buffers, transport))
+    };
     // This legacy source path still owns its native graph inserts. Stop their
     // processing on the same worker and verify the shared failure authority
     // before any buffer can reach normalisation or file publication.
@@ -813,9 +855,64 @@ fn render_to_buffer_per_track_raw(
     }
     graph.master_chain.end_processing();
     crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    let mut mixed = mix_result?;
     mixed.copy_within(master_shift.., 0);
     mixed.truncate(total_frames * 2);
     Ok(mixed)
+}
+
+fn mix_offline_blocks(
+    graph: &mut AudioGraph,
+    sources: &mut [Vec<f32>],
+    samples: usize,
+    transport: Option<&oc_audio::PluginTransport>,
+) -> Result<Vec<f32>, String> {
+    let block = crate::render_memory::BLOCK_FRAMES * 2;
+    let mut tracks: Vec<_> = sources
+        .iter()
+        .map(|_| Vec::with_capacity(block.min(samples)))
+        .collect();
+    let aux = HashMap::new();
+    let mut output = Vec::with_capacity(samples);
+    graph.set_streaming_idle_gate(false);
+    // Use the source storage for post-insert PCM. A later stereo passage
+    // determines the pan law even for the first otherwise mono block.
+    let read = |tracks: &mut [Vec<f32>], sources: &[Vec<f32>], start: usize| {
+        let end = (start + block).min(samples);
+        for (input, source) in tracks.iter_mut().zip(sources) {
+            input.clear();
+            input.extend_from_slice(&source[start..end]);
+        }
+        (
+            end,
+            transport.map(|base| base.at_sample((start / 2) as u64)),
+        )
+    };
+    if graph
+        .track_chains
+        .iter()
+        .any(|chain| !chain.effects.is_empty())
+    {
+        for start in (0..samples).step_by(block) {
+            let (end, clock) = read(&mut tracks, sources, start);
+            graph.process_track_effects(&mut tracks, clock);
+            crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
+            for (samples, source) in tracks.iter().zip(sources.iter_mut()) {
+                source[start..end].copy_from_slice(samples);
+            }
+        }
+    }
+    graph.detect_track_widths(sources);
+    for start in (0..samples).step_by(block) {
+        let (end, clock) = read(&mut tracks, sources, start);
+        let mixed = graph.mix_processed_in_pool(&mut tracks, clock, None, &aux, 1, None);
+        crate::processing_failure::graph(graph, None).map_err(|error| error.to_string())?;
+        if mixed.len() != end - start {
+            return Err("The offline graph did not render a complete block".into());
+        }
+        output.extend_from_slice(&mixed);
+    }
+    Ok(output)
 }
 
 /// Render a plugin-aware WAV with an explicit project resource root.
@@ -1111,7 +1208,7 @@ fn plays_notes(project: &Project, track: usize) -> bool {
         || track.performance.is_some()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// A track tap, bus return or aggregate signal before master processing.
 pub enum StemRole {
@@ -1206,7 +1303,14 @@ pub fn render_with_stems_with_options(
     plugin_instances: &mut HashMap<String, ClapInstance>,
     options: RenderOptions<'_>,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
-    render_stems_selected(project, soundfont_path, plugin_instances, options, None)
+    render_with_stem_groups(
+        project,
+        soundfont_path,
+        plugin_instances,
+        options,
+        Default::default(),
+        None,
+    )
 }
 
 /// Render the complete graph while retaining only the requested export taps.
@@ -1217,25 +1321,50 @@ pub fn render_with_selected_stems_with_options(
     options: RenderOptions<'_>,
     selection: crate::graph::StemCaptureSelection,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
-    selection
-        .validate(project)
-        .map_err(crate::render_cancel::RenderError::Message)?;
-    render_stems_selected(
+    render_with_stem_groups(
         project,
         soundfont_path,
         plugin_instances,
         options,
-        Some(selection),
+        selection,
+        None,
     )
 }
 
-fn render_stems_selected(
+/// Render graph taps and publish their logical channel and bus signals. Use
+/// `StemGroups::capture_selection` to resolve public bus names to graph taps.
+pub fn render_with_stem_groups(
     project: &Project,
     soundfont_path: &Path,
     plugin_instances: &mut HashMap<String, ClapInstance>,
     options: RenderOptions<'_>,
-    selection: Option<crate::graph::StemCaptureSelection>,
+    selection: crate::graph::StemCaptureSelection,
+    groups: Option<&StemGroups>,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
+    render_stems_core(
+        project,
+        soundfont_path,
+        plugin_instances,
+        options,
+        selection,
+        groups,
+        None,
+    )
+    .map(|(export, _)| export)
+}
+
+fn render_stems_core(
+    project: &Project,
+    soundfont_path: &Path,
+    plugin_instances: &mut HashMap<String, ClapInstance>,
+    options: RenderOptions<'_>,
+    selection: crate::graph::StemCaptureSelection,
+    groups: Option<&StemGroups>,
+    spill: Option<crate::render_cache::StemBlockSink>,
+) -> Result<(StemsExport, bool), crate::render_cancel::RenderError> {
+    selection
+        .validate(project)
+        .map_err(crate::render_cancel::RenderError::Message)?;
     #[cfg(all(feature = "plugin-host", target_os = "macos", target_arch = "aarch64"))]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Offline);
@@ -1253,6 +1382,7 @@ fn render_stems_selected(
 
     let mut cache = crate::render_cache::RenderCache::new();
     cache.set_worker_options(workers);
+    cache.set_pattern_previews(false);
     cache
         .set_minimum_duration(minimum_duration_seconds)
         .map_err(RenderError::Message)?;
@@ -1260,30 +1390,51 @@ fn render_stems_selected(
     cache
         .set_pre_roll_seconds(pre_roll_seconds)
         .map_err(RenderError::Message)?;
-    cache.capture_selected_stems(selection.unwrap_or_default());
+    cache.capture_selected_stems(selection);
+    let can_spill = spill.is_some();
+    cache.stem_block_sink = spill;
     if let Some(token) = &cancel {
         cache.set_cancel_token(token.clone());
     }
     if let Some(progress) = progress {
         cache.set_progress(progress);
     }
-    let rendered = cache.render_full(project, soundfont_path, sample_rate, plugin_instances);
-    // Stem reuse verifies the admitted instrument files. Keep cancellation
+    let rendered = cache.render_once(project, soundfont_path, sample_rate, plugin_instances);
+    // Stem capture verifies the admitted instrument files. Keep cancellation
     // live through those reads, including a request from the last mix report.
     if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(RenderError::Cancelled);
     }
-    let mut mix = rendered.map_err(RenderError::Message)?;
-    let capture = cache.take_stems();
-    cache.clear_render_controls();
-    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-        return Err(RenderError::Cancelled);
-    }
-    let capture = capture
-        .ok_or_else(|| RenderError::Message("render completed without stem capture".into()))?;
+    let (mut mix, capture) = rendered.map_err(RenderError::Message)?;
     let loudness =
         normalise_loudness(project, &mut mix, sample_rate).map_err(RenderError::Message)?;
-    let frames = mix.len();
+    let captured_in_memory = capture.is_some();
+    let stems = match capture {
+        Some(mut capture) => stem_buffers(project, &mut capture, mix.len(), groups),
+        None if can_spill => Vec::new(),
+        None => {
+            return Err(RenderError::Message(
+                "render completed without stem capture".into(),
+            ));
+        }
+    };
+    Ok((
+        StemsExport {
+            mix,
+            stems,
+            sample_rate,
+            loudness,
+        },
+        captured_in_memory,
+    ))
+}
+
+fn stem_buffers(
+    project: &Project,
+    capture: &mut crate::graph::StemCapture,
+    samples: usize,
+    groups: Option<&StemGroups>,
+) -> Vec<StemExportBuffer> {
     let labels: HashSet<String> = capture
         .master_inputs
         .iter()
@@ -1292,17 +1443,19 @@ fn render_stems_selected(
     let mut stems = Vec::with_capacity(
         capture.tracks.len() + capture.buses.len() + usize::from(capture.selection.pre_master),
     );
-    for (name, mut samples) in capture.tracks {
-        samples.resize(frames, 0.0);
-        samples.truncate(frames);
+    for (name, mut pcm) in std::mem::take(&mut capture.tracks) {
+        pcm.resize(samples, 0.0);
+        let stem_name = groups.map(|groups| groups.track(&name).to_owned());
         stems.push(StemExportBuffer {
             output: Some(
                 project
                     .tracks
                     .iter()
                     .find(|track| track.name == name)
-                    .and_then(|track| track.mix.output.clone())
-                    .unwrap_or_else(|| "master".to_string()),
+                    .and_then(|track| track.mix.output.as_deref())
+                    .map(|name| groups.map_or(name, |groups| groups.bus(name)))
+                    .unwrap_or("master")
+                    .to_owned(),
             ),
             mix_sum_member: labels.contains(&format!("track:{name}"))
                 || (!capture.capture_master_inputs
@@ -1314,21 +1467,33 @@ fn render_stems_selected(
                                 .as_deref()
                                 .is_none_or(|output| output == "master")
                     })),
-            name,
+            name: stem_name.unwrap_or(name),
             role: StemRole::Track,
-            samples,
+            samples: pcm,
         });
     }
-    for (name, mut samples) in capture.buses {
-        samples.resize(frames, 0.0);
-        samples.truncate(frames);
+    for (name, mut pcm) in std::mem::take(&mut capture.buses) {
+        pcm.resize(samples, 0.0);
+        let stem_name = groups.map(|groups| groups.bus(&name).to_owned());
         stems.push(StemExportBuffer {
             output: project
                 .buses
                 .iter()
                 .find(|bus| bus.name == name)
                 .map(|bus| {
-                    let routes = bus.routes();
+                    let routes = groups.map_or_else(
+                        || bus.routes(),
+                        |groups| {
+                            let mut first = HashMap::new();
+                            bus.route_target_names()
+                                .filter_map(|target| {
+                                    let group = groups.bus(target);
+                                    (*first.entry(group).or_insert(target) == target)
+                                        .then(|| group.to_owned())
+                                })
+                                .collect()
+                        },
+                    );
                     if routes.is_empty() {
                         "master".to_string()
                     } else {
@@ -1343,29 +1508,26 @@ fn render_stems_selected(
                             && (count == 0
                                 || bus.route_target_names().any(|route| route == "master"))
                     })),
-            name,
+            name: stem_name.unwrap_or(name),
             role: StemRole::Bus,
-            samples,
+            samples: pcm,
         });
     }
     if capture.selection.pre_master {
-        let mut samples = capture.pre_master;
-        samples.resize(frames, 0.0);
-        samples.truncate(frames);
+        let mut pcm = std::mem::take(&mut capture.pre_master);
+        pcm.resize(samples, 0.0);
         stems.push(StemExportBuffer {
             name: "pre-master".into(),
             role: StemRole::PreMaster,
-            samples,
+            samples: pcm,
             output: Some("master".into()),
             mix_sum_member: false,
         });
     }
-    Ok(StemsExport {
-        mix,
-        stems,
-        sample_rate,
-        loudness,
-    })
+    if groups.is_some() {
+        stems = stem_groups::combine(stems);
+    }
+    stems
 }
 
 const STEM_ROUTING_POLICY: &str = "Track stems are post-fader, post-track-FX direct outputs before sends. Bus returns are separate stems. Stems with mix_sum_member=true are pre-master contributors; a selective export may omit other contributors. A track feeding a bus is represented by the bus return, not by both. The pre_master tap is the aggregate before master processing, not another summand. Stems are pre-master-fader and pre-loudness; a complete contributor set reconstructs the mix after master effects, fader and loudness normalization.";
@@ -1549,10 +1711,39 @@ pub fn write_stems_export_batch(
     spec: EncodeSpec,
     publication: StemPublicationOptions<'_>,
 ) -> Result<StemPublicationReceipt, String> {
+    write_stem_buffers(
+        project,
+        dir,
+        song,
+        export,
+        export
+            .stems
+            .iter()
+            .map(|stem| Ok(std::borrow::Cow::Borrowed(stem))),
+        spec,
+        publication,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_stem_buffers<'a>(
+    project: &Project,
+    dir: &Path,
+    song: &str,
+    export: &StemsExport,
+    buffers: impl Iterator<Item = Result<std::borrow::Cow<'a, StemExportBuffer>, String>>,
+    spec: EncodeSpec,
+    publication: StemPublicationOptions<'_>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
+) -> Result<StemPublicationReceipt, String> {
     let StemPublicationOptions {
         manifest: options,
         mix_output,
     } = publication;
+    if crate::render_cancel::stopped(cancel) {
+        return Err(crate::render_cancel::cancelled());
+    }
     spec.validate()?;
     if spec.sample_rate != export.sample_rate {
         return Err(format!(
@@ -1570,7 +1761,11 @@ pub fn write_stems_export_batch(
     let mix_report = encode::encode_to_file(&dir.join(&mix_file), &spec, &export.mix)?;
     let frames = export.mix.len() / 2;
     let mut stems = Vec::with_capacity(export.stems.len());
-    for stem in &export.stems {
+    for stem in buffers {
+        if crate::render_cancel::stopped(cancel) {
+            return Err(crate::render_cancel::cancelled());
+        }
+        let stem = stem?;
         let role_prefix = match stem.role {
             StemRole::Track => "",
             StemRole::Bus => "bus-",
@@ -1644,6 +1839,9 @@ pub fn write_stems_export_batch(
         serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())? + "\n",
     )
     .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    if crate::render_cancel::stopped(cancel) {
+        return Err(crate::render_cancel::cancelled());
+    }
     let manifest_path = staged.publish(
         "stems.json",
         mix_output.map(|path| (manifest.mix.file.as_str(), path)),

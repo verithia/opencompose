@@ -230,6 +230,11 @@ pub(crate) fn collect_plugin_render_warnings(project: &ast::Project) -> Vec<Stri
 pub(crate) fn ensure_clap_instances_ready(state: &AppState) -> Vec<String> {
     let missing: Vec<_> = {
         let inner = state.lock_inner();
+        // Clip workspaces prepare independent processing lanes directly from
+        // authored preset state. They have no score-side native editor owner.
+        if inner.authored.is_some() {
+            return Vec::new();
+        }
         inner
             .project
             .presets
@@ -263,17 +268,19 @@ pub(crate) struct ClapPlaybackPreparation {
     pub(crate) content_epoch: u64,
     pub(crate) file_path: Option<std::path::PathBuf>,
     pub(crate) warnings: Vec<String>,
+    sample_rate: u32,
 }
 impl ClapPlaybackPreparation {
     pub(crate) fn matches(&self, inner: &crate::state::AppStateInner) -> bool {
         inner.revision == self.revision
             && inner.content_epoch == self.content_epoch
             && inner.file_path == self.file_path
+            && inner.audio.sample_rate == self.sample_rate
     }
 }
 pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPreparation, String> {
     let warnings = ensure_clap_instances_ready(state);
-    let (mut preparation, plans) = {
+    let (mut preparation, plans, authored) = {
         let inner = state.lock_inner();
         let plans: Vec<_> = inner
             .plugin_instances
@@ -287,10 +294,39 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 content_epoch: inner.content_epoch,
                 file_path: inner.file_path.clone(),
                 warnings,
+                sample_rate: inner.audio.sample_rate,
             },
             plans,
+            inner
+                .authored
+                .as_ref()
+                .map(|doc| (doc.project.clone(), doc.playback_gap.clone())),
         )
     };
+    if let Some((project, gap)) = authored {
+        let capabilities = oc_engine::authored_routes::capabilities(
+            &project,
+            preparation.sample_rate,
+            preparation
+                .file_path
+                .as_deref()
+                .and_then(std::path::Path::parent),
+        )?;
+        oc_engine::authored_routes::validate_captured(&project, &capabilities)?;
+        if capabilities.native_outputs.is_empty() {
+            if let Some(gap) = gap {
+                return Err(gap.message);
+            }
+        } else {
+            preparation.project = project
+                .lower_with_capabilities(
+                    oc_dsl::authored::lowering::ScorePurpose::Playback,
+                    &capabilities,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        return Ok(preparation);
+    }
     for (name, plan) in plans {
         let state = plan.execute_on_main()?;
         let Some(preset) = preparation

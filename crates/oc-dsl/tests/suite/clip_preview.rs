@@ -66,10 +66,13 @@ fn replacement_preserves_independent_owners_and_never_edits_the_project() {
         before
     );
     assert_eq!(
-        doc.schedule().unwrap().instances["clip.phrase.x"]
-            .events
-            .len(),
-        3
+        doc.schedule()
+            .unwrap()
+            .instances
+            .values()
+            .map(|instance| instance.events.len())
+            .sum::<usize>(),
+        6
     );
 }
 
@@ -248,15 +251,16 @@ fn shared_send_expansion_charges_each_occurrence() {
 }
 
 #[test]
-fn unsupported_contexts_are_explicit_instead_of_approximated() {
+fn preview_keeps_automation_independent_and_identifies_clip_detectors() {
     let control = parse(
         "@clip ride | automation: master.vol, hold\n  @1 40%\n@track t\n  clip: ride [0 - 1]",
     )
     .unwrap();
-    assert_eq!(
-        resolve(&control, &[control.tracks[0].id], &[]).unwrap_err(),
-        PreviewError::Control
-    );
+    let plan = resolve(&control, &[control.tracks[0].id], &[])
+        .unwrap()
+        .unwrap();
+    assert!(plan.roots.is_empty());
+    assert!(plan.edges.is_empty());
     let receiver = parse(
         r#"@preset p | source: builtin, plugin: "builtin.open_synth"
   effects:
@@ -269,8 +273,11 @@ fn unsupported_contexts_are_explicit_instead_of_approximated() {
   clip: a [0 - 1]"#,
     )
     .unwrap();
-    assert_eq!(
-        resolve(&receiver, &[receiver.tracks[0].id], &[]).unwrap_err(),
-        PreviewError::ClipDetector
-    );
+    let plan = resolve(&receiver, &[receiver.tracks[0].id], &[])
+        .unwrap()
+        .unwrap();
+    let key = plan.edges.iter().find(|edge| edge.role.key).unwrap();
+    let performance = key.route.receiver.unwrap();
+    assert_eq!(performance.placement, receiver.tracks[0].placements[0].id);
+    assert_eq!(key.route.to, Node::Placement(performance.placement));
 }

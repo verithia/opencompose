@@ -210,16 +210,51 @@ pub(crate) fn replacement(
     }
     let mut updated = source.to_owned();
     updated.replace_range(region.bytes, text);
-    let candidate = Candidate::parse_edit(updated, project)?;
-    let parsed = authored::parse_document(&candidate.source)?;
-    if !targets(&parsed.project)
-        .iter()
-        .any(|hit| hit.kind == owner.kind && parsed.lines[hit.id as usize - 1].start() == start)
-    {
-        return Err(Issue::refusal(
-            "clip.scope",
-            "The replacement must keep the same kind of owner.",
-        ));
-    }
-    Ok(candidate)
+    let parsed = authored::parse_document(&updated)?;
+    let replacement = targets(&parsed.project)
+        .into_iter()
+        .find(|hit| hit.kind == owner.kind && parsed.lines[hit.id as usize - 1].start() == start)
+        .ok_or_else(|| {
+            Issue::refusal(
+                "clip.scope",
+                "The replacement must keep the same kind of owner.",
+            )
+        })?;
+    let anchor = match owner.kind {
+        "clip" => authored::IdentityAnchor::Clip(
+            authored::ClipId(owner.id),
+            authored::ClipId(replacement.id),
+        ),
+        "track" => authored::IdentityAnchor::Track(
+            authored::TrackId(owner.id),
+            authored::TrackId(replacement.id),
+        ),
+        "placement" => authored::IdentityAnchor::Placement(
+            authored::PlacementId(owner.id),
+            authored::PlacementId(replacement.id),
+        ),
+        "instrument" => authored::IdentityAnchor::Instrument(
+            authored::InstrumentId(owner.id),
+            authored::InstrumentId(replacement.id),
+        ),
+        "preset" => authored::IdentityAnchor::Preset(
+            authored::PresetId(owner.id),
+            authored::PresetId(replacement.id),
+        ),
+        "bus" => authored::IdentityAnchor::Bus(
+            authored::BusId(owner.id),
+            authored::BusId(replacement.id),
+        ),
+        "effect" => authored::IdentityAnchor::Effect(
+            authored::EffectId(owner.id),
+            authored::EffectId(replacement.id),
+        ),
+        _ => {
+            return Err(Issue::refusal(
+                "clip.scope",
+                "The replacement needs a supported owner.",
+            ));
+        }
+    };
+    Candidate::parse_edit_with_anchor(updated, project, Some(anchor))
 }

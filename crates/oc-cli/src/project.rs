@@ -75,18 +75,58 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
-pub fn render(input: &Path, purpose: ScorePurpose) -> Result<(ast::Project, Option<Project>)> {
+pub enum RenderPurpose {
+    Score(ScorePurpose),
+    Stems,
+}
+
+pub struct RenderInput {
+    pub score: ast::Project,
+    pub document: Option<Project>,
+    pub stem_groups: Option<oc_engine::render::StemGroups>,
+}
+
+pub fn render(
+    input: &Path,
+    purpose: RenderPurpose,
+    sample_rate: Option<u32>,
+) -> Result<RenderInput> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
-        return Ok((
-            compressed::decode_project_with_limits(&data, CodecLimits::default())?,
-            None,
-        ));
+        return Ok(RenderInput {
+            score: compressed::decode_project_with_limits(&data, CodecLimits::default())?,
+            document: None,
+            stem_groups: None,
+        });
     }
-    let project = checked(&data)?;
-    let score = crate::samples::render(&project, purpose)?;
-    declared_media(&project, &score, input)?;
-    Ok((score, Some(project)))
+    let document = authored::parse_bytes(&data, Default::default())?;
+    let rate = sample_rate
+        .or_else(|| {
+            document
+                .project
+                .export
+                .and_then(|settings| settings.sample_rate)
+        })
+        .unwrap_or(44_100);
+    let caps = oc_engine::authored_routes::capabilities(&document.project, rate, Some(root(input)))
+        .map_err(anyhow::Error::msg)?;
+    diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
+    let (score, stem_groups) = match purpose {
+        RenderPurpose::Score(purpose) => (
+            crate::samples::render(&document.project, purpose, &caps)?,
+            None,
+        ),
+        RenderPurpose::Stems => {
+            let (score, groups) = crate::samples::render_stems(&document.project, &caps)?;
+            (score, Some(groups))
+        }
+    };
+    declared_media(&document.project, &score, input)?;
+    Ok(RenderInput {
+        score,
+        document: Some(document.project),
+        stem_groups,
+    })
 }
 
 pub fn canonical(project: &Project) -> Result<String> {
@@ -194,7 +234,10 @@ fn root(input: &Path) -> &Path {
 /// Pair engine media diagnostics with the authored owners. Playback names
 /// identify instances and occurrences, not the user's preset or clip.
 fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Result<()> {
-    use authored::{ClipContent, PlacedContent, lowering::instance_key};
+    use authored::{
+        ClipContent, PlacedContent,
+        lowering::{instance_key, performance_key},
+    };
     use oc_dsl::source_map::SourceOwner;
     use std::collections::HashMap;
     let missing = oc_dsl::media::missing_diagnostics(score, root(input));
@@ -202,38 +245,37 @@ fn declared_media(document: &Project, score: &ast::Project, input: &Path) -> Res
         return Ok(());
     }
     let mut owners = HashMap::new();
-    let mut rows = HashMap::new();
+    let shared: HashMap<_, _> = document.clips.iter().map(|clip| (clip.id, clip)).collect();
     for row in &document.tracks {
         for placement in &row.placements {
-            let name = match &placement.content {
-                PlacedContent::Inline(c) => &c.name,
-                PlacedContent::Shared(r) => &r.name,
+            if row.muted || placement.muted {
+                continue;
+            }
+            let clip = match &placement.content {
+                PlacedContent::Inline(clip) => clip.as_ref(),
+                PlacedContent::Shared(reference) => {
+                    let Some(clip) = reference.id.and_then(|id| shared.get(&id)) else {
+                        continue;
+                    };
+                    *clip
+                }
             };
-            if !row.muted && !placement.muted {
-                rows.entry(name).or_insert(&row.name);
+            if let ClipContent::Instrument(content) = &clip.content {
+                for instrument in &content.instruments {
+                    owners.insert(
+                        performance_key(&clip.name, &instrument.name, placement.id),
+                        format!("Track '{}', preset '{}'", row.name, instrument.preset),
+                    );
+                }
             }
         }
     }
     for definition in document.definitions() {
-        match &definition.content {
-            ClipContent::Instrument(clip) => {
-                for instrument in &clip.instruments {
-                    let Some(row) = rows.get(&definition.name) else {
-                        continue;
-                    };
-                    owners.insert(
-                        instance_key(&definition.name, &instrument.name),
-                        format!("Track '{row}', preset '{}'", instrument.preset),
-                    );
-                }
-            }
-            ClipContent::Sample(_) => {
-                owners.insert(
-                    instance_key(&definition.name, "sample"),
-                    format!("audio clip '{}'", definition.name),
-                );
-            }
-            ClipContent::Automation(_) => {}
+        if let ClipContent::Sample(_) = &definition.content {
+            owners.insert(
+                instance_key(&definition.name, "sample"),
+                format!("audio clip '{}'", definition.name),
+            );
         }
     }
     let clips = score.audio_clips();
@@ -264,9 +306,11 @@ fn preflight(document: &Project, project: &ast::Project, input: &Path) -> Result
 }
 
 pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
+    let caps = oc_engine::authored_routes::capabilities(document, 48_000, Some(root(input)))
+        .map_err(anyhow::Error::msg)?;
     preflight(
         document,
-        &crate::samples::render(document, ScorePurpose::Playback)?,
+        &crate::samples::render(document, ScorePurpose::Playback, &caps)?,
         input,
     )
 }
@@ -277,7 +321,10 @@ pub use diagnostics::check;
 /// may sound on several rows. A single-track operation needs a one-to-one
 /// mapping. Selecting a row must never include a neighbor's performance.
 pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) -> Result<usize> {
-    use authored::{ClipContent, PlacedContent, lowering::instance_key};
+    use authored::{
+        ClipContent, PlacedContent,
+        lowering::{instance_key, performance_key},
+    };
     let row = project
         .tracks
         .get(row_index)
@@ -289,13 +336,17 @@ pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) ->
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != row_index)
-        .flat_map(|(_, row)| &row.placements)
+        .filter(|(_, row)| !row.muted)
+        .flat_map(|(_, row)| row.placements.iter().filter(|placement| !placement.muted))
         .filter_map(|p| match &p.content {
             PlacedContent::Shared(r) => r.id,
             _ => None,
         })
         .collect();
     for placement in &row.placements {
+        if row.muted || placement.muted {
+            continue;
+        }
         let clip = match &placement.content {
             PlacedContent::Inline(c) => c.as_ref(),
             PlacedContent::Shared(r) => shared
@@ -303,16 +354,16 @@ pub fn track_index(project: &Project, score: &ast::Project, row_index: usize) ->
                 .copied()
                 .context("Missing clip")?,
         };
-        if other_uses.contains(&clip.id) {
-            bail!("Track '{}' shares a source with another row", row.name);
-        }
         match &clip.content {
             ClipContent::Instrument(content) => {
                 for entry in &content.instruments {
-                    keys.insert(instance_key(&clip.name, &entry.name));
+                    keys.insert(performance_key(&clip.name, &entry.name, placement.id));
                 }
             }
             ClipContent::Sample(_) => {
+                if other_uses.contains(&clip.id) {
+                    bail!("Track '{}' shares a source with another row", row.name);
+                }
                 keys.insert(instance_key(&clip.name, "sample"));
             }
             ClipContent::Automation(_) => {}
@@ -379,15 +430,15 @@ pub fn randomize(
         let schedule = document.schedule()?;
         let key = schedule
             .instances
-            .iter()
-            .find(|(_, instance)| instance.preset.id == target.id)
-            .map(|(key, _)| key)
+            .values()
+            .find(|instance| instance.preset.id == target.id)
+            .map(|instance| instance.name.as_str())
             .context("A patch using units needs an active instrument for conversion")?;
         let projected = document.lower()?;
         projected
             .presets
             .into_iter()
-            .find(|p| &p.name == key)
+            .find(|p| p.name == key)
             .context("Missing projected patch")?
             .params
     };
@@ -467,8 +518,7 @@ pub fn level_source(project: &Project, score: &mut ast::Project, row: usize) -> 
     let source = &mut score.tracks[index];
     let schedule = project.schedule()?;
     let chain = schedule
-        .instances
-        .get(&source.name)
+        .instance_by_name(&source.name)
         .and_then(|instance| {
             instance
                 .preset
