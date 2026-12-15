@@ -23,8 +23,9 @@ pub(super) struct Plan<'a> {
     pub(super) workers: RenderWorkerOptions,
 }
 
-/// Admit independent mixer inserts with partition-invariant processing. Track
-/// inserts need to finish before the source pass measures channel width.
+/// Static, zero-preserving mixer inserts with partition-invariant processing.
+/// A fresh origin mix can skip silent bus inputs. Block replay still processes
+/// every block to drain tails. Track gain runs before the width measurement.
 pub(super) fn eligible(project: &Project) -> bool {
     let fixed_tempo = project.properties.tempo_map.is_empty();
     let spill_effect = |effect: &Effect| {
@@ -46,7 +47,6 @@ pub(super) fn eligible(project: &Project) -> bool {
         && project.tracks.iter().all(|track| {
             track.effects.is_empty()
                 && track.input_routes.is_empty()
-                && track.gain_automation.is_empty()
                 && track.mix.sends.iter().all(|send| send.source.is_none())
         })
         && project.buses.iter().all(|bus| {
@@ -68,7 +68,10 @@ pub(super) fn partition_invariant(effect: &Effect, fixed_tempo: bool) -> bool {
             | EffectType::Eq
             | EffectType::DynamicEq
             | EffectType::Compression
+            | EffectType::Chorus
+            | EffectType::Phaser
             | EffectType::Reverb
+            | EffectType::Saturator
             | EffectType::Limiter => true,
             // A tempo-synced delay chooses its tap lengths per call.
             EffectType::Delay => fixed_tempo,
@@ -117,6 +120,32 @@ struct TrackPcm {
 struct SpilledSources {
     pcm: ClipPcm,
     tracks: Vec<TrackPcm>,
+}
+
+fn apply_track_gain(
+    graph: &mut AudioGraph,
+    project: &Project,
+    index: usize,
+    samples: &mut [f32],
+    cancel: Option<&render_cancel::CancelToken>,
+) -> Result<(), String> {
+    let chain = &mut graph.track_chains[index];
+    if graph.routing[index].mute || chain.effects.is_empty() {
+        return Ok(());
+    }
+    // Eligible track chains contain only gain envelopes. They preserve silence
+    // and use the transport position, so padding is unnecessary before the
+    // spool measures the post-gain pan width.
+    for (block, samples) in samples.chunks_mut(BLOCK_FRAMES * 2).enumerate() {
+        if render_cancel::stopped(cancel) {
+            return Err(render_cancel::cancelled());
+        }
+        let transport =
+            project_transport(project, (block * BLOCK_FRAMES) as u64, graph.sample_rate);
+        chain.process_with_transport(samples, graph.sample_rate, Some(transport));
+    }
+    chain.end_processing();
+    crate::processing_failure::chain(chain, cancel).map_err(|error| error.to_string())
 }
 
 impl TrackPcm {
@@ -211,6 +240,9 @@ impl RenderCache {
         let mut tracks = Vec::with_capacity(plan.track_frames.len());
         let mut file_frame = 0usize;
         let mut plugins = HashMap::new();
+        // Source batches discover latency as they run. Track gain operates
+        // before routing and does not need those latency results.
+        let mut graph = self.graph_for(expanded, self.sample_rate, None)?;
         self.report_progress(RenderStage::Rendering, 0, plan.track_frames.len());
         while tracks.len() < plan.track_frames.len() {
             let batch: Vec<_> = next_batch(tracks.len(), plan.track_frames)?.collect();
@@ -229,9 +261,10 @@ impl RenderCache {
                 },
             )?;
             for index in batch {
-                let samples = scratch.track_buffers[index]
+                let mut samples = scratch.track_buffers[index]
                     .take()
                     .ok_or("Missing render source PCM")?;
+                apply_track_gain(&mut graph, expanded, index, &mut samples, cancel)?;
                 let track = TrackPcm::append(&mut spool, file_frame, &samples, cancel)?;
                 file_frame += track.timeline.len();
                 tracks.push(track);
@@ -243,7 +276,7 @@ impl RenderCache {
                 plan.track_frames.len(),
             );
         }
-        let graph = self.graph_for(expanded, self.sample_rate, None)?;
+        graph.finish_source_latencies(&self.track_source_latencies);
         let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
         let sources = SpilledSources {
             pcm: spool.finish()?,
@@ -263,15 +296,22 @@ impl RenderCache {
         project: &Project,
         layout: &MixLayout,
         capture: &mut Option<crate::graph::StemCapture>,
-        graph: AudioGraph,
+        mut graph: AudioGraph,
     ) -> Result<Vec<f32>, String> {
         let dir =
             tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
         let mut spool = PcmBuilder::new(Some((dir.path(), 0, disk_pool())));
         let mut tracks = Vec::with_capacity(self.track_buffers.len());
         let mut file_frame = 0;
-        for samples in &mut self.track_buffers {
-            let samples = samples.take().unwrap_or_default();
+        for (index, samples) in self.track_buffers.iter_mut().enumerate() {
+            let mut samples = samples.take().unwrap_or_default();
+            apply_track_gain(
+                &mut graph,
+                project,
+                index,
+                &mut samples,
+                self.cancel.as_ref(),
+            )?;
             let track = TrackPcm::append(&mut spool, file_frame, &samples, self.cancel.as_ref())?;
             file_frame += track.timeline.len();
             tracks.push(track);
@@ -429,10 +469,19 @@ mod tests {
         samples.iter().map(|value| value.to_bits())
     }
 
+    fn add_track_gain(score: &mut Project) {
+        let mut gain = oc_dsl::parse(
+            "@project\n@track level | instrument: synth/lead\n  gain_automation: linear [1:1 - 3:1] {1:1=0.2, 1:3=0.8, 2:3=0.4}\n",
+        )
+        .unwrap();
+        score.tracks[0].gain_automation = std::mem::take(&mut gain.tracks[0].gain_automation);
+    }
+
     #[test]
     fn offline_spill_preserves_full_mix_with_stereo_balance_sends_and_source_offsets() {
         let dir = tempfile::tempdir().unwrap();
-        let score = fixture(dir.path());
+        let mut score = fixture(dir.path());
+        add_track_gain(&mut score);
         let unused = Path::new("unused.sf2");
         let mut ordinary = cache(dir.path(), &score);
         ordinary.set_minimum_duration(5.0).unwrap();
@@ -471,7 +520,8 @@ mod tests {
     #[test]
     fn offline_spill_routes_an_oversized_standalone_mix_and_invalidates_cached_sources() {
         let dir = tempfile::tempdir().unwrap();
-        let score = fixture(dir.path());
+        let mut score = fixture(dir.path());
+        add_track_gain(&mut score);
         let unused = Path::new("unused.sf2");
         let mut cache = cache(dir.path(), &score);
         cache.set_minimum_duration(5.0).unwrap();
@@ -554,6 +604,9 @@ mod tests {
     - compression: threshold=-18dB, ratio=4:1, attack=5ms, release=110ms, lookahead=4ms
     - delay: tempo_sync=true, quarters_l=2, quarters_r=1, feedback=25%, mix=32%
     - reverb: decay=0.9s, predelay=17ms, modulation=25%, mix=18%
+    - chorus: rate=0.42, depth=3.5, mix=18%
+    - phaser: rate=0.16, depth=55%, feedback=38%, mix=20%
+    - saturator: drive=18%, mix=30%
     - stereo_matrix: left_from_left=80%, right_from_right=60%
     - limiter: lookahead=5ms
   gain_automation: linear [1:1 - 3:1] {1:1=0.8, 1:3=0.4, 2:3=0.6}

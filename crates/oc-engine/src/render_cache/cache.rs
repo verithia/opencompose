@@ -504,6 +504,26 @@ impl RenderCache {
             )));
             return Ok(Vec::new());
         }
+        // Static origin mixes need only the future source frames consumed by
+        // master latency compensation. Keep the same graph for the mix, then
+        // finish its input delays when the instruments report their latency.
+        let mut prefix_graph = None;
+        let prefix_request;
+        let scope = if let RenderScope::Prefix(request, end) = scope
+            && request.start_sample == 0
+            && spill::eligible(project)
+        {
+            let graph = self.graph_for(project, sample_rate, None)?;
+            let latency = u64::from(graph.master_chain.latency_samples());
+            prefix_request = RangeRenderRequest {
+                end_sample: end.saturating_add(latency).min(request.end_sample),
+                ..request.clone()
+            };
+            prefix_graph = Some(graph);
+            RenderScope::Window(&prefix_request)
+        } else {
+            scope
+        };
         // Certify the whole authored source program before a window truncates
         // its events. The actual prepared instrument owns the proof.
         let mut source_programs = if scope.window().is_some() {
@@ -538,9 +558,13 @@ impl RenderCache {
                     command.sample -= start;
                 }
             }
-            all_events.retain(|event| event.time_samples >= start && event.time_samples < end);
-            for event in &mut all_events {
-                event.time_samples -= start;
+            // Origin windows retain the future events until source selection.
+            // A short SoundFont lane can certify its complete output in one job.
+            if prefix_graph.is_none() {
+                all_events.retain(|event| event.time_samples >= start && event.time_samples < end);
+                for event in &mut all_events {
+                    event.time_samples -= start;
+                }
             }
         }
         // A window shifts its events to frame 0, so anything that reads the
@@ -710,9 +734,22 @@ impl RenderCache {
         // Split events by source lane. Interpretation runs over the lane
         // project, so its track index is already a lane index.
         let mut events_by_track: Vec<Vec<&MidiEvent>> = vec![Vec::new(); num_lanes];
+        let prefix_end = prefix_graph
+            .as_ref()
+            .and(scope.window())
+            .map(|window| window.end_sample);
+        let mut future = if prefix_end.is_some() {
+            vec![Vec::new(); num_lanes]
+        } else {
+            Vec::new()
+        };
         for event in &all_events {
             if event.track_index < num_lanes {
-                events_by_track[event.track_index].push(event);
+                if prefix_end.is_some_and(|end| event.time_samples >= end) {
+                    future[event.track_index].push(event);
+                } else {
+                    events_by_track[event.track_index].push(event);
+                }
             }
         }
         if let Some(tracks) = scope.tracks() {
@@ -960,7 +997,7 @@ impl RenderCache {
                 return Err(ScopedRenderError::Cancelled);
             }
             let pool = RenderPool::with_options(font_path, sample_rate, worker_options);
-            let tail_seconds = 2.0; // reverb/release tail
+            let mut complete = Vec::with_capacity(soundfont_tracks.len());
             let jobs: Vec<_> = soundfont_tracks
                 .iter()
                 .map(|&i| {
@@ -988,7 +1025,7 @@ impl RenderCache {
                     let is_drum = oc_dsl::instruments::is_drum_instrument(&track.instrument);
                     let (output_gain_db, output_pan) = crate::soundfont::preset_output(preset);
                     // Scheduled command order also breaks equal-sample MIDI ties.
-                    let events: Vec<_> = match &performance[i] {
+                    let mut events: Vec<_> = match &performance[i] {
                         Some(commands) => commands
                             .iter()
                             .map(|command| MidiEvent {
@@ -1002,14 +1039,17 @@ impl RenderCache {
                             .map(|event| (*event).clone())
                             .collect(),
                     };
-                    // The release budget starts at this lane's last event.
-                    let track_last_event = events
-                        .iter()
-                        .map(|event| event.time_samples)
-                        .max()
-                        .unwrap_or(0);
-                    let track_duration =
-                        track_last_event as f64 / sample_rate as f64 + tail_seconds;
+                    let suffix = prefix_end
+                        .filter(|_| performance[i].is_none())
+                        .map(|_| future[i].as_slice());
+                    let (track_duration, proof) = super::window::mono_proof::soundfont_span(
+                        &mut events,
+                        suffix,
+                        total_samples,
+                        sample_rate,
+                        &mut source_memory,
+                    );
+                    complete.push(proof);
                     Ok(crate::render_parallel::TrackRenderJob {
                         track_index: i,
                         events,
@@ -1032,8 +1072,14 @@ impl RenderCache {
                 render_start.elapsed().as_secs_f64()
             );
 
-            for (&lane, mut buf) in soundfont_tracks.iter().zip(rendered) {
-                // Pad to full project length for mixing (AudioGraph needs equal-length buffers)
+            for ((&lane, mut buf), complete) in soundfont_tracks.iter().zip(rendered).zip(complete)
+            {
+                if complete && SourceWidth::of_buffer(&buf) == SourceWidth::Mono {
+                    lane_symmetry[lane] = oc_audio::ChannelSymmetry::DualMono;
+                }
+                // Growing geometrically can exceed the admitted lane span.
+                buf.try_reserve_exact((total_samples * 2).saturating_sub(buf.len()))
+                    .map_err(|_| "Cannot allocate SoundFont lane padding")?;
                 buf.resize(total_samples * 2, 0.0);
                 lane_buffers[lane] = Some(buf);
                 lane_latencies[lane] = 0;
@@ -1679,6 +1725,10 @@ impl RenderCache {
             }
         }
 
+        // Empty sources can stay sparse for a single prefix with no
+        // input-generating track inserts or taps. Keep a span owner for
+        // all-silent windows so the graph still advances its clock.
+        let sparse = prefix_graph.is_some() && self.aux_buffers.is_empty();
         // Mark empty dirty tracks
         let clips_start = std::time::Instant::now();
         let empty = HashMap::new();
@@ -1726,7 +1776,11 @@ impl RenderCache {
                     .get(project.tracks[i].name.as_str())
                     .map_or(&[], Vec::as_slice);
                 if self.track_buffers[i].is_none() {
-                    self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
+                    self.track_buffers[i] = Some(if sparse && i != 0 && clips.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![0.0; total_samples * 2]
+                    });
                     self.track_source_latencies[i] = 0;
                 }
                 let mut clip_buffer = None;
@@ -1801,6 +1855,8 @@ impl RenderCache {
                 GraphMixOptions {
                     purpose: if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
+                    } else if sparse {
+                        GraphMixPurpose::SparsePrefix
                     } else if scope.is_full() {
                         GraphMixPurpose::FullAudio
                     } else {
@@ -1818,6 +1874,7 @@ impl RenderCache {
                     workers: worker_options,
                 },
                 &mut capture,
+                prefix_graph,
             );
             self.stem_capture = capture;
             let GraphMixOutput {
@@ -1899,16 +1956,22 @@ impl RenderCache {
         project: &Project,
         options: GraphMixOptions<'_>,
         stems: &mut Option<crate::graph::StemCapture>,
+        prefix: Option<AudioGraph>,
     ) -> Result<GraphMixOutput, ScopedRenderError> {
-        let graph = self.graph_for(
-            project,
-            options.sample_rate,
-            if options.purpose == GraphMixPurpose::TrackWidths {
-                None
-            } else {
-                options.selection
-            },
-        )?;
+        let graph = if let Some(mut graph) = prefix {
+            graph.finish_source_latencies(&self.track_source_latencies);
+            graph
+        } else {
+            self.graph_for(
+                project,
+                options.sample_rate,
+                if options.purpose == GraphMixPurpose::TrackWidths {
+                    None
+                } else {
+                    options.selection
+                },
+            )?
+        };
         self.mix_graph_checked(project, options, stems, graph)
     }
 
@@ -2009,9 +2072,15 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(ScopedRenderError::Cancelled);
         }
+        let sparse = |samples: &Option<Vec<f32>>| {
+            purpose == GraphMixPurpose::SparsePrefix && samples.as_ref().is_some_and(Vec::is_empty)
+        };
         let admit = || -> Result<PcmBudget, String> {
             let mut mix_memory = self.mix_pcm_budget;
-            let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
+            let selected_tracks = selection.map_or_else(
+                || self.track_buffers.iter().filter(|s| !sparse(s)).count(),
+                <[usize]>::len,
+            );
             mix_memory.stereo(layout.render_total, selected_tracks)?;
             if !self.consume_source_buffers {
                 for samples in self.track_buffers.iter().flatten() {
@@ -2050,7 +2119,7 @@ impl RenderCache {
             if crate::render_cancel::stopped(cancel.as_ref()) {
                 return Err(ScopedRenderError::Cancelled);
             }
-            let audible = selection.is_none_or(|tracks| tracks.contains(&index));
+            let audible = selection.is_none_or(|tracks| tracks.contains(&index)) && !sparse(buffer);
             let mut samples = if !audible {
                 // Leave the index empty: the routing pass skips it instead of
                 // materializing and mixing a full-length zero buffer.
@@ -2252,6 +2321,11 @@ impl RenderCache {
         let mut master_buf = if let Some(master) = scheduled {
             master
         } else {
+            let mut pool = (purpose == GraphMixPurpose::SparsePrefix
+                && workers > 1
+                && graph.bus_chains.len() > 1)
+                .then(|| BlockWorkers::offline(workers, "offline-buses").ok())
+                .flatten();
             graph.mix_processed_once(
                 &mut track_bufs,
                 Some(project_transport(
@@ -2262,6 +2336,7 @@ impl RenderCache {
                 stems.as_mut(),
                 aux_buffers,
                 worker_options.workers(),
+                pool.as_mut(),
             )
         };
         for bus in graph.bus_chains.values_mut() {

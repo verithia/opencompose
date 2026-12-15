@@ -57,6 +57,20 @@ buffer. The graph takes that buffer after width classification. The request
 reserves up to eight width probes of 8 MiB each against the source budget.
 Block callers borrow the completed master until the next graph operation.
 
+For an eligible cold mix from frame zero, the renderer builds the graph once
+and adds only the master latency to the requested source span, within the
+window guard. It updates input alignment when the sources report their delays.
+Empty lanes can retain their routing slots without materializing silence.
+The bus scheduler can skip a static chain that maps silence to silence only
+on this disposable pass, after it gathers all sends. A later block with
+silent input can still have a tail.
+
+A SoundFont lane can establish channel equality from its complete output
+before the prefix is cropped. The extra render must fit one more prefix,
+the remaining source budget and the player's duration limit. Otherwise the
+usual whole-program width check still applies. Gain envelopes multiply both
+channels equally and preserve that proof.
+
 A sampler-only audition can retain an exact prefix across forward and backward
 requests. The admission check charges a 32,768-frame stereo block for each
 placement source and the graph scratch against 64 MiB. The retained master
@@ -78,8 +92,9 @@ source pass renders batches to temporary PCM. When source preparation fits
 and the whole-span mixer exceeds its budget, the renderer moves the prepared
 sources to temporary PCM. Both paths replay through the same graph in blocks
 and release the source PCM from the render cache. This path supports static
-gain, stereo matrix, EQ, dynamic EQ, compression, reverb and limiter inserts
-and gain envelopes on buses and the master. Delay also qualifies at fixed
+gain, stereo matrix, EQ, dynamic EQ, compression, chorus, phaser, saturator,
+reverb and limiter inserts. Track gain envelopes run before the spool measures
+width. Bus and master envelopes run during replay. Delay qualifies at fixed
 tempo. A connected detector requires the ordinary path. A cold full-mix
 audition that exceeds its scratch PCM budget can use the same spill pass and
 slice the requested interval. Cancellation and other errors stop the request.

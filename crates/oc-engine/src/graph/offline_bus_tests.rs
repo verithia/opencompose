@@ -257,6 +257,7 @@ fn final_offline_mix_transfers_the_master_after_pan_detection_pdc_and_stem_captu
             Some(&mut actual),
             &HashMap::new(),
             workers,
+            None,
         );
         assert_eq!(output.as_ptr(), transferred);
         assert!(disposable.prepared.is_none());
@@ -291,6 +292,7 @@ fn empty_final_mix_cannot_return_a_previous_block() {
                 None,
                 &HashMap::new(),
                 1,
+                None,
             )
             .is_empty()
     );

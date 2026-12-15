@@ -851,20 +851,24 @@ impl Sf2Renderer {
         self.try_render_events_with_cancel(events, duration_seconds, None)
     }
 
+    pub(crate) fn offline_frames(duration_seconds: f64, sample_rate: u32) -> Result<u64, String> {
+        const MAX_SECONDS: f64 = 600.0;
+        if !(0.0..=MAX_SECONDS).contains(&duration_seconds) {
+            return Err(format!(
+                "SoundFont offline render duration must be between 0 and {MAX_SECONDS} seconds, including release"
+            ));
+        }
+        Ok((duration_seconds * f64::from(sample_rate)) as u64)
+    }
+
     pub(crate) fn try_render_events_with_cancel(
         &mut self,
         events: &[MidiEvent],
         duration_seconds: f64,
         cancel: Option<&crate::render_cancel::CancelToken>,
     ) -> Result<Vec<f32>, String> {
-        const MAX_SECONDS: f64 = 600.0;
         const BLOCK_FRAMES: usize = 64;
-        if !(0.0..=MAX_SECONDS).contains(&duration_seconds) {
-            return Err(format!(
-                "SoundFont offline render duration must be between 0 and {MAX_SECONDS} seconds, including release"
-            ));
-        }
-        let total_frames = (duration_seconds * f64::from(self.sample_rate)) as u64;
+        let total_frames = Self::offline_frames(duration_seconds, self.sample_rate)?;
         let stereo_samples = usize::try_from(total_frames)
             .ok()
             .and_then(|frames| frames.checked_mul(2))

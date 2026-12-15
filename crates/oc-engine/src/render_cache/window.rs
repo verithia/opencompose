@@ -461,7 +461,7 @@ impl RenderCache {
                         end: pass.request.end_sample,
                     }
                 } else {
-                    ScratchPurpose::Audio
+                    ScratchPurpose::Prefix { end }
                 },
                 selected: &selected,
                 stems: false,
@@ -637,6 +637,12 @@ impl RenderCache {
                 window.as_ref().expect("direct clips require a window"),
                 &self.direct_widths,
             ),
+            ScratchPurpose::Prefix { end } => RenderScope::Prefix(
+                window
+                    .as_ref()
+                    .expect("a full mix prefix has a bounded window"),
+                end,
+            ),
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),
@@ -797,6 +803,75 @@ mod worker_snapshot_tests {
             },
         );
         assert!(matches!(result, Err(ScopedRenderError::Cancelled)));
+    }
+
+    #[test]
+    fn sparse_prefix_keeps_active_sends_and_idle_branch_latency() {
+        let score = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@bus active
+  routes: [sum]
+  effects:
+    - chorus: rate=0.4, depth=3, mix=30%
+@bus later
+  routes: [sum]
+  effects:
+    - saturator: drive=10%, mix=30%
+    - delay: time_l=50ms, time_r=80ms, feedback=25%, mix=20%
+@bus sum
+  routes: [master]
+  effects:
+    - phaser: rate=0.2, depth=50%, mix=25%
+@track notes
+  @clip early [0q - 4q]
+    - i | preset: tone, routes: [active]
+      @0q C4 q
+  @clip late [8q - 12q]
+    - i | preset: tone, routes: [later]
+      @0q F4 q
+"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        let rate = 8_000;
+        let workers = |n| crate::render_parallel::RenderWorkerOptions::from_pin(Some(n), || 4);
+        let mut reference = RenderCache::new();
+        reference.set_worker_options(workers("1"));
+        let mut plugins = HashMap::new();
+        let font = Path::new("");
+        let full = reference
+            .render_full(&score, font, rate, &mut plugins)
+            .unwrap();
+        let selected: Vec<_> = (0..score.tracks.len()).collect();
+        let (prefix, master) = RenderCache::new()
+            .render_selection_scratch(
+                &score,
+                font,
+                rate,
+                &mut plugins,
+                ScratchRenderPass {
+                    purpose: ScratchPurpose::Prefix { end: 8_000 },
+                    selected: &selected,
+                    stems: false,
+                    window_end: Some(16_000),
+                    control_only: &[],
+                    workers: workers("4"),
+                },
+            )
+            .unwrap();
+        assert!(prefix.track_buffers.iter().flatten().any(Vec::is_empty));
+        assert!(master[..16_000].iter().any(|&sample| sample != 0.0));
+        assert!(full[64_000..].iter().any(|&sample| sample != 0.0));
+        assert!(
+            master[..16_000]
+                .iter()
+                .zip(&full)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 
     fn four_tone_tracks(phrase: &str) -> Project {

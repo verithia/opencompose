@@ -161,6 +161,10 @@ impl GainEnvelope {
 }
 
 impl AudioEffect for GainEnvelope {
+    fn preserves_channel_equality(&self) -> bool {
+        true
+    }
+
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         if self.touch.is_none() {
             self.apply(buffer, TouchPlan::Lane);

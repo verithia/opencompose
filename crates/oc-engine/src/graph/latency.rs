@@ -183,6 +183,17 @@ fn record_diagnostic(
 }
 
 impl AudioGraph {
+    /// Offline prefixes and source batches can discover input latency after
+    /// constructing the mixer. Keep its chains and refresh the alignment plan.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn finish_source_latencies(&mut self, latencies: &[u32]) {
+        if self.source_latencies != latencies {
+            self.source_latencies.copy_from_slice(latencies);
+            self.invalidate_latency_plan();
+            self.refresh_latency_compensation();
+        }
+    }
+
     /// Patch one track's latency-compensation policy into a live graph.
     pub fn set_latency_compensation(&mut self, index: usize, policy: LatencyCompensation) {
         let Some(slot) = self.latency_compensation.get_mut(index) else {
