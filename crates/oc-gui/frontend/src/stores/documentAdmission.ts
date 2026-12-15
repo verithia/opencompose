@@ -81,3 +81,14 @@ export function holdDocumentWrite(current: () => boolean, scope: WriteScope = "d
     if (writes.delete(claim)) setChanged(value => value + 1);
   };
 }
+
+// The workspace selection can move without a project snapshot.
+const [workspaceEpoch, setWorkspaceEpoch] = createSignal<number>();
+export { workspaceEpoch };
+
+export function admitWorkspaceView(epoch: number | undefined) {
+  const previous = workspaceEpoch();
+  if (epoch !== undefined && previous !== undefined && epoch < previous) return false;
+  setWorkspaceEpoch(epoch);
+  return true;
+}

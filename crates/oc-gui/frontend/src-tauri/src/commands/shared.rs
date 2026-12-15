@@ -13,19 +13,28 @@ use oc_dsl::ast::{self, *};
 #[serde(deny_unknown_fields)]
 pub struct DocumentBase {
     document_start: u64,
-    pub(super) revision: u64,
+    pub(crate) revision: u64,
     content_epoch: u64,
     save_epoch: u64,
+    workspace_epoch: Option<u64>,
 }
 
 impl DocumentBase {
-    pub(super) fn capture(inner: &crate::state::AppStateInner) -> Self {
+    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
         Self {
             document_start: inner.document_start,
             revision: inner.revision,
             content_epoch: inner.content_epoch,
             save_epoch: inner.save_epoch,
+            workspace_epoch: Some(inner.workspace_epoch),
         }
+    }
+    pub(super) fn matches(self, inner: &crate::state::AppStateInner) -> bool {
+        let mut current = Self::capture(inner);
+        if self.workspace_epoch.is_none() {
+            current.workspace_epoch = None;
+        }
+        self == current
     }
 }
 
@@ -53,6 +62,8 @@ pub struct ProjectSnapshot {
     pub save_epoch: u64,
     #[serde(default)]
     pub content_epoch: u64,
+    #[serde(default)]
+    pub workspace_epoch: u64,
     #[serde(default)]
     pub transaction_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +124,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         document_start: inner.document_start,
         save_epoch: inner.save_epoch,
         content_epoch: inner.content_epoch,
+        workspace_epoch: inner.workspace_epoch,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
         track_count: inner.track_count(),

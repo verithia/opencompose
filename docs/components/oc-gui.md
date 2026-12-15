@@ -129,3 +129,20 @@ explicit replacement may overwrite a destination. A move must preserve the
 original Windows attributes even on refusal. During history relocation,
 `project_persist.rs` refuses agent publication before capturing a new write,
 so the journal marker and backup still describe the relocated file.
+
+
+Save As fingerprints the resource targets while preparing the write and checks
+their file identity and change stamps under the publication gate. It checks
+both new and reused files. Sample credit files must use the managed schema
+and match the digest of the copied audio. Rollback preserves reused resources and files
+updated by another writer.
+
+The Samples panel captures the document base, media directory, track and
+playhead before resolving a sample. The desktop document decision checks for
+unapplied input again after the provider, copy, duration check and placement
+validation finish. This work runs outside the document lock. A reversible
+copy reserves the destination until the panel answers. A lost reply expires
+after 30 seconds. A one-use ticket links that decision to the prepared placement, and the backend checks document, content,
+save and workspace epochs at publication. Sample Add adopts the copy and any
+credit file with one placement and undo entry. The market pull index records
+standalone pulls.

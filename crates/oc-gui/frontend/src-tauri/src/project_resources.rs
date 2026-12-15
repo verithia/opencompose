@@ -9,9 +9,12 @@ use oc_dsl::media::{self, MediaDeclaration, MediaKind};
 
 mod reservations;
 mod staged_resource;
+use CreatedResource as Created;
 use reservations::References;
 pub(crate) use reservations::ResourceLocks;
-use staged_resource::Created;
+pub(crate) use staged_resource::{
+    Created as CreatedResource, ResourceEvidence, safe_directory as safe_resource_directory,
+};
 
 /// Per-file and per-project bounds, checked before anything is written.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -23,6 +26,7 @@ const MAX_FILES: usize = 1024;
 pub struct Collected {
     /// Newly created files, removed again if publishing the DSL fails.
     created: Vec<Created>,
+    reused: BTreeMap<PathBuf, ResourceEvidence>,
     /// Resources that stayed behind, one line each, with the reason.
     pub warnings: Vec<String>,
 }
@@ -156,7 +160,9 @@ pub(crate) fn stage_clips_with_expectation(
     let (destination, mut collection) = collection_roots(old, new)?;
     for clip in project.definitions() {
         if let ClipContent::Sample(sample) = &clip.content {
-            collection.add(Path::new(&sample.sample), &clip.name)?;
+            let audio = Path::new(&sample.sample);
+            collection.add(audio, &clip.name)?;
+            collection.add_sample_credit(audio, &clip.name)?;
         }
     }
     for preset in &project.presets {
@@ -197,6 +203,14 @@ pub(crate) struct StagedFile {
 
 impl StagedFile {
     pub(crate) fn publish(mut self) -> Result<crate::project_ownership::FileFingerprint, String> {
+        if let Some(collected) = &self.collected {
+            for created in &collected.created {
+                created.verify().map_err(|error| error.to_string())?;
+            }
+            for reused in collected.reused.values() {
+                reused.verify().map_err(|error| error.to_string())?;
+            }
+        }
         let fingerprint = crate::project_ownership::replace_staged(
             &self.temporary,
             &self.target,
@@ -396,6 +410,41 @@ impl Collection {
             self.add(&parent.join(sample), owner)?;
         }
         Ok(true)
+    }
+
+    fn add_sample_credit(&mut self, audio: &Path, owner: &str) -> Result<(), String> {
+        use crate::samples::{credit, local::PROJECT_DIR};
+        if self.in_place || !audio.starts_with(PROJECT_DIR) {
+            return Ok(());
+        }
+        let path = credit::companion_path(audio);
+        let (Some(bytes), Some(parent), Some(name)) =
+            (self.files.get(audio), path.parent(), path.file_name())
+        else {
+            return Ok(());
+        };
+        if self.files.contains_key(&path) {
+            return Ok(());
+        }
+        let parent = self
+            .root
+            .join(parent)
+            .canonicalize()
+            .map_err(|_| format!("{owner}: cannot locate the sample credit folder"))?;
+        if !parent.starts_with(&self.root) {
+            return Err(format!("{owner}: the sample credit folder changed"));
+        }
+        let _reading = ResourceLocks::read_sample_directory(&parent)
+            .map_err(|_| format!("{owner}: cannot reserve the sample folder for reading"))?;
+        if let Some(credit) = credit::read_for_audio(&parent.join(name), bytes)
+            .map_err(|e| format!("{owner}: {e}"))?
+        {
+            if self.files.len() >= MAX_FILES || self.bytes() + credit.len() > MAX_TOTAL_BYTES {
+                return Err("Save As collection exceeds 64MiB/file or 256MiB/project bound".into());
+            }
+            self.files.insert(path, credit);
+        }
+        Ok(())
     }
 
     /// True when a declaration's file is on disk where the engine would look.
@@ -670,6 +719,9 @@ fn prepare_collection(
     for declaration in media::declarations(project) {
         collection.declare(&declaration)?;
     }
+    for clip in project.audio_clips() {
+        collection.add_sample_credit(Path::new(&clip.file), &clip.name)?;
+    }
     Ok((destination, collection))
 }
 
@@ -700,7 +752,7 @@ fn publish_collection(
         files, warnings, ..
     } = collection;
     // Validate every target before any writes. Never overwrite a resource or follow a symlink.
-    let mut reusable = std::collections::BTreeSet::new();
+    let mut reusable = BTreeMap::new();
     for (path, bytes) in &files {
         let target = destination.join(path);
         if Some(path.file_name().unwrap()) == new.file_name() && path.components().count() == 1 {
@@ -715,26 +767,28 @@ fn publish_collection(
                 return Err("Save destination contains a symlink".into());
             }
         }
-        if target.try_exists().map_err(|error| error.to_string())? {
-            let matching = oc_audio::bounded_file::BoundedRegularFile::try_open_no_follow(
-                &target,
-                bytes.len(),
-            )
-            .is_ok_and(|file| {
-                file.metadata().len() == bytes.len() as u64
-                    && file.read().is_ok_and(|current| current == *bytes)
-            });
-            if !matching {
-                return Err(format!("Save As resource collision: {}", target.display()));
+        match target.symlink_metadata() {
+            Ok(_) => {
+                let expected = crate::project_ownership::FileFingerprint::of_bytes(None, bytes);
+                let evidence = ResourceEvidence::capture(target.clone(), expected.length).map_err(
+                    |error| format!("Save As resource collision: {} ({error})", target.display()),
+                )?;
+                if evidence.fingerprint.sha256 != expected.sha256
+                    || evidence.fingerprint.length != expected.length
+                {
+                    return Err(format!("Save As resource collision: {}", target.display()));
+                }
+                reusable.insert(target, evidence);
             }
-            reusable.insert(target);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
         }
     }
     let mut created = vec![];
     let result = (|| -> Result<(), String> {
         for (path, bytes) in files {
             let target = destination.join(path);
-            if reusable.contains(&target) {
+            if reusable.contains_key(&target) {
                 continue;
             }
             std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -749,7 +803,11 @@ fn publish_collection(
         rollback(created);
         return Err(error);
     }
-    Ok(Collected { created, warnings })
+    Ok(Collected {
+        created,
+        reused: reusable,
+        warnings,
+    })
 }
 
 fn rollback(mut files: Vec<Created>) {
@@ -1428,6 +1486,40 @@ mod tests {
         stage().unwrap().publish().unwrap();
         assert_eq!(std::fs::read_to_string(target).unwrap(), text);
         assert!(!media.join("kick.wav").exists());
+    }
+
+    #[test]
+    fn save_refuses_if_a_created_or_reused_resource_changes() {
+        for reused in [false, true] {
+            let f = Fixture::new();
+            std::fs::create_dir(f.old().join("media")).unwrap();
+            write_sample(&f.old().join("media/kick.wav"));
+            write_sample(&f.old().join("media/snare.wav"));
+            let kick = f.new_dir().join("media/kick.wav");
+            if reused {
+                std::fs::create_dir(kick.parent().unwrap()).unwrap();
+                std::fs::copy(f.old().join("media/kick.wav"), &kick).unwrap();
+            }
+            let project = oc_dsl::parse(KIT_SOURCE).unwrap();
+            let staged =
+                stage_score(&project, KIT_SOURCE, Some(&f.source()), &f.target(), None).unwrap();
+            let mut bytes = std::fs::read(&kick).unwrap();
+            if reused {
+                // An identical payload at a new file identity still needs
+                // its own adoption decision.
+                let incoming = f.new_dir().join("incoming.wav");
+                std::fs::rename(&kick, &incoming).unwrap();
+                std::fs::write(&kick, &bytes).unwrap();
+            } else {
+                bytes[0] ^= 1;
+                std::fs::write(&kick, &bytes).unwrap();
+            }
+
+            assert!(staged.file.publish().is_err());
+            assert!(!f.target().exists());
+            assert!(!f.new_dir().join("media/snare.wav").exists());
+            assert_eq!(std::fs::read(&kick).unwrap(), bytes);
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@
 import { createSignal, type Accessor } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import type { I18nKey } from "./i18n";
+import type { ClipBase } from "./projectApi";
 import type { ProjectSnapshot } from "../types/project";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -151,6 +152,8 @@ const COMMAND_ERROR_KEYS: Record<string, I18nKey> = {
   project_media_timeout: "sample.error.destinationTimeout",
   not_audio: "sample.error.notAudio",
   too_large: "sample.error.tooLarge",
+  sample_add_stale: "workspace.projectChanged",
+  sample_add_busy: "project.waitForEdit",
 };
 
 export function sampleErrorKey(code: string | null): I18nKey | undefined {
@@ -375,18 +378,22 @@ export const samplePreview = (provider: string, id: string, label: string, start
     seconds: number;
   }>("sample_preview", { provider, id, label, startPaused })));
 
-/** Download one result and place it at the playhead. */
+export interface SampleAddTicket { ticket: string }
+
+/** Resolve and stage one result at the captured playhead. */
 export const sampleMarketAdd = (
   provider: string,
   id: string,
   track: string | null,
   acceptLicence = false,
+  base?: ClipBase,
 ) =>
-  sampleCommand(() => invoke<SampleMarketAddResult>("sample_market_add", {
+  sampleCommand(() => invoke<SampleAddTicket>("sample_market_add", {
     provider,
     id,
     track,
     acceptLicence,
+    base,
   }));
 
 /** Save a market's API key in the OS keyring. */
@@ -472,5 +479,10 @@ export const localSamplePreview = (path: string, label: string, startPaused: boo
   }>("local_sample_preview", { path, label, startPaused })));
 
 /** Copy one local file into the project and place it at the playhead. */
-export const localSampleAdd = (path: string, track: string | null) =>
-  sampleCommand(() => invoke<LocalSampleAddResult>("local_sample_add", { path, track }));
+export const localSampleAdd = (path: string, track: string | null, base?: ClipBase) =>
+  sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base }));
+
+export const finishSampleAdd = (ticket: string, publishSample: boolean) =>
+  sampleCommand(() => invoke<SampleMarketAddResult | LocalSampleAddResult | { status: "cancelled" }>(
+    "sample_add_finish", { ticket, publishSample },
+  ));

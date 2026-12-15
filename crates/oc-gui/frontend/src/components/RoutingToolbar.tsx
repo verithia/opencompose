@@ -44,7 +44,7 @@ export function RoutingToolbar(props: {
         <input
           aria-label={i18n.t("routing.newBusName")}
           placeholder={nextBusName(store.project.buses)}
-          value={busName()} readOnly={store.documentLoadPending}
+          value={busName()} readOnly={store.documentLoadPending || store.cleanAuthorityActive()}
           onInput={(event) => setBusName(event.currentTarget.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter") {

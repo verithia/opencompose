@@ -84,9 +84,9 @@ fn open_checks_the_same_edit_base_at_admission_and_installation() {
     std::fs::create_dir_all(dir.path()).unwrap();
     let state = state_with_project(SONG, dir.path());
     let revision = state.lock_inner().revision;
-    let base = DocumentBase::admit_open(&state, None, revision).unwrap();
-    let admitted = DocumentBase::admit_open(&state, Some(base), revision).unwrap();
-    assert!(DocumentBase::admit_open(&state, None, revision + 1).is_err());
+    let base = DocumentBase::admit_open(&state, None, Some(revision)).unwrap();
+    let admitted = DocumentBase::admit_open(&state, Some(base), Some(revision)).unwrap();
+    assert!(DocumentBase::admit_open(&state, None, Some(revision + 1)).is_err());
     let mut inner = state.lock_inner();
     admitted.check_open(&inner).unwrap();
     inner.content_epoch += 1;
@@ -98,7 +98,39 @@ fn open_checks_the_same_edit_base_at_admission_and_installation() {
     inner.save_epoch += 1;
     assert!(admitted.check_open(&inner).is_err());
     drop(inner);
-    assert!(DocumentBase::admit_open(&state, Some(base), revision).is_err());
-    assert!(DocumentBase::admit_open(&state, None, revision).is_ok());
+    assert!(DocumentBase::admit_open(&state, Some(base), Some(revision)).is_err());
+    assert!(DocumentBase::admit_open(&state, None, Some(revision)).is_ok());
     assert!(serde_json::from_str::<DocumentBase>(r#"{"revision":0,"save_epoch":1}"#).is_err());
+}
+
+#[test]
+fn new_score_and_starter_check_the_workspace_and_full_document_base_before_creation() {
+    use crate::commands::project::create_requested_project;
+    use crate::commands::{DocumentBase, detached_for};
+    let dir = TempDir::new("new-base");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let state = state_with_project(SONG, dir.path());
+    let old_workspace = DocumentBase::capture(&state.lock_inner());
+    detached_for(&state);
+    let base = DocumentBase::capture(&state.lock_inner());
+    let mut inner = state.lock_inner();
+    let original = inner.dsl_source.clone();
+    let original_undo = inner.undo.undo_entries().len();
+    for (starter, name) in [(false, "score.ocp"), (true, "starter.ocp")] {
+        let target = dir.path().join(name);
+        assert!(
+            create_requested_project(&mut inner, target.clone(), starter, old_workspace).is_err()
+        );
+        assert!(!target.exists());
+        inner.content_epoch += 1;
+        assert!(create_requested_project(&mut inner, target.clone(), starter, base).is_err());
+        assert!(!target.exists());
+        assert_eq!(inner.dsl_source, original);
+        assert_eq!(inner.undo.undo_entries().len(), original_undo);
+        inner.content_epoch -= 1;
+    }
+    let target = dir.path().join("fresh.ocp");
+    let snapshot = create_requested_project(&mut inner, target.clone(), false, base).unwrap();
+    assert_eq!(snapshot.project.name.as_deref(), Some("fresh"));
+    assert!(target.is_file());
 }

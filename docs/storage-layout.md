@@ -83,7 +83,8 @@ held file and its current path, then transfers the same lock to the opened
 document. If the path is replaced or the file changes during the open,
 OpenCompose keeps your current document and asks you to reopen the file.
 **New** syncs a temporary file before claiming the destination. A failed
-installation withdraws the new file only while it still owns those bytes.
+installation withdraws the new file only while it still owns those bytes. Open, New and Recovery
+check the document and workspace selection again when installing the result.
 
 A save stages and syncs the project before publishing. An ordinary **Save**
 uses the file identity and digest recorded by the last open or successful
@@ -119,8 +120,9 @@ document accepts the copy or the import withdraws it. Save As uses the same
 directory reservation when collecting media. Saving also checks references
 through absolute paths and directory aliases. If another import is still
 copying a referenced sample, wait for it to finish and retry the save.
-A failed import checks the
-file identity and bytes before removing its new copy. See
+Save As checks both newly copied and reused resources before installing the
+project file. A failed save or import checks identity and bytes before
+removing files it created. See
 [Local files](samples.md#samples-on-this-computer).
 
 ## Edit history

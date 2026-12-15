@@ -1,0 +1,90 @@
+//! Portable credit for audio adopted by the Samples panel.
+use std::path::Path;
+
+use oc_audio::bounded_file::BoundedRegularFile;
+use oc_sample::{license::License, model::Quality, store::SampleReceipt};
+use serde::{Deserialize, Serialize};
+
+use crate::project_ownership::FileFingerprint;
+
+const MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Serialize, Deserialize)]
+enum Schema {
+    #[serde(rename = "opencompose.clip-sample.v1")]
+    ClipSample,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Credit {
+    schema: Schema,
+    id: String,
+    provider: String,
+    name: String,
+    license: License,
+    attribution: String,
+    source_url: String,
+    quality: Quality,
+    licence_accepted: bool,
+    sha256: String,
+}
+
+impl Credit {
+    fn matches(&self, audio: &FileFingerprint) -> bool {
+        self.sha256 == audio.hex_digest()
+    }
+}
+
+pub(crate) fn companion_path(audio: &Path) -> std::path::PathBuf {
+    let mut companion = audio.as_os_str().to_owned();
+    companion.push(".credits.json");
+    companion.into()
+}
+
+pub(crate) fn encode(receipt: &SampleReceipt) -> Result<Vec<u8>, String> {
+    let credit = Credit {
+        schema: Schema::ClipSample,
+        id: receipt.id.clone(),
+        provider: receipt.provider.clone(),
+        name: receipt.name.clone(),
+        license: receipt.license.clone(),
+        attribution: receipt.attribution.clone(),
+        source_url: receipt.source_url.clone(),
+        quality: receipt.quality,
+        licence_accepted: receipt.licence_accepted,
+        sha256: receipt.sha256.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&credit).map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_BYTES {
+        return Err("The sample credit exceeds the size limit.".into());
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn matches_audio(bytes: &[u8], audio: &FileFingerprint) -> bool {
+    parse(bytes).is_some_and(|credit| credit.matches(audio))
+}
+
+fn parse(bytes: &[u8]) -> Option<Credit> {
+    if bytes.len() > MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+/// Keep the exact bytes that qualify against the audio in the collection.
+pub(crate) fn read_for_audio(path: &Path, audio: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    use oc_audio::bounded_file::{FileAccess, ReadError};
+    let file = match BoundedRegularFile::try_open_no_follow(path, MAX_BYTES) {
+        Ok(file) => file,
+        Err(ReadError::Io(FileAccess::Missing, _)) => return Ok(None),
+        Err(_) => return Err("Cannot open the sample credit within its size limit.".into()),
+    };
+    let bytes = file.read().map_err(|_| "Cannot read the sample credit.")?;
+    let Some(credit) = parse(&bytes) else {
+        return Ok(None);
+    };
+    let audio = FileFingerprint::of_bytes(None, audio);
+    Ok(credit.matches(&audio).then_some(bytes))
+}

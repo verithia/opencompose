@@ -1,0 +1,543 @@
+//! Capture placement once, prepare the source without the document lock, and
+//! accept the project-owned media only when the placement can commit.
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+use oc_dsl::{
+    ast::{Project, TimeRange},
+    authored::{self, ClipId, PlacementId, TrackId},
+    timing::ProjectClock,
+};
+use oc_sample::store::SampleReceipt;
+use serde_json::{Value, json};
+
+use super::clip_scoped::Ids;
+use super::sample_market::{
+    SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
+    unique_name,
+};
+use super::shared::{DocumentBase, ProjectSnapshot, project_root, resync_with_undo, snapshot};
+use crate::samples::credit;
+use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
+use crate::state::{
+    AppState, AppStateInner, UndoEdit, UndoScope,
+    clip_document::{Candidate, Issue},
+};
+use tauri::Manager;
+
+/// The shortest placement spans a sixteenth, even for a very short one-shot.
+const MIN_CLIP_QUARTERS: f64 = 0.25;
+
+impl From<Issue> for SampleCommandError {
+    fn from(error: Issue) -> Self {
+        Self {
+            code: Some(error.code),
+            message: error.message,
+        }
+    }
+}
+
+fn stale() -> SampleCommandError {
+    SampleCommandError {
+        code: Some("sample_add_stale"),
+        message: "The project changed while preparing the sample. Try adding it again.".into(),
+    }
+}
+
+enum Target {
+    Score {
+        project: Project,
+        track: Option<String>,
+    },
+    Authored {
+        project: authored::Project,
+        source: String,
+        track: Option<TrackId>,
+    },
+}
+
+struct Ticket {
+    base: DocumentBase,
+    root: PathBuf,
+    path: PathBuf,
+    target: Option<Target>,
+    clock: ProjectClock,
+    frame: u64,
+    rate: u32,
+}
+
+impl Ticket {
+    fn capture(
+        inner: &AppStateInner,
+        track: Option<&str>,
+        expected: Option<DocumentBase>,
+    ) -> Result<Self, SampleCommandError> {
+        let base = DocumentBase::capture(inner);
+        if expected.is_some_and(|expected| !expected.matches(inner)) {
+            return Err(stale());
+        }
+        base.check(inner)?;
+        let path = inner.file_path.clone().ok_or_else(|| {
+            LocalSampleError::refused(
+                LocalSampleRefusal::ProjectUnsaved,
+                "Save the project first: a sample needs a media folder.",
+            )
+        })?;
+        let root = project_root(inner).ok_or_else(stale)?;
+        let (target, clock) = if let Some(document) = &inner.authored {
+            let project = &document.project;
+            let track = track.and_then(|name| {
+                project
+                    .tracks
+                    .iter()
+                    .find(|row| row.name == name)
+                    .map(|row| row.id)
+            });
+            (
+                Target::Authored {
+                    project: project.clone(),
+                    source: inner.dsl_source.clone(),
+                    track,
+                },
+                ProjectClock::new(&project.properties())?,
+            )
+        } else {
+            let track = track
+                .filter(|name| inner.project.tracks.iter().any(|row| row.name == *name))
+                .map(str::to_owned);
+            (
+                Target::Score {
+                    project: inner.project.clone(),
+                    track,
+                },
+                ProjectClock::new(&inner.project.properties)?,
+            )
+        };
+        Ok(Self {
+            base,
+            root,
+            path,
+            target: Some(target),
+            clock,
+            frame: inner.audio.timeline_cursor_frame(),
+            rate: inner.audio.sample_rate,
+        })
+    }
+
+    fn check(&self, inner: &AppStateInner) -> Result<(), SampleCommandError> {
+        if !self.base.matches(inner) || inner.file_path.as_deref() != Some(&self.path) {
+            return Err(stale());
+        }
+        self.base.check(inner)?;
+        Ok(())
+    }
+
+    fn range(&self, seconds: f64) -> Result<TimeRange, String> {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Err("The sample has no playable duration.".into());
+        }
+        let position = self.clock.position_at_sample(self.frame, self.rate)?;
+        let start = self.clock.bar_beat_floor_at_quarter(position.quarter)?;
+        // Walk the tempo map instead of converting duration at one tempo.
+        let end_frame = self
+            .frame
+            .saturating_add((seconds * f64::from(self.rate)) as u64);
+        let destination = self.clock.position_at_sample(end_frame, self.rate)?;
+        let end = grid_end(
+            &self.clock,
+            destination
+                .quarter
+                .max(position.quarter + MIN_CLIP_QUARTERS),
+            position.signature.denominator.into(),
+        )?;
+        Ok(TimeRange { start, end })
+    }
+
+    fn candidate(
+        &mut self,
+        path: &Path,
+        name: &str,
+        seconds: f64,
+    ) -> Result<(Placement, String), SampleCommandError> {
+        let range = self.range(seconds)?;
+        let file = path
+            .strip_prefix(&self.root)
+            .map_err(|_| stale())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        match self.target.take().ok_or_else(stale)? {
+            Target::Score { mut project, track } => {
+                let track = track.unwrap_or_else(|| {
+                    let name = unique_name("Samples", |name| {
+                        project.tracks.iter().any(|row| row.name == name)
+                    });
+                    project.tracks.push(sample_track(&name));
+                    name
+                });
+                project.add_audio_clip(plain_audio_clip(
+                    unique_clip_name(&project, name),
+                    track.clone(),
+                    file,
+                    range,
+                ))?;
+                oc_dsl::validate(&project)
+                    .map_err(|errors| format!("Invalid sample clip: {errors:?}"))?;
+                Ok((Placement::Score(Box::new(project)), track))
+            }
+            Target::Authored {
+                mut project,
+                source,
+                track,
+            } => {
+                let mut ids = Ids::for_project(&project, ClipId(0))?;
+                let row = if let Some(id) = track {
+                    project
+                        .tracks
+                        .iter()
+                        .position(|row| row.id == id)
+                        .ok_or_else(stale)?
+                } else {
+                    let name = unique_name("Samples", |name| {
+                        project.tracks.iter().any(|row| row.name == name)
+                    });
+                    project.tracks.push(authored::TrackRow {
+                        id: TrackId(ids.next()?),
+                        name,
+                        color: None,
+                        muted: false,
+                        placements: vec![],
+                    });
+                    project.tracks.len() - 1
+                };
+                let name = unique_name(sample_name(name), |name| {
+                    project.definitions().any(|clip| clip.name == name)
+                });
+                let clip = authored::ClipDefinition {
+                    id: ClipId(ids.next()?),
+                    name,
+                    color: None,
+                    authored_length: None,
+                    content: authored::ClipContent::Sample(Box::new(authored::SampleClip {
+                        sample: file,
+                        source_range: None,
+                        mix: Default::default(),
+                        gain: None,
+                        gain_envelope: vec![],
+                        speed: None,
+                        stretch: None,
+                        reverse: None,
+                        invert: None,
+                        warp: vec![],
+                        pitch: None,
+                        keep_pitch: None,
+                        tempo_follow: None,
+                        source_tempo: None,
+                        formant: None,
+                        preserve_formants: None,
+                        bypass_processing: None,
+                        tune: None,
+                        harmonies: vec![],
+                    })),
+                };
+                let track = &mut project.tracks[row];
+                track.placements.push(authored::Placement {
+                    id: PlacementId(ids.next()?),
+                    name: None,
+                    content: authored::PlacedContent::Inline(Box::new(clip)),
+                    pass: authored::ProjectRange {
+                        start: range.start,
+                        end: range.end,
+                    },
+                    offset: None,
+                    loop_length: None,
+                    fades: authored::BoundaryFades {
+                        fade_in: None,
+                        fade_out: None,
+                        fade_in_curve: None,
+                        fade_out_curve: None,
+                        crossfade: None,
+                    },
+                    trim: None,
+                    take_group: None,
+                    take: None,
+                    stereo_offset: None,
+                    muted: false,
+                });
+                let track = track.name.clone();
+                project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
+                let next = Candidate::from_edit(project, |canonical| {
+                    crate::agent_tools::clips::append_placement(&source, &canonical, row)
+                })?;
+                Ok((Placement::Authored(Box::new(next)), track))
+            }
+        }
+    }
+}
+
+pub(super) fn sample_name(name: &str) -> &str {
+    let name = name.trim();
+    if name.is_empty() { "sample" } else { name }
+}
+
+enum Placement {
+    Score(Box<Project>),
+    Authored(Box<Candidate>),
+}
+
+impl Placement {
+    fn publish(
+        self,
+        base: DocumentBase,
+        inner: &mut AppStateInner,
+    ) -> Result<ProjectSnapshot, SampleCommandError> {
+        match self {
+            Self::Authored(next) => Ok(base.publish(inner, Some(*next), "add sample")?),
+            Self::Score(next) => {
+                let old = std::mem::replace(&mut inner.project, *next);
+                resync_with_undo(inner, old, UndoEdit::new("add sample", UndoScope::Project))?;
+                Ok(snapshot(inner))
+            }
+        }
+    }
+}
+
+pub(super) enum Input {
+    Local(PathBuf),
+    Market {
+        _store: tempfile::TempDir,
+        receipt: Box<SampleReceipt>,
+    },
+}
+
+impl Input {
+    fn copy(&self, root: &Path) -> Result<ProjectCopy, SampleCommandError> {
+        match self {
+            Self::Local(path) => Ok(local::copy_into_project(path, root)?),
+            Self::Market { receipt, .. } => {
+                let credit_bytes = credit::encode(receipt)?;
+                let copy =
+                    local::copy_with_credit(Path::new(&receipt.path), root, Some(&credit_bytes))?;
+                let fingerprint = copy.fingerprint();
+                if fingerprint.length != receipt.bytes
+                    || !credit::matches_audio(&credit_bytes, fingerprint)
+                {
+                    return Err("The downloaded sample changed before it could be placed."
+                        .to_owned()
+                        .into());
+                }
+                Ok(copy)
+            }
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Local(path) => path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Self::Market { receipt, .. } => receipt.name.clone(),
+        }
+    }
+}
+
+struct Prepared {
+    ticket: Ticket,
+    input: Input,
+    directory: PathBuf,
+    copy: ProjectCopy,
+    candidate: Placement,
+    track: String,
+    file: String,
+}
+
+struct Pending {
+    id: u64,
+    stage: Prepared,
+    /// Dropping the sender retires the watchdog immediately on completion.
+    _watch: tokio::sync::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct Handoff(Mutex<Option<Pending>>);
+
+impl Handoff {
+    fn take(&self, ticket: u64) -> Option<Prepared> {
+        let mut pending = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        pending
+            .take_if(|item| item.id == ticket)
+            .map(|item| item.stage)
+    }
+
+    fn offer(self: &Arc<Self>, id: u64, stage: Prepared) {
+        let (watch, finished) = tokio::sync::oneshot::channel();
+        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(Pending {
+            id,
+            stage,
+            _watch: watch,
+        });
+        // Only the round trip to the panel is timed. A lost webview must
+        // not reserve a project directory indefinitely. Drop the reversible
+        // copy off the async worker because rollback can read the file.
+        let slot = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            if tokio::time::timeout(std::time::Duration::from_secs(30), finished)
+                .await
+                .is_err()
+                && let Some(slot) = slot.upgrade()
+            {
+                tauri::async_runtime::spawn_blocking(move || drop(slot.take(id)));
+            }
+        });
+    }
+}
+
+/// One reversible placement may await the panel's final draft check.
+#[derive(Default)]
+pub(crate) struct SampleAddSlot {
+    serial: AtomicU64,
+    preparing: Mutex<()>,
+    pending: Arc<Handoff>,
+}
+
+pub(super) fn prepare(
+    state: &AppState,
+    track: Option<&str>,
+    base: Option<DocumentBase>,
+    resolve: impl FnOnce() -> Result<Input, SampleCommandError>,
+) -> Result<Value, SampleCommandError> {
+    let slot = &state.sample_add;
+    let _preparing = slot.preparing.try_lock().map_err(|_| SampleCommandError {
+        code: Some("sample_add_busy"),
+        message: "Wait for the current sample to finish preparing.".into(),
+    })?;
+    let mut ticket = Ticket::capture(&state.lock_inner(), track, base)?;
+    let previous = slot
+        .pending
+        .0
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    drop(previous);
+    let directory = ticket
+        .root
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let input = resolve()?;
+    ticket.check(&state.lock_inner())?;
+    if ticket.root.canonicalize().as_ref().ok() != Some(&directory) {
+        return Err(stale());
+    }
+    let copy = input.copy(&directory)?;
+    let seconds = copy.duration()?;
+    let logical_path = ticket
+        .root
+        .join(copy.path.strip_prefix(&directory).map_err(|_| stale())?);
+    let (candidate, track) = ticket.candidate(&logical_path, &input.name(), seconds)?;
+    let file = logical_path.to_string_lossy().into_owned();
+    ticket.check(&state.lock_inner())?;
+    let id = slot.serial.fetch_add(1, Ordering::Relaxed) + 1;
+    slot.pending.offer(
+        id,
+        Prepared {
+            ticket,
+            input,
+            directory,
+            copy,
+            candidate,
+            track,
+            file,
+        },
+    );
+    Ok(json!({ "ticket": id.to_string() }))
+}
+
+fn publish(
+    state: &AppState,
+    Prepared {
+        ticket,
+        input,
+        directory,
+        copy,
+        candidate,
+        track,
+        file,
+    }: Prepared,
+) -> Result<Value, SampleCommandError> {
+    let snapshot = {
+        let mut inner = state.lock_inner();
+        ticket.check(&inner)?;
+        if ticket.root.canonicalize().as_ref().ok() != Some(&directory) {
+            return Err(stale());
+        }
+        copy.accept()?;
+        let changed = candidate.publish(ticket.base, &mut inner)?;
+        copy.keep();
+        changed
+    };
+    Ok(match input {
+        Input::Local(_) => {
+            json!({ "status": "ok", "track": track, "file": file, "snapshot": snapshot })
+        }
+        Input::Market { mut receipt, .. } => {
+            let provider_name =
+                oc_sample::registry::spec(&receipt.provider).map_or("", |spec| spec.label);
+            receipt.file = Path::new(&file)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            receipt.path = file;
+            json!({ "status": "ok", "provider": receipt.provider, "provider_name": provider_name,
+                "receipt": receipt, "track": track, "snapshot": snapshot })
+        }
+    })
+}
+
+fn finish(
+    state: &AppState,
+    ticket: &str,
+    publish_sample: bool,
+) -> Result<Value, SampleCommandError> {
+    let prepared = ticket
+        .parse()
+        .ok()
+        .and_then(|id| state.sample_add.pending.take(id));
+    if !publish_sample {
+        return Ok(json!({ "status": "cancelled" }));
+    }
+    publish(state, prepared.ok_or_else(stale)?)
+}
+
+#[tauri::command]
+pub(crate) async fn sample_add_finish(
+    app: tauri::AppHandle,
+    ticket: String,
+    publish_sample: bool,
+) -> Result<Value, SampleCommandError> {
+    run_sample(move || finish(&app.state::<AppState>(), &ticket, publish_sample)).await
+}
+
+#[cfg(test)]
+pub(super) fn place_existing(
+    inner: &mut AppStateInner,
+    path: &Path,
+    name: &str,
+    seconds: f64,
+    requested: Option<&str>,
+) -> Result<(ProjectSnapshot, String), String> {
+    let mut ticket = Ticket::capture(inner, requested, None).map_err(|error| error.message)?;
+    let (candidate, track) = ticket
+        .candidate(path, name, seconds)
+        .map_err(|error| error.message)?;
+    let snapshot = candidate
+        .publish(ticket.base, inner)
+        .map_err(|error| error.message)?;
+    Ok((snapshot, track))
+}
+
+#[cfg(test)]
+mod tests;

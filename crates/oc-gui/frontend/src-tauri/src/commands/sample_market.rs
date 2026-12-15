@@ -10,7 +10,7 @@
 //! parses the request and the reply.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -21,21 +21,20 @@ use tauri::Manager;
 use oc_dsl::ast::{AudioClip, BarBeat, InstrumentPath, MixState, Project, TimeRange, Track};
 use oc_sample::model::{SampleError, SampleItem};
 use oc_sample::provider::SampleFetch;
-use oc_sample::store::SampleReceipt;
+use oc_sample::store::SampleStore;
 
+use super::{sample_add, shared::DocumentBase};
 use crate::samples::preview_cache::{
     CacheLimits, CachedFetch, PREVIEW_CACHE_DIR, PreviewCache, matches_declared, url_extension,
 };
 use crate::samples::{self, Keys};
-use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope};
+use crate::state::{AppState, AppStateInner};
 
 /// A preview plays at most this long. The audition stream is a preview, not a
 /// transport, and a long file must not pin memory.
 const PREVIEW_SECONDS: f64 = 30.0;
 /// Preview downloads are bounded far below the store's sample limit.
 const PREVIEW_MAX_BYTES: usize = 48 * 1024 * 1024;
-/// Shortest clip a placement may create, in quarter notes.
-const MIN_CLIP_QUARTERS: f64 = 0.25;
 
 /// The error a sample-market command rejects with. `code` is the stable
 /// refusal code (`licence_notice`, `key_required`, `invalid_cursor`, ...) or
@@ -148,9 +147,7 @@ pub async fn sample_preview(
     .await
 }
 
-/// Download one result, pull it into the project and place an `@audio_clip` at
-/// the playhead on the selected track, or on a new audio track when none is
-/// named.
+/// Prepare a market sample for the placement the desktop captured.
 #[tauri::command]
 pub async fn sample_market_add(
     app: tauri::AppHandle,
@@ -158,9 +155,15 @@ pub async fn sample_market_add(
     id: String,
     track: Option<String>,
     accept_licence: Option<bool>,
+    base: Option<DocumentBase>,
 ) -> Result<Value, SampleCommandError> {
-    run_sample(move || add_blocking(&app, &provider, &id, track, accept_licence.unwrap_or(false)))
-        .await
+    run_sample(move || {
+        let state = app.state::<AppState>();
+        sample_add::prepare(&state, track.as_deref(), base, || {
+            download_for_add(&app, &provider, &id, accept_licence.unwrap_or(false))
+        })
+    })
+    .await
 }
 
 /// Save a market's API key in the OS keyring, from the panel's inline prompt.
@@ -352,26 +355,16 @@ pub(super) fn preview_reply(
     })
 }
 
-fn add_blocking(
+fn download_for_add(
     app: &tauri::AppHandle,
     provider: &str,
     id: &str,
-    track: Option<String>,
     accept_licence: bool,
-) -> Result<Value, SampleCommandError> {
-    let keys: Keys = samples::load_keys();
+) -> Result<sample_add::Input, SampleCommandError> {
+    let keys = samples::load_keys();
     let network = samples::http_fetch()?;
-    // The resolve always reaches the market: the licence and URL a pull uses
-    // are never taken from a cache or from the caller.
+    // Resolve the licence and download URL with the provider.
     let (provider_id, item) = samples::resolve_item(Some(provider), id, &keys, &network)?;
-    let state = app.state::<AppState>();
-    // The pull takes seconds; the clip may only land in the document it started
-    // in, because the media folder can be the same for two projects.
-    let identity = DocumentIdentity::capture(&state);
-    let (store, root) = samples::store_for(&state)?;
-    root.ok_or_else(|| "Save the project first: a sample needs a media folder.".to_string())?;
-    // A file previewed from the same URL is read back from the cache; the
-    // store verifies its size and checksum exactly as for a download.
     let cached;
     let fetch: &dyn SampleFetch = match preview_cache(app) {
         Some(cache) => {
@@ -385,154 +378,27 @@ fn add_blocking(
         }
         None => &network,
     };
-    // A Freesound token makes the pull try the original; a refused original
-    // falls back to the preview with the same licence and credit.
-    let receipt = samples::pull_item(&store, &item, fetch, accept_licence, keys.freesound_token())?;
-    let seconds = clip_seconds(&receipt)?;
-    let mut inner = state.lock_inner();
-    let (snapshot, track_name) =
-        place_pulled(&mut inner, &identity, &receipt, seconds, track.as_deref())?;
-    drop(inner);
-    Ok(json!({
-        "status": "ok",
-        "provider": provider_id,
-        "provider_name": oc_sample::registry::spec(&item.provider).map_or("", |spec| spec.label),
-        "receipt": serde_json::to_value(&receipt).unwrap_or(Value::Null),
-        "track": track_name,
-        "snapshot": serde_json::to_value(&snapshot).unwrap_or(Value::Null),
-    }))
+    stage_download(&item, fetch, accept_licence, keys.freesound_token())
 }
 
-/// The document a pending download belongs to: the file it is saved as and the
-/// undo revision it started from. Either moving means another document is open.
-#[derive(Clone, PartialEq, Eq)]
-pub(super) struct DocumentIdentity {
-    file_path: Option<PathBuf>,
-    revision: u64,
-}
-
-impl DocumentIdentity {
-    pub(super) fn capture(state: &AppState) -> Self {
-        Self::of(&state.lock_inner())
-    }
-
-    pub(super) fn of(inner: &AppStateInner) -> Self {
-        Self {
-            file_path: inner.file_path.clone(),
-            revision: inner.revision,
-        }
-    }
-
-    /// The folder a saved project keeps its media under.
-    pub(super) fn project_root(&self) -> Option<PathBuf> {
-        self.file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-    }
-}
-
-/// Place a downloaded sample in the document the pull started in, and refuse
-/// every other one. The pulled file stays in the media folder either way.
-fn place_pulled(
-    inner: &mut AppStateInner,
-    identity: &DocumentIdentity,
-    receipt: &SampleReceipt,
-    seconds: f64,
-    requested_track: Option<&str>,
-) -> Result<(super::shared::ProjectSnapshot, String), String> {
-    if DocumentIdentity::of(inner) != *identity {
-        return Err(format!(
-            "the project changed while the sample downloaded; '{}' stays in the media folder",
-            receipt.path
-        ));
-    }
-    place_clip(
-        inner,
-        Path::new(&receipt.path),
-        &receipt.name,
-        seconds,
-        requested_track,
-    )
-}
-
-/// A receipt's declared duration, or the length of the file it wrote.
-fn clip_seconds(receipt: &SampleReceipt) -> Result<f64, String> {
-    if let Some(seconds) = receipt.duration_seconds
-        && seconds > 0.0
-    {
-        return Ok(seconds);
-    }
-    let decoded = oc_engine::audio_clip::decode(Path::new(&receipt.path))?;
-    Ok(decoded.frames() as f64 / f64::from(decoded.sample_rate))
-}
-
-/// Place a file inside the project folder at the playhead and commit one undo
-/// entry.
-pub(super) fn place_clip(
-    inner: &mut AppStateInner,
-    path: &Path,
-    sample_name: &str,
-    seconds: f64,
-    requested_track: Option<&str>,
-) -> Result<(super::shared::ProjectSnapshot, String), String> {
-    let root = inner
-        .file_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .ok_or_else(|| "Save the project first: a sample needs a media folder.".to_string())?;
-    let file = path
-        .strip_prefix(&root)
-        .map(|path| path.to_string_lossy().replace('\\', "/"))
-        .map_err(|_| {
-            format!(
-                "'{}' is outside the project folder; a clip path must be relative to the project.",
-                path.display()
-            )
-        })?;
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let rate = inner.audio.sample_rate;
-    let start_frame = inner.audio.timeline_cursor_frame();
-    let position = clock.position_at_sample(start_frame, rate)?;
-    let start = clock.bar_beat_floor_at_quarter(position.quarter)?;
-    // The sample keeps its real span: walk the tempo map to the destination
-    // frame instead of scaling by the tempo at the playhead alone.
-    let end_frame = start_frame.saturating_add((seconds * f64::from(rate)) as u64);
-    let destination = clock.position_at_sample(end_frame, rate)?;
-    let end = grid_end(
-        &clock,
-        destination
-            .quarter
-            .max(position.quarter + MIN_CLIP_QUARTERS),
-        position.signature.denominator.into(),
-    )?;
-    let mut next = inner.project.clone();
-    let track =
-        match requested_track.filter(|name| next.tracks.iter().any(|track| track.name == *name)) {
-            Some(name) => name.to_string(),
-            None => {
-                let name = unique_track_name(&next);
-                next.tracks.push(sample_track(&name));
-                name
-            }
-        };
-    let name = unique_clip_name(&next, sample_name);
-    next.add_audio_clip(plain_audio_clip(
-        name,
-        track.clone(),
-        file,
-        TimeRange { start, end },
-    ))?;
-    oc_dsl::validate(&next).map_err(|errors| format!("Invalid sample clip: {errors:?}"))?;
-    let old = std::mem::replace(&mut inner.project, next);
-    super::shared::resync_with_undo(inner, old, UndoEdit::new("add sample", UndoScope::Project))?;
-    Ok((super::shared::snapshot(inner), track))
+pub(super) fn stage_download(
+    item: &SampleItem,
+    fetch: &dyn SampleFetch,
+    accept_licence: bool,
+    freesound_token: Option<&str>,
+) -> Result<sample_add::Input, SampleCommandError> {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let store = SampleStore::new(directory.path());
+    let receipt = samples::pull_item(&store, item, fetch, accept_licence, freesound_token)?;
+    Ok(sample_add::Input::Market {
+        _store: directory,
+        receipt: Box::new(receipt),
+    })
 }
 
 /// The first notated position at or after `quarter`, so a length that does not
 /// land on the grid still covers the whole sample.
-fn grid_end(
+pub(super) fn grid_end(
     clock: &oc_dsl::timing::ProjectClock,
     quarter: f64,
     denominator: u32,
@@ -612,48 +478,31 @@ pub(super) fn sample_track(name: &str) -> Track {
     }
 }
 
-fn unique_track_name(project: &Project) -> String {
-    for index in 1.. {
-        let candidate = if index == 1 {
-            "Samples".to_string()
-        } else {
-            format!("Samples {index}")
-        };
-        if !project.tracks.iter().any(|track| track.name == candidate) {
-            return candidate;
-        }
+pub(super) fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(base) {
+        return base.to_owned();
     }
-    unreachable!("the track counter always finds a free name")
+    (2..)
+        .map(|index| format!("{base} {index}"))
+        .find(|name| !taken(name))
+        .expect("the project has finitely many names")
 }
 
 pub(super) fn unique_clip_name(project: &Project, sample_name: &str) -> String {
-    let base = if sample_name.trim().is_empty() {
-        "sample".to_string()
-    } else {
-        sample_name.trim().to_string()
-    };
-    for index in 1.. {
-        let candidate = if index == 1 {
-            base.clone()
-        } else {
-            format!("{base} {index}")
-        };
-        if !project
-            .audio_clips()
-            .iter()
-            .any(|clip| clip.name == candidate)
-        {
-            return candidate;
-        }
-    }
-    unreachable!("the clip counter always finds a free name")
+    let clips = project.audio_clips();
+    unique_name(sample_add::sample_name(sample_name), |name| {
+        clips.iter().any(|clip| clip.name == name)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::sample_add::place_existing as place_clip;
     use super::*;
     use oc_sample::license::License;
     use oc_sample::model::{Quality, SampleKind};
+    use oc_sample::store::SampleReceipt;
+    use std::path::PathBuf;
 
     #[test]
     fn a_refusal_reaches_the_panel_as_its_code_and_message() {
@@ -833,53 +682,18 @@ mod tests {
     }
 
     #[test]
-    fn a_download_into_another_document_is_refused() {
-        let (state, dir) = saved_state("changed-document");
-        let receipt = receipt(&dir);
-        let media = PathBuf::from(&receipt.path);
-        std::fs::create_dir_all(media.parent().unwrap()).unwrap();
-        std::fs::write(&media, b"pulled").unwrap();
-
-        // Another project opens while the pull runs: the clip must not land in
-        // it, and the pulled file stays where the store wrote it.
-        let mut inner = state.lock_inner();
-        let identity = DocumentIdentity::of(&inner);
-        inner.file_path = Some(dir.join("other.ocp"));
-        let error = place_pulled(&mut inner, &identity, &receipt, 0.42, None).unwrap_err();
-        assert!(
-            error.contains("the project changed while the sample downloaded"),
-            "{error}"
-        );
-        assert!(inner.project.audio_clips().is_empty());
-        assert!(inner.undo.undo_entries().is_empty());
-
-        // The same project with a newer revision refuses as well.
-        inner.file_path = Some(dir.join("song.ocp"));
-        let identity = DocumentIdentity::of(&inner);
-        inner.revision += 1;
-        let error = place_pulled(&mut inner, &identity, &receipt, 0.42, None).unwrap_err();
-        assert!(
-            error.contains("the project changed while the sample downloaded"),
-            "{error}"
-        );
-        assert!(inner.project.audio_clips().is_empty());
-        assert!(media.exists(), "the pulled file stays in the media folder");
-
-        // An untouched document places the clip.
-        let identity = DocumentIdentity::of(&inner);
-        let (snapshot, _) = place_pulled(&mut inner, &identity, &receipt, 0.42, None).unwrap();
-        assert_eq!(snapshot.project.audio_clips().len(), 1);
-        drop(inner);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_new_track_and_clip_name_never_collide() {
         let mut project = oc_dsl::parse(
             "@project\n  tempo: 120\n@track Samples | instrument: audio/clip\n@track \"Samples 2\" | instrument: audio/clip\n",
         )
         .unwrap();
-        assert_eq!(unique_track_name(&project), "Samples 3");
+        assert_eq!(
+            unique_name("Samples", |name| project
+                .tracks
+                .iter()
+                .any(|row| row.name == name)),
+            "Samples 3"
+        );
         project
             .add_audio_clip(AudioClip {
                 source_slice: None,

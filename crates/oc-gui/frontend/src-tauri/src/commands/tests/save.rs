@@ -278,6 +278,39 @@ fn move_refuses_a_swapped_document_even_when_the_revision_is_reused() {
 }
 
 #[test]
+fn a_cross_folder_move_rechecks_the_document_and_workspace_after_staging() {
+    for select_workspace in [false, true] {
+        let (dir, state) = saved_state("move-stale-after-stage");
+        let saved = save_document(None, &state, None).unwrap();
+        let from = Path::new(&saved.path);
+        let original = std::fs::read(from).unwrap();
+        let original_backup = crate::project_persist::backup_path(from);
+        std::fs::write(&original_backup, b"source backup").unwrap();
+        let next = dir.path().join("next");
+        std::fs::create_dir(&next).unwrap();
+        let to = next.join("moved.ocp");
+        let state = std::sync::Arc::new(state);
+        let during_stage = state.clone();
+        crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+            if select_workspace {
+                crate::commands::detached_for(&during_stage);
+            } else {
+                during_stage.lock_inner().content_epoch += 1;
+            }
+        })));
+
+        assert!(matches!(
+            crate::commands::move_project_inner(&state, to.clone()),
+            Err(crate::commands::ProjectError::SaveChanged { .. })
+        ));
+        assert!(!to.exists());
+        assert_eq!(state.lock_inner().file_path.as_deref(), Some(from));
+        assert_eq!(std::fs::read(from).unwrap(), original);
+        assert_eq!(std::fs::read(original_backup).unwrap(), b"source backup");
+    }
+}
+
+#[test]
 fn moves_never_adopt_an_external_edit_as_the_next_save_base() {
     for across_folders in [false, true] {
         for replace in [false, true] {

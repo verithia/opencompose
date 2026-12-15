@@ -54,12 +54,12 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 // Project / DSL
 // ============================================================================
 
-export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number };
+export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number; workspace_epoch?: number };
 export type ClipScope = "linked" | "occurrence";
 
 /** Create, name and write a project in one command. */
-export const newProjectAt = (path: string, template?: "starter") =>
-  invoke<ProjectSnapshot>("new_project_at", template ? { path, template } : { path });
+export const newProjectAt = (path: string, template?: "starter", base?: ClipBase) =>
+  invoke<ProjectSnapshot>("new_project_at", { path, template, base });
 
 // ============================================================================
 // Edit preview
@@ -114,8 +114,8 @@ export const terminalEditAnswer = (reply: string, accept: boolean) =>
   invoke<TerminalEditStamp | null>("terminal_edit_answer", { reply, accept });
 export const takeStartupProject = () => invoke<string | null>("take_startup_project");
 export const listRecoveries = () => invoke<RecoveryEntry[]>("list_recoveries");
-export const restoreRecovery = (path: string) =>
-  invoke<ProjectSnapshot>("restore_recovery", { path });
+export const restoreRecovery = (path: string, base?: ClipBase) =>
+  invoke<ProjectSnapshot>("restore_recovery", { path, ...(base && { base }) });
 export const discardRecovery = (path: string) =>
   invoke<void>("discard_recovery", { path });
 export const getDslSource = () => invoke<string>("get_dsl_source");

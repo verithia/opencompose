@@ -120,25 +120,27 @@ fn acquire_project_lock(path: &Path) -> Result<ProcessLock, ProjectError> {
 pub async fn new_project_at(
     path: String,
     template: Option<String>,
+    base: Option<super::shared::DocumentBase>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let starter = starter_template(template.as_deref()).map_err(ProjectError::other)?;
-    create_project(app, Some(PathBuf::from(path)), starter).await
+    create_project(app, PathBuf::from(path), starter, base).await
 }
 
 async fn create_project(
     app: tauri::AppHandle,
-    path: Option<PathBuf>,
+    path: PathBuf,
     starter: bool,
+    base: Option<super::shared::DocumentBase>,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    app.state::<AppState>()
-        .ensure_writable()
-        .map_err(ProjectError::other)?;
-    app.state::<AppState>()
-        .refuse_in_transaction()
-        .map_err(ProjectError::other)?;
-    let load_epoch = begin_project_load(&app.state::<AppState>());
-    let snapshot = create_project_on_main_thread(app.clone(), path, load_epoch, starter).await?;
+    let state = app.state::<AppState>();
+    state.ensure_writable().map_err(ProjectError::other)?;
+    state.refuse_in_transaction().map_err(ProjectError::other)?;
+    let admitted =
+        super::shared::DocumentBase::admit_open(&state, base, base.map(|base| base.revision))?;
+    let load_epoch = begin_project_load(&state);
+    let snapshot =
+        create_project_on_main_thread(app.clone(), path, load_epoch, starter, admitted).await?;
     // The document is on screen; the graph and the device open behind it.
     warm_preload_later(&app, snapshot.revision);
     Ok(snapshot)
@@ -258,24 +260,24 @@ pub(crate) fn create_starter_project_in(
 impl super::shared::DocumentBase {
     /// Callers without a panel snapshot start at command admission. Never
     /// refresh a panel's base after asynchronous file or plugin preparation.
-    pub(super) fn admit_open(
+    pub(crate) fn admit_open(
         state: &AppState,
         base: Option<Self>,
-        revision: u64,
+        revision: Option<u64>,
     ) -> Result<Self, ProjectError> {
         let inner = state.lock_inner();
         inner
-            .check_revision(Some(revision))
+            .check_revision(revision)
             .map_err(ProjectError::other)?;
         let current = Self::capture(&inner);
-        if base.is_some_and(|expected| expected != current) {
+        if base.is_some_and(|expected| !expected.matches(&inner)) {
             return Err(stale_open());
         }
         Ok(current)
     }
 
-    pub(super) fn check_open(self, inner: &AppStateInner) -> Result<(), ProjectError> {
-        if self != Self::capture(inner) {
+    pub(crate) fn check_open(self, inner: &AppStateInner) -> Result<(), ProjectError> {
+        if !self.matches(inner) {
             return Err(stale_open());
         }
         Ok(())
@@ -299,7 +301,7 @@ pub async fn clip_project(
     let state = app.state::<AppState>();
     state.ensure_writable().map_err(ProjectError::other)?;
     state.refuse_in_transaction().map_err(ProjectError::other)?;
-    let admitted = super::shared::DocumentBase::admit_open(&state, base, expected_revision)?;
+    let admitted = super::shared::DocumentBase::admit_open(&state, base, Some(expected_revision))?;
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
@@ -485,8 +487,11 @@ pub async fn open_file(
     app.state::<AppState>()
         .refuse_in_transaction()
         .map_err(ProjectError::other)?;
-    let admitted =
-        super::shared::DocumentBase::admit_open(&app.state::<AppState>(), base, expected_revision)?;
+    let admitted = super::shared::DocumentBase::admit_open(
+        &app.state::<AppState>(),
+        base,
+        Some(expected_revision),
+    )?;
     let load_epoch = begin_project_load(&app.state::<AppState>());
     let started = std::time::Instant::now();
     // Reading, parsing and plugin resolution are all blocking work; the commit
@@ -640,25 +645,20 @@ fn commit_project_load<T>(
     apply()
 }
 
-pub(crate) async fn replace_project_on_main_thread(
+pub(crate) async fn restore_project_on_main_thread(
     app: tauri::AppHandle,
     project: Project,
     path: Option<PathBuf>,
     load_epoch: u64,
-    recovered: bool,
-    preload: bool,
-    text: Option<ProjectText>,
+    admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    // Replacing the project destroys the current undo history; keep a recovery
-    // copy of unsaved work before it goes.
     save_before_replacement(&app);
     dispatch_replacement(app, load_epoch, move |inner| {
-        replace_project_with(inner, project, path, preload, text, false)?;
-        if recovered {
-            inner.dirty = true;
-            inner.autosave_at = None;
-            inner.autosave_digest = 0;
-        }
+        admitted.check_open(inner)?;
+        replace_project_with(inner, project, path, false, None, false)?;
+        inner.dirty = true;
+        inner.autosave_at = None;
+        inner.autosave_digest = 0;
         Ok(())
     })
     .await
@@ -666,22 +666,32 @@ pub(crate) async fn replace_project_on_main_thread(
 
 async fn create_project_on_main_thread(
     app: tauri::AppHandle,
-    path: Option<PathBuf>,
+    path: PathBuf,
     load_epoch: u64,
     starter: bool,
+    admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
     save_before_replacement(&app);
     dispatch_replacement(app, load_epoch, move |inner| {
-        if starter {
-            let path =
-                path.ok_or_else(|| ProjectError::other("A starter project needs a filename"))?;
-            create_starter_project_in(inner, path)?;
-        } else {
-            create_project_in(inner, path)?;
-        }
+        create_requested_project(inner, path, starter, admitted)?;
         Ok(())
     })
     .await
+}
+
+pub(super) fn create_requested_project(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    starter: bool,
+    admitted: super::shared::DocumentBase,
+) -> Result<ProjectSnapshot, ProjectError> {
+    admitted.check_open(inner)?;
+    inner.refuse_in_preview().map_err(ProjectError::other)?;
+    if starter {
+        create_starter_project_in(inner, path)
+    } else {
+        create_project_in(inner, Some(path))
+    }
 }
 
 /// Keep a recovery copy of unsaved work before a replacement destroys it.
@@ -1118,6 +1128,8 @@ pub(crate) struct SaveRequest {
     /// How the project's stores follow the file when the save gives it a new
     /// path. Save As copies; Move Project moves.
     relocation: crate::project_data::Relocation,
+    /// Cross-folder moves keep the full admission base through staging.
+    move_base: Option<super::shared::DocumentBase>,
     /// The relocation captured here, to run after the document lock drops.
     pending: Option<crate::project_data::PendingRelocation>,
     /// SHA-256 of the bytes the save wrote, recorded in the history marker.
@@ -1267,6 +1279,7 @@ fn capture_save(
         revision: inner.revision,
         relocated: false,
         relocation: crate::project_data::Relocation::Copy,
+        move_base: None,
         pending: None,
         file_sha: None,
         target_lock,
@@ -1368,6 +1381,7 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
     inner.history_move.is_none()
+        && request.move_base.is_none_or(|base| base.matches(inner))
         && inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
@@ -1618,10 +1632,7 @@ pub(crate) fn move_project_at(
 ) -> Result<(ProjectSnapshot, bool), ProjectError> {
     use crate::project_ownership::{FileExpectation, capture_expectation, withdraw_owned_file};
     let check_source = |inner: &AppStateInner| {
-        if base != super::shared::DocumentBase::capture(inner)
-            || inner.discard_pending
-            || inner.history_move.is_some()
-        {
+        if !base.matches(inner) || inner.discard_pending || inner.history_move.is_some() {
             return Err(ProjectError::save_changed());
         }
         Ok(())
@@ -1738,7 +1749,10 @@ pub(crate) fn move_project_at(
     let mut request = {
         let mut inner = state.lock_inner();
         check_move(&inner)?;
-        capture_save(&mut inner, to.clone())?
+        let base = super::shared::DocumentBase::capture(&inner);
+        let mut request = capture_save(&mut inner, to.clone())?;
+        request.move_base = Some(base);
+        request
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);

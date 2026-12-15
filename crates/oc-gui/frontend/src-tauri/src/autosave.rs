@@ -826,9 +826,7 @@ struct RestoreRequest {
     session: String,
     /// The document the safety copy keeps before a previous version replaces it.
     dsl_source: String,
-    /// Revision of the document captured here; an edit during the load refuses
-    /// the replacement instead of dropping it.
-    revision: u64,
+    base: crate::commands::DocumentBase,
     /// The copy to load.
     path: PathBuf,
     /// True when the copy is the project's previous version, which needs a
@@ -860,7 +858,7 @@ fn restore_request(
         project_name: inner.project.name.clone(),
         session: inner.session_id.clone(),
         dsl_source: inner.dsl_source.clone(),
-        revision: inner.revision,
+        base: crate::commands::DocumentBase::capture(inner),
         path: path.to_path_buf(),
         previous,
     })
@@ -1125,10 +1123,11 @@ fn commit_clip_recovery(
     if inner.file_path != request.project_path {
         return Err(WRONG_PROJECT.into());
     }
+    request.base.check_open(&inner)?;
     inner.commit_clip(
         next,
         crate::state::UndoEdit::new("Restore clip document", crate::state::UndoScope::Project),
-        request.revision,
+        request.base.revision,
         None,
     )?;
     let mut snapshot = crate::commands::snapshot(&inner);
@@ -1141,12 +1140,16 @@ fn commit_clip_recovery(
 #[tauri::command]
 pub async fn restore_recovery(
     path: String,
+    base: Option<crate::commands::DocumentBase>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<crate::commands::ProjectSnapshot, String> {
+    let admitted =
+        crate::commands::DocumentBase::admit_open(&state, base, base.map(|base| base.revision))?;
     let load_epoch = crate::commands::begin_project_load(&state);
     let (request, clips) = {
         let inner = state.lock_inner();
+        admitted.check_open(&inner)?;
         (
             restore_request(&inner, &app_root(), Path::new(&path))?,
             inner
@@ -1178,12 +1181,7 @@ pub async fn restore_recovery(
     // document; replacing it would drop the edit without publishing it.
     {
         let mut inner = state.lock_inner();
-        if inner.revision != request.revision {
-            return Err(
-                "the project changed while the recovery copy was loading; nothing was restored"
-                    .into(),
-            );
-        }
+        request.base.check_open(&inner)?;
         if request.previous {
             // The safety copy holds this document, so neither the timer nor the
             // replacement's own pre-load copy has anything newer to add.
@@ -1193,14 +1191,12 @@ pub async fn restore_recovery(
     let project_path = request.project_path.clone();
     // Recovery's dirty flag is committed under the same load token, never in
     // an unguarded post-await write to whichever project is now current.
-    let mut snapshot = crate::commands::replace_project_on_main_thread(
+    let mut snapshot = crate::commands::restore_project_on_main_thread(
         app.clone(),
         project,
         project_path,
         load_epoch,
-        true,
-        false,
-        None,
+        request.base,
     )
     .await?;
     snapshot.restored_from = Some(path);
@@ -1321,7 +1317,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.file_path = Some(path.clone());
-            assert_eq!(inner.revision, request.revision);
+            assert_eq!(inner.revision, request.base.revision);
             assert_eq!(inner.dsl_source, source);
             assert!(!inner.dirty);
             assert_eq!(inner.undo.total_levels(), 0);

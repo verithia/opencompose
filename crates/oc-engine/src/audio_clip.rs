@@ -226,20 +226,26 @@ fn decode_selected_passage(
 /// count and rate, as a stream-style MP3 often does not.
 pub fn probe_seconds(path: &Path) -> Option<f64> {
     let file = std::fs::File::open(path).ok()?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
-        hint.with_extension(extension);
+    let format = probe_file(path, file, false).ok()?;
+    declared_seconds(&*format)
+}
+
+/// Measure a staged sample on the handle verified by its owner. The path
+/// supplies only a format hint. For streams without a declared length, count
+/// packets without allocating a whole-file PCM buffer or reopening the name.
+pub fn file_duration(path: &Path, file: std::fs::File) -> Result<f64, String> {
+    let format = probe_file(path, file, true)?;
+    if let Some(seconds) = declared_seconds(&*format) {
+        return Ok(seconds);
     }
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?;
-    let params = &probed.format.default_track()?.codec_params;
+    let result = decode_format(format, |_, _, _| Ok(true))?;
+    Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
+}
+
+type Format = dyn symphonia::core::formats::FormatReader;
+
+fn declared_seconds(format: &Format) -> Option<f64> {
+    let params = &format.default_track()?.codec_params;
     let frames = params.n_frames?;
     let rate = params.sample_rate.filter(|rate| *rate > 0)?;
     (frames > 0).then(|| frames as f64 / f64::from(rate))
@@ -255,7 +261,7 @@ struct PacketDecode {
 /// The packet callback returns whether more PCM is needed.
 fn decode_until(
     path: &Path,
-    mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
+    emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
     let file = std::fs::File::open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -264,6 +270,14 @@ fn decode_until(
             format!("cannot open {}: {error}", path.display())
         }
     })?;
+    decode_format(probe_file(path, file, true)?, emit)
+}
+
+fn probe_file(
+    path: &Path,
+    file: std::fs::File,
+    enable_gapless: bool,
+) -> Result<Box<Format>, String> {
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
@@ -274,13 +288,19 @@ fn decode_until(
             &hint,
             stream,
             &FormatOptions {
-                enable_gapless: true,
+                enable_gapless,
                 ..Default::default()
             },
             &MetadataOptions::default(),
         )
         .map_err(|error| format!("unsupported or invalid container: {error}"))?;
-    let mut format = probed.format;
+    Ok(probed.format)
+}
+
+fn decode_format(
+    mut format: Box<Format>,
+    mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
+) -> Result<PacketDecode, ClipPreparationError> {
     let track = format
         .default_track()
         .ok_or_else(|| "container has no default audio track".to_string())?;
