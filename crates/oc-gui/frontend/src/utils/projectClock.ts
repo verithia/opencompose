@@ -1,3 +1,4 @@
+import { PROJECT_TEMPO_MIN_BPM, PROJECT_TEMPO_MAX_BPM } from "../data/deviceCatalog.gen";
 import type { BarBeat, ProjectProperties, TimeSignature } from "../types/project";
 
 /** A clock built from one document revision's properties. */
@@ -27,7 +28,7 @@ function lastAtOrBefore<T>(list: readonly T[], key: (item: T) => number, target:
  * BarBeat beats use the meter denominator. Audio sample quantization stays Rust-owned. */
 export function createProjectClock(properties: ProjectProperties) {
   const validMeter = (m: TimeSignature) => Number.isInteger(m.numerator) && m.numerator >= 1 && m.numerator <= 32 && [1,2,4,8,16,32,64].includes(m.denominator);
-  const validTempo = (v: number) => Number.isFinite(v) && v >= 1 && v <= 400;
+  const validTempo = (v: number) => Number.isFinite(v) && v >= PROJECT_TEMPO_MIN_BPM && v <= PROJECT_TEMPO_MAX_BPM;
   if (!validMeter(properties.time_signature) || !validTempo(properties.tempo)) throw new Error("Invalid project clock");
   const meters = [{ bar: 1, quarter: 0, meter: properties.time_signature }];
   let previousBar = 0;

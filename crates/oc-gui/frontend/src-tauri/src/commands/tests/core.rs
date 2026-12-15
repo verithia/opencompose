@@ -915,12 +915,12 @@ fn tempo_map_replaces_and_survives_dsl_roundtrip() {
         ast::TempoPoint {
             position: ast::BarBeat::new(1, 1, 0),
             offset_quarters: 0.0,
-            bpm: 90.0,
+            bpm: 522.0,
         },
         ast::TempoPoint {
             position: ast::BarBeat::new(5, 1, 0),
             offset_quarters: 0.0,
-            bpm: 140.0,
+            bpm: 999.0,
         },
     ];
     apply_tempo_map(&mut project, points.clone()).unwrap();
@@ -998,7 +998,16 @@ fn tempo_map_command_does_not_dirty_on_rejection() {
     let before = inner.project.clone();
     inner.dirty = false;
 
-    assert!(set_tempo_map_inner(&mut inner, vec![ast::TempoPoint { bpm: 0.0, ..point }]).is_err());
+    assert!(
+        set_tempo_map_inner(
+            &mut inner,
+            vec![ast::TempoPoint {
+                bpm: 1000.0,
+                ..point
+            }]
+        )
+        .is_err()
+    );
     assert!(!inner.dirty);
     assert_eq!(
         inner.undo.undo_entries().len(),

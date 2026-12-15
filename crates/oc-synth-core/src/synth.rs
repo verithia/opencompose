@@ -12,6 +12,7 @@ use oc_device_schema::synth::{
     STEP_RATE_HZ, TUNING_FINE, TUNING_REFERENCE_HZ, TUNING_TRANSPOSE, UNIT_FRACTION,
 };
 use oc_dsl::ast::ParamValue;
+use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
 use oc_dsp::kernel::{HALF_BAND_CENTER, half_band_kernel, kaiser, sinc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::f64::consts::TAU;
@@ -4863,10 +4864,11 @@ impl OpenSynth {
         } else {
             None
         };
+        let tempo = tempo.clamp(*PROJECT_TEMPO_BPM.start(), *PROJECT_TEMPO_BPM.end());
         let mut synth = Self {
             arpeggiators: patch.arpeggiator.map(|settings| {
                 std::array::from_fn(|_| {
-                    arpeggiator::Arpeggiator::new(settings, tempo.clamp(1.0, 400.0), 48000)
+                    arpeggiator::Arpeggiator::new(settings, tempo, 48000)
                         .expect("validated arpeggiator patch")
                 })
             }),
@@ -4889,7 +4891,7 @@ impl OpenSynth {
             lfo_runtime: [LfoRuntime::default(); 10],
             step_phase: 0.0,
             step_phase_accumulator: 0,
-            tempo: tempo.clamp(1.0, 400.0),
+            tempo,
             held_notes: Vec::with_capacity(16 * 128),
             channel_pressure: [0.0; 16],
             timbre: [0.5; 16],
@@ -5006,7 +5008,7 @@ impl OpenSynth {
 
     /// Change musical rate without resetting oscillator/modulator phase or voices.
     pub fn set_tempo(&mut self, tempo: f64, sample_rate: u32) -> Result<(), String> {
-        if !tempo.is_finite() || !(1.0..=400.0).contains(&tempo) || sample_rate == 0 {
+        if !valid_tempo(tempo) || sample_rate == 0 {
             return Err("invalid synth tempo/sample rate".into());
         }
         self.modulator_increments_sample_rate = 0;
@@ -8133,7 +8135,7 @@ pub fn try_render_track_with_patch_and_clock_cancellable(
     clock: Option<&oc_dsl::timing::ProjectClock>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<f32>, String> {
-    if sample_rate == 0 || !tempo.is_finite() || !(1.0..=400.0).contains(&tempo) {
+    if sample_rate == 0 || !valid_tempo(tempo) {
         return Err("invalid native render clock".into());
     }
     if total_samples > sample_rate as usize * 600 || total_samples.checked_mul(2).is_none() {

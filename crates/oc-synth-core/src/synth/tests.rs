@@ -8363,3 +8363,13 @@ fn wide_native_pitch_extremes_remain_finite_for_table_oscillators() {
         }
     }
 }
+
+#[test]
+fn fast_authored_tempo_reaches_synth_modulators() {
+    let mut synth = OpenSynth::new_with_tempo(SynthPatch::default(), 522.0);
+    assert_eq!(synth.tempo, 522.0);
+    synth.set_tempo(999.0, 48_000).unwrap();
+    assert_eq!(synth.tempo, 999.0);
+    assert!(synth.set_tempo(1000.0, 48_000).is_err());
+    assert_eq!(synth.tempo, 999.0);
+}

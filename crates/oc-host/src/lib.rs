@@ -1227,15 +1227,20 @@ mod tests {
 
     #[test]
     fn fractional_change_frame_matches_note_quantization() {
-        let project = oc_dsl::parse("@project\n  tempo: 137\n    @1:2 60\n").unwrap();
-        let clock =
-            std::sync::Arc::new(oc_dsl::timing::ProjectClock::new(&project.properties).unwrap());
-        let frame = clock.sample_at_quarter(1.0, 44100).unwrap();
-        let root = super::PluginTransport::new(0, 44100, 137.0).with_clock(clock);
-        assert_eq!(root.at_sample(frame - 1).block_frames(64), 1);
-        assert_eq!(root.at_sample(frame).current_tempo(), 60.0);
-        assert_eq!(root.at_sample(frame).quarter_notes(), 1.0);
-        assert!(root.at_sample(frame + 1).quarter_notes() > 1.0);
+        for (base, mapped) in [(137.0, 60.0), (522.0, 999.0)] {
+            let project =
+                oc_dsl::parse(&format!("@project\n  tempo: {base}\n    @1:2 {mapped}\n")).unwrap();
+            let clock = std::sync::Arc::new(
+                oc_dsl::timing::ProjectClock::new(&project.properties).unwrap(),
+            );
+            let frame = clock.sample_at_quarter(1.0, 44100).unwrap();
+            let root = super::PluginTransport::new(0, 44100, base).with_clock(clock);
+            assert_eq!(root.at_sample(frame - 1).block_frames(64), 1);
+            assert_eq!(root.at_sample(frame - 1).current_tempo(), base);
+            assert_eq!(root.at_sample(frame).current_tempo(), mapped);
+            assert_eq!(root.at_sample(frame).quarter_notes(), 1.0);
+            assert!(root.at_sample(frame + 1).quarter_notes() > 1.0);
+        }
     }
 
     #[test]

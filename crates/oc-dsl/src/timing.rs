@@ -8,6 +8,7 @@
 
 use crate::ast::{AudioClipStartQuantization, BarBeat, ProjectProperties, TimeSignature};
 use crate::position::ExactMeterMap;
+pub use oc_device_schema::PROJECT_TEMPO_BPM;
 
 #[derive(Debug, Clone)]
 struct MeterSegment {
@@ -68,8 +69,9 @@ fn valid_ppq(ppq: u32) -> bool {
     (1..=96_000).contains(&ppq)
 }
 
-fn valid_tempo(bpm: f64) -> bool {
-    bpm.is_finite() && (1.0..=400.0).contains(&bpm)
+/// Determine whether a BPM value can be used by a project clock.
+pub fn valid_tempo(bpm: f64) -> bool {
+    PROJECT_TEMPO_BPM.contains(&bpm)
 }
 
 fn nonnegative(value: f64, name: &str) -> Result<(), String> {
@@ -631,7 +633,7 @@ mod tests {
 
     #[test]
     fn constant_four_four_preserves_existing_sample_arithmetic() {
-        for bpm in [60.0, 90.1, 120.0, 137.77, 400.0] {
+        for bpm in [60.0, 90.1, 120.0, 137.77, 400.0, 522.0, 999.0] {
             let clock = ProjectClock::new(&ProjectProperties {
                 tempo: bpm,
                 ..Default::default()
@@ -649,6 +651,35 @@ mod tests {
                 clock.quarter_notes_at(&BarBeat::new(3, 2, 3)).unwrap(),
                 9.75
             );
+        }
+    }
+
+    #[test]
+    fn fast_project_tempo_and_map_round_trip_in_both_formats() {
+        let score_source = "@project\n  tempo: 522\n    @1:2 999\n";
+        let score = crate::parse(score_source).unwrap();
+        assert!(crate::validate(&score).is_ok());
+        let score = crate::parse(&crate::serialize(&score)).unwrap();
+        let authored = crate::authored::parse(score_source).unwrap();
+        let authored = crate::authored::parse(&crate::authored::serialize(&authored)).unwrap();
+        for properties in [score.properties, authored.properties()] {
+            let clock = ProjectClock::new(&properties).unwrap();
+            assert_eq!(clock.tempo_at_quarter(0.0).unwrap(), 522.0);
+            assert_eq!(clock.tempo_at_quarter(1.0).unwrap(), 999.0);
+            let duration = 60.0 / 522.0 + 60.0 / 999.0;
+            assert!((clock.seconds_at_quarter(2.0).unwrap() - duration).abs() < 1e-12);
+        }
+
+        for invalid in [
+            score_source.replace("522", "1000"),
+            score_source.replace("999", "1000"),
+            score_source.replace("522", "0.9"),
+            score_source.replace("999", "0.9"),
+        ] {
+            let score = crate::parse(&invalid).unwrap();
+            assert!(crate::validate(&score).is_err());
+            assert!(ProjectClock::new(&score.properties).is_err());
+            assert!(crate::authored::parse(&invalid).is_err());
         }
     }
 

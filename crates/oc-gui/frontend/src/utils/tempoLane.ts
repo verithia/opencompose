@@ -12,12 +12,13 @@ import type {
   TimeSigPoint,
   TimeSignature,
 } from "../types/project";
+import { PROJECT_TEMPO_MAX_BPM, SCORE_TEMPO_EDIT_MIN_BPM } from "../data/deviceCatalog.gen";
 import { createProjectClock } from "./projectClock";
 import { snapBlockQuarter } from "../stores/grid";
 
-/** The GUI keeps the toolbar's 20 BPM floor; the engine accepts 1–400. */
-export const TEMPO_MIN_BPM = 20;
-export const TEMPO_MAX_BPM = 400;
+/** The score lane keeps the toolbar's edit floor and the project ceiling. */
+export const TEMPO_MIN_BPM = SCORE_TEMPO_EDIT_MIN_BPM;
+export const TEMPO_MAX_BPM = PROJECT_TEMPO_MAX_BPM;
 export const METER_NUMERATOR_MAX = 32;
 export const METER_DENOMINATORS = [1, 2, 4, 8, 16, 32] as const;
 export const TEMPO_LANE_ROW_HEIGHT = 17;
