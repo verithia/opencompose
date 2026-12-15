@@ -8517,7 +8517,7 @@ providers:
         )
         .unwrap_err();
         assert!(duplicate.contains("unique ascending"), "{duplicate}");
-        let range = tempo_map_set_request(&state, &json!({"points": [{"bar": 5, "bpm": 700.0}]}))
+        let range = tempo_map_set_request(&state, &json!({"points": [{"bar": 5, "bpm": 1000.0}]}))
             .unwrap_err();
         assert!(range.contains("valid tempos"), "{range}");
         let inner = state.lock_inner();
