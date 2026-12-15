@@ -17,6 +17,17 @@ cargo test --workspace
 Use `--lib` for a library test. A test that requires its own process, such as
 one that replaces the global allocator, has a separate target.
 
+Run multiple filters against the same target in one invocation. For example,
+`cargo test -p oc-engine --test all -- sf2:: mixdown::` runs both groups.
+Keep different profiles and feature sets separate. Check that each requested
+group actually ran.
+
+The normal debug jobs cover the SIMD kernels, engine output and CLI output
+bytes. The DSP job also prints the chosen backend. GUI command tests use an
+in-memory credential store. They do not verify a native keychain. The release
+job runs the isolated first-block cases with the exact GUI test executable
+reported by Cargo for that run.
+
 ## Frontend
 
 From `crates/oc-gui/frontend`, install dependencies with `npm ci`, then run
@@ -44,7 +55,7 @@ The throughput and CPU-budget harnesses use the opt-in `perf-tests` feature
 and the optimized `perf` profile.
 
 ```sh
-cargo test --workspace --features perf-tests --profile perf
+cargo test --locked -p oc-dsl -p oc-dsp -p oc-engine -p oc-synth-core --features perf-tests --profile perf
 ```
 
 Record the build profile, thread count, platform, and load when you report a

@@ -200,50 +200,40 @@ jobs:
 
       - name: Cargo test
         # Every failing test binary is reported, not only the first.
-        run: >-
-          cargo test ${{ matrix.packages }} --locked --no-fail-fast
-          ${{ matrix.profile == 'release' && '--release' || '' }}
-
-      - name: Credential store round trip (skip reason stays visible)
-        # The Linux runner has no Secret Service, so this test prints
-        # "SKIP …: OS credential store unavailable" instead of passing as if it
-        # had stored a key. --nocapture keeps that reason in the job log; macOS
-        # exercises the real login keychain here. The binary is the one the
-        # step above built: Tauri's context macro writes into the build output
-        # while it compiles, so a second cargo invocation rebuilds oc-gui.
-        if: matrix.shard == 'gui' && matrix.profile == 'debug'
-        working-directory: crates/oc-gui/frontend/src-tauri
+        shell: bash
         run: |
-          "$(ls -t "$GITHUB_WORKSPACE"/target/debug/deps/oc_gui_lib-* | grep -v '\.d$' | head -n 1)" \
-            a_saved_key_is_reported_as_present_and_never_returned --nocapture
+          args=(${{ matrix.packages }} --locked --no-fail-fast)
+          if [[ "${{ matrix.profile }}" == release ]]; then
+            args+=(--release)
+          fi
+          if [[ "${{ matrix.shard }}" == gui && "${{ matrix.profile }}" == release ]]; then
+            # Record the exact harness for the isolated latency run. Tauri can
+            # rebuild on a second Cargo invocation, even with unchanged sources.
+            cargo test "${args[@]}" --message-format=json-render-diagnostics |
+              tee "$RUNNER_TEMP/gui-tests.log" | sed '/^{"reason":/d'
+          elif [[ "${{ matrix.shard }}" == dsp ]]; then
+            # Include the selected SIMD backend in the original dispatch test.
+            cargo test "${args[@]}" -- --show-output
+          else
+            cargo test "${args[@]}"
+          fi
 
       - name: First-block latency (serial)
-        # The latency contract is about the shipped app, so it is measured on
-        # the release profile, after the suite so no other test shares the
-        # runner. Hosted runners get the budget ratio from `TimingHost`
-        # (docs/playback-latency.md). It runs the binary the suite built, for
-        # the reason given in the credential store step, and runs even when
-        # the suite failed so both results are reported.
+        # The shipped profile runs alone after the suite, including on test
+        # failure. Only the current Cargo invocation can supply the executable.
         if: ${{ !cancelled() && matrix.shard == 'gui' && matrix.profile == 'release' }}
         working-directory: crates/oc-gui/frontend/src-tauri
+        shell: bash
         run: |
-          "$(ls -t "$GITHUB_WORKSPACE"/target/release/deps/oc_gui_lib-* | grep -v '\.d$' | head -n 1)" \
-            first_block_tests:: --ignored --test-threads=1 --skip review_
-
-      - name: SIMD backends and bit identity
-        # Pins the kernel tests and prints the backend this CPU selected, so an
-        # x86 runner exercises SSE2 (and AVX2 when the CPU advertises it).
-        if: matrix.profile == 'debug' && (matrix.shard == 'dsp' || matrix.shard == 'engine' || matrix.shard == 'rest')
-        run: |
-          case "${{ matrix.shard }}" in
-            dsp)
-              cargo test -p oc-dsp --lib --locked simd:: -- --nocapture
-              cargo test -p oc-dsp --test all --locked devices::dispatch:: -- --nocapture ;;
-            engine)
-              cargo test -p oc-engine --test all --locked simd_bit_identity:: -- --nocapture ;;
-            rest)
-              cargo test -p oc-cli --test all --locked simd_identity:: -- --nocapture ;;
-          esac
+          harness=$(jq -Rsre '
+            [split("\n")[] | fromjson? | objects |
+              select(.reason == "compiler-artifact" and .target.name == "oc_gui_lib"
+                     and .profile.test and .executable != null) | .executable] | unique |
+            if length == 1 then .[0] else error("expected one GUI test executable") end
+          ' "$RUNNER_TEMP/gui-tests.log")
+          "$harness" first_block_tests:: --ignored --test-threads=1 --skip review_ |
+            tee "$RUNNER_TEMP/first-block.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/first-block.log"
 
       - name: Owned VST3 lifecycle (CPU-only native fixture)
         if: matrix.shard == 'rest' && matrix.profile == 'debug'

@@ -145,7 +145,7 @@ debug assertions) and sets
 measure):
 
 ```sh
-cargo test --workspace --features perf-tests --profile perf
+cargo test --locked -p oc-dsl -p oc-dsp -p oc-engine -p oc-synth-core --features perf-tests --profile perf
 ```
 
 Measure the 20-track clip project and the generated sessions in the same
