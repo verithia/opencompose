@@ -387,6 +387,7 @@ impl super::RenderState {
             .prepare_block(super::CHUNK_FRAMES)
             .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
         self.renderers[lane] = source;
+        self.sustain_history[lane] = self.sustain_for_lane(lane);
         self.source_chains[lane] = chain;
         self.source_specs[lane] = spec;
 

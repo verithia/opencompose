@@ -1020,16 +1020,24 @@ already filled the ring.
 
 ### What keeps each path inside the bound
 
-1. **The seek preroll is bounded.** Rendering the skipped range of a forward
+1. **Ordinary seeks have a preroll budget.** Rendering the skipped range of a forward
    seek costs time proportional to the distance (575 ms and 229 024 computed
    frames for a 4.8 s jump), so a jump across a song would hold the device
-   silent for seconds. A seek that arrives while the transport plays therefore
+   silent for seconds. An ordinary seek while the transport plays therefore
    spends at most `SEEK_PREROLL_BUDGET` (20 ms) on exact history. Past that it
    starts at the destination with its voices released: the notes that were held
    across the jump are released, the last program/controller/pitch value before
    the destination is re-applied, and the skipped events are dropped. A paused
    seek keeps exact history, because nothing is waiting for sound; that is the
    behaviour the parity tests pin.
+
+   A voice held by an engaged sustain pedal at the destination needs exact
+   history. The worker indexes these intervals per lane when the schedule
+   changes. Score and performance events use the loop recovery rules for
+   keys, pedal releases and device-specific resets. A later pedal, a lifted
+   pedal or a pedal on an empty channel leaves the ordinary budget in force.
+   A held voice keeps the graph on interruptible exact replay, which can
+   exceed 20 ms. The first event at the destination belongs to playback.
 2. **Playback requires streaming support.** A project that cannot stream is
    refused with its affected tracks named. Playback never renders a whole song
    before starting the device.

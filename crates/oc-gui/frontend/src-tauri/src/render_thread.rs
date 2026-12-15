@@ -1371,6 +1371,7 @@ struct RenderState {
     /// How long a playing seek may reconstruct the gap; [`SEEK_PREROLL_BUDGET`].
     preroll_budget: std::time::Duration,
     /// Event state for a loop whose full audio history does not fit its budget.
+    sustain_history: Vec<loop_chase::SustainHistory>,
     loop_chase: Option<loop_chase::LoopChase>,
     loop_replay: Option<loop_chase::ReplayCursor>,
     joining_lane: Option<loop_chase::JoiningLane>,
@@ -1531,6 +1532,7 @@ impl RenderState {
             seek_target: None,
             preroll_deadline: None,
             preroll_budget: SEEK_PREROLL_BUDGET,
+            sustain_history: Vec::new(),
             loop_chase: None,
             loop_replay: None,
             joining_lane: None,
@@ -2193,6 +2195,9 @@ impl RenderState {
         #[cfg(test)]
         crate::profile_phase("build_graph_clips", phase);
 
+        self.sustain_history = (0..self.renderers.len())
+            .map(|lane| self.sustain_for_lane(lane))
+            .collect();
         // NOTE: Do NOT pre-send events here. The render_chunk() method handles
         // all event dispatching naturally as it advances through the timeline.
         // Pre-sending causes double-dispatch and overflows the player's internal
@@ -2680,6 +2685,7 @@ impl RenderState {
                 .resize(self.renderers.len() * SOUNDING_WORDS, 0);
             self.performance_events.push(Vec::new());
             self.performance_cursors.push(0);
+            self.sustain_history.push(self.sustain_for_lane(lane_index));
         }
         self.num_tracks = project.tracks.len();
         self.sync_aux_plan(&project);
@@ -3242,19 +3248,16 @@ impl RenderState {
                 .map(|_| std::time::Instant::now() + LOOP_PREROLL_BUDGET);
             return;
         }
-        // Chasing active keys alone loses voices held by an authored pedal
-        // after key-up. Replay those projects in interruptible chunks.
+        // Only a voice under an engaged pedal at this destination needs
+        // exact replay. A later or already released pedal costs no seek time.
         self.preroll_deadline = self
             .seek_target
             .filter(|_| self.playing)
-            .filter(|_| {
-                !self.project.as_ref().is_some_and(|project| {
-                    project.tracks.iter().flat_map(|t| &t.phrases).any(|p| {
-                        p.controllers
-                            .iter()
-                            .any(|c| c.kind.binary_sustain().is_some())
-                    })
-                })
+            .filter(|&target| {
+                !self
+                    .sustain_history
+                    .iter()
+                    .any(|lane| lane.requires_replay(target))
             })
             .map(|_| std::time::Instant::now() + self.preroll_budget);
     }

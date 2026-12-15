@@ -1652,6 +1652,136 @@ fn authored_sustain_survives_key_up_during_a_zero_budget_seek() {
     assert_eq!(at_target(true), expected);
 }
 
+/// Run the producer's seek loop with a zero wall-clock budget. The ordinary
+/// path abandons immediately; an exact-history plan must still replay.
+fn finish_seek_with_zero_budget(state: &mut RenderState) -> u64 {
+    let mut frames = 0;
+    while state.seek_target.is_some() {
+        if state.preroll_expired() {
+            state.abandon_preroll();
+            continue;
+        }
+        frames += state.preroll_chunk();
+    }
+    frames
+}
+
+fn sustain_project(with_pedal: bool, beyond_target: bool) -> Project {
+    let pedal = if !with_pedal {
+        String::new()
+    } else if beyond_target {
+        "\n    @3 cc64 127".to_string()
+    } else {
+        "\n    @0 cc64 127".to_string()
+    };
+    oc_dsl::authored::parse(&format!(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 C4 w{pedal}
+@track t
+  clip: c [0 - 4]"#
+    ))
+    .unwrap()
+    .lower()
+    .unwrap()
+}
+
+fn two_lane_sustain_project(with_pedal: bool) -> Project {
+    let pedal = if with_pedal { "\n    @3 cc64 127" } else { "" };
+    oc_dsl::authored::parse(&format!(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip dense
+  - keys | preset: p
+    @0 C4 w
+@clip far
+  - keys | preset: p
+    @0 C3 h{pedal}
+@track lead
+  clip: dense [0 - 4]
+@track pad
+  clip: far [0 - 8]"#
+    ))
+    .unwrap()
+    .lower()
+    .unwrap()
+}
+
+#[test]
+fn a_pedal_after_the_target_keeps_the_ordinary_seek_budget_and_control_signal() {
+    let target = 10_000;
+    let seek = |project: Project| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(target).unwrap();
+        state.start_playing();
+        assert!(state.preroll_deadline.is_some());
+        assert_eq!(
+            finish_seek_with_zero_budget(&mut state),
+            0,
+            "a pedal beyond the target must not replay the gap"
+        );
+        assert_eq!(state.render_cursor, target);
+        state.render_chunk(512)
+    };
+    let control = seek(sustain_project(false, true));
+    let pedal = seek(sustain_project(true, true));
+    assert_eq!(pedal, control);
+}
+
+#[test]
+fn a_pedal_lifted_before_the_target_keeps_the_ordinary_seek_budget() {
+    use super::*;
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 cc64 127
+    @0 C4 q
+    @2 cc64 0
+@track t
+  clip: c [0 - 4]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let mut state = RenderState::new(8000);
+    state.preroll_budget = std::time::Duration::ZERO;
+    state.load_project(&project, PathBuf::new()).unwrap();
+    state.seek_to(12_000).unwrap();
+    state.start_playing();
+    assert!(state.preroll_deadline.is_some());
+    assert_eq!(finish_seek_with_zero_budget(&mut state), 0);
+    assert_eq!(state.render_cursor, 12_000);
+}
+
+#[test]
+fn a_pedal_on_another_lane_beyond_the_target_does_not_scope_this_seek() {
+    use super::*;
+    let target = 10_000;
+    let seek = |project: Project| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(target).unwrap();
+        state.start_playing();
+        assert!(state.preroll_deadline.is_some());
+        assert_eq!(finish_seek_with_zero_budget(&mut state), 0);
+        state.render_chunk(512)
+    };
+    assert_eq!(
+        seek(two_lane_sustain_project(true)),
+        seek(two_lane_sustain_project(false))
+    );
+}
+
 #[test]
 fn playing_during_a_paused_seek_limits_preroll() {
     let project = tone_project();
