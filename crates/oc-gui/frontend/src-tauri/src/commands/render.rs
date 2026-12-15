@@ -11,6 +11,7 @@ use tauri::{Emitter, State};
 use oc_dsl::ast::{self, *};
 use oc_dsl::authored::{self, lowering::ScorePurpose};
 use oc_dsl::timing::ProjectClock;
+pub use oc_engine::audio_clip::AUDITION_MAX_SECONDS;
 use oc_engine::encode::{EncodeReport, EncodeSpec};
 use oc_engine::render_cache::RenderCache;
 use oc_host::clap_instance::ClapInstance;
@@ -1766,7 +1767,7 @@ fn stage_window<'a>(
         None => None,
     };
     cache.clear_render_controls();
-    let grid = crate::render_grid::RenderGrid::from_project(&project);
+    let grid = crate::render_grid::RenderGrid::from_properties(&project.properties);
     let (mut destination, staged) = match (output_path.as_deref(), scratch_bytes) {
         (Some(path), None) => {
             let mut files = RangeFiles::new(Path::new(path))?;
@@ -1867,8 +1868,6 @@ fn stage_window<'a>(
 /// discarded upstream, so the clip is prepared the same way and only the bytes
 /// that survive are sent. The full-rate render stays beside it in `path`.
 pub const AUDITION_SAMPLE_RATE: u32 = 16_000;
-/// A model listens to a phrase or a section, not a whole song.
-pub const AUDITION_MAX_SECONDS: f64 = 30.0;
 /// Base64 inflates by 4/3; 2 MiB keeps one clip inside the inline budget.
 pub const AUDITION_MAX_BASE64_BYTES: usize = 2 * 1024 * 1024;
 
@@ -2000,6 +1999,7 @@ pub struct AuditionClipSourceResult {
     pub start_s: f64,
     pub end_s: f64,
     pub duration_s: f64,
+    /// Total source duration when known without reading beyond the passage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_duration_s: Option<f64>,
     pub audio: AuditionAudio,
@@ -2035,68 +2035,13 @@ pub(crate) fn audition_source_window(
     channel: AuditionChannel,
     target_rate: u32,
 ) -> Result<AuditionClipSourceResult, String> {
-    if !start.is_finite()
-        || start < 0.0
-        || !duration.is_finite()
-        || duration <= 0.0
-        || duration > AUDITION_MAX_SECONDS
-    {
-        return Err("Source audition needs a nonnegative start and a duration greater than 0 and at most 30 seconds".into());
-    }
-    // Standard WAV archives can seek directly without populating the decoded
-    // media cache with audio before or after the passage.
-    let mut wav = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-        .then(|| oc_engine::wav::open_reader(path).ok())
-        .flatten()
-        .filter(|reader| matches!(reader.spec().channels, 1 | 2) && reader.spec().sample_rate > 0);
-    let (sample_rate, first, requested, samples, source_frames) =
-        if wav.is_none() && clip_index.is_none() {
-            let passage = oc_engine::audio_clip::decode_passage(path, start, duration)?;
-            (
-                passage.audio.sample_rate,
-                passage.first_frame,
-                passage.requested_frames,
-                passage.audio.samples,
-                passage.source_frames,
-            )
-        } else {
-            let (sample_rate, frames, media) = match wav.as_ref() {
-                Some(reader) => (reader.spec().sample_rate, reader.duration() as usize, None),
-                None => {
-                    let media = oc_engine::media_cache::shared().decoded(path)?;
-                    (media.sample_rate(), media.frames(), Some(media))
-                }
-            };
-            let rate = f64::from(sample_rate);
-            let first = (start * rate).round() as usize;
-            if first >= frames {
-                return Err("Source audition starts at or beyond the end of the file".into());
-            }
-            let requested = ((duration * rate).round() as usize).max(1);
-            let count = requested.min(frames - first);
-            let samples = if let Some(media) = media {
-                media.read_window(first..first + count)?
-            } else {
-                let reader = wav.as_mut().expect("a WAV reader when media is not cached");
-                let samples = oc_engine::wav::read_stereo_window(reader, first..first + count)?;
-                if samples.iter().any(|sample| !sample.is_finite()) {
-                    return Err(format!("{}: non-finite sample", path.display()));
-                }
-                samples
-            };
-            (
-                sample_rate,
-                first,
-                requested,
-                std::sync::Arc::new(samples),
-                Some(frames),
-            )
-        };
+    let passage = oc_engine::audio_clip::read_source_passage(path, start, duration)?;
+    let sample_rate = passage.audio.sample_rate;
+    let first = passage.first_frame;
     let rate = f64::from(sample_rate);
-    let count = samples.len() / 2;
-    let (clip, channels, truncated) = audition_clip(&samples, sample_rate, channel, target_rate)?;
+    let count = passage.audio.frames();
+    let (clip, channels, truncated) =
+        audition_clip(&passage.audio.samples, sample_rate, channel, target_rate)?;
     if clip.is_empty() {
         return Err("Source audition window is too short at the requested sample rate".into());
     }
@@ -2108,7 +2053,7 @@ pub(crate) fn audition_source_window(
         start_s,
         end_s: (start_s + duration_s).min((first + count) as f64 / rate),
         duration_s,
-        source_duration_s: source_frames.map(|frames| frames as f64 / rate),
+        source_duration_s: passage.source_frames.map(|frames| frames as f64 / rate),
         audio: AuditionAudio {
             mime: "audio/wav",
             sample_rate: target_rate,
@@ -2118,7 +2063,7 @@ pub(crate) fn audition_source_window(
                 base64::engine::general_purpose::STANDARD.encode(bytes)
             },
         },
-        truncated: truncated || count < requested,
+        truncated: truncated || count < passage.requested_frames,
     })
 }
 

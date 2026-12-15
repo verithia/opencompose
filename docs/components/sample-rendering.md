@@ -20,6 +20,16 @@ The editing commands below describe the score editor's operations on its own cli
 - Not enabled: OGG Opus, AAC/MP4, CAF, MKV. Adding a symphonia feature is the
   only change needed for the codecs that symphonia supports.
 
+### Source audition
+
+Clip preview and file-path audition read the same window in source seconds.
+A one- or two-channel WAV can seek directly. Other media uses a bounded
+window of PCM already indexed in the current process, or decodes in packet order
+through the requested passage. Cold auditions retain only the selected frames
+and leave cache and waveform preparation to their own callers. An early
+compressed passage may report source duration from a reliable header. When
+that count is unavailable, the result can provide it after reaching the end.
+
 ## Resampling
 
 Rates are converted once, at render time, before the clip is placed on the

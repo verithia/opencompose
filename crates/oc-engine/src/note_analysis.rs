@@ -14,7 +14,7 @@ use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 use serde::Serialize;
 
-use crate::analysis::read_wav;
+use crate::analysis::visit_wav_samples;
 
 /// Notes returned when `max_notes` is omitted.
 pub const DEFAULT_MAX_NOTES: usize = 256;
@@ -212,10 +212,26 @@ pub struct NoteReport {
 /// before the detector runs, so every note time is relative to the window.
 pub fn analyze_notes(path: impl AsRef<Path>, options: &NoteOptions) -> Result<NoteReport, String> {
     let path = path.as_ref();
-    let buffer =
-        read_wav(path).map_err(|error| format!("could not read '{}': {error}", path.display()))?;
-    let rate = buffer.sample_rate;
-    let duration_s = buffer.duration_s();
+    let mut reader = crate::wav::open_reader(path)
+        .map_err(|error| format!("could not read '{}': {error}", path.display()))?;
+    analyze_reader(path, &mut reader, options)
+}
+
+fn analyze_reader<R: std::io::Read + std::io::Seek>(
+    path: &Path,
+    reader: &mut hound::WavReader<R>,
+    options: &NoteOptions,
+) -> Result<NoteReport, String> {
+    let spec = reader.spec();
+    let rate = spec.sample_rate;
+    if spec.channels == 0 || rate == 0 {
+        return Err(format!(
+            "{}: invalid channel count or sample rate",
+            path.display()
+        ));
+    }
+    let frames = reader.duration() as usize;
+    let duration_s = frames as f64 / f64::from(rate);
     let start_s = options.start_s.unwrap_or(0.0);
     let end_s = options.end_s.unwrap_or(duration_s);
     if !start_s.is_finite() || !end_s.is_finite() {
@@ -248,15 +264,24 @@ pub fn analyze_notes(path: impl AsRef<Path>, options: &NoteOptions) -> Result<No
 
     let mut warnings: Vec<String> = Vec::new();
     let end_s = end_s.min(duration_s);
-    let first = ((start_s * f64::from(rate)).round() as usize).min(buffer.frames());
+    let first = ((start_s * f64::from(rate)).round() as usize).min(frames);
     let last = ((end_s * f64::from(rate)).round() as usize)
-        .min(buffer.frames())
+        .min(frames)
         .max(first);
-    let mono = buffer.mono();
-    let window: Vec<f32> = mono[first..last]
-        .iter()
-        .map(|value| *value as f32)
-        .collect();
+    // Keep the f64 summation and channel order of AudioBuffer::mono without
+    // holding both a channel matrix and a second full-file mix.
+    let mut window = Vec::new();
+    let channels = usize::from(spec.channels);
+    let scale = 1.0 / f64::from(spec.channels);
+    let mut sum = 0.0;
+    visit_wav_samples(path, reader, first..last, |channel, sample| {
+        sum += sample;
+        if channel + 1 == channels {
+            window.push((sum * scale) as f32);
+            sum = 0.0;
+        }
+    })
+    .map_err(|error| format!("could not read '{}': {error}", path.display()))?;
 
     if window.is_empty() {
         warnings.push(format!(
@@ -722,6 +747,70 @@ fn window_is_polyphonic(samples: &[f32], sample_rate: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_windows_seek_before_decoding_and_average_all_channels() {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
+
+        struct Counted {
+            input: Cursor<Vec<u8>>,
+            bytes: usize,
+        }
+        impl Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.input.read(buf)?;
+                self.bytes += n;
+                Ok(n)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.input.seek(pos)
+            }
+        }
+
+        let rate = 16_000;
+        let mut input = Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 3,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut wav = hound::WavWriter::new(&mut input, spec).unwrap();
+        for frame in 0..rate * 2 {
+            let tone = (TAU * 440.0 * f64::from(frame) / f64::from(rate)).sin() as f32;
+            for sample in [0.0, 0.0, if frame < rate { f32::NAN } else { tone }] {
+                wav.write_sample(sample).unwrap();
+            }
+        }
+        wav.finalize().unwrap();
+        input.rewind().unwrap();
+        let mut source = Counted { input, bytes: 0 };
+        let mut reader = hound::WavReader::new(&mut source).unwrap();
+        let path = Path::new("window.wav");
+        let mut options = NoteOptions {
+            start_s: Some(1.0 + 0.49 / f64::from(rate)),
+            end_s: Some(0.5),
+            ..NoteOptions::default()
+        };
+        assert!(analyze_reader(path, &mut reader, &options).is_err());
+        options.end_s = Some(3.0);
+        let report = analyze_reader(path, &mut reader, &options).unwrap();
+        assert_eq!(report.end_s, 2.0);
+        assert!(report.notes.iter().any(|note| note.midi == 69));
+        assert!(report.notes[0].start_s < 0.1);
+        let bytes = source.bytes;
+        assert_eq!(bytes, source.input.get_ref().len() - rate as usize * 3 * 4);
+
+        let mut reader = hound::WavReader::new(Cursor::new(source.input.into_inner())).unwrap();
+        options.start_s = Some(0.0);
+        assert!(
+            analyze_reader(path, &mut reader, &options)
+                .unwrap_err()
+                .contains("non-finite")
+        );
+    }
 
     #[test]
     fn names_follow_equal_temperament_with_a4_at_69() {
