@@ -32,6 +32,7 @@ mod device_progress;
 mod lane_build;
 mod loop_chase;
 mod rack_macro;
+mod seek_history;
 use oc_engine::interpret::{self, InterpretSettings, MidiEvent, MidiMessage};
 use oc_engine::media_cache::MediaKey;
 use oc_host::PluginTransport;
@@ -228,6 +229,8 @@ pub enum RenderCommand {
     Pause,
     /// Seek to a new position (flush buffer, re-render from there).
     Seek { frame: u64 },
+    /// The handle attaches the first-block receipt to a queued seek.
+    SeekWithTrace { frame: u64, seq: Option<u64> },
     /// Stop and reset everything.
     Stop,
     /// Project has changed — re-interpret and invalidate.
@@ -1101,7 +1104,9 @@ impl RenderThreadHandle {
         }
         if matches!(
             &cmd,
-            RenderCommand::Play { .. } | RenderCommand::Seek { .. }
+            RenderCommand::Play { .. }
+                | RenderCommand::Seek { .. }
+                | RenderCommand::SeekWithTrace { .. }
         ) {
             self.playback
                 .position_requested
@@ -1129,6 +1134,15 @@ impl RenderThreadHandle {
             report.build_generation = None;
             self.playback.project_loaded.store(false, Ordering::Release);
         }
+        let cmd = match cmd {
+            RenderCommand::Seek { frame } => RenderCommand::SeekWithTrace {
+                frame,
+                seq: (self.playback.first_block.path() == StartPath::Seek
+                    && !self.playback.output_suspended.load(Ordering::Acquire))
+                .then(|| self.playback.first_block.seq()),
+            },
+            cmd => cmd,
+        };
         self.cmd_tx
             .send(cmd)
             .map_err(|_| "The playback worker stopped".into())
@@ -1365,12 +1379,16 @@ struct RenderState {
     root: Option<PathBuf>,
     /// Preroll destination; discarded chunks reconstruct voices and DSP history.
     seek_target: Option<u64>,
-    /// Wall-clock deadline for an exact seek preroll. Only set for a seek that
-    /// arrives while the transport is playing.
+    /// Wall-clock deadline for ordinary preroll while the transport plays.
     preroll_deadline: Option<std::time::Instant>,
     /// How long a playing seek may reconstruct the gap; [`SEEK_PREROLL_BUDGET`].
     preroll_budget: std::time::Duration,
-    /// Event state for a loop whose full audio history does not fit its budget.
+    exact_seek: Option<seek_history::ExactSeek>,
+    seek_trace_seq: Option<u64>,
+    /// A lane has advanced across a gap without running its DSP.
+    history_gaps: Vec<bool>,
+    history_graph_gap: bool,
+    seek_controls: Vec<loop_chase::SeekControls>,
     sustain_history: Vec<loop_chase::SustainHistory>,
     loop_chase: Option<loop_chase::LoopChase>,
     loop_replay: Option<loop_chase::ReplayCursor>,
@@ -1532,6 +1550,11 @@ impl RenderState {
             seek_target: None,
             preroll_deadline: None,
             preroll_budget: SEEK_PREROLL_BUDGET,
+            exact_seek: None,
+            seek_trace_seq: None,
+            history_gaps: Vec::new(),
+            history_graph_gap: false,
+            seek_controls: Vec::new(),
             sustain_history: Vec::new(),
             loop_chase: None,
             loop_replay: None,
@@ -2195,6 +2218,10 @@ impl RenderState {
         #[cfg(test)]
         crate::profile_phase("build_graph_clips", phase);
 
+        self.history_gaps = vec![false; self.renderers.len()];
+        self.seek_controls = (0..self.renderers.len())
+            .map(|lane| self.seek_controls_for_lane(lane))
+            .collect();
         self.sustain_history = (0..self.renderers.len())
             .map(|lane| self.sustain_for_lane(lane))
             .collect();
@@ -2686,6 +2713,9 @@ impl RenderState {
             self.performance_events.push(Vec::new());
             self.performance_cursors.push(0);
             self.sustain_history.push(self.sustain_for_lane(lane_index));
+            self.seek_controls
+                .push(self.seek_controls_for_lane(lane_index));
+            self.history_gaps.push(self.dsp_cursor != 0);
         }
         self.num_tracks = project.tracks.len();
         self.sync_aux_plan(&project);
@@ -2781,12 +2811,15 @@ impl RenderState {
         // A lane still loading is silent, so a block where it would sound
         // waits for it. Seek history only rebuilds state: a missing lane
         // catches up on its channel state when it joins.
-        if !seek_history
-            && self
-                .deferred
-                .as_ref()
-                .is_some_and(|deferred| deferred.blocks(chunk_start, chunk_end))
-        {
+        if self.deferred.as_ref().is_some_and(|deferred| {
+            if seek_history {
+                // A deferred lane must be present from the origin for exact
+                // replay. Its ordinary join restores events without DSP history.
+                self.exact_seek.is_some()
+            } else {
+                deferred.blocks(chunk_start, chunk_end)
+            }
+        }) {
             self.waiting_for_sources = true;
             return;
         }
@@ -3192,6 +3225,9 @@ impl RenderState {
         if self.project.is_none() {
             return Err("No streaming project loaded".into());
         }
+        let interrupted_history = self.seek_target.is_some() && self.exact_seek.is_some();
+        self.exact_seek = None;
+        self.seek_trace_seq = None;
         self.clear_pending_meters();
         // A reading must never average audio from two places in the timeline.
         self.loudness.reset();
@@ -3231,12 +3267,23 @@ impl RenderState {
                 return self.restore_loop_chase(target);
             }
         }
+        if matches!(destination, SeekTarget::Position(_))
+            && (self.seek_target.is_some() || interrupted_history)
+        {
+            self.configure_exact_seek(target)?;
+            if self.exact_seek.is_some() {
+                self.seek_target = Some(target);
+            }
+        }
         self.update_preroll_deadline();
         Ok(())
     }
 
     fn start_playing(&mut self) {
-        self.playing = true;
+        let was_playing = std::mem::replace(&mut self.playing, true);
+        if !was_playing && let Err(error) = self.replan_exact_seek() {
+            self.render_error = Some(error);
+        }
         self.update_preroll_deadline();
     }
 
@@ -3253,12 +3300,7 @@ impl RenderState {
         self.preroll_deadline = self
             .seek_target
             .filter(|_| self.playing)
-            .filter(|&target| {
-                !self
-                    .sustain_history
-                    .iter()
-                    .any(|lane| lane.requires_replay(target))
-            })
+            .filter(|_| self.exact_seek.is_none())
             .map(|_| std::time::Instant::now() + self.preroll_budget);
     }
 
@@ -3311,6 +3353,8 @@ impl RenderState {
         self.track_event_cursors.fill(0);
         self.performance_cursors.fill(0);
         self.sounding.fill(0);
+        self.history_gaps.fill(false);
+        self.history_graph_gap = false;
         self.rendered_ahead.clear();
         self.ring_prefilled = false;
         self.click.reset();
@@ -3371,7 +3415,7 @@ impl RenderState {
         Ok(())
     }
 
-    /// True when an exact preroll has spent its wall-clock budget.
+    /// True when ordinary preroll has spent its wall-clock budget.
     fn preroll_expired(&self) -> bool {
         self.preroll_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
@@ -3388,8 +3432,7 @@ impl RenderState {
             }
             self.restore_loop_chase(target)
         } else {
-            self.abandon_preroll();
-            Ok(())
+            self.abandon_preroll()
         }
     }
 
@@ -3398,9 +3441,9 @@ impl RenderState {
     /// The audio between the previous position and the destination is not
     /// replayed, so every voice alive there is released and the channel state
     /// the destination needs is re-applied from the last event before it.
-    fn abandon_preroll(&mut self) {
+    fn abandon_preroll(&mut self) -> Result<(), String> {
         let Some(target) = self.seek_target.take() else {
-            return;
+            return Ok(());
         };
         log::debug!(
             "[render_thread] seek preroll spent its {:?} budget; starting at frame {target} with released voices",
@@ -3413,116 +3456,13 @@ impl RenderState {
         self.correlation.reset();
         self.render_cursor = target;
         self.dsp_cursor = target;
+        self.history_gaps.fill(true);
+        self.history_graph_gap = true;
 
-        // Reduce the skipped range to the state the destination needs: the
-        // notes it would still be holding, and the last value of every channel
-        // control. Everything else in the gap is in the past.
-        let mut programs: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut bends: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut pressures: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut controllers: HashMap<(usize, u8, u8), usize> = HashMap::new();
-        let mut held: Vec<(usize, u8, u8)> = Vec::new();
-        for lane in 0..self.events_by_track.len() {
-            for &index in &self.events_by_track[lane][self.track_event_cursors[lane]..] {
-                let event = &self.events[index];
-                if event.time_samples >= target {
-                    break;
-                }
-                match &event.event {
-                    MidiMessage::NoteOn {
-                        channel,
-                        note,
-                        velocity,
-                    } if *velocity > 0
-                        && !held
-                            .iter()
-                            .any(|&(l, c, n)| l == lane && c == *channel && n == *note) =>
-                    {
-                        held.push((lane, *channel, *note));
-                    }
-                    MidiMessage::NoteOff { channel, note }
-                    | MidiMessage::NoteOn {
-                        channel,
-                        note,
-                        velocity: 0,
-                    } => held.retain(|&(l, c, n)| !(l == lane && c == *channel && n == *note)),
-                    MidiMessage::ProgramChange { channel, .. } => {
-                        programs.insert((lane, *channel), index);
-                    }
-                    MidiMessage::PitchBend { channel, .. } => {
-                        bends.insert((lane, *channel), index);
-                    }
-                    MidiMessage::ChannelPressure { channel, .. } => {
-                        pressures.insert((lane, *channel), index);
-                    }
-                    MidiMessage::ControlChange {
-                        channel,
-                        controller,
-                        ..
-                    }
-                    | MidiMessage::ControlChange14 {
-                        channel,
-                        controller,
-                        ..
-                    } => {
-                        controllers.insert((lane, *channel, *controller), index);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (lane, channel, note) in held {
-            let _ = self.renderers[lane].send(&MidiMessage::NoteOff { channel, note });
-        }
-        // A note whose note-on is before the cursor is not in the skipped range,
-        // so release everything the lanes are still holding. A bare channel
-        // reset is not enough: the renderers are MIDI sinks, and a hosted
-        // instrument keeps its own voices.
         for lane in 0..self.renderers.len() {
-            let words = lane_sounding(&mut self.sounding, lane);
-            for index in 0..SOUNDING_CHANNELS * SOUNDING_NOTES {
-                if words[index / 64] & (1u64 << (index % 64)) == 0 {
-                    continue;
-                }
-                let _ = self.renderers[lane].send(&MidiMessage::NoteOff {
-                    channel: (index / SOUNDING_NOTES) as u8,
-                    note: (index % SOUNDING_NOTES) as u8,
-                });
-            }
+            self.restore_skipped_seek_lane(lane, target)?;
         }
-        self.sounding.fill(0);
-        for index in programs
-            .values()
-            .chain(bends.values())
-            .chain(pressures.values())
-            .chain(controllers.values())
-        {
-            let event = &self.events[*index];
-            let _ = self.renderers[event.track_index].send(&event.event);
-        }
-        for lane in 0..self.events_by_track.len() {
-            let events = &self.events;
-            let cursor = &mut self.track_event_cursors[lane];
-            while *cursor < self.events_by_track[lane].len()
-                && events[self.events_by_track[lane][*cursor]].time_samples < target
-            {
-                *cursor += 1;
-            }
-        }
-        // Performance lanes are scheduled commands, not interpreted events.
-        for lane in 0..self.performance_events.len() {
-            let commands = &self.performance_events[lane];
-            let cursor = &mut self.performance_cursors[lane];
-            while *cursor < commands.len() && commands[*cursor].sample < target {
-                if let oc_dsl::performance::ChannelCommand::NoteOff { note, .. } =
-                    commands[*cursor].message
-                {
-                    let channel = commands[*cursor].channel;
-                    let _ = self.renderers[lane].send(&MidiMessage::NoteOff { channel, note });
-                }
-                *cursor += 1;
-            }
-        }
+        Ok(())
     }
 
     /// At most one bounded audio chunk per command-loop iteration. Returns the
@@ -3531,18 +3471,33 @@ impl RenderState {
         let Some(target) = self.seek_target else {
             return 0;
         };
-        let limit = if self.loop_seam_fade > 0 {
-            target.min(self.render_cursor.saturating_add(FIRST_CHUNK_FRAMES as u64))
+        let frames = if self.render_cursor < target {
+            let limit = if self.loop_seam_fade > 0 {
+                target.min(self.render_cursor.saturating_add(FIRST_CHUNK_FRAMES as u64))
+            } else {
+                target
+            };
+            let mut rendered = std::mem::take(&mut self.preroll_buffer);
+            self.set_seek_graph_suspension(true);
+            let start = self.dsp_cursor;
+            self.render_chunk_before_into(limit, true, &mut rendered);
+            self.set_seek_graph_suspension(false);
+            self.advance_seek_progress(self.dsp_cursor.saturating_sub(start));
+            let frames = (rendered.len() / 2) as u64;
+            self.preroll_buffer = rendered;
+            frames
         } else {
-            target
+            0
         };
-        let mut rendered = std::mem::take(&mut self.preroll_buffer);
-        self.render_chunk_before_into(limit, true, &mut rendered);
-        let frames = (rendered.len() / 2) as u64;
-        self.preroll_buffer = rendered;
         if self.render_cursor == target {
-            self.seek_target = None;
-            self.preroll_deadline = None;
+            match self.finish_exact_seek_slice(target) {
+                Ok(true) => {
+                    self.seek_target = None;
+                    self.preroll_deadline = None;
+                }
+                Ok(false) => {}
+                Err(error) => self.render_error = Some(error),
+            }
         }
         frames
     }
@@ -4030,7 +3985,9 @@ fn render_loop(
             let _position_ack = PositionAck(
                 matches!(
                     &cmd,
-                    RenderCommand::Play { .. } | RenderCommand::Seek { .. }
+                    RenderCommand::Play { .. }
+                        | RenderCommand::Seek { .. }
+                        | RenderCommand::SeekWithTrace { .. }
                 )
                 .then_some(&playback.position_applied),
             );
@@ -4196,7 +4153,11 @@ fn render_loop(
                     state.loudness.reset();
                     state.correlation.reset();
                 }
-                RenderCommand::Seek { frame } => {
+                RenderCommand::Seek { frame } | RenderCommand::SeekWithTrace { frame, .. } => {
+                    let seq = match cmd {
+                        RenderCommand::SeekWithTrace { seq, .. } => seq,
+                        _ => None,
+                    };
                     // Reject the position without replacing the original
                     // failure with a second error for the discarded project.
                     if state.project.is_none()
@@ -4215,6 +4176,8 @@ fn render_loop(
                     if !seek_or_fail(&mut state, &playback, SeekTarget::Position(frame)) {
                         continue;
                     }
+                    state.seek_trace_seq = seq;
+                    state.publish_seek_history(&playback.first_block);
                     // The opening lookahead belongs to the previous position.
                     state.warm_fill = false;
                     warm_stage = false;
@@ -4236,6 +4199,8 @@ fn render_loop(
                     // must not pay for reloading the discarded source graph first.
                     state.seek_target = None;
                     state.preroll_deadline = None;
+                    state.exact_seek = None;
+                    state.clear_seek_history(&playback.first_block);
                     state.ring_prefilled = false;
                     state.count_in = None;
                     state.armed_count_in = None;
@@ -4288,6 +4253,7 @@ fn render_loop(
                     playback.project_loaded.store(false, Ordering::Release);
                     playback.project_loads.fetch_add(1, Ordering::Relaxed);
                     let prepare_from = if was_playing { current_frame } else { 0 };
+                    state.clear_seek_history(&playback.first_block);
                     let loaded =
                         state.load_project_from(&project, soundfont_path, root, prepare_from);
                     if let Err(error) = loaded {
@@ -4343,6 +4309,9 @@ fn render_loop(
                         Ok(MixerOutcome::Patched) => {
                             state.update_drain_frames();
                             state.publish_ends(&playback);
+                            if let Err(error) = state.replan_exact_seek() {
+                                fail_playback(&mut state, &playback, error);
+                            }
                         }
                         Ok(MixerOutcome::Reloaded) => {
                             state.playing = was_playing;
@@ -4403,6 +4372,9 @@ fn render_loop(
                             state.update_drain_frames();
                             state.publish_ends(&playback);
                             playback.chain_patches.fetch_add(chains, Ordering::Relaxed);
+                            if let Err(error) = state.replan_exact_seek() {
+                                fail_playback(&mut state, &playback, error);
+                            }
                         }
                         Ok(ChainOutcome::Reloaded) => {
                             state.playing = was_playing;
@@ -4428,7 +4400,10 @@ fn render_loop(
                         log::debug!("[render_thread] Dropping a stale source build");
                         continue;
                     }
-                    if let Err(error) = state.splice_sources(lanes) {
+                    if let Err(error) = state
+                        .splice_sources(lanes)
+                        .and_then(|()| state.replan_exact_seek())
+                    {
                         log::error!("[render_thread] Hot source splice failed: {error}");
                         fail_playback(&mut state, &playback, error);
                         continue;
@@ -4484,6 +4459,9 @@ fn render_loop(
                 }
                 RenderCommand::Spectrum { target } => {
                     state.set_spectrum_target(target);
+                    if let Err(error) = state.replan_exact_seek() {
+                        fail_playback(&mut state, &playback, error);
+                    }
                     if state.spectrum_target.is_none() {
                         playback.meters.clear_spectrum();
                     }
@@ -4622,6 +4600,7 @@ fn render_loop(
                 continue;
             }
             let computed = state.preroll_chunk();
+            state.publish_seek_history(&playback.first_block);
             if wait_for_clip(&state, &playback) {
                 continue;
             }

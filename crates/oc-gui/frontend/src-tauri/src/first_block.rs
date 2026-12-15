@@ -101,6 +101,114 @@ impl StartPath {
     }
 }
 
+/// Exact history that cannot be isolated to independent tracks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub(crate) enum HistoryUnavailable {
+    SharedRouting = 1,
+    ExternalTrackInputs = 2,
+    RouteDelay = 3,
+    Analysis = 4,
+    ClipInputs = 5,
+    DeferredSources = 6,
+    HostedReducedSource = 7,
+}
+
+impl HistoryUnavailable {
+    fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            1 => Some(Self::SharedRouting),
+            2 => Some(Self::ExternalTrackInputs),
+            3 => Some(Self::RouteDelay),
+            4 => Some(Self::Analysis),
+            5 => Some(Self::ClipInputs),
+            6 => Some(Self::DeferredSources),
+            7 => Some(Self::HostedReducedSource),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SeekHistoryProgress {
+    pub start_frame: u64,
+    pub current_frame: u64,
+    pub target_frame: u64,
+    pub exact_lanes: u64,
+    pub replay_lanes: u64,
+    /// Source-lane frames advanced through DSP, summed across replayed lanes.
+    pub lane_frames: u64,
+    /// Whole-graph replay is necessary when isolation is unavailable.
+    pub history_unavailable: Option<HistoryUnavailable>,
+}
+
+#[derive(Default)]
+struct SeekHistoryTrace {
+    version: AtomicU64,
+    seq: AtomicU64,
+    start_frame: AtomicU64,
+    current_frame: AtomicU64,
+    target_frame: AtomicU64,
+    exact_lanes: AtomicU64,
+    replay_lanes: AtomicU64,
+    lane_frames: AtomicU64,
+    history_unavailable: AtomicU8,
+}
+
+impl SeekHistoryTrace {
+    fn publish(&self, seq: u64, progress: SeekHistoryProgress) {
+        // The producer is the sole writer. Readers discard a sample taken
+        // during publication or belonging to a previous first-block receipt.
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.seq.store(seq, Ordering::SeqCst);
+        self.start_frame
+            .store(progress.start_frame, Ordering::SeqCst);
+        self.current_frame
+            .store(progress.current_frame, Ordering::SeqCst);
+        self.target_frame
+            .store(progress.target_frame, Ordering::SeqCst);
+        self.exact_lanes
+            .store(progress.exact_lanes, Ordering::SeqCst);
+        self.replay_lanes
+            .store(progress.replay_lanes, Ordering::SeqCst);
+        self.lane_frames
+            .store(progress.lane_frames, Ordering::SeqCst);
+        self.history_unavailable.store(
+            progress
+                .history_unavailable
+                .map_or(0, |reason| reason as u8),
+            Ordering::SeqCst,
+        );
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn clear(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.seq.store(0, Ordering::SeqCst);
+        self.version.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn snapshot(&self, seq: u64) -> Option<SeekHistoryProgress> {
+        let version = self.version.load(Ordering::SeqCst);
+        if seq == 0 || !version.is_multiple_of(2) || seq != self.seq.load(Ordering::SeqCst) {
+            return None;
+        }
+        let progress = SeekHistoryProgress {
+            start_frame: self.start_frame.load(Ordering::SeqCst),
+            current_frame: self.current_frame.load(Ordering::SeqCst),
+            target_frame: self.target_frame.load(Ordering::SeqCst),
+            exact_lanes: self.exact_lanes.load(Ordering::SeqCst),
+            replay_lanes: self.replay_lanes.load(Ordering::SeqCst),
+            lane_frames: self.lane_frames.load(Ordering::SeqCst),
+            history_unavailable: HistoryUnavailable::from_tag(
+                self.history_unavailable.load(Ordering::SeqCst),
+            ),
+        };
+        (self.version.load(Ordering::SeqCst) == version).then_some(progress)
+    }
+}
+
 /// One start's numbers, as a debug snapshot reads them.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FirstBlockSnapshot {
@@ -123,6 +231,7 @@ pub struct FirstBlockSnapshot {
     pub queued_frames: u64,
     /// Milliseconds from the press to the lane splice, for `lane_unmute`.
     pub splice_ms: Option<f64>,
+    pub(crate) seek_history: Option<SeekHistoryProgress>,
 }
 
 /// The press-to-first-block trace for one playback generation.
@@ -144,6 +253,7 @@ pub struct FirstBlock {
     spliced_ns: AtomicU64,
     /// One debug line per start, written by the transport poll.
     reported: AtomicBool,
+    seek_history: SeekHistoryTrace,
 }
 
 impl Default for FirstBlock {
@@ -168,6 +278,7 @@ impl FirstBlock {
             splice_gated: AtomicBool::new(false),
             spliced_ns: AtomicU64::new(0),
             reported: AtomicBool::new(true),
+            seek_history: SeekHistoryTrace::default(),
         }
     }
 
@@ -193,6 +304,17 @@ impl FirstBlock {
     /// Count frames the producer rendered for this start.
     pub fn add_rendered(&self, frames: u64) {
         self.rendered_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    pub(crate) fn publish_seek_history(&self, seq: u64, progress: Option<SeekHistoryProgress>) {
+        if self.seq() != seq {
+            return;
+        }
+        if let Some(progress) = progress {
+            self.seek_history.publish(seq, progress);
+        } else {
+            self.seek_history.clear();
+        }
     }
 
     /// Mark that the rebuilt lane is now part of the mix.
@@ -271,6 +393,10 @@ impl FirstBlock {
         let frames_computed = delivery(&self.frames_computed);
         let spliced_ns = self.spliced_ns.load(Ordering::Acquire);
         let now = now_ns();
+        let seek_history = self
+            .seek_history
+            .snapshot(seq)
+            .filter(|_| start_ns != 0 && self.seq() == seq);
         FirstBlockSnapshot {
             path: self.path().as_str().to_string(),
             seq,
@@ -292,6 +418,7 @@ impl FirstBlock {
             queued_frames: delivery(&self.queued_frames),
             splice_ms: (spliced_ns != 0 && start_ns != 0)
                 .then(|| millis(spliced_ns.saturating_sub(start_ns))),
+            seek_history,
         }
     }
 
@@ -311,8 +438,20 @@ impl FirstBlock {
             .splice_ms
             .map(|ms| format!(" splice_ms={ms:.2}"))
             .unwrap_or_default();
+        let history = snapshot.seek_history.map_or_else(String::new, |progress| {
+            format!(
+                " seek_history={:?} replay_start={} replay_current={} replay_target={} exact_lanes={} replay_lanes={} lane_frames={}",
+                progress.history_unavailable,
+                progress.start_frame,
+                progress.current_frame,
+                progress.target_frame,
+                progress.exact_lanes,
+                progress.replay_lanes,
+                progress.lane_frames,
+            )
+        });
         Some(format!(
-            "first_block path={} seq={} latency_ms={:.2} block_frames={} frames_computed={} blocks_computed={:.2} queued_frames={}{}",
+            "first_block path={} seq={} latency_ms={:.2} block_frames={} frames_computed={} blocks_computed={:.2} queued_frames={}{}{}",
             snapshot.path,
             snapshot.seq,
             latency_ms,
@@ -321,6 +460,7 @@ impl FirstBlock {
             snapshot.blocks_computed,
             snapshot.queued_frames,
             splice,
+            history,
         ))
     }
 }

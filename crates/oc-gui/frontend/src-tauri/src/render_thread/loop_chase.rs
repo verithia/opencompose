@@ -281,7 +281,9 @@ fn performance_message(command: &ScheduledCommand) -> MidiMessage {
     }
 }
 
+mod seek_controls;
 mod sustain;
+pub(super) use seek_controls::SeekControls;
 pub(super) use sustain::SustainHistory;
 
 const EVENTS_PER_TURN: usize = 512;
@@ -483,6 +485,8 @@ impl RenderState {
             self.render_cursor = frame;
             self.dsp_cursor = frame;
             self.seek_target = None;
+            self.history_gaps.fill(true);
+            self.history_graph_gap = true;
         } else {
             self.loop_replay = Some(cursor);
         }

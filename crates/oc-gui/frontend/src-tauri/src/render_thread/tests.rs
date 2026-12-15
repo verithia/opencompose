@@ -1658,7 +1658,7 @@ fn finish_seek_with_zero_budget(state: &mut RenderState) -> u64 {
     let mut frames = 0;
     while state.seek_target.is_some() {
         if state.preroll_expired() {
-            state.abandon_preroll();
+            state.abandon_preroll().unwrap();
             continue;
         }
         frames += state.preroll_chunk();
@@ -1799,7 +1799,7 @@ fn playing_during_a_paused_seek_limits_preroll() {
     assert!(deadline <= std::time::Instant::now() + super::SEEK_PREROLL_BUDGET);
     state.preroll_deadline = Some(std::time::Instant::now());
     assert!(state.preroll_expired());
-    state.abandon_preroll();
+    state.abandon_preroll().unwrap();
     assert_eq!(state.render_cursor, 8_000);
     assert_eq!(state.dsp_cursor, 8_000);
     assert!(state.seek_target.is_none());
@@ -5541,7 +5541,7 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
         state.sounding.iter().any(|word| *word != 0),
         "the note is still held when the preroll expires"
     );
-    state.abandon_preroll();
+    state.abandon_preroll().unwrap();
     assert!(
         state.sounding.iter().all(|word| *word == 0),
         "the destination starts with every note released"

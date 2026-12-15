@@ -1044,8 +1044,24 @@ already filled the ring.
    changes. Score and performance events use the loop recovery rules for
    keys, pedal releases and device-specific resets. A later pedal, a lifted
    pedal or a pedal on an empty channel leaves the ordinary budget in force.
-   A held voice keeps the graph on interruptible exact replay, which can
-   exceed 20 ms. The first event at the destination belongs to playback.
+   A playing seek replays the source lanes and inserts of each track that
+   holds a voice under sustain. In an independent graph, the other track and
+   source jobs keep their slots, publish silence and leave their DSP state
+   idle during replay. The worker releases their voices and restores the
+   destination's indexed channel controls, including bank and program
+   selections. Notes and controllers exactly at the destination are dispatched
+   by the first audible block. A later seek that needs a previously skipped
+   history rewinds and reconstructs it.
+
+   Shared routing and master effects, sidechain or control inputs, route
+   delays, analyser input, clip lanes, deferred sources and hosted sources
+   that would require reduced state use whole-graph replay. The worker checks
+   transport commands between discarded blocks, so another seek or Stop can
+   replace the request. This exact replay can exceed 20 ms. The first-block
+   snapshot exposes the fallback reason, target, replay start and current frame,
+   number of pedal-dependent and replayed lanes, and the accumulated source-lane
+   frames. Playback can reuse its continuous DSP state on a forward seek.
+   Saved DSP checkpoints are a separate extension.
 2. **Playback requires streaming support.** A project that cannot stream is
    refused with its affected tracks named. Playback never renders a whole song
    before starting the device.
