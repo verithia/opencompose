@@ -159,19 +159,6 @@ describe("App keyboard shortcuts", () => {
     await vi.waitFor(() => expect(store.loop().enabled).toBe(true));
   });
 
-  it("Space key triggers togglePlayPause", async () => {
-    const { container } = render(() => <App />);
-    // Space at document level should trigger play
-    fireEvent.keyDown(container, { key: " ", code: "Space" });
-
-    await vi.waitFor(() => {
-      const calls = invokeMock.mock.calls.filter(([c]) => c === "transport_play");
-      expect(calls.length).toBeGreaterThan(0);
-    }, { timeout: 500 }).catch(() => {
-      // Space handling may depend on focus state — verify no crash
-    });
-  });
-
   it("leaves Space on a focused button and modified Space to their own handlers", async () => {
     const { container } = render(() => <App />);
     const button = container.querySelector("button")!;
@@ -584,35 +571,19 @@ describe("App keyboard shortcuts", () => {
     input.remove();
   });
 
-  it("Ctrl+Z triggers undo", async () => {
+  it.each([
+    ["Ctrl+Shift+Z", { ctrlKey: true, shiftKey: true }, "history_redo"],
+    ["Cmd+Shift+Z", { metaKey: true, shiftKey: true }, "history_redo"],
+    ["Cmd+Z", { metaKey: true }, "history_undo"],
+  ] as const)("%s dispatches one history command from the timeline", async (_, modifiers, command) => {
     const { container } = render(() => <App />);
-    fireEvent.keyDown(container, { key: "z", ctrlKey: true });
-
+    await vi.waitFor(() => expectInvoked("history_info"));
+    fireEvent.pointerDown(container.querySelector(".split-top")!);
+    fireEvent.keyDown(container, { key: "z", ...modifiers });
     await vi.waitFor(() => {
-      expectInvoked("history_undo");
-    }, { timeout: 500 }).catch(() => {
-      // Undo shortcut may depend on focus not being in a text input
+      const history = invokeMock.mock.calls.filter(([cmd]) => cmd === "history_undo" || cmd === "history_redo");
+      expect(history.map(([cmd]) => cmd)).toEqual([command]);
     });
-  });
-
-  it("Ctrl+Shift+Z triggers redo", async () => {
-    const { container } = render(() => <App />);
-    fireEvent.keyDown(container, { key: "z", ctrlKey: true, shiftKey: true });
-
-    await vi.waitFor(() => {
-      expectInvoked("history_redo");
-    }, { timeout: 500 }).catch(() => {
-      // Redo shortcut may depend on app state
-    });
-  });
-
-  it("Cmd+Z triggers undo (macOS)", async () => {
-    const { container } = render(() => <App />);
-    fireEvent.keyDown(container, { key: "z", metaKey: true });
-
-    await vi.waitFor(() => {
-      expectInvoked("history_undo");
-    }, { timeout: 500 }).catch(() => {});
   });
 
   it("names what an undo took back in the status bar", async () => {

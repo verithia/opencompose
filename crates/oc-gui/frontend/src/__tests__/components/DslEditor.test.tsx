@@ -20,13 +20,9 @@ beforeEach(async () => {
 });
 
 describe("DslEditor", () => {
-  it("renders without crashing", () => {
-    const { container } = render(() => <DslEditor />);
-    expect(container.querySelector(".dsl-editor-panel")).toBeTruthy();
-  });
-
   it("renders textarea and highlight pre", () => {
     const { container } = render(() => <DslEditor />);
+    expect(container.querySelector(".dsl-editor-panel")).toBeTruthy();
     expect(container.querySelector("textarea")).toBeTruthy();
     expect(container.querySelector("pre")).toBeTruthy();
   });

@@ -154,14 +154,9 @@ describe("PianoRoll", () => {
     fireEvent.mouseUp(window,{clientX:40/3,clientY:420});
     expect(getLastCallArgs('add_pattern_note')).toMatchObject({startBeat:1/3,durationBeats:1/3});
   });
-  it("renders without crashing", () => {
-    const { container } = render(() => <PianoRoll />);
-    // PianoRoll has a toolbar as first child
-    expect(container.querySelector(".pianoroll-toolbar")).toBeTruthy();
-  });
-
   it("renders piano keys", () => {
     const { container } = render(() => <PianoRoll />);
+    expect(container.querySelector(".pianoroll-toolbar")).toBeTruthy();
     const keys = container.querySelectorAll(".piano-key");
     // Should have at least some piano keys rendered (128 MIDI notes minus some)
     expect(keys.length).toBeGreaterThan(10);

@@ -206,13 +206,9 @@ describe("Toolbar", () => {
     expect(container.querySelector(".time-sig-popover")).toBeTruthy();
   });
 
-  it("renders without crashing", () => {
-    const { container } = render(() => <Toolbar />);
-    expect(container.querySelector(".daw-toolbar")).toBeTruthy();
-  });
-
   it("renders transport buttons (stop + play/pause)", () => {
     const { container } = render(() => <Toolbar />);
+    expect(container.querySelector(".daw-toolbar")).toBeTruthy();
     const transportBtns = container.querySelectorAll(".transport-btn");
     expect(transportBtns.length).toBe(6); // stop + play + loop + record + click + settings
   });
