@@ -776,6 +776,45 @@ impl UndoStack {
     }
 }
 
+/// Adjacent stable entry identities identify a committed history cursor.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub(crate) struct HistoryCursor {
+    applied: usize,
+    total: usize,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl HistoryCursor {
+    pub(crate) fn captured(undo: &UndoStack) -> Option<Self> {
+        let applied = undo.applied_level();
+        undo.journaled().then(|| Self {
+            applied,
+            total: undo.total_levels(),
+            before: applied
+                .checked_sub(1)
+                .and_then(|index| undo.id_at_level(index)),
+            after: undo.id_at_level(applied),
+        })
+    }
+
+    /// Match the journal state validated on open. A journal repaired against
+    /// different project contents has a new cursor or new entry identity.
+    pub(crate) fn matches(&self, undo: &UndoStack) -> bool {
+        undo.journal.as_ref().is_some_and(|journal| {
+            journal.head().is_some()
+                && journal.applied() == self.applied
+                && journal.len() == self.total
+                && self
+                    .applied
+                    .checked_sub(1)
+                    .and_then(|index| journal.id_at(index))
+                    == self.before
+                && journal.id_at(self.applied) == self.after
+        })
+    }
+}
+
 impl AppStateInner {
     /// Write the history's changes to disk. Skipped while a batch
     /// is open (its entries are provisional until it commits) and while a

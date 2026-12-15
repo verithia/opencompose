@@ -3,7 +3,7 @@
 use super::{
     Action, AppState, AppStateInner, Binding, Client, Error, Host, Result, SessionMeta, Value,
     json,
-    outcome::{Commit, Stage, archive_preview},
+    outcome::{Commit, DocumentEvidence, Stage, archive_preview},
     policy, receipt,
 };
 use crate::{state, tool_registry::ToolId};
@@ -450,6 +450,10 @@ impl Client<'_> {
         let changed = edit && inner.revision != revision;
         let current = Version::of(&inner);
         let destination = inner.file_path.clone().ok_or(Error::Binding)?;
+        let saved_source = changed.then(|| inner.dsl_source.clone());
+        let history = changed
+            .then(|| state::HistoryCursor::captured(&inner.undo))
+            .flatten();
         // A clip batch can return to its original text and IDs with a new
         // epoch. The desktop still needs the committed base for its next edit.
         let refresh_base = edit
@@ -483,18 +487,28 @@ impl Client<'_> {
         } else {
             result.clone()
         };
+        let journaled = if history.is_some() {
+            Stage::Pending
+        } else {
+            Stage::Skipped
+        };
+        let document = saved_source.and_then(|source| {
+            crate::project_data::content_sha256_bytes(source.as_bytes()).map(|source_sha256| {
+                DocumentEvidence {
+                    source_sha256,
+                    history,
+                }
+            })
+        });
         let mut commit = Commit {
             host: binding.host.clone(),
             destination,
+            document,
             version: current,
             acknowledged: Stage::Pending,
             audition,
             reply,
-            journaled: if changed {
-                Stage::Pending
-            } else {
-                Stage::Skipped
-            },
+            journaled,
             persisted: if changed && self.host.standalone() {
                 Stage::Pending
             } else {

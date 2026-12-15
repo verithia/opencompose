@@ -338,6 +338,42 @@ fn history_and_archive_failures_are_separate_from_file_publication() {
 }
 
 #[test]
+fn reopened_standalone_confirms_publication_and_journal_after_a_lost_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let request = json!({"action":"invoke","id":"lost-standalone-ack","calls":[edit(CLIPS,&next,rig.revision())]});
+    receipt::FAIL_ACK.set(true);
+    let reply = rig.send(request.clone());
+    assert_eq!(reply["outcome"]["journaled"]["state"], "done");
+    assert_eq!(reply["outcome"]["persisted"]["state"], "done");
+    assert_eq!(reply["outcome"]["acknowledged"]["state"], "failed");
+    let session = rig.binding.session.clone();
+    drop(rig);
+
+    let reopened = Rig::new(dir.path(), true, Some(session));
+    let revision = reopened.revision();
+    assert_eq!(reopened.source(), next);
+    let retry = reopened.send(request.clone());
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(retry["outcome"]["journaled"]["state"], "done");
+    assert_eq!(retry["outcome"]["persisted"]["state"], "done");
+    assert_eq!(retry["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(reopened.send(request), retry);
+    assert_eq!(reopened.revision(), revision);
+    assert_eq!(reopened.events.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        reopened
+            .host
+            .store
+            .view(&reopened.binding.session)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn reopened_document_does_not_replay_or_publish_an_interrupted_commit() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);
@@ -356,8 +392,8 @@ fn reopened_document_does_not_replay_or_publish_an_interrupted_commit() {
     let revision = reopened.revision();
     let retry = reopened.send(body);
     assert_eq!(retry["outcome"]["applied"]["state"], "done");
-    assert_eq!(retry["outcome"]["journaled"]["state"], "superseded");
-    assert_eq!(retry["outcome"]["retry"], "await_reopen");
+    assert_eq!(retry["outcome"]["journaled"]["state"], "unconfirmed");
+    assert_eq!(retry["outcome"]["retry"], "inspect");
     assert_eq!(reopened.source(), before);
     assert_eq!(reopened.revision(), revision);
     assert_eq!(

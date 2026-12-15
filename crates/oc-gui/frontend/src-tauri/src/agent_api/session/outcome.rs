@@ -4,7 +4,7 @@ use super::{
     execution::{Version, idle},
     json,
 };
-use crate::ai::sessions::TerminalArchive;
+use crate::{ai::sessions::TerminalArchive, state::HistoryCursor};
 use std::path::PathBuf;
 
 #[cfg(test)]
@@ -22,6 +22,7 @@ pub(super) enum Stage {
     Failed(Error),
     Skipped,
     Superseded,
+    Unconfirmed,
 }
 
 impl Stage {
@@ -32,7 +33,7 @@ impl Stage {
 
     fn error(self) -> Option<Error> {
         match self {
-            Self::Pending => Some(Error::Indeterminate),
+            Self::Pending | Self::Unconfirmed => Some(Error::Indeterminate),
             Self::Failed(error) => Some(error),
             Self::Superseded => Some(Error::Stale),
             _ => None,
@@ -41,9 +42,18 @@ impl Stage {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub(super) struct DocumentEvidence {
+    /// Hash the authored source that the in-place writer publishes verbatim.
+    pub source_sha256: String,
+    pub history: Option<HistoryCursor>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub(super) struct Commit {
     pub host: String,
     pub destination: PathBuf,
+    #[serde(default)]
+    pub document: Option<DocumentEvidence>,
     pub version: Version,
     pub acknowledged: Stage,
     pub audition: bool,
@@ -58,7 +68,6 @@ pub(super) struct Commit {
 enum Retry {
     None,
     Resume,
-    AwaitReopen,
     Inspect,
 }
 
@@ -73,11 +82,11 @@ impl Commit {
         let stages = [self.journaled, self.persisted, self.archived, acknowledged];
         let code = stages.into_iter().find_map(Stage::error);
         let retry = if (!recorded && acknowledged != Stage::Done)
+            || stages.contains(&Stage::Unconfirmed)
+            || stages.contains(&Stage::Superseded)
             || self.archived == Stage::Failed(Error::ResultExpired)
         {
             Retry::Inspect
-        } else if stages.contains(&Stage::Superseded) {
-            Retry::AwaitReopen
         } else if self.unfinished() || acknowledged != Stage::Done {
             Retry::Resume
         } else {
@@ -143,8 +152,38 @@ pub(super) fn archive_preview(result: &Value) -> Value {
 impl Client<'_> {
     pub(super) fn settle_document(&self, binding: &Binding, commit: &mut Commit) {
         let mut inner = self.state.lock_inner();
-        let same = commit.host == binding.host
-            && inner.file_path.as_ref() == Some(&commit.destination)
+        if commit.host != binding.host {
+            let history = commit
+                .document
+                .as_ref()
+                .and_then(|document| document.history.as_ref())
+                .is_some_and(|history| history.matches(&inner.undo));
+            let same_path = inner.file_path.as_ref() == Some(&commit.destination);
+            drop(inner);
+            let bytes = same_path
+                && commit.document.as_ref().is_some_and(|document| {
+                    crate::project_data::content_sha256(&binding.project).as_deref()
+                        == Some(&document.source_sha256)
+                });
+            // A reopened host can verify visible bytes and the cursor it
+            // loaded alongside them. It never writes on behalf of the old edit.
+            if commit.journaled.unfinished() {
+                commit.journaled = if bytes && history {
+                    Stage::Done
+                } else {
+                    Stage::Unconfirmed
+                };
+            }
+            if commit.persisted.unfinished() {
+                commit.persisted = if bytes {
+                    Stage::Done
+                } else {
+                    Stage::Unconfirmed
+                };
+            }
+            return;
+        }
+        let same = inner.file_path.as_ref() == Some(&commit.destination)
             && Version::of(&inner) == commit.version
             && Binding::installed(&self.host.id, &inner)
                 .is_ok_and(|live| live.host == binding.host);

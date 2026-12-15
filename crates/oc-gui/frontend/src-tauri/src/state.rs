@@ -45,7 +45,7 @@ mod automation_history;
 pub(crate) mod clip_document;
 mod history_journal;
 mod undo_gestures;
-pub(crate) use history_journal::JournalHome;
+pub(crate) use history_journal::{HistoryCursor, JournalHome};
 pub use history_journal::{HistoryError, HistoryFailure, HistoryInfo, HistoryPage};
 use undo_gestures::GestureOwnership;
 pub use undo_gestures::{

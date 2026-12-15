@@ -155,9 +155,12 @@ with `retry: "resume"` retries pending completion stages. An interrupted
 request that had only reserved its ID can run on retry. If execution
 started and the server could not save its commit record, the reply is
 `indeterminate` or reports `retry: "inspect"`. Inspect the document before
-choosing another edit. If the live document no longer matches a pending
-commit, `retry: "await_reopen"` reports the earlier commit and refuses to
-write its contents to the replacement document.
+choosing another edit. After reopening, the server verifies the expected
+bytes at the original path and the journal cursor it loaded with them.
+Completion it cannot verify is reported as `unconfirmed`. If another edit
+superseded the pending commit, its remaining work is reported as
+`superseded`. Both outcomes use `retry: "inspect"` and leave the live
+document unchanged.
 
 Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
@@ -250,6 +253,9 @@ within 128 MiB, reserving space for a 12 MiB result. A separate 64 MiB
 cache holds read-only results over 8 KiB. If a read returns `result_expired`,
 use a new ID to inspect the current document. Eviction keeps the original
 ID reserved. A full receipt store requires a new conversation. Receipts
+use synced atomic replacements, including directory sync on Unix and
+write-through replacement on Windows. These depend on the underlying
+filesystem honoring the operating system's flush requests. Receipts
 preserve the original host and revision and require current access.
 
 - Run `session progress ID` from another shell with the same binding.
