@@ -110,7 +110,7 @@ it("shows and submits linked ownership after a named clip loses its other placem
   localScope();
   const doc = fixture(11);
   doc.authored.project.tracks[0].placements.pop();
-  store.applyPreviewSnapshot(doc);
+  expect(await store.scopedEdit(store.documentRevision(), async () => doc)).toBe(true);
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
   expect(screen.getByText("Shared clip · 1 placement")).toBeVisible();
   fireEvent.click(add());
@@ -342,7 +342,7 @@ it("cancels to the original search and invalidates stale drafts on scope or docu
 it("withholds existing buses for control links while retaining a new bus and Master", () => {
   const snap = fixture(11);
   Object.assign(snap.authored.project, { controls: { links: [{ name: "Duck" }] } });
-  store.applyPreviewSnapshot(snap);
+  store.applyExternalSnapshot(snap, true);
   fireEvent.click(button(/^out2/));
   fireEvent.click(add());
   expect(screen.getByRole("dialog")).toHaveTextContent(/control links/);
@@ -362,7 +362,7 @@ it("traces a bus key through an unplaced definition before offering destinations
   project.buses[0].mix = route({ Sidechain: { ...keyReturn.Sidechain, owner: {
     Clip: { clip: "Dormant", instrument: "Relay", output: { Output: 1 } },
   } } });
-  store.applyPreviewSnapshot(snap);
+  store.applyExternalSnapshot(snap, true);
   fireEvent.click(add());
   expect(screen.queryByRole("option", { name: /^Bus · Room/ })).toBeNull();
   expect(screen.getByRole("option", { name: /^Bus · Return/ })).toBeVisible();
@@ -371,7 +371,7 @@ it("traces a bus key through an unplaced definition before offering destinations
 it("distinguishes Master from a same-name bus and prioritizes target matches over paths", async () => {
   const snap = fixture(11);
   snap.authored.project.buses.push({ id: 42, name: "Master", effects: [] });
-  store.applyPreviewSnapshot(snap);
+  store.applyExternalSnapshot(snap, true);
   fireEvent.click(button(/^out2/));
   fireEvent.click(add());
   expect(screen.getByRole("option", { name: /^Master ·/ })).toBeVisible();
@@ -427,7 +427,7 @@ it("does not offer a placement-specific key as a replacement when creating a bus
     { destination: keyReturn, scope: { kind: "placement", name: "Verse" }, name: "Pump" },
     { destination: "Master" },
   ] } });
-  store.applyPreviewSnapshot(snap);
+  store.applyExternalSnapshot(snap, true);
   expect(button(/^Connection target · Pump .* Verse/)).toBeDisabled();
   fireEvent.click(add());
   newBus();
@@ -465,7 +465,7 @@ it.each([true, false])("distinguishes literal Bus Master and Master in either de
   Object.assign(snap.authored.project.clips[0].content.Instrument.instruments[0].main_mix, { routes: {
     Explicit: [{ destination: "Master" }, { destination: { Bus: "Master" } }, { destination: { Bus: "Bus Master" } }],
   } });
-  store.applyPreviewSnapshot(snap);
+  store.applyExternalSnapshot(snap, true);
   for (const label of ["Master", "Bus · Master", "Bus · Bus Master"]) {
     expect(screen.getByRole("button", { name: "Connection target · " + label })).toBeVisible();
     expect(screen.getByRole("button", { name: "Remove send to " + label })).toBeEnabled();

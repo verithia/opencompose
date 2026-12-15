@@ -6,7 +6,8 @@ import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
-import { invokeMock, makeSnapshot } from "../setup";
+import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { invokeMock, listenMock, makeSavedFile, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
 const pitch = (note: string) => ({ note, accidental: "Natural", octave: 4 });
@@ -74,6 +75,11 @@ afterEach(() => {
   i18n.setLocale("en");
 });
 
+// A typed local operation carries the editor's placement IDs forward.
+async function applyClipEdit(snapshot: ReturnType<typeof fixture>) {
+  expect(await store.scopedEdit(store.documentRevision(), async () => snapshot)).toBe(true);
+}
+
 const button = (name: RegExp) => screen.getByRole("button", { name });
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
@@ -109,12 +115,12 @@ it("uses real kit lanes and keeps the chosen named port across refresh, remount 
   const next = fixture(2);
   next.authored.project.clips[0].content.Instrument.instruments.reverse();
   next.authored.project.clips[0].content.Instrument.outputs.reverse();
-  store.applyPreviewSnapshot(next);
+  await applyClipEdit(next);
   expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
   first.unmount();
   render(() => <ClipEditor />);
   expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
-  store.applyPreviewSnapshot(fixture(3, true));
+  await applyClipEdit(fixture(3, true));
   expect(screen.getByRole("group", { name: "Drum roll" })).toBeVisible();
   expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
   await store.initProject();
@@ -142,14 +148,14 @@ it("navigates definitions and individual occurrences without an edit, and retain
   expect(store.documentRevision()).toBe(1);
 });
 
-it("advances fixed steps over controllers and retains the cropped head in clip-local time", () => {
+it("advances fixed steps over controllers and retains the cropped head in clip-local time", async () => {
   const snap = fixture(2);
   const project = snap.authored.project;
   const music = project.clips[0].content.Instrument;
   Object.assign(music, { step: { Fixed: half } });
   Object.assign(music.instruments[0].events[1], { kind: { Controller: {} }, position: at(2) });
   Object.assign(project.tracks[0].placements[0], { offset: { Quarters: { num: 2, den: 1 } } });
-  store.applyPreviewSnapshot(snap);
+  await applyClipEdit(snap);
   render(() => <ClipEditor />);
   expect(button(/^C4 · Clip position 0q/)).toBeVisible();
   expect(button(/^D4 · Clip position 4.5q/)).toBeVisible();
@@ -166,11 +172,11 @@ it("updates navigation labels in every locale without changing selections", () =
   }
 });
 
-it("shows the selected shared occurrence on first open and separates identical overlapping uses", () => {
+it("shows the selected shared occurrence on first open and separates identical overlapping uses", async () => {
   const snap = fixture(2);
   const placements = snap.authored.project.tracks[0].placements;
   Object.assign(placements[1], placements[0], { id: 4 });
-  store.applyPreviewSnapshot(snap);
+  await applyClipEdit(snap);
   store.setSelectedPlacementId(4);
   render(() => <ClipEditor />);
   expect(screen.getByLabelText("Placement")).toHaveValue("4");
@@ -178,10 +184,10 @@ it("shows the selected shared occurrence on first open and separates identical o
   expect(new Set(labels).size).toBe(2);
 });
 
-it("keeps a single port label read-only while allowing routing and drops recycled picks after a source reparse", () => {
+it("keeps a single port label read-only while allowing routing and drops recycled picks after a source reparse", async () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.outputs.splice(0, 1);
-  store.applyPreviewSnapshot(snap);
+  await applyClipEdit(snap);
   render(() => <ClipEditor />);
   const output = screen.getByRole("region", { name: "Audio output" });
   expect(output).toHaveTextContent("Main · -3 dB");
@@ -448,7 +454,7 @@ it("keeps triplet grid timing exact and keyboard edits local to the intended fie
   ]);
 });
 
-it("cancels inserts and unsent fields when the edit target, scope, draft or revision changes", () => {
+it("cancels inserts and unsent fields when the edit target, scope, draft or revision changes", async () => {
   render(() => <ClipEditor />);
   enter("Velocity", "99");
   localScope();
@@ -458,7 +464,7 @@ it("cancels inserts and unsent fields when the edit target, scope, draft or revi
   fireEvent.keyDown(screen.getByLabelText("MIDI pitch"), { key: "Escape" });
   expect(screen.getByLabelText("MIDI pitch")).toHaveValue(60);
   enter("Gate", "1/3q");
-  store.applyPreviewSnapshot(fixture(2));
+  await applyClipEdit(fixture(2));
   expect(screen.getByLabelText("Gate")).toHaveValue("1/2q");
   fireEvent.click(button(/^Insert note$/));
   fireEvent.click(button(/^Groove/));
@@ -559,7 +565,7 @@ it("discards stale drags and resizes the gate without changing onset or pitch", 
   const release = { pointerId: 1, clientX: 96, clientY: 10 };
   fireEvent.pointerDown(key, down);
   fireEvent.pointerMove(window, release);
-  store.applyPreviewSnapshot(fixture(2));
+  await applyClipEdit(fixture(2));
   fireEvent.pointerUp(window, release);
   expect(edits()).toEqual([]);
   const current = drumsBoard();
@@ -574,7 +580,7 @@ it("inserts mapped kit notes as pitches and keeps pad names on the grid", async 
   const snap = fixture(2);
   const drums = snap.authored.project.clips[0].content.Instrument.instruments[1];
   Object.assign(drums.events[0], { kind: { Notes: { pitches: [pitch("D")], performance } } });
-  store.applyPreviewSnapshot(snap);
+  await applyClipEdit(snap);
   render(() => <ClipEditor />);
   const { grid } = drumsBoard();
   fireEvent.dblClick(grid, { clientX: 100, clientY: 30 });
@@ -627,11 +633,11 @@ function hiddenRoll() {
   return { columns, resize, show, container };
 }
 
-it("reveals the latest instrument's note when its hidden column opens, then respects manual scroll", () => {
+it("reveals the latest instrument's note when its hidden column opens, then respects manual scroll", async () => {
   try {
     const snap = fixture(2);
     Object.assign(snap.authored.project.clips[0].content.Instrument.instruments[0].events[0], { position: at(6) });
-    store.applyPreviewSnapshot(snap);
+    await applyClipEdit(snap);
     const { columns, resize, show } = hiddenRoll();
     fireEvent.click(columns[1]);
     fireEvent.click(button(/^Groove/));
@@ -650,10 +656,10 @@ it("reveals the latest instrument's note when its hidden column opens, then resp
   }
 });
 
-it("starts an empty piano roll on the default insertion lane", () => {
+it("starts an empty piano roll on the default insertion lane", async () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.instruments[0].events = [];
-  store.applyPreviewSnapshot(snap);
+  await applyClipEdit(snap);
   try {
     const { show, container } = hiddenRoll();
     expect(container.querySelector(".ce-key")).toBeNull();
@@ -794,6 +800,288 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
   }
 });
 
+const base = { document_start: 3, revision: 10, content_epoch: 20, save_epoch: 5 };
+function song(revision: number, bar: number, content_epoch = revision * 2, save_epoch = 5) {
+  const snap = fixture(revision);
+  snap.authored.project.tracks[0].placements[1].pass = { start: at(bar), end: at(bar + 1) };
+  return { ...snap, file_path: "/music/session.ocp", content_epoch, save_epoch,
+    dsl_source: "repeat starts at " + bar };
+}
+
+it("keeps the selected part and named port on an attached move, then rejects a replaced output", async () => {
+  invokeMock.mockResolvedValueOnce(song(10, 3));
+  await store.initProject();
+  render(() => <ClipEditor />);
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Hats/));
+  expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 4, clip: 2, part: 11, output: "port:Hats" });
+  expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("group", { name: "Drum roll" })).toBeVisible();
+
+  const next = song(12, 5);
+  next.authored.project.clips[0].content.Instrument.outputs[2].id = 99;
+  expect(store.applyExternalSnapshot(next, false, { ...base, revision: 11, content_epoch: 22 })).toBe(true);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.selectedClipPart()).toBeUndefined();
+});
+
+it("keeps the second placement displayed after an inverse, a no-op and repeated terminal changes", async () => {
+  invokeMock.mockResolvedValueOnce(song(10, 2));
+  await store.initProject();
+  render(() => <ClipEditor />);
+  const placement = screen.getByLabelText("Placement");
+  fireEvent.change(placement, { target: { value: "4" } });
+  fireEvent.click(button(/^Groove/));
+  const check = (bar: number) => {
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
+    expect(placement).toHaveValue("4");
+    expect(placement).toHaveDisplayValue(`2 · Phrases · Repeat · ${bar}:1:0`);
+  };
+  const inverse = song(10, 2, 22);
+  expect(store.applyExternalSnapshot(inverse)).toBe(true);
+  expect(store.applyExternalSnapshot(inverse)).toBe(false);
+  check(2);
+  const mute = song(11, 2, 24);
+  mute.dsl_source += " muted";
+  Object.assign(mute.authored.project.tracks[0].placements[1], { muted: true });
+  expect(store.applyExternalSnapshot(mute, false, { ...base, content_epoch: 22 })).toBe(true);
+  check(2);
+  expect(store.applyExternalSnapshot(song(12, 2, 26), false, { ...base, revision: 11, content_epoch: 24 })).toBe(true);
+  check(2);
+  expect(store.applyExternalSnapshot(song(13, 3, 28), false, { ...base, revision: 12, content_epoch: 26 })).toBe(true);
+  check(3);
+  store.setSelectedPlacementId(3);
+  expect(placement).toHaveValue("3");
+  store.setSelectedPlacementId(4);
+  check(3);
+});
+
+it.each(["mute", "move batch"])("keeps an attached %s through adjacent Undo and Redo", async action => {
+  const muted = action === "mute";
+  // Each changed operation and the final publication advance the content epoch.
+  const epoch = muted ? 22 : 23;
+  const changed = (revision: number, content: number, save = 5) => {
+    const snap = song(revision, muted ? 3 : 4, content, save);
+    if (muted) {
+      Object.assign(snap.authored.project.tracks[0].placements[1], { muted: true });
+      snap.dsl_source += " muted";
+    }
+    return snap;
+  };
+  const before = song(10, 3);
+  invokeMock.mockResolvedValueOnce(before);
+  await store.initProject();
+  render(() => <ClipEditor />);
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Hats/));
+  const check = (revision: number, applied: boolean) => {
+    expect(store.documentRevision()).toBe(revision);
+    expect(store.authoredRows()[0].placements[1]).toMatchObject({
+      start: !muted && applied ? 12 : 8, muted: muted && applied,
+    });
+    expect(screen.getByLabelText("Placement")).toHaveValue("4");
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(store.selectedClipPart()).toMatchObject({ placement: 4, clip: 2, part: 11, output: "port:Hats" });
+    expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("group", { name: "Drum roll" })).toBeVisible();
+  };
+  listenMock.mockClear();
+  const stop = mountExternalProjectChanges(Promise.resolve());
+  try {
+    await Promise.resolve();
+    const listener = (name: string) => listenMock.mock.calls.find(([event]) => event === name)![1];
+    listener("terminal_attachment")({ payload: true });
+    listener("agent_project_changed")({ payload: {
+      snapshot: { ...changed(11, epoch), dirty: true }, replaces_document: false, terminal_placement_base: base,
+    } });
+  } finally {
+    stop();
+  }
+  check(11, true);
+  expect(store.dirty()).toBe(true);
+  let saveEpoch = 5;
+  if (!muted) {
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(before.file_path), revision: 11, save_epoch: ++saveEpoch });
+    expect(await store.saveFile()).toBe(true);
+    check(11, true);
+    expect(store.dirty()).toBe(false);
+  }
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(12, 3, epoch + 1, saveEpoch) });
+  await store.undo();
+  check(12, false);
+  if (!muted) {
+    invokeMock.mockResolvedValueOnce({ ...makeSavedFile(before.file_path), revision: 12, save_epoch: ++saveEpoch });
+    expect(await store.saveFile()).toBe(true);
+  }
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: changed(13, epoch + 2, saveEpoch) });
+  await store.redo();
+  check(13, true);
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(14, 3, epoch + 3, saveEpoch) });
+  await store.undo();
+  check(14, false);
+  // Even a batch consumes only one entry. The preceding rewrite reused IDs.
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(15, 2, epoch + 4, saveEpoch) });
+  await store.undo();
+  expect(store.documentRevision()).toBe(15);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.selectedClipPart()).toBeUndefined();
+});
+
+it.each(["local no-op", "committed inverse"])("keeps exactly one proven terminal step after a %s", async kind => {
+  invokeMock.mockResolvedValueOnce(song(10, 3));
+  await store.initProject();
+  store.setSelectedPlacementId(4);
+  const pick = { placement: 4, clip: 2, part: 11, name: "Groove", output: "port:Hats" };
+  store.setSelectedClipPart(pick);
+  expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+  const content = kind === "local no-op" ? 22 : 24;
+  const refresh = song(11, 4, content);
+  if (kind === "local no-op") expect(await store.scopedEdit(11, async () => refresh)).toBe(true);
+  else expect(store.applyExternalSnapshot(refresh)).toBe(true);
+  expect(store.selectedClipPart()).toEqual(pick);
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(12, 3, content + 1) });
+  await store.undo();
+  expect(store.documentRevision()).toBe(12);
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.selectedClipPart()).toEqual(pick);
+  // The refresh does not authorize a step before the attached edit.
+  invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: song(13, 2, content + 2) });
+  await store.undo();
+  expect(store.documentRevision()).toBe(13);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.selectedClipPart()).toBeUndefined();
+});
+
+it.each(["save as", "missed save", "unmarked rewrite"])(
+  "does not carry an attached history proof across %s", async boundary => {
+    const before = song(10, 3);
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+    const rewrite = boundary === "unmarked rewrite";
+    if (rewrite) expect(store.applyExternalSnapshot(song(12, 5, 23), false)).toBe(true);
+    const revision = rewrite ? 12 : 11;
+    const path = boundary === "save as" ? "/music/other.ocp" : undefined;
+    const saved = { ...makeSavedFile(path ?? before.file_path), revision, save_epoch: boundary === "missed save" ? 7 : 6 };
+    invokeMock.mockResolvedValueOnce(saved);
+    expect(await store.saveFile(path)).toBe(true);
+    store.setSelectedPlacementId(4);
+    store.setSelectedClipPart({ placement: 4, clip: 2, part: 11, name: "Groove", output: "port:Hats" });
+    const snapshot = song(revision + 1, rewrite ? 4 : 3, rewrite ? 24 : 23, saved.save_epoch);
+    snapshot.file_path = saved.path;
+    invokeMock.mockResolvedValueOnce({ status: "applied", snapshot });
+    await store.undo();
+    expect(store.documentRevision()).toBe(revision + 1);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.selectedClipPart()).toBeUndefined();
+  },
+);
+
+it.each(["isolated", "part", "preset", "selector", "port", "gap", "jump"])(
+  "clears a pick when Undo cannot establish identity (%s)", async reason => {
+    invokeMock.mockResolvedValueOnce(song(10, 3));
+    await store.initProject();
+    expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+    store.setSelectedPlacementId(3);
+    store.setSelectedClipPart({ placement: 3, clip: 2, part: 11, name: "Groove", output: "port:Hats" });
+    const restored = song(12, 3, 23);
+    if (reason === "isolated") restored.authored = fixture(12, true).authored;
+    if (reason === "gap") restored.content_epoch++;
+    const score = restored.authored.project.clips[0].content.Instrument;
+    if (reason === "part") score.instruments[1].id++;
+    if (reason === "preset") score.instruments[1].preset = "Other";
+    if (reason === "selector") score.outputs[2].selector.Port = "Other";
+    if (reason === "port") score.outputs[2].id++;
+    if (reason === "jump") {
+      invokeMock.mockResolvedValueOnce({ entries: [], applied: 1, total: 1, journaled: false });
+      await store.refreshHistory();
+    }
+    invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: restored });
+    if (reason === "jump") await store.restoreUndoLevel(0);
+    else await store.undo();
+    expect(store.documentRevision()).toBe(12);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.selectedClipPart()).toBeUndefined();
+  },
+);
+
+it("uses the live pick when a different placement is selected during Undo", async () => {
+  invokeMock.mockResolvedValueOnce(song(10, 3));
+  await store.initProject();
+  expect(store.applyExternalSnapshot(song(11, 4), false, base)).toBe(true);
+  let release!: () => void;
+  invokeMock.mockReturnValueOnce(new Promise(resolve => {
+    release = () => resolve({ status: "applied", snapshot: song(12, 3, 23) });
+  }));
+  const pending = store.undo();
+  store.setSelectedPlacementId(4);
+  const pick = { placement: 4, clip: 2, part: 10, name: "Upper", output: "out1" };
+  store.setSelectedClipPart(pick);
+  release();
+  await pending;
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.selectedClipPart()).toEqual(pick);
+});
+
+it.each(["jump", "missed publication", "single publication"])(
+  "clears a reused occurrence ID when identical text hides a new identity map (%s)", async path => {
+    invokeMock.mockResolvedValueOnce(song(10, 3));
+    await store.initProject();
+    render(() => <ClipEditor />);
+    fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+    fireEvent.click(button(/^Groove/));
+    fireEvent.click(button(/^Hats/));
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
+
+    // A reparse can allocate an earlier event before either placement.
+    // ID 4 now names the first occurrence of the very same definition.
+    const revision = path === "missed publication" ? 12 : 11;
+    const next = song(revision, 3);
+    const occurrences = next.authored.project.tracks[0].placements;
+    occurrences[0].id = 4;
+    occurrences[1].id = 5;
+    expect(next.dsl_source).toBe(store.dslSource());
+    if (path === "jump") {
+      invokeMock.mockResolvedValueOnce({ entries: [], applied: 2, total: 2, journaled: false });
+      await store.refreshHistory();
+      invokeMock.mockResolvedValueOnce({ status: "applied", snapshot: next });
+      await store.restoreUndoLevel(0);
+    } else {
+      expect(store.applyExternalSnapshot(next)).toBe(true);
+    }
+    expect(store.documentRevision()).toBe(revision);
+    expect(store.authoredRows()[0].placements[0].id).toBe(4);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.selectedClipPart()).toBeUndefined();
+    expect(screen.queryByRole("group", { name: "Drum roll" })).toBeNull();
+  },
+);
+
+it("keeps the pick through a same-revision save, inverse and a trusted local edit", async () => {
+  const current = song(10, 3);
+  invokeMock.mockResolvedValueOnce(current);
+  await store.initProject();
+  store.setSelectedPlacementId(4);
+  const pick = { placement: 4, clip: 2, part: 11, name: "Groove", output: "port:Hats" };
+  store.setSelectedClipPart(pick);
+  const check = () => {
+    expect(store.selectedPlacementId()).toBe(4);
+    expect(store.selectedClipPart()).toEqual(pick);
+  };
+  expect(store.applyExternalSnapshot({ ...current, save_epoch: 6 })).toBe(true);
+  check();
+  expect(store.applyExternalSnapshot({ ...current, save_epoch: 6, content_epoch: 24 })).toBe(true);
+  check();
+  expect(await store.scopedEdit(10, async () => song(11, 4, 25, 6))).toBe(true);
+  check();
+});
+
 function isolatedOutput() {
   const doc = fixture(2);
   const content = fixture(2, true).authored.project.tracks[0].placements[0].content;
@@ -824,10 +1112,10 @@ it("tracks the latest part and note selected while another instrument's send is 
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
-it("does not guess a member by ordinal after an unrelated replacement with matching local names", () => {
+it("does not guess a member by ordinal after an unrelated replacement with matching local names", async () => {
   render(() => <ClipEditor />);
   fireEvent.click(button(/^E4 ·/));
-  store.applyPreviewSnapshot(isolatedOutput());
+  await applyClipEdit(isolatedOutput());
   expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
   expect(button(/^E4 ·/)).toHaveAttribute("aria-pressed", "false");
   expect(edits()).toHaveLength(0);
@@ -911,11 +1199,11 @@ it("retains a refused note edit and releases routing only on correction", async 
   expect(screen.queryByRole("status")).toBeNull();
 });
 
-it("protects an incomplete optional velocity even when the input still reports an empty value", () => {
+it("protects an incomplete optional velocity even when the input still reports an empty value", async () => {
   const doc = fixture(2);
   const event = doc.authored.project.clips[0].content.Instrument.instruments[0].events[0];
   Object.assign(event.kind, { Notes: { pitches: [pitch("C")], performance: { duration: half } } });
-  store.applyPreviewSnapshot(doc);
+  await applyClipEdit(doc);
   render(() => <ClipEditor />);
   const velocity = screen.getByLabelText<HTMLInputElement>("Velocity");
   expect(velocity.value).toBe("");

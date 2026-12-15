@@ -356,6 +356,12 @@ fn desktop_binding_preserves_unsaved_music_and_refuses_unapproved_or_stale_work(
     assert!(!rig.host.stopping());
 }
 
+fn desktop_placement_base(rig: &Rig) -> Value {
+    let inner = rig.state().lock_inner();
+    json!({"document_start":inner.document_start,"revision":inner.revision,
+        "content_epoch":inner.content_epoch,"save_epoch":inner.save_epoch})
+}
+
 fn placement_move(rig: &Rig, start: &str) -> Value {
     let inner = rig.state().lock_inner();
     let track = &inner.authored.as_ref().unwrap().project.tracks[0];
@@ -506,19 +512,72 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
 }
 
 #[test]
+fn desktop_selection_proof_only_covers_committed_placement_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let publish = |id: &str, calls: Value| {
+        let request = json!({"action":"invoke","binding":rig.binding,"id":id,"calls":calls});
+        let events = std::cell::RefCell::new(Vec::new());
+        let reply = rig
+            .client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| true,
+                &|event| {
+                    events.borrow_mut().push(event);
+                    true
+                },
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["changed"], true);
+        assert!(reply.get("terminal_placement_base").is_none());
+        let mut events = events.into_inner();
+        assert_eq!(events.len(), 1);
+        events.pop().unwrap()
+    };
+    let before = desktop_placement_base(&rig);
+    let moves = publish(
+        "moves",
+        json!([placement_move(&rig, "2:1"), placement_move(&rig, "3:1")]),
+    );
+    assert_eq!(moves["terminal_placement_base"], before);
+    let before = desktop_placement_base(&rig);
+    let moved = publish("move", json!([placement_move(&rig, "4:1")]));
+    assert_eq!(moved["terminal_placement_base"], before);
+    assert_eq!(moved["snapshot"]["revision"], rig.revision());
+    assert_eq!(rig.revision(), before["revision"].as_u64().unwrap() + 1);
+    let before = desktop_placement_base(&rig);
+    let muted = publish("mute", json!([placement_toggle(&rig, "mute")]));
+    assert_eq!(muted["terminal_placement_base"], before);
+    let undo = publish(
+        "undo",
+        json!([{"tool":"undo","args":{"expected_revision":rig.revision()}}]),
+    );
+    assert!(undo.get("terminal_placement_base").is_none());
+    // Even when the first operation is a typed no-op, a later source
+    // reparse may assign the old placement ID to a different clip.
+    let source = rig.source();
+    let next = source.replace("First pass", "Rewritten");
+    let mixed = publish(
+        "mixed",
+        json!([
+            placement_move(&rig, "4:1"),
+            edit(&source, &next, rig.revision())
+        ]),
+    );
+    assert!(mixed.get("terminal_placement_base").is_none());
+}
+
+#[test]
 fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);
     rig.as_desktop();
-    let edit_base = || {
-        let inner = rig.state().lock_inner();
-        json!({"document_start":inner.document_start,"revision":inner.revision,
-            "content_epoch":inner.content_epoch,"save_epoch":inner.save_epoch})
-    };
     let seed =
         rig.send(json!({"action":"invoke","id":"seed","calls":[placement_move(&rig,"2:1")]}));
     assert_eq!(seed["changed"], true, "{seed}");
-    let before = edit_base();
+    let before = desktop_placement_base(&rig);
     let source = rig.source();
     let away = placement_move(&rig, "4:1");
     let back = placement_move(&rig, "2:1");
@@ -546,12 +605,13 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
     let events = events.into_inner();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["replaces_document"], false);
+    assert!(events[0].get("terminal_placement_base").is_none());
     let snap = &events[0]["snapshot"];
     assert_eq!(snap["dsl_source"], source);
     assert!(snap["transaction_id"].is_null());
     let current = json!({"document_start":snap["document_start"], "revision":snap["revision"],
         "content_epoch":snap["content_epoch"], "save_epoch":snap["save_epoch"]});
-    assert_eq!(current, edit_base());
+    assert_eq!(current, desktop_placement_base(&rig));
 
     // Neither a replay nor a genuine no-op needs a second refresh.
     assert_eq!(rig.send(request), reply);

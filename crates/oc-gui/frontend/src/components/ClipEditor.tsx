@@ -145,8 +145,13 @@ export function ClipEditor() {
         <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
           : t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length })}</span>
         <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
-          <select aria-label={t("dsl.placement")} value={p().id} onChange={e => show(Number(e.currentTarget.value))}>
-            <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
+          <select aria-label={t("dsl.placement")} onChange={e => show(Number(e.currentTarget.value))}>
+            {/* A snapshot can replace every option without changing the selected ID. */}
+            <For each={uses()}>{(use, index) =>
+              <option value={use.item.id} selected={store.selectedPlacementId() === use.item.id}>
+                {index() + 1} · {useLabel(use)}
+              </option>
+            }</For>
           </select>
         </Show>
         <Show when={uses().length > 1 && selected()}>

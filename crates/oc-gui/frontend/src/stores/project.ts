@@ -22,6 +22,7 @@ import { createNotesActions } from "./notesActions";
 import { createPlaybackStore } from "./playbackStore";
 import { createTransportRanges } from "./transportRanges";
 import { createUndoStore } from "./undoStore";
+import { advanceClipHistory, sameClipPick, type ClipHistory, type ClipPartPick, type ClipStep } from "./clipHistory";
 
 export { onTransportSnapshot, type AbCandidateInput, type AuditionKind, type TakeSoloState } from "./playbackStore";
 
@@ -111,7 +112,7 @@ const {
   redo,
   restoreUndoLevel,
   clearUndoHistory,
-} = createUndoStore(applySnapshot, setError,
+} = createUndoStore((snap, step) => applySnapshot(snap, undefined, step), setError,
   () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
   () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null);
 
@@ -209,9 +210,8 @@ let trackPresetSeq = 0;
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
 // A dock change can unmount the editor. Keep only the local identities,
 // never a reference to its old document or to a rendered track.
-const [selectedClipPart, setSelectedClipPart] = createSignal<{
-  clip: number; placement: number; part: number; name: string; output?: string;
-}>();
+const [selectedClipPart, setSelectedClipPart] = createSignal<ClipPartPick>();
+let clipHistory: ClipHistory | undefined;
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
 const selectedPresetName = () => {
@@ -307,7 +307,7 @@ function beginDocumentLoad(loadEpoch: number, discard: DslDraft | null = null): 
 const pendingSaveReplies: Array<() => void> = [];
 // Only the newest edit can own the surviving document after a failed load.
 // Keep its origin with that snapshot so a newer rewrite cannot inherit it.
-type SnapshotOrigin = "placementEdit" | "clipClock";
+type SnapshotOrigin = "placementEdit" | "clipClock" | ClipStep;
 let editDuringLoad: { snapshot: ProjectSnapshot; origin?: SnapshotOrigin } | null = null;
 // An external Save As can follow native installation before the Open reply.
 // Only that installation may claim the newer path and any subsequent edits.
@@ -432,6 +432,22 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   }
   if (!replacing && ((snap.save_epoch !== undefined && snap.save_epoch < appliedSaveEpoch) ||
       (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart))) return false;
+  const singleStep = origin === "undid" || origin === "redid";
+  if (!replacing && singleStep && authored() && snap.save_epoch === appliedSaveEpoch &&
+      snap.file_path !== filePath()) return false;
+  const checkPick = singleStep || typeof origin === "object";
+  const content = appliedContentEpoch();
+  // An unchanged local command adds no entry and cannot extend a proof.
+  const localNoop = (origin === "placementEdit" || origin === "clipClock") && !replacing && snap.authored &&
+    snap.transaction_id == null && snap.revision === appliedRevision && snap.document_start === documentStart &&
+    snap.save_epoch === appliedSaveEpoch && snap.content_epoch === content &&
+    snap.file_path === filePath() && snap.dsl_source === dslSource();
+  if (!replacing && checkPick && authored() && !dslDraft() && !applyingDraft &&
+      documentStart !== undefined && content !== undefined && snap.file_path === filePath() && snap.dsl_source !== dslSource()) {
+    clipHistory = advanceClipHistory(clipHistory, origin, { document_start: documentStart, revision: appliedRevision,
+      content_epoch: content, save_epoch: appliedSaveEpoch }, snap);
+  } else if (!localNoop) clipHistory = undefined;
+  const priorRows = checkPick && clipHistory ? authoredRows() : undefined;
   if (replacing) documentStart = snap.document_start;
   else if ((snap.save_epoch ?? 0) > appliedSaveEpoch && snap.file_path !== filePath()) {
     rekeyStoredLoop(filePath(), snap.file_path);
@@ -468,12 +484,25 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     // A source reparse can assign a deleted placement's ID to another use.
     // A typed placement edit preserves identities even when it rewrites the source.
     const placement = selectedPlacementId();
+    const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
+    setAuthored(snap.authored);
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-    if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+    if (replacing || !hadPlacements) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
-    } else if (origin !== "placementEdit" && origin !== "clipClock" && snap.dsl_source !== dslSource()) {
+    } else if (checkPick) {
+      // Use the live pick, even if it changed while the command was pending.
+      // Publish the validated selection and its new rows in the same batch.
+      const part = selectedClipPart();
+      const pick = part?.placement === placement ? part : undefined;
+      if (!priorRows || placement === null || !sameClipPick(priorRows, authoredRows(), placement, pick)) {
+        setSelectedPlacementId(null);
+        setSelectedClipPart(undefined);
+      } else if (part && !pick) setSelectedClipPart(undefined);
+    } else if (origin !== "placementEdit" && origin !== "clipClock" && !sameClip) {
+      // A history jump or missed publication can return to identical text
+      // with a fresh ID map. Only a same-revision refresh is continuous.
       setSelectedClipPart(undefined);
       setSelectedPlacementId(null);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
@@ -481,7 +510,6 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       setSelectedPlacementId(firstPlacement);
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
-    setAuthored(snap.authored);
   });
   setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);
@@ -508,7 +536,9 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
 }
 
 /** External events follow backend transaction boundaries and own their history. */
-function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false): boolean {
+function applyExternalSnapshot(
+  snap: ProjectSnapshot, replacesDocument = false, terminal?: api.ClipBase,
+): boolean {
   if (!Number.isFinite(snap.revision) || snap.revision < appliedRevision) return false;
   if (documentLoadPending !== null && !replacesDocument && snap.document_start !== undefined
       && snap.document_start !== documentStart && (snap.save_epoch ?? 0) > appliedSaveEpoch) {
@@ -531,6 +561,12 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
         || (snap.save_epoch === appliedSaveEpoch && snap.file_path !== filePath())
         || snap.dsl_source !== dslSource() || snap.content_epoch === undefined
         || !Number.isSafeInteger(snap.content_epoch) || snap.content_epoch <= (appliedContentEpoch() ?? -1)) return false;
+    // The inverse leaves both sides of the history cursor intact. Keep only
+    // an existing proof from the exact pre-refresh publication.
+    if (documentLoadPending === null && !dslDraft() && !applyingDraft && snap.save_epoch === appliedSaveEpoch &&
+        clipHistory?.save === appliedSaveEpoch && clipHistory.content === appliedContentEpoch()) {
+      clipHistory = { ...clipHistory, content: snap.content_epoch };
+    }
     setAppliedContentEpoch(snap.content_epoch);
     return true;
   }
@@ -546,7 +582,7 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
     invalidatePluginPanelCache();
     resetExternalPlayback();
   }
-  if (!applySnapshot(snap, loadEpoch)) return false;
+  if (!applySnapshot(snap, loadEpoch, terminal && !replacesDocument ? { terminal } : undefined)) return false;
   if (replacesDocument) void restoreLoopForProject(snap.file_path);
   void refreshUndoState();
   return true;
@@ -857,6 +893,15 @@ async function saveFile(path?: string): Promise<boolean> {
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
     publishedSave = sequence;
+    // An ordinary in-place save keeps the history cursor. A Save As,
+    // skipped publication or intervening edit cannot extend the proof.
+    if (target === undefined && previousPath && currentPath === previousPath && saved.path === previousPath &&
+        current() && snapshotEpoch === epochAtStart && !dslDraft() && !saved.snapshot &&
+        saved.revision === revision && revision === appliedRevision && appliedSaveEpoch === expectedSaveEpoch &&
+        saved.save_epoch === expectedSaveEpoch + 1 && Number.isSafeInteger(saved.save_epoch) &&
+        clipHistory?.save === expectedSaveEpoch && clipHistory.content === appliedContentEpoch()) {
+      clipHistory = { ...clipHistory, save: saved.save_epoch };
+    }
     appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
     if (snapshotEpoch === epochAtStart) {

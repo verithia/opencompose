@@ -2,6 +2,7 @@ import { createComputed, createRoot, createSignal } from "solid-js";
 import { emit, listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import { store } from "./project";
+import type { ClipBase } from "./projectApi";
 import { log } from "./log";
 
 const [attachedGeneration, setAttachedGeneration] = createSignal<number>();
@@ -12,6 +13,7 @@ const setTerminalAttached = (attached: boolean) =>
 export interface ExternalProjectChange {
   snapshot: ProjectSnapshot;
   replaces_document: boolean;
+  terminal_placement_base?: ClipBase;
 }
 
 /** External tool edits already own their backend history entry. */
@@ -34,7 +36,8 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
   let unlisten: (() => void) | undefined;
   void listen<ExternalProjectChange>("agent_project_changed", ({ payload }) => {
     if (!alive) return;
-    if (ready) store.applyExternalSnapshot(payload.snapshot, payload.replaces_document);
+    if (ready) store.applyExternalSnapshot(payload.snapshot, payload.replaces_document,
+      terminalAttached() ? payload.terminal_placement_base : undefined);
     else if (!pending || payload.snapshot.revision > pending.snapshot.revision ||
       (payload.snapshot.revision === pending.snapshot.revision &&
         (payload.snapshot.save_epoch ?? 0) > (pending.snapshot.save_epoch ?? 0))) {

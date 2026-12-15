@@ -282,6 +282,55 @@ describe("external project synchronization", () => {
     });
   });
 
+  it.each([
+    "move", "detached", "unmarked", "deleted", "retargeted", "other-row", "stale", "wrong revision",
+    "wrong document", "wrong save", "pending draft", "provisional", "skipped", "saved", "reopened",
+  ])(
+    "validates the attached placement base before retaining a live pick (%s)", async mode => {
+      const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
+      const sample = (id: number, bar: number, clip = id + 10) => ({
+        id, pass: { start: at(bar), end: at(bar + 1) },
+        content: { Inline: { id: clip, name: "Loop", content: { Sample: { sample: "loop.wav" } } } },
+      });
+      const song = (bar: number, placements = [sample(6, 1), sample(7, bar)]) => ({
+        ...snapshot(bar + 7), document_start: 8, save_epoch: 2, content_epoch: 2 * bar,
+        dsl_source: "clip moved to bar " + bar,
+        authored: { project: { buses: [], tracks: [{ id: 5, name: "Loops", placements }] }, playback_gap: null },
+      });
+      invokeMock.mockResolvedValueOnce(song(3));
+      await store.initProject();
+      await mount();
+      const attached = listenMock.mock.calls.find(call => call[0] === "terminal_attachment")![1];
+      attached({ payload: mode !== "detached" });
+      const base = { document_start: 8, revision: 10, content_epoch: 6, save_epoch: 2 };
+      // The selection at reply time can differ from the one at dispatch.
+      store.setSelectedPlacementId(7);
+      const next = song(4, mode === "deleted" ? [sample(6, 1)]
+        : [sample(6, 1), sample(7, 4, mode === "retargeted" ? 18 : 17)]);
+      if (mode === "other-row") {
+        const [row] = next.authored.project.tracks;
+        next.authored.project.tracks.push({ id: 6, name: "Second", placements: row.placements.splice(1) });
+      }
+      if (mode === "skipped") next.revision++;
+      if (mode === "saved") { next.save_epoch++; next.file_path = "/music/new.ocp"; }
+      if (mode === "reopened") next.document_start = next.revision;
+      if (mode === "pending draft") store.editDraft("draft");
+      if (mode === "provisional") Object.assign(next, { transaction_id: "editing" });
+      if (mode === "wrong revision") base.revision--;
+      if (mode === "wrong document") base.document_start--;
+      if (mode === "wrong save") base.save_epoch--;
+      emit({
+        snapshot: next, replaces_document: mode === "reopened",
+        terminal_placement_base: mode === "unmarked" ? undefined
+          : mode === "stale" ? { ...base, content_epoch: base.content_epoch - 1 } : base,
+      });
+      if (mode === "pending draft") store.editDraft(store.dslSource());
+      expect(store.documentRevision()).toBe(next.revision);
+      expect(store.selectedPlacementId()).toBe(mode === "move" ? 7 : mode === "reopened" ? 6 : null);
+      if (mode === "move") expect(store.authoredRows()[0].placements[1].start).toBe(12);
+    },
+  );
+
   it("refreshes only the clip edit base after an external inverse at the same revision", async () => {
     const base = { ...snapshot(10), document_start: 8, save_epoch: 2, content_epoch: 4,
       authored: { project: { buses: [], tracks: [{ id: 5, name: "Keys", placements: [{ id: 7 }] }] },
