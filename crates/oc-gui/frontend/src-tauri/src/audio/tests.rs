@@ -608,7 +608,7 @@ fn a_device_rate_change_recomputes_the_loop_seam_from_the_same_beats() {
     );
     let heard = audio.simulated_output_heard_blocks();
     wait_for_audio(|| audio.simulated_output_heard_blocks() > heard);
-    let cursor = playback.play_cursor_frames.load(Ordering::Acquire);
+    let cursor = playback.timeline_frames();
     assert!(
         (8_000..24_000).contains(&cursor),
         "the playhead is inside the new pass, not the old frames: {cursor}"
@@ -833,32 +833,25 @@ fn private_block_stream_retains_window_bound_after_pause() {
     )
     .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(15));
-    assert!(
-        prepared
-            .thread
-            .playback
-            .play_cursor_frames
-            .load(Ordering::Acquire)
-            <= start
-    );
+    assert!(prepared.thread.playback.timeline_frames() <= start);
     audio.install_audition_render(prepared).unwrap();
     let playback = audio.audition_render.as_ref().unwrap().playback.clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while playback.play_cursor_frames.load(Ordering::Acquire) <= start {
+    while playback.timeline_frames() <= start {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     audio.pause_private_audition();
     std::thread::sleep(std::time::Duration::from_millis(10));
-    let paused = playback.play_cursor_frames.load(Ordering::Acquire);
+    let paused = playback.timeline_frames();
     std::thread::sleep(std::time::Duration::from_millis(15));
-    assert_eq!(playback.play_cursor_frames.load(Ordering::Acquire), paused);
+    assert_eq!(playback.timeline_frames(), paused);
     audio.resume_private_audition().unwrap();
-    while playback.play_cursor_frames.load(Ordering::Acquire) < end {
+    while playback.timeline_frames() < end {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert_eq!(playback.play_cursor_frames.load(Ordering::Acquire), end);
+    assert_eq!(playback.timeline_frames(), end);
     assert!(audio.playback.is_none());
 }
 
@@ -888,12 +881,12 @@ fn a_suspended_block_preview_resumes_from_its_window_before_the_worker_cursor_up
     assert!(playback.output_suspended.load(Ordering::Acquire));
 
     // A resume can arrive before the render worker publishes its first cursor.
-    playback.play_cursor_frames.store(0, Ordering::Release);
+    playback.progress().cursor.store(0, Ordering::Release);
     audio.audition_pause_intent.store(false, Ordering::Release);
     audio.resume_private_audition().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let frame = playback.play_cursor_frames.load(Ordering::Acquire);
+        let frame = playback.timeline_frames();
         if frame != 0 {
             assert!(
                 frame >= start,
@@ -906,7 +899,7 @@ fn a_suspended_block_preview_resumes_from_its_window_before_the_worker_cursor_up
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(playback.play_cursor_frames.load(Ordering::Acquire) <= end);
+    assert!(playback.timeline_frames() <= end);
 }
 
 #[test]
@@ -948,7 +941,7 @@ fn drum_pad_preview_streams_privately_and_keeps_arrangement_cursor() {
     assert!(!audio.audition_active());
     audio.resume_private_audition().unwrap();
     let playback = Arc::clone(&audio.audition_render.as_ref().unwrap().playback);
-    wait_for_audio(|| playback.play_cursor_frames.load(Ordering::Acquire) > 0);
+    wait_for_audio(|| playback.timeline_frames() > 0);
     audio.stop_audition();
 }
 
@@ -1157,11 +1150,11 @@ fn track_preview_installs_paused_and_resumes_at_the_requested_first_frame() {
     let first_frame = audio.parked_cursor.unwrap().frame();
 
     // An unapplied worker cursor from the previous pass cannot supply the resume origin.
-    playback.play_cursor_frames.store(0, Ordering::Release);
+    playback.progress().cursor.store(0, Ordering::Release);
     audio.resume_track_preview(0).unwrap();
     assert!(!audio.transport_pause_intent.load(Ordering::Acquire));
     assert_eq!(audio.pending_start.unwrap().frame, first_frame);
-    wait_for_audio(|| playback.play_cursor_frames.load(Ordering::Acquire) > first_frame);
+    wait_for_audio(|| playback.timeline_frames() > first_frame);
     audio.reset_project();
 }
 
@@ -1202,7 +1195,7 @@ fn track_preview_rebuilds_at_the_same_time_after_an_output_rate_change() {
             .unwrap();
         let worker = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
         if !start_paused {
-            wait_for_audio(|| worker.play_cursor_frames.load(Ordering::Acquire) > 64_000);
+            wait_for_audio(|| worker.timeline_frames() > 64_000);
         }
         let old_frame = audio
             .parked_cursor
@@ -1210,7 +1203,7 @@ fn track_preview_rebuilds_at_the_same_time_after_an_output_rate_change() {
             .unwrap_or_else(|| {
                 audio.pause();
                 wait_for_audio(|| !worker.active.load(Ordering::Acquire));
-                worker.play_cursor_frames.load(Ordering::Acquire)
+                worker.timeline_frames()
             });
         let old_end = audio.track_preview.unwrap().1.unwrap();
         assert!(
@@ -1261,7 +1254,7 @@ fn paused_arrangement_seek_repositions_the_renderer_before_play() {
     let requested = playback.position_requested.load(Ordering::Acquire);
     wait_for_audio(|| {
         playback.position_applied.load(Ordering::Acquire) == requested
-            && playback.play_cursor_frames.load(Ordering::Acquire) == frame
+            && playback.timeline_frames() == frame
     });
     assert!(!playback.active.load(Ordering::Acquire));
     assert_eq!(audio.parked_cursor, Some(ParkedCursor::Seek(frame)));
@@ -1301,7 +1294,7 @@ fn pause_retains_the_latest_unacknowledged_seek_when_the_worker_cursor_is_stale(
     audio.seek(17.0, &clock).unwrap();
     audio.seek(18.0, &clock).unwrap();
     // An older position command can replace the optimistically published cursor.
-    playback.play_cursor_frames.store(68_000, Ordering::Release);
+    playback.progress().cursor.store(68_000, Ordering::Release);
     audio.pause();
     let paused = audio.transport_snapshot(&clock).unwrap();
     release.send(()).unwrap();
@@ -1324,7 +1317,7 @@ fn track_preview_resume_keeps_graph_cursor_and_end_bound() {
     audio.pause();
     let pb = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
     wait_for_audio(|| !pb.active.load(Ordering::Acquire));
-    let frame = pb.play_cursor_frames.load(Ordering::Acquire);
+    let frame = pb.timeline_frames();
     let loads = pb.project_loads.load(Ordering::Acquire);
     let instruments = pb.instrument_instantiations.load(Ordering::Acquire);
     let duration = audio.transport_snapshot(&clock).unwrap().duration_seconds;
@@ -1336,7 +1329,7 @@ fn track_preview_resume_keeps_graph_cursor_and_end_bound() {
         audio.render_dirty,
         "main transport must still restore the arrangement"
     );
-    wait_for_audio(|| pb.play_cursor_frames.load(Ordering::Acquire) > frame);
+    wait_for_audio(|| pb.timeline_frames() > frame);
     assert_eq!(pb.project_loads.load(Ordering::Acquire), loads);
     assert_eq!(
         pb.instrument_instantiations.load(Ordering::Acquire),
@@ -2496,11 +2489,10 @@ fn transport_position_lags_the_engine_clock_by_the_monitor_latency() {
                 .as_ref()
                 .unwrap()
                 .playback
-                .play_cursor_frames
-                .load(Ordering::Acquire);
+                .timeline_frames();
             let snapshot = audio.transport_snapshot(&clock).unwrap();
             let playback = &audio.render_thread.as_ref().unwrap().playback;
-            let after = playback.play_cursor_frames.load(Ordering::Acquire);
+            let after = playback.timeline_frames();
             if before == after {
                 break (before, snapshot, playback.monitor_latency_frames());
             }
@@ -2873,17 +2865,19 @@ fn review_open_to_first_sound_latency() {
     // Second play press after a pause must reuse the live ring.
     audio.pause();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    let cursor_before = audio.render_thread.as_ref().map_or(0, |rt| {
-        rt.playback.play_cursor_frames.load(Ordering::Acquire)
-    });
+    let cursor_before = audio
+        .render_thread
+        .as_ref()
+        .map_or(0, |rt| rt.playback.timeline_frames());
     let heard_before = heard_blocks(&audio);
     let press_start = std::time::Instant::now();
     audio.play(&project, &mut plugins).unwrap();
     let resume_return_ms = press_start.elapsed().as_secs_f64() * 1000.0;
     let resume_audible_ms = wait_heard_blocks(&audio, heard_before);
-    let cursor_after = audio.render_thread.as_ref().map_or(0, |rt| {
-        rt.playback.play_cursor_frames.load(Ordering::Acquire)
-    });
+    let cursor_after = audio
+        .render_thread
+        .as_ref()
+        .map_or(0, |rt| rt.playback.timeline_frames());
     eprintln!(
         "[measure] press2_return_ms={resume_return_ms:.2} press2_first_audible_ms={resume_audible_ms:?} cursor_frames={cursor_before}->{cursor_after} loads={} instruments={}",
         state_flags(&audio).4,
@@ -3266,7 +3260,7 @@ fn live_keyboard_parks_and_resumes_the_arrangement_cursor() {
     audio.seek(1.0, &clock).unwrap();
     audio.play(&project, &mut instances).unwrap();
     let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
-    wait_for_audio(|| playback.play_cursor_frames.load(Ordering::Acquire) > 4_000);
+    wait_for_audio(|| playback.timeline_frames() > 4_000);
 
     assert!(
         audio
@@ -3277,7 +3271,7 @@ fn live_keyboard_parks_and_resumes_the_arrangement_cursor() {
     let parked = audio.transport_snapshot(&clock).unwrap();
     assert!(!parked.playing);
     assert!(parked.position_beats > 0.0);
-    let parked_frame = playback.play_cursor_frames.load(Ordering::Acquire);
+    let parked_frame = playback.timeline_frames();
     audio.play(&project, &mut instances).unwrap();
     assert_eq!(audio.pending_start.unwrap().frame, parked_frame);
     assert!(audio.pending_start.unwrap().retry.is_none());
@@ -3704,7 +3698,7 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     let mut audio = AudioState::new();
     audio.render_thread = Some(RenderThreadHandle::spawn(audio.sample_rate));
     let pb = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
-    pb.play_cursor_frames.store(96_000, Ordering::Release);
+    pb.progress().cursor.store(96_000, Ordering::Release);
     audio.parked_cursor = Some(ParkedCursor::Seek(24_000));
     assert_eq!(audio.take_progress_frame(), 0);
 
@@ -3718,12 +3712,12 @@ fn a_take_ignores_the_previous_runs_cursor_until_the_new_roll() {
     });
     assert_eq!(audio.take_progress_frame(), 0);
 
-    pb.count_in_remaining.store(512, Ordering::Release);
+    pb.progress().remaining.store(512, Ordering::Release);
     pb.play_applied.store(1, Ordering::Release);
     pb.position_applied.store(1, Ordering::Release);
     assert_eq!(audio.take_progress_frame(), 0);
-    pb.count_in_remaining.store(0, Ordering::Release);
-    pb.play_cursor_frames.store(24_512, Ordering::Release);
+    pb.progress().remaining.store(0, Ordering::Release);
+    pb.progress().cursor.store(24_512, Ordering::Release);
     assert_eq!(audio.take_progress_frame(), audio.playhead_frame());
     assert!(audio.take_progress_frame() > 24_000);
 }
@@ -3987,13 +3981,13 @@ fn opensynth_preset_preview_repeated_resume_delivers_new_nonzero_pcm() {
             assert!(block.iter().all(|sample| sample.is_finite()));
             let energy: f64 = block.iter().map(|&sample| f64::from(sample).powi(2)).sum();
             if energy > 1e-10 {
-                assert!(playback.play_cursor_frames.load(Ordering::Acquire) > previous);
+                assert!(playback.timeline_frames() > previous);
                 return energy;
             }
             assert!(
                 Instant::now() < deadline,
                 "no new nonzero PCM after preset resume; previous={previous}, cursor={}, active={}, suspended={}, requested={}, applied={}",
-                playback.play_cursor_frames.load(Ordering::Acquire),
+                playback.timeline_frames(),
                 playback.active.load(Ordering::Acquire),
                 playback.output_suspended.load(Ordering::Acquire),
                 playback.position_requested.load(Ordering::Acquire),
@@ -4038,15 +4032,12 @@ fn opensynth_preset_preview_repeated_resume_delivers_new_nonzero_pcm() {
         state.audition_pause_intent.store(true, Ordering::Release);
         state.lock_inner().audio.pause_private_audition();
         acknowledge_worker(&state);
-        let paused_cursor = playback.play_cursor_frames.load(Ordering::Acquire);
+        let paused_cursor = playback.timeline_frames();
         for _ in 0..3 {
             let mut block = [1.0; 256];
             streaming_audio_callback(&mut block, &playback);
             assert!(block.iter().all(|&sample| sample == 0.0));
-            assert_eq!(
-                playback.play_cursor_frames.load(Ordering::Acquire),
-                paused_cursor
-            );
+            assert_eq!(playback.timeline_frames(), paused_cursor);
         }
         state.audition_pause_intent.store(false, Ordering::Release);
         state.lock_inner().audio.resume_private_audition().unwrap();
@@ -4288,4 +4279,62 @@ fn pending_restart_resumes_at_zero_after_a_buffer_change_and_keeps_its_retry() {
         audio.settled_transport(&short).unwrap().position_seconds,
         2.0
     );
+}
+
+#[test]
+fn retired_device_cycle_cannot_charge_a_new_seek_or_take() {
+    use crate::render_thread::{callback_fixture, replace_callback_run};
+    let (mut producer, playback) = callback_fixture();
+    let mut out = [0.0; 16];
+    playback.ready.store(true, Ordering::Release);
+    let old = playback.first_block.begin_at(
+        crate::first_block::now_ns(),
+        crate::first_block::StartPath::Play,
+    );
+    // The producer advances while the device holds an uncommitted old prefix.
+    super::consume_stream(&mut out, &playback, || {
+        replace_callback_run(&playback, &mut producer, 500);
+        playback.progress().remaining.store(2, Ordering::Release);
+    });
+    assert_eq!(out, [0.0; 16]);
+    assert_eq!(playback.timeline_frames(), 500);
+    assert_eq!(playback.progress().remaining.load(Ordering::Acquire), 2);
+    assert_eq!(playback.progress().fade.load(Ordering::Acquire), 0);
+    assert_eq!(playback.unwrapped_take_frame(), 0);
+    assert_ne!(playback.first_block.seq(), old);
+    assert!(!playback.first_block.snapshot().delivered);
+    super::streaming_audio_callback(&mut out, &playback);
+    assert_eq!(out, [0.0; 16]);
+    assert_eq!(
+        crate::test_alloc::operations(|| super::streaming_audio_callback(&mut out, &playback)),
+        0
+    );
+    assert_eq!(out, [0.75; 16]);
+    assert_eq!(playback.timeline_frames(), 506);
+    assert_eq!(playback.unwrapped_take_frame(), 500);
+    assert!(playback.first_block.snapshot().delivered);
+}
+
+#[test]
+fn retired_pair_keeps_the_unchanged_ring_and_the_new_prefix() {
+    use super::*;
+    use crate::render_thread::{callback_fixture, replace_callback_run};
+    let (mut producer, a) = callback_fixture();
+    let (_other, b) = callback_fixture();
+    let gain = || std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
+    let pair = PairedStreamingSource {
+        a,
+        b,
+        selected: Arc::new(AtomicBool::new(false)),
+        gains: Arc::new(gain()),
+        previous: gain(),
+        ramp_frames: 1.0,
+    };
+    let mut out = [0.0; 8];
+    pair.consume_pair(&mut out, || replace_callback_run(&pair.a, &mut producer, 0));
+    assert_eq!(out, [0.0; 8]);
+    assert_eq!((pair.a.timeline_frames(), pair.b.timeline_frames()), (0, 0));
+    assert_eq!(crate::test_alloc::operations(|| pair.fill(&mut out)), 0);
+    assert_eq!(out, [0.75; 8]);
+    assert_eq!((pair.a.timeline_frames(), pair.b.timeline_frames()), (4, 4));
 }

@@ -1,5 +1,5 @@
 //! Media cache: decoded samples, resampled buffers and peak pyramids keyed by
-//! absolute path + mtime + size. Runs on the offline/worker path, never in the
+//! absolute path and handle-derived file version. Runs on the offline/worker path, never in the
 //! audio callback; the UI asks for peaks through a background command.
 
 use std::collections::{HashMap, VecDeque};
@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use md5::{Digest, Md5};
 
 use crate::audio_clip;
-use crate::audio_peaks::{PeakPyramid, SharedPyramid};
+use crate::audio_peaks::{DecodedPeaks, PeakPyramid, SharedPyramid};
 pub use crate::clip_pcm::ClipCacheUsage;
 use crate::clip_pcm::{
     CacheGeneration, CacheWorkGates, ClipCancellation, ClipPcm, ClipPreparationError,
@@ -45,17 +45,20 @@ pub struct MediaKey {
     pub mtime: (u64, u32),
     /// File size in bytes.
     pub size: u64,
+    /// File identity and change clock distinguish replacements with restored mtimes.
+    pub(crate) version: Option<oc_audio::bounded_file::FileStamp>,
 }
 
 impl MediaKey {
     /// Stable string used to derive the on-disk file name.
     pub fn stamp(&self) -> String {
         format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{:?}",
             self.path.display(),
             self.mtime.0,
             self.mtime.1,
-            self.size
+            self.size,
+            self.version.map(|v| (v.identity, v.changed)),
         )
     }
 
@@ -65,32 +68,49 @@ impl MediaKey {
     }
 }
 
-/// Resolve a media file to its cache key; fails when the file is missing.
+#[cfg(any(feature = "plugin-host", test))]
+mod direct;
+#[cfg(any(feature = "plugin-host", test))]
+mod validation;
+#[cfg(any(feature = "plugin-host", test))]
+pub(crate) use direct::DirectSource;
+mod variants;
+use variants::Variants;
+
+/// Identify the source through the opened file, including its change clock.
 pub fn media_key(path: &Path) -> Result<MediaKey, String> {
-    let absolute = fs::canonicalize(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("file not found: {}", path.display())
-        } else {
-            format!("cannot stat {}: {error}", path.display())
-        }
-    })?;
-    let metadata = fs::metadata(&absolute)
-        .map_err(|error| format!("cannot stat {}: {error}", absolute.display()))?;
-    let modified = metadata
-        .modified()
-        .map_err(|error| format!("cannot read mtime of {}: {error}", absolute.display()))?;
-    let since_epoch = modified
+    let absolute = fs::canonicalize(path).map_err(|e| audio_clip::source_io("stat", path, e))?;
+    let file = oc_audio::bounded_file::open_regular_no_follow(&absolute)
+        .map_err(|e| audio_clip::source_io("open", &absolute, e))?;
+    let version = oc_audio::bounded_file::FileStamp::read(&file)
+        .map_err(|e| audio_clip::source_io("identify", &absolute, e))?;
+    let since_epoch = version
+        .modified
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO);
     Ok(MediaKey {
         path: absolute,
         mtime: (since_epoch.as_secs(), since_epoch.subsec_nanos()),
-        size: metadata.len(),
+        size: version.length,
+        version: Some(version),
     })
 }
 
-mod variants;
-use variants::Variants;
+fn source_window(
+    native_rate: u32,
+    native_frames: usize,
+    slice: Option<oc_dsl::ast::AudioSourceSlice>,
+    rate: u32,
+) -> Result<(Option<crate::clip_pcm::SourceWindow>, usize), ClipPreparationError> {
+    let window = slice
+        .map(|s| crate::clip_pcm::SourceWindow::resolve(s, native_rate, native_frames))
+        .transpose()?;
+    let frames = window.map_or(native_frames, |w| w.frames());
+    Ok((
+        window,
+        crate::resample::converted_frames(frames, native_rate, rate),
+    ))
+}
 
 /// Native source inspected during budget preflight. Keep this handle only
 /// until the current clip has been planned or its playback PCM pinned.
@@ -103,6 +123,20 @@ pub(crate) struct PlaybackSource {
 }
 
 impl PlaybackSource {
+    /// Immutable cropped, oriented media before project-rate conversion.
+    pub(crate) fn native_view(&self) -> (ClipPcm, u32) {
+        let pcm = match self.window {
+            Some(window) => ClipPcm::Selected(Arc::new(self.entry.pcm.clone()), window),
+            None => self.entry.pcm.clone(),
+        };
+        (pcm, self.entry.sample_rate)
+    }
+
+    /// Match a specific decoded version without keeping its PCM or spool alive.
+    pub(crate) fn weak_owner(&self) -> std::sync::Weak<MediaEntry> {
+        Arc::downgrade(&self.entry)
+    }
+
     pub(crate) fn key(&self) -> &MediaKey {
         &self.entry.key
     }
@@ -114,6 +148,9 @@ pub struct MediaEntry {
     sample_rate: u32,
     pcm: ClipPcm,
     peaks: SharedPyramid,
+    // Only converters take this gate. An unrelated cache insertion must be
+    // able to account for retained variants while this entry is rendering.
+    converting: Mutex<()>,
     resampled: Mutex<Variants>,
 }
 
@@ -124,6 +161,7 @@ impl MediaEntry {
             sample_rate,
             pcm,
             peaks: Arc::new(peaks),
+            converting: Mutex::new(()),
             resampled: Mutex::default(),
         }
     }
@@ -154,7 +192,7 @@ impl MediaEntry {
     fn native_bytes(&self) -> usize {
         self.pcm
             .resident_bytes()
-            .saturating_add(self.peaks.encoded_len())
+            .saturating_add(self.peaks.resident_bytes())
     }
 
     fn memory_bytes(&self) -> usize {
@@ -172,6 +210,7 @@ impl MediaEntry {
     }
 }
 
+#[cfg(test)]
 fn write_peaks_first(
     file: impl Write,
     header: &[u8],
@@ -224,6 +263,7 @@ pub(crate) fn persist_cache_file<G>(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CacheStats {
     pub decodes: u64,
+    pub decoded_frames: u64,
     pub memory_hits: u64,
     pub disk_hits: u64,
     pub disk_writes: u64,
@@ -233,10 +273,56 @@ pub struct CacheStats {
 
 #[derive(Default)]
 struct Inner {
+    #[cfg(any(feature = "plugin-host", test))]
+    validated: HashMap<MediaKey, validation::Checked>,
     entries: HashMap<MediaKey, Arc<MediaEntry>>,
     lru: VecDeque<MediaKey>,
     stats: CacheStats,
     decodes_by_path: HashMap<PathBuf, u64>,
+}
+
+/// One parser for shape-only validation and full cache reads.
+struct Header {
+    sample_rate: u32,
+    frames: usize,
+    peak_bytes: usize,
+    pcm_bytes: usize,
+    offset: usize,
+    pcm_first: bool,
+}
+
+impl Header {
+    fn read(reader: &mut impl Read, length: u64) -> Option<Self> {
+        let mut header = [0_u8; CACHE_HEADER_BYTES];
+        reader.read_exact(&mut header).ok()?;
+        if &header[0..4] != CACHE_MAGIC || !matches!(header[4], PEAKS_FIRST | PCM_FIRST) {
+            return None;
+        }
+        let sample_rate = u32::from_le_bytes(header[14..18].try_into().ok()?);
+        let frames = usize::try_from(u64::from_le_bytes(header[18..26].try_into().ok()?)).ok()?;
+        let peak_bytes = u32::from_le_bytes(header[26..30].try_into().ok()?) as usize;
+        let pcm_bytes = frames.checked_mul(8)?;
+        let offset = CACHE_HEADER_BYTES.checked_add(peak_bytes)?;
+        if sample_rate == 0
+            || frames == 0
+            || length != offset.checked_add(pcm_bytes)? as u64
+            || peak_bytes
+                > frames
+                    .div_ceil(crate::audio_peaks::BASE_BUCKET_FRAMES as usize)
+                    .saturating_mul(24)
+                    .saturating_add(1024)
+        {
+            return None;
+        }
+        Some(Self {
+            sample_rate,
+            frames,
+            peak_bytes,
+            pcm_bytes,
+            offset,
+            pcm_first: header[4] == PCM_FIRST,
+        })
+    }
 }
 
 /// Shared cache for decoded media. `dir` is the persistent store; `None` keeps
@@ -336,6 +422,13 @@ impl MediaCache {
         // A different media version can decode while this one is still loading.
         let gate = self.decode_gates.for_key(&key);
         let _gate = cancellation.lock(&gate)?;
+        let revalidate = || -> Result<(), ClipPreparationError> {
+            if media_key(path)? != key {
+                return Err("Source audio changed while it was being prepared".into());
+            }
+            Ok(())
+        };
+        revalidate()?;
         if let Some(entry) = self.memory_hit(&key) {
             return Ok(entry);
         }
@@ -347,6 +440,7 @@ impl MediaCache {
             || self.read_disk(&key),
         )?;
         if let Some(entry) = cached {
+            revalidate()?;
             if let Some(_commit) = self.generation.accept(generation) {
                 self.insert(key, entry.clone());
             }
@@ -360,17 +454,27 @@ impl MediaCache {
         if disk_generation.is_some() && cfg!(target_endian = "little") && self.disk_cap > 0 {
             pcm = pcm.with_staged_header(&self.publishing, CACHE_HEADER_BYTES as u64);
         }
+        let mut peaks = DecodedPeaks::new();
+        let decode_start = std::time::Instant::now();
         let rate = audio_clip::decode_packets(&key.path, |block| {
             cancellation.check()?;
-            pcm.append(block)
+            pcm.append(block)?;
+            for packet in block.chunks(4096) {
+                cancellation.check()?;
+                peaks.push(packet);
+            }
+            Ok(())
         })?;
+        crate::stage_log::push_worker("whole-source packet decode", decode_start);
         cancellation.check()?;
         let pcm = pcm.finish()?;
-        let peaks = PeakPyramid::build_pcm(&pcm, rate, cancellation)?;
+        let peaks = peaks.finish(rate);
+        revalidate()?;
         let mut entry = MediaEntry::new(key.clone(), rate, pcm, peaks);
         if let Some(_commit) = self.generation.accept(generation) {
             let mut inner = self.lock_inner();
             inner.stats.decodes += 1;
+            inner.stats.decoded_frames += entry.frames() as u64;
             *inner.decodes_by_path.entry(key.path.clone()).or_insert(0) += 1;
         }
         self.write_disk(&mut entry, generation, disk_generation, cancellation);
@@ -442,11 +546,7 @@ impl MediaCache {
             return Err("resample rates must be positive".into());
         }
         let entry = self.decode_at_generation(path, self.generation.current(), cancellation)?;
-        let window = slice
-            .map(|s| crate::clip_pcm::SourceWindow::resolve(s, entry.sample_rate, entry.frames()))
-            .transpose()?;
-        let native_frames = window.map_or_else(|| entry.frames(), |w| w.frames());
-        let frames = crate::resample::converted_frames(native_frames, entry.sample_rate, rate);
+        let (window, frames) = source_window(entry.sample_rate, entry.frames(), slice, rate)?;
         let resident = if rate == entry.sample_rate {
             entry.pcm.is_resident()
         } else {
@@ -468,6 +568,7 @@ impl MediaCache {
         quality: ResampleQuality,
         cancellation: ClipCancellation<'_>,
     ) -> Result<(MediaKey, ClipPcm), ClipPreparationError> {
+        let (pcm, _) = source.native_view();
         let PlaybackSource {
             entry,
             window,
@@ -475,15 +576,15 @@ impl MediaCache {
             frames,
             resident,
         } = source;
-        let pcm = match window {
-            Some(window) => ClipPcm::Selected(Arc::new(entry.pcm.clone()), window),
-            None => entry.pcm.clone(),
-        };
         if rate == entry.sample_rate {
             return Ok((entry.key.clone(), pcm));
         }
-        // Keep simultaneous seeks or renders from converting the same media twice.
-        let mut variants = cancellation.lock(&entry.resampled)?;
+        // Serialize reservations and conversions for this entry only. Eviction
+        // holds the cache index while it reads each entry's variant metadata,
+        // so never hold that metadata across conversion, spool I/O or a wait
+        // for the index.
+        let converting = cancellation.lock(&entry.converting)?;
+        let mut variants = entry.resampled.lock().unwrap_or_else(|e| e.into_inner());
         let key = (rate, quality, window);
         if let Some(samples) = variants.get(key) {
             return Ok((entry.key.clone(), samples));
@@ -494,6 +595,8 @@ impl MediaCache {
             self.memory_cap.saturating_sub(entry.native_bytes()),
             self.disk_cap.saturating_sub(entry.pcm.spooled_bytes()),
         );
+        drop(variants);
+        let conversion_start = std::time::Instant::now();
         let source_spill = self.source_spill();
         let samples = if let ClipPcm::Resident(source) = &pcm
             && resident
@@ -521,10 +624,17 @@ impl MediaCache {
             }
             output.finish()?
         };
+        crate::stage_log::push_worker("whole-source rate conversion", conversion_start);
         cancellation.check()?;
-        variants.insert(key, samples.clone(), retain);
-        drop(variants);
+        // Publish the retained bytes under the same index -> metadata lock
+        // order as eviction. A detached entry can still serve its own readers.
         let mut inner = self.lock_inner();
+        entry
+            .resampled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, samples.clone(), retain);
+        drop(converting);
         inner.stats.resamples += 1;
         self.evict_memory(&mut inner);
         Ok((entry.key.clone(), samples))
@@ -551,6 +661,8 @@ impl MediaCache {
     pub fn clear(&self) {
         let _commit = self.generation.advance();
         let mut inner = self.lock_inner();
+        #[cfg(any(feature = "plugin-host", test))]
+        inner.validated.clear();
         inner.entries.clear();
         inner.lru.clear();
         inner.stats = CacheStats::default();
@@ -581,6 +693,8 @@ impl MediaCache {
 
     fn insert(&self, key: MediaKey, entry: Arc<MediaEntry>) {
         let mut inner = self.lock_inner();
+        #[cfg(any(feature = "plugin-host", test))]
+        inner.validated.remove(&key);
         inner.entries.insert(key.clone(), entry);
         if let Some(index) = inner.lru.iter().position(|candidate| *candidate == key) {
             inner.lru.remove(index);
@@ -652,30 +766,16 @@ impl MediaCache {
     ) -> Option<(u32, PeakPyramid, ClipPcm)> {
         let length = file.metadata().ok()?.len();
         let mut reader = BufReader::new(file);
-        let mut header = [0_u8; CACHE_HEADER_BYTES];
-        reader.read_exact(&mut header).ok()?;
-        if &header[0..4] != CACHE_MAGIC || !matches!(header[4], PEAKS_FIRST | PCM_FIRST) {
-            return None;
-        }
-        let sample_rate = u32::from_le_bytes(header[14..18].try_into().ok()?);
-        let frames = usize::try_from(u64::from_le_bytes(header[18..26].try_into().ok()?)).ok()?;
-        let peak_bytes = u32::from_le_bytes(header[26..30].try_into().ok()?) as usize;
-        let pcm_bytes = frames.checked_mul(8)?;
-        let offset = CACHE_HEADER_BYTES.checked_add(peak_bytes)?;
-        if sample_rate == 0
-            || frames == 0
-            || length != offset.checked_add(pcm_bytes)? as u64
-            || peak_bytes
-                > frames
-                    .div_ceil(crate::audio_peaks::BASE_BUCKET_FRAMES as usize)
-                    .saturating_mul(24)
-                    .saturating_add(1024)
-        {
-            return None;
-        }
+        let Header {
+            sample_rate,
+            frames,
+            peak_bytes,
+            pcm_bytes,
+            offset,
+            pcm_first,
+        } = Header::read(&mut reader, length)?;
         // Version 2 lets the decoder stream PCM before the peak size is
         // known. Keep reading version 1 files in their original order.
-        let pcm_first = header[4] == PCM_FIRST;
         let pcm_offset = if pcm_first {
             reader
                 .seek(SeekFrom::Start(
@@ -691,26 +791,14 @@ impl MediaCache {
         let peaks = PeakPyramid::from_bytes(&peak_payload).ok()?;
         // Both cache layouts embed exactly one complete pyramid. Transient
         // analysis indexes its finest level directly, even on a disk hit.
+        let base = peaks.levels.first()?;
         if peaks.sample_rate != sample_rate
             || peaks.frames != frames as u64
             || peaks.encoded_len() != peak_bytes
+            || base.bucket_frames != crate::audio_peaks::BASE_BUCKET_FRAMES
+            || base.buckets() != frames.div_ceil(base.bucket_frames as usize)
         {
             return None;
-        }
-        let mut width = crate::audio_peaks::BASE_BUCKET_FRAMES;
-        for index in 0..crate::audio_peaks::MAX_LEVELS {
-            let level = peaks.levels.get(index)?;
-            let count = frames.div_ceil(width as usize);
-            if level.bucket_frames != width || level.buckets() != count {
-                return None;
-            }
-            if count <= 2 || index + 1 == crate::audio_peaks::MAX_LEVELS {
-                if peaks.levels.len() != index + 1 {
-                    return None;
-                }
-                break;
-            }
-            width *= 2;
         }
         let pcm = if pcm_bytes > resident_limit {
             named.register(path, reader.into_inner(), pin, frames, pcm_offset as u64)
@@ -806,7 +894,24 @@ impl MediaCache {
                     staged_reader = Some(file.try_clone()?);
                     return Ok(());
                 }
-                write_peaks_first(file, &header, &peaks, entry, cancellation)
+                // PCM visits are small so a cancelled render can stop promptly.
+                // Batch disk writes separately and propagate the final flush
+                // before the staging file is synced or published.
+                let mut file = std::io::BufWriter::with_capacity(256 * 1024, file);
+                file.write_all(&header)?;
+                file.write_all(&peaks)?;
+                entry
+                    .pcm
+                    .try_visit(0, entry.frames(), |_, samples| {
+                        for block in samples.chunks(4096) {
+                            cancellation.check()?;
+                            file.write_all(bytemuck::cast_slice(block))
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(std::io::Error::other)?;
+                file.flush()
             },
             || {
                 cancellation.check().ok()?;
@@ -1120,6 +1225,41 @@ mod tests {
     }
 
     #[test]
+    fn peak_capacity_counts_toward_media_eviction_without_changing_the_payload() {
+        let key = |name: &str| MediaKey {
+            version: None,
+            path: name.into(),
+            mtime: (0, 0),
+            size: 8,
+        };
+        let first = key("first.wav");
+        let next = key("next.wav");
+        let pcm = ClipPcm::Resident(Arc::new(vec![0.25, -0.5]));
+        let mut builder = DecodedPeaks::new();
+        builder.push(&[0.25, -0.5]);
+        let mut peaks = builder.finish(48_000);
+        let payload = peaks.to_bytes();
+        // Make spare capacity deterministic across allocator growth policies.
+        let base = &mut peaks.levels[0];
+        for values in [&mut base.min, &mut base.max, &mut base.rms] {
+            values.reserve_exact(1024);
+        }
+        assert_eq!(peaks.to_bytes(), payload);
+        let entry = MediaEntry::new(first.clone(), 48_000, pcm.clone(), peaks);
+        assert!(entry.memory_bytes() >= 3 * 1024 * size_of::<f32>());
+        let cache = MediaCache::new(None, 4 * 1024, 0);
+        cache.insert(first.clone(), Arc::new(entry));
+        assert!(cache.memory_hit(&first).is_some());
+        let compact = PeakPyramid::from_bytes(&payload).unwrap();
+        cache.insert(
+            next.clone(),
+            Arc::new(MediaEntry::new(next.clone(), 48_000, pcm, compact)),
+        );
+        assert!(cache.memory_hit(&first).is_none());
+        assert!(cache.memory_hit(&next).is_some());
+    }
+
+    #[test]
     fn second_load_hits_the_cache() {
         let dir = temp_dir("hit");
         let media = dir.join("tone.wav");
@@ -1207,6 +1347,102 @@ mod tests {
         drop(blocked);
         worker.join().unwrap();
         assert_eq!(result.unwrap().unwrap(), 256);
+    }
+
+    #[test]
+    fn media_conversion_allows_an_unrelated_decode_to_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.wav");
+        let second = dir.path().join("second.wav");
+        write_wav_at(&first, 44_100, 4096);
+        write_wav(&second, 128);
+        let cache = Arc::new(MediaCache::new(None, 1 << 20, 0));
+        let quality = ResampleQuality::PRESERVED;
+        let source = cache
+            .playback_source(&first, 48_000, None, Default::default())
+            .unwrap();
+        let raw = source.entry.read_window(0..4096).unwrap();
+
+        // Park inside the sinc pass, after reservation but before publication.
+        // No timer is used to schedule the two cache operations.
+        let (park, parked) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        let converter = std::thread::spawn({
+            let cache = cache.clone();
+            move || {
+                let dropped = std::sync::atomic::AtomicBool::new(false);
+                let checks = std::cell::Cell::new(0);
+                let pause = || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 4 {
+                        park.send(()).unwrap();
+                        resumed.recv().unwrap();
+                    }
+                    false
+                };
+                cache
+                    .convert_source(source, quality, ClipCancellation::new(&dropped, &pause))
+                    .unwrap()
+                    .1
+                    .materialize()
+                    .unwrap()
+            }
+        });
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, committed) = std::sync::mpsc::channel();
+        let decoder = std::thread::spawn({
+            let cache = cache.clone();
+            move || {
+                done.send(cache.decoded(&second).map(|e| e.frames()))
+                    .unwrap()
+            }
+        });
+        let result = committed.recv_timeout(Duration::from_secs(2));
+        resume.send(()).unwrap();
+        let converted = converter.join().unwrap();
+        decoder.join().unwrap();
+        assert_eq!(
+            result
+                .expect("independent decode blocked by conversion")
+                .unwrap(),
+            128
+        );
+        let repeated = cache.resampled(&first, 48_000, quality).unwrap();
+        assert!(Arc::ptr_eq(&converted, &repeated));
+        assert_eq!(cache.stats().resamples, 1);
+        assert_eq!(cache.stats().decodes, 2);
+        assert_eq!(
+            converted.as_slice(),
+            crate::resample::resample(&raw, 44_100, 48_000, quality).unwrap()
+        );
+    }
+
+    #[test]
+    fn media_conversion_cancellation_releases_the_entry_for_a_clean_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        write_wav_at(&path, 44_100, 4096);
+        let cache = MediaCache::new(None, 1 << 20, 0);
+        let quality = ResampleQuality::PRESERVED;
+        let source = cache
+            .playback_source(&path, 48_000, None, Default::default())
+            .unwrap();
+        let dropped = std::sync::atomic::AtomicBool::new(false);
+        let checks = std::cell::Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
+        };
+        let failed = cache.convert_source(source, quality, ClipCancellation::new(&dropped, &stop));
+        assert!(failed.is_err());
+        assert_eq!(cache.stats().resamples, 0);
+        let retry = cache.resampled(&path, 48_000, quality).unwrap();
+        let raw = cache.decoded(&path).unwrap().read_window(0..4096).unwrap();
+        assert_eq!(
+            retry.as_slice(),
+            crate::resample::resample(&raw, 44_100, 48_000, quality).unwrap()
+        );
+        assert_eq!(cache.stats().resamples, 1);
     }
 
     #[test]

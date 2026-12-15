@@ -53,6 +53,45 @@ still match.
 | [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | Parallel offline track rendering. See the [prepared graph](../architecture.md#execution-order) for scheduling across sources, tracks and buses. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
+## Offline graph execution
+
+The render cache prepares source audio before dispatch. A full mix can give
+its working track buffers to the same graph scheduler used for playback.
+Those buffers already contain the audio, so the scheduler adds no source
+jobs and makes no second copy of the tracks. The track chains, sends, buses
+and master follow the graph's dependency order. Both paths share failure
+checks, width publication and latency trimming. A one-shot schedule transfers
+the master buffer directly. Before preparation the renderer budgets one extra
+stereo buffer per pre-fader source and per bus. Above 128 MiB of extra
+storage it uses the separate passes with shared routing scratch.
+
+A selection, width proof, stem capture or auxiliary-output pass can require
+pre-routing buffers. Hosted inserts can require thread-owned teardown and
+main-loop service. These requests keep the separate insert and routing
+passes. Independent insert work is grouped within the requested worker count.
+Key and control dependencies follow the graph's track order. Direct static
+clip seeks validate earlier media, share transformed blocks within a pass and
+prove the full track's pan law before mixing an ambiguous mono passage.
+
+## Direct clip windows
+
+A direct range render is eligible only when source clips can be summed
+without graph history. The pass shares converted blocks between placements,
+uses one checked header reader for cached PCM and shape validation, and checks
+earlier media even for a late seek. Cache entries include the opened file’s
+identity and change time so replacing a file with the same length and
+modification time cannot reuse stale samples.
+
+For a cold packed 16-bit or 24-bit PCM WAV, the pass can seek directly to the
+native frames it needs after verifying the full data extent. The ordinary
+decoder handles other layouts and WAV files with a stale average byte rate.
+
+Pan law depends on the width of the summed track. A silent window cannot
+establish mono. When an audible dual-mono window needs evidence from outside
+its bounds, the worker checks the remaining occupied spans in bounded,
+cancellable blocks. Only a successful pass publishes the proof. Reuse requires
+the same track fingerprint, sample rate and balance mode.
+
 ## Export and WAV analysis
 
 The export report decodes the published stereo file in packets. It keeps the
@@ -60,7 +99,6 @@ true-peak detector, the interpolation window and K-weighting filters alive
 across packet boundaries. File analysis and the report share the same
 48 kHz weighting and loudness gates. Both retain one cumulative energy value
 per 100 ms. The encoder supplies the separate pre-quantisation peak.
-
 
 The WAV reader visits normalized interleaved samples from the selected frame
 range on the same open file. Note analysis folds these samples directly to a

@@ -3,6 +3,15 @@
 use super::*;
 use std::cell::UnsafeCell;
 
+/// Why independent tracks cannot be suspended during exact history replay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekHistoryGraph {
+    SharedRouting,
+    ExternalTrackInputs,
+    RouteDelay,
+    Analysis,
+}
+
 /// A graph block was refused before any audio or DSP state was consumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreparationError {
@@ -199,6 +208,9 @@ pub(super) struct PreparedGraph {
     latency_invalidated: bool,
     /// Work that block workers may run concurrently; taken while in use.
     pub(super) parallel: Option<super::parallel::ParallelPlan>,
+    /// Empty for normal blocks. A suspended track publishes silence without
+    /// processing its chain or advancing its routing stages.
+    pub(super) seek_suspended: Vec<bool>,
 }
 
 fn inputs(chain: &EffectChain) -> Vec<(Option<String>, Option<String>)> {
@@ -329,6 +341,7 @@ impl PreparedGraph {
             master_latency: graph.master_chain.latency_samples(),
             latency_invalidated: graph.latency_signature.is_empty(),
             parallel: None,
+            seek_suspended: Vec::with_capacity(graph.routing.len()),
         };
         prepared.parallel = Some(super::parallel::ParallelPlan::new(graph, &prepared.buses));
         Ok(prepared)
@@ -444,6 +457,50 @@ pub struct PreparedGraphBlock<'a> {
 }
 
 impl AudioGraph {
+    /// Admit suspension only where every track owns its entire signal path
+    /// before the stateless master sum. Sidechains and control inputs use the
+    /// graph's resolved dependencies.
+    pub fn independent_seek_tracks(&self) -> Result<(), SeekHistoryGraph> {
+        if !self.bus_chains.is_empty()
+            || !self.master_chain.effects.is_empty()
+            || self
+                .routing
+                .iter()
+                .any(|route| !route.sends.is_empty() || !route.aux_sends.is_empty())
+        {
+            return Err(SeekHistoryGraph::SharedRouting);
+        }
+        if self.has_track_inputs()
+            || self.key_plan.taps.contains(&true)
+            || !self.control_runtimes.is_empty()
+            || self.control_gains.iter().any(Option::is_some)
+            || self.control_only.contains(&true)
+        {
+            return Err(SeekHistoryGraph::ExternalTrackInputs);
+        }
+        if self
+            .direct_delays
+            .iter()
+            .any(|delay| !delay.buffer.is_empty())
+        {
+            return Err(SeekHistoryGraph::RouteDelay);
+        }
+        if self.spectrum.is_some() {
+            return Err(SeekHistoryGraph::Analysis);
+        }
+        Ok(())
+    }
+
+    /// Set the prepared track mask for a discarded seek-history block. The
+    /// reader owns source suspension and clears the mask before audible work.
+    pub fn set_seek_track_suspension(&mut self, tracks: &[bool]) {
+        assert!(tracks.is_empty() || tracks.len() == self.routing.len());
+        if let Some(prepared) = self.prepared.as_mut() {
+            prepared.seek_suspended.clear();
+            prepared.seek_suspended.extend_from_slice(tracks);
+        }
+    }
+
     /// Allocate block scratch and compile routing lookups outside processing.
     /// Re-run after structural edits or an effect's reported latency changes.
     /// A sample-rate change requires rebuilding the graph's devices first.

@@ -691,13 +691,13 @@ mod tests {
             .unwrap()
             .playback
             .clone();
-        let cursor = playback.play_cursor_frames.load(Ordering::Acquire);
+        let cursor = playback.timeline_frames();
         assert!(cursor > 0);
         std::thread::sleep(std::time::Duration::from_millis(30));
-        assert_eq!(playback.play_cursor_frames.load(Ordering::Acquire), cursor);
+        assert_eq!(playback.timeline_frames(), cursor);
         state.lock_inner().audio.resume_private_audition().unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(3);
-        while playback.play_cursor_frames.load(Ordering::Acquire) <= cursor {
+        while playback.timeline_frames() <= cursor {
             assert!(Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }

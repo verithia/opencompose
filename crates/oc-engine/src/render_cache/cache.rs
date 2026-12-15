@@ -1,6 +1,44 @@
 //! Incremental render driver and mixing.
 
 use super::*;
+use crate::block_workers::BlockWorkers;
+use crate::graph::BlockSources;
+
+/// Whole-window sources prepared by the offline cache, submitted to the graph
+/// flow as the track inputs. Source decoding, decode caches, source inserts and
+/// width evidence stay in offline preparation: the live `BlockSources`
+/// contract is block-synchronous and owns per-block instrument state, which is
+/// not the whole-window offline source cache. Track chains, routing, buses and
+/// master are scheduled by the graph DAG.
+struct PreparedTrackSources;
+
+impl BlockSources for PreparedTrackSources {
+    fn source_tracks(&self) -> &[usize] {
+        &[]
+    }
+
+    unsafe fn render(&self, _: usize) {
+        unreachable!("prepared offline sources have no block source nodes")
+    }
+
+    // The offline track buffers already contain the sum of the sources.
+    unsafe fn mix_track(&self, _: usize, _: &mut [f32]) {}
+
+    unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
+        None
+    }
+}
+
+/// A full-span schedule retains an additional tap per pre-fader source
+/// and at most one routing scratch buffer per bus. Decline it before
+/// preparing the graph when that incremental storage exceeds 128 MiB.
+fn fits_offline_flow(samples: usize, pre_fader_tracks: usize, buses: usize) -> bool {
+    const MAX_EXTRA_SAMPLES: usize = (128 * 1024 * 1024) / size_of::<f32>();
+    pre_fader_tracks
+        .saturating_add(buses)
+        .saturating_mul(samples)
+        <= MAX_EXTRA_SAMPLES
+}
 
 impl RenderCache {
     /// Incrementally render only dirty tracks, then remix.
@@ -1528,80 +1566,89 @@ impl RenderCache {
         // Mark empty dirty tracks
         let clips_start = std::time::Instant::now();
         let empty = HashMap::new();
-        let mut direct = matches!(scope, RenderScope::DirectClips(_)).then(|| WindowMix {
-            widths: vec![SourceWidth::Mono; num_tracks],
-            post_fx: &empty,
-            capture: false,
-        });
-        let mut witness = Vec::new();
-        for (i, dirty) in self.track_dirty.iter_mut().enumerate() {
-            if !*dirty {
-                continue;
+        let mut direct = None;
+        if let RenderScope::DirectClips(_, prior) = scope {
+            let window = direct.insert(WindowMix {
+                widths: vec![SourceWidth::Mono; num_tracks],
+                post_fx: &empty,
+                capture: false,
+            });
+            let pass = direct_audio::Pass {
+                prior,
+                fingerprints: &self.track_clip_fingerprints,
+                project,
+                clips: &audio,
+                start: timeline_start,
+                frames: total_samples,
+                skip: 0,
+                sample_rate,
+                root: self.resource_root.as_deref(),
+                cancel: cancel.as_ref(),
+            };
+            let outputs = pass.render(worker_options.workers())?;
+            self.direct_widths.clear();
+            for (i, output) in outputs.into_iter().enumerate() {
+                #[cfg(test)]
+                {
+                    self.counters.width_probe_frames += output.probe_frames;
+                }
+                self.direct_widths.push(output.evidence);
+                window.widths[i] = output.width;
+                self.track_buffers[i] = Some(output.samples);
+                self.track_source_latencies[i] = 0;
+                self.track_dirty[i] = false;
             }
-            if crate::render_cancel::stopped(cancel.as_ref()) {
-                return Err(crate::render_cancel::cancelled());
-            }
-            let clips: &[&oc_dsl::ast::AudioClip] = audio
-                .get(project.tracks[i].name.as_str())
-                .map_or(&[], Vec::as_slice);
-            if let Some(window) = &mut direct {
-                let pass = direct_audio::Pass {
-                    project,
-                    start: timeline_start,
-                    frames: total_samples,
-                    sample_rate,
-                    root: self.resource_root.as_deref(),
-                    cancel: cancel.as_ref(),
-                };
-                let result = pass.track(i, clips, &mut witness);
+        } else {
+            for (i, dirty) in self.track_dirty.iter_mut().enumerate() {
+                if !*dirty {
+                    continue;
+                }
                 if crate::render_cancel::stopped(cancel.as_ref()) {
                     return Err(crate::render_cancel::cancelled());
                 }
-                let (samples, width) = result?;
-                window.widths[i] = width;
-                self.track_buffers[i] = Some(samples);
-                self.track_source_latencies[i] = 0;
+                let clips: &[&oc_dsl::ast::AudioClip] = audio
+                    .get(project.tracks[i].name.as_str())
+                    .map_or(&[], Vec::as_slice);
+                if self.track_buffers[i].is_none() {
+                    self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
+                    self.track_source_latencies[i] = 0;
+                }
+                let mut clip_buffer = None;
+                for clip in clips {
+                    {
+                        let buffer =
+                            clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
+                        if scope.window().is_some() {
+                            crate::audio_clip::mix_into_track_window(
+                                buffer,
+                                timeline_start,
+                                project,
+                                clip,
+                                sample_rate,
+                                self.resource_root.as_deref(),
+                            )?;
+                        } else {
+                            crate::audio_clip::mix_into_track(
+                                buffer,
+                                project,
+                                clip,
+                                sample_rate,
+                                self.resource_root.as_deref(),
+                            )?;
+                        }
+                    }
+                }
+                if let Some(mut clips) = clip_buffer {
+                    crate::source_lanes::align(&mut clips, self.track_source_latencies[i])?;
+                    if let Some(buffer) = self.track_buffers[i].as_mut() {
+                        buffer.resize(buffer.len().max(clips.len()), 0.0);
+                        for (out, sample) in buffer.iter_mut().zip(clips) {
+                            *out += sample;
+                        }
+                    }
+                }
                 *dirty = false;
-                continue;
             }
-            if self.track_buffers[i].is_none() {
-                self.track_buffers[i] = Some(vec![0.0; total_samples * 2]);
-                self.track_source_latencies[i] = 0;
-            }
-            let mut clip_buffer = None;
-            for clip in clips {
-                {
-                    let buffer = clip_buffer.get_or_insert_with(|| vec![0.0; total_samples * 2]);
-                    if scope.window().is_some() {
-                        crate::audio_clip::mix_into_track_window(
-                            buffer,
-                            timeline_start,
-                            project,
-                            clip,
-                            sample_rate,
-                            self.resource_root.as_deref(),
-                        )?;
-                    } else {
-                        crate::audio_clip::mix_into_track(
-                            buffer,
-                            project,
-                            clip,
-                            sample_rate,
-                            self.resource_root.as_deref(),
-                        )?;
-                    }
-                }
-            }
-            if let Some(mut clips) = clip_buffer {
-                crate::source_lanes::align(&mut clips, self.track_source_latencies[i])?;
-                if let Some(buffer) = self.track_buffers[i].as_mut() {
-                    buffer.resize(buffer.len().max(clips.len()), 0.0);
-                    for (out, sample) in buffer.iter_mut().zip(clips) {
-                        *out += sample;
-                    }
-                }
-            }
-            *dirty = false;
         }
         crate::stage_log::push("audio clips", clips_start);
 
@@ -1713,6 +1760,13 @@ impl RenderCache {
     }
 
     /// Mix the cached track buffers through the graph.
+    ///
+    /// Source preparation above this point is whole-window offline work:
+    /// decoding, media caches, source inserts and width evidence are not live
+    /// block-source nodes. The prepared track inputs are submitted to the
+    /// graph flow so the graph's track chains, routing, buses and master use
+    /// the same DAG schedule as playback. Requests whose contract the block
+    /// flow cannot carry use the explicit fallbacks in `mix_graph_inner`.
     fn mix_cached(
         &mut self,
         project: &Project,
@@ -1839,71 +1893,125 @@ impl RenderCache {
             }
             track_bufs.push(samples);
         }
-        // Apply per-track effects in PARALLEL (the expensive part).
-        // Each track's effect chain is independent — no shared state between tracks.
-        let fx_start = std::time::Instant::now();
-        // A window only processes the selected tracks: the rest stay empty and
-        // are skipped by the routing pass. A muted key source still runs so its
-        // tap carries the pre-mute signal.
-        let fx_indices: Vec<usize> = (0..track_bufs.len())
-            .filter(|&index| {
-                selection.is_none_or(|tracks| tracks.contains(&index))
-                    && post_fx.is_none_or(|buffers| !buffers.contains_key(&index))
-                    && (graph.routing.get(index).is_some_and(|route| !route.mute)
-                        || graph.is_key_source(index))
-            })
-            .collect();
-        if graph.has_track_inputs() {
-            graph.process_track_effects_for(
-                &mut track_bufs,
-                Some(project_transport(
-                    project,
-                    timeline_start,
-                    graph.sample_rate,
-                )),
-                &fx_indices,
-            );
-        } else {
-            let fx_set: std::collections::HashSet<usize> = fx_indices.iter().copied().collect();
-            let track_chains = std::mem::take(&mut graph.track_chains);
-            let mut returned = Vec::with_capacity(track_chains.len());
-            let mut worker_panicked = false;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (index, (buffer, mut chain)) in
-                    track_bufs.iter_mut().zip(track_chains).enumerate()
+        // The DAG consumes the working copies in place. Snapshot windows, stems
+        // and auxiliary captures still require separate pre-routing buffers.
+        // Hosted inserts need per-thread teardown and offline main-loop service.
+        let workers = worker_options
+            .workers()
+            .min(track_bufs.len() + graph.bus_chains.len());
+        let hosted = crate::graph::hosted_effect_count(project) > 0;
+        let mut scheduled = None;
+        if purpose == GraphMixPurpose::Audio
+            && selection.is_none()
+            && window.is_none()
+            && control_only.is_empty()
+            && stems.is_none()
+            && self.aux_buffers.is_empty()
+            && !hosted
+            && workers > 1
+            && fits_offline_flow(
+                layout.render_stereo(),
+                graph
+                    .routing
+                    .iter()
+                    .filter(|route| route.sends.iter().any(|send| send.pre_fader))
+                    .count(),
+                graph.bus_chains.len(),
+            )
+            && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
+        {
+            let transport = project_transport(project, timeline_start, graph.sample_rate);
+            // A failed job may have mutated its chain. Never retry that graph.
+            scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                graph.take_offline_mix(
+                    &mut track_bufs,
+                    &transport,
+                    layout.render_stereo(),
+                    &mut pool,
+                    &PreparedTrackSources,
+                )
+            }))
+            .map_err(|_| "Render refused: an offline graph worker panicked")?
+            .map_err(|error| error.to_string())?;
+            if scheduled.is_none() {
+                graph.set_block_sources(None);
+            } else {
+                #[cfg(test)]
                 {
-                    if !fx_set.contains(&index) || chain.effects.is_empty() {
-                        returned.push((index, chain));
-                        continue;
-                    }
-                    let sample_rate = graph.sample_rate;
-                    let transport = project_transport(project, timeline_start, sample_rate);
-                    handles.push(scope.spawn(move || {
-                        chain.process_with_transport(buffer, sample_rate, Some(transport));
-                        chain.end_processing();
-                        (index, chain)
-                    }));
+                    self.counters.offline_graph_dag += 1;
                 }
-                for handle in handles {
-                    while oc_host::clap_main::offline_main_is_active() && !handle.is_finished() {
-                        // CLI owns the main loop while track effects run in
-                        // parallel. GUI workers have no offline-main scope.
-                        if let Err(error) = oc_host::clap_main::service_offline_main() {
-                            log::warn!("CLAP offline main service: {error}");
+            }
+        }
+        let fx_start = std::time::Instant::now();
+        if scheduled.is_none() {
+            // A window only processes the selected tracks: the rest stay empty and
+            // are skipped by the routing pass. A muted key source still runs so its
+            // tap carries the pre-mute signal.
+            let fx_indices: Vec<usize> = (0..track_bufs.len())
+                .filter(|&index| {
+                    selection.is_none_or(|tracks| tracks.contains(&index))
+                        && post_fx.is_none_or(|buffers| !buffers.contains_key(&index))
+                        && (graph.routing.get(index).is_some_and(|route| !route.mute)
+                            || graph.is_key_source(index))
+                })
+                .collect();
+            if graph.has_track_inputs() {
+                graph.process_track_effects_for(
+                    &mut track_bufs,
+                    Some(project_transport(
+                        project,
+                        timeline_start,
+                        graph.sample_rate,
+                    )),
+                    &fx_indices,
+                );
+            } else {
+                let sample_rate = graph.sample_rate;
+                let transport = project_transport(project, timeline_start, sample_rate);
+                let mut jobs: Vec<_> = track_bufs
+                    .iter_mut()
+                    .zip(&mut graph.track_chains)
+                    .enumerate()
+                    .filter(|(i, (_, chain))| {
+                        !chain.effects.is_empty() && fx_indices.binary_search(i).is_ok()
+                    })
+                    .map(|(_, pair)| pair)
+                    .collect();
+                let group = jobs.len().div_ceil(workers.max(1)).max(1);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = jobs
+                        .chunks_mut(group)
+                        .map(|chunk| {
+                            let transport = &transport;
+                            scope.spawn(move || {
+                                for (buffer, chain) in chunk {
+                                    chain.process_with_transport(
+                                        buffer,
+                                        sample_rate,
+                                        Some(transport.clone()),
+                                    );
+                                    chain.end_processing();
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut failed = false;
+                    for handle in handles {
+                        while oc_host::application_main::offline_main_is_active()
+                            && !handle.is_finished()
+                        {
+                            if let Err(error) = oc_host::application_main::service_offline_main() {
+                                log::warn!("Plugin main service: {error}");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        failed |= handle.join().is_err();
                     }
-                    match handle.join() {
-                        Ok(chain) => returned.push(chain),
-                        Err(_) => worker_panicked = true,
+                    if failed {
+                        return Err("Render refused: a track effect worker panicked");
                     }
-                }
-            });
-            returned.sort_unstable_by_key(|(index, _)| *index);
-            graph.track_chains = returned.into_iter().map(|(_, chain)| chain).collect();
-            if worker_panicked {
-                return Err("Render refused: a track effect worker panicked".into());
+                    Ok(())
+                })?;
             }
         }
         for chain in &mut graph.track_chains {
@@ -1971,17 +2079,21 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        let mut master_buf = graph.mix_processed_once(
-            &mut track_bufs,
-            Some(project_transport(
-                project,
-                timeline_start,
-                graph.sample_rate,
-            )),
-            stems.as_mut(),
-            aux_buffers,
-            worker_options.workers(),
-        );
+        let mut master_buf = if let Some(master) = scheduled {
+            master
+        } else {
+            graph.mix_processed_once(
+                &mut track_bufs,
+                Some(project_transport(
+                    project,
+                    timeline_start,
+                    graph.sample_rate,
+                )),
+                stems.as_mut(),
+                aux_buffers,
+                worker_options.workers(),
+            )
+        };
         for bus in graph.bus_chains.values_mut() {
             bus.chain.end_processing();
         }
@@ -2291,4 +2403,15 @@ fn clear_failed_capture(capture: &mut crate::graph::StemCapture) {
     capture.buses.clear();
     capture.master_inputs.clear();
     capture.pre_master.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn offline_admission_limits_extra_full_span_buffers_before_preparation() {
+    let ten_minutes = 600 * 48_000 * 2;
+    assert!(fits_offline_flow(ten_minutes, 0, 0));
+    assert!(!fits_offline_flow(ten_minutes, 64, 1));
+    assert!(!fits_offline_flow(ten_minutes, 0, 1));
+    assert!(fits_offline_flow(48_000 * 2, 64, 16));
+    assert!(!fits_offline_flow(usize::MAX, 1, 1));
 }

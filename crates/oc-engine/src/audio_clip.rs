@@ -1,15 +1,17 @@
 //! Audio-clip media: symphonia decode, stereo downmix and band-limited resampling.
 //! Runs on the offline/worker render path; the audio callback never calls this.
 
-use crate::clip_pcm::{ClipPreparationError, PcmPlacement};
+use crate::clip_pcm::{ClipCancellation, ClipPreparationError, PcmPlacement};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oc_dsl::ast::{AudioClip, AudioFadeBezier, AudioFadeCurves, Project};
 use symphonia::core::audio::{Channels, SampleBuffer};
-use symphonia::core::codecs::{CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_MP1, CODEC_TYPE_MP2, CODEC_TYPE_MP3, Decoder, DecoderOptions,
+};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader, Packet};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
@@ -239,46 +241,19 @@ pub fn file_duration(path: &Path, file: std::fs::File) -> Result<f64, String> {
     if let Some(seconds) = declared_seconds(&*format) {
         return Ok(seconds);
     }
-    let result = decode_format(format, DecodeLimit::Clip, |_, _, _| Ok(true))?;
+    let result = decode_reader(
+        PacketReader::from_format(format)?,
+        DecodeLimit::Clip,
+        |_, _, _| Ok(true),
+    )?;
     Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
-}
-
-type Format = dyn symphonia::core::formats::FormatReader;
-
-fn declared_seconds(format: &Format) -> Option<f64> {
-    let params = &format.default_track()?.codec_params;
-    let frames = params.n_frames?;
-    let rate = params.sample_rate.filter(|rate| *rate > 0)?;
-    (frames > 0).then(|| frames as f64 / f64::from(rate))
-}
-
-struct PacketDecode {
-    sample_rate: u32,
-    decoded_frames: usize,
-    reached_eof: bool,
-    declared_frames: Option<usize>,
-}
-
-/// The packet callback returns whether more PCM is needed.
-fn decode_until(
-    path: &Path,
-    emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
-) -> Result<PacketDecode, ClipPreparationError> {
-    let file = std::fs::File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("file not found: {}", path.display())
-        } else {
-            format!("cannot open {}: {error}", path.display())
-        }
-    })?;
-    decode_format(probe_file(path, file, true)?, DecodeLimit::Clip, emit)
 }
 
 fn probe_file(
     path: &Path,
     file: std::fs::File,
     enable_gapless: bool,
-) -> Result<Box<Format>, String> {
+) -> Result<Box<dyn FormatReader>, String> {
     let (source, embedded_ogg) = riff_vorbis::open(file)
         .map_err(|error| format!("unsupported or invalid container: {error}"))?;
     let stream = MediaSourceStream::new(source, Default::default());
@@ -310,9 +285,7 @@ enum DecodeLimit {
 impl DecodeLimit {
     fn check(&self, frames: u64, sample_rate: u32) -> Result<(), ClipPreparationError> {
         match *self {
-            Self::Clip if frames > u64::from(sample_rate) * MAX_CLIP_SECONDS => {
-                Err(format!("clip exceeds the {MAX_CLIP_SECONDS}s decode bound").into())
-            }
+            Self::Clip => check_duration(frames, sample_rate),
             Self::Export { rate, max_frames }
                 if rate != sample_rate || frames > max_frames as u64 =>
             {
@@ -331,9 +304,8 @@ pub(crate) fn visit_export_packets(
     max_frames: usize,
     mut emit: impl FnMut(&[f32]),
 ) -> Result<usize, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let result = decode_format(
-        probe_file(path, file, true)?,
+    let result = decode_reader(
+        PacketReader::open(path)?,
         DecodeLimit::Export { rate, max_frames },
         |block, _, _| {
             emit(block);
@@ -343,37 +315,42 @@ pub(crate) fn visit_export_packets(
     Ok(result.decoded_frames)
 }
 
-fn decode_format(
-    mut format: Box<Format>,
+fn declared_seconds(format: &dyn FormatReader) -> Option<f64> {
+    let params = &format.default_track()?.codec_params;
+    let frames = params.n_frames?;
+    let rate = params.sample_rate.filter(|rate| *rate > 0)?;
+    (frames > 0).then(|| frames as f64 / f64::from(rate))
+}
+
+struct PacketDecode {
+    sample_rate: u32,
+    decoded_frames: usize,
+    reached_eof: bool,
+    declared_frames: Option<usize>,
+}
+
+/// The packet callback returns whether more PCM is needed.
+fn decode_until(
+    path: &Path,
+    emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
+) -> Result<PacketDecode, ClipPreparationError> {
+    decode_reader(PacketReader::open(path)?, DecodeLimit::Clip, emit)
+}
+
+fn decode_reader(
+    mut reader: PacketReader,
     limit: DecodeLimit,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
-    let track = format
-        .default_track()
-        .ok_or_else(|| "container has no default audio track".to_string())?;
-    let track_id = track.id;
-    let codec_params = track.codec_params.clone();
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
-        .map_err(|error| format!("unsupported codec: {error}"))?;
-
+    let codec_params = reader.decoder.codec_params().clone();
     let mut sample_rate = codec_params.sample_rate.unwrap_or(0);
     let mut stereo = Vec::new();
     let mut frames = 0_u64;
     let reached_eof = loop {
-        let packet = match format.next_packet() {
-            Ok(packet) => packet,
-            Err(SymphoniaError::IoError(error))
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break true;
-            }
-            Err(error) => return Err(format!("read error: {error}").into()),
+        let Some(packet) = reader.next()? else {
+            break true;
         };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let decoded = match decoder.decode(&packet) {
+        let decoded = match reader.decoder.decode(&packet) {
             Ok(decoded) => decoded,
             Err(SymphoniaError::DecodeError(message)) => {
                 return Err(format!("malformed audio packet: {message}").into());
@@ -457,7 +434,8 @@ pub fn resolve_path(file: &str, root: Option<&Path>) -> Result<PathBuf, String> 
     Ok(root.join(path))
 }
 
-/// Content identity of one clip's media: its length and modification time.
+/// Legacy length and modification time for display. Cache owners use the
+/// handle-derived version from [crate::media_cache::media_key].
 ///
 /// `None` when the file cannot be resolved, is missing or unreadable. The stamp
 /// leaves out the resolved absolute path, so moving a project does not change
@@ -715,7 +693,7 @@ pub(crate) fn clip_playback_pcm(
     )
 }
 
-fn clip_playback_pcm_with_cancel(
+pub(crate) fn clip_playback_pcm_with_cancel(
     cache: &crate::media_cache::MediaCache,
     derived: &crate::derived_cache::DerivedCache,
     project: &Project,
@@ -834,7 +812,7 @@ pub fn mix_into_track_with_caches(
     )
 }
 
-fn validate_mix(clip: &AudioClip) -> Result<(), String> {
+pub(crate) fn validate_mix(clip: &AudioClip) -> Result<(), String> {
     if !clip.gain_db.is_finite()
         || !clip.offset_seconds.is_finite()
         || !clip.fade_in_seconds.is_finite()
@@ -848,57 +826,6 @@ fn validate_mix(clip: &AudioClip) -> Result<(), String> {
             "audio clip '{}': non-finite or negative gain, offset, fade, crossfade or loop",
             clip.name
         ));
-    }
-    Ok(())
-}
-
-/// Prepare an ordinary, untuned lane even for a placement before the seek.
-/// Keep media validation and stretch errors, skipping only the earlier mix.
-#[cfg(feature = "plugin-host")]
-pub(crate) fn mix_direct_clip(
-    buffer: &mut [f32],
-    start: u64,
-    project: &Project,
-    clip: &AudioClip,
-    sample_rate: u32,
-    root: Option<&Path>,
-    cancel: crate::clip_pcm::ClipCancellation<'_>,
-) -> Result<(), String> {
-    cancel.check()?;
-    validate_mix(clip)?;
-    let (key, audio, clock) = clip_playback_pcm_with_cancel(
-        crate::media_cache::shared(),
-        crate::derived_cache::shared(),
-        project,
-        clip,
-        sample_rate,
-        root,
-        cancel,
-    )?;
-    let offset = (clip.offset_seconds * f64::from(sample_rate)).round() as usize;
-    if offset >= audio.frames() {
-        return Ok(());
-    }
-    let lane = crate::clip_lane::ClipLane::from_samples(
-        project,
-        clip,
-        0,
-        sample_rate,
-        key.media,
-        audio,
-        clock,
-    )?;
-    const BLOCK_FRAMES: usize = 16_384;
-    let end = lane
-        .start_frame()
-        .saturating_add(lane.length_frames() as u64);
-    let index = |frame: u64| frame.saturating_sub(start).min((buffer.len() / 2) as u64) as usize;
-    let first = index(lane.start_frame());
-    let last = index(end);
-    for frame in (first..last).step_by(BLOCK_FRAMES) {
-        cancel.check()?;
-        let next = last.min(frame + BLOCK_FRAMES);
-        lane.mix_into(start + frame as u64, &mut buffer[frame * 2..next * 2])?;
     }
     Ok(())
 }
@@ -1034,6 +961,7 @@ fn mix_window(
     let buffer_end = buffer_start.saturating_add((buffer.len() / 2) as u64);
     let first = buffer_start.saturating_sub(start).min(frames as u64) as usize;
     let last = buffer_end.saturating_sub(start).min(frames as u64) as usize;
+    let fixed = points.fixed_gain(gain, fades, frames, first..last);
     for frame in first..last {
         let destination = (start + frame as u64 - buffer_start) as usize * 2;
         let local = if loop_frames > 0 {
@@ -1041,8 +969,11 @@ fn mix_window(
         } else {
             frame
         };
-        let source_seconds = original_file_seconds(local, timing.placement, &timing.clock);
-        let envelope = clip_gain(gain, fades, frame, frames, &points, source_seconds);
+        let envelope = fixed.unwrap_or_else(|| {
+            clip_gain(gain, fades, frame, frames, &points, || {
+                original_file_seconds(local, timing.placement, &timing.clock)
+            })
+        });
         let source = offset + local;
         buffer[destination] += audio[source * 2] * envelope * left;
         buffer[destination + 1] += audio[source * 2 + 1] * envelope * right;
@@ -1138,7 +1069,7 @@ pub(crate) fn clip_gain(
     frame: usize,
     frames: usize,
     points: &ClipGainEnvelope,
-    source_seconds: f64,
+    source_seconds: impl FnOnce() -> f64,
 ) -> f32 {
     let mut envelope = gain;
     if frame < fades.fade_in {
@@ -1171,7 +1102,14 @@ pub(crate) fn clip_gain(
             envelope *= (phase * std::f32::consts::FRAC_PI_2).sin();
         }
     }
-    envelope * points.factor(source_seconds)
+    // Fades use placement frames. Only interpolation between two or more
+    // envelope points needs the inverse stretch, pitch and placement clock.
+    envelope
+        * points.factor(if points.points.len() > 1 {
+            source_seconds()
+        } else {
+            0.0
+        })
 }
 
 /// Converts processed-media frames back to original-file seconds.
@@ -1315,6 +1253,24 @@ impl ClipGainEnvelope {
         }
     }
 
+    /// The fade intervals are relative to the entire placement, even when
+    /// the mixer only requests an interior chunk. A single point holds both ways.
+    pub(crate) fn fixed_gain(
+        &self,
+        gain: f32,
+        fades: ClipFades,
+        frames: usize,
+        range: std::ops::Range<usize>,
+    ) -> Option<f32> {
+        if self.points.len() > 1
+            || range.start < fades.fade_in.max(fades.crossfade)
+            || range.end > frames.saturating_sub(fades.fade_out.max(fades.crossfade))
+        {
+            return None;
+        }
+        Some(gain * self.factor(0.0))
+    }
+
     /// Evaluate the envelope at original-file seconds.
     fn factor(&self, source_seconds: f64) -> f32 {
         let Some(first) = self.points.first() else {
@@ -1416,6 +1372,156 @@ fn downmix_weights(channel: Channels) -> (f32, f32) {
     }
 }
 
+pub(crate) fn source_io(action: &str, path: &Path, error: std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "Access to the source sample was denied. Check file and folder permissions.".into()
+        }
+        std::io::ErrorKind::NotFound => format!("file not found: {}", path.display()),
+        _ => format!("cannot {action} {}: {error}", path.display()),
+    }
+}
+
+struct PacketReader {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+}
+
+impl PacketReader {
+    fn open(path: &Path) -> Result<Self, ClipPreparationError> {
+        let file = std::fs::File::open(path).map_err(|e| source_io("open", path, e))?;
+        Self::from_format(probe_file(path, file, true)?)
+    }
+
+    fn from_format(format: Box<dyn FormatReader>) -> Result<Self, ClipPreparationError> {
+        let track = format
+            .default_track()
+            .ok_or_else(|| "container has no default audio track".to_string())?;
+        let track_id = track.id;
+        let codec_params = track.codec_params.clone();
+        let decoder = symphonia::default::get_codecs()
+            .make(&codec_params, &DecoderOptions::default())
+            .map_err(|error| format!("unsupported codec: {error}"))?;
+
+        Ok(Self {
+            format,
+            decoder,
+            track_id,
+        })
+    }
+
+    fn next(&mut self) -> Result<Option<Packet>, ClipPreparationError> {
+        loop {
+            match self.format.next_packet() {
+                Ok(packet) if packet.track_id() == self.track_id => return Ok(Some(packet)),
+                Ok(_) => continue,
+                Err(SymphoniaError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(format!("read error: {error}").into()),
+            }
+        }
+    }
+}
+
+fn check_duration(frames: u64, rate: u32) -> Result<(), ClipPreparationError> {
+    if frames > u64::from(rate) * MAX_CLIP_SECONDS {
+        return Err(format!("clip exceeds the {MAX_CLIP_SECONDS}s decode bound").into());
+    }
+    Ok(())
+}
+
+/// Validate a discarded prefix without materializing its samples. Ask the
+/// real decoder to check its configuration, then read every packet, including
+/// the last. For these packed codecs all sample bit patterns are legal and
+/// a complete, untrimmed packet has exactly one frame per channel stride.
+/// Any ambiguity goes through the normal decode path, never a header guess.
+#[cfg(any(feature = "plugin-host", test))]
+pub(crate) fn inspect_earlier_audio(
+    path: &Path,
+    cancellation: ClipCancellation<'_>,
+) -> Result<Option<(u32, usize)>, ClipPreparationError> {
+    use symphonia::core::codecs::{
+        CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24LE,
+        CODEC_TYPE_VORBIS,
+    };
+    let mut reader = PacketReader::open(path)?;
+    let width = match reader.decoder.codec_params().codec {
+        CODEC_TYPE_PCM_S16LE => 2,
+        CODEC_TYPE_PCM_S24LE => 3,
+        CODEC_TYPE_PCM_F32LE => 4,
+        // The container duration does not account for all trimming or
+        // packet errors. Run the same decoder and downmix as playback,
+        // discarding each packet before it enters a spool or peak cache.
+        CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS => {
+            let result = decode_reader(reader, DecodeLimit::Clip, |_, _, _| {
+                cancellation.check()?;
+                Ok(true)
+            })?;
+            return Ok(Some((result.sample_rate, result.decoded_frames)));
+        }
+        _ => return Ok(None),
+    };
+    let (spec, capacity) = {
+        let buffer = reader.decoder.last_decoded();
+        (*buffer.spec(), buffer.capacity())
+    };
+    if spec.rate == 0 || !matches!(spec.channels.count(), 1 | 2) {
+        return Ok(None);
+    }
+    let stride = width * spec.channels.count();
+    let mut frames = 0_u64;
+    while let Some(packet) = reader.next()? {
+        cancellation.check()?;
+        let bytes = packet.buf().len();
+        let count = bytes / stride;
+        if !bytes.is_multiple_of(stride)
+            || count == 0
+            || count > capacity
+            || packet.dur() != count as u64
+            || packet.trim_start() != 0
+            || packet.trim_end() != 0
+        {
+            return Ok(None);
+        }
+        frames += count as u64;
+        check_duration(frames, spec.rate)?;
+    }
+    if frames == 0 {
+        return Err("decoded no audio frames".into());
+    }
+    Ok(Some((spec.rate, frames as usize)))
+}
+
+/// Check the same source, crop and stretch plan even when this placement
+/// ends before an independent seek. No earlier audio can reach this mix.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn validate_earlier_media(
+    project: &Project,
+    clip: &AudioClip,
+    rate: u32,
+    root: Option<&Path>,
+    cancellation: crate::clip_pcm::ClipCancellation<'_>,
+) -> Result<(), String> {
+    validate_mix(clip)?;
+    let path = media_path(clip, root)?;
+    let frames = crate::media_cache::shared()
+        .earlier_frames(&path, rate, clip.source_slice, cancellation)
+        .map_err(|error| {
+            error.context(format!(
+                "audio clip '{}': cannot decode {}",
+                clip.name,
+                path.display()
+            ))
+        })?;
+    crate::stretch::resolve(project, clip, rate, frames)?;
+    stereo_offset_frames(clip, rate)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1451,7 +1557,7 @@ mod tests {
         assert_eq!(oc_dsl::parse(&serialized).unwrap(), project);
         let clip = project.audio_clip(0).unwrap();
         let fades = ClipFades::new(clip, 1_000);
-        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), 0.0);
+        let gain = |frame| clip_gain(1.0, fades, frame, 100, &Default::default(), || 0.0);
         assert_eq!(gain(0), 0.0);
         assert!((gain(5) - 0.25).abs() < 1e-6);
         assert_eq!(gain(12), 1.0);
@@ -2295,6 +2401,34 @@ mod tests {
     }
 
     #[test]
+    fn fixed_gain_respects_whole_clip_fades_and_only_reads_a_clock_for_curves() {
+        use super::{ClipFades, ClipGainEnvelope};
+        let fades = ClipFades {
+            fade_in: 7,
+            fade_out: 4,
+            crossfade: 5,
+            ..Default::default()
+        };
+        let mut points = ClipGainEnvelope::default();
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), Some(-0.3));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 6..95), None);
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..96), None);
+        assert_eq!(points.fixed_gain(-0.3, fades, 8, 6..7), None);
+        points.points.push((1.0, -6.0));
+        let held = clip_gain(-0.3, fades, 7, 100, &points, || {
+            panic!("single point read the clock")
+        });
+        assert_eq!(held, -0.3 * 10.0_f32.powf(-6.0 / 20.0));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), Some(held));
+        points.points.push((3.0, 0.0));
+        assert_eq!(points.fixed_gain(-0.3, fades, 100, 7..95), None);
+        assert_eq!(
+            clip_gain(-0.3, fades, 7, 100, &points, || 2.0),
+            -0.3 * 10.0_f32.powf(-3.0 / 20.0)
+        );
+    }
+
+    #[test]
     fn an_empty_gain_envelope_leaves_the_static_gain_alone() {
         let mixed = render_envelope(None, "");
         assert!(
@@ -2309,7 +2443,7 @@ mod tests {
                 123,
                 1000,
                 &Default::default(),
-                0.0,
+                || panic!("empty envelope read the source clock"),
             )
             .to_bits()
                 == 1.0_f32.to_bits(),

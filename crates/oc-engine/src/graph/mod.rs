@@ -33,6 +33,8 @@ mod parallel;
 mod prepared;
 mod process_boundary;
 mod rewind;
+#[cfg(feature = "plugin-host")]
+mod sampler_master;
 mod stem_selection;
 pub use process_boundary::EffectChainProcessError;
 use process_boundary::ProcessBoundary;
@@ -40,7 +42,7 @@ pub use stem_selection::StemCaptureSelection;
 #[cfg(test)]
 mod prepared_tests;
 pub use parallel::{BlockSources, ParallelShape};
-pub use prepared::{PreparationError, PreparedGraphBlock};
+pub use prepared::{PreparationError, PreparedGraphBlock, SeekHistoryGraph};
 use prepared::{PreparedGraph, SignalLookup};
 #[cfg(test)]
 mod channel_equality_tests;
@@ -2617,7 +2619,9 @@ impl AudioGraph {
             } else {
                 position
             };
-            if indices.is_some_and(|indices| !indices.contains(&index)) {
+            if prepared.seek_suspended.get(index) == Some(&true)
+                || indices.is_some_and(|indices| !indices.contains(&index))
+            {
                 continue;
             }
             let tapped = self.key_plan.is_tapped(index);
@@ -3230,6 +3234,10 @@ impl AudioGraph {
             if i >= self.routing.len() {
                 break;
             }
+            if prepared.seek_suspended.get(i) == Some(&true) {
+                track_buf.fill(0.0);
+                continue;
+            }
             let route = &self.routing[i];
 
             // A key tap is post-insert, pre-fader, pre-mute: the chain output,
@@ -3691,6 +3699,22 @@ impl AudioGraph {
             self.ramps.master.apply(master_buf);
         }
         drop(master_stage);
+    }
+
+    fn apply_master_gain(
+        master_buf: &mut [f32],
+        ramp: &mut GainRamp,
+        target: f32,
+        ramp_frames: u32,
+    ) {
+        ramp.set_target(target, ramp_frames);
+        if ramp.is_settled() {
+            if target != 1.0 {
+                simd::apply_uniform_gain(master_buf, target);
+            }
+        } else {
+            ramp.apply(master_buf);
+        }
     }
 
     /// Apply a bus return fader and report whether the return still reaches its

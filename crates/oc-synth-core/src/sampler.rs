@@ -2583,6 +2583,89 @@ mod tests {
     }
 
     #[test]
+    fn centered_stereo_sustain_matches_each_f64_sum_and_final_position() {
+        let dir = TempDir::new("stereo-sustain");
+        let path = dir.join("stereo.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..720_i16 {
+            writer
+                .write_sample(if i < 627 { i * 19 - 6500 } else { -29000 })
+                .unwrap();
+            writer
+                .write_sample(if i < 627 { 9000 - i * 27 } else { 27000 })
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut spec = region(path, 0, 127);
+        spec.offset = Some(7);
+        spec.end = Some(627);
+        spec.ampeg.sustain = 0.681;
+        spec.amp_veltrack = 53.1;
+        let patch = patch_with_regions(vec![spec]);
+        let make = || {
+            let mut sampler = Sampler::from_patch(&patch).unwrap();
+            sampler.note_on(0, 60, 91);
+            sampler.next_stereo(44_100);
+            sampler.next_stereo(44_100);
+            assert_eq!(sampler.voices[0].env_stage, EnvStage::Sustain);
+            sampler
+        };
+        for (mono, pan, spread) in [
+            (false, 0.0, 0.0),
+            (false, 0.25, 0.0),
+            (false, 0.0, -0.31),
+            (true, 0.0, 0.0),
+        ] {
+            let mut actual = make();
+            let mut scalar = make();
+            actual.voices[0].unison_pan = spread;
+            scalar.voices[0].unison_pan = spread;
+            let region = &actual.regions[0];
+            let voice = &mut actual.voices[0];
+            let gain = 0.77451;
+            let levels = VoiceMix::new(region, voice, gain, pan, mono);
+            for count in [1, 255, 17, 256, 96] {
+                let mut sum = [[0.021_f64, -0.319]; 256];
+                let operations = crate::test_alloc::operations(|| {
+                    levels.mix_forward(voice, region, 44_100.0, &mut sum[..count]);
+                });
+                assert_eq!(operations, 0);
+                for frame in &sum[..count] {
+                    let mut expected = [0.021_f64, -0.319];
+                    if let Some((left, right)) = render_sample_voice(
+                        &mut scalar.voices[0],
+                        &scalar.regions,
+                        44_100.0,
+                        gain,
+                        pan,
+                        mono,
+                    ) {
+                        expected[0] += left;
+                        expected[1] += right;
+                    }
+                    assert_eq!(frame.map(f64::to_bits), expected.map(f64::to_bits));
+                }
+                assert_eq!(
+                    voice.position.to_bits(),
+                    scalar.voices[0].position.to_bits()
+                );
+                assert_eq!(voice.finished, scalar.voices[0].finished);
+            }
+            assert!(voice.finished);
+        }
+    }
+
+    #[test]
     fn offline_sampler_windows_match_fractional_slices_and_release_without_heap_work() {
         let dir = TempDir::new("forward-window");
         for (channels, mono, mode) in [

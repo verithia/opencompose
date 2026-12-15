@@ -1206,6 +1206,14 @@ impl SmartSource {
         )
     }
 
+    /// Wire channels receiving a native score's MPE master sustain and resets.
+    pub fn mpe_member_channels(&self, master: u8) -> Option<std::ops::RangeInclusive<u8>> {
+        match &self.source {
+            BlockSource::Synth(synth) => synth.mpe_member_channels(master),
+            _ => None,
+        }
+    }
+
     /// Number of chase messages a hosted source may queue before processing.
     /// Each score message can expand to two MIDI packets. Limiting the batch
     /// to 256 packets leaves room even in the LV2 atom buffer. Native sources

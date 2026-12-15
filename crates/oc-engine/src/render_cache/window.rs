@@ -397,10 +397,16 @@ impl RenderCache {
         let content_end =
             authored_content_end_sample(project, sample_rate, pass.request.end_sample)?;
         let terminal = pass.request.end_sample >= content_end;
-        let direct = plugin_instances.is_empty() && direct_clips(project);
+        let plugin_free = plugin_instances.is_empty();
+        let direct = plugin_free && direct_clips(project);
         // A complete render from zero still builds the reusable master.
-        // Only a history-free graph can bound its tail by the last clip.
-        if terminal && (!direct || pass.request.start_sample == 0) {
+        // A terminal sampler request can prove its exact horizon; a direct
+        // clip graph can bound its tail by the last clip.
+        if terminal
+            && (pass.request.start_sample == 0
+                || !plugin_free
+                || (!direct && pass.request.end_sample > sampler::MAX_FRAMES as u64))
+        {
             return Ok(None);
         }
         let (start, end) = if direct {
@@ -413,7 +419,7 @@ impl RenderCache {
         } else {
             (0, pass.request.end_sample)
         };
-        let mut candidate = !direct && plugin_instances.is_empty();
+        let mut candidate = !direct && plugin_free;
         if let Some(BoundedRange::Sampler(mut prefix)) = self.bounded_range.take()
             && candidate
             && prefix.matches(project, self, sample_rate)
@@ -426,6 +432,11 @@ impl RenderCache {
             }
             // A failed width or residency proof cannot improve on replay.
             candidate = false;
+        }
+        let sampler = candidate && !direct && sampler::eligible(project, sample_rate);
+        let sampler_only = terminal && !direct;
+        if sampler_only && !sampler {
+            return Ok(None);
         }
         let selected: Vec<_> = (0..project.tracks.len()).collect();
         if has_unisolated_clap(project, &selected)? {
@@ -444,7 +455,7 @@ impl RenderCache {
             ScratchRenderPass {
                 purpose: if direct {
                     ScratchPurpose::DirectClips { start }
-                } else if candidate && sampler::eligible(project, sample_rate) {
+                } else if sampler {
                     ScratchPurpose::Sampler {
                         end: pass.request.end_sample,
                     }
@@ -453,7 +464,7 @@ impl RenderCache {
                 },
                 selected: &selected,
                 stems: false,
-                window_end: Some(window_end),
+                window_end: (!sampler_only).then_some(window_end),
                 control_only: &[],
                 workers: pass.workers,
             },
@@ -463,7 +474,7 @@ impl RenderCache {
             self.bounded_range = Some(BoundedRange::Sampler(prefix));
             return Ok(Some(output));
         }
-        if u64::from(scratch.master_latency_samples) > guard {
+        if sampler_only || u64::from(scratch.master_latency_samples) > guard {
             return Ok(None);
         }
         if direct {
@@ -476,7 +487,9 @@ impl RenderCache {
             #[cfg(test)]
             {
                 self.counters.direct_clip_mix_frames += master.len() / 2;
+                self.counters.width_probe_frames += scratch.counters.width_probe_frames;
             }
+            self.direct_widths = std::mem::take(&mut scratch.direct_widths);
         } else {
             let ambiguous: Vec<_> = selected
                 .iter()
@@ -556,6 +569,9 @@ impl RenderCache {
         scratch.control_only = control_only.to_vec();
         scratch.set_resource_root(self.resource_root.clone());
         scratch.set_pre_roll_seconds(self.pre_roll_seconds)?;
+        if matches!(purpose, ScratchPurpose::Sampler { .. }) {
+            scratch.set_minimum_duration(self.minimum_duration_seconds)?;
+        }
         scratch.set_pattern_previews(false);
         scratch.set_post_fx_snapshot_budget(0);
         if stems {
@@ -586,13 +602,11 @@ impl RenderCache {
                 });
                 RenderScope::TrackWidths(selected)
             }
-            ScratchPurpose::Sampler { end } => RenderScope::SamplerWindow(
-                window.as_ref().expect("sampler prefix requires window"),
-                end,
+            ScratchPurpose::Sampler { end } => RenderScope::SamplerWindow(window.as_ref(), end),
+            ScratchPurpose::DirectClips { .. } => RenderScope::DirectClips(
+                window.as_ref().expect("direct clips require a window"),
+                &self.direct_widths,
             ),
-            ScratchPurpose::DirectClips { .. } => {
-                RenderScope::DirectClips(window.as_ref().expect("direct clips require a window"))
-            }
             ScratchPurpose::Audio => match &window {
                 Some(request) => RenderScope::Window(request),
                 None => RenderScope::Tracks(selected),

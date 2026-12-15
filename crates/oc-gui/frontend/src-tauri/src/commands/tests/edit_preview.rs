@@ -108,7 +108,7 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
         std::thread::sleep(Duration::from_millis(1));
     };
     let playback = inner.audio.render_thread.as_ref().unwrap().playback.clone();
-    let before = playback.play_cursor_frames.load(Ordering::Acquire);
+    let before = playback.timeline_frames();
     let base = inner.dsl_source.clone();
     // A headless instance does not load edits on its own, so the side waits
     // for Play.
@@ -124,7 +124,7 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
     assert!(inner.audio.render_dirty);
     assert_eq!(inner.audio.playback_state, PlaybackState::Paused);
     assert!(playback.output_suspended.load(Ordering::Acquire));
-    assert!(playback.play_cursor_frames.load(Ordering::Acquire) >= before);
+    assert!(playback.timeline_frames() >= before);
     assert_eq!(playback.project_loads.load(Ordering::Acquire), 1);
     assert_eq!(
         show_inner(&mut inner, PreviewSide::Base)
@@ -134,7 +134,7 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
         PreviewSide::Base
     );
     assert_eq!(inner.audio.playback_state, PlaybackState::Paused);
-    let parked = playback.play_cursor_frames.load(Ordering::Acquire);
+    let parked = playback.timeline_frames();
     let heard_before = inner.audio.simulated_output_heard_blocks();
     drop(inner);
 
@@ -142,7 +142,7 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if state.lock_inner().audio.simulated_output_heard_blocks() > heard_before
-            && playback.play_cursor_frames.load(Ordering::Acquire) > parked
+            && playback.timeline_frames() > parked
         {
             break;
         }
