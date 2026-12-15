@@ -7515,8 +7515,14 @@ providers:
         let project = dir.join("grid.ocp");
         std::fs::write(
             &project,
-            "@project \"Grid\"\n  tempo: 90\n  time_signature: 3/4\n\n\
-             @track t | instrument: piano/acoustic_grand\n  @phrase p [1:1 - 2:1]\n    C4 q mf\n",
+            r#"@ocp "0.1.0"
+@project "Grid"
+  tempo: 90
+  time_signature: 3/4
+@clip pulse | sample: "pulse.wav"
+@track t
+  clip: pulse [1:1 - 2:1]
+"#,
         )
         .unwrap();
         let value = analyze_notes_tool(&json!({

@@ -32,19 +32,28 @@ pub(crate) fn resolve(
     } else if let Some(render) = crate::render_grid::read(std::path::Path::new(path)) {
         Some((render, GridOrigin::Render))
     } else if let Some(project_path) = project_arg {
-        let limits = oc_dsl::source_map::SourceLimits::default().document;
-        let limit = limits.max_encoded_bytes.min(limits.max_decoded_bytes);
-        let bytes = oc_audio::bounded_file::read_regular_file(std::path::Path::new(&project_path), limit)
-            .map_err(|error| match error {
-                oc_audio::bounded_file::ReadError::Io(_, message) => format!("could not read project '{project_path}': {message}"),
-                oc_audio::bounded_file::ReadError::Invalid(_) => format!("could not read project '{project_path}': expected a stable regular file of at most {limit} bytes"),
-            })?;
-        let source = std::str::from_utf8(&bytes)
-            .map_err(|error| format!("could not read project '{project_path}': {error}"))?;
-        let project = oc_dsl::parse(source)
+        let limits = oc_dsl::source_map::SourceLimits::default();
+        let limit = limits
+            .document
+            .max_encoded_bytes
+            .min(limits.document.max_decoded_bytes);
+        let bytes = oc_audio::bounded_file::read_regular_file(
+            std::path::Path::new(&project_path),
+            limit,
+        )
+        .map_err(|error| match error {
+            oc_audio::bounded_file::ReadError::Io(_, message) => {
+                format!("could not read project '{project_path}': {message}")
+            }
+            oc_audio::bounded_file::ReadError::Invalid(_) => format!(
+                "could not read project '{project_path}': expected a stable regular file of at most {limit} bytes"
+            ),
+        })?;
+        // Reading the opening clock does not require playable media or devices.
+        let document = oc_dsl::authored::parse_bytes(&bytes, limits)
             .map_err(|error| format!("could not parse project '{project_path}': {error}"))?;
         Some((
-            crate::render_grid::RenderGrid::from_project(&project),
+            crate::render_grid::RenderGrid::from_properties(&document.project.properties()),
             GridOrigin::Project(project_path),
         ))
     } else {
@@ -181,6 +190,37 @@ fn parse_time_signature(text: &str) -> Result<(u8, u8), String> {
 mod tests {
     use super::*;
     use crate::render_grid::{self, RenderGrid};
+
+    #[test]
+    fn an_authored_clock_fills_only_the_missing_field_without_loading_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("range.wav");
+        let path = wav.to_str().unwrap();
+        let project = dir.path().join("grid.ocp");
+        std::fs::write(
+            &project,
+            r#"@project
+  tempo: 110
+    @2:1 80
+  time_signature: 4/4
+    @3:1 7/8
+@track drums
+  @clip hit [1:1 - 2:1] | sample: "missing.wav"
+"#,
+        )
+        .unwrap();
+        std::fs::write(render_grid::sidecar_path(&wav), "malformed").unwrap();
+        let project_path = Some(project.to_string_lossy().into_owned());
+        let result = resolve(path, Some(90.0), None, project_path.clone()).unwrap();
+        assert_eq!(result.grid.tempo_bpm, 90.0);
+        assert_eq!(result.grid.time_signature(), "4/4");
+        assert_eq!(result.warnings.len(), 2);
+
+        let result = resolve(path, None, Some("3/4".into()), project_path).unwrap();
+        assert_eq!(result.grid.tempo_bpm, 110.0);
+        assert_eq!(result.grid.time_signature(), "3/4");
+        assert_eq!(result.warnings.len(), 2);
+    }
 
     #[test]
     fn only_missing_grid_fields_use_their_fallback() {

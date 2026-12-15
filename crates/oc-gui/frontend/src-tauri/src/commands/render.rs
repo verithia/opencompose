@@ -1767,7 +1767,7 @@ fn stage_window<'a>(
         None => None,
     };
     cache.clear_render_controls();
-    let grid = crate::render_grid::RenderGrid::from_project(&project);
+    let grid = crate::render_grid::RenderGrid::from_properties(&project.properties);
     let (mut destination, staged) = match (output_path.as_deref(), scratch_bytes) {
         (Some(path), None) => {
             let mut files = RangeFiles::new(Path::new(path))?;

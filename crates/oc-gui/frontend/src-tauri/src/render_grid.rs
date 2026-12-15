@@ -28,16 +28,15 @@ pub(crate) struct RenderGrid {
 }
 
 impl RenderGrid {
-    pub(crate) fn from_project(project: &oc_dsl::ast::Project) -> Self {
+    pub(crate) fn from_properties(properties: &oc_dsl::ast::ProjectProperties) -> Self {
         Self {
-            tempo_bpm: project.properties.tempo,
+            tempo_bpm: properties.tempo,
             time_signature: format!(
                 "{}/{}",
-                project.properties.time_signature.numerator,
-                project.properties.time_signature.denominator
+                properties.time_signature.numerator, properties.time_signature.denominator
             ),
-            tempo_changes: project.properties.tempo_map.len(),
-            meter_changes: project.properties.time_sig_map.len(),
+            tempo_changes: properties.tempo_map.len(),
+            meter_changes: properties.time_sig_map.len(),
         }
     }
 }
