@@ -1127,11 +1127,29 @@ rebuild reads an empty ring, and the wrap becomes a dropout on every pass.
 
 ### What the wrap does
 
-The wrap does not wait for the drain. As soon as the last chunk of the pass is
-in the ring, the render thread rebuilds the pass from the region start while the
-callback plays the queued tail. The rebuild — reload the graph, replay the
-history before the region start — runs behind audio that already exists: it has
-up to the 500 ms lookahead (24 000 frames at 48 kHz) of queued audio to finish in.
+As soon as the last chunk of a pass enters the ring, the render thread rewinds
+the lanes while the callback plays the queued tail. A pass can have up to
+500 ms of lookahead (24 000 frames at 48 kHz).
+
+The worker can replay exact history when the prefix is at most 16 384 frames
+and at most four times the pass length. It checks for transport commands
+between 1 024-frame chunks and checks a separate 20 ms loop deadline before
+the next chunk. A longer prefix or an expired attempt restarts the lanes with
+the channel state and notes already active at the seam, including notes held
+by the sustain pedal after key-up.
+
+The worker uses spare lookahead to prepare a late loop. It checks for commands
+between slices of at most 512 historical events and between delivery batches
+(one lane, at most 128 messages for a hosted instrument). A seek discards a
+partial delivery and resets the affected sources before playing from the new
+position. Later passes reuse the prepared event state for that region and
+schedule. All Sound Off respects the source's own sustain reset behavior. Restored voices start
+with fresh envelopes, and effects restart with fresh history. The worker
+restores held keys without reconstructing earlier voice stealing. Hosted
+instruments receive restoration events in bounded batches in discarded source
+frames, leaving their event capacity available for the first audible block.
+Moving or disarming the loop discards the pending pass and the saved event
+state. A new seek takes over with its own budget.
 
 Two fades keep the seam click-free. The closing chunk fades out over `RESUME_FADE_FRAMES` (96 frames, 2 ms at
 48 kHz), and the chunk that opens the next pass fades in over the same length.
@@ -1157,7 +1175,14 @@ the callback reads two seam frames and applies the existing fade helper.
 drives the production callback over an armed region that ends inside a held
 note. The tone is a 250 Hz sine (a whole 32-frame period at 8 kHz), the region
 starts on a period boundary, and the test reads the block in which the playhead
-wraps.
+wraps. The test sets the interactive seek budget to zero so a wrap that
+incorrectly releases held notes fails regardless of machine speed.
+
+The render-worker tests also force the loop deadline to expire and exercise a
+short region late in the project. They check sound after the restart,
+reuse of the event state on later passes, and that the original pedal lift
+still releases an authored or performance note. A hosted fixture restores a
+held note and 1 280 earlier controls before a full MIDI burst at the loop head.
 
 | Measurement | Measured |
 |---|---|
@@ -1174,11 +1199,9 @@ must be the same sine at the same phase, and it is.
 
 ### What it does not cover
 
-- A rebuild that outlives the queued tail still starves the callback. The rebuild
-  is bounded by the graph, not by the loop, so a project whose load takes longer
-  than the audio in the ring keeps the starve fade on the seam. The early wrap
-  removes the structural silence; it cannot remove a rebuild slower than the
-  audio the ring holds.
+- A slow plugin reset, the first event scan or an unusually slow block can
+  outlast the queued tail. The callback applies its starve fade if that
+  happens. Later passes reuse the prepared restart state.
 - The seam is a 4 ms level notch, not a crossfade. Two fades in sequence dip
   through zero at the junction, so a sustained note loops with a short soft blip
   instead of a dropout. These numbers are measurements only; the seam has not

@@ -567,6 +567,10 @@ impl TakeSession {
     /// Counting them at any poll gives the same roll frame, which is why the
     /// dispatch return is not an input.
     fn resolve_roll(&mut self, playhead: u64, rate: f64) {
+        self.resolve_roll_at(playhead, rate, Instant::now());
+    }
+
+    fn resolve_roll_at(&mut self, playhead: u64, rate: f64, observed: Instant) {
         if self.anchored {
             return;
         }
@@ -576,7 +580,11 @@ impl TakeSession {
             // not ended, so the roll frame is not known.
             return;
         }
-        let elapsed = (self.started.elapsed().as_secs_f64() * rate).round() as u64;
+        let elapsed = (observed
+            .saturating_duration_since(self.started)
+            .as_secs_f64()
+            * rate)
+            .round() as u64;
         self.head_trim_frames = elapsed.saturating_sub(played);
         self.anchored = true;
     }
@@ -1486,19 +1494,28 @@ mod tests {
         // the count-in, then reports the frames played. Whichever poll sees the
         // roll first, the trim is the count-in plus the wait.
         for rolled in [1u64, 512, quarters(2.0)] {
+            session.head_trim_frames = count_in;
             session.anchored = false;
             let elapsed = std::time::Duration::from_secs_f64((roll + rolled) as f64 / rate);
-            session.started = Instant::now() - elapsed;
-            session.resolve_roll(rolled, rate);
+            // Sample the playhead and the test clock at the same instant.
+            // Scheduler latency between two real clock reads can span several frames.
+            session.resolve_roll_at(rolled, rate, session.started + elapsed);
+            assert!(session.anchored);
             assert_eq!(
                 session.head_trim_frames, roll,
                 "a poll {rolled} frames into the roll resolves the same head"
             );
+            session.resolve_roll_at(
+                rolled,
+                rate,
+                session.started + elapsed + std::time::Duration::from_secs(1),
+            );
+            assert_eq!(session.head_trim_frames, roll, "the first anchor must hold");
         }
         // A playhead that has not left the record start has not rolled yet.
         session.anchored = false;
         session.head_trim_frames = count_in;
-        session.resolve_roll(0, rate);
+        session.resolve_roll_at(0, rate, session.started + std::time::Duration::from_secs(1));
         assert!(!session.anchored);
         assert_eq!(session.head_trim_frames, count_in);
     }

@@ -373,7 +373,7 @@ impl super::RenderState {
             self.deferred = None;
         }
         let super::lane_build::Lane {
-            mut source,
+            source,
             mut chain,
             spec,
         } = built;
@@ -382,11 +382,9 @@ impl super::RenderState {
         chain
             .prepare_block(super::CHUNK_FRAMES)
             .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
-        source.set_project_frame(self.dsp_cursor);
         self.renderers[lane] = source;
         self.source_chains[lane] = chain;
         self.source_specs[lane] = spec;
-        self.replay_channel_state(lane);
 
         let target = self.source_tracks[lane];
         let planned = self.track_latency_plan.get(target).copied().unwrap_or(0);
@@ -404,13 +402,14 @@ impl super::RenderState {
                 graph.apply_send_state(&project);
                 graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
             }
-            return self.prepare_streaming();
+            self.prepare_streaming()?;
+        } else {
+            // The stand-in was silent, so the lane's delay lines start empty.
+            self.source_delays[lane] =
+                std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
+            self.admit_lane_outputs(&project, lane, planned);
         }
-        // The stand-in was silent, so the lane's delay lines start empty.
-        self.source_delays[lane] =
-            std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
-        self.admit_lane_outputs(&project, lane, planned);
-        Ok(())
+        self.replay_channel_state(lane)
     }
 
     /// Plan the admitted lane's output pairs and their delay lines without
@@ -448,96 +447,6 @@ impl super::RenderState {
             // block renders in stages.
             self.rebuild_aux_buffers();
             self.prepare_lane_buffers();
-        }
-    }
-
-    /// Send a joining lane the program, controller, bend and pressure values
-    /// its score set before the DSP position, then the notes held there.
-    fn replay_channel_state(&mut self, lane: usize) {
-        let cursor = self.track_event_cursors[lane];
-        let mut latest: Vec<usize> = Vec::new();
-        let mut held: Vec<usize> = Vec::new();
-        let same_slot = |a: &MidiMessage, b: &MidiMessage| -> bool {
-            use MidiMessage::*;
-            match (a, b) {
-                (ProgramChange { channel: x, .. }, ProgramChange { channel: y, .. })
-                | (PitchBend { channel: x, .. }, PitchBend { channel: y, .. })
-                | (ChannelPressure { channel: x, .. }, ChannelPressure { channel: y, .. }) => {
-                    x == y
-                }
-                (
-                    ControlChange {
-                        channel: x,
-                        controller: cx,
-                        ..
-                    }
-                    | ControlChange14 {
-                        channel: x,
-                        controller: cx,
-                        ..
-                    },
-                    ControlChange {
-                        channel: y,
-                        controller: cy,
-                        ..
-                    }
-                    | ControlChange14 {
-                        channel: y,
-                        controller: cy,
-                        ..
-                    },
-                ) => x == y && cx == cy,
-                _ => false,
-            }
-        };
-        for &index in &self.events_by_track[lane][..cursor] {
-            let event = &self.events[index].event;
-            match event {
-                MidiMessage::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                } if *velocity > 0 => {
-                    held.retain(|&other| {
-                        !matches!(self.events[other].event,
-                            MidiMessage::NoteOn { channel: c, note: n, .. } if c == *channel && n == *note)
-                    });
-                    held.push(index);
-                }
-                MidiMessage::NoteOff { channel, note }
-                | MidiMessage::NoteOn {
-                    channel,
-                    note,
-                    velocity: 0,
-                } => held.retain(|&other| {
-                    !matches!(self.events[other].event,
-                        MidiMessage::NoteOn { channel: c, note: n, .. } if c == *channel && n == *note)
-                }),
-                MidiMessage::ProgramChange { .. }
-                | MidiMessage::PitchBend { .. }
-                | MidiMessage::ChannelPressure { .. }
-                | MidiMessage::ControlChange { .. }
-                | MidiMessage::ControlChange14 { .. } => {
-                    latest.retain(|&other| !same_slot(&self.events[other].event, event));
-                    latest.push(index);
-                }
-                _ => {}
-            }
-        }
-        // Programs first, so controllers land on the selected program.
-        latest.sort_by_key(|&index| {
-            (
-                !matches!(self.events[index].event, MidiMessage::ProgramChange { .. }),
-                index,
-            )
-        });
-        for index in latest.into_iter().chain(held) {
-            let event = self.events[index].event.clone();
-            if let Err(error) = self.renderers[lane].send(&event) {
-                log::warn!("[render_thread] a joining lane rejected its channel state: {error}");
-                continue;
-            }
-            super::track_sounding(super::lane_sounding(&mut self.sounding, lane), &event);
         }
     }
 }

@@ -1685,6 +1685,140 @@ fn playing_during_a_paused_seek_limits_preroll() {
     assert!(state.seek_target.is_none());
 }
 
+#[test]
+fn a_position_change_interrupts_loop_history_and_recovers_the_seek_budget() {
+    let mut state = RenderState::new(8_000);
+    state.load_project(&tone_project(), PathBuf::new()).unwrap();
+    state.preroll_budget = std::time::Duration::ZERO;
+    state.start_playing();
+    state
+        .begin_seek(super::SeekTarget::LoopStart(super::LoopRegion {
+            start: 8_000,
+            end: 12_000,
+        }))
+        .unwrap();
+    assert!(state.preroll_deadline.is_some());
+    assert_eq!(state.preroll_chunk(), super::FIRST_CHUNK_FRAMES as u64);
+    state.playing = false;
+    state.update_preroll_deadline();
+    assert!(state.preroll_deadline.is_none());
+    state.start_playing();
+    assert!(state.preroll_deadline.is_some());
+    assert_eq!(state.seek_target, Some(8_000));
+    state.seek_to(12_000).unwrap();
+    assert_eq!(state.seek_target, Some(12_000));
+    assert_eq!(state.loop_seam_fade, 0);
+    assert!(state.preroll_expired());
+}
+
+#[test]
+fn an_expired_loop_preroll_restarts_held_notes_and_skips_history_on_later_passes() {
+    use super::*;
+
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 60
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+@track lead | preset: tone, instrument: synth/lead
+  @phrase held [1:1 - 2:1]
+    C4 w f
+"#,
+    )
+    .unwrap();
+    let mut state = RenderState::new(8_000);
+    state.load_project(&project, PathBuf::new()).unwrap();
+    state.start_playing();
+    let region = LoopRegion {
+        start: 8_000,
+        end: 12_000,
+    };
+    state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+    assert_eq!(state.preroll_chunk(), FIRST_CHUNK_FRAMES as u64);
+    state.preroll_deadline = Some(std::time::Instant::now());
+    assert!(state.preroll_expired());
+    state.finish_expired_preroll().unwrap();
+    state.drain_loop_chase();
+    assert_eq!(state.dsp_cursor, region.start);
+    assert_eq!(
+        state.loop_chase.as_ref().map(|chase| chase.frame),
+        Some(region.start)
+    );
+    let head = state.render_chunk(256);
+    assert!(head.iter().any(|sample| sample.abs() > 0.01));
+    state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+    assert!(
+        state.seek_target.is_none(),
+        "a completed chase owns this seam"
+    );
+    assert_eq!(state.dsp_cursor, region.start);
+    assert_eq!(state.render_chunk(256), head);
+}
+
+#[test]
+fn late_short_loops_restore_pedalled_notes_in_authored_and_performance_lanes() {
+    use super::*;
+
+    let authored = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 cc64 127
+    @0 C4 q
+    @18.25 cc64 0
+@track t
+  clip: c [0 - 24]
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let performance = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {amp.release: 0.02s, amp.sustain: 0.9}
+@track keys | preset: p, instrument: synth/lead
+  performance: { @0 ch0 cc 64 127; @0 ch0 note_on 60 90; @1 ch0 note_off 60 0; @18.25 ch0 cc 64 0; }
+"#,
+    )
+    .unwrap();
+    let region = LoopRegion {
+        start: 72_000,
+        end: 72_256,
+    };
+    for project in [authored, performance] {
+        let mut state = RenderState::new(8_000);
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.start_playing();
+        for _ in 0..3 {
+            state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            state.drain_loop_chase();
+            assert!(state.seek_target.is_none(), "late loops skip prefix DSP");
+            assert_eq!(state.dsp_cursor, region.start);
+            assert!(
+                state.sounding.iter().all(|word| *word == 0),
+                "the key is up"
+            );
+            assert!(
+                state
+                    .render_chunk(256)
+                    .iter()
+                    .any(|sample| sample.abs() > 0.001)
+            );
+        }
+        // The original lift, after the seam, still releases the chased voice.
+        state.render_chunk(CHUNK_FRAMES);
+        let tail = state.render_chunk(CHUNK_FRAMES);
+        assert!(
+            tail[tail.len() - 256..]
+                .iter()
+                .all(|sample| sample.abs() < 0.001)
+        );
+    }
+}
+
 /// A forward seek keeps its history: no lane is rewound or rebuilt.
 #[test]
 fn a_forward_seek_keeps_the_fast_path() {
@@ -5319,11 +5453,26 @@ fn an_expired_preroll_releases_a_note_that_started_before_the_cursor() {
 #[test]
 fn a_loop_seam_read_is_always_one_published_pair() {
     use super::*;
+    use std::sync::mpsc;
+
     let pair = Arc::new(AtomicPair::new());
     pair.store(Some(LoopRegion { start: 0, end: 1 }));
+    // Confirm a distinct publication before the uninterrupted stress run.
+    // Dropping either endpoint releases its peer if the other thread panics.
+    let checkpoint = LoopRegion {
+        start: 40_002,
+        end: 40_003,
+    };
+    let (published, ready) = mpsc::channel();
+    let (resume, held) = mpsc::channel();
     let writer = {
         let pair = Arc::clone(&pair);
         std::thread::spawn(move || {
+            pair.store(Some(checkpoint));
+            published.send(()).unwrap();
+            if held.recv().is_err() {
+                return;
+            }
             for index in 1..=20_000_u64 {
                 pair.store(Some(LoopRegion {
                     start: index * 2,
@@ -5332,7 +5481,9 @@ fn a_loop_seam_read_is_always_one_published_pair() {
             }
         })
     };
-    let mut reads = 0;
+    ready.recv().unwrap();
+    assert_eq!(pair.load(), Some(checkpoint));
+    resume.send(()).unwrap();
     while !writer.is_finished() {
         if let Some(region) = pair.load() {
             assert_eq!(
@@ -5341,11 +5492,9 @@ fn a_loop_seam_read_is_always_one_published_pair() {
                 "a torn pair was read: {region:?}"
             );
             assert_eq!(region.start % 2, 0, "a torn pair was read: {region:?}");
-            reads += 1;
         }
     }
     writer.join().unwrap();
-    assert!(reads > 0, "the reader saw a published pair");
     assert_eq!(
         pair.load(),
         Some(LoopRegion {
@@ -5451,12 +5600,15 @@ fn a_loop_pass_ends_at_silence() {
 /// phase question: it may dip through the fades, but it may not go silent.
 #[test]
 fn a_loop_that_ends_inside_a_note_wraps_without_a_silent_callback() {
-    expect_fed(loop_seam_run);
+    // The long region uses DSP preroll, the short region uses event replay.
+    for length in [4096, 2048] {
+        expect_fed(|| loop_seam_run(length));
+    }
 }
 
 /// One attempt at the seam check, with the run abandoned at the stage a starve
 /// interrupted.
-fn loop_seam_run() -> Option<String> {
+fn loop_seam_run(length: u64) -> Option<String> {
     use super::*;
     let sample_rate = 8_000u32;
     let block = 32usize;
@@ -5483,9 +5635,12 @@ fn loop_seam_run() -> Option<String> {
     handle
         .wait_project_loaded(std::time::Duration::from_secs(5))
         .unwrap();
-    // 2.000 s to 2.512 s at 8 kHz: the region ends inside the held note, and
+    // Make an accidental interactive seek expire on its first chunk.
+    // The loop still has to recover the note that starts at frame zero.
+    handle.send(RenderCommand::TestPrerollBudget(std::time::Duration::ZERO));
+    // Start at 2.000 s at 8 kHz: the region ends inside the held note, and
     // its distance from zero prices the preroll the wrap rebuilds.
-    let (region_start, region_end) = (16_000u64, 20_096u64);
+    let (region_start, region_end) = (16_000u64, 16_000 + length);
     handle.playback.set_loop_region(Some(LoopRegion {
         start: region_start,
         end: region_end,
@@ -5647,6 +5802,15 @@ fn loop_seam_run() -> Option<String> {
 /// marker can only be the discarded pass.
 #[test]
 fn disabling_loop_discards_the_queued_wrapped_pass() {
+    disabling_loop_discards_wrapped_pass(false);
+}
+
+#[test]
+fn disabling_loop_while_paused_discards_the_queued_wrapped_pass() {
+    disabling_loop_discards_wrapped_pass(true);
+}
+
+fn disabling_loop_discards_wrapped_pass(pause: bool) {
     use super::*;
     let sample_rate = 8_000u32;
     let block = 256usize;
@@ -5730,7 +5894,24 @@ fn disabling_loop_discards_the_queued_wrapped_pass() {
         std::thread::sleep(period);
     }
     let toggled = blocks.len();
-    handle.playback.set_loop_enabled(false);
+    if pause {
+        handle.send(RenderCommand::Pause);
+        let (entered, paused) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        handle.send(RenderCommand::TestBarrier { entered, release });
+        paused
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        handle.playback.set_loop_enabled(false);
+        handle.send(RenderCommand::Play {
+            start_frame: handle.playback.timeline_frames(),
+            resume: true,
+            end_frame: None,
+        });
+        resume.send(()).unwrap();
+    } else {
+        handle.playback.set_loop_enabled(false);
+    }
 
     // Keep playing until the marker: the forward timeline, not the loop.
     let horizon = marker + 4 * block as u64;
