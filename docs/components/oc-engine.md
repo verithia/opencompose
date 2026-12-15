@@ -33,6 +33,13 @@ analysis tools the GUI and the agent surface call.
 | [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | The offline worker pool: tracks render in parallel, the graph sums sequentially. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
+## WAV analysis
+
+The WAV reader visits normalized interleaved samples from the selected frame
+range on the same open file. Note analysis folds these samples directly to a
+mono detector buffer. Comparison keeps separate channels and requires a
+complete passage. Each caller chooses its own rounding and end-of-file rules.
+
 ## Depends on
 
 `oc-audio`, `oc-diag`, `oc-dsl`, `oc-dsp`, `oc-synth` and optionally `oc-host`.
