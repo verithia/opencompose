@@ -281,6 +281,7 @@ struct FlowBlock<'a> {
     source_latencies: &'a [u32],
     performance_sends: &'a HashMap<(usize, String), crate::performance_send::SendEnvelope>,
     prepared_tracks: &'a [prepared::PreparedTrack],
+    seek_suspended: &'a [bool],
     track_taps: &'a prepared::PreparedSignals,
     send_start: u64,
     ramp_frames: u32,
@@ -702,9 +703,11 @@ impl AudioGraph {
             .parallel
             .take()
             .expect("prepared graphs carry a plan");
+        let seek_suspended = &prepared.seek_suspended;
         for &index in &plan.free_tracks {
-            if !self.routing.get(index).is_some_and(|route| route.mute)
-                || self.key_plan.is_tapped(index)
+            if seek_suspended.get(index) != Some(&true)
+                && (!self.routing.get(index).is_some_and(|route| route.mute)
+                    || self.key_plan.is_tapped(index))
             {
                 self.tap_spectrum(&SpectrumTarget::Track(index), &track_buffers[index]);
             }
@@ -720,7 +723,9 @@ impl AudioGraph {
             let free = &plan.free_tracks;
             let result = workers.dispatch(free.len(), &|job| {
                 let index = free[job];
-                if routing.get(index).is_some_and(|route| route.mute) && !key_plan.is_tapped(index)
+                if seek_suspended.get(index) == Some(&true)
+                    || (routing.get(index).is_some_and(|route| route.mute)
+                        && !key_plan.is_tapped(index))
                 {
                     return;
                 }
@@ -742,6 +747,9 @@ impl AudioGraph {
             } else {
                 position
             };
+            if seek_suspended.get(index) == Some(&true) {
+                continue;
+            }
             let tapped = self.key_plan.is_tapped(index);
             if self.routing.get(index).is_some_and(|route| route.mute) && !tapped {
                 continue;
@@ -1128,6 +1136,7 @@ impl AudioGraph {
                 source_latencies: &self.source_latencies,
                 performance_sends: &self.performance_sends,
                 prepared_tracks: &prepared.tracks,
+                seek_suspended: &prepared.seek_suspended,
                 track_taps: &prepared.track_taps,
                 send_start,
                 ramp_frames,
@@ -1280,6 +1289,12 @@ impl BusJobs<'_> {
     /// Runs once per block for `track`, after every source of the track and
     /// before any bus that hears it or reads its key.
     unsafe fn run_track(&self, flow: &FlowBlock<'_>, track: usize) {
+        if flow.seek_suspended.get(track) == Some(&true) {
+            // SAFETY: this track job owns its buffer. Its default block
+            // result already excludes it from all routes.
+            unsafe { flow.buffers.get(track) }.fill(0.0);
+            return;
+        }
         // SAFETY: guaranteed by the caller: no other job touches this track's
         // buffer, chain, width, block entry, pre-fader copy or ramps now.
         let (buffer, chain, width, block, pre_fader) = unsafe {
