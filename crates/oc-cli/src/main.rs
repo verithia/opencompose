@@ -1141,14 +1141,10 @@ fn run() -> Result<()> {
         Commands::ValidateBuiltinEffects { input, sample_rate } => {
             let project = project::read(&input)?.lower()?;
             print_legacy_effect_warnings(&project);
-            let builtin_project = builtin_effect_project(&project)
-                .map_err(|e| anyhow::anyhow!("Preset resolution failed: {e}"))?;
-            oc_engine::graph::AudioGraph::try_from_project_with_resources(
-                &builtin_project,
+            oc_engine::graph::AudioGraph::validate_builtin_graph(
+                &project,
                 sample_rate,
-                &[],
                 input.parent(),
-                None,
             )
             .map_err(|e| anyhow::anyhow!("Built-in DSP preflight failed: {e}"))?;
             println!(
@@ -1374,7 +1370,6 @@ fn run() -> Result<()> {
                     mp3_vbr,
                     dither,
                     no_dither,
-                    report,
                 },
             )
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -1437,6 +1432,10 @@ fn run() -> Result<()> {
                 || stems.is_some()
                 || minimum_duration_seconds != 0.0
                 || !project.audio_clips().is_empty()
+                || project
+                    .tracks
+                    .iter()
+                    .any(|track| track.performance.is_some())
                 || oc_engine::render::has_gain_automation(&project)
                 || project
                     .presets
@@ -1625,7 +1624,11 @@ fn run() -> Result<()> {
                 }
             }
             if report {
-                print_level_report(&output, exported)?;
+                print_level_report(
+                    &output,
+                    &spec,
+                    exported.ok_or_else(|| anyhow::anyhow!("Missing mix report"))?,
+                )?;
             }
             if collect_stages {
                 log_stage_table(&oc_engine::stage_log::take());
@@ -2808,50 +2811,21 @@ fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
     }
 }
 
-fn builtin_effect_project(project: &oc_dsl::ast::Project) -> Result<oc_dsl::ast::Project, String> {
-    fn keep_builtin(effects: &mut Vec<oc_dsl::ast::Effect>) {
-        effects.retain(|effect| !matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)));
-    }
-    let mut project = oc_dsl::preset::resolve(project)?;
-    for track in &mut project.tracks {
-        keep_builtin(&mut track.effects);
-    }
-    for preset in &mut project.presets {
-        keep_builtin(&mut preset.effects);
-    }
-    for bus in &mut project.buses {
-        keep_builtin(&mut bus.effects);
-    }
-    if let Some(master) = &mut project.master {
-        keep_builtin(&mut master.effects);
-    }
-    Ok(project)
-}
-
 /// Print peak, true peak, RMS, crest and integrated loudness of a rendered file.
 ///
 /// The file has already been quantised, so a clipped mix reads 0.00 dBFS here;
 /// the encoder's pre-clamp report names the level the mix actually reached.
 fn print_level_report(
     path: &std::path::Path,
-    report: Option<oc_engine::encode::EncodeReport>,
+    spec: &oc_engine::encode::EncodeSpec,
+    report: oc_engine::encode::EncodeReport,
 ) -> anyhow::Result<()> {
-    let buffer = oc_engine::analysis::read_wav(path).map_err(|e| anyhow::anyhow!("{}", e))?;
-    let channels = buffer.channel_count().max(1);
-    let frames = buffer.frames();
-    if frames == 0 || channels == 0 {
+    let Some((metrics, true_peak)) = oc_engine::analysis::measure_export(path, spec, &report)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?
+    else {
         println!("  Level: empty file");
         return Ok(());
-    }
-    let mut interleaved = Vec::with_capacity(frames * 2);
-    for frame in 0..frames {
-        let left = buffer.channels[0][frame] as f32;
-        let right = buffer.channels.get(1).map_or(left, |c| c[frame] as f32);
-        interleaved.push(left);
-        interleaved.push(right);
-    }
-    let metrics = oc_engine::analysis::measure_stereo_interleaved(&interleaved, buffer.sample_rate);
-    let true_peak = oc_engine::analysis::true_peak_dbfs(&interleaved);
+    };
     let loudness = metrics
         .integrated_lufs
         .map_or("—".to_string(), |lufs| format!("{lufs:.1} LUFS"));
@@ -2859,20 +2833,18 @@ fn print_level_report(
         "  Level: peak {:.2} dBFS, true peak {:.2} dBTP, RMS {:.2} dBFS, crest {:.1} dB, {loudness}",
         metrics.peak_dbfs, true_peak, metrics.rms_dbfs, metrics.crest_db
     );
-    if let Some(report) = report {
-        println!(
-            "  Mix before quantisation: peak {:+.2} dBFS, true peak {:+.2} dBTP{}",
-            report.pre_clamp_peak_dbfs,
-            report.pre_clamp_true_peak_dbfs,
-            if report.clipped {
-                " (clipped at full scale in the written file)"
-            } else if report.above_full_scale {
-                " (peaks above full scale; the float file keeps them)"
-            } else {
-                ""
-            }
-        );
-    }
+    println!(
+        "  Mix before quantisation: peak {:+.2} dBFS, true peak {:+.2} dBTP{}",
+        report.pre_clamp_peak_dbfs,
+        report.pre_clamp_true_peak_dbfs,
+        if report.clipped {
+            " (clipped at full scale in the written file)"
+        } else if report.above_full_scale {
+            " (peaks above full scale; the float file keeps them)"
+        } else {
+            ""
+        }
+    );
     Ok(())
 }
 
@@ -2951,8 +2923,6 @@ struct EncodeFlags {
     mp3_vbr: Option<u8>,
     dither: bool,
     no_dither: bool,
-    /// `--report` re-reads the written file as WAV.
-    report: bool,
 }
 
 /// Effective export options: flags win, then the project header, then the
@@ -3011,12 +2981,6 @@ fn resolve_encode_spec(
             _ => "dither is a WAV option: FLAC is lossless, so dither would be stored, not removed"
                 .into(),
         });
-    }
-    if flags.report && container == oc_dsl::ast::ExportContainer::Mp3 {
-        return Err(
-            "--report re-reads the written file as WAV; an MP3 export is lossy, so drop --report"
-                .into(),
-        );
     }
     if flags.dither {
         spec.wav.dither = true;
@@ -4033,13 +3997,6 @@ mod tests {
                     ..Default::default()
                 },
                 "no dither step",
-            ),
-            (
-                super::EncodeFlags {
-                    report: true,
-                    ..Default::default()
-                },
-                "--report",
             ),
         ];
         for (flags, expected) in cases {

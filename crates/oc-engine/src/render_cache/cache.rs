@@ -863,18 +863,32 @@ impl RenderCache {
                     };
                     let is_drum = oc_dsl::instruments::is_drum_instrument(&track.instrument);
                     let (output_gain_db, output_pan) = crate::soundfont::preset_output(preset);
-                    // Per-track duration: last event in this track + tail.
-                    // This avoids rendering 54s of silence for a track with 3s of content.
-                    let track_last_event = events_by_track[i]
+                    // Scheduled command order also breaks equal-sample MIDI ties.
+                    let events: Vec<_> = match &performance[i] {
+                        Some(commands) => commands
+                            .iter()
+                            .map(|command| MidiEvent {
+                                time_samples: command.sample,
+                                track_index: i,
+                                event: command.midi_message(),
+                            })
+                            .collect(),
+                        None => events_by_track[i]
+                            .iter()
+                            .map(|event| (*event).clone())
+                            .collect(),
+                    };
+                    // The release budget starts at this lane's last event.
+                    let track_last_event = events
                         .iter()
-                        .map(|e| e.time_samples)
+                        .map(|event| event.time_samples)
                         .max()
                         .unwrap_or(0);
                     let track_duration =
                         track_last_event as f64 / sample_rate as f64 + tail_seconds;
                     Ok(crate::render_parallel::TrackRenderJob {
                         track_index: i,
-                        events: events_by_track[i].iter().map(|e| (*e).clone()).collect(),
+                        events,
                         total_duration_seconds: track_duration,
                         is_drum_track: is_drum,
                         dynamic_ramps,

@@ -72,7 +72,7 @@ impl MixerChain<'_> {
                 EffectChainBuild {
                     project: Some(project),
                     sample_rate: graph.sample_rate,
-                    checked: true,
+                    mode: crate::graph::GraphBuildMode::Checked,
                     properties: &project.properties,
                     owner: &self.target,
                     place: &self.place,
@@ -286,7 +286,7 @@ mod tests {
             EffectChainBuild {
                 project: Some(&project),
                 sample_rate: 48_000,
-                checked: true,
+                mode: crate::graph::GraphBuildMode::Checked,
                 properties: &project.properties,
                 owner: "track:0",
                 place: "track:0",
@@ -307,7 +307,7 @@ mod tests {
             EffectChainBuild {
                 project: Some(&project),
                 sample_rate: 48_000,
-                checked: true,
+                mode: crate::graph::GraphBuildMode::Checked,
                 properties: &project.properties,
                 owner: "track:0",
                 place: "track:0",

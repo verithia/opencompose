@@ -234,6 +234,13 @@ pub struct StreamingSourcePreparation<'a> {
     pub workers: crate::render_parallel::RenderWorkerOptions,
 }
 
+/// Commands and worker budget used to prepare a streaming performance lane.
+#[derive(Clone, Copy)]
+pub struct PerformanceSourcePreparation<'a> {
+    pub commands: &'a [oc_synth::performance::ScheduledCommand],
+    pub workers: crate::render_parallel::RenderWorkerOptions,
+}
+
 /// Instrument implementation behind one streaming lane.
 pub enum BlockSource {
     Synth(Box<OpenSynth>),
@@ -270,11 +277,31 @@ impl BlockSource {
         fallback_font: &Path,
         sample_rate: u32,
         tempo: f64,
-        commands: &[oc_synth::performance::ScheduledCommand],
+        preparation: PerformanceSourcePreparation<'_>,
         root: Option<&Path>,
     ) -> Result<Self, String> {
+        let PerformanceSourcePreparation { commands, workers } = preparation;
         validate_performance_preparation(commands, sample_rate, tempo)?;
         let preset = preset.ok_or("performance requires an explicit preset")?;
+        if crate::soundfont::is_explicit_source(preset) {
+            let messages: Vec<_> = commands
+                .iter()
+                .map(oc_synth::performance::ScheduledCommand::midi_message)
+                .collect();
+            let events: Vec<_> = messages.iter().collect();
+            return Self::new_streaming(
+                Some(preset),
+                params,
+                fallback_font,
+                sample_rate,
+                tempo,
+                root,
+                StreamingSourcePreparation {
+                    events: &events,
+                    workers,
+                },
+            );
+        }
         if preset.source.as_deref() == Some("builtin")
             && preset.plugin.as_deref() == Some(oc_synth::synth::PLUGIN_ID)
         {
@@ -331,7 +358,8 @@ impl BlockSource {
         }
         match self {
             Self::Performance(p) if offset == 0 => p.send(command),
-            Self::Performance(_) => {
+            Self::SoundFont(p) if offset == 0 => p.send(&command.midi_message()),
+            Self::Performance(_) | Self::SoundFont(_) => {
                 Err("native performance must dispatch at an event boundary".into())
             }
             Self::Clap(p) => p.queue_performance_command(command, offset, block_frames),
@@ -1318,7 +1346,7 @@ impl SmartSource {
 mod tests {
     #[test]
     fn performance_streaming_matches_offline_across_blocks_and_seek_replay() {
-        use super::{BlockSource, SourceOutput};
+        use super::{BlockSource, PerformanceSourcePreparation, SourceOutput};
         use oc_dsl::performance::ChannelCommand::*;
         use oc_synth::performance::ScheduledCommand;
         const RATE: u32 = 8000;
@@ -1448,7 +1476,10 @@ mod tests {
                 std::path::Path::new("unused.sf2"),
                 RATE,
                 120.0,
-                &commands,
+                PerformanceSourcePreparation {
+                    commands: &commands,
+                    workers: Default::default(),
+                },
                 None,
             )
             .unwrap();

@@ -88,7 +88,9 @@ fn system_au_instrument_renders_into_the_mix() {
 
 #[test]
 fn au_performance_keeps_controller_timing_in_export_and_streaming() {
-    use crate::block_source::{BlockSource, SmartSource, SourceOutput};
+    use crate::block_source::{
+        BlockSource, PerformanceSourcePreparation, SmartSource, SourceOutput,
+    };
     use oc_dsl::timing::ProjectClock;
 
     if oc_host::au_instance::resolve_component("Apple: DLSMusicDevice").is_err() {
@@ -131,7 +133,10 @@ fn au_performance_keeps_controller_timing_in_export_and_streaming() {
             Path::new("unused.sf2"),
             RATE,
             120.0,
-            &commands,
+            PerformanceSourcePreparation {
+                commands: &commands,
+                workers: Default::default(),
+            },
             None,
         )
         .unwrap();

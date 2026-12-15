@@ -63,6 +63,10 @@ fn render(dir: &Path, text: &str, font: &Path, output: &Path, extra: &[&str]) {
         output.file_stem().unwrap().to_string_lossy()
     ));
     std::fs::write(&source, text).unwrap();
+    render_input(&source, font, output, extra);
+}
+
+fn render_input(source: &Path, font: &Path, output: &Path, extra: &[&str]) {
     let mut args = vec![
         "render",
         source.to_str().unwrap(),
@@ -80,6 +84,42 @@ fn render(dir: &Path, text: &str, font: &Path, output: &Path, extra: &[&str]) {
         "render failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn soundfont_fallback_plays_ordered_performance_from_a_score_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let font = fixture_font(dir);
+    let text = r#"@project
+  tempo: 120
+@preset kit
+  source: soundfont
+  program: 0
+@track keys | preset: kit, instrument: piano/acoustic_grand
+  performance: { @0.125 ch0 program 0; @0.125 ch0 note_on 60 100; @0.165 ch0 cc 123 0; }
+"#;
+    let source = dir.join("performance.ocpc");
+    std::fs::write(&source, crate::snapshot(text)).unwrap();
+    let output = dir.join("performance.wav");
+    render_input(&source, &font, &output, &["--pre-roll", "0"]);
+    let frames: Vec<_> = hound::WavReader::open(&output)
+        .unwrap()
+        .samples::<i16>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let attack = 3_000 * 2;
+    assert!(
+        frames[..attack]
+            .iter()
+            .all(|sample| sample.unsigned_abs() <= 1)
+    );
+    assert!(
+        frames[attack..attack + 1024]
+            .iter()
+            .any(|sample| sample.unsigned_abs() > 120)
+    );
+    assert!(channel_rms(&output, 0) > 0.001);
 }
 
 #[test]

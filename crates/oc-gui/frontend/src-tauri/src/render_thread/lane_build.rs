@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oc_dsl::ast::{PresetDef, Project, Track};
-use oc_engine::block_source::{BlockSource, SmartSource};
+use oc_engine::block_source::{BlockSource, PerformanceSourcePreparation, SmartSource};
 use oc_engine::graph::EffectChain;
 use oc_engine::interpret::MidiMessage;
 use oc_engine::render_parallel::RenderWorkerOptions;
@@ -90,7 +90,7 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                 soundfont_path,
                 sample_rate,
                 project.properties.tempo,
-                commands,
+                PerformanceSourcePreparation { commands, workers },
                 root,
             ),
             None if let Some(preset) = preset

@@ -745,6 +745,114 @@ fn add_tone(font: &mut Font, name: &str, bank: u16, program: u16, frequency: f64
     );
 }
 
+#[test]
+fn ordered_soundfont_performance_keeps_program_channel_and_release() {
+    const RATE: u32 = 44_100;
+    let temporary = tempfile::tempdir().unwrap();
+    let mut font = Font::new("Ordered performance");
+    add_tone(&mut font, "default", 0, 0, 441.0);
+    add_tone(&mut font, "selected", 0, 1, 882.0);
+    add_tone(&mut font, "percussion", 128, 1, 1_323.0);
+    let font = font.write(&temporary.path().join("ordered.sf2"));
+    let text = r#"@project
+  tempo: 120
+@preset tone
+  source: soundfont
+  program: 0
+@track performance | preset: tone, instrument: piano/acoustic_grand
+  performance: { @0.125 ch0 program 1; @0.125 ch0 note_on 60 100; @0.25 ch0 cc 123 0; @0.625 ch9 program 1; @0.625 ch9 note_on 60 100; @0.75 ch9 note_off 60 37; }
+"#;
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    let mut export = |text| {
+        let project = oc_dsl::parse(text).unwrap();
+        cache
+            .render_incremental(&project, &font, RATE, &mut Default::default())
+            .unwrap()
+    };
+
+    let output = export(text);
+    let leg = left(&output);
+    let frequency = |window| dominant_frequency(&leg[window], f64::from(RATE), 300.0, 1500.0, 1.0);
+    assert!((frequency(3_500..5_250) - 882.0).abs() < 6.0);
+    assert!((frequency(14_500..16_250) - 1_323.0).abs() < 6.0);
+    assert!(
+        rms(&leg[6_500..8_000]) < 1e-5,
+        "CC123 releases the first channel"
+    );
+    assert!(
+        rms(&leg[17_500..19_000]) < 1e-5,
+        "note-off releases the drum channel"
+    );
+
+    let different_velocity = text.replace("note_off 60 37", "note_off 60 127");
+    assert_eq!(
+        export(&different_velocity),
+        output,
+        "the zone owns the release envelope"
+    );
+    let swapped = text.replace(
+        "program 1; @0.125 ch0 note_on 60 100",
+        "note_on 60 100; @0.125 ch0 program 1",
+    );
+    let swapped = left(&export(&swapped));
+    let default = dominant_frequency(&swapped[3_500..5_250], f64::from(RATE), 300.0, 1500.0, 1.0);
+    assert!(
+        (default - 441.0).abs() < 6.0,
+        "the note keeps the program selected at its own command: {default}"
+    );
+}
+
+#[test]
+fn ordered_soundfont_rejects_delegated_sends_before_loading_the_bank() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing_font = directory.path().join("missing.sf2");
+    let project = oc_dsl::parse(
+        r#"@project
+@preset tone
+  source: soundfont
+  program: 0
+  params: {performance.send91.bus: "room", performance.send91.initial: 12}
+@track performed | preset: tone, instrument: piano/acoustic_grand
+  mix: | send(room: 50%)
+  performance: { @0 ch0 note_on 60 100; @1 ch0 cc 91 32; }
+@bus room
+  routes: [master]
+"#,
+    )
+    .unwrap();
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    let error = cache
+        .render_full(&project, &missing_font, 8_000, &mut Default::default())
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "performance send delegation requires builtin.open_synth"
+    );
+    assert!(cache.master_buffer().is_none());
+}
+
+#[test]
+fn ordered_soundfont_performance_past_the_offline_limit_is_refused() {
+    let font = fixture();
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone
+  source: soundfont
+  program: 0
+@track performance | preset: tone, instrument: piano/acoustic_grand
+  performance: { @1202 ch0 note_on 60 100; @1203 ch0 note_off 60 0; }
+"#,
+    )
+    .unwrap();
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    let error = cache
+        .render_full(&project, &font, 8000, &mut Default::default())
+        .unwrap_err();
+    assert!(error.contains("600 seconds"), "{error}");
+    assert!(cache.master_buffer().is_none());
+}
+
 /// The fundamental of a short note rendered after `prefix` MIDI messages.
 fn selected_tone(prefix: &[MidiMessage]) -> f64 {
     let mut font = Font::new("Bank select");

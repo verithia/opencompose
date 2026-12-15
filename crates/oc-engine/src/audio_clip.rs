@@ -17,6 +17,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 pub mod resize;
+mod riff_vorbis;
 
 /// Decoded stereo PCM at its native rate. Shared so cached entries are cloned cheaply.
 pub struct DecodedAudio {
@@ -240,7 +241,11 @@ pub fn file_duration(path: &Path, file: std::fs::File) -> Result<f64, String> {
     if let Some(seconds) = declared_seconds(&*format) {
         return Ok(seconds);
     }
-    let result = decode_reader(PacketReader::from_format(format)?, |_, _, _| Ok(true))?;
+    let result = decode_reader(
+        PacketReader::from_format(format)?,
+        DecodeLimit::Clip,
+        |_, _, _| Ok(true),
+    )?;
     Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
 }
 
@@ -249,9 +254,13 @@ fn probe_file(
     file: std::fs::File,
     enable_gapless: bool,
 ) -> Result<Box<dyn FormatReader>, String> {
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let (source, embedded_ogg) = riff_vorbis::open(file)
+        .map_err(|error| format!("unsupported or invalid container: {error}"))?;
+    let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+    if embedded_ogg {
+        hint.with_extension("ogg");
+    } else if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
         hint.with_extension(extension);
     }
     let probed = symphonia::default::get_probe()
@@ -266,6 +275,44 @@ fn probe_file(
         )
         .map_err(|error| format!("unsupported or invalid container: {error}"))?;
     Ok(probed.format)
+}
+
+enum DecodeLimit {
+    Clip,
+    Export { rate: u32, max_frames: usize },
+}
+
+impl DecodeLimit {
+    fn check(&self, frames: u64, sample_rate: u32) -> Result<(), ClipPreparationError> {
+        match *self {
+            Self::Clip => check_duration(frames, sample_rate),
+            Self::Export { rate, max_frames }
+                if rate != sample_rate || frames > max_frames as u64 =>
+            {
+                Err("Decoded mix exceeds the export frame count or changed sample rate".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A published mix can span many source clips. Its writer supplies the
+/// admission bound, including any format-specific padding.
+pub(crate) fn visit_export_packets(
+    path: &Path,
+    rate: u32,
+    max_frames: usize,
+    mut emit: impl FnMut(&[f32]),
+) -> Result<usize, String> {
+    let result = decode_reader(
+        PacketReader::open(path)?,
+        DecodeLimit::Export { rate, max_frames },
+        |block, _, _| {
+            emit(block);
+            Ok(true)
+        },
+    )?;
+    Ok(result.decoded_frames)
 }
 
 fn declared_seconds(format: &dyn FormatReader) -> Option<f64> {
@@ -287,11 +334,12 @@ fn decode_until(
     path: &Path,
     emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
-    decode_reader(PacketReader::open(path)?, emit)
+    decode_reader(PacketReader::open(path)?, DecodeLimit::Clip, emit)
 }
 
 fn decode_reader(
     mut reader: PacketReader,
+    limit: DecodeLimit,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
     let codec_params = reader.decoder.codec_params().clone();
@@ -320,7 +368,7 @@ fn decode_reader(
         downmix(&mut stereo, buffer.samples(), spec.channels)?;
         let offset = frames;
         frames += (stereo.len() / 2) as u64;
-        check_duration(frames, sample_rate)?;
+        limit.check(frames, sample_rate)?;
         if !emit(&stereo, sample_rate, offset as usize)? {
             break false;
         }
@@ -1165,6 +1213,18 @@ pub(crate) struct WindowTiming {
     pub(crate) placement: PcmPlacement,
 }
 
+impl WindowTiming {
+    /// A gain envelope can keep its source times when the window is printed
+    /// from frame zero at the current sample rate.
+    pub(crate) fn source_time_matches_baked_file(&self) -> bool {
+        self.placement.offset == 0
+            && !self.placement.reverse
+            && self.clock.ratio == 1.0
+            && self.clock.pitch_factor == 1.0
+            && self.clock.warp.is_empty()
+    }
+}
+
 /// One conversion from a destination clip frame to original-file seconds.
 pub(crate) fn original_file_seconds(
     destination_frame: usize,
@@ -1409,7 +1469,7 @@ pub(crate) fn inspect_earlier_audio(
         // packet errors. Run the same decoder and downmix as playback,
         // discarding each packet before it enters a spool or peak cache.
         CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS => {
-            let result = decode_reader(reader, |_, _, _| {
+            let result = decode_reader(reader, DecodeLimit::Clip, |_, _, _| {
                 cancellation.check()?;
                 Ok(true)
             })?;
@@ -1476,6 +1536,20 @@ pub(crate) fn validate_earlier_media(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exported_mix_uses_writer_bounds_even_beyond_one_clip() {
+        use super::{DecodeLimit, MAX_CLIP_SECONDS};
+        let frames = 48_000 * MAX_CLIP_SECONDS + 1;
+        let bound = DecodeLimit::Export {
+            rate: 48_000,
+            max_frames: frames as usize,
+        };
+        assert!(DecodeLimit::Clip.check(frames, 48_000).is_err());
+        bound.check(frames, 48_000).unwrap();
+        assert!(bound.check(frames + 1, 48_000).is_err());
+        assert!(bound.check(1, 44_100).is_err());
+    }
+
     #[test]
     fn shaped_fades_round_trip_and_use_amplitude_easing() {
         use super::{ClipFades, clip_gain};
@@ -1700,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn stereo_offset_precedes_trim_loop_and_clip_fade_even_after_seek() {
+    fn stereo_offset_precedes_trim_loop_and_clip_fade_with_reverse_even_after_seek() {
         use super::mix_into_track;
 
         const RATE: u32 = 48_000;
@@ -1721,15 +1795,18 @@ mod tests {
         }
         wav.finalize().unwrap();
 
-        for (seconds, delayed, trim, loop_frames) in [
-            ("1ms", 0, 0, 0),
-            ("-1ms", 1, 24, 4_800),
-            ("1ms", 0, 72, 4_800),
+        for (seconds, delayed, trim, loop_frames, reverse) in [
+            ("1ms", 0, 0, 0, false),
+            ("-1ms", 1, 24, 4_800, false),
+            ("1ms", 0, 72, 4_800, false),
+            ("1ms", 0, 0, 0, true),
+            ("-1ms", 1, 24, 4_800, true),
+            ("1ms", 0, 72, 4_800, true),
         ] {
             let project = oc_dsl::parse(&format!(
                 "@project \"Test\"\n  tempo: 120\n\
                  @audio_clip hit [1:1 - 2:1] | track: tape\n  file: \"hit.wav\"\n  \
-                 stereo_offset: {seconds}\n  offset: {}s\n  loop: {}s\n  \
+                 stereo_offset: {seconds}\n  offset: {}s\n  loop: {}s\n  reverse: {reverse}\n  \
                  placement_end: -1.8s\n  fade_out: 2ms\n\
                  @track tape | instrument: audio/clip\n",
                 trim as f64 / f64::from(RATE),
@@ -1767,6 +1844,18 @@ mod tests {
             )
             .unwrap();
             assert_ne!(key.hash(), unshifted_key.hash());
+            let pass = if loop_frames == 0 { 9600 } else { loop_frames };
+            assert_eq!(analysis_audio.len(), 2 * pass);
+            let at_source = |frame: usize, channel| {
+                // Mirror a single pass about its trimmed endpoints. A stereo
+                // delay can reach beyond its far endpoint into adjacent media.
+                let frame = if reverse {
+                    trim + pass - 1 + trim - frame
+                } else {
+                    frame
+                };
+                media[frame * 2 + channel]
+            };
             for (frame, pair) in mixed.chunks_exact(2).enumerate() {
                 let source = trim
                     + if loop_frames == 0 {
@@ -1779,12 +1868,12 @@ mod tests {
                     let delay = if channel == delayed { 48 } else { 0 };
                     let expected = source
                         .checked_sub(delay)
-                        .map_or(0.0, |source| media[source * 2 + channel] * fade);
+                        .map_or(0.0, |source| at_source(source, channel) * fade);
                     assert_eq!(sample, expected, "frame {frame}, channel {channel}");
                     if frame < loop_frames || loop_frames == 0 {
                         let dry = source
                             .checked_sub(delay)
-                            .map_or(0.0, |source| media[source * 2 + channel]);
+                            .map_or(0.0, |source| at_source(source, channel));
                         assert_eq!(analysis_audio[frame * 2 + channel], dry);
                     }
                 }

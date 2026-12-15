@@ -666,11 +666,18 @@ impl HostedProgress {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GraphBuildMode {
+    BestEffort,
+    Checked,
+    BuiltinsOnly,
+}
+
 /// What every chain of one graph build shares.
 #[derive(Clone, Copy)]
 struct ChainContext<'a> {
     sample_rate: u32,
-    checked: bool,
+    mode: GraphBuildMode,
     touch: Option<&'a Arc<touch::TouchRegistry>>,
     resource_root: Option<&'a Path>,
     hosted: Option<&'a HostedProgress>,
@@ -679,7 +686,7 @@ struct ChainContext<'a> {
 struct EffectChainBuild<'a> {
     project: Option<&'a Project>,
     sample_rate: u32,
-    checked: bool,
+    mode: GraphBuildMode,
     properties: &'a oc_dsl::ast::ProjectProperties,
     owner: &'a str,
     place: &'a str,
@@ -722,7 +729,7 @@ impl EffectChain {
             EffectChainBuild {
                 project: None,
                 sample_rate,
-                checked: true,
+                mode: GraphBuildMode::Checked,
                 properties: &oc_dsl::ast::ProjectProperties::default(),
                 owner: "",
                 place: "",
@@ -1857,7 +1864,7 @@ impl AudioGraph {
             let root = self.resource_root.as_deref();
             let context = ChainContext {
                 sample_rate: self.sample_rate,
-                checked: true,
+                mode: GraphBuildMode::Checked,
                 touch,
                 resource_root: root,
                 hosted: None,
@@ -2033,7 +2040,7 @@ impl AudioGraph {
             project,
             sample_rate,
             source_latencies,
-            false,
+            GraphBuildMode::BestEffort,
             GraphLiveInputs::default(),
             None,
         )
@@ -2096,20 +2103,39 @@ impl AudioGraph {
             project,
             sample_rate,
             source_latencies,
-            true,
+            GraphBuildMode::Checked,
             live,
             resource_root,
         )
+    }
+
+    /// Validate built-in processors at their authored indices without opening
+    /// any external plug-ins. A skipped insert still occupies its slot.
+    pub fn validate_builtin_graph(
+        project: &Project,
+        sample_rate: u32,
+        resource_root: Option<&Path>,
+    ) -> Result<(), String> {
+        Self::build_project(
+            project,
+            sample_rate,
+            &[],
+            GraphBuildMode::BuiltinsOnly,
+            GraphLiveInputs::default(),
+            resource_root,
+        )
+        .map(drop)
     }
 
     fn build_project(
         project: &Project,
         sample_rate: u32,
         source_latencies: &[u32],
-        checked: bool,
+        mode: GraphBuildMode,
         live: GraphLiveInputs,
         resource_root: Option<&Path>,
     ) -> Result<Self, String> {
+        let checked = mode != GraphBuildMode::BestEffort;
         // Authoritative render entry points reject resolution errors. Preserve
         // this legacy infallible graph API for already-validated callers.
         let resolved = if checked {
@@ -2135,7 +2161,7 @@ impl AudioGraph {
             build_report.map(|report| HostedProgress::start(report, hosted_effect_count(project)));
         let context = ChainContext {
             sample_rate,
-            checked,
+            mode,
             touch: touch.as_ref(),
             resource_root,
             hosted: hosted.as_ref(),
@@ -4385,7 +4411,7 @@ fn build_track_chain(
 ) -> Result<EffectChain, String> {
     let ChainContext {
         sample_rate,
-        checked,
+        mode,
         touch,
         resource_root,
         hosted,
@@ -4408,7 +4434,7 @@ fn build_track_chain(
         EffectChainBuild {
             project: Some(project),
             sample_rate,
-            checked,
+            mode,
             properties: &project.properties,
             owner: "",
             place: &place,
@@ -4426,7 +4452,7 @@ fn build_track_chain(
             EffectChainBuild {
                 project: Some(project),
                 sample_rate,
-                checked,
+                mode,
                 properties: &project.properties,
                 owner: &format!("track:{index}"),
                 place: &place,
@@ -4461,7 +4487,7 @@ fn build_bus_chain(
 ) -> Result<EffectChain, String> {
     let ChainContext {
         sample_rate,
-        checked,
+        mode,
         touch,
         resource_root,
         hosted,
@@ -4478,7 +4504,7 @@ fn build_bus_chain(
         EffectChainBuild {
             project: Some(project),
             sample_rate,
-            checked,
+            mode,
             properties: &project.properties,
             owner: &owner,
             place: &format!("bus '{}'", bus.name),
@@ -4506,7 +4532,7 @@ fn build_bus_chain(
 fn build_master_chain(project: &Project, context: ChainContext<'_>) -> Result<EffectChain, String> {
     let ChainContext {
         sample_rate,
-        checked,
+        mode,
         touch,
         resource_root,
         hosted,
@@ -4522,7 +4548,7 @@ fn build_master_chain(project: &Project, context: ChainContext<'_>) -> Result<Ef
         EffectChainBuild {
             project: Some(project),
             sample_rate,
-            checked,
+            mode,
             properties: &project.properties,
             owner: "master",
             place: "master",
@@ -4566,7 +4592,7 @@ fn build_effect_chain_selection<'a>(
     let EffectChainBuild {
         project,
         sample_rate,
-        checked,
+        mode,
         properties,
         owner,
         place,
@@ -4575,6 +4601,7 @@ fn build_effect_chain_selection<'a>(
         linked_lanes,
         hosted,
     } = context;
+    let checked = mode != GraphBuildMode::BestEffort;
     let lanes = effect_lanes_by_index(effects, automation, checked)?;
     let mut linked: HashMap<usize, Vec<&linked_automation::LinkedLane>> = HashMap::new();
     for lane in linked_lanes {
@@ -4597,10 +4624,11 @@ fn build_effect_chain_selection<'a>(
             .get(&index)
             .is_some_and(|lanes| lanes.iter().any(|lane| matches(lane.parameter.as_str())))
     };
-    let transport = if effects.iter().enumerate().any(|(index, effect)| {
-        (!effect.bypass || slot_lanes(index, Some(SlotControl::Enabled)))
-            && matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_))
-    }) {
+    let transport = if mode != GraphBuildMode::BuiltinsOnly
+        && effects.iter().enumerate().any(|(index, effect)| {
+            (!effect.bypass || slot_lanes(index, Some(SlotControl::Enabled)))
+                && matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_))
+        }) {
         let transport = oc_audio::PluginTransport::from_project(0, sample_rate, properties);
         if checked {
             Some(transport?)
@@ -4642,6 +4670,12 @@ fn build_effect_chain_selection<'a>(
     let mut chain = EffectChain::new();
     for (index, effect) in effects.iter().enumerate() {
         if selected.is_some_and(|selected| selected != index) {
+            continue;
+        }
+        if mode == GraphBuildMode::BuiltinsOnly
+            && matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_))
+        {
+            chain.effects.push(Box::new(Bypassed));
             continue;
         }
         rewind::validate_recreate(effect, owner, place)?;

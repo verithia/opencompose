@@ -7,6 +7,8 @@
 
 /// Beat-evidence helpers used by analysis.
 pub mod beat_evidence;
+mod export;
+pub use export::measure_export;
 
 use std::path::Path;
 
@@ -1150,27 +1152,31 @@ pub fn level_metrics(buffer: &AudioBuffer) -> LevelMetrics {
     } else {
         (sum_squares / count as f64).sqrt()
     };
+    let loudness = loudness(buffer);
     LevelMetrics {
         peak_dbfs: db(peak),
         rms_dbfs: db(rms),
         crest_db: db(peak) - db(rms),
-        integrated_lufs: integrated_lufs(buffer),
-        short_term_max_lufs: short_term_max_lufs(buffer),
+        integrated_lufs: loudness.integrated(),
+        short_term_max_lufs: loudness.short_term_max(),
     }
 }
 
-fn biquad(input: &[f64], b: [f64; 3], a: [f64; 3]) -> Vec<f64> {
-    let mut output = vec![0.0; input.len()];
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
-    for (out, &x0) in output.iter_mut().zip(input) {
-        let y0 = b[0] * x0 + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2;
-        *out = y0;
-        x2 = x1;
-        x1 = x0;
-        y2 = y1;
-        y1 = y0;
+#[derive(Default)]
+struct Biquad {
+    input: [f64; 2],
+    output: [f64; 2],
+}
+
+impl Biquad {
+    fn process(&mut self, x: f64, b: [f64; 3], a: [f64; 3]) -> f64 {
+        let [x1, x2] = self.input;
+        let [y1, y2] = self.output;
+        let y = b[0] * x + b[1] * x1 + b[2] * x2 - a[1] * y1 - a[2] * y2;
+        self.input = [x, x1];
+        self.output = [y, y1];
+        y
     }
-    output
 }
 
 /// Windowed-sinc resampling; amplitude preserving and adequate for loudness
@@ -1184,136 +1190,157 @@ fn resample(channel: &[f64], source_rate: u32, target_rate: u32) -> Vec<f64> {
     }
     let ratio = f64::from(target_rate) / f64::from(source_rate);
     let out_len = ((channel.len() as f64) * ratio).round().max(1.0) as usize;
-    let half = 32isize;
-    let cutoff_hz = f64::from(source_rate.min(target_rate)) * 0.5;
-    let cutoff = cutoff_hz / f64::from(source_rate);
-    let mut output = vec![0.0; out_len];
-    for (index, out) in output.iter_mut().enumerate() {
-        let position = index as f64 / ratio;
-        let center = position.floor() as isize;
-        let mut sum = 0.0;
-        let mut norm = 0.0;
-        for tap in -half + 1..=half {
-            let source = center + tap;
-            if source < 0 || source as usize >= channel.len() {
-                continue;
-            }
-            let offset = source as f64 - position;
-            let sinc = if offset.abs() < 1e-12 {
-                1.0
-            } else {
-                (2.0 * std::f64::consts::PI * cutoff * offset).sin()
-                    / (std::f64::consts::PI * offset)
-            };
-            let window = 0.5 + 0.5 * (std::f64::consts::PI * offset / half as f64).cos();
-            let coefficient = 2.0 * cutoff * sinc * window;
-            sum += channel[source as usize] * coefficient;
-            norm += coefficient;
-        }
-        *out = if norm.abs() > 1e-12 { sum / norm } else { sum };
-    }
-    output
-}
-
-fn k_weighted(buffer: &AudioBuffer) -> Vec<Vec<f64>> {
-    const SHELF_B: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
-    const SHELF_A: [f64; 3] = [1.0, -1.69065929318241, 0.73248077421585];
-    const HIGHPASS_B: [f64; 3] = [1.0, -2.0, 1.0];
-    const HIGHPASS_A: [f64; 3] = [1.0, -1.99004745483398, 0.99007225036621];
-    buffer
-        .channels
-        .iter()
-        .map(|channel| {
-            let resampled = resample(channel, buffer.sample_rate, 48_000);
-            let shelf = biquad(&resampled, SHELF_B, SHELF_A);
-            biquad(&shelf, HIGHPASS_B, HIGHPASS_A)
+    (0..out_len)
+        .map(|index| {
+            interpolated(
+                index as f64 / ratio,
+                source_rate,
+                target_rate,
+                channel.len(),
+                |i| channel[i],
+            )
         })
         .collect()
 }
 
-/// Integrated loudness of the given samples. Silence and passages shorter
-/// than the meter window have no integrated reading.
-pub fn integrated_lufs(buffer: &AudioBuffer) -> Option<f64> {
-    let weighted = k_weighted(buffer);
-    let frames = weighted.iter().map(Vec::len).min().unwrap_or(0);
-    let window = (0.4_f64 * 48_000.0).round() as usize;
-    let hop = (0.1_f64 * 48_000.0).round() as usize;
-    if frames < window || window == 0 || hop == 0 {
-        return None;
-    }
-    let mut channel_sum = vec![0.0; frames];
-    for channel in &weighted {
-        for (sum, &sample) in channel_sum.iter_mut().zip(channel) {
-            *sum += sample * sample;
+const RESAMPLE_HALF: usize = 32;
+
+fn interpolated(
+    position: f64,
+    source_rate: u32,
+    target_rate: u32,
+    end: usize,
+    sample: impl Fn(usize) -> f64,
+) -> f64 {
+    let half = RESAMPLE_HALF as isize;
+    let cutoff = f64::from(source_rate.min(target_rate)) * 0.5 / f64::from(source_rate);
+    let center = position.floor() as isize;
+    let mut sum = 0.0;
+    let mut norm = 0.0;
+    for tap in -half + 1..=half {
+        let source = center + tap;
+        if source < 0 || source as usize >= end {
+            continue;
         }
+        let offset = source as f64 - position;
+        let sinc = if offset.abs() < 1e-12 {
+            1.0
+        } else {
+            (2.0 * std::f64::consts::PI * cutoff * offset).sin() / (std::f64::consts::PI * offset)
+        };
+        let window = 0.5 + 0.5 * (std::f64::consts::PI * offset / half as f64).cos();
+        let coefficient = 2.0 * cutoff * sinc * window;
+        sum += sample(source as usize) * coefficient;
+        norm += coefficient;
     }
-    let mut cumulative = vec![0.0; frames + 1];
-    for index in 0..frames {
-        cumulative[index + 1] = cumulative[index] + channel_sum[index];
-    }
-    let mut powers = Vec::new();
-    let mut start = 0;
-    while start + window <= frames {
-        powers.push((cumulative[start + window] - cumulative[start]) / window as f64);
-        start += hop;
-    }
-    if powers.is_empty() {
-        return None;
-    }
-    let loudness: Vec<f64> = powers
-        .iter()
-        .map(|power| LOUDNESS_OFFSET_LU + 10.0 * power.max(1e-12).log10())
-        .collect();
-    let absolute: Vec<bool> = loudness.iter().map(|value| *value > -70.0).collect();
-    let absolute_powers: Vec<f64> = powers
-        .iter()
-        .zip(&absolute)
-        .filter_map(|(power, keep)| keep.then_some(*power))
-        .collect();
-    if absolute_powers.is_empty() {
-        return None;
-    }
-    let relative = LOUDNESS_OFFSET_LU
-        + 10.0 * (absolute_powers.iter().sum::<f64>() / absolute_powers.len() as f64).log10()
-        - 10.0;
-    let kept: Vec<f64> = powers
-        .iter()
-        .zip(&loudness)
-        .filter_map(|(power, value)| (*value > relative).then_some(*power))
-        .collect();
-    if kept.is_empty() {
-        return None;
-    }
-    Some(LOUDNESS_OFFSET_LU + 10.0 * (kept.iter().sum::<f64>() / kept.len() as f64).log10())
+    if norm.abs() > 1e-12 { sum / norm } else { sum }
 }
 
-/// Loudest 3 s short-term window (BS.1770-4), no gating.
-fn short_term_max_lufs(buffer: &AudioBuffer) -> Option<f64> {
-    let weighted = k_weighted(buffer);
-    let frames = weighted.iter().map(Vec::len).min().unwrap_or(0);
-    let window = (3.0_f64 * 48_000.0).round() as usize;
-    let hop = (0.1_f64 * 48_000.0).round() as usize;
-    if frames < window || hop == 0 {
-        return None;
+#[derive(Default)]
+struct KWeight {
+    shelf: Biquad,
+    highpass: Biquad,
+}
+
+impl KWeight {
+    fn process(&mut self, sample: f64) -> f64 {
+        const SHELF_B: [f64; 3] = [1.53512485958697, -2.69169618940638, 1.19839281085285];
+        const SHELF_A: [f64; 3] = [1.0, -1.69065929318241, 0.73248077421585];
+        const HIGHPASS_B: [f64; 3] = [1.0, -2.0, 1.0];
+        const HIGHPASS_A: [f64; 3] = [1.0, -1.99004745483398, 0.99007225036621];
+        let y = self.shelf.process(sample, SHELF_B, SHELF_A);
+        self.highpass.process(y, HIGHPASS_B, HIGHPASS_A)
     }
-    let mut channel_sum = vec![0.0; frames];
-    for channel in &weighted {
-        for (sum, &sample) in channel_sum.iter_mut().zip(channel) {
-            *sum += sample * sample;
+}
+
+const METER_RATE: u32 = 48_000;
+const HOP_FRAMES: usize = METER_RATE as usize / 10;
+
+// Store one cumulative energy reading per 100 ms, regardless of the number
+// of channels or packet boundaries. Both meters use the same aligned hops.
+#[derive(Default)]
+struct Loudness {
+    energy: f64,
+    frames: usize,
+    ends: Vec<f64>,
+}
+
+impl Loudness {
+    fn push(&mut self, power: f64) {
+        self.energy += power;
+        self.frames += 1;
+        if self.frames == HOP_FRAMES {
+            self.ends.push(self.energy);
+            self.frames = 0;
         }
     }
-    let mut cumulative = vec![0.0; frames + 1];
-    for index in 0..frames {
-        cumulative[index + 1] = cumulative[index] + channel_sum[index];
+
+    fn windows(&self, hops: usize) -> impl Iterator<Item = f64> + '_ {
+        self.ends
+            .iter()
+            .enumerate()
+            .skip(hops - 1)
+            .map(move |(i, &end)| {
+                let start = i.checked_sub(hops).map_or(0.0, |j| self.ends[j]);
+                (end - start) / (hops * HOP_FRAMES) as f64
+            })
     }
-    let mut loudest = f64::NEG_INFINITY;
-    let mut start = 0;
-    while start + window <= frames {
-        let power = (cumulative[start + window] - cumulative[start]) / window as f64;
-        loudest = loudest.max(power);
-        start += hop;
+
+    fn integrated(&self) -> Option<f64> {
+        let gated_mean = |gate: f64| {
+            let mut sum = 0.0;
+            let mut count = 0usize;
+            for power in self.windows(4) {
+                if LOUDNESS_OFFSET_LU + 10.0 * power.max(1e-12).log10() > gate {
+                    sum += power;
+                    count += 1;
+                }
+            }
+            (count > 0).then(|| LOUDNESS_OFFSET_LU + 10.0 * (sum / count as f64).log10())
+        };
+        let relative = gated_mean(-70.0)? - 10.0;
+        gated_mean(relative)
     }
-    (loudest > 1e-12).then(|| LOUDNESS_OFFSET_LU + 10.0 * loudest.log10())
+
+    fn short_term_max(&self) -> Option<f64> {
+        let loudest = self.windows(30).fold(f64::NEG_INFINITY, f64::max);
+        (loudest > 1e-12).then(|| LOUDNESS_OFFSET_LU + 10.0 * loudest.log10())
+    }
+}
+
+fn loudness(buffer: &AudioBuffer) -> Loudness {
+    let mut meter = Loudness::default();
+    let mut filters: Vec<_> = buffer.channels.iter().map(|_| KWeight::default()).collect();
+    let frames = buffer.channels.iter().map(Vec::len).min().unwrap_or(0);
+    if frames == 0 || buffer.sample_rate == 0 {
+        return meter;
+    }
+    let ratio = f64::from(METER_RATE) / f64::from(buffer.sample_rate);
+    for frame in 0..(frames as f64 * ratio).round() as usize {
+        let mut power = 0.0;
+        for (channel, filter) in buffer.channels.iter().zip(&mut filters) {
+            let x = if buffer.sample_rate == METER_RATE {
+                channel[frame]
+            } else {
+                interpolated(
+                    frame as f64 / ratio,
+                    buffer.sample_rate,
+                    METER_RATE,
+                    channel.len(),
+                    |i| channel[i],
+                )
+            };
+            let y = filter.process(x);
+            power += y * y;
+        }
+        meter.push(power);
+    }
+    meter
+}
+
+/// Integrated loudness is unavailable for silence and passages below 400 ms.
+pub fn integrated_lufs(buffer: &AudioBuffer) -> Option<f64> {
+    loudness(buffer).integrated()
 }
 
 // ============================================================================
@@ -3630,7 +3657,9 @@ mod tests {
             let single = sine_buffer(1_000.0, 0.5, 4.0, rate);
             let channel = single.channels[0].clone();
             let dual = stereo(channel.clone(), channel.clone());
-            let file = short_term_max_lufs(&dual).expect("the file meter reads");
+            let file = loudness(&dual)
+                .short_term_max()
+                .expect("the file meter reads");
             let mut live = oc_dsp::loudness::ShortTermLoudness::new(rate);
             let mut interleaved = Vec::with_capacity(channel.len() * 2);
             for sample in &channel {

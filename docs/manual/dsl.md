@@ -54,6 +54,8 @@ Starting tempos and tempo changes accept 1–999 quarter notes per minute (BPM).
 
 A preset supplies the sound for every instrument that references it. Give a SoundFont its `program:` or identify a device by its `source:` and `plugin:`. Use `params:` for overrides. Give an independent variation a new name and copy its settings. A [kit](../drum-kit.md) also supplies a preset.
 
+See [SoundFont performance in score snapshots](syntax.md#soundfont-performance-in-score-snapshots) to render an existing ordered MIDI stream.
+
 ```ocp
 @preset dusk | source: builtin, plugin: "builtin.open_synth"
   params: {synth_version: 2, filter.cutoff: 1400Hz}

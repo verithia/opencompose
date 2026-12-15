@@ -39,6 +39,39 @@ pub fn schedule(
 }
 
 impl ScheduledCommand {
+    /// Channel message for consumers that use note identity without release
+    /// velocity. Native dispatch can use the original command or MIDI bytes.
+    pub fn midi_message(&self) -> crate::MidiMessage {
+        use crate::MidiMessage;
+
+        let channel = self.channel;
+        match self.message {
+            ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
+                channel,
+                note,
+                velocity,
+            },
+            ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
+            ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
+                channel,
+                controller,
+                value,
+            },
+            ChannelCommand::ProgramChange { program } => {
+                MidiMessage::ProgramChange { channel, program }
+            }
+            ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
+            ChannelCommand::ChannelPressure { pressure } => {
+                MidiMessage::ChannelPressure { channel, pressure }
+            }
+            ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
+                channel,
+                note,
+                pressure,
+            },
+        }
+    }
+
     /// Exact channel-voice MIDI 1 bytes, padded to three bytes for native hosts.
     pub fn midi_packet(&self) -> [u8; 3] {
         let ch = self.channel;

@@ -4213,6 +4213,75 @@ fn failed_replacement_never_commits_partial_render_state() {
 }
 
 #[test]
+fn soundfont_performance_stream_export_and_seek_preserve_order() {
+    let font = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../oc-engine/tests/fixtures/minimal-test.sf2");
+    let score = r#"@project
+  tempo: 120
+    @1:2 90
+@preset tone
+  source: soundfont
+  program: 0
+@track performed | preset: tone, instrument: piano/acoustic_grand
+  performance: {
+    @0.125 ch0 program 0; @0.125 ch0 note_on 60 100; @0.15 ch0 cc 64 127;
+    @0.165 ch0 note_off 60 70; @0.2 ch0 cc 64 0; @0.25 ch1 note_on 67 90;
+    @0.4 ch1 cc 123 0; @0.4 ch1 note_on 60 100;
+  }
+"#;
+    let project = oc_dsl::parse(score).unwrap();
+    const RATE: u32 = 48_000;
+    let mut streamed = RenderState::new(RATE);
+    streamed.load_project(&project, font.clone()).unwrap();
+    assert!(
+        streamed.events.is_empty(),
+        "score defaults must stay off the performance lane"
+    );
+    let mut continuous = Vec::new();
+    while continuous.len() < 10_000 * 2 {
+        let block = streamed.render_chunk(79);
+        assert!(!block.is_empty(), "{:?}", streamed.render_error);
+        continuous.extend(block);
+    }
+    assert!(continuous[..3_000 * 2].iter().all(|&sample| sample == 0.0));
+    assert!(
+        continuous[4_050 * 2..4_600 * 2]
+            .iter()
+            .any(|sample| sample.abs() > 0.001)
+    );
+
+    let offline = oc_engine::render_cache::RenderCache::new()
+        .render_full(&project, &font, RATE, &mut HashMap::new())
+        .unwrap();
+    assert_eq!(&continuous[..], &offline[..continuous.len()]);
+
+    let reversed = oc_dsl::parse(&score.replace(
+        "@0.4 ch1 cc 123 0; @0.4 ch1 note_on 60 100;",
+        "@0.4 ch1 note_on 60 100; @0.4 ch1 cc 123 0;",
+    ))
+    .unwrap();
+    let reversed = oc_engine::render_cache::RenderCache::new()
+        .render_full(&reversed, &font, RATE, &mut HashMap::new())
+        .unwrap();
+    let retrigger = 9_600 * 2;
+    assert_eq!(offline[..retrigger], reversed[..retrigger]);
+    assert_ne!(
+        offline[retrigger..retrigger + 256],
+        reversed[retrigger..retrigger + 256]
+    );
+
+    for frame in [6_100, 4_100, 9_550, 9_675] {
+        streamed.seek_to(frame).unwrap();
+        while streamed.seek_target.is_some() {
+            streamed.preroll_chunk();
+        }
+        let samples = streamed.render_chunk(128);
+        let start = frame as usize * 2;
+        assert_eq!(samples, continuous[start..start + 256]);
+    }
+}
+
+#[test]
 fn streaming_and_offline_playback_agree_across_a_fast_tempo_change() {
     let authored = oc_dsl::authored::parse(
         r#"@project

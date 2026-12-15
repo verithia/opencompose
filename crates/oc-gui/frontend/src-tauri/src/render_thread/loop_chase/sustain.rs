@@ -137,7 +137,7 @@ impl RenderState {
         let performance = self.performance_events[lane].iter().map(|command| {
             (
                 command.sample,
-                std::borrow::Cow::Owned(performance_message(command)),
+                std::borrow::Cow::Owned(command.midi_message()),
             )
         });
         SustainHistory {

@@ -250,37 +250,6 @@ impl ChaseState {
     }
 }
 
-fn performance_message(command: &ScheduledCommand) -> MidiMessage {
-    let channel = command.channel;
-    // Select with the same MIDI rules as a score lane. Dispatch the
-    // original command so performance note-offs retain their velocity.
-    match command.message {
-        ChannelCommand::NoteOn { note, velocity } => MidiMessage::NoteOn {
-            channel,
-            note,
-            velocity,
-        },
-        ChannelCommand::NoteOff { note, .. } => MidiMessage::NoteOff { channel, note },
-        ChannelCommand::ControlChange { controller, value } => MidiMessage::ControlChange {
-            channel,
-            controller,
-            value,
-        },
-        ChannelCommand::ProgramChange { program } => {
-            MidiMessage::ProgramChange { channel, program }
-        }
-        ChannelCommand::PitchBend { value } => MidiMessage::PitchBend { channel, value },
-        ChannelCommand::ChannelPressure { pressure } => {
-            MidiMessage::ChannelPressure { channel, pressure }
-        }
-        ChannelCommand::PolyPressure { note, pressure } => MidiMessage::PolyPressure {
-            channel,
-            note,
-            pressure,
-        },
-    }
-}
-
 mod seek_controls;
 mod sustain;
 pub(super) use seek_controls::SeekControls;
@@ -323,7 +292,9 @@ impl LaneScan {
             .min(self.performance_end);
         for index in self.performance_pos..end {
             let command = &state.performance_events[lane][index];
-            self.performance.push(index, &performance_message(command));
+            // Select with the score's MIDI rules. Dispatch still uses the
+            // original command so performance note-offs retain their velocity.
+            self.performance.push(index, &command.midi_message());
         }
         self.performance_pos = end;
         self.score_pos == self.score_end && end == self.performance_end

@@ -6,6 +6,8 @@ audio.
 
 ## What it owns
 
+Audio clip probing, verified source duration and packet decoding share one format reader. For mode 1 Vorbis in RIFF/WAVE, a bounded seekable view exposes only the embedded Ogg data on the original file handle. The reader checks declared chunk sizes and padding before passing the view to the codec.
+
 The pipeline described in [The engine pipeline](../architecture.md):
 `interpret` builds the timeline, `block_source` and the soundfont, sampler and
 plugin paths produce audio, `graph` sums it, `render` applies loudness and the
@@ -90,7 +92,13 @@ its bounds, the worker checks the remaining occupied spans in bounded,
 cancellable blocks. Only a successful pass publishes the proof. Reuse requires
 the same track fingerprint, sample rate and balance mode.
 
-## WAV analysis
+## Export and WAV analysis
+
+The export report decodes the published stereo file in packets. It keeps the
+true-peak detector, the interpolation window and K-weighting filters alive
+across packet boundaries. File analysis and the report share the same
+48 kHz weighting and loudness gates. Both retain one cumulative energy value
+per 100 ms. The encoder supplies the separate pre-quantisation peak.
 
 The WAV reader visits normalized interleaved samples from the selected frame
 range on the same open file. Note analysis folds these samples directly to a

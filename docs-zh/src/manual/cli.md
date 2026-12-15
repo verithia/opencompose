@@ -123,7 +123,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 
 `--stems` 只做一次导出，不能与 `--reruns`、`--require-identical`、`--per-track-mix` 或 `--output-gain-db` 同时使用。
 
-`--report` 在文件写完之后测量。配合 `--stems` 时报告的是混音；配合 `--reruns` 时报告的是保留下来的那一次。
+`--report` 解码写出的 WAV、FLAC 或 MP3 并测量电平。混音读数取自量化前，有损编码或削波可能改变文件的实测电平。配合 `--stems` 时报告的是混音；配合 `--reruns` 时报告的是保留下来的那一次。
 
 只写出几条诊断用分轨、不要轨道分轨和测量：
 
@@ -244,7 +244,7 @@ ocp plugin conformance --plugin "/Library/Audio/Plug-Ins/VST3/Example.vst3" --fo
 
 `devices list` 从引擎和 GUI 共用的参数结构中输出每个设备的 id、类别、参数数量和显示名称。`--json` 的输出是固定的接口约定。
 
-`validate-builtin-effects` 构建音频信号图作为 DSP 预检，但不渲染。它会跳过外部插件效果器，所以工程里可以混用内置设备和插件。旧的效果器简写会被展开并以警告报告，参见 [DSL 兼容性](../../dsl-compat.html)（英文）。
+`validate-builtin-effects` 构建音频信号图作为 DSP 预检，但不渲染。它保留外部插件的槽位但不加载插件。自动化和检测信号路由仍然指向原有的内置效果器。旧的效果器简写会被展开并以警告报告，参见 [DSL 兼容性](../../dsl-compat.html)（英文）。
 
 `resolve-plugin` 要求在 VST3、VST2、CLAP、LV2 和内置设备中恰好匹配一个，并以 JSON 输出它的元数据。在 macOS 上，AudioUnit 组件 id（例如 `aufx:lpas:appl`）、插件包路径或 `au:Name` 会在系统的 AudioUnit 注册表中查找。按 id 或名称找到的匹配，路径为空。
 
