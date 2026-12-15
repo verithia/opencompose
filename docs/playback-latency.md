@@ -76,6 +76,14 @@ even when nothing structural changed.
   publishes anyway. The callback checks the generation *before* the
   `active` flag, so a paused-but-running stream still acks and a later resume
   does not have to wait. `Play` invalidates before enabling output.
+- **Device progress belongs to one run.** The worker publishes a fresh
+  progress slot when it invalidates the ring or starts a play. The device
+  pins its slot and checks the publication token before it reads samples.
+  Three preallocated slots let the worker keep publishing even if a callback
+  stalls. Only its pinned slot receives cursor, count-in, fade and take
+  updates. A late callback cannot change a newer run, even on a warm resume
+  that keeps the ring. A/B playback reserves both reads before committing
+  either. Each first-block receipt identifies the press it measured.
 - **Non-blocking play.** `play()` dispatches `ProjectChanged`/`Play` and
   returns; `TransportSnapshot` reports `starting` and, after a 5 s deadline,
   `status` while the transport pauses instead of spinning. A `Play` resume flag

@@ -133,6 +133,7 @@ pub struct FirstBlock {
     seq: AtomicU64,
     path: AtomicU8,
     start_ns: AtomicU64,
+    delivered_seq: AtomicU64,
     delivered_ns: AtomicU64,
     block_frames: AtomicU64,
     queued_frames: AtomicU64,
@@ -158,6 +159,7 @@ impl FirstBlock {
             seq: AtomicU64::new(0),
             path: AtomicU8::new(StartPath::Play as u8),
             start_ns: AtomicU64::new(0),
+            delivered_seq: AtomicU64::new(0),
             delivered_ns: AtomicU64::new(0),
             block_frames: AtomicU64::new(0),
             queued_frames: AtomicU64::new(0),
@@ -174,7 +176,7 @@ impl FirstBlock {
     /// `started_ns` comes from the command that starts audio, so the measured
     /// latency includes everything between the press and the device.
     pub fn begin_at(&self, started_ns: u64, path: StartPath) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.start_ns.store(0, Ordering::Release);
         self.path.store(path as u8, Ordering::Relaxed);
         self.rendered_frames.store(0, Ordering::Relaxed);
         self.frames_computed.store(0, Ordering::Relaxed);
@@ -185,8 +187,7 @@ impl FirstBlock {
             .store(path == StartPath::LaneUnmute, Ordering::Relaxed);
         self.reported.store(false, Ordering::Relaxed);
         self.start_ns.store(started_ns.max(1), Ordering::Relaxed);
-        self.delivered_ns.store(0, Ordering::Release);
-        seq
+        self.seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Count frames the producer rendered for this start.
@@ -202,9 +203,21 @@ impl FirstBlock {
     /// Record the first block the device sink received. Called from the audio
     /// callback, so this only touches atomics.
     pub fn observe(&self, frames_read: u64, block_frames: u64, queued_frames: u64) {
+        self.observe_for(self.seq(), frames_read, block_frames, queued_frames);
+    }
+
+    /// A late device cycle can only publish a receipt for the press it saw.
+    pub(crate) fn observe_for(
+        &self,
+        seq: u64,
+        frames_read: u64,
+        block_frames: u64,
+        queued_frames: u64,
+    ) {
         if frames_read == 0
+            || self.seq() != seq
             || self.start_ns.load(Ordering::Acquire) == 0
-            || self.delivered_ns.load(Ordering::Relaxed) != 0
+            || self.delivered_seq.load(Ordering::Relaxed) == seq
         {
             return;
         }
@@ -218,15 +231,15 @@ impl FirstBlock {
         );
         self.block_frames.store(block_frames, Ordering::Relaxed);
         self.queued_frames.store(queued_frames, Ordering::Relaxed);
-        self.delivered_ns.store(now_ns(), Ordering::Release);
+        self.delivered_ns.store(now_ns(), Ordering::Relaxed);
+        self.delivered_seq.store(seq, Ordering::Release);
     }
 
     /// Forget any pending start; a stop must not keep claiming the device never
     /// answered.
     pub fn cancel(&self) {
-        self.delivered_ns.store(0, Ordering::Release);
+        self.start_ns.store(0, Ordering::Release);
         self.reported.store(true, Ordering::Relaxed);
-        self.start_ns.store(0, Ordering::Relaxed);
         self.splice_gated.store(false, Ordering::Relaxed);
         self.spliced_ns.store(0, Ordering::Relaxed);
     }
@@ -243,15 +256,24 @@ impl FirstBlock {
 
     /// Snapshot of the latest first block.
     pub fn snapshot(&self) -> FirstBlockSnapshot {
+        let seq = self.seq();
         let start_ns = self.start_ns.load(Ordering::Acquire);
-        let delivered_ns = self.delivered_ns.load(Ordering::Acquire);
-        let block_frames = self.block_frames.load(Ordering::Acquire);
-        let frames_computed = self.frames_computed.load(Ordering::Acquire);
+        let delivered = start_ns != 0 && self.delivered_seq.load(Ordering::Acquire) == seq;
+        let delivery = |value: &AtomicU64| {
+            if delivered {
+                value.load(Ordering::Relaxed)
+            } else {
+                0
+            }
+        };
+        let delivered_ns = delivery(&self.delivered_ns);
+        let block_frames = delivery(&self.block_frames);
+        let frames_computed = delivery(&self.frames_computed);
         let spliced_ns = self.spliced_ns.load(Ordering::Acquire);
         let now = now_ns();
         FirstBlockSnapshot {
             path: self.path().as_str().to_string(),
-            seq: self.seq(),
+            seq,
             delivered: delivered_ns != 0,
             latency_ms: (delivered_ns != 0 && start_ns != 0)
                 .then(|| millis(delivered_ns.saturating_sub(start_ns))),
@@ -267,7 +289,7 @@ impl FirstBlock {
             } else {
                 frames_computed as f64 / block_frames as f64
             },
-            queued_frames: self.queued_frames.load(Ordering::Acquire),
+            queued_frames: delivery(&self.queued_frames),
             splice_ms: (spliced_ns != 0 && start_ns != 0)
                 .then(|| millis(spliced_ns.saturating_sub(start_ns))),
         }
@@ -275,7 +297,9 @@ impl FirstBlock {
 
     /// One debug line per start, or `None` once it has been reported.
     pub fn take_report(&self) -> Option<String> {
-        if self.delivered_ns.load(Ordering::Acquire) == 0 {
+        if self.start_ns.load(Ordering::Acquire) == 0
+            || self.delivered_seq.load(Ordering::Acquire) != self.seq()
+        {
             return None;
         }
         let snapshot = self.snapshot();
@@ -375,7 +399,9 @@ mod tests {
         trace.begin_at(now_ns(), StartPath::Play);
         trace.observe(256, 256, 0);
         assert!(trace.snapshot().delivered);
+        let previous = trace.seq();
         trace.begin_at(now_ns(), StartPath::Seek);
+        trace.observe_for(previous, 256, 256, 128);
         let snapshot = trace.snapshot();
         assert!(!snapshot.delivered);
         assert_eq!(snapshot.path, "seek");

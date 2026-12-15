@@ -13,7 +13,7 @@
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,6 +28,7 @@ use oc_engine::control_link::MidiControlInput;
 use oc_engine::graph::{AudioGraph, GraphLiveInputs, PreparedGraphBlock, PresetMacroInput};
 
 mod deferred_lanes;
+mod device_progress;
 mod lane_build;
 mod loop_chase;
 mod rack_macro;
@@ -597,9 +598,7 @@ pub struct StreamingPlayback {
     pub active: AtomicBool,
     /// Immediate consumer gate owned by command intent, never by queued worker Play.
     pub output_suspended: AtomicBool,
-    /// Timeline position in frames (for UI transport display). The callback
-    /// advances it only for timeline audio, never for the count-in.
-    pub play_cursor_frames: AtomicU64,
+    device_progress: device_progress::DeviceProgress,
     /// Latency the live master path reports (pre-master PDC + master chain).
     /// Written by the render thread after every mixed chunk.
     pub chain_latency_frames: Arc<AtomicU64>,
@@ -611,10 +610,6 @@ pub struct StreamingPlayback {
     /// Set to true once the first chunk is available (play can start)
     pub ready: AtomicBool,
     pub waiting_for_clip: AtomicBool,
-    /// Frames of audio still to fade in after a starve, so a producer hiccup is
-    /// heard as a dip instead of a step into the waveform. The audio callback
-    /// owns it; the atomic keeps the shared handle free of a second unsafe cell.
-    pub resume_fade: AtomicU32,
     /// Set to true when ProjectChanged has been fully processed (renderers ready).
     /// Cleared when a new ProjectChanged is sent.
     pub project_loaded: AtomicBool,
@@ -662,16 +657,11 @@ pub struct StreamingPlayback {
     /// Count-in frames this run sounds before the timeline starts. It stays
     /// set for the run so the reported playhead can hold at the record start.
     pub count_in_frames: AtomicU64,
-    /// Count-in frames still to be consumed from the ring; the callback drops
-    /// them from the play cursor instead of counting them as timeline audio.
-    pub count_in_remaining: AtomicU64,
     /// Timeline frame the count-in ends at; the playhead sits here until it does.
     pub count_in_start: AtomicU64,
     /// Device-consumed timeline frames for the current Play, across loop wraps.
     take_start_frame: AtomicU64,
     take_start_run: AtomicU64,
-    take_device_run: AtomicU64,
-    take_device_frames: AtomicU64,
     /// The output stream reported a backend error; the transport must stop
     /// claiming to play until a new stream is opened.
     pub stream_failed: AtomicBool,
@@ -773,7 +763,7 @@ impl StreamingPlayback {
     /// Timeline position: the count-in is not part of it, so the cursor never
     /// moves while the count-in sounds.
     pub fn timeline_frames(&self) -> u64 {
-        self.play_cursor_frames.load(Ordering::Acquire)
+        self.progress().cursor.load(Ordering::Acquire)
     }
 
     /// The pass has played out: its cursor reached the frame the run ends at.
@@ -815,37 +805,38 @@ impl StreamingPlayback {
 
     fn publish_play_run(&self, start_frame: u64, run: u64) {
         self.take_start_run.store(0, Ordering::SeqCst);
+        self.device_progress.publish(
+            self.seek_generation.load(Ordering::Acquire),
+            Some(start_frame),
+        );
         self.take_start_frame.store(start_frame, Ordering::SeqCst);
         self.play_applied.store(run, Ordering::SeqCst);
         self.take_start_run.store(run, Ordering::SeqCst);
     }
 
-    pub(crate) fn count_take_device_frames(&self, run: u64, frames: u64) {
-        if run == 0 || frames == 0 {
-            return;
-        }
-        if self.take_device_run.load(Ordering::Relaxed) != run {
-            // The callback is the sole writer. Unpublish the old counter
-            // before resetting it, then publish the new run and its first block.
-            self.take_device_run.store(0, Ordering::SeqCst);
-            self.take_device_frames.store(frames, Ordering::SeqCst);
-            self.take_device_run.store(run, Ordering::SeqCst);
-        } else {
-            self.take_device_frames.fetch_add(frames, Ordering::SeqCst);
-        }
+    pub(crate) fn progress(&self) -> &device_progress::RunProgress {
+        self.device_progress.latest()
+    }
+
+    pub(crate) fn enter_device_run(
+        &self,
+        generation: u64,
+    ) -> Option<device_progress::DeviceRun<'_>> {
+        self.device_progress.enter(generation)
     }
 
     pub(crate) fn unwrapped_take_frame(&self) -> u64 {
         let run = self.play_applied.load(Ordering::SeqCst);
+        let progress = self.progress();
         if run == 0
-            || self.take_device_run.load(Ordering::SeqCst) != run
+            || progress.take_run.load(Ordering::SeqCst) != run
             || self.take_start_run.load(Ordering::SeqCst) != run
         {
             return 0;
         }
         let start = self.take_start_frame.load(Ordering::SeqCst);
-        let frames = self.take_device_frames.load(Ordering::SeqCst);
-        if self.take_device_run.load(Ordering::SeqCst) != run
+        let frames = progress.take_frames.load(Ordering::SeqCst);
+        if progress.take_run.load(Ordering::SeqCst) != run
             || self.take_start_run.load(Ordering::SeqCst) != run
             || self.play_applied.load(Ordering::SeqCst) != run
         {
@@ -950,20 +941,46 @@ pub struct RenderThreadHandle {
     _producer_moved: bool,
 }
 
+#[cfg(test)]
+pub(crate) fn callback_fixture() -> (rtrb::Producer<f32>, Arc<StreamingPlayback>) {
+    let (mut producer, consumer) = rtrb::RingBuffer::new(64);
+    let playback = Arc::new(streaming_playback(consumer));
+    playback.active.store(true, Ordering::Release);
+    playback.publish_play_run(0, 1);
+    write_ring_chunk(&playback, &mut producer, &[0.25; 8]);
+    (producer, playback)
+}
+
+#[cfg(test)]
+pub(crate) fn replace_callback_run(
+    playback: &StreamingPlayback,
+    producer: &mut rtrb::Producer<f32>,
+    start: u64,
+) {
+    // More changes than progress slots while the consumer is suspended.
+    for _ in 0..5 {
+        invalidate_playback_buffer(playback);
+    }
+    playback.publish_play_run(start, 2);
+    playback
+        .first_block
+        .begin_at(crate::first_block::now_ns(), StartPath::Seek);
+    write_ring_chunk(playback, producer, &[0.75; 16]);
+}
+
 /// The shared player state, built once per render thread and by callback tests.
 fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
     StreamingPlayback {
         consumer: UnsafeCell::new(consumer),
         active: AtomicBool::new(false),
         output_suspended: AtomicBool::new(false),
-        play_cursor_frames: AtomicU64::new(0),
+        device_progress: Default::default(),
         chain_latency_frames: Arc::new(AtomicU64::new(0)),
         device_buffer_frames: AtomicU64::new(0),
         total_frames: AtomicU64::new(0),
         output_end_frames: AtomicU64::new(0),
         ready: AtomicBool::new(false),
         waiting_for_clip: AtomicBool::new(false),
-        resume_fade: AtomicU32::new(0),
         project_loaded: AtomicBool::new(false),
         warm_state: AtomicU8::new(WARM_IDLE),
         project_loads: AtomicU64::new(0),
@@ -986,12 +1003,9 @@ fn streaming_playback(consumer: rtrb::Consumer<f32>) -> StreamingPlayback {
         underruns: AtomicU64::new(0),
         active_sources: AtomicU64::new(0),
         count_in_frames: AtomicU64::new(0),
-        count_in_remaining: AtomicU64::new(0),
         count_in_start: AtomicU64::new(0),
         take_start_frame: AtomicU64::new(0),
         take_start_run: AtomicU64::new(0),
-        take_device_run: AtomicU64::new(0),
-        take_device_frames: AtomicU64::new(0),
         stream_failed: AtomicBool::new(false),
         stream_error: Mutex::new(None),
         meters: Arc::new(MeterHub::new()),
@@ -3779,7 +3793,14 @@ fn invalidate_playback_buffer(playback: &StreamingPlayback) {
         playback.ring_written.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
-    playback.seek_generation.fetch_add(1, Ordering::Release);
+    let generation = playback
+        .seek_generation
+        .load(Ordering::Relaxed)
+        .wrapping_add(1);
+    playback.device_progress.publish(generation, None);
+    playback
+        .seek_generation
+        .store(generation, Ordering::Release);
 }
 
 fn wait_for_clip(state: &RenderState, playback: &StreamingPlayback) -> bool {
@@ -3911,7 +3932,7 @@ fn render_loop(
         state.mono_check = playback.meters.mono_requested();
         // Meters reach the UI only once the device has reached their audio.
         state.release_meters(
-            playback.play_cursor_frames.load(Ordering::Acquire),
+            playback.timeline_frames(),
             playback.device_buffer_frames.load(Ordering::Acquire),
         );
         if let Some(error) = state.take_processing_error() {
@@ -4076,9 +4097,6 @@ fn render_loop(
                         state.start_playing();
                         // An older seek can land after warm-up was requested.
                         // Publish the ring's actual origin before enabling output.
-                        playback
-                            .play_cursor_frames
-                            .store(start_frame, Ordering::Release);
                         playback.warm_state.store(WARM_READY, Ordering::Release);
                         playback.ready.store(true, Ordering::Release);
                         playback.publish_play_run(start_frame, run);
@@ -4126,9 +4144,6 @@ fn render_loop(
                     // flushes stale audio instead of playing it.
                     playback.active.store(false, Ordering::Release);
                     invalidate_playback_buffer(&playback);
-                    playback
-                        .play_cursor_frames
-                        .store(start_frame, Ordering::Release);
                     // Publish the count-in only after the flush, so a callback
                     // cannot spend the new count-in on the previous ring.
                     playback
@@ -4136,7 +4151,8 @@ fn render_loop(
                         .store(start_frame, Ordering::Release);
                     playback.count_in_frames.store(count_in, Ordering::Release);
                     playback
-                        .count_in_remaining
+                        .progress()
+                        .remaining
                         .store(count_in, Ordering::Release);
                     playback.publish_play_run(start_frame, run);
                     playback.active.store(true, Ordering::Release);
@@ -4161,7 +4177,8 @@ fn render_loop(
                         .count_in_frames
                         .store(plan.frames, Ordering::Release);
                     playback
-                        .count_in_remaining
+                        .progress()
+                        .remaining
                         .store(plan.frames, Ordering::Release);
                 }
                 RenderCommand::Pause => {
@@ -4200,13 +4217,14 @@ fn render_loop(
                     warm_stage = false;
                     state.count_in = None;
                     state.armed_count_in = None;
+                    invalidate_playback_buffer(&playback);
                     playback.count_in_frames.store(0, Ordering::Release);
-                    playback.count_in_remaining.store(0, Ordering::Release);
+                    playback.progress().remaining.store(0, Ordering::Release);
                     state.ring_prefilled = false;
                     playback
-                        .play_cursor_frames
+                        .progress()
+                        .cursor
                         .store(frame.min(state.timeline_end()), Ordering::Release);
-                    invalidate_playback_buffer(&playback);
                 }
                 RenderCommand::Stop => {
                     state.playing = false;
@@ -4218,11 +4236,11 @@ fn render_loop(
                     state.ring_prefilled = false;
                     state.count_in = None;
                     state.armed_count_in = None;
-                    playback.count_in_frames.store(0, Ordering::Release);
-                    playback.count_in_remaining.store(0, Ordering::Release);
-                    playback.active.store(false, Ordering::Release);
-                    playback.play_cursor_frames.store(0, Ordering::Release);
                     invalidate_playback_buffer(&playback);
+                    playback.count_in_frames.store(0, Ordering::Release);
+                    playback.progress().remaining.store(0, Ordering::Release);
+                    playback.active.store(false, Ordering::Release);
+                    playback.progress().cursor.store(0, Ordering::Release);
                     state.clear_pending_meters();
                     state.loudness.reset();
                     state.correlation.reset();
@@ -4263,7 +4281,7 @@ fn render_loop(
                         continue;
                     }
                     let was_playing = state.playing;
-                    let current_frame = playback.play_cursor_frames.load(Ordering::Acquire);
+                    let current_frame = playback.timeline_frames();
                     playback.project_loaded.store(false, Ordering::Release);
                     playback.project_loads.fetch_add(1, Ordering::Relaxed);
                     let prepare_from = if was_playing { current_frame } else { 0 };
@@ -4317,7 +4335,7 @@ fn render_loop(
                     requested_ns,
                 } => {
                     let was_playing = state.playing;
-                    let current_frame = playback.play_cursor_frames.load(Ordering::Acquire);
+                    let current_frame = playback.timeline_frames();
                     match state.apply_mixer(&project, soundfont_path) {
                         Ok(MixerOutcome::Patched) => {
                             state.update_drain_frames();
@@ -4367,7 +4385,7 @@ fn render_loop(
                     soundfont_path,
                 } => {
                     let was_playing = state.playing;
-                    let current_frame = playback.play_cursor_frames.load(Ordering::Acquire);
+                    let current_frame = playback.timeline_frames();
                     match state.apply_chain_change(&project, soundfont_path) {
                         Ok(ChainOutcome::Patched { chains }) => {
                             if let Some(graph) = state.graph.as_ref() {

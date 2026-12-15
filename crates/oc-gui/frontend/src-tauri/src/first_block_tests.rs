@@ -165,7 +165,7 @@ fn wait_played_to(audio: &AudioState, frame: u64) -> bool {
         let Some(rt) = audio.render_thread.as_ref() else {
             return false;
         };
-        if rt.playback.play_cursor_frames.load(Ordering::Acquire) >= frame {
+        if rt.playback.timeline_frames() >= frame {
             return true;
         }
         if Instant::now() > deadline {
@@ -585,7 +585,7 @@ fn path_record_audio() -> FirstBlockSnapshot {
         playback.ready.load(Ordering::Acquire),
         playback.position_applied.load(Ordering::Acquire),
         playback.position_requested.load(Ordering::Acquire),
-        playback.play_cursor_frames.load(Ordering::Acquire),
+        playback.timeline_frames(),
         playback.project_loads.load(Ordering::Acquire),
     );
     crate::record::stop_inner(&mut inner).ok();
