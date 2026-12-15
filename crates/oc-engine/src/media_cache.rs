@@ -1219,6 +1219,7 @@ mod tests {
     #[test]
     fn peak_capacity_counts_toward_media_eviction_without_changing_the_payload() {
         let key = |name: &str| MediaKey {
+            version: None,
             path: name.into(),
             mtime: (0, 0),
             size: 8,

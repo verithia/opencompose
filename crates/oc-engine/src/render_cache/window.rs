@@ -405,7 +405,6 @@ impl RenderCache {
         if terminal
             && (pass.request.start_sample == 0
                 || !plugin_free
-                || self.contributions.is_some()
                 || (!direct && pass.request.end_sample > sampler::MAX_FRAMES as u64))
         {
             return Ok(None);

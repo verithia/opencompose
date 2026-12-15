@@ -821,6 +821,7 @@ mod tests {
                 0,
                 1000,
                 MediaKey {
+                    version: None,
                     path: "sample.wav".into(),
                     mtime: (1, 0),
                     size: 2048,
