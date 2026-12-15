@@ -1383,6 +1383,11 @@ pub struct AppStateInner {
     pub(crate) document_start: u64,
     /// Successful saves and moves can leave both path and revision unchanged.
     pub(crate) save_epoch: u64,
+    /// The exact on-disk content the open document came from, or last
+    /// published to. `None` for an untitled document and until a fresh
+    /// expectation is captured.
+    #[allow(dead_code)] // A5-2 reads the base when publishing a save.
+    pub(crate) project_file: Option<crate::project_ownership::FileFingerprint>,
     /// Only overlapping captures need to remember a destination's last written revision.
     save_targets: HashMap<PathBuf, Weak<AtomicU64>>,
     pub(crate) pending_flush: crate::project_persist::PendingFlush,
@@ -1590,6 +1595,7 @@ impl AppState {
                 file_path: None,
                 document_start: 0,
                 save_epoch: 0,
+                project_file: None,
                 save_targets: HashMap::new(),
                 pending_flush: Default::default(),
                 project_lock: None,

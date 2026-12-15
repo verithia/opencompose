@@ -86,3 +86,68 @@ fn a_fresh_state_starts_without_a_project_lock() {
     let state = AppState::new();
     assert!(state.lock_inner().project_lock.is_none());
 }
+
+#[test]
+fn desktop_score_open_checks_the_lock_before_the_reader_and_keeps_it_after_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = project_file(dir.path(), "score.ocp", "invalid project");
+    let lock_path = crate::project_data::project_lock_path(&target);
+    let writer = hold_elsewhere(&lock_path);
+    assert!(matches!(
+        crate::commands::project::read_score_project(&target),
+        Err(ProjectError::ProjectInUse { .. })
+    ));
+    let saved = "@project \"Finished\"\n  tempo: 100\n";
+    std::fs::write(&target, saved).unwrap();
+    drop(writer);
+
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    let revision = inner.revision;
+    let (project, text, lease) = crate::commands::project::read_score_project(&target).unwrap();
+    assert_eq!(text.source, saved);
+    let observed = lease.observed().cloned().unwrap();
+    let generation = lease.lock_generation();
+    crate::commands::install_requested_score_leased(
+        &mut inner, target, project, text, revision, lease,
+    )
+    .unwrap();
+    assert_eq!(inner.project_file, Some(observed));
+    assert_eq!(
+        inner.project_lock.as_ref().unwrap().generation(),
+        generation
+    );
+    assert!(matches!(
+        crate::private_fs::lock(
+            &lock_path,
+            crate::private_fs::LockMode::Exclusive,
+            crate::private_fs::LockWait::NoWait,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn desktop_score_open_refuses_replaced_bytes_before_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = project_file(dir.path(), "score.ocp", "@project \"Old\"\n");
+    let (project, text, lease) = crate::commands::project::read_score_project(&target).unwrap();
+    let replacement = project_file(dir.path(), "edited.ocp", "@project \"New\"\n");
+    std::fs::rename(replacement, &target).unwrap();
+
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    let revision = inner.revision;
+    let error = crate::commands::install_requested_score_leased(
+        &mut inner, target, project, text, revision, lease,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("changed while it was being opened")
+    );
+    assert_eq!(inner.revision, revision);
+    assert!(inner.file_path.is_none());
+    assert!(inner.project_lock.is_none());
+}

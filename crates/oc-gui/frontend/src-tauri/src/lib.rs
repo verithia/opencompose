@@ -52,6 +52,7 @@ mod probe_project;
 mod process_lock;
 mod project_data;
 mod project_extent;
+mod project_ownership;
 mod project_persist;
 mod project_resources;
 mod quit_intent;

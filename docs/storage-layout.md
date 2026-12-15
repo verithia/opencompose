@@ -76,6 +76,15 @@ stay as they were. The lock is released when another project replaces it or
 the process exits. The lock file is not project data, so listings and sweeps
 skip it.
 
+The open request takes the project lock before reading. It reads the bounded
+source from one regular-file handle, records the file identity and content
+digest, and keeps the handle until installation. Installation rechecks the
+held file and its current path, then transfers the same lock to the opened
+document. If the path is replaced or the file changes during the open,
+OpenCompose keeps your current document and asks you to reopen the file.
+**New** syncs a temporary file before claiming the destination. A failed
+installation withdraws the new file only while it still owns those bytes.
+
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another
 project's history, note or recovery copies, takes that project's lock first and

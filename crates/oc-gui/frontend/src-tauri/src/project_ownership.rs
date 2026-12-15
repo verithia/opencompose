@@ -1,0 +1,416 @@
+//! Project leases and evidence from the regular-file handle they protect.
+//!
+//! A project lock orders cooperating OpenCompose writers. This module adds the
+//! evidence that an uncooperative writer did not change the target between a
+//! read and its installation.
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use oc_audio::bounded_file::{BoundedRegularFile, ReadError, open_regular_no_follow};
+use sha2::{Digest, Sha256};
+
+use crate::process_lock::ProcessLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileIdentity {
+    #[cfg(unix)]
+    Unix { dev: u64, ino: u64 },
+    #[cfg(windows)]
+    Windows { volume: u64, id: [u8; 16] },
+    #[cfg(windows)]
+    WindowsLegacy { volume: u32, id: [u8; 16] },
+}
+
+pub(crate) fn identity_of(file: &File) -> io::Result<Option<FileIdentity>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if meta.ino() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(FileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: the borrowed file keeps its handle live for this call;
+        // FileIdInfo writes the aligned informational structure and its size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle().cast(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok != 0 && info.FileId.Identifier != [0; 16] {
+            return Ok(Some(FileIdentity::Windows {
+                volume: info.VolumeSerialNumber,
+                id: info.FileId.Identifier,
+            }));
+        }
+        // Some volumes provide the legacy 64-bit file index only.
+        let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: the file handle is live and the argument points to writable handle metadata.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut legacy) };
+        let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&index.to_le_bytes());
+        Ok(
+            (ok != 0 && index != 0).then_some(FileIdentity::WindowsLegacy {
+                volume: legacy.dwVolumeSerialNumber,
+                id,
+            }),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    pub(crate) identity: Option<FileIdentity>,
+    pub(crate) length: u64,
+    pub(crate) sha256: [u8; 32],
+}
+
+impl FileFingerprint {
+    /// Fingerprint one complete handle within the length admitted by the caller.
+    pub(crate) fn of_handle(file: &mut File, limit: u64) -> io::Result<Self> {
+        let before = file.metadata()?;
+        let read_limit = before
+            .len()
+            .checked_add(1)
+            .filter(|_| before.len() <= limit)
+            .ok_or_else(|| io::Error::other("file exceeds the read limit"))?;
+        let identity = identity_of(file)?;
+        let position = file.stream_position()?;
+        file.seek(SeekFrom::Start(0))?;
+        let mut hash = Sha256::new();
+        let read = io::copy(&mut Read::by_ref(file).take(read_limit), &mut hash);
+        file.seek(SeekFrom::Start(position))?;
+        let length = read?;
+        let after = file.metadata()?;
+        if length != before.len()
+            || after.len() != before.len()
+            || after.modified()? != before.modified()?
+        {
+            return Err(io::Error::other("file changed while it was read"));
+        }
+        Ok(Self {
+            identity,
+            length,
+            sha256: hash.finalize().into(),
+        })
+    }
+
+    pub(crate) fn hex_digest(&self) -> String {
+        format!("{:x}", sha2::digest::Output::<Sha256>::from(self.sha256))
+    }
+
+    pub(crate) fn of_bytes(identity: Option<FileIdentity>, bytes: &[u8]) -> Self {
+        Self {
+            identity,
+            length: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    identity: FileIdentity,
+    length: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(file: &File) -> io::Result<Self> {
+        let identity = identity_of(file)?
+            .ok_or_else(|| io::Error::other("cannot verify the project file identity"))?;
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let changed = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.ctime(), metadata.ctime_nsec())
+        };
+        #[cfg(windows)]
+        let changed = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+            };
+            let mut info = FILE_BASIC_INFO::default();
+            // SAFETY: the handle remains live and the structure is writable for this query.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle().cast(),
+                    FileBasicInfo,
+                    (&raw mut info).cast(),
+                    std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.ChangeTime == 0 {
+                return Err(io::Error::other(
+                    "cannot verify the project file change time",
+                ));
+            }
+            (info.ChangeTime, 0)
+        };
+        #[cfg(not(any(unix, windows)))]
+        let changed = (0, 0);
+        Ok(Self {
+            identity,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+            changed,
+        })
+    }
+}
+
+struct ObservedFile {
+    stamp: FileStamp,
+    fingerprint: FileFingerprint,
+    file: File,
+}
+
+/// A target lock plus the fingerprint observed while reading under it.
+pub(crate) struct ProjectLease {
+    path: PathBuf,
+    lock: Option<ProcessLock>,
+    observed: Option<ObservedFile>,
+    created: Option<FileFingerprint>,
+}
+
+impl ProjectLease {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, crate::process_lock::LockError> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            lock: Some(ProcessLock::project(path)?),
+            observed: None,
+            created: None,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn read(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
+        let input = BoundedRegularFile::try_open_no_follow(&self.path, limit)?;
+        let stamp = FileStamp::read(input.handle())?;
+        let (bytes, file) = input.read_with_handle()?;
+        let fingerprint = FileFingerprint::of_bytes(Some(stamp.identity), &bytes);
+        let observed = ObservedFile {
+            stamp,
+            fingerprint,
+            file,
+        };
+        observed.verify(&self.path)?;
+        self.observed = Some(observed);
+        Ok(bytes)
+    }
+
+    pub(crate) fn verify_observed(&self) -> io::Result<()> {
+        if let Some(observed) = &self.observed {
+            observed.verify(&self.path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observed(&self) -> Option<&FileFingerprint> {
+        self.observed.as_ref().map(|observed| &observed.fingerprint)
+    }
+
+    /// Stage the complete new document before claiming its public name.
+    pub(crate) fn create(&mut self, written: &[u8]) -> io::Result<()> {
+        let directory = parent_directory(&self.path);
+        let mut staged = tempfile::Builder::new()
+            .prefix(".ocp-new-")
+            .tempfile_in(directory)?;
+        staged.write_all(written)?;
+        staged.as_file().sync_all()?;
+        let identity = identity_of(staged.as_file())?
+            .ok_or_else(|| io::Error::other("cannot verify the new project file identity"))?;
+        let fingerprint = FileFingerprint::of_bytes(Some(identity), written);
+        let mut file = staged
+            .persist_noclobber(&self.path)
+            .map_err(|error| error.error)?;
+        self.created = Some(fingerprint.clone());
+        let stamp = FileStamp::read(&file)?;
+        if FileFingerprint::of_handle(&mut file, fingerprint.length)? != fingerprint {
+            return Err(io::Error::other("the new project file has changed"));
+        }
+        let observed = ObservedFile {
+            stamp,
+            fingerprint,
+            file,
+        };
+        observed.verify(&self.path)?;
+        self.observed = Some(observed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_generation(&self) -> u64 {
+        self.lock
+            .as_ref()
+            .expect("active project lease")
+            .generation()
+    }
+
+    pub(crate) fn into_lock(mut self) -> ProcessLock {
+        self.created = None;
+        self.lock.take().expect("active project lease")
+    }
+}
+
+impl Drop for ProjectLease {
+    fn drop(&mut self) {
+        if let Some(created) = &self.created
+            && let Err(error) = withdraw_owned_file(&self.path, created)
+        {
+            log::warn!("Could not withdraw the uninstalled project: {error}");
+        }
+    }
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+pub(super) fn park_file(path: &Path) -> io::Result<tempfile::TempPath> {
+    let parked = tempfile::Builder::new()
+        .prefix(".ocp-park-")
+        .tempfile_in(parent_directory(path))?
+        .into_temp_path();
+    std::fs::rename(path, &parked)?;
+    Ok(parked)
+}
+
+/// Restore a parked file only if its public name is free. Retain the
+/// parked file when a different writer owns the name.
+pub(super) fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()> {
+    if let Err(error) = parked.persist_noclobber(path) {
+        let reason = error.error;
+        let retained = error.path.keep()?;
+        return Err(io::Error::other(format!(
+            "{reason}; the parked project remains at {}",
+            retained.display()
+        )));
+    }
+    Ok(())
+}
+
+fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
+    let mut file = match open_regular_no_follow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if identity_of(&file)? != expected.identity
+        || file.metadata()?.len() != expected.length
+        || FileFingerprint::of_handle(&mut file, expected.length)? != *expected
+    {
+        return Ok(());
+    }
+    let parked = park_file(path)?;
+    let still_ours = open_regular_no_follow(&parked)
+        .and_then(|mut file| FileFingerprint::of_handle(&mut file, expected.length))
+        .is_ok_and(|actual| actual == *expected);
+    if !still_ours {
+        restore_parked_file(parked, path)?;
+    }
+    Ok(())
+}
+
+impl ObservedFile {
+    /// Recheck both the held inode and the current path. The initial hash
+    /// describes bytes read under the same change stamp, so publication only
+    /// requires a metadata check.
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        let current = open_regular_no_follow(path)?;
+        if FileStamp::read(&current)? != self.stamp || FileStamp::read(&self.file)? != self.stamp {
+            return Err(io::Error::other(
+                "project file changed while it was being opened",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aborting_a_new_project_removes_only_the_verified_created_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("song.ocp");
+        let mut lease = ProjectLease::acquire(&target).unwrap();
+        lease.create(b"our project").unwrap();
+        drop(lease);
+        assert!(!target.exists());
+
+        for replace in [false, true] {
+            let mut lease = ProjectLease::acquire(&target).unwrap();
+            lease.create(b"our project").unwrap();
+            if replace {
+                let external = dir.path().join("external.ocp");
+                std::fs::write(&external, b"other file!").unwrap();
+                std::fs::rename(external, &target).unwrap();
+            } else {
+                std::fs::write(&target, b"other file!").unwrap();
+            }
+            assert!(lease.verify_observed().is_err());
+            drop(lease);
+            assert_eq!(std::fs::read(&target).unwrap(), b"other file!");
+            std::fs::remove_file(&target).unwrap();
+        }
+    }
+
+    #[test]
+    fn lease_reads_at_a_limit_and_rejects_growth_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("song.ocp");
+        std::fs::write(&target, b"exact").unwrap();
+        let mut lease = ProjectLease::acquire(&target).unwrap();
+        assert!(matches!(lease.read(4), Err(ReadError::Invalid(_))));
+        assert!(lease.observed().is_none());
+        assert_eq!(lease.read(5).unwrap(), b"exact");
+        std::fs::write(&target, b"larger").unwrap();
+        assert!(lease.verify_observed().is_err());
+    }
+
+    #[test]
+    fn lease_reads_under_ownership_and_refuses_a_later_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("song.ocp");
+        std::fs::write(&target, b"original").unwrap();
+        let mut lease = ProjectLease::acquire(&target).unwrap();
+        let read = lease.read(1024).unwrap();
+        assert_eq!(read, b"original");
+        assert_eq!(lease.observed().map(|value| value.length), Some(8));
+        std::fs::write(&target, b"replaced").unwrap();
+        assert!(lease.verify_observed().is_err());
+    }
+}

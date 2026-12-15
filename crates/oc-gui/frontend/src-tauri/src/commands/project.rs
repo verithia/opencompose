@@ -10,8 +10,10 @@ use tauri::{Manager, State};
 use oc_dsl::ast::{self, *};
 
 use crate::process_lock::{LockError, ProcessLock};
+use crate::project_ownership::ProjectLease;
 use crate::state::{AppState, AppStateInner};
 use crate::state::{UndoEdit, UndoScope};
+use oc_audio::bounded_file::ReadError;
 
 use super::patch::clone_track_preset;
 use super::plugin_host::warm_transport_plugins;
@@ -171,44 +173,48 @@ pub(crate) fn create_project_in(
         .and_then(Path::file_stem)
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Untitled".to_string());
-    // A New over a path another process holds must leave that file and this
-    // document alone, so the lock is taken before the file is claimed.
-    let _target_lock = path.as_deref().map(acquire_project_lock).transpose()?;
+    let mut lease = path
+        .as_deref()
+        .map(ProjectLease::acquire)
+        .transpose()
+        .map_err(ProjectError::from_lock)?;
     refuse_project_change(inner).map_err(ProjectError::other)?;
     let mut project = new_project_document(name);
-    let text = match path.as_deref() {
-        Some(path) => {
-            // The file reaches disk before the document changes, so a refused
-            // or failed write leaves the open project and its history alone.
-            crate::project_resources::claim_new(path).map_err(ProjectError::other)?;
-            oc_dsl::instruments::apply_defaults(&mut project);
-            let source = oc_dsl::serialize(&project);
-            if let Err(error) = crate::project_resources::write_new(path, &source) {
-                let _ = std::fs::remove_file(path);
-                return Err(ProjectError::other(error));
-            }
-            Some(ProjectText {
-                source,
-                parsed: project.clone(),
-                authored: None,
-            })
-        }
-        None => None,
+    let text = if let Some(lease) = &mut lease {
+        oc_dsl::instruments::apply_defaults(&mut project);
+        let source = oc_dsl::serialize(&project);
+        create_project_file(lease, &source)?;
+        Some(ProjectText {
+            source,
+            parsed: project.clone(),
+            authored: None,
+        })
+    } else {
+        None
     };
-    match replace_project_unchecked(inner, project, path.clone(), false, text, path.is_some()) {
-        Ok(snapshot) => {
-            if let Some(path) = path.as_deref() {
-                finish_new_project_file(inner, path);
-            }
-            Ok(snapshot)
-        }
-        Err(error) => {
-            if let Some(path) = path.as_deref() {
-                let _ = std::fs::remove_file(path);
-            }
-            Err(error)
-        }
+    let snapshot = replace_project_unchecked_with_lease(
+        inner,
+        project,
+        path.clone(),
+        false,
+        text,
+        path.is_some(),
+        lease,
+    )?;
+    if let Some(path) = path.as_deref() {
+        finish_new_project_file(inner, path);
     }
+    Ok(snapshot)
+}
+
+fn create_project_file(lease: &mut ProjectLease, source: &str) -> Result<(), ProjectError> {
+    lease.create(source.as_bytes()).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            ProjectError::other(format!("{} already exists", lease.path().display()))
+        } else {
+            ProjectError::other(format!("Cannot create {}: {error}", lease.path().display()))
+        }
+    })
 }
 
 /// Create the complete sample-free starter before replacing the current project.
@@ -217,7 +223,7 @@ pub(crate) fn create_starter_project_in(
     inner: &mut AppStateInner,
     path: PathBuf,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    let _target_lock = acquire_project_lock(&path)?;
+    let mut lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
     refuse_project_change(inner).map_err(ProjectError::other)?;
     let mut project = oc_dsl::parse(include_str!("starter.ocp"))
         .map_err(|error| ProjectError::other(format!("Invalid bundled starter: {error}")))?;
@@ -226,30 +232,24 @@ pub(crate) fn create_starter_project_in(
         .map(|name| name.to_string_lossy().into_owned());
     oc_dsl::instruments::apply_defaults(&mut project);
     let source = oc_dsl::serialize(&project);
-    crate::project_resources::claim_new(&path).map_err(|error| {
-        ProjectError::other(format!(
-            "Cannot create starter {error}. Choose a new filename."
-        ))
-    })?;
-    if let Err(error) = crate::project_resources::write_new(&path, &source) {
-        let _ = std::fs::remove_file(&path);
-        return Err(ProjectError::other(format!("Cannot write starter {error}")));
-    }
+    create_project_file(&mut lease, &source)
+        .map_err(|error| ProjectError::other(format!("Cannot create starter. {error}")))?;
     let text = Some(ProjectText {
         source,
         parsed: project.clone(),
         authored: None,
     });
-    match replace_project_unchecked(inner, project, Some(path.clone()), false, text, true) {
-        Ok(snapshot) => {
-            finish_new_project_file(inner, &path);
-            Ok(snapshot)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(&path);
-            Err(error)
-        }
-    }
+    let snapshot = replace_project_unchecked_with_lease(
+        inner,
+        project,
+        Some(path.clone()),
+        false,
+        text,
+        true,
+        Some(lease),
+    )?;
+    finish_new_project_file(inner, &path);
+    Ok(snapshot)
 }
 
 /// Clip projects always enter through the authored reader, even when
@@ -267,9 +267,10 @@ pub async fn clip_project(
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
-    let candidate = run_blocking(move || {
+    let (candidate, lease) = run_open(move || {
         use crate::state::clip_document::Candidate;
-        if create {
+        let mut lease = ProjectLease::acquire(&input).map_err(ProjectError::from_lock)?;
+        let candidate = if create {
             let name = input
                 .file_stem()
                 .map(|name| name.to_string_lossy().into_owned());
@@ -278,23 +279,17 @@ pub async fn clip_project(
                 version: Some(oc_dsl::DSL_VERSION.into()),
                 ..Default::default()
             })
-            .map_err(|e| e.message)
+            .map_err(|error| ProjectError::other(error.message))?
         } else {
-            let bytes = oc_audio::bounded_file::read_regular_state_file(
-                &input,
-                oc_dsl::source_map::SourceLimits::default()
-                    .document
-                    .max_encoded_bytes,
-            )?;
-            let source = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-            Candidate::parse(source).map_err(|e| e.message)
-        }
+            let source = read_project_source(&mut lease)?;
+            Candidate::parse(source).map_err(|error| ProjectError::other(error.message))?
+        };
+        Ok((candidate, lease))
     })
-    .await
-    .map_err(ProjectError::other)?;
+    .await?;
     save_before_replacement(&app);
     let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_clip(inner, path, candidate, create, expected_revision)?;
+        install_requested_clip_leased(inner, path, candidate, create, expected_revision, lease)?;
         Ok(())
     })
     .await?;
@@ -302,6 +297,7 @@ pub async fn clip_project(
     Ok(result)
 }
 
+#[cfg(test)]
 pub(crate) fn install_requested_clip(
     inner: &mut AppStateInner,
     path: PathBuf,
@@ -309,47 +305,66 @@ pub(crate) fn install_requested_clip(
     create: bool,
     expected_revision: u64,
 ) -> Result<ProjectSnapshot, ProjectError> {
+    let mut lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
+    if !create {
+        read_project_source(&mut lease)?;
+    }
+    install_requested_clip_leased(inner, path, candidate, create, expected_revision, lease)
+}
+
+pub(crate) fn install_requested_clip_leased(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    candidate: crate::state::clip_document::Candidate,
+    create: bool,
+    expected_revision: u64,
+    lease: ProjectLease,
+) -> Result<ProjectSnapshot, ProjectError> {
     inner
         .check_revision(Some(expected_revision))
         .map_err(ProjectError::other)?;
-    install_clip_project(inner, path, candidate, create)
+    install_clip_project_leased(inner, path, candidate, create, lease)
 }
 
+#[cfg(test)]
 pub(crate) fn install_clip_project(
     inner: &mut AppStateInner,
     path: PathBuf,
     candidate: crate::state::clip_document::Candidate,
     create: bool,
 ) -> Result<ProjectSnapshot, ProjectError> {
+    let lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
+    install_clip_project_leased(inner, path, candidate, create, lease)
+}
+
+pub(crate) fn install_clip_project_leased(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    candidate: crate::state::clip_document::Candidate,
+    create: bool,
+    mut lease: ProjectLease,
+) -> Result<ProjectSnapshot, ProjectError> {
     inner.refuse_in_preview().map_err(ProjectError::other)?;
     refuse_project_change(inner).map_err(ProjectError::other)?;
-    let _lock = acquire_project_lock(&path)?;
     if create {
-        crate::project_resources::claim_new(&path).map_err(ProjectError::other)?;
-        if let Err(error) = crate::project_resources::write_new(&path, &candidate.source) {
-            let _ = std::fs::remove_file(&path);
-            return Err(ProjectError::other(error));
-        }
+        create_project_file(&mut lease, &candidate.source)?;
     }
     let text = ProjectText {
         source: candidate.source,
         parsed: candidate.score.clone(),
         authored: Some(candidate.document),
     };
-    let result = replace_project_unchecked(
+    let result = replace_project_unchecked_with_lease(
         inner,
         candidate.score,
         Some(path.clone()),
         false,
         Some(text),
         create,
+        Some(lease),
     );
-    if create {
-        if result.is_ok() {
-            finish_new_project_file(inner, &path);
-        } else {
-            let _ = std::fs::remove_file(&path);
-        }
+    if create && result.is_ok() {
+        finish_new_project_file(inner, &path);
     }
     result
 }
@@ -437,22 +452,26 @@ pub async fn open_file(
     let started = std::time::Instant::now();
     // Reading, parsing and plugin resolution are all blocking work; the commit
     // stays on the main thread so the document reaches the panel in one step.
-    let read_path = path.clone();
-    let (project, text) = run_blocking(move || {
-        let source = std::fs::read_to_string(&read_path)
-            .map_err(|e| format!("Failed to read file: {}", e))?;
-        let (project, text) = parse_project_source(source)?;
+    let read_path = PathBuf::from(&path);
+    let (project, text, lease) = run_open(move || {
+        let (project, text, lease) = read_score_project(&read_path)?;
         // Start plugin resolution before the audio build so the first press
         // finds it done; the scan is otherwise paid on the press path.
         warm_transport_plugins(&project);
-        Ok::<_, String>((project, text))
+        Ok((project, text, lease))
     })
-    .await
-    .map_err(ProjectError::other)?;
+    .await?;
     let parsed = started.elapsed();
     save_before_replacement(&app);
     let snapshot = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_score(inner, path.into(), project, text, expected_revision)?;
+        install_requested_score_leased(
+            inner,
+            path.into(),
+            project,
+            text,
+            expected_revision,
+            lease,
+        )?;
         Ok(())
     })
     .await?;
@@ -466,6 +485,42 @@ pub async fn open_file(
     Ok(snapshot)
 }
 
+/// Preserve the typed lock refusal across the blocking task boundary.
+async fn run_open<T: std::marker::Send + 'static>(
+    work: impl FnOnce() -> Result<T, ProjectError> + std::marker::Send + 'static,
+) -> Result<T, ProjectError> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| ProjectError::other(format!("Project open task failed: {error}")))?
+}
+
+fn project_source_limit() -> usize {
+    let limits = oc_dsl::source_map::SourceLimits::default().document;
+    limits.max_encoded_bytes.min(limits.max_decoded_bytes)
+}
+
+fn read_project_source(lease: &mut ProjectLease) -> Result<String, ProjectError> {
+    let bytes = lease
+        .read(project_source_limit())
+        .map_err(|error| match error {
+            ReadError::Io(_, message) | ReadError::Invalid(message) => {
+                ProjectError::other(format!("Failed to read project file: {message}"))
+            }
+        })?;
+    String::from_utf8(bytes)
+        .map_err(|error| ProjectError::other(format!("Invalid project encoding: {error}")))
+}
+
+pub(super) fn read_score_project(
+    path: &Path,
+) -> Result<(Project, ProjectText, ProjectLease), ProjectError> {
+    let mut lease = ProjectLease::acquire(path).map_err(ProjectError::from_lock)?;
+    let source = read_project_source(&mut lease)?;
+    let (project, text) = parse_project_source(source).map_err(ProjectError::other)?;
+    Ok((project, text, lease))
+}
+
+#[cfg(test)]
 pub(crate) fn install_requested_score(
     inner: &mut AppStateInner,
     path: PathBuf,
@@ -473,10 +528,23 @@ pub(crate) fn install_requested_score(
     text: ProjectText,
     expected_revision: u64,
 ) -> Result<ProjectSnapshot, ProjectError> {
+    let mut lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
+    read_project_source(&mut lease)?;
+    install_requested_score_leased(inner, path, project, text, expected_revision, lease)
+}
+
+pub(crate) fn install_requested_score_leased(
+    inner: &mut AppStateInner,
+    path: PathBuf,
+    project: Project,
+    text: ProjectText,
+    expected_revision: u64,
+    lease: ProjectLease,
+) -> Result<ProjectSnapshot, ProjectError> {
     inner
         .check_revision(Some(expected_revision))
         .map_err(ProjectError::other)?;
-    replace_project_with(inner, project, Some(path), false, Some(text), false)
+    replace_project_with_lease(inner, project, Some(path), false, Some(text), false, lease)
 }
 
 /// A project file's text and the project it parses to.
@@ -692,38 +760,33 @@ pub(crate) fn open_terminal_project(
     inner: &mut AppStateInner,
     path: &Path,
     clips: bool,
-    read: impl FnOnce(&Path, usize) -> Result<Vec<u8>, oc_audio::bounded_file::ReadError>,
+    read: impl FnOnce(&mut ProjectLease, usize) -> Result<Vec<u8>, ReadError>,
 ) -> Result<String, TerminalOpenError> {
-    use oc_audio::bounded_file::ReadError;
-
-    let _lock = acquire_project_lock(path)?;
-    let bytes = read(
-        path,
-        oc_dsl::source_map::SourceLimits::default()
-            .document
-            .max_encoded_bytes,
-    )
-    .map_err(|error| match error {
+    let mut lease = ProjectLease::acquire(path).map_err(ProjectError::from_lock)?;
+    let bytes = read(&mut lease, project_source_limit()).map_err(|error| match error {
         ReadError::Io(access, _) => TerminalOpenError::Access(access),
         ReadError::Invalid(message) => TerminalOpenError::Project(ProjectError::other(message)),
     })?;
-    let digest = crate::project_data::content_sha256_bytes(&bytes)
+    let digest = lease
+        .observed()
+        .map(crate::project_ownership::FileFingerprint::hex_digest)
         .ok_or_else(|| ProjectError::other("Cannot fingerprint this project"))?;
     let source =
         String::from_utf8(bytes).map_err(|_| ProjectError::other("Invalid project encoding"))?;
     if clips {
         let candidate = crate::state::clip_document::Candidate::parse(source)
             .map_err(|issue| ProjectError::other(issue.message))?;
-        install_clip_project(inner, path.to_owned(), candidate, false)?;
+        install_clip_project_leased(inner, path.to_owned(), candidate, false, lease)?;
     } else {
         let (project, text) = parse_project_source(source).map_err(ProjectError::other)?;
-        replace_project_with(
+        replace_project_with_lease(
             inner,
             project,
             Some(path.to_owned()),
             false,
             Some(text),
             false,
+            lease,
         )?;
     }
     Ok(digest)
@@ -762,19 +825,66 @@ fn replace_project_with(
     replace_project_unchecked(inner, project, path, preload, text, fresh_history)
 }
 
+fn replace_project_with_lease(
+    inner: &mut crate::state::AppStateInner,
+    project: Project,
+    path: Option<PathBuf>,
+    preload: bool,
+    text: Option<ProjectText>,
+    fresh_history: bool,
+    lease: ProjectLease,
+) -> Result<ProjectSnapshot, ProjectError> {
+    refuse_project_change(inner).map_err(ProjectError::other)?;
+    replace_project_unchecked_with_lease(
+        inner,
+        project,
+        path,
+        preload,
+        text,
+        fresh_history,
+        Some(lease),
+    )
+}
+
 /// The replacement after its refusals, for a caller that already made them.
 fn replace_project_unchecked(
+    inner: &mut crate::state::AppStateInner,
+    project: Project,
+    path: Option<PathBuf>,
+    preload: bool,
+    text: Option<ProjectText>,
+    fresh_history: bool,
+) -> Result<ProjectSnapshot, ProjectError> {
+    replace_project_unchecked_with_lease(inner, project, path, preload, text, fresh_history, None)
+}
+
+fn replace_project_unchecked_with_lease(
     inner: &mut crate::state::AppStateInner,
     mut project: Project,
     path: Option<PathBuf>,
     preload: bool,
     text: Option<ProjectText>,
     fresh_history: bool,
+    lease: Option<ProjectLease>,
 ) -> Result<ProjectSnapshot, ProjectError> {
     // The target's lock is taken before the outgoing document is touched and
     // kept in a local guard until the switch commits, so a refusal elsewhere
-    // leaves both documents and their histories as they were.
-    let next_lock = path.as_deref().map(acquire_project_lock).transpose()?;
+    // leaves both documents and their histories as they were. An open request
+    // already owns that exact lease; it verifies the bytes it read and passes
+    // the guard on without taking a second lock.
+    let fallback_lock = match (path.as_deref(), lease.as_ref()) {
+        (Some(path), Some(lease)) if lease.path() == path => {
+            verify_project_lease(lease)?;
+            None
+        }
+        (Some(path), None) => Some(acquire_project_lock(path)?),
+        (None, None) => None,
+        _ => {
+            return Err(ProjectError::other(
+                "The project lease belongs to a different file",
+            ));
+        }
+    };
     inner.close_editor_helpers();
     #[cfg(target_os = "macos")]
     for instance in inner.vst3_plugin_instances.values() {
@@ -784,6 +894,9 @@ fn replace_project_unchecked(
         {
             gui.close().map_err(ProjectError::other)?;
         }
+    }
+    if let Some(lease) = &lease {
+        verify_project_lease(lease)?;
     }
     inner.open_clap_editors.clear();
     let retired_clap = std::mem::take(&mut inner.plugin_instances);
@@ -840,11 +953,20 @@ fn replace_project_unchecked(
     }
     // The new document becomes the locked one here; the outgoing lock drops
     // with the value it is replacing.
-    inner.project_lock = next_lock;
+    inner.project_file = lease.as_ref().and_then(ProjectLease::observed).cloned();
+    inner.project_lock = lease.map(ProjectLease::into_lock).or(fallback_lock);
     install_document_with(inner, project, dsl_source, preload);
     inner.document_start = inner.revision;
     inner.attach_history();
     Ok(snapshot(inner))
+}
+
+fn verify_project_lease(lease: &ProjectLease) -> Result<(), ProjectError> {
+    lease.verify_observed().map_err(|_| {
+        ProjectError::other(
+            "The project file changed while it was being opened. Try opening it again.",
+        )
+    })
 }
 
 /// Publish `project` as the live document and rebuild what depends on it.

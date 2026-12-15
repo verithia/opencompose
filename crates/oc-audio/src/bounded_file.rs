@@ -71,39 +71,24 @@ impl BoundedRegularFile {
     }
 
     fn try_open(path: &Path, limit: usize) -> Result<Self, ReadError> {
-        let read_limit = checked_read_limit(limit)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            // Open FIFOs/devices without waiting for a writer, then reject by handle.
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                #[link_name = "GetFileType"]
-                fn get_file_type(handle: *mut std::ffi::c_void) -> u32;
+        let file = open_regular_file(path, true).map_err(|error| {
+            if error.kind() == ErrorKind::InvalidInput {
+                ReadError::Invalid("plugin state must be a regular file".into())
+            } else {
+                error.into()
             }
-            const FILE_TYPE_DISK: u32 = 1;
-            // SAFETY: File owns the live handle throughout this query.
-            if unsafe { get_file_type(file.as_raw_handle()) } != FILE_TYPE_DISK {
-                return Err(ReadError::Invalid(
-                    "plugin state must be a regular file".into(),
-                ));
-            }
-        }
+        })?;
+        Self::check(file, limit)
+    }
+
+    /// Open and bound a regular file without following a final symlink.
+    pub fn try_open_no_follow(path: &Path, limit: usize) -> Result<Self, ReadError> {
+        Self::check(open_regular_no_follow(path)?, limit)
+    }
+
+    fn check(file: File, limit: usize) -> Result<Self, ReadError> {
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(ReadError::Invalid(
-                "plugin state must be a regular file".into(),
-            ));
-        }
-        if metadata.len() >= read_limit {
+        if metadata.len() >= checked_read_limit(limit)? {
             return Err(ReadError::Invalid(limit_error(limit)));
         }
         Ok(Self {
@@ -118,12 +103,22 @@ impl BoundedRegularFile {
         &self.metadata
     }
 
+    /// Borrow the checked handle so a caller can record file identity before reading.
+    pub fn handle(&self) -> &File {
+        &self.file
+    }
+
     /// Read the bound bytes, refusing a file that changed while reading.
     pub fn read(self) -> Result<Vec<u8>, String> {
         self.try_read().map_err(ReadError::message)
     }
 
-    fn try_read(mut self) -> Result<Vec<u8>, ReadError> {
+    fn try_read(self) -> Result<Vec<u8>, ReadError> {
+        self.read_with_handle().map(|(bytes, _)| bytes)
+    }
+
+    /// Keep the file alive so a caller can qualify the returned bytes by file identity.
+    pub fn read_with_handle(mut self) -> Result<(Vec<u8>, File), ReadError> {
         let bytes = try_read_bytes(&mut self.file, self.limit)?;
         let after = self.file.metadata()?;
         if u64::try_from(bytes.len()).ok() != Some(self.metadata.len())
@@ -134,8 +129,60 @@ impl BoundedRegularFile {
                 "plugin state file changed while reading".into(),
             ));
         }
-        Ok(bytes)
+        Ok((bytes, self.file))
     }
+}
+
+/// Open a regular file without following a final symlink. Unix checks the
+/// opened handle after a nonblocking open, so a special file cannot stall it.
+pub fn open_regular_no_follow(path: &Path) -> std::io::Result<File> {
+    open_regular_file(path, false)
+}
+
+fn open_regular_file(path: &Path, follow_symlinks: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_symlinks {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        if !follow_symlinks {
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = options.open(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "GetFileType"]
+            fn get_file_type(handle: *mut std::ffi::c_void) -> u32;
+        }
+        const FILE_TYPE_DISK: u32 = 1;
+        // SAFETY: File owns the live handle throughout this query.
+        if unsafe { get_file_type(file.as_raw_handle()) } != FILE_TYPE_DISK {
+            return Err(not_regular());
+        }
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || (!follow_symlinks && metadata.file_type().is_symlink()) {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+fn not_regular() -> std::io::Error {
+    std::io::Error::new(ErrorKind::InvalidInput, "input must be a regular file")
 }
 
 /// Open and read a bounded regular state file.

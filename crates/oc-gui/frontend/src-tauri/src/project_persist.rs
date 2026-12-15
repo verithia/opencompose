@@ -514,60 +514,19 @@ fn restore_backup(parked: tempfile::TempPath, path: &Path) -> Result<(), String>
     Ok(())
 }
 
-#[cfg(unix)]
-fn backup_identity(file: &std::fs::File) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().ok()?;
-    (meta.ino() != 0).then_some((meta.dev(), meta.ino()))
-}
-
-#[cfg(windows)]
-fn backup_identity(file: &std::fs::File) -> Option<(u64, [u8; 16])> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
-
-    let mut info = FILE_ID_INFO::default();
-    // SAFETY: The borrowed file keeps its handle live for this synchronous
-    // call. FileIdInfo writes to an aligned FILE_ID_INFO of the supplied size.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle().cast(),
-            FileIdInfo,
-            (&raw mut info).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    };
-    (ok != 0 && info.VolumeSerialNumber != 0 && info.FileId.Identifier != [0; 16])
-        .then_some((info.VolumeSerialNumber, info.FileId.Identifier))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn backup_identity(_: &std::fs::File) -> Option<()> {
-    None
-}
-
 fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Result<(), String> {
+    use crate::project_ownership::identity_of;
+    use oc_audio::bounded_file::open_regular_no_follow;
     use std::io::Read;
-    let identity = backup_identity(installed).ok_or("could not identify the installed backup")?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    }
+    let identity = identity_of(installed)
+        .ok()
+        .flatten()
+        .ok_or("could not identify the installed backup")?;
     let ours = |candidate: &Path| {
-        let Ok(file) = options.open(candidate) else {
+        let Ok(file) = open_regular_no_follow(candidate) else {
             return false;
         };
-        if backup_identity(&file) != Some(identity)
+        if identity_of(&file).ok().flatten() != Some(identity)
             || !file
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)

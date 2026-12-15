@@ -68,7 +68,8 @@ Only one process can have a project open. If another OpenCompose process
 already has the project, opening it is refused, your current project stays
 open, and the window tells you which case it is. Saved conversations follow
 the same rule: opening one that another process holds keeps the conversation
-the panel already shows.
+the panel already shows. If the project file changes while OpenCompose is
+opening it, try opening it again to load the current file.
 
 ## Edit history
 
