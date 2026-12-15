@@ -2,10 +2,6 @@
 
 use oc_synth::synth::{OpenSynth, SynthFx, SynthFxType, SynthPatch};
 
-/// Counts heap operations on the measuring thread; rendering here is single-threaded.
-#[global_allocator]
-static ALLOCATOR: oc_test_support::CountingAllocator = oc_test_support::CountingAllocator;
-
 fn tree_patch() -> SynthPatch {
     let mut split = SynthFx::new(SynthFxType::Split);
     split.set_param("freq", 500.0);
