@@ -39,6 +39,7 @@ pub struct VocalAnalysisKey {
     pub offset_frames: u64,
     /// Length of the analysed window in mono frames.
     pub length_frames: u64,
+    loop_frames: usize,
     stereo_offset: [usize; 2],
     /// The clip plays its window backwards, which changes every analysed frame.
     reverse: bool,
@@ -52,6 +53,7 @@ impl VocalAnalysisKey {
             stretch,
             offset_frames: 0,
             length_frames: 0,
+            loop_frames: 0,
             stereo_offset: [0; 2],
             reverse: false,
             detector,
@@ -69,6 +71,7 @@ impl VocalAnalysisKey {
             stretch,
             offset_frames,
             length_frames,
+            loop_frames: 0,
             stereo_offset: [0; 2],
             reverse: false,
             detector,
@@ -92,6 +95,10 @@ impl VocalAnalysisKey {
         }
         if self.reverse {
             stamp.push_str("|reverse");
+            if self.loop_frames as u64 > self.length_frames {
+                use std::fmt::Write;
+                let _ = write!(stamp, "|loop_frames={}", self.loop_frames);
+            }
         }
         stamp
     }
@@ -107,7 +114,7 @@ impl VocalAnalysisKey {
             clock: crate::audio_clip::SourceClock::from_stretch_key(&self.stretch, sample_rate),
             placement: crate::clip_pcm::PcmPlacement {
                 offset: self.offset_frames as usize,
-                loop_frames: 0,
+                loop_frames: self.loop_frames,
                 frames: self.length_frames as usize,
                 reverse: self.reverse,
             },
@@ -204,14 +211,15 @@ pub fn clip_stereo_playback(
     }
     let (_, length) = audio_clip::range_frames(project, clip, target_rate)
         .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
-    // Analyse a single source pass. Repetition belongs to the placement,
-    // and the end of this pass is also the mirror point for a reverse read.
-    let pass = audio_clip::loop_frames(clip, target_rate, media_frames, offset);
-    let frames = if pass > 0 {
-        pass
+    // Analyse only the audible part of one pass. The full loop length sets
+    // the reverse origin even if the placement ends partway through it.
+    let loop_frames = audio_clip::loop_frames(clip, target_rate, media_frames, offset);
+    let pass = if loop_frames > 0 {
+        loop_frames
     } else {
-        (length as usize).min(media_frames - offset)
+        media_frames - offset
     };
+    let frames = length.min(pass as u64) as usize;
     if frames == 0 {
         return Err(format!("audio clip '{}': range is empty", clip.name));
     }
@@ -221,6 +229,7 @@ pub fn clip_stereo_playback(
         frames as u64,
         DetectorParams::default(),
     );
+    key.loop_frames = loop_frames;
     key.stereo_offset = audio_clip::stereo_offset_frames(clip, target_rate)?;
     key.reverse = clip.reverse;
     if key.stereo_offset == [0; 2] && !clip.reverse {
@@ -228,7 +237,7 @@ pub fn clip_stereo_playback(
     }
     let placement = crate::clip_pcm::PcmPlacement {
         offset,
-        loop_frames: 0,
+        loop_frames,
         frames,
         reverse: clip.reverse,
     };
@@ -771,6 +780,55 @@ mod tests {
             DetectorParams::default(),
         );
         assert_ne!(base.file_name(), windowed.file_name());
+    }
+
+    #[test]
+    fn a_short_placement_reads_only_the_audible_prefix_of_a_reversed_loop() {
+        const RATE: u32 = 8_000;
+        let dir = tempfile::tempdir().unwrap();
+        let media: Vec<_> = (0..RATE * 2)
+            .flat_map(|frame| [frame as f32 / 16384.0, -(frame as f32) / 16384.0])
+            .collect();
+        crate::vocal_tune::write_baked_wav(&dir.path().join("loop.wav"), &media, RATE).unwrap();
+        let mut project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@audio_clip lead [1:1 - 2:1] | track: vocal
+  file: "loop.wav"
+  placement_end: -1.9s
+  offset: 0.2s
+  loop: 1s
+  reverse: true
+@track vocal | instrument: audio/clip
+"#,
+        )
+        .unwrap();
+        let clip = project.audio_clip(0).unwrap();
+        let (key, samples) = clip_stereo_playback(&project, clip, RATE, Some(dir.path())).unwrap();
+        assert_eq!(samples.len(), 2 * 800);
+        assert_eq!(samples[0], media[2 * 9599]);
+        assert_eq!(samples[2 * 799], media[2 * 8800]);
+        let timing = key.window_timing(RATE);
+        assert_eq!(
+            crate::audio_clip::original_file_seconds(0, timing.placement, &timing.clock),
+            9599.0 / f64::from(RATE)
+        );
+        let mut mixed = vec![0.0; samples.len()];
+        crate::audio_clip::mix_into_track(&mut mixed, &project, clip, RATE, Some(dir.path()))
+            .unwrap();
+        assert_eq!(samples, mixed);
+
+        project.audio_clips_mut().next().unwrap().loop_seconds = 0.8;
+        let (changed, shorter_loop) = clip_stereo_playback(
+            &project,
+            project.audio_clip(0).unwrap(),
+            RATE,
+            Some(dir.path()),
+        )
+        .unwrap();
+        assert_eq!(shorter_loop.len(), samples.len());
+        assert_eq!(shorter_loop[0], media[2 * 7999]);
+        assert_ne!(key.hash(), changed.hash());
     }
 
     #[test]

@@ -660,6 +660,12 @@ for sample, and that two bakes of the same project produce the same bytes. An
 
 In the score bake pipeline the applied project reads the rendered media and no longer contains the editable decisions. Keep the source take, original project and output media together. Keep a separate project for experiments. A bake report can be generated without writing audio. These report fields describe the engine and its test harness.
 
+Analysis reads the audible part of one loop pass. If the placement ends
+inside a reversed loop, playback still starts at the loop's source end.
+The printed WAV includes any source-time gain points before replacing the
+original source. Overall clip gain, fades and loop playback stay on the
+placement. The shared tuning and harmony caches retain their unweighted PCM.
+
 - `--json` prints the per-note resolution, the automatic proposals, cache
   results and warnings. `snap_policy` is the policy that ran (`auto` is
   resolved to `scale` or `reference`), `reference` names the reference clip,
@@ -676,16 +682,20 @@ In the score bake pipeline the applied project reads the rendered media and no l
   `room_frames`, `boundary_step_ratio`, `peak`. Table mode prints the same rows
   under `timing edits:`.
 
-The cache path for a printed take is `<output-stem>.vocal/v<BAKE_VERSION>.<ALGO_VERSION>/<clip>-<hash>.wav`. A cache hit has `shift: null`. A miss reports wet frames, boundary-step ratio and peak.
+The cache path for a printed take is `<output-stem>.vocal/v<BAKE_VERSION>.<ALGO_VERSION>/<clip>-<hash>.wav`. The `shift` report is null when the corrected PCM is already cached. A new correction reports wet frames, boundary-step ratio and peak.
 
 ## Cache keys
 
-The analysis key is unchanged:
+The analysis key describes the source and the audible window:
 
 ```
 StretchKey(MediaKey, target_rate, ratio_bits, stretch_mode, stretch_algo_version)
   | offset_frames | length_frames | ANALYZER_VERSION | detector_params_hash
 ```
+
+It also includes stereo offset and reversal when present. A reversed partial
+loop records the full loop length so a change to the source endpoint always
+invalidates the analysis.
 
 The bake key extends it with the decisions, the reference and both algorithm
 versions:
@@ -695,6 +705,10 @@ bake stamp = analysis stamp | FNV-1a(decision stamp) | reference | BAKE_VERSION.
 file name  = <clip>-<FNV-1a(bake stamp)>.wav
 directory  = <output stem>.vocal/v<BAKE_VERSION>.<ALGO_VERSION>
 ```
+
+For printed files with gain points, the filename hash also includes their
+positions, values and interpolation. A gain change can reuse the same
+correction and writes a distinct printed WAV.
 
 `reference` is the hash of the reference clip's analysis key when the block
 names one, and the literal `none` otherwise: a re-recorded or re-stretched

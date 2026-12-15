@@ -1845,6 +1845,15 @@ fn shared_bake_path(key: &BakeKey, clip: &str) -> Option<PathBuf> {
     })
 }
 
+fn store_shared_bake(path: &Path, samples: &[f32], sample_rate: u32) {
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+        && write_baked_wav(path, samples, sample_rate).is_ok()
+    {
+        crate::vocal_cache::after_write(path);
+    }
+}
+
 /// Realised automatic targets: the reference analysis when the block asks for
 /// one. The caller resolves it once and passes it to
 /// [`resolve_tune_with_reference`].
@@ -1944,13 +1953,8 @@ pub(crate) fn render_window_with_key(
         &resolved,
         &analysis.analysis.notes,
     )?;
-    if let Some(path) = &cached
-        && let Some(parent) = path.parent()
-    {
-        let _ = fs::create_dir_all(parent);
-        if write_baked_wav(path, &outcome.samples, sample_rate).is_ok() {
-            crate::vocal_cache::after_write(path);
-        }
+    if let Some(path) = &cached {
+        store_shared_bake(path, &outcome.samples, sample_rate);
     }
     Ok(Some((key, outcome.samples)))
 }
@@ -2003,7 +2007,7 @@ fn baked_project(
         .find(|clip| clip.name == clip_name)
         .ok_or_else(|| format!("audio clip '{clip_name}' disappeared"))?;
     clip.file = file.to_string();
-    // The printed samples already include the source selection and transforms.
+    // The printed samples include the source selection, transforms and gain points.
     // Keep placement gain, fades and loop playback on the destination.
     clip.source_slice = None;
     clip.reverse = false;
@@ -2017,7 +2021,49 @@ fn baked_project(
     clip.stretch = 1.0;
     clip.stretch_mode = StretchMode::Off;
     clip.tempo_follow = false;
+    clip.gain_envelope.clear();
     Ok(out)
+}
+
+fn printed_file_name(bake: &BakeKey, clip: &AudioClip) -> String {
+    if clip.gain_envelope.is_empty() {
+        return bake.file_name(&clip.name);
+    }
+    use std::fmt::Write as _;
+    let mut stamp = bake.stamp();
+    let interpolation = if clip.gain_envelope_interpolation.is_decibels() {
+        "db"
+    } else {
+        "amplitude"
+    };
+    let _ = write!(stamp, "|printed_gain_v1={interpolation}");
+    for point in &clip.gain_envelope {
+        let _ = write!(
+            stamp,
+            ";{:016x}:{:016x}",
+            point.position.to_bits(),
+            point.gain_db.to_bits()
+        );
+    }
+    format!(
+        "{}-{:016x}.wav",
+        sanitize_file_stem(&clip.name),
+        oc_dsp::vocal_analysis::fnv1a(stamp.as_bytes())
+    )
+}
+
+fn apply_printed_gain(samples: &mut [f32], clip: &AudioClip, key: &VocalAnalysisKey, rate: u32) {
+    use crate::audio_clip::{ClipFades, ClipGainEnvelope, clip_gain, original_file_seconds};
+
+    let timing = key.window_timing(rate);
+    let points = ClipGainEnvelope::new(clip);
+    let frames = samples.len() / 2;
+    for (index, frame) in samples.chunks_exact_mut(2).enumerate() {
+        let seconds = original_file_seconds(index, timing.placement, &timing.clock);
+        let gain = clip_gain(1.0, ClipFades::default(), index, frames, &points, seconds);
+        frame[0] *= gain;
+        frame[1] *= gain;
+    }
 }
 
 fn write_project(path: &Path, project: &Project) -> Result<(), String> {
@@ -2104,11 +2150,26 @@ pub fn apply(
         .join(format!("{stem}.vocal"))
         .join(bake_key.dir_name());
     fs::create_dir_all(&directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-    let path = directory.join(bake_key.file_name(&clip.name));
+    let has_points = !clip.gain_envelope.is_empty();
+    let path = directory.join(printed_file_name(&bake_key, clip));
     let frames = window.len() / 2;
-    let cached = read_baked(&path, frames, sample_rate);
-    let from_cache = cached.is_some();
-    let (samples, report, time) = match cached {
+    let printed_cached = has_points && read_baked(&path, frames, sample_rate).is_some();
+    let shared_path = has_points
+        .then(|| shared_bake_path(&bake_key, &clip.name))
+        .flatten();
+    let cached = if has_points {
+        shared_path
+            .as_deref()
+            .and_then(|path| read_baked(path, frames, sample_rate))
+    } else {
+        read_baked(&path, frames, sample_rate)
+    };
+    let from_cache = if has_points {
+        printed_cached
+    } else {
+        cached.is_some()
+    };
+    let (mut samples, report, time) = match cached {
         Some(samples) => (samples, None, None),
         None => {
             let outcome = shift_window(
@@ -2118,11 +2179,21 @@ pub fn apply(
                 &resolved,
                 &analysis.analysis.notes,
             )?;
-            write_baked_wav(&path, &outcome.samples, sample_rate)?;
+            if has_points {
+                if let Some(path) = &shared_path {
+                    store_shared_bake(path, &outcome.samples, sample_rate);
+                }
+            } else {
+                write_baked_wav(&path, &outcome.samples, sample_rate)?;
+            }
             (outcome.samples, Some(outcome.report), outcome.time)
         }
     };
     measure_timing(&window, &samples, sample_rate, &mut resolved);
+    if has_points && !printed_cached {
+        apply_printed_gain(&mut samples, clip, &key, sample_rate);
+        write_baked_wav(&path, &samples, sample_rate)?;
+    }
     let file = relative_path(&output_dir, &path).ok_or_else(|| {
         format!(
             "cannot express {} relative to {}",
@@ -2270,6 +2341,94 @@ mod tests {
         );
         assert_eq!(clip.fade_out_seconds, 0.04);
         assert!(project.audio_clip(0).unwrap().reverse);
+    }
+
+    #[test]
+    fn printing_a_vocal_bake_consumes_source_gain_points_once() {
+        const RATE: u32 = 48_000;
+        let dir = tempfile::tempdir().unwrap();
+        let media: Vec<_> = (0..RATE * 2)
+            .flat_map(|frame| {
+                let phase = std::f32::consts::TAU * 220.0 * frame as f32 / RATE as f32;
+                [phase.sin() * 0.25; 2]
+            })
+            .collect();
+        write_baked_wav(&dir.path().join("take.wav"), &media, RATE).unwrap();
+        let source = r#"@project
+  tempo: 120
+@audio_clip lead [1:1 - 2:1] | track: vocal
+  file: "take.wav"
+  offset: 0.25s
+  reverse: true
+  loop: 0.4s
+  gain: -3dB
+  fade_in: 20ms
+  fade_out: 40ms
+  gain_envelope_interpolation: linear_amplitude
+  gain_envelope:
+    @0.25s -18dB
+    @0.65s 0dB
+@vocal_tune lead_tune | clip: lead
+  amount: 0%
+@track vocal | instrument: audio/clip
+"#;
+        let mut project = oc_dsl::parse(source).unwrap();
+        let input = dir.path().join("source.ocp");
+        let output = dir.path().join("printed.ocp");
+        let render = |project: &Project| {
+            let mut samples = vec![0.0; 4 * RATE as usize];
+            crate::audio_clip::mix_into_track(
+                &mut samples,
+                project,
+                project.audio_clip(0).unwrap(),
+                RATE,
+                Some(dir.path()),
+            )
+            .unwrap();
+            samples
+        };
+        let shared_samples = |project: &Project| {
+            render_window_with_key(
+                project,
+                project.audio_clip(0).unwrap(),
+                RATE,
+                Some(dir.path()),
+            )
+            .unwrap()
+            .unwrap()
+            .1
+        };
+        let original_shared = shared_samples(&project);
+        let mut first_print = None;
+        for gain in [0.0, -12.0] {
+            project.audio_clips_mut().next().unwrap().gain_envelope[1].gain_db = gain;
+            let reference = render(&project);
+            let applied = apply(&project, &input, "lead", RATE, Some(&output)).unwrap();
+            let media = applied.baked.unwrap();
+            assert!(!media.from_cache);
+            let baked = oc_dsl::parse(&fs::read_to_string(&output).unwrap()).unwrap();
+            assert!(baked.audio_clip(0).unwrap().gain_envelope.is_empty());
+            assert_eq!(baked.audio_clip(0).unwrap().loop_seconds, 0.4);
+            assert!(reference.iter().any(|sample| sample.abs() > 0.01));
+            for (frame, (original, printed)) in reference.iter().zip(render(&baked)).enumerate() {
+                assert!(
+                    (original - printed).abs() < 1e-7,
+                    "sample {frame}: {original} != {printed}"
+                );
+            }
+            assert_eq!(shared_samples(&project), original_shared);
+            if let Some(first) = &first_print {
+                assert_ne!(first, &media.path);
+            } else {
+                first_print = Some(media.path.clone());
+            }
+            let repeated = apply(&project, &input, "lead", RATE, Some(&output))
+                .unwrap()
+                .baked
+                .unwrap();
+            assert!(repeated.from_cache);
+            assert_eq!(repeated.path, media.path);
+        }
     }
 
     #[test]
