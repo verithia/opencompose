@@ -26,9 +26,10 @@ installations get a bundle qualifier. Display names and legacy IDs resolve
 only when they identify one class. Preparation, parameter inspection and
 editor helpers consume that resolved class. State envelopes can accept a
 legacy alias when the published inventory identifies the same class uniquely.
-For an explicitly opened bundle outside that inventory, a current isolated
-scan receipt supplies its class list. Another class sharing the alias makes
-the state ambiguous.
+For an explicitly opened bundle outside that inventory, an isolated scan
+receipt supplies its class list while the executable retains its recorded file
+identity and change stamp. Another class sharing the alias makes the state
+ambiguous.
 
 ## CLAP ownership and execution
 

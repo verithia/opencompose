@@ -10,15 +10,17 @@ pub(crate) mod parent_lifetime;
 pub use parameter_inventory::{PluginParameterInventory, inspect_plugin_parameters};
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A timeout quarantines a bundle for a day, not forever: the stall may have
 /// been the machine, not the plugin.
 const TIMEOUT_QUARANTINE_SECS: u64 = 24 * 60 * 60;
 
+use oc_audio::bounded_file::{BoundedRegularFile, FileStamp};
 use serde::{Deserialize, Serialize};
 
 use super::resolution::{self, PluginQuery};
@@ -36,6 +38,7 @@ const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_HELPER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Diagnostics are read for the receipt, not for the user's console.
 const MAX_HELPER_STDERR_BYTES: usize = 64 * 1024;
+const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// CLI flag that runs the scanner as a helper.
 pub const HELPER_MODE_ARG: &str = "--opencompose-plugin-scan-helper";
 
@@ -82,6 +85,9 @@ pub struct BundleIdentity {
     pub path: String,
     pub modified_nanos: Option<u64>,
     pub bytes: u64,
+    // Older receipts keep their schema and are refreshed when the binary is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,15 +251,15 @@ fn quarantines(receipt: &PluginScanReceipt, now_unix: u64) -> bool {
 
 pub(super) fn bundle_identity(bundle: &Path) -> BundleIdentity {
     let binary = super::bundle::binary_path(bundle).unwrap_or_else(|| bundle.to_path_buf());
-    let metadata = fs::metadata(&binary).ok();
+    let stamp = crate::plugin_identity::open_executable(&binary)
+        .and_then(|file| FileStamp::read(&file).ok());
     BundleIdentity {
         path: binary.to_string_lossy().into_owned(),
-        modified_nanos: metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        modified_nanos: stamp
+            .and_then(|stamp| stamp.modified.duration_since(UNIX_EPOCH).ok())
             .map(|duration| duration.as_nanos() as u64),
-        bytes: metadata.map(|metadata| metadata.len()).unwrap_or(0),
+        bytes: stamp.map_or(0, |stamp| stamp.length),
+        stamp,
     }
 }
 
@@ -557,7 +563,11 @@ fn run_pending<R: Into<dispatch::Attempt>>(
 fn scan_candidate(path: &str, format: PluginFormat) -> Option<PluginScanReceipt> {
     let request = dispatch::request();
     let force = rescan_requested();
-    let receipts = if force { Vec::new() } else { load_receipts() };
+    let receipts = if force {
+        Arc::default()
+    } else {
+        load_receipts()
+    };
     scan_candidate_with_receipts(path, format, &receipts, || {
         let dispatch::Attempt { receipt, launched } = request.scan(path, format, || {
             scan_bundle_isolated(Path::new(path), format, scan_timeout())
@@ -662,7 +672,14 @@ pub(super) fn resolve_plugin_isolated(
 /// installation, including siblings that may share its legacy name.
 pub(super) fn verified_vst3_bundle_classes(info: &PluginInfo) -> Vec<PluginInfo> {
     let receipts = load_receipts();
-    let Some(receipt) = reusable_receipt(&receipts, &info.path, PluginFormat::Vst3) else {
+    let Some(receipt) =
+        reusable_receipt(&receipts, &info.path, PluginFormat::Vst3).filter(|receipt| {
+            receipt
+                .binary
+                .as_ref()
+                .is_some_and(|binary| binary.stamp.is_some())
+        })
+    else {
         return Vec::new();
     };
     if !receipt
@@ -1270,17 +1287,53 @@ fn receipts_path() -> Option<PathBuf> {
 }
 
 fn read_receipts(path: &Path) -> Vec<PluginScanReceipt> {
-    const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024 * 1024;
     crate::plugin_state_io::read_regular_state_file(path, MAX_RECEIPT_FILE_BYTES)
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default()
 }
 
-fn load_receipts() -> Vec<PluginScanReceipt> {
+#[derive(Default)]
+struct ReceiptCache(Mutex<Option<CachedReceipts>>);
+
+struct CachedReceipts {
+    path: PathBuf,
+    stamp: FileStamp,
+    receipts: Arc<[PluginScanReceipt]>,
+}
+
+impl ReceiptCache {
+    fn load(&self, path: &Path) -> Option<Arc<[PluginScanReceipt]>> {
+        let mut cached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let file = BoundedRegularFile::open(path, MAX_RECEIPT_FILE_BYTES).ok()?;
+        let stamp = FileStamp::read(file.handle()).ok()?;
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            return Some(cached.receipts.clone());
+        }
+        let (bytes, handle) = file.read_with_handle().ok()?;
+        if FileStamp::read(&handle).ok()? != stamp {
+            return None;
+        }
+        let receipts: Vec<PluginScanReceipt> = serde_json::from_slice(&bytes).ok()?;
+        let receipts = Arc::from(receipts);
+        *cached = Some(CachedReceipts {
+            path: path.to_owned(),
+            stamp,
+            receipts: Arc::clone(&receipts),
+        });
+        Some(receipts)
+    }
+}
+
+fn load_receipts() -> Arc<[PluginScanReceipt]> {
+    static CACHE: std::sync::LazyLock<ReceiptCache> =
+        std::sync::LazyLock::new(ReceiptCache::default);
     receipts_path()
         .as_deref()
-        .map(read_receipts)
+        .and_then(|path| CACHE.load(path))
         .unwrap_or_default()
 }
 
@@ -1316,6 +1369,14 @@ fn record_receipts(path: &Path, fresh: &[PluginScanReceipt]) {
 }
 
 fn merge_receipts(path: &Path, fresh: &[&PluginScanReceipt]) -> io::Result<()> {
+    merge_receipts_with_limit(path, fresh, MAX_RECEIPT_FILE_BYTES)
+}
+
+fn merge_receipts_with_limit(
+    path: &Path,
+    fresh: &[&PluginScanReceipt],
+    limit: usize,
+) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1348,9 +1409,37 @@ fn merge_receipts(path: &Path, fresh: &[&PluginScanReceipt]) -> io::Result<()> {
     });
     receipts.extend(current.into_iter().cloned());
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(&serde_json::to_vec_pretty(&receipts)?)?;
+    let mut writer = ReceiptWriter {
+        output: BufWriter::new(temp.as_file_mut()),
+        remaining: limit,
+    };
+    serde_json::to_writer_pretty(&mut writer, &receipts)?;
+    writer.flush()?;
+    drop(writer);
     temp.persist(path)?;
     Ok(())
+}
+
+struct ReceiptWriter<'a> {
+    output: BufWriter<&'a mut fs::File>,
+    remaining: usize,
+}
+
+impl Write for ReceiptWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::other(
+                "plugin scan receipt catalog exceeds its size limit",
+            ));
+        }
+        let written = self.output.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 #[cfg(test)]
@@ -1677,6 +1766,59 @@ mod tests {
         );
         receipt.runtime = ScanRuntime::Native;
         assert!(reusable_receipt(&[receipt], &path, PluginFormat::Vst2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_replacement_with_the_same_mtime_invalidates_the_receipt() {
+        let fixture = QuarantineFixture::new("same-size-replacement");
+        let bundle = fixture.path();
+        let receipt = passed_receipt(&bundle, PluginFormat::Vst3, Vec::new());
+        let binary = super::super::bundle::binary_path(&fixture.bundle).unwrap();
+        let metadata = fs::metadata(&binary).unwrap();
+        let temporary = tempfile::NamedTempFile::new_in(binary.parent().unwrap()).unwrap();
+        fs::write(temporary.path(), vec![0; metadata.len() as usize]).unwrap();
+        temporary
+            .as_file()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        temporary.persist(&binary).unwrap();
+        let current = bundle_identity(&fixture.bundle);
+        let previous = receipt.binary.as_ref().unwrap();
+        assert_eq!(current.modified_nanos, previous.modified_nanos);
+        assert_eq!(current.bytes, previous.bytes);
+        assert!(reusable_receipt(&[receipt], &bundle, PluginFormat::Vst3).is_none());
+    }
+
+    #[test]
+    fn receipt_cache_reuses_unchanged_catalogs_and_reloads_published_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts.json");
+        let first = passed_receipt("one.clap", PluginFormat::Clap, Vec::new());
+        let second = passed_receipt("two.clap", PluginFormat::Clap, Vec::new());
+        let cache = ReceiptCache::default();
+        merge_receipts(&path, &[&first]).unwrap();
+        let original = cache.load(&path).unwrap();
+        assert!(Arc::ptr_eq(&original, &cache.load(&path).unwrap()));
+        merge_receipts(&path, &[&second]).unwrap();
+        let updated = cache.load(&path).unwrap();
+        assert!(!Arc::ptr_eq(&original, &updated));
+        assert_eq!(updated.len(), 2);
+    }
+
+    #[test]
+    fn a_catalog_over_the_write_limit_leaves_the_previous_receipts_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts.json");
+        let first = passed_receipt("one.clap", PluginFormat::Clap, Vec::new());
+        let second = passed_receipt("two.clap", PluginFormat::Clap, Vec::new());
+        merge_receipts(&path, &[&first]).unwrap();
+        let limit = fs::metadata(&path).unwrap().len() as usize;
+        merge_receipts_with_limit(&path, &[&first], limit).unwrap();
+        assert!(merge_receipts_with_limit(&path, &[&second], limit).is_err());
+        let receipts = read_receipts(&path);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].path, "one.clap");
     }
 
     #[test]

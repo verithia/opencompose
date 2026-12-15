@@ -46,9 +46,9 @@ to read its plugin classes (up to 10 s per bundle before it times out, with one
 retry). The app therefore keeps two caches:
 
 - **Per-bundle receipts.** A scan reuses a bundle's passing receipt when its
-  binary has the same path, mtime and size and the receipt was written by the
-  same host version, so a rescan after one new install starts one helper, not
-  one per bundle. The bundles that do need a helper run up to four at a time;
+  binary keeps the same path, file identity, size and change stamp, and the
+  receipt matches the host version. A scan after one new install can reuse
+  receipts for the other bundles. The bundles that do need a helper run up to four at a time;
   each helper is its own process, so a slow plugin holds only its own slot.
   The explicit **Rescan** ignores passing receipts and inspects every bundle
   again.
@@ -86,12 +86,12 @@ continues to resolve when it identifies one class unambiguously.
 
 A bundle that crashes the helper or fails to load produces a receipt in
 `~/.opencompose/plugin-scan-receipts.json`. The receipt keys the bundle's
-loadable binary by path, mtime and size, so replacing the binary in place
-invalidates it and the next scan of any kind retries the bundle. A bundle whose
-binary has not changed stays quarantined, so opening a project does not pay for
-it again. The background inventory scan and on-demand project lookups merge
-receipts under a shared file lock, so publishing one result preserves the
-quarantines recorded by another scan.
+loadable binary by its path and the change stamp recorded from its open file
+handle. Replacing the binary in place invalidates the receipt. A bundle whose
+binary stays unchanged remains quarantined. The background inventory scan and
+on-demand project lookups merge receipts under a shared file lock. The host
+reuses the parsed catalog until the file changes. The catalog has a 64 MiB
+limit. An update that would exceed it leaves the existing catalog available.
 
 Overlapping requests in one OpenCompose process share the helper and its
 result for the same bundle path, format and binary identity. A project lookup
@@ -114,7 +114,7 @@ inherited pipe open is killed with the helper and the bundle is recorded as
 `timed_out`, rather than leaving the scanner blocked after the helper exits.
 
 Adding or removing a bundle or a managed runtime moves a stamped directory;
-replacing a binary in place moves both its receipt and the inventory key.
+replacing a binary in place invalidates its scan receipt.
 
 ### Unverified plugins
 

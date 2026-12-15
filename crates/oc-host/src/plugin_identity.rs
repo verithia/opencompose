@@ -192,7 +192,7 @@ pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity
         .then_some(identity)
 }
 
-fn open_executable(path: &Path) -> Option<std::fs::File> {
+pub(super) fn open_executable(path: &Path) -> Option<std::fs::File> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }

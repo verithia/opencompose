@@ -1,15 +1,13 @@
 //! File and revision identity for an already-open regular file.
 //! Used by both project publication and the media cache.
 
+use serde::{Deserialize, Serialize};
 use std::{fs::File, io};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub enum FileIdentity {
-    #[cfg(unix)]
     Unix { dev: u64, ino: u64 },
-    #[cfg(windows)]
     Windows { volume: u64, id: [u8; 16] },
-    #[cfg(windows)]
     WindowsLegacy { volume: u32, id: [u8; 16] },
 }
 
@@ -71,7 +69,7 @@ pub fn identity_of(file: &File) -> io::Result<Option<FileIdentity>> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct FileStamp {
     pub identity: FileIdentity,
     pub length: u64,
