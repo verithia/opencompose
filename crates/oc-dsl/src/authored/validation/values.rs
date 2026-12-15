@@ -109,9 +109,7 @@ impl ValueDomain {
 }
 
 impl Effect {
-    /// Check only authored assignments. An internal score can retain a
-    /// fallback Q alongside an active width. Both validation and direct
-    /// lowering must check the fields before that distinction is lost.
+    /// Validate the authored controls before lowering effect parameters.
     pub(in crate::authored) fn invalid_eq_widths(
         &self,
     ) -> impl Iterator<Item = (usize, ValueDomain)> + '_ {
@@ -155,20 +153,25 @@ fn width_errors(effect: &Effect) -> impl Iterator<Item = (usize, ValueDomain)> +
                 }
                 .filter(|n| (param.min..=param.max).contains(n))
             });
-            let supported = match fields.get(format!("{band}_type").as_str()) {
-                None => true, // Default bell.
+            let kind = match fields.get(format!("{band}_type").as_str()) {
+                None => Some(0),
                 Some(Value::Text(label) | Value::Symbol(label)) => {
                     oc_device_schema::dynamic_eq_band_code(label)
-                        .is_some_and(oc_device_schema::dynamic_eq_supports_width)
                 }
-                _ => false,
+                _ => None,
             };
-            let domain = match width {
-                Some(0.0) => return None,
-                Some(_) if fields.contains_key(format!("{band}_q").as_str()) => {
-                    ValueDomain::DynamicEqWidthWithQ
-                }
-                Some(_) if supported => return None,
+            use oc_device_schema::DynamicEqWidthError;
+            let domain = match (width, kind) {
+                (Some(0.0), _) => return None,
+                (Some(width), Some(kind)) => match oc_device_schema::validate_dynamic_eq_width(
+                    kind,
+                    width,
+                    fields.contains_key(format!("{band}_q").as_str()),
+                ) {
+                    Ok(()) => return None,
+                    Err(DynamicEqWidthError::ExplicitQ) => ValueDomain::DynamicEqWidthWithQ,
+                    Err(DynamicEqWidthError::UnsupportedShape) => ValueDomain::DynamicEqWidth,
+                },
                 _ => ValueDomain::DynamicEqWidth,
             };
             Some((i, domain))

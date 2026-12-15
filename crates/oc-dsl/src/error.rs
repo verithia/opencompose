@@ -327,6 +327,13 @@ pub enum ValidationError {
         reason: String,
     },
 
+    #[error("Inactive Dynamic EQ automation lane '{lane}' in {owner}: {kind}")]
+    InactiveDynamicEqLane {
+        owner: String,
+        lane: String,
+        kind: crate::automation::DynamicEqLaneError,
+    },
+
     #[error("Invalid automation lane '{lane}' in {owner}: {kind}")]
     InvalidSlotAutomationLane {
         owner: String,
