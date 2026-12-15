@@ -212,7 +212,7 @@ enum RenderScope<'a> {
     Window(&'a RangeRenderRequest),
     /// A cold full-mix prefix eligible for a sampler continuation. The request
     /// includes fallback guard frames, the extra end is the exact user bound.
-    SamplerWindow(&'a RangeRenderRequest, u64),
+    SamplerWindow(Option<&'a RangeRenderRequest>, u64),
     /// Scratch only. A static clip graph can start after zero once the
     /// source pass has proved each audible track's complete pan law.
     DirectClips(&'a RangeRenderRequest, &'a [Option<direct_audio::Evidence>]),
@@ -224,17 +224,15 @@ impl<'a> RenderScope<'a> {
         match self {
             Self::Full => None,
             Self::Tracks(tracks) | Self::TrackWidths(tracks) => Some(tracks),
-            Self::Window(request)
-            | Self::DirectClips(request, _)
-            | Self::SamplerWindow(request, _) => request.tracks.as_deref(),
+            Self::Window(request) | Self::DirectClips(request, _) => request.tracks.as_deref(),
+            Self::SamplerWindow(fallback, _) => fallback.and_then(|r| r.tracks.as_deref()),
         }
     }
 
     fn window(&self) -> Option<&'a RangeRenderRequest> {
         match self {
-            Self::Window(request)
-            | Self::DirectClips(request, _)
-            | Self::SamplerWindow(request, _) => Some(request),
+            Self::Window(request) | Self::DirectClips(request, _) => Some(request),
+            Self::SamplerWindow(fallback, _) => *fallback,
             _ => None,
         }
     }
