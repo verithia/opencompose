@@ -112,6 +112,14 @@ after the start, though.
   note is nearest in play order from the current position, following the loop
   region when one is active. A seek or an edit changes the next pick without
   any message to the loader (`render_thread/deferred_lanes.rs`).
+- **Disk-backed clips are prepared before dispatch.** The producer admits a
+  chunk only when each intersecting disk placement has an immutable stereo
+  window covering that chunk. One background reader per loaded clip set
+  prepares one batch at a time, sharing 16 MiB across placements with at most
+  16,384 frames per window. A seek checks absolute coverage again. A miss
+  waits before the graph runs. A read failure for the current chunk or a chunk
+  that cannot fit the budget stops playback with an error. Resident sources
+  still mix directly. Neither the serial nor parallel track job reads a file.
 - **A stand-in never stands in for audio.** A block in which a pending lane
   holds a note waits for that lane, the same way a block waits for an audio
   clip still decoding. The transport reports the wait and the panel shows

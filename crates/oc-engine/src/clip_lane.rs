@@ -1,6 +1,8 @@
 //! Streaming audio-clip lanes: preloaded placements mixed into their track.
-//! Loading decodes and bakes through the media caches. Render workers mix
-//! resident or disk-backed PCM into fixed-size playback chunks.
+//! The producer admits resident or pre-read disk-backed blocks before mixing.
+
+mod playback;
+pub use playback::PlaybackLane;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -137,8 +139,8 @@ impl ClipLane {
 
     /// Add the clip's contribution to a chunk starting at `chunk_start`.
     ///
-    /// The destination is interleaved stereo. Disk-backed variants are read
-    /// by the render worker before its output reaches the device ring.
+    /// The destination is interleaved stereo. This may read from disk.
+    /// Live graph jobs use [PlaybackLane::mix_into] after admission.
     pub fn mix_into(&self, chunk_start: u64, output: &mut [f32]) -> Result<(), String> {
         if self.muted || self.frames == 0 || !output.len().is_multiple_of(2) {
             return Ok(());
@@ -196,7 +198,8 @@ impl ClipLane {
 /// Every clip lane for one loaded project, in document order.
 #[derive(Default)]
 pub struct ClipLanes {
-    lanes: Vec<ClipLane>,
+    lanes: Vec<PlaybackLane>,
+    windows: playback::PlaybackWindows,
     loading: Option<PendingClips>,
 }
 
@@ -260,10 +263,7 @@ impl ClipLanes {
             &project.audio_clips(),
             ClipCancellation::default(),
         )?;
-        Ok(Self {
-            lanes,
-            loading: None,
-        })
+        Ok(Self::with_lanes(lanes, None))
     }
 
     /// Prepare media independently of the render worker. Chunks must pass
@@ -333,10 +333,7 @@ impl ClipLanes {
             ranges.push(range);
         }
         if jobs.is_empty() {
-            return Ok(Self {
-                lanes,
-                loading: None,
-            });
+            return Ok(Self::with_lanes(lanes, None));
         }
 
         let (sender, receiver) = mpsc::channel();
@@ -422,10 +419,7 @@ impl ClipLanes {
                 }
             })
             .map_err(|error| format!("Could not start audio clip preparation: {error}"))?;
-        Ok(Self {
-            lanes,
-            loading: Some(loading),
-        })
+        Ok(Self::with_lanes(lanes, Some(loading)))
     }
 
     /// Install completed lanes and check whether this half-open DSP range
@@ -441,6 +435,13 @@ impl ClipLanes {
     }
 
     fn prepare_range(&mut self, start: u64, end: u64, seek_history: bool) -> Result<bool, String> {
+        if !self.install_ready(start, end, seek_history)? {
+            return Ok(false);
+        }
+        self.windows.ready(&mut self.lanes, start..end)
+    }
+
+    fn install_ready(&mut self, start: u64, end: u64, seek_history: bool) -> Result<bool, String> {
         let Some(loading) = &mut self.loading else {
             return Ok(true);
         };
@@ -451,7 +452,10 @@ impl ClipLanes {
                         continue;
                     };
                     match lane {
-                        Ok(lane) => self.lanes[index] = lane,
+                        Ok(lane) => {
+                            self.windows.register(index, &lane);
+                            self.lanes[index] = lane.into();
+                        }
                         Err(error) => loading.failures.push((start, end, error)),
                     }
                 }
@@ -459,7 +463,7 @@ impl ClipLanes {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     for (index, range) in loading.ranges.iter_mut().enumerate() {
                         if let Some((start, end)) = range.take() {
-                            let name = &self.lanes[index].name;
+                            let name = &self.lanes[index].lane.name;
                             loading.failures.push((
                                 start,
                                 end,
@@ -710,20 +714,26 @@ impl ClipLanes {
 
     /// Lane at an index.
     pub fn get(&self, index: usize) -> Option<&ClipLane> {
-        self.lanes.get(index)
+        self.lanes.get(index).map(|slot| slot.lane.as_ref())
     }
 
     /// `(clip name, media version)` for diagnostics and reload logging.
     pub fn identities(&self) -> Vec<(String, MediaKey)> {
         self.lanes
             .iter()
-            .filter_map(|lane| lane.media.clone().map(|media| (lane.name.clone(), media)))
+            .filter_map(|lane| {
+                lane.lane
+                    .media
+                    .clone()
+                    .map(|media| (lane.lane.name.clone(), media))
+            })
             .collect()
     }
 
     /// Mix every lane into its track buffer for the chunk at `chunk_start`.
     pub fn mix_into(&self, chunk_start: u64, track_buffers: &mut [Vec<f32>]) -> Result<(), String> {
-        for lane in &self.lanes {
+        for slot in &self.lanes {
+            let lane = &slot.lane;
             if let Some(buffer) = track_buffers.get_mut(lane.track) {
                 lane.mix_into(chunk_start, buffer)?;
             }

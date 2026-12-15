@@ -2847,7 +2847,7 @@ impl RenderState {
                 // Clip lanes sit alongside the instrument sources: same track
                 // buffer, before track effects and routing. The worker can
                 // read spooled clips.
-                if let Err(error) = self.clip_lanes.mix_into(chunk_start, &mut track_chunks) {
+                if let Err(error) = self.clip_lanes.mix_prepared(chunk_start, &mut track_chunks) {
                     self.render_error = Some(error);
                     return;
                 }

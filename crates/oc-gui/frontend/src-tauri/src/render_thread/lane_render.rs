@@ -504,12 +504,12 @@ pub(super) struct TrackSources {
 
 /// One clip lane, addressed for one block only.
 #[derive(Clone, Copy)]
-struct ClipRef(*const oc_engine::clip_lane::ClipLane);
+struct ClipRef(*const oc_engine::clip_lane::PlaybackLane);
 
 // A clip lane is shared by reference with the track job that mixes it.
 const _: () = {
     const fn shared<T: Sync>() {}
-    shared::<oc_engine::clip_lane::ClipLane>();
+    shared::<oc_engine::clip_lane::PlaybackLane>();
 };
 
 // SAFETY: an address is set only while the clip lanes are borrowed for one
@@ -593,10 +593,12 @@ impl TrackSources {
                 .map(|clip| (clip, clip_lanes.get(clip).map_or(0, |lane| lane.track()))),
         );
         self.clip_lanes.clear();
-        self.clip_lanes.extend(
-            (0..clip_lanes.len())
-                .filter_map(|clip| clip_lanes.get(clip).map(|lane| ClipRef(lane as *const _))),
-        );
+        self.clip_lanes
+            .extend((0..clip_lanes.len()).filter_map(|clip| {
+                clip_lanes
+                    .playback_lane(clip)
+                    .map(|lane| ClipRef(lane as *const _))
+            }));
         self.aux_starts.clear();
         self.aux_starts.resize(tracks + 1, 0);
         for &(track, _) in aux_buffers.keys() {
