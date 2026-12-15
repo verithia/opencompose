@@ -36,7 +36,7 @@ Read [Syntax reference](syntax.md) for block shapes, addresses and the migration
 
 ## Project clock
 
-Tempo counts quarters per minute. A meter sets the number and size of notated beats. Indent changes under the starting value. Sections and markers label the timeline. Only placements schedule sound.
+Starting tempos and tempo changes accept 1–999 quarter notes per minute (BPM). A meter sets the number and size of notated beats. Indent changes under the starting value. Sections and markers label the timeline. Only placements schedule sound.
 
 ```ocp
 @project "Changes"

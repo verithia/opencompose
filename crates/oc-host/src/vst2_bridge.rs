@@ -173,15 +173,15 @@ struct Timing {
 
 impl Timing {
     fn from_transport(transport: &PluginTransport) -> Self {
-        let (numerator, denominator, bar_start, bar) = transport.musical_position();
+        let position = transport.musical_snapshot();
         Self {
             sample: transport.sample_pos,
-            tempo: transport.current_tempo(),
-            quarter: transport.quarter_notes(),
-            bar_start,
-            bar,
-            numerator,
-            denominator,
+            tempo: position.tempo,
+            quarter: position.quarter_notes,
+            bar_start: position.bar_start_quarter,
+            bar: position.bar_number,
+            numerator: position.time_sig_numerator,
+            denominator: position.time_sig_denominator,
             playing: transport.playing,
         }
     }

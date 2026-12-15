@@ -7,6 +7,7 @@
  */
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
+import { PROJECT_TEMPO_MIN_BPM, PROJECT_TEMPO_MAX_BPM, SCORE_TEMPO_EDIT_MIN_BPM } from "../data/deviceCatalog.gen";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { useDocumentDraft } from "../stores/documentAdmission";
 import { store } from "../stores/project";
@@ -629,8 +630,8 @@ export function Toolbar() {
           aria-label={i18n.t("toolbar.tempo")}
           ref={tempoInput}
           value={tempo()}
-          min={store.authored() ? 1 : 20}
-          max={store.authored() ? 400 : 999}
+          min={store.authored() ? PROJECT_TEMPO_MIN_BPM : SCORE_TEMPO_EDIT_MIN_BPM}
+          max={PROJECT_TEMPO_MAX_BPM}
           step="1"
           readOnly={!!readOnly("tempo") || store.documentLoadPending}
           aria-description={readOnly("tempo") ?? undefined}

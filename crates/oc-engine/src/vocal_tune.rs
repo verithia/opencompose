@@ -2059,8 +2059,9 @@ fn apply_printed_gain(samples: &mut [f32], clip: &AudioClip, key: &VocalAnalysis
     let points = ClipGainEnvelope::new(clip);
     let frames = samples.len() / 2;
     for (index, frame) in samples.chunks_exact_mut(2).enumerate() {
-        let seconds = original_file_seconds(index, timing.placement, &timing.clock);
-        let gain = clip_gain(1.0, ClipFades::default(), index, frames, &points, seconds);
+        let gain = clip_gain(1.0, ClipFades::default(), index, frames, &points, || {
+            original_file_seconds(index, timing.placement, &timing.clock)
+        });
         frame[0] *= gain;
         frame[1] *= gain;
     }

@@ -12,9 +12,10 @@ pub mod wav;
 
 pub use oc_audio_types::{
     AudioEffect, AudioProcessContext, AudioProcessInput, BlockPreparationError, ChannelSymmetry,
-    ChannelSymmetryContext, MidiInputError, MidiInputEvent, MidiInputMessage, PluginTransport,
-    PreparedParameterError, PreparedParameterHandle, PreparedParameterOutcome,
-    PreparedParameterOwner, ProcessingFailureReport, TransportBlockError, TransportRangeError,
+    ChannelSymmetryContext, MidiInputError, MidiInputEvent, MidiInputMessage,
+    PluginMusicalPosition, PluginTransport, PreparedParameterError, PreparedParameterHandle,
+    PreparedParameterOutcome, PreparedParameterOwner, ProcessingFailureReport, TransportBlockError,
+    TransportRangeError,
 };
 
 use serde::{Deserialize, Serialize};

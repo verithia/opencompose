@@ -1,5 +1,6 @@
 //! Typed transport requests delegate to the shared playback commands.
 
+use oc_device_schema::PROJECT_TEMPO_BPM;
 use schemars::JsonSchema;
 use schemars::r#gen::SchemaGenerator;
 use schemars::schema::Schema;
@@ -65,7 +66,7 @@ impl JsonSchema for TempoPointsSchema {
                     "bar": {"type": "integer", "minimum": 1, "description": "One-indexed bar of the change"},
                     "beat": {"type": "integer", "minimum": 1, "description": "Beat in that bar (default 1)"},
                     "subdivision": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Quarter-beat subdivision (default 0)"},
-                    "bpm": {"type": "number", "description": "Tempo from this point on"}
+                    "bpm": {"type": "number", "minimum": PROJECT_TEMPO_BPM.start(), "maximum": PROJECT_TEMPO_BPM.end(), "description": "Tempo from this point on"}
                 },
                 "required": ["bar", "bpm"],
                 "additionalProperties": false
@@ -75,7 +76,7 @@ impl JsonSchema for TempoPointsSchema {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-400 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.
+/// Replace the tempo map with the given points, as one undoable Transport edit; an empty list returns the song to the project tempo. Use it when the tempo has to change inside the song (e.g. after bar 9) — project_set_tempo only moves the starting tempo. Points must be strictly ascending, and each tempo 1-999 BPM; an invalid map is refused with the points that were sent and leaves the project untouched. Returns the written points, the project tempo and the new revision.
 pub struct TempoMapSetArgs {
     #[schemars(with = "TempoPointsSchema")]
     pub points: Vec<TempoPointArgs>,
@@ -286,12 +287,12 @@ mod tests {
     #[test]
     fn typed_maps_supply_the_authored_point_defaults() {
         let tempo = TempoMapSetArgs::decode(&json!({
-            "points": [{"bar": 5, "bpm": 140.0}],
+            "points": [{"bar": 5, "bpm": 999.0}],
         }))
         .unwrap();
         let points = tempo.points();
         assert_eq!(points[0].position, oc_dsl::ast::BarBeat::new(5, 1, 0));
-        assert_eq!(points[0].bpm, 140.0);
+        assert_eq!(points[0].bpm, 999.0);
 
         let meter = TimeSignatureSetArgs::decode(&json!({
             "points": [{"bar": 9, "numerator": 3, "denominator": 4}],

@@ -6,6 +6,21 @@ const properties = (): ProjectProperties => ({ tempo: 120, time_signature: {nume
   tempo_map:[{position:{bar:1,beat:5,subdivision:0},bpm:60}],
   time_sig_map:[{position:{bar:3,beat:1,subdivision:0},numerator:3,denominator:4}] });
 describe("project clock contract", () => {
+  it("integrates 522 and 999 BPM and rejects 1000 in either position", () => {
+    const p = properties();
+    p.tempo = 522;
+    p.time_signature = { numerator: 4, denominator: 4 };
+    p.time_sig_map = [];
+    p.tempo_map = [{ position: { bar: 1, beat: 2, subdivision: 0 }, bpm: 999 }];
+    const clock = createProjectClock(p);
+    expect(clock.tempoAt(0)).toBe(522);
+    expect(clock.tempoAt(1)).toBe(999);
+    expect(clock.secondsAt(2)).toBeCloseTo(60 / 522 + 60 / 999, 12);
+    expect(() => createProjectClock({ ...p, tempo: 1000 })).toThrow("Invalid project clock");
+    p.tempo_map[0].bpm = 1000;
+    expect(() => createProjectClock(p)).toThrow("Invalid tempo map");
+  });
+
   it("matches Rust fine tempo residual integration", () => {
     const p = properties();
     p.time_signature = { numerator:4, denominator:4 }; p.time_sig_map=[];

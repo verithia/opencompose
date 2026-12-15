@@ -396,6 +396,9 @@ pub(super) fn render_tracks_via_vst3(
     if event_idx != events.len() {
         return Err("VST3 events exceeded the render horizon".into());
     }
+    // Deliver callbacks from the final offline block while the processor
+    // and controller still belong to this group.
+    oc_host::application_main::service_offline_main()?;
     Ok((buffers, aux_buffers))
 }
 

@@ -631,14 +631,14 @@ describe("authored transport clock", () => {
     expect(store.applyExternalSnapshot({ ...clips(8), document_start }, replace)).toBe(true);
     expect(tempo).toHaveFocus();
     expect(tempo).toHaveValue(128);
-    fireEvent.input(tempo, { target: { value: "137" } });
+    fireEvent.input(tempo, { target: { value: "999" } });
     check(false);
-    invokeMock.mockResolvedValueOnce({ ...clips(9, 137), document_start });
+    invokeMock.mockResolvedValueOnce({ ...clips(9, 999), document_start });
     fireEvent.keyDown(tempo, { key: "Enter" });
     expect(edits()).toEqual([["clip_clock", { request: {
-      document_start, revision: 8, content_epoch: 11, save_epoch: 2, edit: { kind: "tempo", tempo: 137 },
+      document_start, revision: 8, content_epoch: 11, save_epoch: 2, edit: { kind: "tempo", tempo: 999 },
     } }]]);
-    await vi.waitFor(() => expect(tempo).toHaveValue(137));
+    await vi.waitFor(() => expect(tempo).toHaveValue(999));
     await check(true)();
   });
 
@@ -755,9 +755,9 @@ describe("authored transport clock", () => {
     fireEvent.input(tempo, { target: { value: "121" } });
     fireEvent.keyDown(tempo, { key: "Escape" });
     expect(tempo.value).toBe("128");
-    fireEvent.change(tempo, { target: { value: "401" } });
+    fireEvent.change(tempo, { target: { value: "1000" } });
     expect(tempo.value).toBe("128");
-    expect(store.error()).toContain("400");
+    expect(store.error()).toContain("999");
     expect(edits()).toEqual([]);
     invokeMock.mockRejectedValueOnce({ code: "invalid", message: "Invalid beat" });
     fireEvent.change(tempo, { target: { value: "120" } });

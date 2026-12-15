@@ -10,8 +10,8 @@ use midly::{
 use oc_dsl::ast::*;
 use oc_dsl::timing::ProjectClock;
 use oc_engine::midi::{
-    ChannelAssignment, ExportOptions, ExportReport, ExportScope, ImportOptions, LossKind,
-    MidiError, TrackMapping, TrackTarget, export_smf, import_smf,
+    AuthoringProfile, ChannelAssignment, ExportOptions, ExportReport, ExportScope, ImportOptions,
+    LossKind, MidiError, TrackMapping, TrackTarget, export_smf, import_smf, import_smf_authored,
 };
 
 // ============================================================================
@@ -329,6 +329,84 @@ fn low_midi_octave_survives_import_serialization_and_export() {
     invalid.tracks[0].phrases[0].events[0].pitch = Pitch::from_text("Cb-1").unwrap();
     let error = export_smf(&invalid, &ExportOptions::default()).unwrap_err();
     assert!(matches!(error, MidiError::InvalidExport { .. }));
+}
+
+#[test]
+fn fast_midi_tempos_survive_import_clock_and_export() {
+    let source = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, tempo(120_000)),
+            (0, note_on(0, 60, 100)),
+            (480, note_off(0, 60)),
+            (480, tempo(75_000)),
+            (960, tempo(60_060)),
+            (1440, end_of_track()),
+        ]],
+    );
+    let imported = import(&source);
+    let properties = &imported.project.properties;
+    assert_eq!(properties.tempo, 500.0);
+    assert_eq!(properties.tempo_map[0].bpm, 800.0);
+    assert_eq!(properties.tempo_map[1].bpm, 999.0);
+    let clock = ProjectClock::new(properties).unwrap();
+    assert!((clock.seconds_at_quarter(2.0).unwrap() - 0.195).abs() < 1e-12);
+    let authored = import_smf_authored(
+        &source,
+        None,
+        AuthoringProfile::Application { keep_empty: false },
+    )
+    .unwrap();
+    assert_eq!(authored.project.properties.tempo, properties.tempo);
+    assert_eq!(authored.project.properties.tempo_map, properties.tempo_map);
+
+    let exported = export_smf(&imported.project, &ExportOptions::default()).unwrap();
+    let reopened = import(&exported.bytes);
+    assert_eq!(reopened.project.properties.tempo, properties.tempo);
+    assert_eq!(reopened.project.properties.tempo_map, properties.tempo_map);
+    assert!(
+        !reopened
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Clamped tempo"))
+    );
+
+    let mut out_of_range = imported.project;
+    out_of_range.properties.tempo = 1_000.0;
+    assert!(matches!(
+        export_smf(&out_of_range, &ExportOptions::default()),
+        Err(MidiError::InvalidExport { .. })
+    ));
+    out_of_range.properties.tempo = 1.0;
+    assert!(matches!(
+        export_smf(&out_of_range, &ExportOptions::default()),
+        Err(MidiError::InvalidExport { message }) if message.contains("24 bits")
+    ));
+}
+
+#[test]
+fn midi_tempo_above_the_project_ceiling_clamps_with_a_warning() {
+    let source = smf_bytes(
+        Format::SingleTrack,
+        480,
+        vec![vec![
+            (0, tempo(59_000)),
+            (0, note_on(0, 60, 100)),
+            (480, note_off(0, 60)),
+            (480, end_of_track()),
+        ]],
+    );
+    let result = import(&source);
+    assert_eq!(result.project.properties.tempo, 999.0);
+    assert!(
+        result
+            .summary
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("into 1..=999"))
+    );
 }
 
 #[test]

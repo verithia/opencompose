@@ -31,6 +31,16 @@ receipt supplies its class list while the executable retains its recorded file
 identity and change stamp. Another class sharing the alias makes the state
 ambiguous.
 
+Translated scans also record the worker executable's identity and revision.
+Replacing or removing that worker invalidates its matching scan results and
+quarantine receipts. An older translated VST3 receipt without the worker stamp
+keeps a crash or timeout quarantine, while other outcomes require a new scan.
+
+For each processing block, the native CLAP, VST3, VST2 and AudioUnit adapters
+read tempo, quarter-note position, bar and meter from one musical clock
+snapshot. Translated VST2 and VST3 workers carry those coordinates through
+the existing timing message.
+
 ## CLAP ownership and execution
 
 The GUI and CLI register a `clap_main` executor on their actual main thread
@@ -72,11 +82,23 @@ plugin’s default layout. Editor, controller metadata, factory and reference-co
 calls still have unguarded paths. Native memory faults and hangs require process
 isolation.
 
+The offline VST3 group services application callbacks after its final block
+while the group still owns the processor and controller. This service is
+enabled only inside the CLI's offline main-thread scope.
+
 ## AudioUnit process teardown
 
 An AudioUnit construction attempt can register global destructors even when
 it fails. The hosting process registers an exit guard after the attempt so
 the guard runs before those destructors on framework exit.
+
+## VST2 prepared processing
+
+Block preparation initializes the input and output planes to the supported
+frame capacity. The process call borrows transport and auxiliary audio,
+clears disconnected inputs and the active output span, then publishes PCM
+when the callback completes with the same admitted topology. A disconnected
+sidechain receives silence even when it supplied audio to the preceding block.
 
 ## Key types
 
