@@ -16,6 +16,10 @@ impl ExactSeek {
         &self.suspended_lanes
     }
 
+    pub(super) fn suspends_tracks(&self) -> bool {
+        self.suspended_tracks.contains(&true)
+    }
+
     fn build(state: &RenderState, target: u64) -> Option<Self> {
         let exact: Vec<_> = state
             .sustain_history
@@ -366,6 +370,46 @@ mod tests {
 
         state.seek_to(TARGET).unwrap();
         assert_eq!(state.render_cursor, 0);
+        finish_seek(&mut state);
+        assert_eq!(state.render_chunk(HEAD), expected);
+    }
+
+    #[test]
+    fn an_ordinary_seek_reconstructs_lanes_suspended_by_an_interrupted_exact_seek() {
+        let project = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@preset main | source: builtin, plugin: "builtin.open_synth"
+@clip held
+  - keys | preset: main
+    @0 C4 w
+    @2 cc64 127
+@clip ordinary
+  - keys | preset: main
+    @0 G4 w
+@track exact
+  clip: held [0 - 8]
+@track ordinary
+  clip: ordinary [0 - 8]"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        let mut continuous = RenderState::new(RATE);
+        continuous.load_project(&project, PathBuf::new()).unwrap();
+        continuous.render_chunk(CHUNK_FRAMES);
+        let expected = continuous.render_chunk(HEAD);
+
+        let mut state = RenderState::new(RATE);
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.start_playing();
+        state.seek_to(TARGET).unwrap();
+        assert_eq!(state.preroll_chunk(), CHUNK_FRAMES as u64);
+        assert_eq!(state.track_event_cursors[1], 0);
+
+        let cursor = state.render_cursor;
+        state.seek_to(cursor).unwrap();
+        assert!(state.exact_seek.is_none());
         finish_seek(&mut state);
         assert_eq!(state.render_chunk(HEAD), expected);
     }

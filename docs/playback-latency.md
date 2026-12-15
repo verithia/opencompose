@@ -1051,7 +1051,8 @@ already filled the ring.
    destination's indexed channel controls, including bank and program
    selections. Notes and controllers exactly at the destination are dispatched
    by the first audible block. A later seek that needs a previously skipped
-   history rewinds and reconstructs it.
+   history rewinds and reconstructs it. A seek that interrupts suspension
+   rewinds the graph before reconstructing the replacement destination.
 
    Shared routing and master effects, sidechain or control inputs, route
    delays, analyser input, clip lanes, deferred sources and hosted sources

@@ -3225,8 +3225,13 @@ impl RenderState {
         if self.project.is_none() {
             return Err("No streaming project loaded".into());
         }
-        let interrupted_history = self.seek_target.is_some() && self.exact_seek.is_some();
-        self.exact_seek = None;
+        let interrupted_history = self
+            .exact_seek
+            .take()
+            .filter(|_| self.seek_target.is_some());
+        let interrupted_suspension = interrupted_history
+            .as_ref()
+            .is_some_and(seek_history::ExactSeek::suspends_tracks);
         self.seek_trace_seq = None;
         self.clear_pending_meters();
         // A reading must never average audio from two places in the timeline.
@@ -3243,8 +3248,10 @@ impl RenderState {
         // can keep its history, while a backward seek rewinds the lanes to the
         // origin and replays the gap. The instruments stay instantiated.
         // An interrupted batch may already have sent note-ons at frame zero.
+        // Suspended tracks still have unprocessed events until their restore
+        // slices complete. Start fresh if a replacement interrupts them.
         if self.loop_replay.take().is_some()
-            || (target < self.render_cursor && self.dsp_cursor != 0)
+            || ((target < self.render_cursor || interrupted_suspension) && self.dsp_cursor != 0)
         {
             self.rewind_for_seek()?;
         }
@@ -3268,7 +3275,7 @@ impl RenderState {
             }
         }
         if matches!(destination, SeekTarget::Position(_))
-            && (self.seek_target.is_some() || interrupted_history)
+            && (self.seek_target.is_some() || interrupted_history.is_some())
         {
             self.configure_exact_seek(target)?;
             if self.exact_seek.is_some() {
