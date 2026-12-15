@@ -3,6 +3,23 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[test]
+fn built_in_preflight_keeps_effect_addresses_on_mixed_chains() {
+    let source = r#"@project
+@bus mixed
+  effects:
+    - plugin("vst3.not_installed")
+    - gain: factor=1
+  automation: fx1.wet [1:1 - 1:2] {1:1=0.25, 1:2=0.5}
+  automation: fx2.factor [1:1 - 1:2] {1:1=0.5, 1:2=1}
+"#;
+    let project = oc_dsl::parse(source).unwrap();
+    AudioGraph::validate_builtin_graph(&project, 48_000, None).unwrap();
+    let invalid = oc_dsl::parse(&source.replace("fx2.factor", "fx2.no_such_control")).unwrap();
+    let result = AudioGraph::validate_builtin_graph(&invalid, 48_000, None).unwrap_err();
+    assert!(result.contains("no_such_control"), "{result}");
+}
+
+#[test]
 fn checked_builtin_sidechain_drives_compressor_and_rejects_ignored_keys() {
     use oc_dsl::ast::{Effect, EffectType, ParamValue};
     let mut effect = Effect {
@@ -23,7 +40,7 @@ fn checked_builtin_sidechain_drives_compressor_and_rejects_ignored_keys() {
         EffectChainBuild {
             project: None,
             sample_rate: 48000,
-            checked: true,
+            mode: super::GraphBuildMode::Checked,
             properties: &Default::default(),
             owner: "",
             place: "",
@@ -47,7 +64,7 @@ fn checked_builtin_sidechain_drives_compressor_and_rejects_ignored_keys() {
         EffectChainBuild {
             project: None,
             sample_rate: 48000,
-            checked: true,
+            mode: super::GraphBuildMode::Checked,
             properties: &Default::default(),
             owner: "",
             place: "",
@@ -91,7 +108,7 @@ fn checked_dynamic_eq_sidechain_routes_the_key_into_the_detector() {
         EffectChainBuild {
             project: None,
             sample_rate: 48000,
-            checked: true,
+            mode: super::GraphBuildMode::Checked,
             properties: &Default::default(),
             owner: "",
             place: "",

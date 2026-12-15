@@ -346,8 +346,8 @@ name from the schema the engine and the GUI use. The `--json` output is the
 fixed contract.
 
 `validate-builtin-effects` builds the audio graph as a DSP preflight without
-rendering. It skips external plugin effects, so a project may mix built-in and
-plugin devices. Legacy effect shorthand is expanded and reported as a warning
+rendering. It keeps external plug-ins in their original slots without loading them.
+Automation and detector routes still address the same built-in effects. Legacy effect shorthand is expanded and reported as a warning
 (see [DSL compatibility](../dsl-compat.md)).
 
 `resolve-plugin` expects exactly one match across VST3, VST2, CLAP, LV2 and the

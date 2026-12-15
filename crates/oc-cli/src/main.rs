@@ -1141,14 +1141,10 @@ fn run() -> Result<()> {
         Commands::ValidateBuiltinEffects { input, sample_rate } => {
             let project = project::read(&input)?.lower()?;
             print_legacy_effect_warnings(&project);
-            let builtin_project = builtin_effect_project(&project)
-                .map_err(|e| anyhow::anyhow!("Preset resolution failed: {e}"))?;
-            oc_engine::graph::AudioGraph::try_from_project_with_resources(
-                &builtin_project,
+            oc_engine::graph::AudioGraph::validate_builtin_graph(
+                &project,
                 sample_rate,
-                &[],
                 input.parent(),
-                None,
             )
             .map_err(|e| anyhow::anyhow!("Built-in DSP preflight failed: {e}"))?;
             println!(
@@ -2805,26 +2801,6 @@ fn print_legacy_effect_warnings(project: &oc_dsl::ast::Project) {
     for warning in oc_engine::dsp::legacy_warnings(project) {
         render_output::print_warning(&warning);
     }
-}
-
-fn builtin_effect_project(project: &oc_dsl::ast::Project) -> Result<oc_dsl::ast::Project, String> {
-    fn keep_builtin(effects: &mut Vec<oc_dsl::ast::Effect>) {
-        effects.retain(|effect| !matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)));
-    }
-    let mut project = oc_dsl::preset::resolve(project)?;
-    for track in &mut project.tracks {
-        keep_builtin(&mut track.effects);
-    }
-    for preset in &mut project.presets {
-        keep_builtin(&mut preset.effects);
-    }
-    for bus in &mut project.buses {
-        keep_builtin(&mut bus.effects);
-    }
-    if let Some(master) = &mut project.master {
-        keep_builtin(&mut master.effects);
-    }
-    Ok(project)
 }
 
 /// Print peak, true peak, RMS, crest and integrated loudness of a rendered file.

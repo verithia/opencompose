@@ -66,7 +66,7 @@ pub(crate) fn track_chain_tail_seconds_with_resources(
         track,
         super::ChainContext {
             sample_rate,
-            checked: false,
+            mode: super::GraphBuildMode::BestEffort,
             touch: None,
             resource_root,
             hosted: None,
