@@ -20,10 +20,10 @@ use oc_dsl::{
 use serde_json::{Value, json};
 
 mod projection;
+pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
+
 mod splice;
 mod targets;
-
-pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 pub(crate) use splice::{isolate, labels};
 pub(crate) use targets::replacement;
 #[cfg(test)]
