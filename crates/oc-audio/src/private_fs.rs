@@ -474,6 +474,22 @@ mod tests {
     }
 
     #[test]
+    fn publisher_receives_the_complete_stage_and_its_refusal_preserves_the_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("receipt");
+        write_atomic(&path, b"old").unwrap();
+
+        let result = write_atomic_with_publish(&path, b"next", |staged, destination| {
+            assert_eq!(std::fs::read(staged)?, b"next");
+            assert_eq!(std::fs::read(destination)?, b"old");
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_existing_file() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("config");
@@ -486,9 +502,12 @@ mod tests {
         let temporary = dir.join("blocked.tmp");
         std::fs::create_dir(&temporary).unwrap();
         assert!(
-            write_then_rename(&path, &temporary, |file| std::io::Write::write_all(
-                file, b"new"
-            ))
+            write_then_publish(
+                &path,
+                &temporary,
+                |file| std::io::Write::write_all(file, b"new"),
+                |_, _| panic!("a failed stage must not reach publication"),
+            )
             .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
