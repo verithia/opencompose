@@ -68,6 +68,7 @@ typed_arguments! {
         /// Exact project_dsl text, a legacy alternative to base in clip documents.
         pub expected_dsl: Option<String>,
         /// Published base supplied by clip document inspection.
+        #[serde(default)]
         #[schemars(schema_with = "clip_base_schema")]
         pub base: Option<super::clips::DocumentBase>,
     }

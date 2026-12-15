@@ -246,7 +246,7 @@ pub(super) fn check(
                 schema: spec.schema.clone(),
             };
             crate::agent_tools::clips::scope_schema(id, clips, &mut spec.schema);
-            if spec.mutation && args["expected_revision"].is_null() {
+            if spec.mutation && args.get("expected_revision").is_none() {
                 return Err(Error::RevisionRequired);
             }
             tool_registry::validate_args(&spec, &args).map_err(|_| Error::InvalidArgs)?;
