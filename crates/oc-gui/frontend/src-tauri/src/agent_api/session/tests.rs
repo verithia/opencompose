@@ -148,6 +148,34 @@ fn edit(source: &str, target: &str, revision: u64) -> Value {
 }
 
 #[test]
+fn progress_storage_does_not_block_status_and_cannot_outlive_an_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    assert_eq!(rig.call("inspect", "project_get", json!({}))["ok"], true);
+    let entered = std::sync::Arc::new(Barrier::new(2));
+    let resume = std::sync::Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let rig = &rig;
+        let reading = entered.clone();
+        let continue_read = resume.clone();
+        let progress = scope.spawn(move || {
+            receipt::BEFORE_READ.set(Some(Box::new(move || {
+                reading.wait();
+                continue_read.wait();
+            })));
+            rig.send(json!({"action":"progress","id":"inspect"}))
+        });
+        entered.wait();
+        assert_eq!(rig.send(json!({"action":"status"}))["ok"], true);
+        assert_eq!(rig.send(json!({"action":"detach"}))["ok"], true);
+        assert_eq!(rig.send(json!({"action":"attach"}))["ok"], true);
+        resume.wait();
+        assert_eq!(progress.join().unwrap()["code"], "not_attached");
+    });
+}
+
+#[test]
 fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);

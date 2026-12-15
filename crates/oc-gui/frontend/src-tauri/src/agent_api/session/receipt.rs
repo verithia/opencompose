@@ -17,6 +17,11 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 struct Entry {
     path: PathBuf,
     scope: String,
@@ -39,6 +44,10 @@ impl Entry {
     }
 
     fn load(&self, hash: Option<&str>, authorize: impl Fn(ToolId) -> Result<()>) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(signal) = BEFORE_READ.take() {
+            signal();
+        }
         let bytes = private_fs::read_private(&self.path, MAX_RESULT + 4096)
             .map_err(|_| Error::Indeterminate)?;
         let mut entry: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Indeterminate)?;

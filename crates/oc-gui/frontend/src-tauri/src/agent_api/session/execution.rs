@@ -198,12 +198,10 @@ impl Client<'_> {
         meta: &SessionMeta,
         own_batch: bool,
     ) -> Result<std::sync::MutexGuard<'_, AppStateInner>> {
+        let (selected, current) = self.validate_binding(binding)?;
         let inner = self.state.lock_inner();
-        let current = self.check(binding, &inner)?;
-        if current.created != meta.created
-            || current.permission != meta.permission
-            || current.tool_surface != meta.tool_surface
-        {
+        self.check_selection(&selected, &inner)?;
+        if !super::same_authority(&current, meta) {
             return Err(Error::Binding);
         }
         if !own_batch {
