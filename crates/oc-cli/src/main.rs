@@ -1432,6 +1432,10 @@ fn run() -> Result<()> {
                 || stems.is_some()
                 || minimum_duration_seconds != 0.0
                 || !project.audio_clips().is_empty()
+                || project
+                    .tracks
+                    .iter()
+                    .any(|track| track.performance.is_some())
                 || oc_engine::render::has_gain_automation(&project)
                 || project
                     .presets
