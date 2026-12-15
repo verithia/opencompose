@@ -698,13 +698,21 @@ async function initProject() {
  * Give the open project another file. Its edit history moves with it, so the
  * history the panel shows stays; only the path and the title change.
  */
-async function moveProject(to: string): Promise<boolean> {
+function moveBase() {
+  return documentBase(appliedRevision);
+}
+
+async function moveProject(to: string, base = moveBase()): Promise<boolean> {
+  if (!base) return false;
+  const epoch = projectLoadEpoch;
   try {
-    applySnapshot(await api.moveProject(to));
+    const snap = await api.moveProject(to, base);
+    if (epoch !== projectLoadEpoch) return false;
+    if (!applySnapshot(snap)) return false;
     void refreshUndoState();
     return true;
   } catch (e) {
-    setError(projectError(e));
+    if (epoch === projectLoadEpoch) setError(projectError(e));
     return false;
   }
 }
@@ -2222,6 +2230,7 @@ export const store = {
   outputOccurrence,
   editOutput,
   moveProject,
+  moveBase,
   setProjectName,
   openFile,
   saveFile,

@@ -85,7 +85,7 @@ export const previewState = () => invoke<PreviewState | null>("preview_state");
 export const openFile = (path: string, expectedRevision: number, base?: ClipBase) =>
   invoke<ProjectSnapshot>("open_file", { path, expectedRevision, ...(base && { base }) });
 /** Give the project another file; its history and backup move with it. */
-export const moveProject = (to: string) => invoke<ProjectSnapshot>("move_project", { to });
+export const moveProject = (to: string, base: ClipBase) => invoke<ProjectSnapshot>("move_project", { to, base });
 export interface SavedFile {
   path: string;
   /** False when the write succeeded but the open document did not accept it. */

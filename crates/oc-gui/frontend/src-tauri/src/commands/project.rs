@@ -1550,22 +1550,19 @@ fn finish_new_project_file(inner: &mut AppStateInner, path: &Path) {
     inner.dirty = false;
 }
 
-/// File > Move Project: give the project another file, taking its history
-/// (and its backup) along, and leave nothing at the old place.
-///
-/// In the same folder the files are renamed. Across folders the project is
-/// saved at the destination the way Save As saves it (its media is copied
-/// beside it), the history is copied, and only then are the old files
-/// removed. Any failure leaves the project where it was.
+/// Move the selected document and history to a vacant name. Across
+/// folders, Save As collects the media first. Retire only unchanged
+/// originals after publication and preserve competing backups.
 #[tauri::command]
 pub async fn move_project(
     to: String,
+    base: super::shared::DocumentBase,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let handle = app.clone();
     let (snapshot, repointed) = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        move_project_inner(&state, PathBuf::from(to))
+        move_project_at(&state, PathBuf::from(to), base)
     })
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
@@ -1577,12 +1574,33 @@ pub async fn move_project(
 
 /// The move without the app handle; returns the snapshot and whether
 /// playback has to follow the media to another folder.
+#[cfg(test)]
 pub(crate) fn move_project_inner(
     state: &AppState,
     to: PathBuf,
 ) -> Result<(ProjectSnapshot, bool), ProjectError> {
+    let base = super::shared::DocumentBase::capture(&state.lock_inner());
+    move_project_at(state, to, base)
+}
+
+pub(crate) fn move_project_at(
+    state: &AppState,
+    to: PathBuf,
+    base: super::shared::DocumentBase,
+) -> Result<(ProjectSnapshot, bool), ProjectError> {
+    use crate::project_ownership::{FileExpectation, capture_expectation, withdraw_owned_file};
+    let check_source = |inner: &AppStateInner| {
+        if base != super::shared::DocumentBase::capture(inner)
+            || inner.discard_pending
+            || inner.history_move.is_some()
+        {
+            return Err(ProjectError::save_changed());
+        }
+        Ok(())
+    };
     let from = {
         let inner = state.lock_inner();
+        check_source(&inner)?;
         inner.refuse_in_preview().map_err(ProjectError::other)?;
         if inner.transaction.is_some() {
             return Err(ProjectError::other(
@@ -1602,20 +1620,46 @@ pub(crate) fn move_project_inner(
     if to == from {
         return Ok((snapshot(&state.lock_inner()), false));
     }
-    if to.exists() {
+    if !crate::project_data::is_gone(&to) {
         return Err(ProjectError::other(format!(
             "{} already exists; choose a name that is free.",
             to.display()
         )));
     }
     let backup = crate::project_persist::backup_path(&from);
-    let file_sha = crate::project_data::content_sha256(&from);
+    // Retain both names while history moves. Only retire the exact entries
+    // seen here, even if an external editor replaces them after publication.
+    let _source_lock = acquire_project_lock(&from)?;
+    let inspect = |path: &Path| {
+        capture_expectation(path).map_err(|error| ProjectError::other(error.to_string()))
+    };
+    let FileExpectation::Observed(source) = inspect(&from)? else {
+        return Err(ProjectError::save_changed());
+    };
+    let original_backup = inspect(&backup)?;
+    let file_sha = Some(source.fingerprint.hex_digest());
+    let retire = |path: &Path, evidence: &crate::project_ownership::FileEvidence| {
+        if let Err(error) = withdraw_owned_file(path, &evidence.fingerprint) {
+            log::warn!("move: leaving the original at {}: {error}", path.display());
+        }
+    };
+    let move_backup = || {
+        if let FileExpectation::Observed(saved) = &original_backup {
+            let new_backup = crate::project_persist::backup_path(&to);
+            if let Err(error) = crate::project_ownership::copy_backup(&backup, &new_backup, saved) {
+                log::warn!("move: keeping the original backup: {error}");
+            } else {
+                retire(&backup, saved);
+            }
+        }
+    };
     if from.parent() == to.parent() {
         // The destination's lock is taken before the rename; a path another
         // process holds leaves the project where it is.
         let next_lock = acquire_project_lock(&to)?;
         let pending = {
             let mut inner = state.lock_inner();
+            check_source(&inner)?;
             if inner.file_path.as_ref() != Some(&from) {
                 return Err(ProjectError::other(
                     "The open project changed before it could be moved.",
@@ -1632,12 +1676,14 @@ pub(crate) fn move_project_inner(
             inner
                 .pending_flush
                 .supersede(|| {
-                    std::fs::rename(&from, &to)
+                    source.verify(&from).map_err(|e| e.to_string())?;
+                    std::fs::hard_link(&from, &to)
                         .map_err(|error| format!("Cannot move the project: {error}"))
                 })
                 .map_err(ProjectError::other)?;
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.file_path = Some(to.clone());
+            inner.project_file = Some(source.fingerprint.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);
             let pending = crate::project_data::PendingRelocation {
@@ -1650,9 +1696,8 @@ pub(crate) fn move_project_inner(
         };
         let report = pending.run();
         state.lock_inner().finish_history_move(report, file_sha);
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, crate::project_persist::backup_path(&to));
-        }
+        retire(&from, &source);
+        move_backup();
         return Ok((snapshot(&state.lock_inner()), false));
     }
     let mut request = {
@@ -1660,23 +1705,26 @@ pub(crate) fn move_project_inner(
         if inner.file_path.as_ref() != Some(&from) {
             return Err(ProjectError::save_changed());
         }
+        check_source(&inner)?;
+        if inner
+            .project_file
+            .as_ref()
+            .is_some_and(|saved| *saved != source.fingerprint)
+        {
+            return Err(ProjectError::save_changed());
+        }
         capture_save(&mut inner, to.clone())?
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);
-    let repointed = save_captured(request, state)?.repointed;
-    for (old, what) in [(&from, "file"), (&backup, "backup")] {
-        if let Err(error) = std::fs::remove_file(old)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!(
-                "move: the old project {what} stays at {}: {error}",
-                old.display()
-            );
-        }
+    let saved = save_captured(request, state)?;
+    if !saved.published {
+        return Err(ProjectError::save_changed());
     }
+    retire(&from, &source);
+    move_backup();
     let inner = state.lock_inner();
-    Ok((snapshot(&inner), repointed))
+    Ok((snapshot(&inner), saved.repointed))
 }
 
 #[tauri::command]

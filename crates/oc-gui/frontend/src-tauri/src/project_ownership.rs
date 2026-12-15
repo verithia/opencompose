@@ -327,6 +327,23 @@ fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()
     Ok(())
 }
 
+/// Move can cross volumes. Publish a verified copy without replacing any
+/// backup that already belongs to the destination.
+pub(crate) fn copy_backup(from: &Path, to: &Path, saved: &FileEvidence) -> io::Result<()> {
+    saved.verify(from)?;
+    let mut output = tempfile::NamedTempFile::new_in(parent_directory(to))?;
+    let mut input = open_regular_no_follow(from)?.take(saved.fingerprint.length + 1);
+    io::copy(&mut input, &mut output)?;
+    output.as_file().sync_all()?;
+    let copy = FileFingerprint::of_handle(output.as_file_mut(), saved.fingerprint.length)?;
+    if copy.sha256 != saved.fingerprint.sha256 {
+        return Err(io::Error::other("backup changed during move"));
+    }
+    saved.verify(from)?;
+    output.persist_noclobber(to).map_err(|e| e.error)?;
+    Ok(())
+}
+
 pub(crate) fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
     withdraw_checked(path, |current| {
         let mut file = open_regular_no_follow(current)?;

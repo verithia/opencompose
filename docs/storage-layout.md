@@ -102,6 +102,12 @@ skips the data while another process holds it. Save As, **Move Project** and
 opening a project at a different path take the destination's lock before they
 move anything there.
 
+**Move Project** uses the document you selected before opening the file
+picker. If that document changes, retry the move. The destination must be
+free. A hard link to the source still needs a separate destination lock.
+A move keeps a changed source file or backup in place. If a backup already
+exists at the destination, both backups stay where they are.
+
 A saved conversation has its own lock, `ai/sessions/locks/session-<id>.lock`.
 See [Saved AI conversations](ai-sessions.md).
 

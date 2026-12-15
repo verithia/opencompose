@@ -211,6 +211,38 @@ fn save_as_checks_the_callers_revision_before_writing() {
 }
 
 #[test]
+fn move_refuses_a_swapped_document_even_when_the_revision_is_reused() {
+    let (dir, state) = saved_state("move-wrong-document");
+    let saved = save_document(None, &state, None).unwrap();
+    let previous = crate::commands::shared::DocumentBase::capture(&state.lock_inner());
+    state.lock_inner().content_epoch += 1;
+    let to = dir.path().join("new.ocp");
+    assert!(matches!(
+        crate::commands::project::move_project_at(&state, to.clone(), previous),
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert!(Path::new(&saved.path).is_file());
+    assert!(!to.exists());
+}
+
+#[test]
+fn moving_across_folders_keeps_an_unrelated_destination_backup() {
+    let (dir, state) = saved_state("move-foreign-backup");
+    let saved = save_document(None, &state, None).unwrap();
+    let old = crate::project_persist::backup_path(Path::new(&saved.path));
+    std::fs::write(&old, b"source backup").unwrap();
+    let dest = dir.path().join("next");
+    std::fs::create_dir(&dest).unwrap();
+    let target = dest.join("new.ocp");
+    let claimed = crate::project_persist::backup_path(&target);
+    std::fs::write(&claimed, b"unrelated").unwrap();
+    crate::commands::move_project_inner(&state, target.clone()).unwrap();
+    assert_eq!(std::fs::read(&claimed).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(&old).unwrap(), b"source backup");
+    assert!(target.exists());
+}
+
+#[test]
 fn save_as_locks_a_hard_link_by_its_destination_name() {
     use crate::private_fs::{LockMode, LockWait, lock};
     let (dir, state) = saved_state("save-as-alias");
