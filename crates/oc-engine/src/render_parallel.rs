@@ -204,7 +204,7 @@ impl RenderPool {
             let init_errors = Arc::clone(&init_errors);
             let worker_cancel = cancel.cloned();
 
-            handles.push(std::thread::spawn(move || {
+            let run = crate::render_warnings::worker(move || {
                 loop {
                     if crate::render_cancel::stopped(worker_cancel.as_ref()) {
                         break;
@@ -255,7 +255,8 @@ impl RenderPool {
                         None => break,
                     }
                 }
-            }));
+            });
+            handles.push(std::thread::spawn(run));
         }
 
         // Join all workers, collecting any panics

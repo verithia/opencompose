@@ -574,3 +574,130 @@ fn offline_failure_boundary_vst2_source_refuses_warm_cache_stems_and_wav_publica
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"existing export");
 }
+
+#[test]
+fn contributions_keep_the_hosted_state_and_share_one_render_across_routes() {
+    use crate::graph::contributions::Capture;
+    use crate::render::{RenderOptions, render_full_for_export_with_options_and_cache};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let doc = oc_dsl::authored::parse(
+        r#"@preset p | source: vst2, plugin: "test.fixture.vst2.tone"
+  params: {vst2_state_file: "voice.bin"}
+@bus wet
+@track row
+  @clip a [0 - 1]
+    - tone | preset: p, routes: [master, wet]
+      C4 q"#,
+    )
+    .unwrap();
+    let export = doc.lower_with_contributions().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("voice.bin"), b"take").unwrap();
+    let mut options = RenderOptions::new(8000, Default::default());
+    options.resource_root = Some(dir.path());
+    options.pre_roll_seconds = 0.1;
+    let mut cache = RenderCache::new();
+    // Replace only the native metadata and execution boundaries.
+    cache.set_vst2_tail_probe(|plan| {
+        assert_eq!(plan.state.as_deref(), Some(b"take".as_slice()));
+        Ok(None)
+    });
+    cache.set_vst2_group_renderer(|request| {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(request.plugin.state.as_deref(), Some(b"take".as_slice()));
+        assert_eq!(request.pre_roll_seconds, 0.1);
+        assert_eq!(request.tracks.len(), 1);
+        Ok(super::super::vst2_group::Vst2GroupOutput {
+            buffers: vec![[0.25, -0.125].repeat(request.total_frames)],
+            aux: Default::default(),
+            latency: 0,
+        })
+    });
+    cache.capture_contributions(
+        Capture::plan(&export.score, &export.contributions, 8000, 1 << 24, None).unwrap(),
+    );
+    let (mix, mut cache) = render_full_for_export_with_options_and_cache(
+        &export.score,
+        Path::new("unused.sf2"),
+        &mut HashMap::new(),
+        options,
+        cache,
+    )
+    .unwrap();
+    let result = cache
+        .contributions
+        .take()
+        .unwrap()
+        .finish(mix, 8000, export.contributions)
+        .unwrap();
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(result.contributors().len(), 2);
+    for plane in result.contributors() {
+        assert_eq!(&plane.samples[..2], &[0.25, -0.125]);
+    }
+    assert_eq!(&result.pre_master()[..2], &[0.5, -0.25]);
+}
+
+#[test]
+fn contributions_recheck_declared_tails_and_refuse_short_hosted_pairs_before_padding() {
+    use crate::graph::contributions::Capture;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PROBED: AtomicBool = AtomicBool::new(false);
+    static RENDERED: AtomicBool = AtomicBool::new(false);
+
+    let export = oc_dsl::authored::parse(
+        r#"@preset p | source: vst2, plugin: "test.fixture.vst2.multi"
+@track row
+  @clip a [0 - 1]
+    - tone | preset: p
+      C4 q
+    - tone.out2 | routes: [master]"#,
+    )
+    .unwrap()
+    .lower_with_contributions()
+    .unwrap();
+
+    for long_tail in [true, false] {
+        PROBED.store(false, Ordering::Relaxed);
+        RENDERED.store(false, Ordering::Relaxed);
+        let mut cache = RenderCache::new();
+        let capture =
+            Capture::plan(&export.score, &export.contributions, 8000, 1 << 22, None).unwrap();
+        capture.admit(20_000).unwrap();
+        cache.capture_contributions(capture);
+        if long_tail {
+            cache.set_vst2_tail_probe(|_| {
+                PROBED.store(true, Ordering::Relaxed);
+                Ok(Some(160_000))
+            });
+            cache.set_vst2_group_renderer(|_| panic!("source ran after failed tail admission"));
+        } else {
+            cache.set_vst2_tail_probe(|_| {
+                PROBED.store(true, Ordering::Relaxed);
+                Ok(None)
+            });
+            cache.set_vst2_group_renderer(|request| {
+                RENDERED.store(true, Ordering::Relaxed);
+                assert_eq!(request.aux_pairs, &[&[1][..]]);
+                let frames = request.total_frames;
+                Ok(super::super::vst2_group::Vst2GroupOutput {
+                    buffers: vec![vec![0.0; frames * 2]],
+                    aux: HashMap::from([((request.tracks[0], 1), vec![0.0; frames * 2 - 2])]),
+                    latency: 0,
+                })
+            });
+        }
+        let result = cache.render_full(
+            &export.score,
+            Path::new("unused.sf2"),
+            8000,
+            &mut HashMap::new(),
+        );
+        assert!(result.is_err());
+        assert!(PROBED.load(Ordering::Relaxed));
+        assert_eq!(RENDERED.load(Ordering::Relaxed), !long_tail);
+    }
+}

@@ -40,7 +40,7 @@ use oc_host::vst2::Vst2Instance;
 use oc_host::vst3_instance::Vst3Instance;
 use oc_host::{PluginFormat, PluginStateContext, PluginTransport, find_plugin_info};
 
-const DEFAULT_RENDER_TAIL_SECONDS: u32 = 2;
+pub(crate) const DEFAULT_RENDER_TAIL_SECONDS: u32 = 2;
 /// Maximum extension for a reported plug-in or effect tail.
 pub const MAX_DECLARED_PLUGIN_TAIL_SECONDS: u32 = 30;
 
@@ -340,6 +340,7 @@ pub struct RenderCache {
     mix_dirty: bool,
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
+    pub(crate) contributions: Option<Box<crate::graph::contributions::Capture>>,
     consume_source_buffers: bool,
     /// Directory used to resolve relative external plugin-state resources.
     /// CLI/GUI callers should bind this to the containing project directory.
@@ -437,6 +438,7 @@ impl RenderCache {
             mix_dirty: true,
             master_buffer: None,
             stem_capture: None,
+            contributions: None,
             consume_source_buffers: false,
             resource_root: None,
             pre_roll_seconds: 0.0,
@@ -569,6 +571,13 @@ impl RenderCache {
         self.bounded_range = None;
         self.stem_capture = enabled.then(crate::graph::StemCapture::default);
         self.mix_dirty = true;
+    }
+
+    /// Dedicated one-shot render. The caller consumes the result immediately.
+    pub(crate) fn capture_contributions(&mut self, capture: crate::graph::contributions::Capture) {
+        self.set_post_fx_snapshot_budget(0);
+        self.consume_source_buffers = true;
+        self.contributions = Some(Box::new(capture));
     }
 
     /// Track/bus export without additional full-length master diagnostic taps.

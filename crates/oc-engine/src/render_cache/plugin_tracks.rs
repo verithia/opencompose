@@ -147,10 +147,20 @@ pub(super) fn plan_output_pairs(
     (requested, track_slots, aux_slots)
 }
 
+/// A CLAP owner can outlive the render. Stop it on the processing thread
+/// on every exit, including cancellation and a rejected event mid-stream.
+struct OfflineProcessing<'a, T: AudioEffect>(&'a mut T);
+
+impl<T: AudioEffect> Drop for OfflineProcessing<'_, T> {
+    fn drop(&mut self) {
+        self.0.end_processing();
+    }
+}
+
 // Pipeline context passed straight through from the caller.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_tracks_via_clap(
-    instance: &mut ClapInstance,
+    owner: &mut ClapInstance,
     track_indices: &[usize],
     event_groups: &[&[&MidiEvent]],
     total_samples: usize,
@@ -161,8 +171,10 @@ pub(super) fn render_tracks_via_clap(
     performance: Option<&[oc_synth::performance::ScheduledCommand]>,
     warmup: super::offline_warmup::WarmupOptions<'_>,
 ) -> Result<(Vec<Vec<f32>>, AuxOutputBuffers), String> {
-    crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
+    crate::processing_failure::effect(owner, None).map_err(|error| error.to_string())?;
     pre_roll_plugin(warmup)?;
+    let processing = OfflineProcessing(&mut *owner);
+    let instance = &mut *processing.0;
     let block_size: u32 = 128;
     if let Some(pair) = aux_pairs
         .iter()
@@ -208,7 +220,7 @@ pub(super) fn render_tracks_via_clap(
         instance.flush_params();
     }
 
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         // Queue all events that fall inside this processing block, preserving
         // their sample offset within the block.
@@ -275,8 +287,8 @@ pub(super) fn render_tracks_via_clap(
     if performance.is_some_and(|commands| performance_idx != commands.len()) {
         return Err("performance events exceeded the render horizon".into());
     }
-    instance.end_processing();
-    crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
+    drop(processing);
+    crate::processing_failure::effect(owner, None).map_err(|error| error.to_string())?;
     Ok((buffers, aux_buffers))
 }
 
@@ -312,7 +324,7 @@ pub(super) fn render_tracks_via_au(
     let mut performance_idx = 0;
     let mut sample_pos: u64 = 0;
     let total = total_samples as u64;
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         let remaining = total - sample_pos;
         let block_transport = transport.at_sample(transport.sample_pos + sample_pos);
@@ -406,7 +418,7 @@ pub(super) fn render_tracks_via_lv2(
     let mut event_idx = 0;
     let mut sample_pos: u64 = 0;
     let total = total_samples as u64;
-    while sample_pos < total {
+    while warmup.has_block(sample_pos, total)? {
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         let remaining = total - sample_pos;
         let block_transport = transport.at_sample(transport.sample_pos + sample_pos);
@@ -493,6 +505,62 @@ pub(super) struct Vst3RenderGroup<'a> {
 #[cfg(test)]
 mod tests {
     use super::plan_output_pairs;
+
+    #[test]
+    fn contributions_end_borrowed_processing_on_the_render_thread_on_every_exit() {
+        use super::OfflineProcessing;
+        use crate::render_cache::offline_warmup::WarmupOptions;
+        use crate::render_cancel::CancelToken;
+
+        #[derive(Default)]
+        struct Owner(Vec<std::thread::ThreadId>);
+        impl oc_audio::AudioEffect for Owner {
+            fn process(&mut self, _: &mut [f32], _: u32) {}
+            fn end_processing(&mut self) {
+                self.0.push(std::thread::current().id());
+            }
+            fn set_param(&mut self, _: &str, _: f64) {}
+            fn get_param(&self, _: &str) -> Option<f64> {
+                None
+            }
+            fn reset(&mut self) {}
+            fn name(&self) -> &str {
+                "borrowed owner"
+            }
+        }
+
+        for (cancel, reject) in [(false, false), (true, false), (false, true)] {
+            let mut owner = Owner::default();
+            let (thread, result) = std::thread::scope(|scope| {
+                let job = scope.spawn(|| -> Result<(), String> {
+                    let token = CancelToken::new();
+                    let warmup = WarmupOptions {
+                        seconds: 0.0,
+                        cancel: Some(&token),
+                    };
+                    let processing = OfflineProcessing(&mut owner);
+                    assert!(warmup.has_block(0, 129)?);
+                    if cancel {
+                        token.cancel();
+                    }
+                    assert!(warmup.has_block(128, 129)?);
+                    if reject {
+                        return Err("rejected event".into());
+                    }
+                    drop(processing);
+                    assert_eq!(owner.0.len(), 1);
+                    Ok(())
+                });
+                let thread = job.thread().id();
+                (thread, job.join().unwrap())
+            });
+            assert_eq!(owner.0, [thread]);
+            assert_eq!(result.is_err(), cancel || reject);
+            if cancel {
+                assert_eq!(result, Err(crate::render_cancel::cancelled()));
+            }
+        }
+    }
 
     #[test]
     fn performance_preset_reuse_only_refuses_actual_shared_source_groups() {
