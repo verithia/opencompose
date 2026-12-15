@@ -5,6 +5,7 @@ use crate::clip_pcm::{ClipPcm, PcmBuilder, ScratchDisk};
 use crate::render_cancel::{self, RenderStage};
 use crate::render_memory::PcmBudget;
 use crate::render_parallel::RenderWorkerOptions;
+use oc_dsl::ast::{Effect, EffectType};
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -23,8 +24,8 @@ pub(super) struct Plan<'a> {
     pub(super) workers: RenderWorkerOptions,
 }
 
-/// The shared block router preserves static sends, pan law and latency. Track,
-/// bus or master processing with other state needs a separate parity proof.
+/// Admit independent mixer inserts with partition-invariant processing. Track
+/// inserts need to finish before the source pass measures channel width.
 pub(super) fn eligible(project: &Project) -> bool {
     project.properties.control_sources.is_empty()
         && project.properties.control_links.is_empty()
@@ -45,17 +46,42 @@ pub(super) fn eligible(project: &Project) -> bool {
                 && track.mix.sends.iter().all(|send| send.source.is_none())
         })
         && project.buses.iter().all(|bus| {
-            bus.effects.is_empty()
+            bus.effects.iter().all(spill_effect)
                 && bus.input_routes.is_empty()
-                && bus.gain_automation.is_empty()
                 && bus.automation.is_empty()
         })
         && project.master.iter().all(|master| {
-            master.effects.is_empty()
+            master.effects.iter().all(spill_effect)
                 && master.input_routes.is_empty()
-                && master.gain_automation.is_empty()
                 && master.automation.is_empty()
         })
+}
+
+fn spill_effect(effect: &Effect) -> bool {
+    effect.sidechain_source.is_none()
+        && matches!(
+            effect.effect_type,
+            EffectType::Gain | EffectType::StereoMatrix | EffectType::Limiter
+        )
+}
+
+fn admit_blocks(
+    layout: &MixLayout,
+    graph: &AudioGraph,
+    tracks: usize,
+    capture: Option<&crate::graph::StemCapture>,
+) -> Result<usize, String> {
+    let block = layout.render_total.clamp(1, BLOCK_FRAMES);
+    let mut memory = PcmBudget::default();
+    memory.stereo(layout.render_total, 1)?;
+    memory.stereo(block, tracks + 1)?;
+    graph.admit_offline_pcm(&mut memory, block, capture)?;
+    Ok(block)
+}
+
+fn capture_frames(block: Range<usize>, output_total: usize) -> Option<Range<usize>> {
+    let end = block.end.min(output_total);
+    (block.start < end).then_some(block.start..end)
 }
 
 fn next_batch(start: usize, costs: &[usize]) -> Result<Range<usize>, String> {
@@ -259,14 +285,11 @@ impl RenderCache {
         let SpilledSources { pcm, tracks } = sources;
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
-        let mut memory = PcmBudget::default();
-        memory.stereo(layout.render_total, 1)?;
-        memory.stereo(BLOCK_FRAMES, tracks.len() + 1)?;
-        graph.admit_offline_pcm(&mut memory, BLOCK_FRAMES, capture.as_ref())?;
+        let block_frames = admit_blocks(layout, &graph, tracks.len(), capture.as_ref())?;
         let widths: Vec<_> = tracks.iter().map(|track| track.width).collect();
         graph.set_track_widths(&widths);
         graph
-            .prepare(BLOCK_FRAMES)
+            .prepare(block_frames)
             .map_err(|error| error.to_string())?;
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
@@ -274,11 +297,11 @@ impl RenderCache {
             .try_reserve_exact(layout.render_stereo())
             .map_err(|_| "Cannot allocate render mix")?;
         let aux = HashMap::new();
-        for start in (0..layout.render_total).step_by(BLOCK_FRAMES) {
+        for start in (0..layout.render_total).step_by(block_frames) {
             if render_cancel::stopped(cancel) {
                 return Err(render_cancel::cancelled());
             }
-            let end = layout.render_total.min(start + BLOCK_FRAMES);
+            let end = layout.render_total.min(start + block_frames);
             for (track, buffer) in tracks.iter().zip(&mut buffers) {
                 track.read(&pcm, start..end, buffer)?;
             }
@@ -294,12 +317,14 @@ impl RenderCache {
             if block.len() != (end - start) * 2 {
                 return Err("The offline graph did not render a complete block".into());
             }
-            if let Some(capture) = capture.as_mut() {
+            if let Some(capture) = capture.as_mut()
+                && let Some(frames) = capture_frames(start..end, layout.output_total)
+            {
                 self.stem_block_sink
                     .as_mut()
                     .ok_or("Missing stem spool writer")?(
                     project,
-                    start..end.min(layout.output_total),
+                    frames,
                     layout.output_total,
                     capture,
                 )?;
@@ -328,7 +353,7 @@ impl RenderCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn fixture(root: &Path) -> Project {
         let mut wav = hound::WavWriter::create(
@@ -382,6 +407,10 @@ mod tests {
         cache
     }
 
+    fn bits(samples: &[f32]) -> impl Iterator<Item = u32> + '_ {
+        samples.iter().map(|value| value.to_bits())
+    }
+
     #[test]
     fn offline_spill_preserves_full_mix_with_stereo_balance_sends_and_source_offsets() {
         let dir = tempfile::tempdir().unwrap();
@@ -419,6 +448,130 @@ mod tests {
         }
         assert!(spilled.master_buffer().is_none());
         assert!(spilled.is_dirty());
+    }
+
+    #[test]
+    fn offline_spill_budgets_only_the_available_frames_of_a_short_render() {
+        let project = oc_dsl::parse("@project").unwrap();
+        let graph =
+            AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+        let tracks = 20_000;
+        assert!(PcmBudget::default().stereo(BLOCK_FRAMES, tracks).is_err());
+        let layout = MixLayout::new(&graph, 8000, 16, &[]).unwrap();
+        assert_eq!(admit_blocks(&layout, &graph, tracks, None), Ok(16));
+    }
+
+    #[test]
+    fn offline_spill_stops_the_taps_at_the_retained_end() {
+        assert_eq!(capture_frames(0..8192, 9000), Some(0..8192));
+        assert_eq!(capture_frames(8192..16384, 9000), Some(8192..9000));
+        assert_eq!(capture_frames(9000..9110, 9000), None);
+        assert_eq!(capture_frames(16384..16500, 9000), None);
+    }
+
+    #[test]
+    fn offline_spill_preserves_static_bus_and_master_inserts_and_gain_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut score = fixture(dir.path());
+        let mut dsp = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@bus keys
+  effects:
+    - gain: factor=8
+    - stereo_matrix: left_from_left=80%, right_from_right=60%
+    - limiter: lookahead=5ms
+  gain_automation: linear [1:1 - 3:1] {1:1=0.8, 1:3=0.4, 2:3=0.6}
+@master
+  effects:
+    - limiter: lookahead=20ms, ceiling=-6dB
+  gain_automation: linear [1:1 - 3:1] {1:1=0.5, 1:3=0.8, 2:3=0.2}
+"#,
+        )
+        .unwrap();
+        let channel = score
+            .buses
+            .iter_mut()
+            .find(|bus| bus.name == "keys")
+            .unwrap();
+        let effects = dsp.buses.remove(0);
+        channel.effects = effects.effects;
+        channel.gain_automation = effects.gain_automation;
+        score.master = dsp.master;
+        for track in &mut score.tracks {
+            track.mix.latency_offset = 0;
+        }
+        assert!(eligible(&score));
+        let mut automated = score.clone();
+        let lane = oc_dsl::parse("@project\n@master\n  effects:\n    - limiter\n  automation: fx1.lookahead {1:1=5ms, 1:2=20ms}\n")
+            .unwrap().master.unwrap().automation.remove(0);
+        automated.master.as_mut().unwrap().automation.push(lane);
+        assert!(!eligible(&automated));
+
+        let frames = BLOCK_FRAMES * 5;
+        let selection = crate::graph::StemCaptureSelection {
+            pre_master: true,
+            ..Default::default()
+        };
+        let unused = Path::new("unused.sf2");
+        let mut ordinary = cache(dir.path(), &score);
+        ordinary
+            .set_minimum_duration(frames as f64 / 8000.0)
+            .unwrap();
+        ordinary.capture_selected_stems(selection.clone());
+        let expected_mix = ordinary
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        let expected = ordinary.take_stems().unwrap();
+        let output_frames = expected_mix.len() / 2;
+        assert!(ordinary.master_latency_samples > 0);
+        assert!(expected.pre_master.len() / 2 > output_frames);
+
+        let mut spilled = cache(dir.path(), &score);
+        spilled.capture_selected_stems(selection);
+        let next = Arc::new(Mutex::new(0));
+        let progress = Arc::clone(&next);
+        spilled.stem_block_sink = Some(Box::new(move |_, range, total, capture| {
+            let mut next = progress.lock().unwrap();
+            assert_eq!(total, output_frames);
+            assert_eq!(*next, range.start);
+            assert!(!range.is_empty());
+            let span = range.start * 2..range.end * 2;
+            for (actual, full) in [
+                (&capture.tracks, &expected.tracks),
+                (&capture.buses, &expected.buses),
+            ] {
+                assert_eq!(actual.len(), full.len());
+                for ((name, block), (expected_name, expected)) in actual.iter().zip(full) {
+                    assert_eq!(name, expected_name);
+                    assert!(
+                        bits(&block[..span.len()]).eq(bits(&expected[span.clone()])),
+                        "Stem {name} differs over {range:?}"
+                    );
+                }
+            }
+            assert!(
+                bits(&capture.pre_master[..span.len()]).eq(bits(&expected.pre_master[span])),
+                "Pre-master differs over {range:?}"
+            );
+            *next = range.end;
+            Ok(())
+        }));
+        let costs = vec![frames; score.tracks.len()];
+        let actual = spilled
+            .render_spilled_mix(
+                &score,
+                &score,
+                unused,
+                Plan {
+                    frames: frames as u64,
+                    track_frames: &costs,
+                    workers: Default::default(),
+                },
+            )
+            .unwrap();
+        assert_eq!(*next.lock().unwrap(), output_frames);
+        assert!(bits(&actual).eq(bits(&expected_mix)));
     }
 
     #[test]

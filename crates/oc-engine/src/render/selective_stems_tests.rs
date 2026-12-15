@@ -267,7 +267,7 @@ fn offline_pcm_budget_rejects_large_placement_fanout_and_keeps_short_auditions()
 @preset tone | source: builtin, plugin: "builtin.test_tone"
   params: {frequency: 200, amplitude: 0.25}
   effects:
-    - limiter: lookahead=2ms
+    - delay: time=2ms, mix=0%
 @clip c
   - i | preset: tone
     C4 q
