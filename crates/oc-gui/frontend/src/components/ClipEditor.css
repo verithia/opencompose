@@ -78,20 +78,61 @@
 .ce-zoom { display: flex; gap: 2px; align-items: center; }
 .clip-editor .ce-zoom button { min-width: 22px; min-height: 22px; padding: 1px 4px; }
 .ce-zoom button[data-zoom=row-out] { margin-inline-start: 4px; }
-.ce-roll { flex: 1; min-height: 0; overflow: auto; }
-.ce-board { position: relative; min-height: 100%; display: grid; grid-template-columns: 96px 1fr; }
+.ce-roll {
+  /* Small labels need additional contrast against bright note colors. */
+  --ce-selection: color-mix(in srgb, var(--note-selected) 70%, var(--text-primary));
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.ce-board { position: relative; min-height: 100%; display: grid; grid-template-columns: var(--ce-gutter) minmax(0, 1fr); }
 .ce-lanes { position: sticky; z-index: 2; left: 0; background: var(--bg-secondary); border-right: 1px solid var(--border); }
 .ce-lanes > div {
   box-sizing: border-box;
   line-height: var(--ce-height);
   height: var(--ce-height);
-  padding-inline: 6px;
+  padding-inline: 4px;
   border-bottom: 1px solid var(--grid-line);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ce-lanes > .accidental { background: var(--bg-void); }
+/* The natural key reaches the grid. The short key stops inside the same
+   gutter. Keep em-based row sizing on the same font as the note grid. */
+.ce-lanes > .ce-pitch {
+  display: flex;
+  padding: 0;
+  background: color-mix(in srgb, var(--bg-secondary) 92%, white);
+  color: var(--text-secondary);
+}
+.ce-pitch span {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  padding-right: 6px;
+  font-size: clamp(9px, calc(.58 * var(--ce-height)), 11px);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.ce-pitch.accidental span {
+  margin: 0 8px 0 0;
+  padding-right: 4px;
+  background: color-mix(in srgb, var(--bg-void) 22%, #111821);
+  color: #eef3fb;
+  border-radius: 0 3px 3px 0;
+}
+.ce-pitch.ce-octave {
+  color: color-mix(in srgb, var(--text-accent) 70%, var(--text-primary));
+  background: var(--accent-dim);
+  border-color: var(--accent);
+}
+.ce-pitch.ce-octave span, .ce-pitch.ce-current span { font-weight: 700; }
+.ce-pitch.ce-current span {
+  background: var(--ce-selection);
+  color: var(--bg-primary);
+}
 .ce-grid {
   position: relative;
   background:
@@ -103,14 +144,20 @@
   height: calc(var(--ce-height) - 4px);
   padding: 0;
   border: none;
-  background: var(--note-fill);
+  background: color-mix(in srgb, var(--note-fill) 70%, var(--text-primary));
   color: var(--bg-primary);
   overflow: hidden;
   white-space: nowrap;
   min-width: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
+/* Keep short notes editable even when a label cannot fit. */
+.ce-key-name { pointer-events: none; font-size: 11px; line-height: 1; }
+.ce-small-rows .ce-key-name { display: none; }
 .clip-editor .ce-key[aria-pressed=true], .clip-editor .ce-key:hover {
-  background: var(--note-selected);
+  background: var(--ce-selection);
   box-shadow: inset 0 0 0 1px var(--text-primary);
   z-index: 1;
 }

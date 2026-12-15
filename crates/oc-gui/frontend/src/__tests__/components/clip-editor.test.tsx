@@ -75,6 +75,140 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+it("marks C and the moving pitch on the keyboard without styling named pads as keys", () => {
+  const { container } = render(() => <ClipEditor />);
+  const keys = container.querySelector(".ce-lanes")!;
+  expect(keys.querySelectorAll(".ce-octave")).toHaveLength(11);
+  expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "C4");
+  expect(keys.querySelector('[title="C♯-1"]')).toHaveTextContent("C♯-1");
+  fireEvent.keyDown(button(/^C4 ·/), { key: "End" });
+  expect(keys.querySelectorAll(".ce-current")).toHaveLength(1);
+  expect(keys.querySelector(".ce-current")).toHaveAttribute("title", "D4");
+  fireEvent.keyDown(button(/^Upper/), { key: "End" });
+  expect(container.querySelector(".ce-lanes .ce-pitch")).toBeNull();
+  expect(container.querySelector('.ce-lanes [title="Rim"]')).toHaveTextContent("Rim");
+});
+
+it("typesets written accidentals without rewriting accessible labels or drum names", () => {
+  const doc = fixture(2);
+  const [keys, drums] = doc.authored.project.clips[0].content.Instrument.instruments;
+  const notes = keys.events[0].kind;
+  const hits = drums.events[0].kind;
+  if (!("Notes" in notes && notes.Notes && "Hits" in hits)) throw new Error("Expected notes and drum hits");
+  const chord = notes.Notes;
+  chord.pitches[0].accidental = "Sharp";
+  chord.pitches[1].accidental = "Flat";
+  hits.Hits.pads[0] = "Sub #1";
+  doc.authored.project.presets[1].source.Kit!.pads[0].name = "Sub #1";
+  store.applyExternalSnapshot(doc, false);
+  render(() => <ClipEditor />);
+  expect(button(/^C#4 ·/)).toHaveTextContent("C♯4");
+  expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
+  const keyboard = within(document.querySelector<HTMLElement>(".ce-lanes")!);
+  expect(keyboard.getByText("C♯4").closest(".ce-pitch")).toHaveAttribute("title", "C♯4");
+  const black = keyboard.getByText("E♭4").closest(".ce-pitch");
+  expect(black).toHaveAttribute("title", "E♭4 = D♯4");
+  expect(black).toHaveClass("accidental");
+  fireEvent.keyDown(button(/^Upper/), { key: "End" });
+  expect(button(/^Sub #1 ·/)).toHaveTextContent("Sub #1");
+  expect(screen.getByLabelText("Pad")).toHaveValue("Sub #1");
+  expect(screen.queryByLabelText("MIDI pitch")).toBeNull();
+});
+
+it("follows a flat spelling on reused keys but keeps a stable key for mixed spellings", () => {
+  const apply = (revision: number, accidental: string) => {
+    const doc = fixture(revision);
+    const part = doc.authored.project.clips[0].content.Instrument.instruments[0];
+    const first = part.events[0].kind, last = part.events[2].kind;
+    if (!("Notes" in first && first.Notes && "Notes" in last && last.Notes)) throw new Error("Expected two notes");
+    first.Notes.pitches[1].accidental = "Flat";
+    last.Notes.pitches[0] = { ...pitch(accidental === "Sharp" ? "D" : "E"), accidental };
+    store.applyExternalSnapshot(doc, false);
+  };
+  const { container } = render(() => <ClipEditor />);
+  const key = (name: string) => within(container.querySelector<HTMLElement>(".ce-lanes")!)
+    .getByText(name).closest(".ce-pitch");
+  expect(key("D♯4")).toHaveAttribute("title", "D♯4");
+  apply(2, "Flat");
+  expect(key("E♭4")).toHaveAttribute("title", "E♭4 = D♯4");
+  apply(3, "Sharp");
+  expect(key("D♯4")).toHaveAttribute("title", "D♯4");
+  expect(button(/^Eb4 ·/)).toHaveTextContent("E♭4");
+  expect(button(/^D#4 ·/)).toHaveTextContent("D♯4");
+
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  fireEvent.click(button(/^Eb4 ·/));
+  expect(screen.getByRole("spinbutton", { name: "MIDI pitch" })).toHaveValue(63);
+  expect(readout()).toHaveTextContent("E♭4");
+  fireEvent.keyDown(button(/^Eb4 ·/), { key: "ArrowRight" });
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(63);
+  expect(readout()).toHaveTextContent("D♯4");
+  enter("MIDI pitch", "70");
+  expect(readout()).toHaveTextContent("B♭4");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("D♯4");
+  fireEvent.keyDown(button(/^D#4 ·/), { key: "ArrowLeft" });
+  expect(readout()).toHaveTextContent("E♭4");
+});
+
+it("shows valid draft names, restores the written pitch and inserts by MIDI number", async () => {
+  const doc = fixture(2);
+  const first = doc.authored.project.clips[0].content.Instrument.instruments[0].events[0].kind;
+  if (!("Notes" in first && first.Notes)) throw new Error("Expected notes");
+  first.Notes.pitches[1].accidental = "Flat";
+  store.applyExternalSnapshot(doc, false);
+  const { container } = render(() => <ClipEditor />);
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  fireEvent.click(button(/^Eb4 ·/));
+  const names = ["C3", "C♯3", "D3", "E♭3", "E3", "F3", "F♯3", "G3", "A♭3", "A3", "B♭3", "B3"];
+  for (const [index, name] of names.entries()) {
+    enter("MIDI pitch", String(index + 48));
+    expect(readout().textContent).toBe(name);
+  }
+  for (const value of ["", "63.5", "-1", "128", "invalid"]) {
+    enter("MIDI pitch", value);
+    expect(readout().textContent).toBe("");
+    expect(screen.getByLabelText("MIDI pitch")).toBeInvalid();
+  }
+  enter("MIDI pitch", "0");
+  expect(readout()).toHaveTextContent("C-1");
+  enter("MIDI pitch", "127");
+  expect(readout()).toHaveTextContent("G9");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("E♭4");
+  expect(button(/^Apply$/)).toBeDisabled();
+  expect(edits()).toEqual([]);
+
+  fireEvent.keyDown(button(/^Eb4 ·/), { key: "Insert" });
+  expect(readout()).toHaveTextContent("E♭4");
+  enter("MIDI pitch", "61");
+  expect(readout()).toHaveTextContent("C♯4");
+  enter("MIDI pitch", "63");
+  expect(readout()).toHaveTextContent("E♭4");
+  fireEvent.click(button(/^Insert note$/));
+  expect(edits()[0].request.change).toMatchObject({ action: "insert", pitch: 63 });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it("keeps the same spelling when a changed pitch is applied and reopened", async () => {
+  const { container } = render(() => <ClipEditor />);
+  const readout = () => container.querySelector(".ce-note-fields label span")!;
+  enter("MIDI pitch", "68");
+  expect(readout()).toHaveTextContent("A♭4");
+  const next = fixture(2);
+  const chord = next.authored.project.clips[0].content.Instrument.instruments[0].events[0].kind;
+  if (!("Notes" in chord && chord.Notes)) throw new Error("Expected chord");
+  chord.Notes.pitches[0] = { ...pitch("A"), accidental: "Flat" };
+  invokeMock.mockResolvedValueOnce(next);
+  fireEvent.click(button(/^Apply$/));
+  expect(edits()[0].request.change).toEqual({ action: "update", event_id: 20, member: 0, pitch: 68 });
+  await waitFor(() => expect(button(/^Ab4 ·/)).toHaveAttribute("aria-pressed", "true"));
+  expect(readout()).toHaveTextContent("A♭4");
+  fireEvent.click(button(/^E4 ·/));
+  fireEvent.click(button(/^Ab4 ·/));
+  expect(readout()).toHaveTextContent("A♭4");
+});
+
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });
@@ -577,6 +711,8 @@ it("inserts mapped kit notes as pitches and keeps pad names on the grid", async 
   store.applyPreviewSnapshot(snap);
   render(() => <ClipEditor />);
   const { grid } = drumsBoard();
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(62);
+  expect(document.querySelector(".ce-note-fields label span")).toHaveTextContent("D4");
   fireEvent.dblClick(grid, { clientX: 100, clientY: 30 });
   expect(screen.getByLabelText("MIDI pitch")).toHaveValue(65);
   expect(screen.getByLabelText("Clip position")).toHaveValue("1q");
@@ -612,7 +748,7 @@ function hiddenRoll() {
     resize();
     expect(viewport.scrollTop).toBe(0);
     Object.defineProperties(viewport, { clientHeight: { value: 100 }, clientWidth: { value: 160 } });
-    Object.defineProperty(container.querySelector(".ce-grid")!, "offsetLeft", { value: 96 });
+    Object.defineProperty(container.querySelector(".ce-grid")!, "offsetLeft", { value: 44 });
     Object.defineProperties(anchor, { offsetTop: { value: 1340 }, offsetHeight: { value: 20 },
       offsetLeft: { value: 950 }, offsetWidth: { value: 10 } });
     columns[3].focus();
@@ -640,7 +776,7 @@ it("reveals the latest instrument's note when its hidden column opens, then resp
     const viewport = show(key);
     expect(key).toHaveAttribute("aria-pressed", "true");
     expect(viewport.scrollLeft).toBeLessThanOrEqual(950);
-    expect(viewport.scrollLeft + 64).toBeGreaterThanOrEqual(960);
+    expect(viewport.scrollLeft + 116).toBeGreaterThanOrEqual(960);
     viewport.scrollTop = 80;
     viewport.scrollLeft = 30;
     resize();
@@ -675,9 +811,9 @@ it("keeps a short roll zoomable after shrinking a long definition", async () => 
   function layout() {
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
     const board = grid.parentElement!;
-    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 96);
+    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 44);
     Object.defineProperty(grid, "offsetWidth", { configurable: true, get: width });
-    grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+    grid.getBoundingClientRect = () => new DOMRect(44, 0, width(), 2560);
     return width;
   }
   const long = layout();
@@ -698,11 +834,11 @@ it("accumulates subpixel pinch changes on a narrow roll", () => {
   const { container } = render(() => <ClipEditor />);
   const grid = container.querySelector<HTMLElement>(".ce-grid")!;
   const board = grid.parentElement!;
-  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 96) : 200;
+  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 44) : 200;
   Object.defineProperty(grid, "offsetWidth", { get: width });
-  grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+  grid.getBoundingClientRect = () => new DOMRect(44, 0, width(), 2560);
   const gesture = (type: string, scale: number) =>
-    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 196, clientY: 40, scale }));
+    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 144, clientY: 40, scale }));
   gesture("gesturestart", 1);
   for (let i = 1; i <= 100; i++) gesture("gesturechange", 1 + i / 500);
   gesture("gestureend", 1.2);
@@ -727,6 +863,27 @@ it("cancels a pad drag on zoom and keeps a draft when fitting", () => {
   expect(edits()).toEqual([]);
 });
 
+it("excludes the scaled sticky keys and accepts the first exposed pixel of a scrolled piano grid", () => {
+  const { container } = render(() => <ClipEditor />);
+  const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+  const grid = viewport.querySelector<HTMLElement>(".ce-grid")!;
+  const labels = viewport.querySelector<HTMLElement>(".ce-lanes")!;
+  const row = labels.firstElementChild as HTMLElement;
+  // At 150% scale the 44px keyboard ends at 86, with one quarter scrolled off.
+  Object.defineProperty(grid, "offsetLeft", { value: 44 });
+  viewport.scrollLeft = 100;
+  viewport.getBoundingClientRect = () => new DOMRect(20, 100, 450, 160);
+  labels.getBoundingClientRect = () => new DOMRect(20, 100, 66, 3840);
+  row.getBoundingClientRect = () => new DOMRect(20, 100, 66, 30);
+  grid.getBoundingClientRect = () => new DOMRect(-64, 100, 600, 3840);
+  fireEvent.dblClick(grid, { clientX: 85, clientY: 145 });
+  expect(screen.getByLabelText("Velocity")).toHaveValue(75);
+  fireEvent.dblClick(grid, { clientX: 86, clientY: 145 });
+  expect(screen.getByLabelText("Clip position")).toHaveValue("1q");
+  expect(screen.getByLabelText("MIDI pitch")).toHaveValue(126);
+  expect(edits()).toEqual([]);
+});
+
 it("zooms only the local roll, holding time and pitch under the pointer", () => {
   const { container } = render(() => <ClipEditor />);
   const roll = container.querySelector<HTMLElement>(".ce-roll")!;
@@ -734,17 +891,17 @@ it("zooms only the local roll, holding time and pitch under the pointer", () => 
   const labels = roll.querySelector<HTMLElement>(".ce-lanes")!;
   const board = grid.parentElement!;
   const row = labels.firstElementChild as HTMLElement;
-  const width = () => parseFloat(board.style.width) - 96 || 600;
+  const width = () => parseFloat(board.style.width) - 44 || 600;
   const height = () => parseFloat(roll.style.getPropertyValue("--ce-height")) || 20;
-  Object.defineProperties(roll, { clientWidth: { value: 496 }, clientHeight: { value: 160 } });
-  Object.defineProperties(grid, { offsetLeft: { value: 96 }, offsetWidth: { get: width } });
-  roll.getBoundingClientRect = () => new DOMRect(20, 100, 496, 160);
-  grid.getBoundingClientRect = () => new DOMRect(116 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
-  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 96, height());
+  Object.defineProperties(roll, { clientWidth: { value: 444 }, clientHeight: { value: 160 } });
+  Object.defineProperties(grid, { offsetLeft: { value: 44 }, offsetWidth: { get: width } });
+  roll.getBoundingClientRect = () => new DOMRect(20, 100, 444, 160);
+  grid.getBoundingClientRect = () => new DOMRect(64 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
+  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 44, height());
   roll.scrollLeft = 100;
   roll.scrollTop = 600;
   const wheel = (mod: WheelEventInit) => fireEvent.wheel(grid, {
-    bubbles: true, cancelable: true, deltaY: -100, clientX: 216, clientY: 140, ...mod,
+    bubbles: true, cancelable: true, deltaY: -100, clientX: 164, clientY: 140, ...mod,
   });
   expect(wheel({})).toBe(true);
   expect(board.style.width).toBe("");
@@ -774,13 +931,16 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     const board = container.querySelector<HTMLElement>(".ce-board")!;
     const roll = container.querySelector<HTMLElement>(".ce-roll")!;
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
-    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: () => parseFloat(board.style.width) - 96 || 480 });
-    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: 96 });
+    const gutter = drums ? 96 : 44;
+    expect(roll.style.getPropertyValue("--ce-gutter")).toBe(gutter + "px");
+    Object.defineProperty(grid, "offsetWidth", { configurable: true,
+      get: () => board.style.width.endsWith("px") ? parseFloat(board.style.width) - gutter : 480 });
+    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: gutter });
     const row = container.querySelector<HTMLElement>(".ce-lanes > div")!;
-    row.getBoundingClientRect = () => new DOMRect(0, 0, 96, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
+    row.getBoundingClientRect = () => new DOMRect(0, 0, gutter, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
     zoom("time-out");
     const small = parseFloat(board.style.width);
-    expect(small).toBeLessThan(576);
+    expect(small - gutter).toBe(384);
     zoom("time-in");
     expect(parseFloat(board.style.width)).toBeGreaterThan(small);
     zoom("row-in");
@@ -788,6 +948,12 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(tall).toBeGreaterThan(20);
     zoom("row-out");
     expect(parseFloat(roll.style.getPropertyValue("--ce-height"))).toBeLessThan(tall);
+    zoom("row-out");
+    zoom("row-out");
+    expect(grid).toHaveClass("ce-small-rows");
+    zoom("row-in");
+    expect(grid).not.toHaveClass("ce-small-rows");
+    zoom("row-in"); // Restore the initial row scale before switching instruments.
     zoom("fit");
     expect(roll.scrollLeft).toBe(0);
     expect(edits()).toEqual([]);
