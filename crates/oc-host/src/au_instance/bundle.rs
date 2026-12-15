@@ -134,11 +134,10 @@ fn metadata(
     }
 }
 
-fn bundle_inventory(path: &Path) -> Vec<PluginInfo> {
+pub(crate) fn inspect_bundle_inventory(path: &Path) -> Result<Vec<PluginInfo>, AuError> {
     let rendered_path = display_path(path);
-    if let Ok(bundle) = Bundle::read(path)
-        && let Ok(preferred) = bundle.preferred(&rendered_path)
-    {
+    let bundle = Bundle::read(path)?;
+    if let Ok(preferred) = bundle.preferred(&rendered_path) {
         let mut plugins = vec![bundle.info(preferred, &rendered_path, rendered_path.clone())];
         for component in &bundle.components {
             if component.description == preferred.description {
@@ -149,18 +148,19 @@ fn bundle_inventory(path: &Path) -> Vec<PluginInfo> {
                 plugins.push(bundle.info(component, &rendered_path, id));
             }
         }
-        return plugins;
+        return Ok(plugins);
     }
     // Keep legacy packages visible without assigning them a role that their
     // bundle does not declare. The OS can still resolve them by registered id.
-    vec![metadata(
+    Ok(vec![metadata(
         AudioComponentDescription::default(),
         &path.file_stem().unwrap_or_default().to_string_lossy(),
         rendered_path.clone(),
         rendered_path,
-    )]
+    )])
 }
 
+#[cfg(test)]
 pub(crate) fn collect_au_bundles(dir: &Path, all: &mut Vec<PluginInfo>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -170,7 +170,9 @@ pub(crate) fn collect_au_bundles(dir: &Path, all: &mut Vec<PluginInfo>) {
         if path.extension().and_then(|extension| extension.to_str()) != Some("component") {
             continue;
         }
-        all.extend(bundle_inventory(&path));
+        if let Ok(entries) = inspect_bundle_inventory(&path) {
+            all.extend(entries);
+        }
     }
 }
 

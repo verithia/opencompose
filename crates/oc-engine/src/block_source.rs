@@ -352,6 +352,68 @@ impl BlockSource {
         }
     }
 
+    /// Prepare one VST3 lane from the original preset hierarchy and track.
+    pub fn new_streaming_vst3(
+        definitions: &[PresetDef],
+        preset: &PresetDef,
+        track: Option<&oc_dsl::ast::Track>,
+        sample_rate: u32,
+        root: Option<&Path>,
+    ) -> Result<Self, String> {
+        let plan = crate::render_cache::streaming_vst3_request(
+            definitions,
+            preset,
+            track,
+            sample_rate,
+            root,
+        )?
+        .into_streaming_plan();
+        #[cfg(target_os = "macos")]
+        if oc_host::vst2_bridge::needs_vst3_translation(&plan.path) {
+            use oc_host::vst2_bridge::{BridgeMode, BridgedVst3, bridge_mode};
+            return BridgedVst3::load(plan, bridge_mode().unwrap_or(BridgeMode::Offline))
+                .map(|instance| Self::TranslatedVst3(Box::new(instance)));
+        }
+        let oc_host::vst3_instance::Vst3OwnedAuthoredPlan {
+            path,
+            class_name,
+            sample_rate,
+            max_frames,
+            component_state,
+            parameters,
+            budget,
+        } = plan;
+        let preset_name = preset.name.clone();
+        let initialize = move |plugin: &mut oc_host::vst3_instance::Vst3Instance| {
+            if let Some(state) = component_state {
+                plugin.set_state_bytes(&state)?;
+            }
+            plugin
+                .apply_authored_initialization(parameters, budget)
+                .map_err(|error| error.to_string())?;
+            plugin.bind_preset_edits(&preset_name);
+            Ok(())
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(mut instance) = oc_host::vst3_instance::test_support::fake_instance_for_id(
+            &path.to_string_lossy(),
+            max_frames,
+        ) {
+            initialize(&mut instance)?;
+            return Ok(Self::Vst3(PreparedVst3Instance::from_fixture(instance)));
+        }
+        PreparedVst3Instance::load(
+            &path,
+            class_name
+                .as_deref()
+                .ok_or("VST3 request has no resolved class")?,
+            sample_rate,
+            max_frames,
+            initialize,
+        )
+        .map(Self::Vst3)
+    }
+
     /// Build a source from a preset, parameters and optional project root.
     pub fn new(
         preset: Option<&PresetDef>,
@@ -487,104 +549,48 @@ impl BlockSource {
                 )?;
                 return Ok(Self::Vst2(Box::new(StreamingVst2::load(plan)?)));
             }
-            let format = if p.source.as_deref() == Some("clap") {
-                PluginFormat::Clap
-            } else {
-                PluginFormat::Vst3
-            };
-            // In-process fake components stand in for installed multi-output
-            // instruments in streaming/offline parity tests. They honour preset
-            // state like a real component so a selected program survives the
-            // render path instead of only living on the live instance.
-            #[cfg(any(test, feature = "test-support"))]
-            if format == PluginFormat::Vst3
-                && let Some(mut instance) =
-                    oc_host::vst3_instance::test_support::fake_instance_for_id(id, 4096)
-            {
-                let context =
-                    oc_host::PluginStateContext::new(PluginFormat::Vst3, Some(id), &p.name);
-                apply_vst3_preset_state_at(&mut instance, params, &context, root)?;
-                apply_vst3_preset_params(&mut instance, params)?;
-                return Ok(Self::Vst3(PreparedVst3Instance::from_fixture(instance)));
-            }
-            let profile = std::env::var_os("OCP_PROFILE_PLUGIN_LOAD").is_some();
-            let lookup_start = std::time::Instant::now();
-            let info = find_plugin_info(id, format)
-                .ok_or_else(|| format!("Plugin {id} is not installed"))?;
-            if profile {
-                eprintln!(
-                    "plugin_lookup_ms={:.3}",
-                    lookup_start.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-            if p.source.as_deref() == Some("clap") {
-                let params = params.to_vec();
-                let resource_root = root.map(Path::to_path_buf);
-                let preset_name = p.name.clone();
-                let plugin_id = info.id.clone();
-                let plugin = oc_host::clap_instance::ClapInstance::load_prepared_on_main(
-                    Path::new(&info.path),
-                    &info.id,
+            if p.source.as_deref() != Some("clap") {
+                // Callers with only an effective preset use it as one layer.
+                // Desktop score lanes supply the actual hierarchy.
+                let mut preset = p.clone();
+                preset.extends = None;
+                preset.params.clone_from(params);
+                return Self::new_streaming_vst3(
+                    std::slice::from_ref(&preset),
+                    &preset,
+                    None,
                     sample_rate,
-                    4096,
-                    move |plugin| {
-                        let context = oc_host::PluginStateContext::new(
-                            PluginFormat::Clap,
-                            Some(plugin_id.as_str()),
-                            &preset_name,
-                        );
-                        apply_clap_preset_state_at(
-                            plugin,
-                            &params,
-                            &context,
-                            resource_root.as_deref(),
-                        )?;
-                        apply_clap_preset_params(plugin, &params)?;
-                        Ok(())
-                    },
-                )?;
-                return Ok(Self::Clap(Box::new(plugin)));
-            }
-            #[cfg(target_os = "macos")]
-            if oc_host::vst2_bridge::needs_vst3_translation(Path::new(&info.path)) {
-                let instance =
-                    crate::render_cache::load_streamed_vst3(&info, p, params, sample_rate, root)?;
-                return Ok(Self::TranslatedVst3(Box::new(instance)));
-            }
-            let state = if p.source.as_deref() == Some("sample") {
-                Some(std::sync::Arc::new(sfizz_vst3_state_bytes(p, root)?))
-            } else {
-                let context = oc_host::PluginStateContext::new(
-                    PluginFormat::Vst3,
-                    Some(info.id.as_str()),
-                    &p.name,
+                    root,
                 );
-                materialize_vst3_preset_state_at(params, &context, root)?
-            };
+            }
+            let info = find_plugin_info(id, PluginFormat::Clap)
+                .ok_or_else(|| format!("Plugin {id} is not installed"))?;
             let params = params.to_vec();
+            let resource_root = root.map(Path::to_path_buf);
             let preset_name = p.name.clone();
-            let load_start = std::time::Instant::now();
-            let plugin = PreparedVst3Instance::load(
+            let plugin_id = info.id.clone();
+            let plugin = oc_host::clap_instance::ClapInstance::load_prepared_on_main(
                 Path::new(&info.path),
-                &info.name,
+                &info.id,
                 sample_rate,
                 4096,
                 move |plugin| {
-                    if let Some(state) = state {
-                        apply_materialized_vst3_state(plugin, &params, &state)?;
-                    }
-                    apply_vst3_preset_params(plugin, &params)?;
-                    plugin.bind_preset_edits(&preset_name);
+                    let context = oc_host::PluginStateContext::new(
+                        PluginFormat::Clap,
+                        Some(plugin_id.as_str()),
+                        &preset_name,
+                    );
+                    apply_clap_preset_state_at(
+                        plugin,
+                        &params,
+                        &context,
+                        resource_root.as_deref(),
+                    )?;
+                    apply_clap_preset_params(plugin, &params)?;
                     Ok(())
                 },
             )?;
-            if profile {
-                eprintln!(
-                    "plugin_instance_and_state_ms={:.3}",
-                    load_start.elapsed().as_secs_f64() * 1000.0
-                );
-            }
-            return Ok(Self::Vst3(plugin));
+            return Ok(Self::Clap(Box::new(plugin)));
         }
         match preset.and_then(|p| p.plugin.as_deref()) {
             Some("builtin.test_tone") => {

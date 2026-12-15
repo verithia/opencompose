@@ -137,7 +137,7 @@ fn index(bytes: &[u8]) -> Option<usize> {
     usize::try_from(i64::from_le_bytes(bytes.try_into().unwrap())).ok()
 }
 
-pub(super) fn class_id_bytes(factory_id: [i8; 16]) -> [u8; 16] {
+pub fn class_id_bytes(factory_id: [i8; 16]) -> [u8; 16] {
     let mut bytes = factory_id.map(|byte| byte as u8);
     if cfg!(windows) {
         // The factory uses native COM GUID layout on Windows. The file uses text order.

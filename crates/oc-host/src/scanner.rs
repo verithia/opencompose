@@ -22,11 +22,14 @@ const TIMEOUT_QUARANTINE_SECS: u64 = 24 * 60 * 60;
 use serde::{Deserialize, Serialize};
 
 use super::resolution::{self, PluginQuery};
-use super::{PluginFormat, PluginInfo, discover_plugin_files, display_path};
+use super::{BundleOutcome, PluginFormat, PluginInfo, discover_plugin_files, display_path};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// Schema of every receipt this host writes.
 const RECEIPT_SCHEMA: &str = "opencompose_plugin_scan_receipt_v1";
+// The outer receipt tag is stable. The host version also identifies the
+// descriptor contract, so name-only VST3 receipts are scanned again.
+const VST3_CLASS_RECEIPT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/vst3-cid");
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A helper's JSON inventory is far smaller than this; the bound keeps a
 /// broken or malicious helper from allocating without limit.
@@ -163,6 +166,18 @@ impl Drop for ProgressPass {
 /// skipped. Each bundle still runs at most once per pass, so one that keeps
 /// crashing costs one bounded helper run.
 pub fn scan_discovered_plugins_isolated(force: bool) -> (Vec<PluginInfo>, ScanReport) {
+    let (plugins, report, _) = scan_observed_files(discover_plugin_files(), force);
+    (plugins, report)
+}
+
+pub(crate) fn scan_observed_files(
+    files: Vec<(PathBuf, PluginFormat)>,
+    force: bool,
+) -> (
+    Vec<PluginInfo>,
+    ScanReport,
+    std::collections::HashMap<String, BundleOutcome>,
+) {
     let request = dispatch::request();
     let receipt_file = receipts_path();
     let receipts = receipt_file
@@ -170,8 +185,8 @@ pub fn scan_discovered_plugins_isolated(force: bool) -> (Vec<PluginInfo>, ScanRe
         .map(read_receipts)
         .unwrap_or_default();
     let _pass = ProgressPass;
-    scan_files_isolated(
-        discover_plugin_files(),
+    scan_files_with_outcomes(
+        files,
         force || rescan_requested(),
         &receipts,
         receipt_file.as_deref(),
@@ -319,6 +334,7 @@ fn select_plugin(
 /// retried in a loop.
 ///
 /// `progress` hears the pass's size first, then each helper start and finish.
+#[cfg(test)]
 fn scan_files_isolated<R: Into<dispatch::Attempt>>(
     files: Vec<(PathBuf, PluginFormat)>,
     force: bool,
@@ -327,8 +343,26 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
     scan: &(dyn Fn(&str, PluginFormat) -> R + Sync),
     progress: &(dyn Fn(ScanProgress) + Sync),
 ) -> (Vec<PluginInfo>, ScanReport) {
+    let (plugins, report, _) =
+        scan_files_with_outcomes(files, force, receipts, receipt_file, scan, progress);
+    (plugins, report)
+}
+
+fn scan_files_with_outcomes<R: Into<dispatch::Attempt>>(
+    files: Vec<(PathBuf, PluginFormat)>,
+    force: bool,
+    receipts: &[PluginScanReceipt],
+    receipt_file: Option<&Path>,
+    scan: &(dyn Fn(&str, PluginFormat) -> R + Sync),
+    progress: &(dyn Fn(ScanProgress) + Sync),
+) -> (
+    Vec<PluginInfo>,
+    ScanReport,
+    std::collections::HashMap<String, BundleOutcome>,
+) {
     let now = now_unix();
     let mut report = ScanReport::default();
+    let mut outcomes = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
     // One slot per bundle in discovery order, so the inventory order does not
     // depend on which helper finishes first.
@@ -353,10 +387,12 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         let quarantined = quarantining_receipt(receipts, &path, now).is_some();
         if quarantined && !force {
             log::warn!("Skipping quarantined plugin bundle: {path}");
+            outcomes.insert(path, BundleOutcome::Quarantined);
             continue;
         }
         if !force && let Some(receipt) = reusable_receipt(receipts, &path, format) {
             report.reused += 1;
+            outcomes.insert(path, BundleOutcome::Passed);
             slots.push(receipt.plugins.clone());
             continue;
         }
@@ -384,13 +420,19 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         } else {
             shared += 1;
         }
-        if matches!(
-            receipt.status,
-            ScanStatus::Crashed | ScanStatus::Failed | ScanStatus::TimedOut
-        ) {
+        let outcome = match receipt.status {
+            ScanStatus::Passed => BundleOutcome::Passed,
+            ScanStatus::Failed => BundleOutcome::Failed,
+            ScanStatus::Crashed => BundleOutcome::Crashed,
+            ScanStatus::TimedOut => BundleOutcome::TimedOut,
+            ScanStatus::HelperMissing => BundleOutcome::NotInspected,
+        };
+        outcomes.insert(pending[index].1.clone(), outcome);
+        if outcome.passed() {
+            slots[slot] = receipt.plugins.clone();
+        } else {
             report.failed += 1;
         }
-        slots[slot] = receipt.plugins.clone();
         if launched {
             fresh.push(receipt);
         }
@@ -406,10 +448,18 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         report.retried,
         report.failed
     );
-    (slots.into_iter().flatten().collect(), report)
+    (slots.into_iter().flatten().collect(), report, outcomes)
 }
 
 /// A passing receipt that still describes the bundle on disk.
+fn receipt_version(format: PluginFormat) -> &'static str {
+    if format == PluginFormat::Vst3 {
+        VST3_CLASS_RECEIPT_VERSION
+    } else {
+        HOST_VERSION
+    }
+}
+
 fn reusable_receipt<'a>(
     receipts: &'a [PluginScanReceipt],
     path: &str,
@@ -420,7 +470,7 @@ fn reusable_receipt<'a>(
         .find(|receipt| receipt.path == path && receipt.format == format)?;
     (receipt.status == ScanStatus::Passed
         && receipt.schema == RECEIPT_SCHEMA
-        && receipt.host_version.as_deref() == Some(HOST_VERSION)
+        && receipt.host_version.as_deref() == Some(receipt_version(format))
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(path), format)
         && receipt.binary.as_ref() == Some(&bundle_identity(Path::new(path))))
     .then_some(receipt)
@@ -723,7 +773,7 @@ fn new_receipt(path: &Path, format: PluginFormat) -> PluginScanReceipt {
         exit_code: None,
         error: None,
         binary: Some(bundle_identity(path)),
-        host_version: Some(HOST_VERSION.to_string()),
+        host_version: Some(receipt_version(format).to_string()),
         runtime: ScanRuntime::Native,
         plugins: Vec::new(),
     }
@@ -1074,7 +1124,7 @@ fn run_helper_cli_for_runtime(args: &[String], runtime: ScanRuntime) -> Result<(
             .into_iter()
             .filter(|class| class.category == "Audio Module Class")
             .map(|class| PluginInfo {
-                id: format!("vst3:{}", class.name.replace(' ', "_").to_lowercase()),
+                id: crate::vst3_class_id_selector(class.cid),
                 name: class.name,
                 vendor: class.vendor,
                 format: PluginFormat::Vst3,
@@ -1111,7 +1161,11 @@ fn run_helper_cli_for_runtime(args: &[String], runtime: ScanRuntime) -> Result<(
         plugin.state_abi = Some(format!(
             "{}:{}:{}:{state_kind}",
             format,
-            plugin.id,
+            if plugin.format == PluginFormat::Vst3 {
+                crate::legacy_vst3_selector(&plugin.name)
+            } else {
+                plugin.id.clone()
+            },
             plugin.version.as_deref().unwrap_or("unknown")
         ));
     }

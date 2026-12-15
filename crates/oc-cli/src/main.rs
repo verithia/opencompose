@@ -974,27 +974,32 @@ fn run() -> Result<()> {
             rescan,
             bundle: None,
         } => {
-            let (plugins, report) = if rescan {
-                let (plugins, report) = oc_host::rescan_all_plugins();
-                (plugins, Some(report))
-            } else {
-                (oc_host::scan_all_plugins(), None)
-            };
-            for plugin in &plugins {
+            let scan = oc_host::scan_all_plugins_observed(rescan);
+            for plugin in &scan.plugins {
                 println!(
                     "{}\t{:?}\t{:?}\t{}",
                     plugin.name, plugin.format, plugin.category, plugin.path
                 );
             }
-            match report {
-                Some(report) => eprintln!(
-                    "{} plugins; retried {} quarantined bundles, {} still failing",
-                    plugins.len(),
-                    report.retried,
-                    report.failed
-                ),
-                None => eprintln!("{} plugins", plugins.len()),
+            for root in &scan.roots {
+                eprintln!("{:?}\t{}", root.access, root.path);
+                for failure in &root.failures {
+                    eprintln!("  {:?}\t{}", failure.kind, failure.path);
+                }
+                for bundle in root
+                    .bundles
+                    .iter()
+                    .filter(|bundle| !bundle.outcome.passed())
+                {
+                    eprintln!("  {:?}\t{}", bundle.outcome, bundle.path);
+                }
             }
+            eprintln!(
+                "{} plugins; retried {} quarantined bundles, {} failing isolated scans",
+                scan.plugins.len(),
+                scan.report.retried,
+                scan.report.failed
+            );
         }
         Commands::PluginParams { id, json } => {
             use oc_host::scanner::{PluginParameterInventory, inspect_plugin_parameters};
@@ -1082,7 +1087,7 @@ fn run() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("No VST3 plugin matched {plugin}"))?;
                 let mut instance = Vst3Instance::load_class(
                     std::path::Path::new(&info.path),
-                    &info.name,
+                    oc_host::vst3_load_selector(&info),
                     48000,
                     512,
                 )

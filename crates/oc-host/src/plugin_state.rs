@@ -150,8 +150,7 @@ pub fn decode_plugin_state(
         ));
     }
     if let Some(expected) = context.plugin_id
-        && header.plugin_id != expected
-        && identifier_key(&header.plugin_id) != identifier_key(expected)
+        && !state_identity_matches(format, &header.plugin_id, expected)
     {
         return Err(format!(
             "plugin state for preset '{}' belongs to plugin '{}' but this preset uses '{}'",
@@ -174,6 +173,29 @@ pub fn decode_plugin_state(
         ));
     }
     Ok(payload.to_vec())
+}
+
+fn state_identity_matches(format: PluginFormat, stored: &str, expected: &str) -> bool {
+    if stored == expected {
+        return true;
+    }
+    let expected_class = (format == PluginFormat::Vst3)
+        .then(|| crate::parse_vst3_class_selector(expected))
+        .flatten();
+    let Some(expected_class) = expected_class else {
+        return identifier_key(stored) == identifier_key(expected);
+    };
+    let Some(plugins) = crate::published_plugins() else {
+        return crate::parse_vst3_class_selector(stored)
+            .is_some_and(|class| class == expected_class);
+    };
+    // Alias compatibility requires an unambiguous lookup in the published
+    // metadata. Decoding state itself cannot scan or load another device.
+    let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
+    match (resolve(stored), resolve(expected)) {
+        (Some(stored), Some(expected)) => stored.id == expected.id && stored.path == expected.path,
+        _ => crate::parse_vst3_class_selector(stored).is_some_and(|class| class == expected_class),
+    }
 }
 
 fn malformed(context: &PluginStateContext<'_>, reason: &str) -> String {

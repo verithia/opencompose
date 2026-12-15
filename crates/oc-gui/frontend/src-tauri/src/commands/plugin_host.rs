@@ -530,8 +530,12 @@ fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
     }
     // The host owns the main-thread contract: this dispatches and waits when the
     // caller is on a worker, and runs inline when it is already on the UI thread.
-    let mut instance =
-        oc_host::vst3_instance::Vst3Instance::load_on_main_thread(path, plan.sample_rate, 512)?;
+    let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
+        path,
+        oc_host::vst3_load_selector(&plugin_info),
+        plan.sample_rate,
+        512,
+    )?;
     let context = oc_host::PluginStateContext::new(
         oc_host::PluginFormat::Vst3,
         Some(plugin_info.id.as_str()),
@@ -1649,12 +1653,13 @@ fn capture_plugin_state_bytes(
                 .plugin
                 .as_deref()
                 .ok_or_else(|| format!("VST3 preset '{}' has no plugin id", preset_name))?;
-            let info = oc_host::find_plugin_info(plugin_id, oc_host::PluginFormat::Vst3)
-                .ok_or_else(|| format!("VST3 plugin '{}' not found on system", plugin_id))?;
+            let info = oc_host::resolve_plugin_selector(plugin_id, oc_host::PluginFormat::Vst3)
+                .map_err(|error| error.to_string())?;
             // Instantiation hops to the main thread; the app lock must not be
             // held across it, or the two can wait on each other.
-            let mut instance = oc_host::vst3_instance::Vst3Instance::load_on_main_thread(
+            let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
                 std::path::Path::new(&info.path),
+                oc_host::vst3_load_selector(&info),
                 sample_rate,
                 512,
             )?;
@@ -2189,14 +2194,11 @@ pub async fn open_plugin_gui(
     };
     if out_of_process {
         let plan = plugin_load_plan(&state, &preset_name)?;
-        let path = plan
-            .plugin_info
-            .as_ref()
-            .map(|info| info.path.clone())
-            .or_else(|| {
-                oc_host::find_plugin_info(&plan.plugin_id, plan.format).map(|info| info.path)
-            })
-            .ok_or_else(|| format!("Plugin '{preset_name}' is not installed"))?;
+        let info = match plan.plugin_info {
+            Some(info) => info,
+            None => oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format)
+                .map_err(|error| error.to_string())?,
+        };
         {
             let mut inner = state.lock_inner();
             if let Some(previous) = inner.editor_helpers.remove(&preset_name)
@@ -2208,7 +2210,8 @@ pub async fn open_plugin_gui(
         }
         let state_bytes = capture_vst3_state(&app, &preset_name).await?;
         let (helper, size) = crate::editor_helper::spawn(
-            std::path::Path::new(&path),
+            std::path::Path::new(&info.path),
+            oc_host::vst3_load_selector(&info),
             &preset_name,
             Some(&state_bytes),
         )?;
@@ -3059,8 +3062,9 @@ fn temporary_vst3_instance(
         .clone()
         .or_else(|| oc_host::find_plugin_info(&plan.plugin_id, oc_host::PluginFormat::Vst3))
         .ok_or_else(|| format!("VST3 plugin '{}' not found on system", plan.plugin_id))?;
-    let mut instance = oc_host::vst3_instance::Vst3Instance::load_on_main_thread(
+    let mut instance = oc_host::vst3_instance::Vst3Instance::load_class_on_main_thread(
         std::path::Path::new(&info.path),
+        oc_host::vst3_load_selector(&info),
         plan.sample_rate,
         512,
     )?;

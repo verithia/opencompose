@@ -132,7 +132,10 @@ fn prepare_editor(config: Config) -> Result<(), String> {
     // state is applied explicitly before a view is attached.
     // A null context makes the instance create its own host services,
     // including the `IMessage` factory editors need while attaching.
-    let mut instance = Vst3Instance::load_on_main_thread(&config.plugin, 48_000, 512)?;
+    let mut instance = match &config.class {
+        Some(class) => Vst3Instance::load_class_on_main_thread(&config.plugin, class, 48_000, 512),
+        None => Vst3Instance::load_on_main_thread(&config.plugin, 48_000, 512),
+    }?;
     eprintln!("oc-vst3-editor-host: loaded");
     // The module built its process-global UI state while it loaded, so a guard
     // registered now runs ahead of that state's destructors.

@@ -24,14 +24,19 @@ pub fn inspect_plugin_parameters(info: &PluginInfo) -> Result<PluginParameterInv
         PluginFormat::Vst3 => "vst3",
         _ => return Err("Parameter inventory requires a VST2 or VST3 plugin".into()),
     };
+    let class = if info.format == PluginFormat::Vst3 {
+        crate::vst3_load_selector(info)
+    } else {
+        &info.name
+    };
     match ScanRuntime::for_bundle(path, info.format) {
-        ScanRuntime::Native => load(path, format, &info.name),
+        ScanRuntime::Native => load(path, format, class),
         _ => {
             #[cfg(target_os = "macos")]
             {
                 let helper = crate::vst2_bridge::helper_path()
                     .ok_or("The OpenCompose Intel plugin worker is missing")?;
-                query_helper(&helper, path, format, &info.name)
+                query_helper(&helper, path, format, class)
             }
             #[cfg(not(target_os = "macos"))]
             Err("Intel plugin translation is only supported on macOS".into())

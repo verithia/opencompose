@@ -80,6 +80,19 @@ impl Vst3OwnedAuthoredPlan {
         })
     }
 }
+impl Vst3Instance {
+    /// Apply admitted authored values to a processor prepared on its owning
+    /// thread. Streaming shares native/external collision rules with UI hosts.
+    pub fn apply_authored_initialization(
+        &mut self,
+        rows: Vec<Vst3AuthoredInput>,
+        budget: Vst3ProcessingBudget,
+    ) -> Result<(), Vst3OwnedError> {
+        validate_authored_ingress(&rows, budget)?;
+        apply_authored(self, rows)
+    }
+}
+
 /// Cancellation and result ownership use the application's existing control job.
 pub struct Vst3OwnedLoadJob {
     job: application_main::ApplicationControlJob<Result<Vst3OwnedInstance, Vst3OwnedError>>,

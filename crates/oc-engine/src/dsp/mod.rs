@@ -2618,7 +2618,7 @@ fn create_plugin_effect(
                 let instance = oc_host::vst2_bridge::BridgedVst3Insert::load(
                     oc_host::vst2_bridge::Vst3InsertSetup {
                         path: std::path::Path::new(&info.path),
-                        class_name: &info.name,
+                        class_name: oc_host::vst3_load_selector(&info),
                         sample_rate,
                         state: state.as_deref(),
                         parameters: params
@@ -2644,7 +2644,7 @@ fn create_plugin_effect(
             let place = place.to_owned();
             let mut instance = oc_host::vst3_instance::PreparedVst3Instance::load(
                 std::path::Path::new(&info.path),
-                &info.name,
+                oc_host::vst3_load_selector(&info),
                 sample_rate,
                 512,
                 move |instance| {

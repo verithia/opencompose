@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use oc_host::{
+    DirectoryAccess, DirectoryListing, DirectoryOutcome, InventorySnapshot, RootAccess,
+    RootObservation,
+};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 
@@ -16,7 +20,8 @@ use crate::private_fs;
 /// The cache file under `~/.opencompose`.
 const CACHE_FILE: &str = "plugin-inventory.json";
 /// Includes metadata semantics so obsolete plugin classifications refresh.
-const SCHEMA: &str = "opencompose_plugin_inventory_v2";
+const SCHEMA: &str = "opencompose_plugin_inventory_v3";
+const LEGACY_SCHEMA: &str = "opencompose_plugin_inventory_v2";
 /// A larger file is junk, not a cache.
 const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// Emitted with the entry count after a refresh replaces the inventory.
@@ -66,7 +71,10 @@ struct InventoryKey {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedInventory {
     key: InventoryKey,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     plugins: Vec<oc_host::PluginInfo>,
+    #[serde(default)]
+    snapshot: Option<InventorySnapshot>,
     installed: Vec<InstalledPlugin>,
 }
 
@@ -75,6 +83,7 @@ struct CachedInventory {
 struct Served {
     key: InventoryKey,
     installed: Vec<InstalledPlugin>,
+    snapshot: InventorySnapshot,
 }
 
 static HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -97,41 +106,75 @@ fn cache_path() -> PathBuf {
         .unwrap_or_else(|| private_fs::config_dir().join(CACHE_FILE))
 }
 
-/// The stamps a cache written now would carry: one `stat` per plugin directory,
-/// one for the receipt file, and one for the managed runtime root.
+static WAITING: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn waiting_folder() -> Option<String> {
+    lock(&WAITING).clone()
+}
+
+struct BudgetedDirectoryAccess(crate::directory_reader::DirectoryReader<DirectoryListing>);
+
+impl BudgetedDirectoryAccess {
+    fn new() -> Self {
+        Self(crate::directory_reader::DirectoryReader::new(
+            "plugin-directory-reader",
+            std::sync::Arc::new(|path, _| oc_host::DirectDirectoryAccess.list(path)),
+        ))
+    }
+}
+
+impl DirectoryAccess for BudgetedDirectoryAccess {
+    fn list(&mut self, path: &Path) -> DirectoryListing {
+        use crate::directory_reader::{DIRECTORY_BUDGET, WAIT_NOTICE, Wait};
+        let listing = self.0.list(
+            path,
+            0,
+            &Wait {
+                budget: DIRECTORY_BUDGET,
+                notice_after: WAIT_NOTICE,
+                notice: &|| *lock(&WAITING) = Some(path.display().to_string()),
+            },
+        );
+        *lock(&WAITING) = None;
+        listing.unwrap_or_else(|| DirectoryListing::failed(DirectoryOutcome::TimedOut))
+    }
+}
+
+#[cfg(test)]
 fn key_now() -> InventoryKey {
-    #[cfg(test)]
-    tests::check_live_access();
-    let mut directories: Vec<String> = oc_host::plugin_search_paths();
-    directories.extend(
-        plugin_store::plugin_scan_dirs(
-            plugin_store::host_os(),
-            &plugin_store::HostDirs::from_env(),
-        )
-        .into_iter()
-        .map(|path| path.to_string_lossy().into_owned()),
+    let observations = oc_host::walk_plugin_roots(
+        &oc_host::plugin_scan_roots(),
+        &mut BudgetedDirectoryAccess::new(),
     );
-    directories.sort();
-    directories.dedup();
     key_for(
-        &directories,
+        &observations,
         plugin_store::receipts_path().as_deref(),
         plugin_store::separator_runtime::root().as_deref(),
     )
 }
 
 fn key_for(
-    directories: &[String],
+    observations: &[RootObservation],
     receipts: Option<&Path>,
     runtimes: Option<&Path>,
 ) -> InventoryKey {
+    #[cfg(test)]
+    tests::check_live_access();
+    let paths: std::collections::BTreeSet<_> = observations
+        .iter()
+        .flat_map(|root| &root.bundles)
+        .map(|bundle| &bundle.path)
+        .collect();
     InventoryKey {
         schema: SCHEMA.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         builtins: oc_host::builtin::builtin_plugin_list().len(),
-        directories: directories
+        directories: observations
             .iter()
-            .map(|path| directory_stamp(Path::new(path)))
+            .map(|root| DirectoryStamp {
+                path: root.path.clone(),
+                modified_nanos: None,
+            })
             .collect(),
         receipts: receipts.map(receipt_stamp).unwrap_or(ReceiptStamp {
             path: String::new(),
@@ -142,22 +185,11 @@ fn key_for(
             path: String::new(),
             modified_nanos: None,
         }),
-        bundles: bundle_stamps(directories),
+        bundles: paths
+            .into_iter()
+            .map(|path| bundle_stamp(Path::new(path)))
+            .collect(),
     }
-}
-
-/// The binary of every bundle the inventory would scan: one `stat` per bundle,
-/// on top of the directory walk the inventory already does. Only the entries
-/// that name a plugin bundle are stat'ed, so a folder of unrelated files stays
-/// cheap.
-fn bundle_stamps(directories: &[String]) -> Vec<BundleStamp> {
-    let directories: Vec<PathBuf> = directories.iter().map(PathBuf::from).collect();
-    let mut stamps: Vec<BundleStamp> = plugin_store::scan_plugin_bundles(&directories)
-        .into_iter()
-        .map(|bundle| bundle_stamp(Path::new(&bundle.path)))
-        .collect();
-    stamps.sort_by(|left, right| left.path.cmp(&right.path));
-    stamps
 }
 
 /// A bundle's loadable binary, or the bundle path itself when no binary
@@ -207,8 +239,37 @@ fn read(path: &Path) -> Option<CachedInventory> {
     if !meta.is_file() || meta.len() > MAX_CACHE_BYTES {
         return None;
     }
-    let cache: CachedInventory = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (cache.key.schema == SCHEMA).then_some(cache)
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let mut cache: CachedInventory = serde_json::from_slice(&bytes).ok()?;
+    match cache.key.schema.as_str() {
+        SCHEMA if cache.snapshot.is_some() => Some(cache),
+        LEGACY_SCHEMA => {
+            let folders = cache
+                .key
+                .directories
+                .iter()
+                .map(|directory| oc_host::PluginFolder {
+                    path: directory.path.clone(),
+                    origin: oc_host::FolderOrigin::Convention,
+                })
+                .collect::<Vec<_>>();
+            cache.snapshot = Some(InventorySnapshot::from_legacy(
+                std::mem::take(&mut cache.plugins),
+                &folders,
+            ));
+            Some(cache)
+        }
+        _ => None,
+    }
 }
 
 fn write(path: &Path, cache: &CachedInventory) -> std::io::Result<()> {
@@ -223,17 +284,21 @@ fn restore(path: &Path) -> (Vec<oc_host::PluginInfo>, Option<Served>) {
     let Some(cache) = read(path) else {
         return (plugins, None);
     };
+    let mut snapshot = cache.snapshot.expect("read accepts a known snapshot");
     plugins.extend(
-        cache
+        snapshot
             .plugins
-            .into_iter()
-            .filter(|plugin| plugin.format != oc_host::PluginFormat::Internal),
+            .iter()
+            .filter(|plugin| plugin.format != oc_host::PluginFormat::Internal)
+            .cloned(),
     );
+    snapshot.plugins.clone_from(&plugins);
     (
         plugins,
         Some(Served {
             key: cache.key,
             installed: cache.installed,
+            snapshot,
         }),
     )
 }
@@ -241,8 +306,18 @@ fn restore(path: &Path) -> (Vec<oc_host::PluginInfo>, Option<Served>) {
 pub fn start(app: tauri::AppHandle) {
     let _ = HANDLE.set(app);
     let (plugins, previous) = restore(&cache_path());
-    oc_host::install_plugin_inventory(plugins);
+    if let Some(cache) = &previous {
+        let generation = oc_host::published_scan_generation();
+        let _ = oc_host::install_plugin_inventory_snapshot(cache.snapshot.clone(), generation);
+    } else {
+        oc_host::install_plugin_inventory(plugins);
+    }
     *lock(served()) = previous;
+}
+
+#[tauri::command]
+pub fn plugin_scan_status() -> Option<Vec<oc_host::RootInventory>> {
+    oc_host::published_scan_snapshot().map(|snapshot| snapshot.roots.clone())
 }
 
 /// Do not call cached_plugins here. It starts a scan when nothing is published.
@@ -273,22 +348,43 @@ pub fn discover(force: bool) -> Vec<oc_host::PluginInfo> {
     if completed != FULL_SCANS.load(Ordering::Acquire) {
         return plugins();
     }
-    if !force {
-        let key = key_now();
-        if lock(served())
+    let generation = oc_host::published_scan_generation();
+    let observations = oc_host::walk_plugin_roots(
+        &oc_host::plugin_scan_roots(),
+        &mut BudgetedDirectoryAccess::new(),
+    );
+    let receipt_file = plugin_store::receipts_path();
+    let runtime_root = plugin_store::separator_runtime::root();
+    let mut key = key_for(
+        &observations,
+        receipt_file.as_deref(),
+        runtime_root.as_deref(),
+    );
+    if !force
+        && observations
+            .iter()
+            .all(|root| matches!(root.access, RootAccess::Complete | RootAccess::Removed))
+        && lock(served())
             .as_ref()
-            .is_some_and(|cache| cache.key == key)
-        {
-            return plugins();
-        }
+            .is_some_and(|cache| cache.snapshot.is_complete() && cache.key == key)
+    {
+        return plugins();
     }
-    let found = if force {
-        oc_host::rescan_all_plugins().0
-    } else {
-        oc_host::scan_all_plugins()
+    let scan = oc_host::scan_observed_plugins(observations, force);
+    let previous = oc_host::published_scan_snapshot();
+    let snapshot =
+        oc_host::merge_inventory(previous.as_deref(), &scan.roots, &scan.plugins, generation);
+    let Some(published) = oc_host::install_plugin_inventory_snapshot(snapshot, generation) else {
+        return plugins();
     };
-    let published = oc_host::install_plugin_inventory(found);
-    store(published);
+    if let Some(path) = receipt_file {
+        key.receipts = receipt_stamp(&path);
+    }
+    if let Some(snapshot) = oc_host::published_scan_snapshot()
+        && snapshot.generation == generation.saturating_add(1)
+    {
+        store(key, (*snapshot).clone());
+    }
     if force {
         FULL_SCANS.fetch_add(1, Ordering::Release);
     }
@@ -302,19 +398,22 @@ pub fn refreshing() -> bool {
     matches!(SCAN.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
-/// Persist `plugins` with the current key and the installed list it implies.
-fn store(plugins: &[oc_host::PluginInfo]) {
-    let key = key_now();
-    let installed = plugin_store::installed_plugins();
+fn store(key: InventoryKey, snapshot: InventorySnapshot) {
+    let installed = plugin_store::installed_from_snapshot(&snapshot);
     let cache = CachedInventory {
         key: key.clone(),
-        plugins: plugins.to_vec(),
+        plugins: Vec::new(),
+        snapshot: Some(snapshot.clone()),
         installed: installed.clone(),
     };
     if let Err(error) = write(&cache_path(), &cache) {
         log::warn!("plugin inventory cache: {error}");
     }
-    *lock(served()) = Some(Served { key, installed });
+    *lock(served()) = Some(Served {
+        key,
+        installed,
+        snapshot,
+    });
 }
 
 #[cfg(test)]
@@ -392,17 +491,24 @@ mod tests {
         }
 
         fn key(&self) -> InventoryKey {
-            key_for(
-                &[self.vst3.to_string_lossy().into_owned()],
-                Some(&self.receipts),
-                Some(&self.runtimes),
-            )
+            let observations = oc_host::walk_plugin_roots(
+                &[oc_host::PluginFolder {
+                    path: self.vst3.to_string_lossy().into_owned(),
+                    origin: oc_host::FolderOrigin::User,
+                }],
+                &mut oc_host::DirectDirectoryAccess,
+            );
+            key_for(&observations, Some(&self.receipts), Some(&self.runtimes))
         }
 
         fn cache(&self, key: &InventoryKey) -> CachedInventory {
             CachedInventory {
                 key: key.clone(),
-                plugins: vec![plugin("Loud")],
+                plugins: Vec::new(),
+                snapshot: Some(InventorySnapshot {
+                    plugins: vec![plugin("Loud")],
+                    ..InventorySnapshot::default()
+                }),
                 installed: vec![InstalledPlugin {
                     name: "Loud".into(),
                     format: "vst3".into(),
@@ -581,7 +687,7 @@ mod tests {
         let read_time = started.elapsed();
 
         let started = std::time::Instant::now();
-        oc_host::install_plugin_inventory(cached.plugins.clone());
+        oc_host::install_plugin_inventory(cached.snapshot.unwrap().plugins);
         let install_time = started.elapsed();
 
         let started = std::time::Instant::now();

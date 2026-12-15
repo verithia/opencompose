@@ -12,6 +12,7 @@ pub(super) struct PluginQuery {
     path: Option<PathBuf>,
     canonical_path: Option<PathBuf>,
     bundle_identifier: Option<String>,
+    vst3_class: Option<crate::plugin_identity::Vst3ClassSelector>,
 }
 
 impl PluginQuery {
@@ -34,6 +35,7 @@ impl PluginQuery {
             path,
             canonical_path,
             bundle_identifier,
+            vst3_class: crate::parse_vst3_class_selector(raw),
         })
     }
 
@@ -79,6 +81,13 @@ pub(super) fn resolve_candidates<'a>(
     candidates: impl Iterator<Item = &'a PluginInfo> + Clone,
     query: &PluginQuery,
 ) -> Option<&'a PluginInfo> {
+    if candidates
+        .clone()
+        .next()
+        .is_some_and(|plugin| plugin.format == PluginFormat::Vst3)
+    {
+        return resolve_vst3(candidates, query).ok().flatten();
+    }
     // A saved path is an explicit identity, even when its bundle is missing.
     if query.is_explicit_path() {
         return preferred(candidates.clone().filter(|plugin| plugin.path == query.raw)).or_else(
@@ -116,6 +125,91 @@ pub(super) fn resolve_candidates<'a>(
         return Some(found);
     }
     None
+}
+
+pub(super) fn resolve_vst3<'a>(
+    candidates: impl Iterator<Item = &'a PluginInfo> + Clone,
+    query: &PluginQuery,
+) -> Result<Option<&'a PluginInfo>, Vec<&'a PluginInfo>> {
+    fn unique<'a>(
+        matches: impl Iterator<Item = &'a PluginInfo>,
+    ) -> Result<Option<&'a PluginInfo>, Vec<&'a PluginInfo>> {
+        let mut candidates = Vec::new();
+        for entry in matches {
+            if !candidates.iter().any(|existing: &&PluginInfo| {
+                existing.id == entry.id && existing.path == entry.path
+            }) {
+                candidates.push(entry);
+            }
+        }
+        match candidates.len() {
+            0 => Ok(None),
+            1 => Ok(Some(candidates[0])),
+            _ => Err(candidates),
+        }
+    }
+    if let Some(class) = &query.vst3_class {
+        return unique(candidates.filter(|plugin| {
+            crate::parse_vst3_class_selector(&plugin.id).is_some_and(|id| id.cid == class.cid)
+                && class.bundle.as_ref().is_none_or(|bundle| {
+                    crate::parse_vst3_class_selector(&plugin.id)
+                        .and_then(|known| known.bundle)
+                        .unwrap_or_else(|| crate::bundle_key(Path::new(&plugin.path)))
+                        == *bundle
+                })
+        }));
+    }
+    if query
+        .raw
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("vst3:cid:"))
+    {
+        return Ok(None);
+    }
+    if query.is_explicit_path() {
+        return Ok(preferred(candidates.filter(|plugin| {
+            path_matches_query(Path::new(&plugin.path), query)
+        })));
+    }
+    if let Some(plugin) = unique(candidates.clone().filter(|plugin| {
+        plugin.id == query.raw
+            || plugin.name == query.raw
+            || crate::legacy_vst3_selector(&plugin.name) == query.raw
+    }))? {
+        return Ok(Some(plugin));
+    }
+    // Explicit bundle names keep their preferred instrument when unique.
+    let bundle_matches = |plugin: &&PluginInfo| {
+        let path = Path::new(&plugin.path);
+        path.file_name().and_then(|name| name.to_str()) == Some(query.raw())
+            || path.file_stem().and_then(|stem| stem.to_str()) == Some(query.raw())
+    };
+    let exact_bundles: Vec<_> = candidates.clone().filter(bundle_matches).collect();
+    if let Some(first) = exact_bundles.first() {
+        return if exact_bundles.iter().all(|plugin| plugin.path == first.path) {
+            Ok(preferred(exact_bundles.into_iter()))
+        } else {
+            Err(exact_bundles)
+        };
+    }
+    if let Some(plugin) = unique(
+        candidates
+            .clone()
+            .filter(|plugin| plugin_matches_query(plugin, query)),
+    )? {
+        return Ok(Some(plugin));
+    }
+    let matching_bundles: Vec<_> = candidates
+        .filter(|plugin| bundle_identifier_matches(Path::new(&plugin.path), query))
+        .collect();
+    if let Some(first) = matching_bundles.first()
+        && matching_bundles
+            .iter()
+            .any(|plugin| plugin.path != first.path)
+    {
+        return Err(matching_bundles);
+    }
+    Ok(preferred(matching_bundles.into_iter()))
 }
 
 pub(super) fn preferred<'a>(
