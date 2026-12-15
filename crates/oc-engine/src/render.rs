@@ -20,6 +20,9 @@ use serde::Serialize;
 use crate::analysis;
 use crate::dsp::AudioEffect;
 use crate::dsp::limiter::Limiter;
+#[path = "render/stem_groups.rs"]
+mod stem_groups;
+pub use stem_groups::StemGroups;
 #[path = "render/stem_publication.rs"]
 mod stem_publication;
 use crate::encode::{self, EncodeReport, EncodeSpec};
@@ -1111,7 +1114,7 @@ fn plays_notes(project: &Project, track: usize) -> bool {
         || track.performance.is_some()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 /// A track tap, bus return or aggregate signal before master processing.
 pub enum StemRole {
@@ -1206,7 +1209,14 @@ pub fn render_with_stems_with_options(
     plugin_instances: &mut HashMap<String, ClapInstance>,
     options: RenderOptions<'_>,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
-    render_stems_selected(project, soundfont_path, plugin_instances, options, None)
+    render_with_stem_groups(
+        project,
+        soundfont_path,
+        plugin_instances,
+        options,
+        Default::default(),
+        None,
+    )
 }
 
 /// Render the complete graph while retaining only the requested export taps.
@@ -1217,25 +1227,29 @@ pub fn render_with_selected_stems_with_options(
     options: RenderOptions<'_>,
     selection: crate::graph::StemCaptureSelection,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
-    selection
-        .validate(project)
-        .map_err(crate::render_cancel::RenderError::Message)?;
-    render_stems_selected(
+    render_with_stem_groups(
         project,
         soundfont_path,
         plugin_instances,
         options,
-        Some(selection),
+        selection,
+        None,
     )
 }
 
-fn render_stems_selected(
+/// Render graph taps and publish their logical channel and bus signals. Use
+/// `StemGroups::capture_selection` to resolve public bus names to graph taps.
+pub fn render_with_stem_groups(
     project: &Project,
     soundfont_path: &Path,
     plugin_instances: &mut HashMap<String, ClapInstance>,
     options: RenderOptions<'_>,
-    selection: Option<crate::graph::StemCaptureSelection>,
+    selection: crate::graph::StemCaptureSelection,
+    groups: Option<&StemGroups>,
 ) -> Result<StemsExport, crate::render_cancel::RenderError> {
+    selection
+        .validate(project)
+        .map_err(crate::render_cancel::RenderError::Message)?;
     #[cfg(all(feature = "plugin-host", target_os = "macos", target_arch = "aarch64"))]
     let _bridge_scope =
         oc_host::vst2_bridge::BridgeScope::enter(oc_host::vst2_bridge::BridgeMode::Offline);
@@ -1260,7 +1274,7 @@ fn render_stems_selected(
     cache
         .set_pre_roll_seconds(pre_roll_seconds)
         .map_err(RenderError::Message)?;
-    cache.capture_selected_stems(selection.unwrap_or_default());
+    cache.capture_selected_stems(selection);
     if let Some(token) = &cancel {
         cache.set_cancel_token(token.clone());
     }
@@ -1295,14 +1309,17 @@ fn render_stems_selected(
     for (name, mut samples) in capture.tracks {
         samples.resize(frames, 0.0);
         samples.truncate(frames);
+        let stem_name = groups.map(|groups| groups.track(&name).to_owned());
         stems.push(StemExportBuffer {
             output: Some(
                 project
                     .tracks
                     .iter()
                     .find(|track| track.name == name)
-                    .and_then(|track| track.mix.output.clone())
-                    .unwrap_or_else(|| "master".to_string()),
+                    .and_then(|track| track.mix.output.as_deref())
+                    .map(|name| groups.map_or(name, |groups| groups.bus(name)))
+                    .unwrap_or("master")
+                    .to_owned(),
             ),
             mix_sum_member: labels.contains(&format!("track:{name}"))
                 || (!capture.capture_master_inputs
@@ -1314,7 +1331,7 @@ fn render_stems_selected(
                                 .as_deref()
                                 .is_none_or(|output| output == "master")
                     })),
-            name,
+            name: stem_name.unwrap_or(name),
             role: StemRole::Track,
             samples,
         });
@@ -1322,13 +1339,26 @@ fn render_stems_selected(
     for (name, mut samples) in capture.buses {
         samples.resize(frames, 0.0);
         samples.truncate(frames);
+        let stem_name = groups.map(|groups| groups.bus(&name).to_owned());
         stems.push(StemExportBuffer {
             output: project
                 .buses
                 .iter()
                 .find(|bus| bus.name == name)
                 .map(|bus| {
-                    let routes = bus.routes();
+                    let routes = groups.map_or_else(
+                        || bus.routes(),
+                        |groups| {
+                            let mut first = HashMap::new();
+                            bus.route_target_names()
+                                .filter_map(|target| {
+                                    let group = groups.bus(target);
+                                    (*first.entry(group).or_insert(target) == target)
+                                        .then(|| group.to_owned())
+                                })
+                                .collect()
+                        },
+                    );
                     if routes.is_empty() {
                         "master".to_string()
                     } else {
@@ -1343,7 +1373,7 @@ fn render_stems_selected(
                             && (count == 0
                                 || bus.route_target_names().any(|route| route == "master"))
                     })),
-            name,
+            name: stem_name.unwrap_or(name),
             role: StemRole::Bus,
             samples,
         });
@@ -1359,6 +1389,9 @@ fn render_stems_selected(
             output: Some("master".into()),
             mix_sum_member: false,
         });
+    }
+    if groups.is_some() {
+        stems = stem_groups::combine(stems);
     }
     Ok(StemsExport {
         mix,

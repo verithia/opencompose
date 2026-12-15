@@ -75,17 +75,29 @@ pub fn read(input: &Path) -> Result<Project> {
     checked(&bytes(input)?)
 }
 
+pub enum RenderPurpose {
+    Score(ScorePurpose),
+    Stems,
+}
+
+pub struct RenderInput {
+    pub score: ast::Project,
+    pub document: Option<Project>,
+    pub stem_groups: Option<oc_engine::render::StemGroups>,
+}
+
 pub fn render(
     input: &Path,
-    purpose: ScorePurpose,
+    purpose: RenderPurpose,
     sample_rate: Option<u32>,
-) -> Result<(ast::Project, Option<Project>)> {
+) -> Result<RenderInput> {
     let data = bytes(input)?;
     if data.starts_with(b"OCPC") || (!data.is_empty() && b"OCPC".starts_with(&data)) {
-        return Ok((
-            compressed::decode_project_with_limits(&data, CodecLimits::default())?,
-            None,
-        ));
+        return Ok(RenderInput {
+            score: compressed::decode_project_with_limits(&data, CodecLimits::default())?,
+            document: None,
+            stem_groups: None,
+        });
     }
     let document = authored::parse_bytes(&data, Default::default())?;
     let rate = sample_rate
@@ -99,9 +111,22 @@ pub fn render(
     let caps = oc_engine::authored_routes::capabilities(&document.project, rate, Some(root(input)))
         .map_err(anyhow::Error::msg)?;
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
-    let score = crate::samples::render(&document.project, purpose, &caps)?;
+    let (score, stem_groups) = match purpose {
+        RenderPurpose::Score(purpose) => (
+            crate::samples::render(&document.project, purpose, &caps)?,
+            None,
+        ),
+        RenderPurpose::Stems => {
+            let (score, groups) = crate::samples::render_stems(&document.project, &caps)?;
+            (score, Some(groups))
+        }
+    };
     declared_media(&document.project, &score, input)?;
-    Ok((score, Some(document.project)))
+    Ok(RenderInput {
+        score,
+        document: Some(document.project),
+        stem_groups,
+    })
 }
 
 pub fn canonical(project: &Project) -> Result<String> {

@@ -1297,11 +1297,15 @@ fn run() -> Result<()> {
             // Bus-only exports also capture insert stages before a disconnected
             // output reaches its muted sink.
             let purpose = if stems.is_some() {
-                ScorePurpose::FullPerformance
+                project::RenderPurpose::Stems
             } else {
-                ScorePurpose::Playback
+                project::RenderPurpose::Score(ScorePurpose::Playback)
             };
-            let (mut project, _) = project::render(&input, purpose, sample_rate)?;
+            let project::RenderInput {
+                score: mut project,
+                stem_groups,
+                ..
+            } = project::render(&input, purpose, sample_rate)?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {
@@ -1311,15 +1315,20 @@ fn run() -> Result<()> {
             }
             oc_dsl::validate(&project)
                 .map_err(|e| anyhow::anyhow!("Semantic validation failed: {:?}", e))?;
-            let selective_stems = !stem_bus.is_empty() || no_track_stems || stem_pre_master;
             let stem_selection = oc_engine::graph::StemCaptureSelection {
                 tracks: !no_track_stems,
                 buses: (!stem_bus.is_empty()).then_some(stem_bus),
                 pre_master: stem_pre_master,
             };
+            let stem_selection = match &stem_groups {
+                Some(groups) => groups
+                    .capture_selection(stem_selection)
+                    .map_err(anyhow::Error::msg)?,
+                None => stem_selection,
+            };
             stem_selection
                 .validate(&project)
-                .map_err(|error| anyhow::anyhow!(error))?;
+                .map_err(anyhow::Error::msg)?;
             // The flag wins, then the project header, then the historical WAV.
             let container = format
                 .or_else(|| project.properties.export.map(|export| export.container))
@@ -1459,22 +1468,14 @@ fn run() -> Result<()> {
                     progress: None,
                     workers: oc_engine::render_parallel::RenderWorkerOptions::default(),
                 };
-                let rendered = if selective_stems {
-                    oc_engine::render::render_with_selected_stems_with_options(
-                        &project,
-                        &soundfont,
-                        &mut plugin_instances,
-                        options,
-                        stem_selection,
-                    )
-                } else {
-                    oc_engine::render::render_with_stems_with_options(
-                        &project,
-                        &soundfont,
-                        &mut plugin_instances,
-                        options,
-                    )
-                };
+                let rendered = oc_engine::render::render_with_stem_groups(
+                    &project,
+                    &soundfont,
+                    &mut plugin_instances,
+                    options,
+                    stem_selection,
+                    stem_groups.as_ref(),
+                );
                 let export = rendered.map_err(|e| anyhow::anyhow!("Render error: {}", e))?;
                 render_output::print_warnings();
                 let song = project
@@ -1637,8 +1638,15 @@ fn run() -> Result<()> {
             soundfont,
             sample_rate,
         } => {
-            let (mut project, document) =
-                project::render(&input, ScorePurpose::FullPerformance, sample_rate)?;
+            let project::RenderInput {
+                score: mut project,
+                document,
+                ..
+            } = project::render(
+                &input,
+                project::RenderPurpose::Score(ScorePurpose::FullPerformance),
+                sample_rate,
+            )?;
             // A bare instrument family gets its built-in default only when no
             // legacy fallback is supplied; `--soundfont` must stay authoritative.
             if soundfont.is_some() {

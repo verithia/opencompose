@@ -119,7 +119,7 @@ ocp render song.ocp -o /tmp/song.wav --reruns 3 --require-identical
 | `--resample-quality STEP` | 重采样质量档位，0（最快）到 7（最好）。 |
 | `--report` | 输出渲染文件的峰值、真峰值、RMS、峰值因数和综合响度。 |
 
-一个放置行可能对应多个播放通道，乐器的插入效果也可能生成额外的总线分轨。请根据 `stems.json` 的 `mix_sum_member` 选择用来还原混音的分轨，避免把原信号和处理后的信号重复相加。即使导出成功，也请查看 stderr 中的延迟补偿警告。
+一个放置行可能对应多个播放通道。同一片段乐器的各个放置独立处理音频和尾音，再汇入同一个通道分轨。乐器的插入效果也可能生成额外的总线分轨。请根据 `stems.json` 的 `mix_sum_member` 选择用来还原混音的分轨，避免把原信号和处理后的信号重复相加。即使导出成功，也请查看 stderr 中的延迟补偿警告。
 
 `--stems` 只做一次导出，不能与 `--reruns`、`--require-identical`、`--per-track-mix` 或 `--output-gain-db` 同时使用。
 

@@ -126,7 +126,7 @@ fn samples(path: &Path) -> Vec<f32> {
 }
 
 #[test]
-fn disconnected_insert_is_audible_in_bus_only_stems_but_absent_from_the_mix() {
+fn repeated_disconnected_inserts_share_a_selectable_bus_stem_and_stay_out_of_the_mix() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -137,13 +137,15 @@ fn disconnected_insert_is_audible_in_bus_only_stems_but_absent_from_the_mix() {
   params: {frequency: 200, amplitude: 0.25}
   effects:
     - limiter: lookahead=2ms
+@clip a
+  - first | preset: tone, routes: []
+    C4 q
 @track row
-  @clip a [0q - 1q]
-    - first | preset: tone, routes: []
-      C4 q
+  clip: a [0q - 1q]
   @clip b [1q - 2q]
     - second | preset: tone
       E4 q
+  clip: a [2q - 3q]
 "#,
     )
     .unwrap();
@@ -157,6 +159,8 @@ fn disconnected_insert_is_audible_in_bus_only_stems_but_absent_from_the_mix() {
             "--stems",
             "buses",
             "--no-track-stems",
+            "--stem-bus",
+            "\x1fstage.0",
             "--sample-rate",
             "8000",
             "--sample-format",
@@ -175,18 +179,23 @@ fn disconnected_insert_is_audible_in_bus_only_stems_but_absent_from_the_mix() {
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(stems.join("stems.json")).unwrap()).unwrap();
     let entries = manifest["stems"].as_array().unwrap();
-    assert!(entries.iter().all(|entry| entry["role"] != "track"));
+    assert_eq!(entries.len(), 1);
     let first = entries
         .iter()
         .find(|entry| entry["name"] == "\x1fstage.0")
         .unwrap();
+    assert_eq!(first["role"], "bus");
+    assert_eq!(first["file"], "bus-tap-bus-stage-0.wav");
+    assert_eq!(first["mix_sum_member"], false);
     let tap = samples(&stems.join(first["file"].as_str().unwrap()));
     let mix = samples(&root.join("mix.wav"));
-    // Stereo at 8 kHz, well inside the first and second half-second gates.
+    // Stereo at 8 kHz, well inside each half-second gate.
     assert!(tap[1600..6400].iter().any(|v| v.abs() > 0.01));
     assert!(tap[9600..14400].iter().all(|v| v.abs() < 1e-6));
     assert!(mix[1600..6400].iter().all(|v| v.abs() < 1e-6));
     assert!(mix[9600..14400].iter().any(|v| v.abs() > 0.01));
+    assert!(tap[17600..22400].iter().any(|v| v.abs() > 0.01));
+    assert!(mix[17600..22400].iter().all(|v| v.abs() < 1e-6));
 }
 
 #[test]
@@ -218,46 +227,30 @@ fn stem_export_escapes_encoder_paths_and_preserves_the_three_mix_contributors() 
     let mix = samples(&root.join(OUTPUT));
     assert_eq!(mix, samples(&stems.join("trio-mix.wav")));
     let mut sum = vec![0.0; mix.len()];
-    let score = oc_dsl::authored::parse(TRIO).unwrap().lower().unwrap();
-    let bass = &score.tracks[0].name;
-    let pad = &score.tracks[1].name;
-    let pluck = &score.tracks[2].name;
     for (name, role, output, contributes, file) in [
         (
-            bass.as_str(),
+            "clip.a.bass",
             "track",
             "\x1fstage.0",
             false,
-            format!("trio-{}.wav", bass.replace(['.', '@'], "-")),
+            "trio-clip-a-bass.wav",
         ),
         (
-            pad.as_str(),
+            "clip.b.pad",
             "track",
             "\x1fstage.1",
             false,
-            format!("trio-{}.wav", pad.replace(['.', '@'], "-")),
+            "trio-clip-b-pad.wav",
         ),
         (
-            pluck.as_str(),
+            "clip.c.pluck",
             "track",
             "master",
             true,
-            format!("trio-{}.wav", pluck.replace(['.', '@'], "-")),
+            "trio-clip-c-pluck.wav",
         ),
-        (
-            "\x1fstage.0",
-            "bus",
-            "master",
-            true,
-            "trio-bus-stage-0.wav".into(),
-        ),
-        (
-            "\x1fstage.1",
-            "bus",
-            "master",
-            true,
-            "trio-bus-stage-1.wav".into(),
-        ),
+        ("\x1fstage.0", "bus", "master", true, "trio-bus-stage-0.wav"),
+        ("\x1fstage.1", "bus", "master", true, "trio-bus-stage-1.wav"),
     ] {
         let entry = entries.iter().find(|s| s["name"] == name).unwrap();
         assert_eq!(entry["role"], role);

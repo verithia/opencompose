@@ -13,6 +13,7 @@ use oc_dsl::authored::lowering::ScorePurpose;
 use oc_dsl::timing::ProjectClock;
 pub use oc_engine::audio_clip::AUDITION_MAX_SECONDS;
 use oc_engine::encode::{EncodeReport, EncodeSpec};
+use oc_engine::render::StemGroups;
 use oc_engine::render_cache::RenderCache;
 use oc_host::clap_instance::ClapInstance;
 
@@ -31,6 +32,7 @@ use range_files::RangeFiles;
 /// Everything an offline render reads, captured under the project lock.
 pub(crate) struct OfflineRenderSnapshot {
     pub(crate) project: Project,
+    stem_groups: Option<StemGroups>,
     pub(crate) sample_rate: u32,
     pub(crate) worker_options: oc_engine::render_parallel::RenderWorkerOptions,
     pub(crate) soundfont_path: PathBuf,
@@ -283,6 +285,7 @@ pub struct RenderAudioResult {
 /// effects, so it owns its own instances and never touches the editor's.
 pub(crate) struct OfflinePluginSnapshot {
     project: Option<Project>,
+    stem_groups: Option<StemGroups>,
     sample_rate: u32,
     device_rate: u32,
     pub(crate) instances: HashMap<String, ClapInstance>,
@@ -314,7 +317,7 @@ pub(crate) fn fork_offline_plugin_instances(
         state,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         None,
-        ScorePurpose::Playback,
+        ExportScope::Mix,
     )
 }
 
@@ -322,7 +325,7 @@ fn fork_offline_plugin_instances_with_cancel(
     state: &AppState,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     sample_rate: Option<u32>,
-    purpose: ScorePurpose,
+    scope: ExportScope,
 ) -> Result<OfflinePluginSnapshot, String> {
     let native_job = state.native_jobs.register(cancel)?;
     let warnings = ensure_clap_instances_ready(state);
@@ -357,6 +360,7 @@ fn fork_offline_plugin_instances_with_cancel(
         (
             OfflinePluginSnapshot {
                 project: None,
+                stem_groups: None,
                 sample_rate: sample_rate.unwrap_or(inner.audio.sample_rate),
                 device_rate: inner.audio.sample_rate,
                 instances: HashMap::new(),
@@ -371,12 +375,23 @@ fn fork_offline_plugin_instances_with_cancel(
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
     if let Some(project) = authored {
-        snapshot.project = Some(oc_engine::authored_routes::lower(
-            &project,
-            purpose,
-            snapshot.sample_rate,
-            snapshot.file_path.as_deref().and_then(Path::parent),
-        )?);
+        let root = snapshot.file_path.as_deref().and_then(Path::parent);
+        snapshot.project = Some(match scope {
+            ExportScope::Mix => oc_engine::authored_routes::lower(
+                &project,
+                ScorePurpose::Playback,
+                snapshot.sample_rate,
+                root,
+            )?,
+            ExportScope::Stems => {
+                let caps =
+                    oc_engine::authored_routes::capabilities(&project, snapshot.sample_rate, root)?;
+                let (score, groups) =
+                    StemGroups::lower(&project, &caps).map_err(|error| error.to_string())?;
+                snapshot.stem_groups = Some(groups);
+                score
+            }
+        });
     }
     for (name, plan) in plans {
         snapshot.instances.insert(name, plan.execute_on_main()?);
@@ -402,15 +417,11 @@ fn capture_export_snapshot(
 ) -> Result<OfflineRenderSnapshot, String> {
     // This owner precedes the document guard, so refusal drops the guard before
     // any native instance. Move instances only into the infallible final result.
-    let purpose = match scope {
-        ExportScope::Mix => ScorePurpose::Playback,
-        ExportScope::Stems => ScorePurpose::FullPerformance,
-    };
     let plugins = fork_offline_plugin_instances_with_cancel(
         state,
         state.begin_export_cancel(),
         overrides.sample_rate,
-        purpose,
+        scope,
     )?;
     let mut inner = state.lock_inner();
     plugins.validate(&inner)?;
@@ -432,6 +443,7 @@ fn capture_export_snapshot(
     Ok(OfflineRenderSnapshot {
         worker_options: crate::gui_settings::load().worker_options(),
         project,
+        stem_groups: plugins.stem_groups,
         sample_rate,
         soundfont_path,
         resource_root,
@@ -956,7 +968,7 @@ pub(crate) fn render_stems_snapshot_with(
         .unwrap_or_else(|| "untitled".into());
     let spec = resolve_export_options(&snapshot.project, snapshot.sample_rate, overrides)?;
     let mut plugin_instances = snapshot.plugin_instances;
-    let export = oc_engine::render::render_with_stems_with_options(
+    let export = oc_engine::render::render_with_stem_groups(
         &snapshot.project,
         &snapshot.soundfont_path,
         &mut plugin_instances,
@@ -968,6 +980,8 @@ pub(crate) fn render_stems_snapshot_with(
             progress: snapshot.progress,
             ..oc_engine::render::RenderOptions::new(snapshot.sample_rate, snapshot.worker_options)
         },
+        Default::default(),
+        snapshot.stem_groups.as_ref(),
     )
     .map_err(|error| match error {
         oc_engine::render_cancel::RenderError::Cancelled => cancelled_message("rendering"),
@@ -1589,7 +1603,7 @@ fn stage_window<'a>(
 
     let plugins = match cancellation {
         Some(cancel) => {
-            fork_offline_plugin_instances_with_cancel(state, cancel, None, ScorePurpose::Playback)?
+            fork_offline_plugin_instances_with_cancel(state, cancel, None, ExportScope::Mix)?
         }
         None => fork_offline_plugin_instances(state)?,
     };

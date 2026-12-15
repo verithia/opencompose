@@ -152,10 +152,17 @@ impl Project {
     /// Keep the complete source performance and record its authored owners
     /// alongside the score. Validation precedes publication of either part.
     pub fn lower_with_contributions(&self) -> Result<ExportScore> {
+        self.lower_with_contributions_and_capabilities(&validation::Capabilities::default())
+    }
+    /// Keep export provenance when using facts captured by the native host.
+    pub fn lower_with_contributions_and_capabilities(
+        &self,
+        capabilities: &validation::Capabilities,
+    ) -> Result<ExportScore> {
         let mut contributions = ContributionMap::default();
         let score = self.project_score(
             ScorePurpose::FullPerformance,
-            &validation::Capabilities::default(),
+            capabilities,
             None,
             Some(&mut contributions),
         )?;

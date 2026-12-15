@@ -89,7 +89,7 @@ pub struct Source {
     pub main: Option<Routing>,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Routing {
     ImplicitMaster,
     Disconnected,
@@ -106,7 +106,7 @@ impl From<&OutputMix> for Routing {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum MixOwner {
     Bus(BusId),
     Main(usize),
@@ -117,7 +117,7 @@ pub enum MixOwner {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Receiver {
     Inserts(usize),
     Dormant {
@@ -128,7 +128,7 @@ pub enum Receiver {
 
 /// Indexed by score bus. Split stages point straight to the input of
 /// the same output mix, even when inserts and fader both split off.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Stage {
     Input {
         owner: MixOwner,
