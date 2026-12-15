@@ -97,27 +97,42 @@ pub fn stage(label: &'static str) -> Stage {
 mod tests {
     use super::*;
 
-    /// `begin`/`take` drive one process-global table, so the tests here must not
-    /// hold overlapping collection windows.
-    static TEST_TABLE_LOCK: Mutex<()> = Mutex::new(());
-
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        TEST_TABLE_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    // Render and decode workers from other tests also publish to the process
+    // table. Run all collection assertions together in the same isolated binary.
+    #[test]
+    fn stage_collection_contract() {
+        const CHILD: &str = "OCP_TEST_STAGE_LOG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            inactive_collection_records_nothing();
+            active_collection_records_named_stages_in_order();
+            worker_stages_land_in_the_same_table();
+            println!("{CHILD}");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "stage_log::tests::stage_collection_contract",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(CHILD),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
-    #[test]
     fn inactive_collection_records_nothing() {
-        let _serial = serial();
         let _stage = stage("ignored");
         push_worker("ignored", Instant::now());
         assert!(take().is_empty());
     }
 
-    #[test]
     fn active_collection_records_named_stages_in_order() {
-        let _serial = serial();
         begin();
         let window = Instant::now();
         {
@@ -134,9 +149,7 @@ mod tests {
         assert!(take().is_empty(), "take must clear the table");
     }
 
-    #[test]
     fn worker_stages_land_in_the_same_table() {
-        let _serial = serial();
         begin();
         std::thread::scope(|scope| {
             scope.spawn(|| push_worker("worker", Instant::now()));
