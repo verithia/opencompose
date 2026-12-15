@@ -867,11 +867,47 @@ impl DynamicEq {
                 };
                 *frame = output.map(|sample| sample as f32);
             }
+        } else if frames.len() >= 16
+            && !self.auto_gain
+            && !self.low_cut.enabled
+            && !self.high_cut.enabled
+            && !active.is_empty()
+            && active.iter().all(|&index| {
+                let band = &self.bands[index];
+                !band.dynamic && band.channel_target == ChannelTarget::Stereo
+            })
+        {
+            self.process_static_stereo(frames, active);
         } else {
             for (index, frame) in frames.iter_mut().enumerate() {
                 *frame = self
                     .process_frame(frame.map(f64::from), key_at(index), active)
                     .map(|sample| sample as f32);
+            }
+        }
+    }
+
+    // Without a detector or automatic makeup, a band depends only on its
+    // input and its own history. Hold one section hot across a small tile.
+    // Keep the same serial band order and narrow only after the output gain.
+    fn process_static_stereo(&mut self, frames: &mut [[f32; 2]], active: &[usize]) {
+        let mut tile = [[0.0; 2]; 64];
+        for chunk in frames.chunks_mut(tile.len()) {
+            let block = &mut tile[..chunk.len()];
+            for (dest, input) in block.iter_mut().zip(&*chunk) {
+                *dest = input.map(f64::from);
+            }
+            for &index in active {
+                let band = &mut self.bands[index];
+                FilterState::process_stereo_block(
+                    &mut band.states,
+                    &band.coefficients,
+                    &band.extra_sections,
+                    block,
+                );
+            }
+            for (dest, output) in chunk.iter_mut().zip(&*block) {
+                *dest = output.map(|sample| (sample * self.output_gain_lin) as f32);
             }
         }
     }
@@ -1430,6 +1466,54 @@ mod tests {
             eq.set_param(&format!("{prefix}_channel"), channel.code());
         }
         eq
+    }
+
+    #[test]
+    fn static_stereo_tiles_match_frame_order_through_retunes_and_detector_switches() {
+        let mut block = two_band_eq(ChannelTarget::Stereo);
+        let mut scalar = two_band_eq(ChannelTarget::Stereo);
+        for eq in [&mut block, &mut scalar] {
+            eq.set_param("output_gain", -5.37);
+            eq.set_param("band7_enabled", 1.0);
+            eq.set_param("band7_type", BandKind::LowCut.code());
+            eq.set_param("band7_freq", 197.5);
+            eq.set_param("band7_slope", 2.0);
+            eq.set_param("band2_sidechain", 1.0);
+        }
+        let key = sine(4_000.0, 0.85, 384);
+        for (frames, param, value) in [
+            (129, "band1_gain", -2.61),
+            (16, "band1_solo", 1.0),
+            (65, "band1_solo", 0.0),
+            (15, "band7_freq", 341.0),
+            (64, "band1_gain", 1.49),
+            (80, "band2_dynamic", 1.0),
+            (63, "band2_dynamic", 0.0),
+            (96, "band1_channel", ChannelTarget::Mid.code()),
+            (65, "band1_channel", ChannelTarget::Stereo.code()),
+            (70, "high_cut_enabled", 1.0),
+            (70, "high_cut_enabled", 0.0),
+            (73, "auto_gain", 1.0),
+            (256, "auto_gain", 0.0),
+        ] {
+            block.set_param(param, value);
+            scalar.set_param(param, value);
+            let mut actual = sine(763.0, 0.12, frames);
+            for [left, right] in actual.as_chunks_mut::<2>().0 {
+                *right = 0.073 - *left * 0.51;
+            }
+            actual.push(-0.0);
+            let mut expected = actual.clone();
+            block.process_with_sidechain(&mut actual, &key, SR, None);
+            // A frame at a time always uses the general path. The unmatched
+            // trailing sample is intentionally untouched by both paths.
+            for (frame, side) in expected.chunks_exact_mut(2).zip(key.chunks_exact(2)) {
+                scalar.process_with_sidechain(frame, side, SR, None);
+            }
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{param}={value} at sample {i}");
+            }
+        }
     }
 
     #[test]

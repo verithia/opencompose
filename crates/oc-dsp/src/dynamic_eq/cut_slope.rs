@@ -89,6 +89,27 @@ pub(super) struct FilterState {
 }
 
 impl FilterState {
+    /// Process fixed sections in order, sharing histories with the frame path
+    /// so a retune, detector switch or short next block needs no conversion.
+    pub(super) fn process_stereo_block(
+        [left, right]: &mut [Self; 2],
+        first: &BiquadCoefficients,
+        extra: &ExtraSections,
+        frames: &mut [[f64; 2]],
+    ) {
+        let mut section =
+            |coeff: &BiquadCoefficients, l: &mut BiquadHistory, r: &mut BiquadHistory| {
+                for frame in &mut *frames {
+                    frame[0] = l.process(coeff, frame[0]);
+                    frame[1] = r.process(coeff, frame[1]);
+                }
+            };
+        section(first, &mut left.first, &mut right.first);
+        for (i, coeff) in extra.coefficients[..extra.len].iter().enumerate() {
+            section(coeff, &mut left.extra[i], &mut right.extra[i]);
+        }
+    }
+
     #[inline]
     pub(super) fn process(
         &mut self,
