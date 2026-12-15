@@ -194,7 +194,7 @@ pub(crate) struct FileEvidence {
 
 mod publication;
 pub(crate) use publication::{
-    FileExpectation, PreparedTarget, capture_expectation, replace_staged,
+    FileExpectation, PreparedTarget, capture_expectation, publish_new_name, replace_staged,
 };
 
 pub(crate) fn read_project_file(path: &Path) -> Result<(Vec<u8>, FileEvidence), ReadError> {

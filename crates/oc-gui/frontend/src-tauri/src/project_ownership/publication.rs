@@ -70,12 +70,18 @@ pub(crate) fn replace_staged(
         std::fs::rename(staged, target)?;
     } else {
         // Exclusive creation protects a name claimed during staging.
-        std::fs::hard_link(staged, target)?;
-        if let Err(error) = std::fs::remove_file(staged) {
-            log::warn!("Could not remove the staged project name: {error}");
-        }
+        publish_new_name(staged, target)?;
     }
     Ok(new.fingerprint.clone())
+}
+
+/// Both names are in the same folder. Use the platform's no-replace
+/// rename where available. A refused rename must leave the source intact,
+/// even when it is the open document rather than a staged save.
+pub(crate) fn publish_new_name(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = tempfile::TempPath::try_from_path(from)?;
+    source.disable_cleanup(true);
+    source.persist_noclobber(to).map_err(|e| e.error)
 }
 
 #[cfg(test)]
@@ -94,6 +100,7 @@ mod tests {
         std::fs::write(&target, b"original").unwrap();
         assert!(replace_staged(&staged, &target, &vacant, &new).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"new");
 
         let existing =
             PreparedTarget::prepare(&target, capture_expectation(&target).unwrap()).unwrap();

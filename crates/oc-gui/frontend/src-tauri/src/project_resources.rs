@@ -301,7 +301,8 @@ fn is_sfz(path: &Path) -> bool {
 struct Collection {
     root: PathBuf,
     files: BTreeMap<PathBuf, Vec<u8>>,
-    in_place: Option<References>,
+    in_place: bool,
+    references: References,
     warnings: Vec<String>,
 }
 
@@ -310,7 +311,8 @@ impl Collection {
         Self {
             root: root.to_path_buf(),
             files: BTreeMap::new(),
-            in_place: None,
+            in_place: false,
+            references: References::default(),
             warnings: Vec::new(),
         }
     }
@@ -319,29 +321,18 @@ impl Collection {
         self.files.values().map(Vec::len).sum()
     }
 
-    // Plain saves preserve missing or nonportable references. Only
-    // reserve the containing directories of confined relative declarations.
+    // Plain saves preserve missing or nonportable references. Absolute media
+    // also stays in place when the project moves to another directory.
     fn reserve_reference(&mut self, path: &Path, directory: bool) -> bool {
-        let Some(parents) = &mut self.in_place else {
-            return false;
-        };
-        let parent = if directory {
-            path
-        } else {
-            path.parent().unwrap_or(Path::new(""))
-        };
-        let mut normalized = PathBuf::new();
-        for component in parent.components() {
-            match component {
-                Component::Normal(name) => normalized.push(name),
-                Component::CurDir => {}
-                _ => return true,
-            }
+        if self.in_place || path.is_absolute() {
+            let parent = if directory {
+                path
+            } else {
+                path.parent().unwrap_or(Path::new(""))
+            };
+            self.references.insert(&self.root, parent);
         }
-        if !normalized.as_os_str().is_empty() {
-            parents.insert(&self.root, normalized);
-        }
-        true
+        self.in_place
     }
 
     /// Collect one declaration, dispatching on how the engine reads it.
@@ -453,6 +444,11 @@ impl Collection {
                 path.display()
             ));
         }
+        let parent = source
+            .parent()
+            .ok_or_else(|| format!("{owner}: missing resource folder"))?;
+        let _reading = ResourceLocks::read_sample_directory(parent)
+            .map_err(|_| format!("{owner}: cannot reserve the source folder for reading"))?;
         if !source.is_file() {
             return Err(format!("{owner}: '{}' is not a file", path.display()));
         }
@@ -691,9 +687,7 @@ fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collecti
         .canonicalize()
         .map_err(|e| e.to_string())?;
     let mut collection = Collection::new(&source);
-    if source == destination {
-        collection.in_place = Some(References::default());
-    }
+    collection.in_place = source == destination;
     Ok((destination, collection))
 }
 
@@ -822,6 +816,19 @@ mod tests {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn a_save_as_collection_waits_for_local_sample_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("kit.wav"), b"sample").unwrap();
+        let mut files = Collection::new(&root);
+        let pending = ResourceLocks::reserve_sample_directory(&root).unwrap();
+        assert!(files.insert(Path::new("kit.wav"), "kit").is_err());
+        assert!(files.files.is_empty());
+        drop(pending);
+        files.insert(Path::new("kit.wav"), "kit").unwrap();
+    }
+
     #[test]
     fn concurrent_fixtures_have_independent_directories() {
         let handles: Vec<_> = (0..32).map(|_| std::thread::spawn(Fixture::new)).collect();
@@ -1320,7 +1327,7 @@ mod tests {
         for count in [0, MAX_FILES] {
             let save = || {
                 let mut collection = Collection::new(&directory);
-                collection.in_place = Some(References::default());
+                collection.in_place = true;
                 collection.add(Path::new("media/local-samples/kick.wav"), "kick")?;
                 for index in 0..count {
                     collection.add(&PathBuf::from(format!("track-{index}/lead.wav")), "lead")?;
@@ -1346,6 +1353,81 @@ mod tests {
             drop(sample().unwrap());
             assert!(!target.exists());
         }
+    }
+
+    #[test]
+    fn save_reserves_absolute_and_parent_relative_media_in_the_same_namespace() {
+        let f = Fixture::new();
+        let account = f.0.join("account");
+        let directory = f.new_dir().canonicalize().unwrap();
+        let media = f.old().canonicalize().unwrap().join("media/local-samples");
+        std::fs::create_dir_all(&media).unwrap();
+        let target = f.target();
+        for (source, old) in [
+            (media.join("kick.wav"), target.clone()),
+            (media.join("kick.wav"), f.source()),
+            (
+                PathBuf::from("../old/media/local-samples/kick.wav"),
+                target.clone(),
+            ),
+        ] {
+            let stage = || {
+                let (destination, mut collection) = collection_roots(Some(&old), &target)?;
+                collection.add(&source, "kick")?;
+                stage_text_in(
+                    collection,
+                    &destination,
+                    &target,
+                    KIT_SOURCE,
+                    test_expectation(&target)?,
+                    &account,
+                )
+            };
+            let pending = ResourceLocks::sample_in(&account, &media).unwrap();
+            assert!(stage().is_err());
+            assert!(!target.exists());
+            drop(pending);
+
+            let staged = stage().unwrap();
+            assert!(matches!(
+                ResourceLocks::sample_in(&account, &media),
+                Err(crate::process_lock::LockError::InUse)
+            ));
+            drop(staged);
+            assert!(!directory.join("media").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_save_resolves_a_symlinked_parent_before_reserving_media() {
+        let f = Fixture::new();
+        let account = f.0.join("account");
+        let directory = f.new_dir().canonicalize().unwrap();
+        let media = f.old().canonicalize().unwrap().join("media/local-samples");
+        std::fs::create_dir_all(&media).unwrap();
+        std::os::unix::fs::symlink(&media, directory.join("sample-link")).unwrap();
+        let target = f.target();
+        let text = KIT_SOURCE.replace("media/", "sample-link/");
+        let project = oc_dsl::parse(&text).unwrap();
+        let stage = || {
+            let (destination, collection) = prepare_collection(&project, Some(&target), &target)?;
+            stage_text_in(
+                collection,
+                &destination,
+                &target,
+                &text,
+                test_expectation(&target)?,
+                &account,
+            )
+        };
+        let pending = ResourceLocks::sample_in(&account, &media).unwrap();
+        assert!(stage().is_err());
+        assert!(!target.exists());
+        drop(pending);
+        stage().unwrap().publish().unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), text);
+        assert!(!media.join("kick.wav").exists());
     }
 
     #[test]
@@ -1420,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_saves_reserve_only_direct_relative_parents_and_keep_missing_paths() {
+    fn plain_saves_reserve_direct_parents_and_keep_missing_paths() {
         let f = Fixture::new();
         let text = KIT_SOURCE.replace("media/", "media/sub/");
         let kit = oc_dsl::parse(&text).unwrap();

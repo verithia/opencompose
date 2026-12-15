@@ -26,6 +26,9 @@ fn has_active_take(inner: &AppStateInner) -> bool {
 /// Refuse a project replacement while a batch or a take holds the document.
 fn refuse_project_change(inner: &mut AppStateInner) -> Result<(), String> {
     inner.refuse_in_transaction()?;
+    if inner.history_move.is_some() {
+        return Err("Wait for the project history to finish moving.".into());
+    }
     if has_active_take(inner) {
         return Err("Stop recording before changing projects.".into());
     }
@@ -957,6 +960,13 @@ fn replace_project_unchecked_with_lease(
         Some(text) if text.authored.is_some() || text.parsed == project => text.source,
         _ => oc_dsl::serialize(&project),
     };
+    // Restoring a recovery copy supplies document text, not new evidence
+    // about the file on disk. Preserve the observed base for that path.
+    if let Some(lease) = &lease {
+        inner.project_file = lease.observed().cloned();
+    } else if inner.file_path != path || path.is_none() {
+        inner.project_file = None;
+    }
     inner.file_path = path;
     inner.dirty = false;
     // A replacement is a different document: an earlier Don't Save answer, and
@@ -977,7 +987,6 @@ fn replace_project_unchecked_with_lease(
     }
     // The new document becomes the locked one here; the outgoing lock drops
     // with the value it is replacing.
-    inner.project_file = lease.as_ref().and_then(ProjectLease::observed).cloned();
     inner.project_lock = lease.map(ProjectLease::into_lock).or(fallback_lock);
     install_document_with(inner, project, dsl_source, preload);
     inner.document_start = inner.revision;
@@ -1181,7 +1190,7 @@ fn snapshot_for_save_at(
     source: Option<SaveSource>,
 ) -> Result<SaveRequest, ProjectError> {
     let mut inner = state.lock_inner();
-    if inner.discard_pending {
+    if inner.discard_pending || inner.history_move.is_some() {
         return Err(ProjectError::save_changed());
     }
     if source.is_some_and(|source| {
@@ -1351,11 +1360,15 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
     if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
         return None;
     }
-    publish_locked(&mut inner, request)
+    let result = publish_locked(&mut inner, request);
+    drop(inner);
+    finish_relocation(request, state, || {});
+    result
 }
 
 fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
-    inner.revision == request.revision
+    inner.history_move.is_none()
+        && inner.revision == request.revision
         && inner.file_path == request.old_path
         && inner.save_epoch == request.save_epoch
         && inner.discard_epoch == request.discard_epoch
@@ -1437,8 +1450,27 @@ pub(crate) fn save_document(
 }
 
 pub(crate) fn save_captured(
+    request: SaveRequest,
+    state: &AppState,
+) -> Result<SavedFile, ProjectError> {
+    save_with_retirement(request, state, || {})
+}
+
+fn finish_relocation(request: &mut SaveRequest, state: &AppState, finish_move: impl FnOnce()) {
+    if let Some(pending) = request.pending.take() {
+        let report = pending.run();
+        // Until retirement finishes the old name must not be opened again.
+        finish_move();
+        state
+            .lock_inner()
+            .finish_history_move(report, request.file_sha.clone());
+    }
+}
+
+fn save_with_retirement(
     mut request: SaveRequest,
     state: &AppState,
+    finish_move: impl FnOnce(),
 ) -> Result<SavedFile, ProjectError> {
     let (published, save_epoch) = {
         // Prepare and sync the project and its media off-lock. Only the
@@ -1448,7 +1480,8 @@ pub(crate) fn save_captured(
             .map_err(ProjectError::other)?;
         let mut inner = state.lock_inner();
         // Even a distinct stale copy must respect a later Don't Save.
-        if inner.discard_epoch != request.discard_epoch
+        if inner.history_move.is_some()
+            || inner.discard_epoch != request.discard_epoch
             || request.written_revision.load(Ordering::Relaxed) > request.revision
         {
             return Err(ProjectError::save_changed());
@@ -1501,12 +1534,7 @@ pub(crate) fn save_captured(
             },
         )
     };
-    if let Some(pending) = request.pending.take() {
-        let report = pending.run();
-        state
-            .lock_inner()
-            .finish_history_move(report, request.file_sha.clone());
-    }
+    finish_relocation(&mut request, state, finish_move);
     let revision = request
         .revision
         .saturating_add(u64::from(request.relocated && published.is_some()));
@@ -1685,7 +1713,7 @@ pub(crate) fn move_project_at(
                 .pending_flush
                 .supersede(|| {
                     source.verify(&from).map_err(|e| e.to_string())?;
-                    std::fs::hard_link(&from, &to)
+                    crate::project_ownership::publish_new_name(&from, &to)
                         .map_err(|error| format!("Cannot move the project: {error}"))
                 })
                 .map_err(ProjectError::other)?;
@@ -1703,9 +1731,8 @@ pub(crate) fn move_project_at(
             pending
         };
         let report = pending.run();
-        state.lock_inner().finish_history_move(report, file_sha);
-        retire(&from, &source);
         move_backup();
+        state.lock_inner().finish_history_move(report, file_sha);
         return Ok((snapshot(&state.lock_inner()), false));
     }
     let mut request = {
@@ -1715,12 +1742,13 @@ pub(crate) fn move_project_at(
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);
-    let saved = save_captured(request, state)?;
+    let saved = save_with_retirement(request, state, || {
+        retire(&from, &source);
+        move_backup();
+    })?;
     if !saved.published {
         return Err(ProjectError::save_changed());
     }
-    retire(&from, &source);
-    move_backup();
     let inner = state.lock_inner();
     Ok((snapshot(&inner), saved.repointed))
 }

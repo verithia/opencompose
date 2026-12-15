@@ -106,7 +106,9 @@ move anything there.
 picker. If the document changes, retry the move. If another application edits
 or replaces the saved file, review the changes and reopen it before moving. The destination must be
 free. A hard link to the source still needs a separate destination lock.
-A move keeps a changed source file or backup in place. If a backup already
+A move within the folder reserves the new name without overwriting a file
+that appeared while the picker was open. A move across folders keeps a
+changed source file or backup in place. If a backup already
 exists at the destination, both backups stay where they are.
 
 A saved conversation has its own lock, `ai/sessions/locks/session-<id>.lock`.
@@ -114,7 +116,10 @@ See [Saved AI conversations](ai-sessions.md).
 
 A local sample import reserves its destination media directory until the
 document accepts the copy or the import withdraws it. Save As uses the same
-directory reservation when collecting media. A failed import checks the
+directory reservation when collecting media. Saving also checks references
+through absolute paths and directory aliases. If another import is still
+copying a referenced sample, wait for it to finish and retry the save.
+A failed import checks the
 file identity and bytes before removing its new copy. See
 [Local files](samples.md#samples-on-this-computer).
 

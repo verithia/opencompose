@@ -361,12 +361,12 @@ impl Catalogue {
             let Some(directory) = entry.path.parent() else {
                 continue;
             };
-            let visibility = directories.entry(directory).or_insert_with(|| {
-                ResourceLocks::read_sample_directory(directory).map(|guard| guard.is_some())
-            });
+            let visibility = directories
+                .entry(directory)
+                .or_insert_with(|| ResourceLocks::read_sample_directory(directory));
             match visibility {
                 Err(_) => continue,
-                Ok(true) if !entry.path.is_file() => continue,
+                Ok(Some(_)) if !entry.path.is_file() => continue,
                 Ok(_) => {}
             }
             let duration_seconds = if query.bounds_duration() {

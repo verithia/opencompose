@@ -5,15 +5,14 @@ use crate::private_fs::{LockMode, LockWait};
 use crate::process_lock::{LockError, ProcessLock};
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 // Reading references in a plain save must not incur the file-copy limit.
 const EXACT_REFERENCE_LIMIT: usize = 32;
+const MAX_PARENT_PROBES: usize = 8;
 
-// A collecting writer takes shared intent on each group it touches. A reader
-// with too many direct references takes the corresponding exclusive intents.
-// Grouping a short lexical prefix keeps nearby directories together. Never
-// inspect a referenced path just to calculate its reservation.
+// A collecting writer takes shared intent on each group it touches. Grouping
+// a short prefix keeps nearby directories together.
 fn intent_group(path: &Path) -> char {
     let prefix: PathBuf = path.components().take(6).collect();
     let key = crate::project_data::canonical_key(&prefix);
@@ -23,22 +22,54 @@ fn intent_group(path: &Path) -> char {
 #[derive(Debug, Default)]
 pub(super) struct References {
     parents: BTreeSet<PathBuf>,
-    groups: BTreeSet<char>,
+    broad: bool,
 }
 
 impl References {
-    pub(super) fn insert(&mut self, root: &Path, parent: PathBuf) {
-        if self.groups.is_empty() {
-            self.parents.insert(parent);
+    pub(super) fn insert(&mut self, root: &Path, parent: &Path) {
+        if !self.broad {
+            self.parents.insert(root.join(parent));
             if self.parents.len() > EXACT_REFERENCE_LIMIT {
-                for parent in std::mem::take(&mut self.parents) {
-                    self.groups.insert(intent_group(&root.join(parent)));
-                }
+                self.parents.clear();
+                self.broad = true;
             }
-        } else {
-            self.groups.insert(intent_group(&root.join(parent)));
         }
     }
+
+    fn exact_keys(&self) -> Option<BTreeSet<String>> {
+        if self.broad {
+            return None;
+        }
+        self.parents
+            .iter()
+            .map(|parent| {
+                let path = resolve_parent(parent)?;
+                Some(crate::project_data::canonical_key(&path))
+            })
+            .collect()
+    }
+}
+
+// Preserve missing media without opening it. Resolve directory aliases and
+// `..` with the filesystem before using the spelling of any missing children.
+fn resolve_parent(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors().take(MAX_PARENT_PROBES) {
+        match ancestor.canonicalize() {
+            Ok(resolved) => {
+                let suffix = path.strip_prefix(ancestor).ok()?;
+                if suffix.as_os_str().is_empty() {
+                    return Some(resolved);
+                }
+                return suffix
+                    .components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+                    .then(|| resolved.join(suffix));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -142,21 +173,16 @@ impl ResourceLocks {
     ) -> Result<Self, String> {
         // A collector can overlap a nested project at any intermediate
         // directory. An in-place save can also refer down into a collector.
-        let mut directories = BTreeSet::from([crate::project_data::path_key(destination)]);
+        let mut directories = BTreeSet::from([crate::project_data::canonical_key(destination)]);
         let mut intents = BTreeSet::new();
-        if let Some(references) = &collection.in_place {
-            // The destination is already canonical. Do not open, stat or
-            // resolve any declared media during a plain save.
-            intents.extend(references.groups.iter().copied());
-            for parent in &references.parents {
-                directories.insert(crate::project_data::canonical_key(
-                    &destination.join(parent),
-                ));
-            }
-        }
-        let intent_mode = if intents.is_empty() {
+        let intent_mode = if let Some(exact) = collection.references.exact_keys() {
+            directories.extend(exact);
             LockMode::Shared
         } else {
+            // Unknown aliases may lead to any writer's canonical directory.
+            // Take every bounded bucket without probing more dependencies.
+            intents.extend('0'..='9');
+            intents.extend('a'..='f');
             LockMode::Exclusive
         };
         if !collection.files.is_empty() {

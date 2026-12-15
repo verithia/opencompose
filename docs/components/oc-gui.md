@@ -67,3 +67,14 @@ its latest snapshot.
 ## API
 
 [`api/oc_gui_lib/`](../api/oc_gui_lib/index.html).
+
+## File publication and media reservations
+
+`project_ownership` owns the project lease and the no-overwrite operation
+shared by new files and same-folder moves. The relocation guard stays active
+through history relocation and cross-folder cleanup. Save and import use
+`project_resources::reservations` for media. A save checks up to 32 distinct
+parent paths and probes at most eight ancestors per path. A larger set or an
+unresolved alias uses a conservative shared reservation, so even an unrelated
+import can require a retry. Search holds a read reservation while inspecting
+a candidate. These reservations coordinate participating processes only.

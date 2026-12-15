@@ -22,6 +22,47 @@ fn saved_state(label: &str) -> (TempDir, crate::state::AppState) {
 }
 
 #[test]
+fn restoring_a_score_preserves_the_original_save_base() {
+    let (_dir, state) = saved_state("recover-external-change");
+    let saved = save_document(None, &state, None).unwrap();
+    let path = std::path::PathBuf::from(saved.path);
+    let restored = oc_dsl::parse(&SONG.replace("120", "135")).unwrap();
+    crate::commands::project::replace_project(
+        &mut state.lock_inner(),
+        restored,
+        Some(path.clone()),
+    )
+    .unwrap();
+    std::fs::write(&path, b"external edit").unwrap();
+    assert!(save_document(None, &state, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+}
+
+#[test]
+fn history_relocation_blocks_replacement_and_both_phases_of_save() {
+    let (dir, state) = saved_state("pending-history");
+    let saved = save_document(None, &state, None).unwrap();
+    let to = std::path::PathBuf::from(saved.path);
+    let from = dir.path().join("old.ocp");
+    let captured = snapshot_for_save(None, &state).unwrap();
+    state
+        .lock_inner()
+        .begin_history_move(crate::project_data::PendingRelocation {
+            from: from.clone(),
+            to: to.clone(),
+            how: crate::project_data::Relocation::Move,
+        });
+    let previous = oc_dsl::parse(SONG).unwrap();
+    assert!(
+        crate::commands::project::replace_project(&mut state.lock_inner(), previous, Some(from))
+            .is_err()
+    );
+    assert!(snapshot_for_save(None, &state).is_err());
+    assert!(save_captured(captured, &state).is_err());
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&to));
+}
+
+#[test]
 fn a_save_refuses_a_project_file_changed_outside_the_app() {
     let (_dir, state) = saved_state("save-external-change");
     let first = save_document(None, &state, None).unwrap();
