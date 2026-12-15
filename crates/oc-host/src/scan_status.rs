@@ -144,6 +144,25 @@ impl InventorySnapshot {
         })
     }
 
+    /// Retained metadata remains available for browsing. An earlier class
+    /// listing cannot authorize constructing a bundle the latest scan refused.
+    pub(crate) fn retained_bundle_outcome(&self, info: &PluginInfo) -> Option<BundleOutcome> {
+        if self.bundle_available(info) {
+            return None;
+        }
+        self.roots.iter().find_map(|root| {
+            let bundle = root
+                .bundles
+                .iter()
+                .find(|bundle| bundle.path == info.path && bundle.format == info.format)?;
+            Some(if root.stale {
+                BundleOutcome::NotInspected
+            } else {
+                bundle.outcome
+            })
+        })
+    }
+
     /// Recover provenance for a flat inventory without touching its paths.
     pub fn from_legacy(plugins: Vec<PluginInfo>, folders: &[crate::PluginFolder]) -> Self {
         use std::path::Path;
@@ -500,6 +519,10 @@ mod tests {
         );
         assert!(merged.plugins.iter().any(|p| p.name == "A1"));
         assert_eq!(merged.roots[0].bundles[0].outcome, BundleOutcome::Crashed);
+        assert_eq!(
+            merged.retained_bundle_outcome(&merged.plugins[0]),
+            Some(BundleOutcome::Crashed)
+        );
     }
 
     #[test]

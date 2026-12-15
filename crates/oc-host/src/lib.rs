@@ -675,7 +675,10 @@ pub fn find_effect_plugin(format: Option<PluginFormat>, selector: &str) -> Optio
     .into_iter()
     .filter_map(|format| resolve_inventory_selector(plugins, format, selector));
     let found = matching.next()?;
-    matching.next().is_none().then(|| found.clone())
+    if matching.next().is_some() {
+        return None;
+    }
+    check_plugin_load(selector, found.clone()).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -684,6 +687,12 @@ pub enum PluginResolveError {
         selector: String,
         format: PluginFormat,
         inaccessible_roots: Vec<String>,
+    },
+    Unavailable {
+        selector: String,
+        format: PluginFormat,
+        path: String,
+        outcome: BundleOutcome,
     },
     Ambiguous {
         selector: String,
@@ -710,6 +719,17 @@ impl std::fmt::Display for PluginResolveError {
                 }
                 Ok(())
             }
+            Self::Unavailable {
+                selector,
+                format,
+                path,
+                outcome,
+            } => {
+                write!(
+                    out,
+                    "{format:?} plugin '{selector}' is unavailable at {path} ({outcome:?}); rescan plugins to update coverage"
+                )
+            }
             Self::Ambiguous {
                 selector,
                 format,
@@ -725,6 +745,20 @@ impl std::fmt::Display for PluginResolveError {
     }
 }
 impl std::error::Error for PluginResolveError {}
+
+fn check_plugin_load(selector: &str, plugin: PluginInfo) -> Result<PluginInfo, PluginResolveError> {
+    if let Some(snapshot) = published_scan_snapshot()
+        && let Some(outcome) = snapshot.retained_bundle_outcome(&plugin)
+    {
+        return Err(PluginResolveError::Unavailable {
+            selector: selector.into(),
+            format: plugin.format,
+            path: plugin.path,
+            outcome,
+        });
+    }
+    Ok(plugin)
+}
 
 /// Resolve a selector without choosing between matching native classes.
 pub fn resolve_plugin_selector(
@@ -765,7 +799,7 @@ pub fn resolve_plugin_selector(
     if let Some(plugins) = published_plugins()
         && let Some(plugin) = resolve(plugins)?
     {
-        return Ok(plugin);
+        return check_plugin_load(selector, plugin);
     }
     if discover_external_plugins() {
         if query.is_explicit_path() {
@@ -775,10 +809,10 @@ pub fn resolve_plugin_selector(
         // alias or an unqualified class. When no inventory is published the
         // first lookup builds it; explicit paths still inspect only one bundle.
         if let Some(plugin) = resolve(cached_plugins())? {
-            return Ok(plugin);
+            return check_plugin_load(selector, plugin);
         }
         if let Some(plugin) = scanner::resolve_plugin_isolated(&query, format) {
-            return Ok(plugin);
+            return check_plugin_load(selector, plugin);
         }
     }
     Err(unavailable())
@@ -802,7 +836,7 @@ pub fn find_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginI
     if let Some(fixture) = test_fixture_plugin_info(plugin_id, format) {
         return Some(fixture);
     }
-    RESOLVED_PLUGIN_CACHE
+    let plugin = RESOLVED_PLUGIN_CACHE
         .get_or_init(Default::default)
         .resolve(plugin_id, format, || {
             if format == PluginFormat::Vst3 {
@@ -810,7 +844,8 @@ pub fn find_plugin_info(plugin_id: &str, format: PluginFormat) -> Option<PluginI
             } else {
                 resolve_plugin_info(plugin_id, format)
             }
-        })
+        })?;
+    check_plugin_load(plugin_id, plugin).ok()
 }
 
 #[cfg(any(test, feature = "test-support"))]
