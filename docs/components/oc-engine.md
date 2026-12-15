@@ -71,6 +71,23 @@ Key and control dependencies follow the graph's track order. Direct static
 clip seeks validate earlier media, share transformed blocks within a pass and
 prove the full track's pan law before mixing an ambiguous mono passage.
 
+## Detector timing and compensation
+
+A parameter change may split a device block. Each slice borrows the matching
+audio, key and control span and advances its transport by the same offset.
+The automation reader reuses the envelope cursor and checks the active span
+before skipping work. A repeated value alone cannot skip a moving smoother
+or touch hand-back. A live key keeps the hosted effect awake even when its
+main input is silent.
+
+The graph and desktop audio lanes share `StereoDelayCompensator`. Its delay
+is in stereo frames. Pass interleaved data to `mix_into` and an equal-sized
+destination. Call `mix_silence_into` to drain a tail when the source ends.
+A stable latency plan retains the delay history. Rewind clears it. In the
+serial bus pass, a route can sum directly into a complete destination.
+Capturing the delayed signal separately still needs scratch. A missing or
+short destination must advance the same number of frames.
+
 ## Direct clip windows
 
 A direct range render is eligible only when source clips can be summed
