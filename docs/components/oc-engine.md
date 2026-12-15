@@ -50,6 +50,13 @@ grouping. Range renders with a bounded execution path use their actual window
 or prefix. One-shot stem export moves source PCM into the mixer and retains
 only the mix and requested taps.
 
+The fallback SoundFont renderer keeps its source buffers. If the sources and
+returned mix fit but whole-song graph scratch would exceed the limit, it runs
+the same prepared graph in blocks of up to 8,192 frames. The absolute project
+clock advances with each block, delay state carries across blocks and offline
+effects process silence. Bus routing scratch is charged once per destination
+that receives another bus, including when multiple sends converge there.
+
 For a full mix with compatible source devices and mixer routing, an oversized
 source pass renders batches to temporary PCM. When source preparation fits
 and the whole-span mixer exceeds its budget, the renderer moves the prepared

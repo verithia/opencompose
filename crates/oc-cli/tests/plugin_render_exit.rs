@@ -240,6 +240,16 @@ fn consecutive_native_vst3_instruments_keep_their_own_rendered_audio() {
     assert_eq!(late.len(), result.samples.len());
     assert!(early.iter().any(|sample| *sample != 0.0));
     assert!(late.iter().any(|sample| *sample != 0.0));
+    let peak = |stem: &[f32]| {
+        stem.iter()
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max)
+    };
+    let ratio = peak(late) / peak(early);
+    assert!(
+        (ratio - 3.0).abs() < 0.001,
+        "expected distinct gains of 0.25 and 0.75, got peak ratio {ratio}"
+    );
     for ((&mix, &a), &b) in result.samples.iter().zip(early).zip(late) {
         assert!((mix - a - b).abs() < 1e-6, "mix={mix}, stems={a}, {b}");
     }

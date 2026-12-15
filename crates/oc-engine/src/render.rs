@@ -734,7 +734,20 @@ fn render_to_buffer_per_track_raw(
         .ok_or("master PDC render length overflow")?;
     let mut memory = crate::render_memory::PcmBudget::default();
     memory.stereo(render_frames, project.tracks.len())?;
-    graph.admit_offline_pcm(&mut memory, render_frames, None)?;
+    // The fallback bank needs whole source buffers. Keep the graph working
+    // set bounded independently when those fit but full bus returns do not.
+    // mix_with_transport returns its own master and retains graph scratch.
+    memory.stereo(render_frames, 1)?;
+    let mut whole_span = memory;
+    let blocked = graph
+        .admit_offline_pcm(&mut whole_span, render_frames, None)
+        .is_err();
+    if blocked {
+        let block = render_frames.min(crate::render_memory::BLOCK_FRAMES);
+        memory.stereo(block, project.tracks.len())?;
+        graph.admit_offline_pcm(&mut memory, block, None)?;
+        graph.prepare(block).map_err(|error| error.to_string())?;
+    }
     let master_shift = master_latency * 2;
     let render_samples = render_frames * 2;
     let mut track_buffers = Vec::with_capacity(project.tracks.len());
@@ -808,13 +821,20 @@ fn render_to_buffer_per_track_raw(
         buffer.resize(render_samples, 0.0);
         track_buffers.push(buffer);
     }
-    // The legacy path renders instruments itself, but plugin effects in the
-    // graph still need the mapped clock when the project has one.
-    let transport = (!project.properties.tempo_map.is_empty()
-        || !project.properties.time_sig_map.is_empty())
-    .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
     crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
-    let mut mixed = graph.mix_with_transport(&mut track_buffers, transport);
+    let mix_result = if blocked {
+        mix_offline_blocks(
+            &mut graph,
+            &track_buffers,
+            render_samples,
+            &crate::render_cache::project_transport(project, 0, sample_rate),
+        )
+    } else {
+        let transport = (!project.properties.tempo_map.is_empty()
+            || !project.properties.time_sig_map.is_empty())
+        .then(|| crate::render_cache::project_transport(project, 0, sample_rate));
+        Ok(graph.mix_with_transport(&mut track_buffers, transport))
+    };
     // This legacy source path still owns its native graph inserts. Stop their
     // processing on the same worker and verify the shared failure authority
     // before any buffer can reach normalisation or file publication.
@@ -826,9 +846,42 @@ fn render_to_buffer_per_track_raw(
     }
     graph.master_chain.end_processing();
     crate::processing_failure::graph(&graph, None).map_err(|error| error.to_string())?;
+    let mut mixed = mix_result?;
     mixed.copy_within(master_shift.., 0);
     mixed.truncate(total_frames * 2);
     Ok(mixed)
+}
+
+fn mix_offline_blocks(
+    graph: &mut AudioGraph,
+    sources: &[Vec<f32>],
+    samples: usize,
+    transport: &oc_audio::PluginTransport,
+) -> Result<Vec<f32>, String> {
+    let block = crate::render_memory::BLOCK_FRAMES * 2;
+    let mut tracks: Vec<_> = sources
+        .iter()
+        .map(|_| Vec::with_capacity(block.min(samples)))
+        .collect();
+    let mut output = vec![0.0; samples];
+    let aux = HashMap::new();
+    graph.detect_track_widths(sources);
+    for (index, chunk) in output.chunks_mut(block).enumerate() {
+        let start = index * block;
+        for (input, source) in tracks.iter_mut().zip(sources) {
+            input.clear();
+            input.extend_from_slice(&source[start..start + chunk.len()]);
+        }
+        graph
+            .process_offline_block(crate::graph::PreparedGraphBlock {
+                tracks: &mut tracks,
+                transport: Some(&transport.at_sample((start / 2) as u64)),
+                aux: &aux,
+                output: chunk,
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(output)
 }
 
 /// Render a plugin-aware WAV with an explicit project resource root.

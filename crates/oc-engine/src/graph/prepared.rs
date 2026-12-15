@@ -473,10 +473,17 @@ impl AudioGraph {
         let has_buses = !self.bus_chains.is_empty();
         budget.stereo(frames, 1 + 2 * usize::from(has_buses))?;
         budget.stereo(frames, self.bus_chains.len())?;
-        // Prepared graphs keep their bus-only plan even without a full graph
-        // schedule. Its routing scratch can hold one span per bus.
+        // BusPlan allocates one routing span per distinct destination of
+        // another bus. Track sends are already in the bus buffer here. The
+        // optional combined source/track plan has its own admission check.
         if self.bus_chains.len() > 1 {
-            budget.stereo(frames, self.bus_chains.len())?;
+            let targets: HashSet<_> = self
+                .bus_chains
+                .values()
+                .flat_map(|bus| bus.routes.iter())
+                .filter(|name| self.bus_chains.contains_key(*name))
+                .collect();
+            budget.stereo(frames, targets.len())?;
         }
         budget.stereo(
             frames,
@@ -646,7 +653,7 @@ impl AudioGraph {
         &mut self,
         block: PreparedGraphBlock<'_>,
     ) -> Result<(), PreparationError> {
-        self.process_prepared_on(block, None)
+        self.process_prepared_on(block, None, true)
     }
 
     /// Process like [`Self::process_prepared`], running independent track and
@@ -656,13 +663,23 @@ impl AudioGraph {
         block: PreparedGraphBlock<'_>,
         workers: &mut crate::block_workers::BlockWorkers,
     ) -> Result<(), PreparationError> {
-        self.process_prepared_on(block, Some(workers))
+        self.process_prepared_on(block, Some(workers), true)
+    }
+
+    /// Keep offline tail and detector processing active even during silence.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn process_offline_block(
+        &mut self,
+        block: PreparedGraphBlock<'_>,
+    ) -> Result<(), PreparationError> {
+        self.process_prepared_on(block, None, false)
     }
 
     fn process_prepared_on(
         &mut self,
         block: PreparedGraphBlock<'_>,
         mut workers: Option<&mut crate::block_workers::BlockWorkers>,
+        streaming: bool,
     ) -> Result<(), PreparationError> {
         let PreparedGraphBlock {
             tracks,
@@ -699,7 +716,7 @@ impl AudioGraph {
             macros.latch();
         }
         let mut prepared = self.prepared.take().unwrap();
-        self.set_streaming_idle_gate(true);
+        self.set_streaming_idle_gate(streaming);
         match workers.as_deref_mut() {
             Some(workers) if workers.parallelism() > 1 => {
                 self.process_track_effects_parallel(tracks, transport, &mut prepared, workers);

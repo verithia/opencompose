@@ -9,7 +9,7 @@ use oc_dsl::ast::{Effect, EffectType};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-const BLOCK_FRAMES: usize = 8192;
+use crate::render_memory::BLOCK_FRAMES;
 const SPOOL_WRITE_FRAMES: usize = 1 << 17;
 const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 

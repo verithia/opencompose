@@ -341,3 +341,56 @@ fn offline_pcm_budget_counts_selected_physical_stem_taps() {
     capture.selection.tracks = false;
     admit(&capture).unwrap();
 }
+
+#[test]
+fn bus_scratch_counts_shared_destinations_once_and_skips_master_returns() {
+    use crate::graph::{BusNode, EffectChain};
+    use crate::render_memory::PcmBudget;
+    let mut graph =
+        super::AudioGraph::try_from_project_with_source_latencies(&builtin_project(220), 8000, &[])
+            .unwrap();
+    for name in ["a", "b", "sum"] {
+        graph.bus_chains.insert(
+            name.into(),
+            BusNode {
+                chain: EffectChain::new(),
+                buffer: vec![],
+                routes: vec![],
+                gain: 1.0,
+                audible: true,
+            },
+        );
+    }
+    let admit = |graph: &super::AudioGraph, spans: usize| {
+        graph.admit_offline_pcm(&mut PcmBudget::with_limit(spans * 8), 1, None)
+    };
+    // Three bus buffers plus master, route source and routed audio.
+    admit(&graph, 6).unwrap();
+    for name in ["a", "b"] {
+        graph
+            .bus_chains
+            .get_mut(name)
+            .unwrap()
+            .routes
+            .push("sum".into());
+        assert!(admit(&graph, 6).is_err());
+        admit(&graph, 7).unwrap();
+    }
+}
+
+#[test]
+fn offline_prepared_blocks_match_the_whole_graph_across_a_short_final_block() {
+    let project = builtin_project(220);
+    let graph =
+        || super::AudioGraph::try_from_project_with_source_latencies(&project, 8000, &[]).unwrap();
+    let size = crate::render_memory::BLOCK_FRAMES;
+    let frames = size * 2 + 17;
+    let transport = crate::render_cache::project_transport(&project, 0, 8000);
+    let sources = vec![(0..frames * 2).map(|i| (i % 19) as f32 / 32.0).collect()];
+    let expected = graph().mix_with_transport(&mut sources.clone(), Some(transport.clone()));
+    let mut prepared = graph();
+    prepared.prepare(size).unwrap();
+    let actual =
+        super::mix_offline_blocks(&mut prepared, &sources, frames * 2, &transport).unwrap();
+    assert_eq!(expected, actual);
+}
