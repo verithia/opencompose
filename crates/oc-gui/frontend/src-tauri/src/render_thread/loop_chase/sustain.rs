@@ -2,6 +2,52 @@
 //! loses pedal-held voices. Reuse the same release and reset rules as loops.
 
 use super::*;
+use oc_dsl::midi::{WIRE_CHANNEL_MAX, WIRE_CHANNEL_MIN};
+use std::ops::RangeInclusive;
+
+const MASTERS: [u8; 2] = [WIRE_CHANNEL_MIN, WIRE_CHANNEL_MAX];
+
+#[derive(Default)]
+struct MpeMembers([Option<RangeInclusive<u8>>; 2]);
+
+impl MpeMembers {
+    fn apply_control(&self, state: &mut ChaseState, channel: u8, controller: u8, value: u8) {
+        let masters = || {
+            MASTERS
+                .into_iter()
+                .zip(&self.0)
+                .filter_map(|(master, members)| Some((master, members.as_ref()?)))
+        };
+        let members =
+            masters().find_map(|(master, members)| (master == channel).then_some(members));
+        let mut push = |channel| {
+            state.push(
+                0,
+                &MidiMessage::ControlChange {
+                    channel,
+                    controller,
+                    value,
+                },
+            );
+        };
+        if let Some(members) = members {
+            for member in members.clone() {
+                push(member);
+            }
+        }
+        if members.is_none() || matches!(controller, 120 | 123) {
+            push(channel);
+        }
+        // An explicitly addressed master note can occupy any member. Keep
+        // its history when any possible member is still holding the pedal.
+        for (master, members) in masters() {
+            let held = members.clone().any(|member| state.pedal_down(member));
+            if state.pedal_down(master) != held {
+                state.set_pedal(master, held);
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Intervals(Vec<(u64, u64)>);
@@ -10,6 +56,7 @@ impl Intervals {
     fn from_events<'a>(
         events: impl Iterator<Item = (u64, std::borrow::Cow<'a, MidiMessage>)> + Clone,
         clears_pedal: bool,
+        mpe: &MpeMembers,
     ) -> Self {
         use MidiMessage::*;
         if !events.clone().any(|(_, event)| {
@@ -31,11 +78,14 @@ impl Intervals {
             match *event {
                 NoteOn { .. }
                 | NoteOff { .. }
-                | NativeVoice(NativeVoiceEvent::On { .. } | NativeVoiceEvent::Off { .. })
-                | ControlChange {
-                    controller: 64 | 120 | 121 | 123,
-                    ..
-                } => state.push(0, &event),
+                | NativeVoice(NativeVoiceEvent::On { .. } | NativeVoiceEvent::Off { .. }) => {
+                    state.push(0, &event);
+                }
+                ControlChange {
+                    channel,
+                    controller: controller @ (64 | 120 | 121 | 123),
+                    value,
+                } => mpe.apply_control(&mut state, channel, controller, value),
                 _ => continue,
             }
             let held = state
@@ -77,7 +127,9 @@ impl SustainHistory {
 
 impl RenderState {
     pub(in crate::render_thread) fn sustain_for_lane(&self, lane: usize) -> SustainHistory {
-        let clears = self.renderers[lane].all_sound_off_clears_sustain();
+        let source = &self.renderers[lane];
+        let clears = source.all_sound_off_clears_sustain();
+        let mpe = MpeMembers(MASTERS.map(|master| source.mpe_member_channels(master)));
         let score = self.events_by_track[lane].iter().map(|&index| {
             let event = &self.events[index];
             (event.time_samples, std::borrow::Cow::Borrowed(&event.event))
@@ -89,8 +141,8 @@ impl RenderState {
             )
         });
         SustainHistory {
-            score: Intervals::from_events(score, clears),
-            performance: Intervals::from_events(performance, clears),
+            score: Intervals::from_events(score, clears, &mpe),
+            performance: Intervals::from_events(performance, clears, &MpeMembers::default()),
         }
     }
 }
@@ -133,6 +185,7 @@ mod tests {
                     .enumerate()
                     .map(|(i, e)| (i as u64, std::borrow::Cow::Borrowed(e))),
                 clears,
+                &MpeMembers::default(),
             )
         };
         let ordinary = index(false);

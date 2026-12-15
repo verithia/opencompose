@@ -1042,8 +1042,10 @@ already filled the ring.
    A voice held by an engaged sustain pedal at the destination needs exact
    history. The worker indexes these intervals per lane when the schedule
    changes. Score and performance events use the loop recovery rules for
-   keys, pedal releases and device-specific resets. A later pedal, a lifted
-   pedal or a pedal on an empty channel leaves the ordinary budget in force.
+   keys, pedal releases and device-specific resets. For a native MPE score,
+   master pedal messages follow the instrument's member channels. A later
+   pedal, a lifted pedal or a pedal on an empty channel leaves the ordinary
+   budget in force.
    A playing seek replays the source lanes and inserts of each track that
    holds a voice under sustain. In an independent graph, the other track and
    source jobs keep their slots, publish silence and leave their DSP state

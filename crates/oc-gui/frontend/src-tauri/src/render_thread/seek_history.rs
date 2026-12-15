@@ -375,6 +375,37 @@ mod tests {
     }
 
     #[test]
+    fn exact_seek_preserves_voices_held_by_an_mpe_master_pedal() {
+        let project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+  mpe: {lower: 2-3, bend_range: 48}
+@preset main | source: builtin, plugin: "builtin.open_synth"
+@track exact | preset: main, instrument: synth/lead, channel: 1
+  @phrase lead [1:1 - 3:1]
+    @0 pedal down
+    @0 C4 q
+    @0.25 E4 q
+    @4 pedal up"#,
+        )
+        .unwrap();
+        let expected = uninterrupted(&project);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.001));
+
+        let mut state = RenderState::new(RATE);
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.start_playing();
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.seek_to(TARGET).unwrap();
+        assert!(!state.preroll_expired());
+        finish_seek(&mut state);
+        assert_eq!(state.render_chunk(HEAD), expected);
+
+        state.seek_to(17_000).unwrap();
+        assert!(state.preroll_expired());
+    }
+
+    #[test]
     fn an_ordinary_seek_reconstructs_lanes_suspended_by_an_interrupted_exact_seek() {
         let project = oc_dsl::authored::parse(
             r#"@project
