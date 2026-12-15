@@ -21,10 +21,123 @@ fn saved_state(label: &str) -> (TempDir, crate::state::AppState) {
     (dir, state)
 }
 
-/// A save that changes nothing on disk must not touch the audio graph.
-///
-/// The observable is the audio state, not a mock: a preload would spawn a
-/// render thread and clear the dirty flag, and `mark_dirty` would set it.
+#[test]
+fn restoring_a_score_preserves_the_original_save_base() {
+    let (_dir, state) = saved_state("recover-external-change");
+    let saved = save_document(None, &state, None).unwrap();
+    let path = std::path::PathBuf::from(saved.path);
+    let restored = oc_dsl::parse(&SONG.replace("120", "135")).unwrap();
+    crate::commands::project::replace_project(
+        &mut state.lock_inner(),
+        restored,
+        Some(path.clone()),
+    )
+    .unwrap();
+    std::fs::write(&path, b"external edit").unwrap();
+    assert!(save_document(None, &state, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"external edit");
+}
+
+#[test]
+fn history_relocation_blocks_replacement_and_both_phases_of_save() {
+    let (dir, state) = saved_state("pending-history");
+    let saved = save_document(None, &state, None).unwrap();
+    let to = std::path::PathBuf::from(saved.path);
+    let from = dir.path().join("old.ocp");
+    let captured = snapshot_for_save(None, &state).unwrap();
+    state
+        .lock_inner()
+        .begin_history_move(crate::project_data::PendingRelocation {
+            from: from.clone(),
+            to: to.clone(),
+            how: crate::project_data::Relocation::Move,
+        });
+    let previous = oc_dsl::parse(SONG).unwrap();
+    assert!(
+        crate::commands::project::replace_project(&mut state.lock_inner(), previous, Some(from))
+            .is_err()
+    );
+    assert!(snapshot_for_save(None, &state).is_err());
+    assert!(save_captured(captured, &state).is_err());
+    let before = std::fs::read(&to).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        inner.project.name = Some("Unsaved".into());
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        assert!(crate::project_persist::flush(&mut inner).is_err());
+    }
+    assert!(crate::project_persist::flush_state(&state).is_err());
+    assert_eq!(std::fs::read(&to).unwrap(), before);
+    assert!(state.lock_inner().dirty);
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&to));
+}
+
+#[test]
+fn a_save_refuses_a_project_file_changed_outside_the_app() {
+    let (_dir, state) = saved_state("save-external-change");
+    let first = save_document(None, &state, None).unwrap();
+    let path = Path::new(&first.path);
+    assert!(
+        state.lock_inner().project_file.is_some(),
+        "a published save records the on-disk base"
+    );
+    std::fs::write(path, "@project \"External writer\"\n  tempo: 90\n").unwrap();
+
+    {
+        let mut inner = state.lock_inner();
+        inner.project.name = Some("Local edit".into());
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+    }
+    let error = save_document(None, &state, None)
+        .err()
+        .expect("the stale save must fail");
+    assert!(
+        error.message().contains("project file"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "@project \"External writer\"\n  tempo: 90\n"
+    );
+}
+
+#[test]
+fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
+    let (_dir, state) = saved_state("save-after-agent");
+    let initial = save_document(None, &state, None).unwrap();
+    let first = state.lock_inner().project_file.clone().unwrap();
+
+    let revision = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 130.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        inner.bump_revision();
+        inner.revision
+    };
+    crate::project_persist::flush_receipt(&state, &serde_json::json!({"revision": revision}))
+        .unwrap()
+        .unwrap();
+    assert_ne!(state.lock_inner().project_file.as_ref(), Some(&first));
+
+    {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 140.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        inner.bump_revision();
+    }
+    assert!(save_document(None, &state, None).unwrap().published);
+    assert!(
+        std::fs::read_to_string(initial.path)
+            .unwrap()
+            .contains("140")
+    );
+}
+
+/// A save that changes nothing on disk leaves the audio graph running.
 #[test]
 fn a_plain_save_leaves_playback_alone() {
     let (dir, state) = saved_state("save-in-place");
@@ -147,6 +260,110 @@ fn save_as_checks_the_callers_revision_before_writing() {
     };
     assert_eq!(serde_json::to_value(error).unwrap()["kind"], "save_changed");
     assert!(!target.exists());
+}
+
+#[test]
+fn move_refuses_a_swapped_document_even_when_the_revision_is_reused() {
+    let (dir, state) = saved_state("move-wrong-document");
+    let saved = save_document(None, &state, None).unwrap();
+    let previous = crate::commands::shared::DocumentBase::capture(&state.lock_inner());
+    state.lock_inner().content_epoch += 1;
+    let to = dir.path().join("new.ocp");
+    assert!(matches!(
+        crate::commands::project::move_project_at(&state, to.clone(), previous),
+        Err(crate::commands::ProjectError::SaveChanged { .. })
+    ));
+    assert!(Path::new(&saved.path).is_file());
+    assert!(!to.exists());
+}
+
+#[test]
+fn moves_never_adopt_an_external_edit_as_the_next_save_base() {
+    for across_folders in [false, true] {
+        for replace in [false, true] {
+            let (dir, state) = saved_state("move-external-edit");
+            let saved = save_document(None, &state, None).unwrap();
+            let from = Path::new(&saved.path);
+            let to = if across_folders {
+                let next = dir.path().join("next");
+                std::fs::create_dir(&next).unwrap();
+                next.join("new.ocp")
+            } else {
+                dir.path().join("new.ocp")
+            };
+            if replace {
+                let replacement = dir.path().join("external.ocp");
+                std::fs::copy(from, &replacement).unwrap();
+                std::fs::rename(&replacement, from).unwrap();
+            } else {
+                std::fs::write(from, b"updated externally").unwrap();
+            }
+            let expected = std::fs::read(from).unwrap();
+            assert!(matches!(
+                crate::commands::move_project_inner(&state, to.clone()),
+                Err(crate::commands::ProjectError::SaveChanged { .. })
+            ));
+            assert_eq!(state.lock_inner().file_path.as_deref(), Some(from));
+            assert_eq!(std::fs::read(from).unwrap(), expected);
+            assert!(!to.exists());
+        }
+    }
+}
+
+#[test]
+fn withdrawal_requires_a_known_file_identity() {
+    use crate::project_ownership::{FileFingerprint, withdraw_owned_file};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("unidentified.ocp");
+    std::fs::write(&file, b"same bytes").unwrap();
+    let expected = FileFingerprint::of_bytes(None, b"same bytes");
+    assert!(withdraw_owned_file(&file, &expected).is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"same bytes");
+}
+
+#[test]
+fn moving_across_folders_keeps_an_unrelated_destination_backup() {
+    let (dir, state) = saved_state("move-foreign-backup");
+    let saved = save_document(None, &state, None).unwrap();
+    let old = crate::project_persist::backup_path(Path::new(&saved.path));
+    std::fs::write(&old, b"source backup").unwrap();
+    let dest = dir.path().join("next");
+    std::fs::create_dir(&dest).unwrap();
+    let target = dest.join("new.ocp");
+    let claimed = crate::project_persist::backup_path(&target);
+    std::fs::write(&claimed, b"unrelated").unwrap();
+    crate::commands::move_project_inner(&state, target.clone()).unwrap();
+    assert_eq!(std::fs::read(&claimed).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(&old).unwrap(), b"source backup");
+    assert!(target.exists());
+}
+
+#[test]
+fn save_as_locks_a_hard_link_by_its_destination_name() {
+    use crate::private_fs::{LockMode, LockWait, lock};
+    let (dir, state) = saved_state("save-as-alias");
+    let saved = save_document(None, &state, None).unwrap();
+    let alias = dir.path().join("alias.ocp");
+    std::fs::hard_link(&saved.path, &alias).unwrap();
+    let key = crate::project_data::project_lock_path(&alias);
+    crate::private_fs::ensure_dir(key.parent().unwrap()).unwrap();
+    let other = lock(&key, LockMode::Exclusive, LockWait::NoWait).unwrap();
+    let save = || save_document(Some(alias.display().to_string()), &state, None);
+    assert!(save().is_err());
+    assert_eq!(
+        state.lock_inner().file_path.as_deref(),
+        Some(Path::new(&saved.path))
+    );
+    drop(other);
+    assert!(save().unwrap().published);
+    assert_eq!(
+        lock(&key, LockMode::Exclusive, LockWait::NoWait)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(state);
+    lock(&key, LockMode::Exclusive, LockWait::NoWait).unwrap();
 }
 
 #[test]

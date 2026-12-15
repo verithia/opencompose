@@ -919,7 +919,10 @@ fn pull_local(project_root: Option<&Path>, roots: &[PathBuf], path: &str) -> Res
         Ok(copy) => copy,
         Err(error) => return refusal(error),
     };
-    let copied = copy.path.clone();
+    let copied = match copy.accept() {
+        Ok(accepted) => accepted.path().to_owned(),
+        Err(error) => return refusal(error),
+    };
     copy.keep();
     let media_path = copied
         .strip_prefix(root)
@@ -1466,6 +1469,24 @@ mod tests {
         let value = with_local(json!({"count": 0, "items": []}), &request, &catalogue);
         assert_eq!(value["items"].as_array().unwrap().len(), AGENT_LOCAL_LIMIT);
         assert_eq!(value["local"]["truncated"], true);
+    }
+
+    #[test]
+    fn sample_access_pull_refuses_a_missing_project_without_recreating_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = folder.path().join("sample.wav");
+        local_wav(&source);
+        let project = folder.path().join("absent");
+        let roots = [folder.path().to_path_buf()];
+        let result = pull_local(Some(&project), &roots, source.to_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "refused");
+        assert_eq!(result["code"], "project_media_unavailable");
+        assert!(!result.to_string().contains("absent"));
+        assert!(!project.exists());
+        std::fs::create_dir(&project).unwrap();
+        let retry = pull_local(Some(&project), &roots, source.to_str().unwrap()).unwrap();
+        assert_eq!(retry["status"], "ok");
+        assert!(project.join("media/local-samples/sample.wav").is_file());
     }
 
     #[test]

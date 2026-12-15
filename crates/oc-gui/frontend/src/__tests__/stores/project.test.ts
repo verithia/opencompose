@@ -279,15 +279,19 @@ describe("saveFile", () => {
   });
 
   it("keeps a later move when the save reply arrives after it", async () => {
-    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/old.ocp", dirty: true });
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), document_start: 19, content_epoch: 7, save_epoch: 2, file_path: "/old.ocp", dirty: true });
     await store.initProject();
     let finish!: () => void;
     invokeMock.mockImplementationOnce(() => new Promise(resolve => {
       finish = () => resolve(makeSavedFile("/copy.ocp"));
     }));
     const saving = store.saveFile("/copy.ocp");
-    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), file_path: "/moved.ocp" });
+    invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), document_start: 19, content_epoch: 7, save_epoch: 3, file_path: "/moved.ocp" });
     expect(await store.moveProject("/moved.ocp")).toBe(true);
+    expect(getLastCallArgs("move_project")).toMatchObject({
+      to: "/moved.ocp",
+      base: { document_start: 19, content_epoch: 7, save_epoch: 2 },
+    });
     finish();
     expect(await saving).toBe(false);
     expect(store.filePath()).toBe("/moved.ocp");

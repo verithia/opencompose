@@ -96,7 +96,8 @@ export async function newProjectDialog(kind: ProjectReader = "clip") {
 /** File > Move Project: another file for the project, history included. */
 export async function moveProjectDialog() {
   const current = store.filePath();
-  if (!current) return;
+  const base = store.moveBase();
+  if (!current || !base) return;
   try {
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
@@ -104,7 +105,7 @@ export async function moveProjectDialog() {
       defaultPath: current,
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
-    if (picked) await store.moveProject(projectPath(picked));
+    if (picked) await store.moveProject(projectPath(picked), base);
   } catch (error) {
     store.setError(String(error));
   }

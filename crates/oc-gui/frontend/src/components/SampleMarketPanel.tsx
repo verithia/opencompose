@@ -60,20 +60,6 @@ const DURATION_BOUNDS: Record<DurationFilter, { min?: number; max?: number }> = 
   long: { min: 10 },
 };
 
-/** Refusal codes the panel can name without reading the backend sentence. */
-const COMMAND_ERROR_KEYS: Record<string, I18nKey> = {
-  licence_notice: "sample.error.licenceNotice",
-  key_required: "sample.error.keyRequired",
-  invalid_cursor: "sample.error.invalidCursor",
-  checksum_mismatch: "sample.error.checksumMismatch",
-  size_mismatch: "sample.error.sizeMismatch",
-  project_unsaved: "sample.error.projectUnsaved",
-  not_found: "sample.error.notFound",
-  outside_folders: "sample.error.outsideFolders",
-  not_audio: "sample.error.notAudio",
-  too_large: "sample.error.tooLarge",
-};
-
 interface MarketNotice {
   text: string;
   detail: string | null;
@@ -858,6 +844,6 @@ function pageNotice(page: SampleMarketPage): MarketNotice | null {
 
 function commandErrorText(error: unknown): string {
   const refusal = api.sampleMarketError(error);
-  const key = refusal.code ? COMMAND_ERROR_KEYS[refusal.code] : undefined;
+  const key = api.sampleErrorKey(refusal.code);
   return key ? i18n.t(key) : refusal.message;
 }

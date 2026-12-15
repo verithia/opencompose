@@ -22,6 +22,7 @@ mod directory_reader;
 pub use diagnostics::profile_log_dir;
 mod edit_history;
 mod editor_helper;
+mod file_rename;
 mod first_block;
 #[cfg(test)]
 mod first_block_tests;
@@ -52,6 +53,7 @@ mod probe_project;
 mod process_lock;
 mod project_data;
 mod project_extent;
+mod project_ownership;
 mod project_persist;
 mod project_resources;
 mod quit_intent;

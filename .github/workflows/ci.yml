@@ -292,11 +292,11 @@ jobs:
           derived_cache::tests::cooperating_processes
           derived_cache::tests::a_clear_from_another_process
 
-      - name: Separator runtime, process containment and preset paths
+      - name: Separator runtime, process containment, preset paths and file publication
         run: >-
           cargo test -p oc-gui --lib --locked --
           separator_process::windows::tests windows_separator_path separator_runtime download_retry
-          commands::tests::patch::library_patch_reuses
+          commands::tests::patch::library_patch_reuses project_ownership::publication::tests
 
       - name: Clip scratch on a low-space NTFS volume
         shell: powershell

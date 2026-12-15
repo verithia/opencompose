@@ -3084,6 +3084,7 @@ fn open_clip(
         path,
         create,
         expected,
+        None,
         app.clone(),
     ))?)
 }
@@ -3416,8 +3417,13 @@ fn dispatch_tool(
                 .expected()
                 .unwrap_or_else(|| state(app).lock_inner().revision);
             to_value(
-                block_on(commands::open_file(request.path, expected, app.clone()))
-                    .map_err(ToolError::from)?,
+                block_on(commands::open_file(
+                    request.path,
+                    expected,
+                    None,
+                    app.clone(),
+                ))
+                .map_err(ToolError::from)?,
             )
         }
         ToolId::ProjectSave => {

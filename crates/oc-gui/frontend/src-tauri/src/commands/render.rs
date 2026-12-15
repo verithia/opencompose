@@ -496,54 +496,8 @@ impl PendingOutput {
 /// The rename is the publish: a target that already exists is replaced in one
 /// step, so a failed publish never removes the previous file.
 pub(crate) fn move_into_place(staged: &Path, target: &Path) -> Result<(), String> {
-    fn failed(target: &Path, error: std::io::Error) -> String {
-        format!("failed to publish '{}': {error}", target.display())
-    }
-    #[cfg(windows)]
-    let published = replace_existing_file(staged, target);
-    #[cfg(not(windows))]
-    let published = std::fs::rename(staged, target);
-    published.map_err(|error| failed(target, error))
-}
-
-/// Replace `target` with `staged` in one step on Windows.
-///
-/// `std::fs::rename` refuses an existing destination there, and deleting first
-/// would lose the previous export when the second step fails.
-#[cfg(windows)]
-fn replace_existing_file(staged: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-    unsafe extern "system" {
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
-
-    let existing: Vec<u16> = staged
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let new: Vec<u16> = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: both buffers are NUL-terminated wide strings that outlive the call.
-    let replaced = unsafe {
-        MoveFileExW(
-            existing.as_ptr(),
-            new.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if replaced == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::file_rename::rename(staged, target, crate::file_rename::Destination::Replace)
+        .map_err(|error| format!("failed to publish '{}': {error}", target.display()))
 }
 
 impl Drop for PendingOutput {

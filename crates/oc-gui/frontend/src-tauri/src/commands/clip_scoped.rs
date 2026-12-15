@@ -20,14 +20,7 @@ pub(super) enum Scope {
     Occurrence,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Base {
-    document_start: u64,
-    revision: u64,
-    content_epoch: u64,
-    save_epoch: u64,
-}
+pub(super) use super::shared::DocumentBase as Base;
 
 fn publication(message: String) -> Issue {
     Issue::refusal("clip.publication", message)
@@ -50,11 +43,7 @@ fn operation(error: EditError) -> Issue {
 
 impl Base {
     fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
-        if self.document_start != inner.document_start
-            || self.revision != inner.revision
-            || self.content_epoch != inner.content_epoch
-            || self.save_epoch != inner.save_epoch
-        {
+        if self != Self::capture(inner) {
             return Err(Issue::refusal(
                 "clip.stale",
                 "The project changed. Select the clip again.",

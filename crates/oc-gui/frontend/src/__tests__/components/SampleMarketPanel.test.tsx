@@ -817,18 +817,22 @@ describe("local samples", () => {
     expect(store.project.tracks.length).toBe(1);
   });
 
-  it("names a local refusal by its code", async () => {
+  it.each([
+    ["not_found", "That file is no longer on this computer."],
+    ["sample_source_denied", "Access to the source sample was denied."],
+    ["project_media_timeout", "The project media folder did not respond in time."],
+  ])("names a local refusal by its code %s", async (code, message) => {
     withLocal(LOCAL_RESULT);
     const { container, getByText, queryByText } = render(() => <SampleMarketPanel />);
     await ready(container);
     await search(container);
     await waitFor(() => expect(getByText("Snare Tight")).toBeInTheDocument());
 
-    invokeMock.mockRejectedValueOnce({ code: "not_found", message: "'/x.wav' is gone" });
+    invokeMock.mockRejectedValueOnce({ code, message: "'/x.wav' is gone" });
     const row = getByText("Snare Tight").closest(".sample-market-row") as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Add to project" }));
     await waitFor(() =>
-      expect(getByText("That file is no longer on this computer.")).toBeInTheDocument(),
+      expect(getByText(message)).toBeInTheDocument(),
     );
     expect(queryByText("'/x.wav' is gone")).toBeNull();
   });

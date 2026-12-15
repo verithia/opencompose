@@ -76,6 +76,25 @@ stay as they were. The lock is released when another project replaces it or
 the process exits. The lock file is not project data, so listings and sweeps
 skip it.
 
+The open request takes the project lock before reading. It reads the bounded
+source from one regular-file handle, records the file identity and content
+digest, and keeps the handle until installation. Installation rechecks the
+held file and its current path, then transfers the same lock to the opened
+document. If the path is replaced or the file changes during the open,
+OpenCompose keeps your current document and asks you to reopen the file.
+**New** syncs a temporary file before claiming the destination. A failed
+installation withdraws the new file only while it still owns those bytes.
+
+A save stages and syncs the project before publishing. An ordinary **Save**
+uses the file identity and digest recorded by the last open or successful
+write. **Save As** captures the selected destination under its own lock.
+If another app replaces or edits the file before publication, OpenCompose
+preserves the disk version and keeps your edit open. Reopen to review the
+disk changes, or use **Save As** to keep your edit in another file. A removed
+file can be recreated while its name is still available. The project lock
+coordinates OpenCompose writers. Other apps can still race an atomic
+replacement after the final file check.
+
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another
 project's history, note or recovery copies, takes that project's lock first and
@@ -83,8 +102,26 @@ skips the data while another process holds it. Save As, **Move Project** and
 opening a project at a different path take the destination's lock before they
 move anything there.
 
+**Move Project** uses the document you selected before opening the file
+picker. If the document changes, retry the move. If another application edits
+or replaces the saved file, review the changes and reopen it before moving. The destination must be
+free. A hard link to the source still needs a separate destination lock.
+A move within the folder reserves the new name without overwriting a file
+that appeared while the picker was open. A move across folders keeps a
+changed source file or backup in place. If a backup already
+exists at the destination, both backups stay where they are.
+
 A saved conversation has its own lock, `ai/sessions/locks/session-<id>.lock`.
 See [Saved AI conversations](ai-sessions.md).
+
+A local sample import reserves its destination media directory until the
+document accepts the copy or the import withdraws it. Save As uses the same
+directory reservation when collecting media. Saving also checks references
+through absolute paths and directory aliases. If another import is still
+copying a referenced sample, wait for it to finish and retry the save.
+A failed import checks the
+file identity and bytes before removing its new copy. See
+[Local files](samples.md#samples-on-this-computer).
 
 ## Edit history
 

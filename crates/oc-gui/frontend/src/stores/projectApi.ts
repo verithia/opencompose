@@ -82,10 +82,10 @@ export const previewShow = (side: "base" | "proposal") =>
 export const previewAccept = () => invoke<ProjectSnapshot>("preview_accept");
 export const previewCancel = () => invoke<ProjectSnapshot>("preview_cancel");
 export const previewState = () => invoke<PreviewState | null>("preview_state");
-export const openFile = (path: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("open_file", { path, expectedRevision });
+export const openFile = (path: string, expectedRevision: number, base?: ClipBase) =>
+  invoke<ProjectSnapshot>("open_file", { path, expectedRevision, ...(base && { base }) });
 /** Give the project another file; its history and backup move with it. */
-export const moveProject = (to: string) => invoke<ProjectSnapshot>("move_project", { to });
+export const moveProject = (to: string, base: ClipBase) => invoke<ProjectSnapshot>("move_project", { to, base });
 export interface SavedFile {
   path: string;
   /** False when the write succeeded but the open document did not accept it. */
@@ -117,8 +117,8 @@ export const discardRecovery = (path: string) =>
   invoke<void>("discard_recovery", { path });
 export const getDslSource = () => invoke<string>("get_dsl_source");
 export const parseDsl = (source: string) => invoke<Project>("parse_dsl", { source });
-export const clipProject = (path: string, create: boolean, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision });
+export const clipProject = (path: string, create: boolean, expectedRevision: number, base?: ClipBase) =>
+  invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision, ...(base && { base }) });
 export const updateClipSource = (source: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
 export type ClockEdit =

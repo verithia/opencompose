@@ -1138,8 +1138,8 @@ fn project_access_failure_before_install_leaves_no_conversation_and_allows_retry
             (ErrorKind::Other, 9, "project_unavailable"),
             (ErrorKind::NotFound, 6, "project_not_found"),
         ] {
-            let failed = Host::open_with(&state, store(), launch(), |path, limit| {
-                assert_eq!(path, project.as_path());
+            let failed = Host::open_with(&state, store(), launch(), |lease, limit| {
+                assert_eq!(lease.path(), project.as_path());
                 assert_eq!(
                     limit,
                     oc_dsl::source_map::SourceLimits::default()
