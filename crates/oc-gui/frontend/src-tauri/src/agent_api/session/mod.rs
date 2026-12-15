@@ -27,6 +27,8 @@ mod tests;
 
 pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 
+pub(crate) const MAX_RESULT_BYTES: usize = 12 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Error {

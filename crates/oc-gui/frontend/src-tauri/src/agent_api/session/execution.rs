@@ -394,6 +394,9 @@ impl Client<'_> {
             if call.id == ToolId::ReadSkill && self.state.lock_inner().authored.is_some() {
                 crate::agent_tools::reference::scope_clip_skill(&mut result, None);
             }
+            if result["code"] == crate::agent_tools::clips::RESULT_TOO_LARGE {
+                return Err(Error::TooLarge);
+            }
             if result["ok"] == false || result["valid"] == false {
                 // A failure is a typed refusal. Never echo user DSL or
                 // untrusted text from an exception as a transport diagnostic.

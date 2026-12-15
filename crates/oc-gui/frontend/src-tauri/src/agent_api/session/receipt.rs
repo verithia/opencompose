@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 mod ledger;
 
-pub(super) const MAX_RESULT: usize = 12 * 1024 * 1024;
+pub(super) use super::MAX_RESULT_BYTES as MAX_RESULT;
 const MAX_RECEIPTS: usize = 4096;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 const READ_CACHE: u64 = 64 * 1024 * 1024;

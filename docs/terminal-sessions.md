@@ -135,7 +135,9 @@ You can also pass the exact old source as `expected_dsl`. Choose one form
 per call. The combined JSON arguments of all mutations in one invoke have
 a 1 MiB limit. Use a base and a small subtree replacement for large
 documents. Mutation acknowledgements are compact. To refresh clip targets,
-call `project_get` explicitly.
+call `project_get` explicitly. If the full inspection exceeds the result
+limit, use `project_search` to find a target and `project_extract` to read
+its declaration.
 
 For placement edits pass the current `expected_content_epoch` and IDs from `project_get`.
 For one undo boundary use `batch --id ID` with up to 16 edit objects in a
@@ -170,7 +172,8 @@ and the full render path when available. You can repeat it after reopening
 the conversation. Copy material you need to keep outside the archive.
 Clearing the archive or exhausting its budget can make a file unavailable.
 If archiving stopped before it retained an audition, recovery reports
-`result_expired`. Use a new ID for another render.
+`result_expired`. Use a new ID for another render. Terminal
+archive recovery refuses transcript records greater than 16 MiB.
 
 Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
 `source_render` files from that conversation. Analysis refuses arbitrary

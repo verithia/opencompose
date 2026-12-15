@@ -228,6 +228,24 @@ fn near_transport_limit_source_supports_a_small_subtree_replacement() {
 }
 
 #[test]
+fn oversized_clip_inspection_refuses_before_enumerating_targets() {
+    use crate::agent_tools::clips::WALKS;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    rig.state()
+        .lock_inner()
+        .authored
+        .as_mut()
+        .unwrap()
+        .project
+        .name = Some("\"".repeat(MAX_RESULT_BYTES / 2));
+    WALKS.set(0);
+    let result = rig.call("oversized", "project_get", json!({}));
+    assert_eq!(result["code"], "too_large");
+    assert_eq!(WALKS.get(), 0);
+}
+
+#[test]
 fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
     use crate::agent_tools::clips::BEFORE_WALK;
     let dir = tempfile::tempdir().unwrap();

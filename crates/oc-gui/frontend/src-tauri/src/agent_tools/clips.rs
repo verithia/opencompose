@@ -19,9 +19,11 @@ use oc_dsl::{
 };
 use serde_json::{Value, json};
 
+mod projection;
 mod splice;
 mod targets;
 
+pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 pub(crate) use splice::{isolate, labels};
 pub(crate) use targets::replacement;
 #[cfg(test)]
@@ -444,11 +446,7 @@ fn execute(
     let mut input = ClipInput::capture(&inner).unwrap();
     drop(inner);
     let inspected = match id {
-        ToolId::ProjectGet => Some(input.with_base(json!({
-            "content_epoch":input.epoch,"revision":input.revision,"workspace":"clips",
-            "authored":input.document,"targets":targets::targets(&input.document.project),
-            "dirty":input.dirty,"track_count":input.document.project.tracks.len()
-        }))),
+        ToolId::ProjectGet => Some(projection::full(&input)?),
         ToolId::ProjectDsl => Some(input.with_base(json!({
             "content_epoch":input.epoch,"revision":input.revision,"dsl":input.source
         }))),
@@ -470,15 +468,17 @@ fn execute(
                 ));
             }
             let key = args.query.to_lowercase();
-            let hits: Vec<_> = targets::targets(&input.document.project)
-                .into_iter()
-                .filter(|hit| hit.name.to_lowercase().contains(&key) || hit.path.contains(&key))
-                .take(
-                    args.limit
-                        .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
-                        .clamp(1, oc_dsl::search::MAX_LIMIT),
-                )
-                .collect();
+            let limit = args
+                .limit
+                .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
+                .clamp(1, oc_dsl::search::MAX_LIMIT);
+            let mut hits = Vec::new();
+            let _ = targets::visit(&input.document.project, |hit| {
+                if hit.name.to_lowercase().contains(&key) || hit.path.contains(&key) {
+                    hits.push(hit);
+                }
+                if hits.len() == limit { Err(()) } else { Ok(()) }
+            });
             Some(
                 json!({"content_epoch":input.epoch,"revision":input.revision,"results":hits,"count":hits.len()}),
             )
