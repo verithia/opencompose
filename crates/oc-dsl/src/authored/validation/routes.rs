@@ -266,6 +266,14 @@ impl<'a> Context<'a> {
                             destination: route.destination.clone(),
                             available,
                         }),
+                        RouteIssue::NeedsOutputFacts => match owner {
+                            crate::address::SidechainOwner::Clip { output, .. } => {
+                                Box::new(F::OutputFacts {
+                                    selector: output.clone(),
+                                })
+                            }
+                            _ => bad(),
+                        },
                         _ => bad(),
                     })?;
                 let (node, effect) = match receivers.first().ok_or_else(bad)? {

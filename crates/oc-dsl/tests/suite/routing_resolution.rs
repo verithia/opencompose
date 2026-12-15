@@ -346,7 +346,10 @@ fn automation_on_a_named_auxiliary_output_binds_to_that_ports_chain() {
 
 #[test]
 fn playback_projects_a_scoped_key_and_automation_to_independent_auxiliary_inserts() {
-    use oc_dsl::authored::lowering::ScorePurpose;
+    use oc_dsl::authored::{
+        lowering::ScorePurpose,
+        validation::{FindingKind, Severity},
+    };
     let doc = parse(
         r#"@preset p | source: vst3, plugin: "instrument"
   effects:
@@ -367,11 +370,18 @@ fn playback_projects_a_scoped_key_and_automation_to_independent_auxiliary_insert
     )
     .unwrap();
     assert!(doc.lower().is_err());
+    let deferred = doc.validate();
+    assert_eq!(deferred.len(), 2, "{deferred:?}");
+    assert!(deferred.iter().all(|finding| {
+        finding.severity() == Severity::Warning
+            && matches!(finding.kind, FindingKind::OutputFacts { .. })
+    }));
     let mut caps = Capabilities::default();
     caps.native_outputs.insert(
         doc.presets[0].id,
         two_ports(vec![(1, None), (2, Some("Snare"))]),
     );
+    assert!(doc.validate_with(&caps).is_empty());
     let score = doc
         .lower_with_capabilities(ScorePurpose::Playback, &caps)
         .unwrap();
@@ -400,4 +410,24 @@ fn playback_projects_a_scoped_key_and_automation_to_independent_auxiliary_insert
     assert_ne!(inserts[0].name, inserts[1].name);
     assert!(inserts[0].effects[0].sidechain_source.is_none());
     assert!(inserts[1].effects[0].sidechain_source.is_some());
+
+    caps.native_outputs.insert(
+        doc.presets[0].id,
+        two_ports(vec![(1, None), (2, None), (3, Some("Snare"))]),
+    );
+    let rejected = doc.validate_with(&caps);
+    assert!(
+        rejected
+            .iter()
+            .any(|finding| matches!(finding.kind, FindingKind::UnknownRoute { .. }))
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|finding| matches!(finding.kind, FindingKind::UnknownTarget { .. }))
+    );
+    assert!(
+        doc.lower_with_capabilities(ScorePurpose::Playback, &caps)
+            .is_err()
+    );
 }

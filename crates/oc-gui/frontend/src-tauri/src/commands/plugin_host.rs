@@ -312,6 +312,7 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 .as_deref()
                 .and_then(std::path::Path::parent),
         )?;
+        oc_engine::authored_routes::validate_captured(&project, &capabilities)?;
         if capabilities.native_outputs.is_empty() {
             if let Some(gap) = gap {
                 return Err(gap.message);

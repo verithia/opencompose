@@ -8,7 +8,7 @@ use FindingKind as F;
 use synth_control::SynthControl;
 use values::ValueRule;
 
-use crate::authored::routing::resolve_effect as effect;
+use crate::authored::routing::{RouteIssue, resolve_effect as effect};
 
 fn has_send(mix: Option<&OutputMix>, control: &MixControl) -> bool {
     let MixControl::To { destination } = control else {
@@ -61,19 +61,18 @@ impl<'a> Context<'a> {
         let d = self.entries.get(&(clip, name))?;
         self.presets.get(d.preset.as_str()).copied()
     }
-    pub(super) fn chain(
-        &self,
-        preset: &'a PresetDefinition,
-        port: &CanonicalOutput,
-    ) -> Option<&'a [Effect]> {
-        self.ports.chain_for(preset, port)
-    }
     pub(super) fn target(
         &self,
         a: &Address,
         mapped: Option<(f64, f64)>,
     ) -> Result<(CanonicalTarget, Option<ValueRule>), Box<F>> {
         let bad = || Box::new(F::UnknownTarget { target: a.clone() });
+        let binding_error = |error| match error {
+            RouteIssue::NeedsOutputFacts => Box::new(F::OutputFacts {
+                selector: a.output_selector().cloned().unwrap_or(OutputSelector::Main),
+            }),
+            _ => bad(),
+        };
         let preset = match a {
             Address::PresetOutputEffect { preset, .. }
             | Address::PresetParameter { preset, .. } => {
@@ -98,28 +97,26 @@ impl<'a> Context<'a> {
                 None => Ok(crate::address::output_canonical(selector)),
             })
             .map_err(|_| bad())?;
-        if let Address::ClipOutputEffect {
-            clip, instrument, ..
-        } = a
-        {
-            let entry = self.entries.get(&(clip, instrument)).ok_or_else(bad)?;
-            if !self.mixes.contains_key(&(entry.id, target.output.clone())) {
-                return Err(bad());
-            }
-        }
         let mut rule = ValueRule::target(a);
         let mut device = preset.map(|p| Device::Preset(p.id));
         if let Some(selector) = a.effect_selector() {
-            let chain = match a {
-                Address::BusEffect { bus, .. } => {
-                    self.buses.get(bus.as_str()).map(|b| b.effects.as_slice())
-                }
-                Address::MasterEffect { .. } => {
-                    self.project.master.as_ref().map(|m| m.effects.as_slice())
-                }
-                _ => preset.and_then(|p| self.chain(p, &target.output)),
+            let (index, fx) = match a {
+                Address::BusEffect { bus, .. } => self
+                    .buses
+                    .get(bus.as_str())
+                    .and_then(|bus| effect(&bus.effects, selector))
+                    .ok_or_else(bad)?,
+                Address::MasterEffect { .. } => self
+                    .project
+                    .master
+                    .as_ref()
+                    .and_then(|master| effect(&master.effects, selector))
+                    .ok_or_else(bad)?,
+                _ => self
+                    .ports
+                    .insert_effect(preset.ok_or_else(bad)?, &target.output, selector)
+                    .map_err(binding_error)?,
             };
-            let (index, fx) = chain.and_then(|c| effect(c, selector)).ok_or_else(bad)?;
             device = Some(Device::Effect(fx.id));
             if let CanonicalPoint::EffectParameter { effect, parameter } = &mut target.point {
                 *effect = CanonicalEffect::Resolved(index);
@@ -146,7 +143,26 @@ impl<'a> Context<'a> {
         {
             return Err(Box::new(issue));
         }
+        let require_selected_mix = |clip: &str, instrument: &str| {
+            let entry = self.entries.get(&(clip, instrument)).ok_or_else(bad)?;
+            if let Some(mix) = self.mixes.get(&(entry.id, target.output.clone())) {
+                return Ok(*mix);
+            }
+            let ClipContent::Instrument(content) = &self.clips.get(clip).ok_or_else(bad)?.content
+            else {
+                return Err(bad());
+            };
+            self.ports
+                .selected_output(content, entry, preset.ok_or_else(bad)?.id, &target.output)
+                .map(|output| output.mix)
+                .map_err(binding_error)
+        };
         match a {
+            Address::ClipOutputEffect {
+                clip, instrument, ..
+            } => {
+                require_selected_mix(clip, instrument)?;
+            }
             Address::ClipMix {
                 clip,
                 instrument,
@@ -154,11 +170,7 @@ impl<'a> Context<'a> {
                 ..
             } => {
                 let mix = if let Some(name) = instrument {
-                    let d = self.entries.get(&(clip, name)).ok_or_else(bad)?;
-                    *self
-                        .mixes
-                        .get(&(d.id, target.output.clone()))
-                        .ok_or_else(bad)?
+                    require_selected_mix(clip, name)?
                 } else {
                     let ClipContent::Sample(s) =
                         &self.clips.get(clip.as_str()).ok_or_else(bad)?.content

@@ -136,7 +136,12 @@ impl Targets<'_> {
             Address::ClipOutputEffect { .. } => self
                 .lookup
                 .clip_output_effect_receivers(a, routing::ReceiverExpansion::Uses)
-                .map_err(|_| bad())?
+                .map_err(|issue| match issue {
+                    routing::RouteIssue::NeedsOutputFacts => {
+                        gap(a.canonical_text(), PlaybackGap::OutputSelector)
+                    }
+                    _ => bad(),
+                })?
                 .into_iter()
                 .filter_map(|receiver| match receiver {
                     routing::AutomationReceiver {
@@ -194,6 +199,9 @@ impl Targets<'_> {
                     .catalog
                     .resolve(id, selector)
                     .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
+                if port.support == routing::PortSupport::NeedsFacts {
+                    return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
+                }
                 self.inherited
                     .get(preset.as_str())
                     .ok_or_else(bad)?
@@ -229,6 +237,9 @@ impl Targets<'_> {
                         .catalog
                         .resolve(self.preset_ids[i], selector)
                         .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
+                    if port.support == routing::PortSupport::NeedsFacts {
+                        return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
+                    }
                     let aux = port.number != Some(1);
                     let key = NodeOwner::Output(self.ids[i], port.id);
                     if aux && !self.nodes.faders.contains_key(&key) {

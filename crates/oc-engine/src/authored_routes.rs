@@ -6,7 +6,7 @@ use oc_dsl::{
         Project,
         lowering::ScorePurpose,
         routing::{NativeOutputPort, NativePortRef, PortSupport},
-        validation::Capabilities,
+        validation::{Capabilities, Severity},
     },
 };
 use oc_host::ports::AudioPort;
@@ -63,6 +63,20 @@ pub fn capabilities(
     Ok(capabilities)
 }
 
+/// Recheck authored relationships that could not be decided when the
+/// document opened without a device inventory.
+pub fn validate_captured(project: &Project, caps: &Capabilities) -> Result<(), String> {
+    if !caps.native_outputs.is_empty()
+        && let Some(finding) = project
+            .validate_with(caps)
+            .into_iter()
+            .find(|finding| finding.severity() == Severity::Error)
+    {
+        return Err(finding.to_string());
+    }
+    Ok(())
+}
+
 pub fn lower(
     project: &Project,
     purpose: ScorePurpose,
@@ -70,6 +84,7 @@ pub fn lower(
     root: Option<&Path>,
 ) -> Result<Score, String> {
     let caps = capabilities(project, sample_rate, root)?;
+    validate_captured(project, &caps)?;
     project
         .lower_with_capabilities(purpose, &caps)
         .map_err(|error| error.to_string())

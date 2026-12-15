@@ -57,6 +57,8 @@ playback and export and in CLI rendering. Preparation binds a name only when
 its bus occupies one aligned stereo pair. Translated instruments and other
 formats can use numbered outputs where their renderer supports them. Named
 routes require the preparation path to verify the preset state and bus layout.
+Editing can defer a route or automation binding that depends on a native port
+name. Preparation checks the binding against the loaded layout before rendering.
 Hosted parameter lanes require receiver identity and value-domain facts,
 including the value to restore when a lane ends.
 

@@ -5,7 +5,8 @@ use super::*;
 use crate::{address::RouteEntry, ast::ParamValue};
 use contributions::{Edge, EdgeId, Link, MixOwner, Receiver, Routing, Stage, Target};
 use routing::{
-    DetectorReceiver, DetectorRequest, OutputLookup, PortId, PortSupport, ReceiverExpansion, UseId,
+    DetectorReceiver, DetectorRequest, OutputLookup, PortId, PortSupport, ReceiverExpansion,
+    RouteIssue, UseId,
 };
 use score_adapter::params;
 
@@ -237,18 +238,24 @@ impl Mixer<'_, '_, '_> {
                 effect,
                 input,
             } => {
-                let request = DetectorRequest {
-                    owner,
-                    effect,
-                    input: *input,
-                    scope: route.scope.as_ref(),
-                    layout: route.layout.as_deref(),
-                    expansion: ReceiverExpansion::Uses,
+                let resolve = |expansion| {
+                    self.lookup
+                        .detectors(DetectorRequest {
+                            owner,
+                            effect,
+                            input: *input,
+                            scope: route.scope.as_ref(),
+                            layout: route.layout.as_deref(),
+                            expansion,
+                        })
+                        .map_err(|issue| match issue {
+                            RouteIssue::NeedsOutputFacts => {
+                                unsupported(PlaybackGap::OutputSelector)
+                            }
+                            _ => unsupported(PlaybackGap::SidechainSend),
+                        })
                 };
-                let mut receivers = self
-                    .lookup
-                    .detectors(request)
-                    .map_err(|_| unsupported(PlaybackGap::SidechainSend))?;
+                let mut receivers = resolve(ReceiverExpansion::Uses)?;
                 // An unplaced or entirely muted definition keeps a dormant
                 // detector node for its authored send, with no audible return.
                 if !scoped
@@ -256,13 +263,7 @@ impl Mixer<'_, '_, '_> {
                         !matches!(receiver, DetectorReceiver::Clip { active: false, .. })
                     })
                 {
-                    receivers = self
-                        .lookup
-                        .detectors(DetectorRequest {
-                            expansion: ReceiverExpansion::Structural,
-                            ..request
-                        })
-                        .map_err(|_| unsupported(PlaybackGap::SidechainSend))?;
+                    receivers = resolve(ReceiverExpansion::Structural)?;
                 }
                 budget.charge(receivers.len())?;
                 let mut targets = Vec::new();

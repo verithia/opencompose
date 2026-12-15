@@ -290,6 +290,8 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("output {} needs the loaded device's port names", selector.canonical_text())]
+    OutputFacts { selector: OutputSelector },
     #[error("invalid automation mapping: {reason}")]
     InvalidMapping { reason: String },
     #[error("invalid {domain:?} value on {subject:?}")]
@@ -421,6 +423,11 @@ impl Finding {
                 Output,
                 "Configure each resolved output once and put main on the instrument.",
             ),
+            OutputFacts { .. } => (
+                "authored.output_facts",
+                Output,
+                "Load the device to verify its selected output and insert chain.",
+            ),
             UnknownTarget { .. } => (
                 "authored.unknown_target",
                 Automation,
@@ -486,7 +493,7 @@ impl Finding {
         let mut rule = Rule::error(code, category, hint);
         if matches!(
             self.kind,
-            ShortLength | PresetUnused { .. } | HoldSuperseded { .. }
+            ShortLength | PresetUnused { .. } | HoldSuperseded { .. } | OutputFacts { .. }
         ) {
             rule.severity = Severity::Warning;
         }

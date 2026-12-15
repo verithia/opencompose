@@ -29,6 +29,33 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn clip_candidate_defers_native_detector_alias_until_device_preparation() {
+    let source = r#"@preset p | source: vst3, plugin: "instrument"
+  effects:
+    out(2):
+      - duck | compression: ratio=2:1
+@clip c
+  - i | preset: p
+    C4 q
+  - i.Snare
+@bus key | routes: [clip(c).i.out(out2).fx1.sidechain1]
+@track t
+  clip: c [0 - 1]"#;
+    let candidate = Candidate::parse(source.into()).unwrap();
+    assert_eq!(candidate.source, source);
+    assert_eq!(candidate.warnings[0].code, "authored.output_facts");
+    assert_eq!(
+        candidate.document.playback_gap.unwrap().form.as_deref(),
+        Some("OutputSelector")
+    );
+    let invalid = source.replace("fx1.sidechain1", "fx2.sidechain1");
+    assert_eq!(
+        Candidate::parse(invalid).unwrap_err().code,
+        "authored.unknown_route"
+    );
+}
+
+#[test]
 fn raw_clip_source_refuses_a_rebound_automation_target_before_publication() {
     let (_dir, state) = opened();
     let mut inner = state.lock_inner();

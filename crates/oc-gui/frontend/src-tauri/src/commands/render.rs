@@ -386,6 +386,7 @@ fn fork_offline_plugin_instances_with_cancel(
             ExportScope::Stems => {
                 let caps =
                     oc_engine::authored_routes::capabilities(&project, snapshot.sample_rate, root)?;
+                oc_engine::authored_routes::validate_captured(&project, &caps)?;
                 let (score, groups) =
                     StemGroups::lower(&project, &caps).map_err(|error| error.to_string())?;
                 snapshot.stem_groups = Some(groups);

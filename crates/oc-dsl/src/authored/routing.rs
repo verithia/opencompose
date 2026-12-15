@@ -301,6 +301,69 @@ impl PortCatalog {
         }
     }
 
+    fn may_alias(&self, preset: PresetId, left: &CanonicalOutput, right: &CanonicalOutput) -> bool {
+        !self
+            .presets
+            .get(&preset)
+            .is_some_and(|ports| ports.complete)
+            && matches!(
+                (left, right),
+                (CanonicalOutput::Port(_), CanonicalOutput::Named(_))
+                    | (CanonicalOutput::Named(_), CanonicalOutput::Port(_))
+            )
+    }
+
+    pub(crate) fn insert_effect<'a>(
+        &self,
+        preset: &'a PresetDefinition,
+        port: &CanonicalOutput,
+        effect: &EffectSelector,
+    ) -> Result<(usize, &'a Effect), RouteIssue> {
+        if let Some(chain) = self.chain_for(preset, port) {
+            return resolve_effect(chain, effect).ok_or(RouteIssue::UnknownRoute);
+        }
+        if preset.effects.iter().any(|group| {
+            self.canonical(preset.id, &group.selector)
+                .is_ok_and(|candidate| {
+                    self.may_alias(preset.id, port, &candidate)
+                        && resolve_effect(&group.chain, effect).is_some()
+                })
+        }) {
+            return Err(RouteIssue::NeedsOutputFacts);
+        }
+        Err(RouteIssue::UnknownRoute)
+    }
+
+    pub(crate) fn selected_output<'a>(
+        &self,
+        content: &'a InstrumentClip,
+        part: &InstrumentDefinition,
+        preset: PresetId,
+        port: &CanonicalOutput,
+    ) -> Result<ResolvedOutput<'a>, RouteIssue> {
+        let outputs = self
+            .selected_outputs(content, part.id, preset)
+            .map_err(|_| RouteIssue::UnknownRoute)?;
+        let mut needs_facts = false;
+        for output in outputs {
+            let candidate = output.port.canonical();
+            if &candidate == port {
+                return Ok(output);
+            }
+            // An additional output declaration cannot select the main port.
+            if (output.main || *port != CanonicalOutput::Port(1))
+                && self.may_alias(preset, port, &candidate)
+            {
+                needs_facts = true;
+            }
+        }
+        if needs_facts {
+            Err(RouteIssue::NeedsOutputFacts)
+        } else {
+            Err(RouteIssue::UnknownRoute)
+        }
+    }
+
     /// Give each active preset insert group one resolved endpoint before
     /// lowering. An unbound alias could otherwise drop an entire chain.
     pub(super) fn unresolved_insert_group<'a>(
@@ -483,6 +546,7 @@ pub struct DetectorRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteIssue {
     UnknownRoute,
+    NeedsOutputFacts,
     UnknownPlacement(String),
     SidechainInput { available: u32 },
     UnsupportedTarget,
@@ -710,30 +774,21 @@ impl<'a> OutputLookup<'a> {
                     .find(|part| &part.name == instrument)
                     .ok_or(RouteIssue::UnknownRoute)?;
                 let preset = self.preset(&part.preset).ok_or(RouteIssue::UnknownRoute)?;
-                let resolved = self
+                let uses = self.uses_for(definition, part.id, request.scope, request.expansion)?;
+                let port = self
                     .catalog
-                    .resolve(preset.id, output)
+                    .canonical(preset.id, output)
                     .map_err(|_| RouteIssue::UnknownRoute)?;
+                let effect = self.catalog.insert_effect(preset, &port, request.effect);
                 let selected = self
                     .catalog
-                    .selected_outputs(content, part.id, preset.id)
-                    .map_err(|_| RouteIssue::UnknownRoute)?;
-                let selected = selected
-                    .iter()
-                    .find(|output| output.port.id == resolved.id)
-                    .ok_or(RouteIssue::UnknownRoute)?;
-                let chain = self
-                    .catalog
-                    .chain(preset, &selected.port)
-                    .ok_or(RouteIssue::UnknownRoute)?;
-                let (slot, effect) =
-                    resolve_effect(chain, request.effect).ok_or(RouteIssue::UnknownRoute)?;
+                    .selected_output(content, part, preset.id, &port);
+                let (selected, (slot, effect)) = bind_output_effect(selected, effect)?;
                 let mut support =
                     self.detector_support(effect, request.input, selected.port.support)?;
                 if request.layout.is_some() {
                     support = PortSupport::Unsupported(PlaybackGap::SendRouteLayout);
                 }
-                let uses = self.uses_for(definition, part.id, request.scope, request.expansion)?;
                 // Placement fan-out shares selector text and native facts.
                 let port = Arc::new(selected.port.clone());
                 Ok(uses
@@ -782,23 +837,15 @@ impl<'a> OutputLookup<'a> {
             .find(|part| &part.name == instrument)
             .ok_or(RouteIssue::UnknownRoute)?;
         let preset = self.preset(&part.preset).ok_or(RouteIssue::UnknownRoute)?;
-        let resolved = self
+        let port = self
             .catalog
-            .resolve(preset.id, output)
+            .canonical(preset.id, output)
             .map_err(|_| RouteIssue::UnknownRoute)?;
         let selected = self
             .catalog
-            .selected_outputs(content, part.id, preset.id)
-            .map_err(|_| RouteIssue::UnknownRoute)?;
-        let selected = selected
-            .iter()
-            .find(|output| output.port.id == resolved.id)
-            .ok_or(RouteIssue::UnknownRoute)?;
-        let chain = self
-            .catalog
-            .chain(preset, &selected.port)
-            .ok_or(RouteIssue::UnknownRoute)?;
-        let (slot, effect) = resolve_effect(chain, effect).ok_or(RouteIssue::UnknownRoute)?;
+            .selected_output(content, part, preset.id, &port);
+        let effect = self.catalog.insert_effect(preset, &port, effect);
+        let (selected, (slot, effect)) = bind_output_effect(selected, effect)?;
         let uses = self.uses_for(definition, part.id, None, expansion)?;
         let port = Arc::new(selected.port.clone());
         Ok(uses
@@ -814,5 +861,19 @@ impl<'a> OutputLookup<'a> {
                 active: entry.active,
             })
             .collect())
+    }
+}
+
+// Known missing selections or effects are errors even if a separate part of
+// the same address cannot be checked without native facts.
+fn bind_output_effect<'a>(
+    selected: Result<ResolvedOutput<'a>, RouteIssue>,
+    effect: Result<(usize, &'a Effect), RouteIssue>,
+) -> Result<(ResolvedOutput<'a>, (usize, &'a Effect)), RouteIssue> {
+    match (selected, effect) {
+        (Err(RouteIssue::UnknownRoute), _) | (_, Err(RouteIssue::UnknownRoute)) => {
+            Err(RouteIssue::UnknownRoute)
+        }
+        (selected, effect) => Ok((selected?, effect?)),
     }
 }
