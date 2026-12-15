@@ -253,6 +253,12 @@ Enable the optional pre-commit hook with
 
 ## Deliver a reviewable change
 
+Use the PR merge checklist in the repository's `AGENTS.md`. Name the existing
+owner and the callers that share its decisions. When a separate execution
+strategy is necessary, explain the constraint and compare both strategies
+against the same expected result. Include the largest input, intermediate
+storage and fallback cost that the operation admits.
+
 Keep a focused commit for each finished part. Stage exact intended files and
 preserve unrelated working edits. When worktrees run concurrently, account
 for shared Git state and build artifacts; a stash or executable from another
@@ -277,6 +283,11 @@ Follow the [documentation style](style.md) and
 invariants or constraints. Put public design rationale and reproducible
 measurements in the documentation. Describe the current behavior and use
 examples that run from the repository or a standard installation.
+
+Keep the implementation explanation current when ownership, scheduling,
+caching or failure behavior changes. If the change affects an author, update
+the relevant task or reference page and its existing translation in the same
+change. Try the documented operation from the advertised entry point.
 
 Add a chapter to `docs/SUMMARY.md` when you add a Markdown file under `docs/`.
 For Rust APIs, use intra-doc links and document applicable errors and panics.

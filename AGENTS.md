@@ -53,6 +53,40 @@ these rules for human contributors.
 11. **Comments explain why, in the present tense.** No history ("used to",
     "before this change", "fixed bug where").
 
+## PR merge checklist
+
+The author supplies evidence for each applicable item. The maintainer checks
+the final diff against the current base and sends incomplete work back to the
+same PR. Explain any item that does not apply. A passing job alone cannot
+establish the behavior.
+
+- [ ] **Scope and ownership.** Identify the existing rule, its callers and
+      fallback before designing a change. Extend the owner or extract a shared
+      typed operation and move its callers together. Reject parallel decisions,
+      bypasses and duplicated implementations. Justify separate execution
+      strategies with a concrete constraint and a parity test.
+- [ ] **Correctness.** Trace one complete operation through its actual entry
+      point, including refusal, cancellation, retry and stale completion where
+      relevant. Check document identity, undo, persisted formats and resource
+      cleanup. Preserve unrelated edits and existing guarantees.
+- [ ] **Cost.** Bound work at the producer before reading, decoding, allocating
+      or scheduling. Account for expansion, queues, retained buffers and the
+      fallback. Check real-time safety, first correct audio and worst-case work
+      on affected paths. Follow [performance targets](docs/performance-targets.md).
+- [ ] **Evidence.** Show a regression test that detects the defect or a test of
+      the new contract. Reuse owner suites, fixtures and compatible test targets.
+      Batch case selection. Retire obsolete checks only after accounting for
+      their coverage. Disclose skipped cases, unavailable platforms and limits.
+      Follow [testing rules](AGENTS-testing.md).
+- [ ] **Documentation.** Update affected architecture and component pages,
+      public API contracts and user instructions in the same PR. Check examples
+      and translated counterparts against the implementation. Apply the
+      [repository documentation rules](AGENTS-repo.md#documentation).
+- [ ] **Delivery.** Review the changed files and commits for scope, licensing,
+      private data and generated artifacts. Resolve review threads and conflicts.
+      Require all mandatory checks on the reviewed head. Recheck affected paths
+      after integration changes and merge only the reviewed revision.
+
 ## Workspace
 
 Rust workspace (edition 2024, resolver 2) under `crates/`:
