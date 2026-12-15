@@ -654,7 +654,7 @@ async function initStartupProject(): Promise<boolean> {
   try {
     const path = await api.takeStartupProject();
     supplied = !!path;
-    if (path) await openFile(path);
+    if (path) await openFile(path, "clip", true);
   } catch (e) { setError(String(e)); }
   await recoveryStore.checkOnStartup();
   return supplied;
@@ -722,12 +722,16 @@ async function newProjectAt(path: string, template: ProjectReader | "starter" = 
   return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined));
 }
 
-function clipProject(path: string, create: boolean) {
+type StageWorkspace = () => Promise<() => void>;
+
+function clipProject(path: string, create: boolean, restoreWorkspace = false, stageWorkspace?: StageWorkspace) {
   const expected = Math.max(0, appliedRevision);
-  return installNewProject(() => api.clipProject(path, create, expected));
+  return installNewProject(() => api.clipProject(path, create, expected, restoreWorkspace), stageWorkspace);
 }
 
-async function installNewProject(create: () => Promise<ProjectSnapshot>): Promise<boolean> {
+async function installNewProject(
+  create: () => Promise<ProjectSnapshot>, stageWorkspace?: StageWorkspace,
+): Promise<boolean> {
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
@@ -735,7 +739,18 @@ async function installNewProject(create: () => Promise<ProjectSnapshot>): Promis
   try {
     const snap = await create();
     if (loadEpoch !== projectLoadEpoch) return false;
-    applySnapshot(snap, loadEpoch);
+    if (stageWorkspace) {
+      // The conversation panel must never observe a temporary project-parent
+      // scope between opening the file and restoring its chosen ancestor.
+      const publish = await stageWorkspace();
+      if (loadEpoch !== projectLoadEpoch) return false;
+      batch(() => {
+        publish();
+        applySnapshot(snap, loadEpoch);
+      });
+    } else {
+      applySnapshot(snap, loadEpoch);
+    }
     void restoreLoopForProject(filePath());
     clearUndoHistory();
     setSelectedTrackIndex(null);
@@ -761,8 +776,10 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string, reader: ProjectReader = "clip"): Promise<boolean> {
-  if (reader === "clip") return clipProject(path, false);
+async function openFile(
+  path: string, reader: ProjectReader = "clip", restoreWorkspace = false, stageWorkspace?: StageWorkspace,
+): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false, restoreWorkspace, stageWorkspace);
   const expected = Math.max(0, appliedRevision);
   const loadEpoch = await prepareProjectReplacement();
   if (loadEpoch !== projectLoadEpoch) return false;

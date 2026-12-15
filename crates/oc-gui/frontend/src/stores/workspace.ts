@@ -128,14 +128,26 @@ async function init(): Promise<void> {
   await refresh();
 }
 
-/** Re-reads the view, so a chooser opened later is never stale. */
-async function syncView(): Promise<void> {
+/** Stage a native view for publication in the same batch as a Finder open.
+ * A later document or folder selection always wins, including on failure. */
+async function stageView(): Promise<() => void> {
+  const generation = store.documentIdentity().generation;
+  const previous = view();
+  const file = store.filePath();
+  const current = () => previous === view() && file === store.filePath()
+    && generation === store.documentIdentity().generation;
   try {
     const answer = workspaceView(await invoke("workspace_current"));
-    if (answer) setView(answer);
+    return () => { if (answer && current()) setView(answer); };
   } catch (e) {
-    setError(errorText(e));
+    return () => { if (current()) setError(errorText(e)); };
   }
+}
+
+/** Re-reads the view, so a chooser opened later is never stale. */
+async function syncView(): Promise<void> {
+  const publish = await stageView();
+  publish();
 }
 
 async function refresh(): Promise<void> {
@@ -190,6 +202,12 @@ async function openProject(
   };
   try {
     if (!await store.confirmDiscardChanges()) return false;
+    // A row can represent the already open descendant of a chosen folder.
+    // Capture that intent before picking or installing a different file.
+    const listed = view();
+    const activeDescendant = path !== null && path === store.filePath()
+      && listed?.chosen && listed.path && listed.path !== directoryOf(path)
+      && listed.projects.some(project => project.path === path);
     if (path === null) {
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
@@ -214,7 +232,8 @@ async function openProject(
     }
     // A rejected document must leave the conversation scope and recents alone.
     if (source === "workspace") {
-      if (!await open(path, "project")) store.setError(error());
+      if (activeDescendant) await syncView();
+      else if (!await open(path, "project")) store.setError(error());
       setChooserOpen(false);
     }
     return true;
@@ -333,6 +352,8 @@ export const workspaceStore = {
   failedFolder,
   chooserOpen,
   init,
+  stageView,
+  syncView,
   refresh,
   open,
   openProject,
