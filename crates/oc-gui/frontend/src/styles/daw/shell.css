@@ -6,17 +6,14 @@
   z-index: 100;
   display: flex;
   flex-direction: column;
-  justify-content: center;
   width: var(--track-header-width);
   height: calc(var(--effective-toolbar-height) + var(--ruler-height));
-  /* Non-macOS centres the lockup in the toolbar band; macOS pins it below the
-     traffic lights instead (see the inset rule below). */
-  padding: 0 14px var(--ruler-height);
+  padding: 30px 12px 0;
+  justify-content: flex-start;
   /* One continuous chrome surface for the whole corner. The ruler band starts
      at the block's right border, so no band edge crosses the wordmark. */
   background: var(--chrome-bg);
   border-right: 1px solid var(--border-light);
-  /* The mark paints with currentColor, so it inherits this brown. */
   color: var(--text-secondary);
   -webkit-user-select: none;
   user-select: none;
@@ -32,37 +29,15 @@
   --traffic-light-inset: calc(30px / var(--ui-scale));
 }
 
-/* Pin the lockup below the lights at every scale. */
 :root[data-platform="macos"] .brand-block {
-  justify-content: flex-start;
   padding-top: var(--traffic-light-inset);
-}
-
-/* Windows and Linux draw their caption controls on the right, so the corner
-   holds no lights; the lockup still sits where the macOS rule puts it — in the
-   lower half of the toolbar band, just above the ruler — instead of floating at
-   the top of the window. */
-:root:not([data-platform="macos"]) .brand-block {
-  justify-content: flex-start;
-  padding-top: 30px;
-}
-
-/* The mark sits beside the wordmark below the lights; both scale with the zoom. */
-:root[data-platform="macos"] .app-logo {
-  top: calc(22px / var(--ui-scale));
-}
-
-:root:not([data-platform="macos"]) .app-logo {
-  top: 22px;
 }
 
 .brand-lockup {
   display: flex;
-  /* The mark is absolutely placed on the right of the block; reserve its
-     width so a long wordmark ellipsizes instead of running underneath it. */
-  padding-right: 38px;
+  justify-content: center;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -91,13 +66,10 @@
 }
 
 /* Flat mono mark used as an alpha mask: no tile, border or shadow. */
-/* Pinned independently so the word stays put when the mark moves. */
 .app-logo {
-  position: absolute;
-  top: 24px;
-  right: 16px;
-  width: 30px;
-  height: 30px;
+  order: -1;
+  width: 24px;
+  height: 24px;
   flex: 0 0 auto;
   background-color: currentColor;
   -webkit-mask-repeat: no-repeat;
@@ -292,10 +264,41 @@
     font-size: 13px;
     letter-spacing: 0;
   }
-
-  .brand-lockup {
-    padding-right: 42px;
-    gap: 8px;
-  }
 }
 
+/* The empty ruler gutter and toolbar form one continuous drag surface.
+   Only the caption exclusion is fixed in window pixels. The product mark
+   follows the user's scale like the track names immediately below it. */
+.clip-workspace {
+  --clip-ruler-height: 26px;
+}
+:root[data-platform="macos"] .clip-workspace {
+  --effective-toolbar-height: calc(var(--toolbar-height) / var(--ui-scale));
+}
+.clip-workspace > .brand-block {
+  /* Use the actual toolbar grid row, which can grow at high zoom. */
+  grid-area: 1 / 1 / 2 / 2;
+  height: auto;
+  bottom: calc(-1 * var(--clip-ruler-height));
+  padding: 0 6px;
+  justify-content: center;
+  border-bottom: 1px solid var(--border);
+}
+.clip-workspace .brand-lockup { gap: 7px; }
+.clip-workspace .brand-name {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.clip-workspace .app-logo { width: 32px; height: 32px; }
+
+@media (max-width: 900px) {
+  .clip-workspace .brand-name { font-size: 16px; }
+  .clip-workspace .app-logo { width: 28px; height: 28px; }
+}
+
+/* A 420px overlay can reach the 176px corner at high interface scales.
+   Its tabs must stay below the draggable part of the ruler. */
+@media (max-width: 596px) {
+  .clip-workspace .right-sidebar { top: var(--clip-ruler-height); }
+}

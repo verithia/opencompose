@@ -11,7 +11,7 @@
 }
 .clip-sheet {
   --row-height: 38px;
-  --ruler-height: 26px;
+  --ruler-height: var(--clip-ruler-height, 26px);
   position: relative;
   width: calc(var(--track-header-width) + var(--sheet-width));
   min-height: 100%;
@@ -80,6 +80,12 @@
   position: static; transform: none; opacity: 1; border: none; background: transparent;
 }
 .clip-footer .timeline-zoom-center { grid-column: 2; }
+.clip-footer .clip-follow {
+  width: 22px; height: 20px; font-size: 14px; margin-left: 4px;
+}
+.clip-follow[aria-pressed=true] {
+  color: var(--text-accent); border-color: currentColor; background: var(--bg-surface);
+}
 .clip-footer .timeline-zoom-bar { justify-self: end; }
 .clip-use small {
   position: absolute; top: 1px; right: 2px; font-size: 10px; line-height: 13px;

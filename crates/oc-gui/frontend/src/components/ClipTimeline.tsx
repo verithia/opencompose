@@ -365,12 +365,6 @@ export function ClipTimeline() {
   });
   return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <Show when={store.authored()?.playback_gap}>{gap =>
-      <div class="clip-warning" role="status">
-        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
-        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
-      </div>
-    }</Show>
     <div class="clip-scroll" ref={viewport} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -378,10 +372,7 @@ export function ClipTimeline() {
     }}>
       <div class="clip-sheet" style={{ "--sheet-width": px(width()) }}>
         <div class="clip-axis">
-          <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
-            <button aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
-              title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>⤳</button>
-          </div>
+          <div ref={gutter} class="clip-gutter" aria-hidden="true" />
           <div ref={ruler} class="clip-bars" role="slider" tabIndex={0}
             aria-label={t("arrangement.seek")} aria-valuemin={0} aria-valuemax={Math.max(total(), cursor())}
             aria-valuenow={seeking() ?? cursor()} aria-valuetext={positionLabel(clock(), seeking() ?? cursor())}
@@ -491,12 +482,20 @@ export function ClipTimeline() {
         </Show>
       </div>
     </div>
+    <Show when={store.authored()?.playback_gap}>{gap =>
+      <div class="clip-warning" role="status">
+        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
+        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      </div>
+    }</Show>
     <div class="clip-footer">
       <div class="timeline-zoom-center">
         <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>
         <span class="zoom-label">{t("arrangement.scale", { px: Number(scale().toPrecision(2)) })}</span>
         <button class="zoom-step" aria-label={t("timeline.zoomIn")} onClick={() => zoom(1.5)}>+</button>
         <button class="zoom-step" aria-label={t("command.view.zoomToFit")} onClick={fit}>↔</button>
+        <button class="zoom-step clip-follow" aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
+          title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>⤳</button>
       </div>
       <div class="timeline-zoom-bar"><label class="timeline-grid-label">{t("menu.grid.grid")}
         <select class="timeline-grid-select" value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>

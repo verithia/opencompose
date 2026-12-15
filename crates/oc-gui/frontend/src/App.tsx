@@ -480,7 +480,7 @@ export default function App() {
         <button onClick={reset} style={{ padding: "8px 16px", background: "var(--accent, #7c3aed)", color: "white", border: "none", "border-radius": "6px", cursor: "pointer" }}>{i18n.t("dialog.retry")}</button>
       </div>
     )}>
-    <div class="daw-root">
+    <div class="daw-root" classList={{ "clip-workspace": !!store.authored() }}>
       <Brand />
       <ProxySuggestion />
       <WindowResizeEdges />
