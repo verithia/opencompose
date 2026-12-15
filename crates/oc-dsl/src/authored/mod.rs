@@ -375,6 +375,26 @@ pub struct Route {
     pub name: Option<String>,
 }
 
+impl AuthoredRoutes {
+    /// An omitted route list sends to Master, while an explicit empty list
+    /// disconnects the output.
+    pub fn effective(&self) -> &[Route] {
+        const MASTER: [Route; 1] = [Route {
+            destination: RouteDestination::Master,
+            level: None,
+            pan: None,
+            tap: None,
+            scope: None,
+            layout: None,
+            name: None,
+        }];
+        match self {
+            Self::Omitted => &MASTER,
+            Self::Explicit(routes) => routes,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Level {

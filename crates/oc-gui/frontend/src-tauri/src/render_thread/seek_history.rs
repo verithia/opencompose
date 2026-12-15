@@ -24,7 +24,10 @@ impl ExactSeek {
         let exact: Vec<_> = state
             .sustain_history
             .iter()
-            .map(|history| history.requires_replay(target))
+            .enumerate()
+            .map(|(lane, history)| {
+                state.preview_keeps_lane(lane) && history.requires_replay(target)
+            })
             .collect();
         let exact_lanes = exact.iter().filter(|&&lane| lane).count() as u64;
         if exact_lanes == 0 {
@@ -37,18 +40,17 @@ impl ExactSeek {
             }
         }
         let mut suspended_lanes = Vec::new();
-        let mut replay_lanes = state.renderers.len() as u64;
+        let mut replay_lanes = (0..state.renderers.len())
+            .filter(|&lane| state.preview_keeps_lane(lane))
+            .count() as u64;
         let history_unavailable = match state.scope_seek(&suspended_tracks) {
             Ok(()) if state.playing => {
-                suspended_lanes.extend(
-                    state
-                        .source_tracks
-                        .iter()
-                        .map(|&track| suspended_tracks[track]),
-                );
-                replay_lanes = suspended_lanes
+                suspended_lanes.extend(state.source_tracks.iter().enumerate().map(
+                    |(lane, &track)| state.preview_keeps_lane(lane) && suspended_tracks[track],
+                ));
+                replay_lanes -= suspended_lanes
                     .iter()
-                    .filter(|&&suspended| !suspended)
+                    .filter(|&&suspended| suspended)
                     .count() as u64;
                 None
             }
@@ -102,7 +104,12 @@ impl RenderState {
             .source_tracks
             .iter()
             .zip(&self.renderers)
-            .any(|(&track, source)| suspended[track] && source.chase_batch_messages().is_some())
+            .enumerate()
+            .any(|(lane, (&track, source))| {
+                self.preview_keeps_lane(lane)
+                    && suspended[track]
+                    && source.chase_batch_messages().is_some()
+            })
         {
             return Err(HistoryUnavailable::HostedReducedSource);
         }
@@ -115,11 +122,11 @@ impl RenderState {
             return Ok(());
         };
         let missing_history = (self.history_graph_gap && history.suspended_tracks.is_empty())
-            || self
-                .history_gaps
-                .iter()
-                .enumerate()
-                .any(|(lane, &gap)| gap && history.suspended_lanes.get(lane) != Some(&true));
+            || self.history_gaps.iter().enumerate().any(|(lane, &gap)| {
+                self.preview_keeps_lane(lane)
+                    && gap
+                    && history.suspended_lanes.get(lane) != Some(&true)
+            });
         let deferred =
             history.progress.history_unavailable == Some(HistoryUnavailable::DeferredSources);
         if self.dsp_cursor != 0 && (missing_history || deferred) {
@@ -291,6 +298,29 @@ mod tests {
         fn name(&self) -> &str {
             "Seek test frame counter"
         }
+    }
+
+    #[test]
+    fn track_preview_exact_seek_leaves_the_dormant_lane_at_origin() {
+        let project = fixture(false);
+        let mut state = RenderState::new(RATE);
+        state.load_project(&project, PathBuf::new()).unwrap();
+        let mut preview = project.clone();
+        preview.tracks[0].mix.mute = true;
+        state
+            .load_track_preview(&preview, PathBuf::new(), None, TARGET)
+            .unwrap();
+        let dormant = state
+            .source_tracks
+            .iter()
+            .position(|&track| track == 0)
+            .unwrap();
+        assert!(!state.preview_keeps_lane(dormant));
+        state.start_playing();
+        state.seek_to(TARGET).unwrap();
+        assert!(state.exact_seek.is_none());
+        state.abandon_preroll().unwrap();
+        assert_eq!(state.track_event_cursors[dormant], 0);
     }
 
     #[test]

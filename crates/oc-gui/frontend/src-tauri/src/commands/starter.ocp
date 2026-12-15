@@ -1,5 +1,5 @@
 // A four-bar, sample-free sketch. Edit the three phrases, then save and export.
-@ocp "0.2.0"
+@ocp "0.1.0"
 @project "First sketch"
   tempo: 108
   time_signature: 4/4

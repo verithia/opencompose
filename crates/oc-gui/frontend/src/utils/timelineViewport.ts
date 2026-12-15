@@ -1,62 +1,83 @@
-import { onCleanup, onMount } from "solid-js";
-import { scheduleFrameWork } from "./frameWorkQueue";
+import { batch, onCleanup, onMount } from "solid-js";
+import { scheduleFrameWork, type FrameWork } from "./frameWorkQueue";
 
-const HORIZONTAL_LOOKAHEAD_PX = 384;
-const SCROLL_SETTLE_MS = 36;
-const FAST_SCROLL_STEP_PX = 96;
+interface Preload {
+  onScreen?: (visible: boolean) => void;
+}
 
 interface ObservedRow {
-  visible: boolean;
+  near: boolean;
+  onScreen: boolean;
   shown: boolean;
   pointer: boolean;
   focused: boolean;
-  deferHorizontal: boolean;
-  cancelWork?: () => void;
-  update: (visible: boolean) => void;
+  preload?: Preload;
+  work?: FrameWork;
+  update: (shown: boolean) => void;
 }
 
-/** One observer for the whole timeline. Row shells retain their dimensions;
- * expensive content mounts only near the viewport. A pointer/focus owner stays
- * mounted through release, including a drag that scrolls outside the viewport. */
+/** Retain row shells and keep a pointer or focus owner mounted through release. */
 export function createTimelineViewport(root: () => HTMLElement | undefined) {
   const supported = typeof IntersectionObserver !== "undefined";
   const rows = new Map<HTMLElement, ObservedRow>();
-  const deferred = new Set<ObservedRow>();
-  let observer: IntersectionObserver | undefined;
-  let scrollSettle: ReturnType<typeof setTimeout> | undefined;
-  let fastScroll = false;
-  const update = (row: ObservedRow) => {
-    deferred.delete(row);
-    const shown = row.visible || row.pointer || row.focused;
+  let nearby: IntersectionObserver | undefined;
+  let ahead: IntersectionObserver | undefined;
+  let screen: IntersectionObserver | undefined;
+  let viewport: HTMLElement | undefined;
+
+  const update = (row: ObservedRow, shown: boolean) => {
     if (shown === row.shown) return;
     row.shown = shown;
     row.update(shown);
   };
-  const schedule = (row: ObservedRow) => {
-    row.cancelWork ??= scheduleFrameWork(() => {
-      row.cancelWork = undefined;
-      if (fastScroll && !row.pointer && !row.focused) return;
-      update(row);
-    });
-  };
   const publish = (row: ObservedRow) => {
-    if (row.deferHorizontal && scrollSettle !== undefined && !row.pointer && !row.focused) {
-      if (row.shown === row.visible) {
-        deferred.delete(row);
-        row.cancelWork?.();
-        row.cancelWork = undefined;
-        return;
-      }
-      deferred.add(row);
-      if (!fastScroll) schedule(row);
+    const shown = row.near || row.onScreen || row.pointer || row.focused;
+    if (shown && !row.shown && row.preload && !row.pointer && !row.focused) {
+      row.work ??= scheduleFrameWork(() => {
+        row.work = undefined;
+        update(row, true);
+      }, row.onScreen);
+      row.work.setOnScreen(row.onScreen);
       return;
     }
-    update(row);
+    row.work?.cancel();
+    row.work = undefined;
+    update(row, shown);
+  };
+  const reportNear: IntersectionObserverCallback = entries => batch(() => {
+    for (const entry of entries) {
+      const row = rows.get(entry.target as HTMLElement);
+      if (!row) continue;
+      row.near = entry.isIntersecting;
+      publish(row);
+    }
+  });
+  const reportScreen: IntersectionObserverCallback = entries => batch(() => {
+    for (const entry of entries) {
+      const row = rows.get(entry.target as HTMLElement);
+      if (!row) continue;
+      row.onScreen = entry.isIntersecting;
+      row.preload?.onScreen?.(row.onScreen);
+      publish(row);
+    }
+  });
+  const observe = (element: HTMLElement, row: ObservedRow) => {
+    if (!viewport) return;
+    if (row.preload) {
+      // Prepare in both directions so a reversal within the margin keeps the controls.
+      ahead ??= new IntersectionObserver(reportNear, { root: viewport, rootMargin: "256px 1152px" });
+      screen ??= new IntersectionObserver(reportScreen, { root: viewport });
+      ahead.observe(element);
+      screen.observe(element);
+    } else {
+      nearby ??= new IntersectionObserver(reportNear, { root: viewport, rootMargin: "256px 384px" });
+      nearby.observe(element);
+    }
   };
   const enclosing = (target: EventTarget | null): ObservedRow[] => {
     const found: ObservedRow[] = [];
     let element = target instanceof Element ? target : null;
-    while (element && element !== root()) {
+    while (element && element !== viewport) {
       const row = rows.get(element as HTMLElement);
       if (row) found.push(row);
       element = element.parentElement;
@@ -84,28 +105,8 @@ export function createTimelineViewport(root: () => HTMLElement | undefined) {
   onMount(() => {
     const element = root();
     if (!supported || !element) return;
-    let scrollLeft = element.scrollLeft;
-    const scroll = () => {
-      const next = element.scrollLeft;
-      if (scrollLeft === next) return;
-      fastScroll = Math.abs(next - scrollLeft) >= FAST_SCROLL_STEP_PX;
-      scrollLeft = next;
-      if (!fastScroll) for (const row of deferred) schedule(row);
-      clearTimeout(scrollSettle);
-      scrollSettle = setTimeout(() => {
-        scrollSettle = undefined;
-        fastScroll = false;
-        for (const row of deferred) schedule(row);
-      }, SCROLL_SETTLE_MS);
-    };
-    observer = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        const row = rows.get(entry.target as HTMLElement);
-        if (row) { row.visible = entry.isIntersecting; publish(row); }
-      }
-    }, { root: element, rootMargin: `256px ${HORIZONTAL_LOOKAHEAD_PX}px` });
-    for (const element of rows.keys()) observer.observe(element);
-    element.addEventListener("scroll", scroll, { passive: true });
+    viewport = element;
+    for (const [target, row] of rows) observe(target, row);
     element.addEventListener("pointerdown", down, true);
     element.addEventListener("focusin", focusIn);
     element.addEventListener("focusout", focusOut);
@@ -113,9 +114,10 @@ export function createTimelineViewport(root: () => HTMLElement | undefined) {
     window.addEventListener("pointercancel", release);
     window.addEventListener("blur", release);
     onCleanup(() => {
-      observer?.disconnect();
-      clearTimeout(scrollSettle);
-      element.removeEventListener("scroll", scroll);
+      nearby?.disconnect();
+      ahead?.disconnect();
+      screen?.disconnect();
+      viewport = undefined;
       element.removeEventListener("pointerdown", down, true);
       element.removeEventListener("focusin", focusIn);
       element.removeEventListener("focusout", focusOut);
@@ -126,18 +128,25 @@ export function createTimelineViewport(root: () => HTMLElement | undefined) {
   });
   return {
     supported,
-    observe(element: HTMLElement, update: (visible: boolean) => void, options?: { deferHorizontal: boolean }) {
-      if (!supported) { update(true); return; }
+    observe(element: HTMLElement, update: (shown: boolean) => void, preload?: Preload) {
+      if (!supported) {
+        preload?.onScreen?.(true);
+        update(true);
+        return;
+      }
       const row: ObservedRow = {
-        visible: false, shown: false, pointer: false, focused: false,
-        deferHorizontal: options?.deferHorizontal ?? false, update,
+        near: false, onScreen: false, shown: false, pointer: false, focused: false, preload, update,
       };
       rows.set(element, row);
-      observer?.observe(element);
+      observe(element, row);
       onCleanup(() => {
-        observer?.unobserve(element);
-        deferred.delete(row);
-        row.cancelWork?.();
+        if (preload) {
+          ahead?.unobserve(element);
+          screen?.unobserve(element);
+        } else {
+          nearby?.unobserve(element);
+        }
+        row.work?.cancel();
         rows.delete(element);
       });
     },

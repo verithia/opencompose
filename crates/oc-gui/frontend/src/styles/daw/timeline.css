@@ -1731,6 +1731,14 @@ button.tempo-point {
   inset-block: 0;
 }
 
+/* Keep the tinted fill and header on passive score audio while scrolling. */
+.playlist-item :where(.audio-clip-block:not(.selected, .dragging, :hover, :focus-visible)) {
+  background-blend-mode: normal;
+  background-image: none;
+  box-shadow: none;
+  transition: none;
+}
+
 .playlist-item :is(.audio-clip-block, .playlist-note-group, .playlist-mini-audio) {
   pointer-events: auto;
 }

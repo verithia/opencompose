@@ -312,6 +312,11 @@ impl super::RenderState {
             .map(|&index| self.events[index].event.clone())
             .collect();
         let has_musical = events.iter().any(super::is_musical_event);
+        let silent = super::clip_only_lane(
+            &deferred.project.tracks[self.source_tracks[lane]],
+            &deferred.tracks[lane],
+            has_musical,
+        );
         let request = super::LaneLoadRequest {
             generation: deferred.generation,
             lane,
@@ -319,7 +324,7 @@ impl super::RenderState {
             preset_definitions: Arc::clone(&deferred.preset_definitions),
             tracks: Arc::clone(&deferred.tracks),
             events,
-            has_musical,
+            silent,
             soundfont_path: self.soundfont_path.clone(),
             sample_rate: self.sample_rate,
             root: self.root.clone(),
@@ -391,6 +396,7 @@ impl super::RenderState {
         self.sustain_history[lane] = self.sustain_for_lane(lane);
         self.source_chains[lane] = chain;
         self.source_specs[lane] = spec;
+        self.extend_instrument_horizon()?;
 
         let target = self.source_tracks[lane];
         let planned = self.track_latency_plan.get(target).copied().unwrap_or(0);

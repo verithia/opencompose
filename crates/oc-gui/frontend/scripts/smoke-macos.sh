@@ -8,20 +8,19 @@
 #   npm run smoke:macos                       # default bundle path
 #   npm run smoke:macos -- /path/OpenCompose.app
 #
-# Target dir follows CARGO_TARGET_DIR, so the same script works for the default
-# src-tauri/target and for an isolated build cache.
+# Target dir follows CARGO_TARGET_DIR, or the Cargo workspace target directory.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRONTEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-TAURI_DIR="$FRONTEND_DIR/src-tauri"
+WORKSPACE_DIR="$(cd "$FRONTEND_DIR/../../.." && pwd)"
 
 ALIVE_SECONDS="${SMOKE_ALIVE_SECONDS:-8}"
 APP_PATH="${1:-}"
 
 if [[ -z "$APP_PATH" ]]; then
-  TARGET_DIR="${CARGO_TARGET_DIR:-$TAURI_DIR/target}"
+  TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE_DIR/target}"
   APP_PATH="$TARGET_DIR/release/bundle/macos/OpenCompose.app"
 fi
 
@@ -30,15 +29,11 @@ fail() { echo "smoke: FAIL $*" >&2; exit 1; }
 [[ -d "$APP_PATH" ]] || fail "bundle not found: $APP_PATH"
 [[ -f "$APP_PATH/Contents/Info.plist" ]] || fail "no Info.plist in $APP_PATH"
 
-BUNDLE_EXE="$(plutil -extract CFBundleExecutable raw -o - "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+BUNDLE_EXE="$(plutil -extract CFBundleExecutable raw -expect string -o - "$APP_PATH/Contents/Info.plist" 2>/dev/null)" \
+  || fail "Info.plist has no valid CFBundleExecutable"
+[[ -n "$BUNDLE_EXE" && "$BUNDLE_EXE" != */* ]] || fail "invalid CFBundleExecutable name"
 BIN="$APP_PATH/Contents/MacOS/$BUNDLE_EXE"
-if [[ -z "$BUNDLE_EXE" || ! -x "$BIN" ]]; then
-  BIN=""
-  for candidate in "$APP_PATH/Contents/MacOS"/*; do
-    if [[ -f "$candidate" && -x "$candidate" ]]; then BIN="$candidate"; break; fi
-  done
-fi
-[[ -n "$BIN" ]] || fail "no executable in $APP_PATH/Contents/MacOS"
+[[ -f "$BIN" && -x "$BIN" ]] || fail "declared bundle executable is missing or non-executable: $BIN"
 
 echo "smoke: bundle $APP_PATH"
 echo "smoke: binary $BIN ($(du -h "$BIN" | cut -f1))"
@@ -48,18 +43,20 @@ node "$SCRIPT_DIR/check-version.mjs" --bundle "$APP_PATH"
 SIGNATURE="$(codesign -dv "$APP_PATH" 2>&1 | head -3 || true)"
 echo "smoke: signature: ${SIGNATURE:-<none>}"
 
-LOG="$(mktemp -t opencompose-smoke)"
+TMP_DIR="$(mktemp -d -t opencompose-smoke)"
+LOG="$TMP_DIR/log"
 CRASH_DIR="$HOME/Library/Logs/DiagnosticReports"
-CRASH_MARK="$(mktemp -t opencompose-crash-mark)"
-START_EPOCH="$(date +%s)"
+CRASH_MARK="$TMP_DIR/crash-mark"
 
 cleanup() {
   if [[ -n "${PID:-}" ]] && kill -0 "$PID" 2>/dev/null; then
     kill -KILL "$PID" 2>/dev/null || true
   fi
-  rm -f "$CRASH_MARK"
+  rm -f "$LOG" "$CRASH_MARK"
+  rmdir "$TMP_DIR"
 }
 trap cleanup EXIT
+touch "$CRASH_MARK"
 
 echo "smoke: launching"
 "$BIN" >"$LOG" 2>&1 &
@@ -111,6 +108,4 @@ if [[ -s "$LOG" ]]; then
 else
   echo "smoke: log empty (release log level is Warn)"
 fi
-rm -f "$LOG"
-
 echo "smoke: PASS - bundle launched, stayed alive $((10 + ALIVE_SECONDS))s, quit, no crash report"

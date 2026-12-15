@@ -190,6 +190,7 @@ mod report;
 use report::{Check, Report, Site};
 mod check;
 mod routes;
+pub use routes::{BusRouteEditError, BusRouteOption, BusRouteTarget, RouteRefusal};
 mod targets;
 mod timing;
 mod values;
@@ -573,7 +574,7 @@ pub fn validate(document: &Document<'_>) -> Vec<Finding> {
 }
 
 pub fn validate_with(document: &Document<'_>, caps: &Capabilities) -> Vec<Finding> {
-    run(&document.project, caps, Some(document))
+    run(&document.project, caps, Some(document)).0
 }
 impl Project {
     /// Edited and deserialized projects have identities but no source spans.
@@ -581,7 +582,7 @@ impl Project {
         self.validate_with(&Capabilities::default())
     }
     pub fn validate_with(&self, caps: &Capabilities) -> Vec<Finding> {
-        run(self, caps, None)
+        run(self, caps, None).0
     }
 }
 
@@ -603,36 +604,47 @@ struct Context<'a> {
     mixes: HashMap<(InstrumentId, CanonicalOutput), Option<&'a OutputMix>>,
 }
 
-fn run(project: &Project, caps: &Capabilities, document: Option<&Document>) -> Vec<Finding> {
+impl<'a> Context<'a> {
+    fn new(project: &'a Project, caps: &'a Capabilities) -> Self {
+        Self {
+            project,
+            caps,
+            presets: project
+                .presets
+                .iter()
+                .map(|p| (p.name.as_str(), p))
+                .collect(),
+            clips: project
+                .definitions()
+                .map(|c| (c.name.as_str(), c))
+                .collect(),
+            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            ports: routing::PortCatalog::new(project, caps),
+            windows: HashMap::new(),
+            active: HashSet::new(),
+            local: HashSet::new(),
+            entries: HashMap::new(),
+            pad_notes: HashMap::new(),
+            placements: HashMap::new(),
+            mixes: HashMap::new(),
+        }
+    }
+}
+
+fn run(
+    project: &Project,
+    caps: &Capabilities,
+    document: Option<&Document>,
+) -> (Vec<Finding>, bool) {
     let mut report = Report::new(document, caps);
     if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
-        return report.finish(Err(Some(warning.span)));
+        return (report.finish(Err(Some(warning.span))), false);
     }
-    let mut context = Context {
-        project,
-        caps,
-        presets: project
-            .presets
-            .iter()
-            .map(|p| (p.name.as_str(), p))
-            .collect(),
-        clips: project
-            .definitions()
-            .map(|c| (c.name.as_str(), c))
-            .collect(),
-        buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
-        ports: routing::PortCatalog::new(project, caps),
-        windows: HashMap::new(),
-        active: HashSet::new(),
-        local: HashSet::new(),
-        entries: HashMap::new(),
-        pad_notes: HashMap::new(),
-        placements: HashMap::new(),
-        mixes: HashMap::new(),
-    };
+    let mut context = Context::new(project, caps);
     let result = context
         .check(&mut report)
         .and_then(|()| context.automation(&mut report))
         .and_then(|()| context.routes(&mut report));
-    report.finish(result)
+    let needs_output_facts = result == Ok(true);
+    (report.finish(result.map(|_| ())), needs_output_facts)
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn bounded_tail_samples(reported: u32, sample_rate: u32) -> u64 {
+pub fn bounded_tail_samples(reported: u32, sample_rate: u32) -> u64 {
     let cap = u64::from(sample_rate) * u64::from(MAX_DECLARED_PLUGIN_TAIL_SECONDS);
     u64::from(reported).min(cap)
 }

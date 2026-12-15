@@ -3,6 +3,83 @@ use crate::address::{CanonicalOwner, CanonicalPoint};
 use FindingKind as F;
 use routing::{DetectorReceiver, DetectorRequest, OutputLookup, ReceiverExpansion, RouteIssue};
 
+/// The existing main-audio destinations shown by an output route picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BusRouteTarget {
+    Master,
+    Bus { bus_id: BusId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteRefusal {
+    Duplicate,
+    Feedback,
+    NeedsOutputFacts,
+}
+
+#[derive(Debug)]
+pub enum BusRouteEditError {
+    Invalid(Box<Finding>),
+    NeedsOutputFacts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BusRouteOption {
+    pub to: BusRouteTarget,
+    pub refusal: Option<RouteRefusal>,
+}
+
+impl Project {
+    /// Inspect existing master and bus connections for one output. The optional
+    /// index replaces a send in the effective route list. The caller supplies
+    /// the staged project for an occurrence edit. An absent result means the
+    /// output or editable send no longer exists.
+    pub fn bus_route_options(
+        &self,
+        clip: &str,
+        instrument: &str,
+        output: &OutputSelector,
+        replace: Option<usize>,
+        caps: &Capabilities,
+    ) -> Result<Option<Vec<BusRouteOption>>, Box<Finding>> {
+        let mut report = Report::new(None, caps);
+        let mut context = Context::new(self, caps);
+        let result = context.check(&mut report).and_then(|()| {
+            let graph = context.graph(&mut report)?;
+            graph.0.check(&mut report)?;
+            context.bus_options(&graph, clip, instrument, output, replace, &mut report)
+        });
+        // A validation failure must never look like an empty, valid catalog.
+        let status = result.as_ref().map(|_| ()).map_err(|span| *span);
+        if let Some(error) = report
+            .finish(status)
+            .into_iter()
+            .find(|f| f.severity() == Severity::Error)
+        {
+            return Err(Box::new(error));
+        }
+        Ok(result.ok().flatten())
+    }
+
+    /// Validate a staged connection to an existing destination. Feedback can
+    /// only be ruled out when the routing graph binds every authored output.
+    pub fn validate_bus_route_edit(&self, caps: &Capabilities) -> Result<(), BusRouteEditError> {
+        let (findings, needs_output_facts) = run(self, caps, None);
+        if let Some(error) = findings
+            .into_iter()
+            .find(|f| f.severity() == Severity::Error)
+        {
+            return Err(BusRouteEditError::Invalid(Box::new(error)));
+        }
+        if needs_output_facts {
+            return Err(BusRouteEditError::NeedsOutputFacts);
+        }
+        Ok(())
+    }
+}
+
 /// Keep outputs separate: a dependency on one auxiliary output does not
 /// create feedback through an unrelated port.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
@@ -23,9 +100,11 @@ struct Graph<'a> {
     ids: HashMap<Node, usize>,
     names: Vec<String>,
     edges: Vec<Vec<Edge<'a>>>,
+    needs_output_facts: bool,
 }
 impl<'a> Graph<'a> {
     fn node(&mut self, node: Node, name: impl FnOnce() -> String) -> usize {
+        self.needs_output_facts |= matches!(node, Node::Output(_, CanonicalOutput::Named(_)));
         *self.ids.entry(node).or_insert_with(|| {
             self.names.push(name());
             self.edges.push(vec![]);
@@ -44,6 +123,29 @@ impl<'a> Graph<'a> {
         self.edges[from].push(Edge { to, kind, site });
         Ok(())
     }
+    fn upstream(&self, source: usize, site: Site<'_>, r: &mut Report) -> Check<Vec<bool>> {
+        let count = self.edges.len();
+        r.expand::<Vec<usize>>(count, site)?;
+        let mut incoming = vec![Vec::new(); count];
+        for (from, row) in self.edges.iter().enumerate() {
+            r.expand::<usize>(row.len(), site)?;
+            for edge in row {
+                incoming[edge.to].push(from);
+            }
+        }
+        let mut seen = vec![false; count];
+        let mut stack = vec![source];
+        seen[source] = true;
+        while let Some(node) = stack.pop() {
+            for &parent in &incoming[node] {
+                if !std::mem::replace(&mut seen[parent], true) {
+                    stack.push(parent);
+                }
+            }
+        }
+        Ok(seen)
+    }
+
     fn check(&self, r: &mut Report) -> Check {
         // A stack of (node, next edge) bounds traversal by graph size even
         // for a chain that exceeds the native call stack.
@@ -88,7 +190,13 @@ impl<'a> Graph<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub(super) fn routes(&self, r: &mut Report) -> Check {
+    pub(super) fn routes(&self, r: &mut Report) -> Check<bool> {
+        let (graph, _) = self.graph(r)?;
+        graph.check(r)?;
+        Ok(graph.needs_output_facts)
+    }
+
+    fn graph(&self, r: &mut Report) -> Check<(Graph<'a>, OutputLookup<'_>)> {
         let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
         let mut graph = Graph::default();
         graph.node(Node::Master, || "master".into());
@@ -185,13 +293,14 @@ impl<'a> Context<'a> {
                 let (to, aux) = match self.destination(route, &graph, &lookup) {
                     Ok(dest) => dest,
                     Err(issue) => {
+                        graph.needs_output_facts |= matches!(*issue, F::OutputFacts { .. });
                         r.issue(at, *issue)?;
                         continue;
                     }
                 };
                 let unique = match &route.name {
                     Some(name) => named.insert(name),
-                    None => unnamed.insert((to, aux, route.scope.clone().unwrap_or_default())),
+                    None => unnamed.insert(unnamed_key((to, aux), route.scope.as_ref())),
                 };
                 if !unique {
                     r.issue(
@@ -210,8 +319,83 @@ impl<'a> Context<'a> {
             }
         }
         self.controls(&mut graph, r)?;
-        graph.check(r)
+        Ok((graph, lookup))
     }
+
+    fn bus_options(
+        &self,
+        (graph, lookup): &(Graph, OutputLookup),
+        clip: &str,
+        instrument: &str,
+        output: &OutputSelector,
+        replace: Option<usize>,
+        report: &mut Report,
+    ) -> Check<Option<Vec<BusRouteOption>>> {
+        let Some(source) = self.output_node(graph, clip, instrument, output) else {
+            return Ok(None);
+        };
+        let entry = self.entries[&(clip, instrument)];
+        let preset = self.presets[entry.preset.as_str()];
+        let Ok(port) = self.output(preset.id, output) else {
+            return Ok(None);
+        };
+        let mix = self.mixes.get(&(entry.id, port)).and_then(|mix| *mix);
+        let routes = mix
+            .map_or(&AuthoredRoutes::Omitted, |mix| &mix.routes)
+            .effective();
+        let replaced = if let Some(index) = replace {
+            let Some(route) = routes
+                .get(index)
+                .filter(|route| !matches!(route.scope, Some(RouteScope::Placement(_))))
+            else {
+                return Ok(None);
+            };
+            Some(route)
+        } else {
+            None
+        };
+
+        let at = Site {
+            owner: clip,
+            entry: Some(instrument),
+            span: None,
+        };
+        let upstream = graph.upstream(source, at, report)?;
+        report.expand::<BusRouteOption>(self.project.buses.len() + 1, at)?;
+        let occupied: HashSet<_> = routes
+            .iter()
+            .enumerate()
+            .filter(|(index, route)| Some(*index) != replace && route.name.is_none())
+            .filter_map(|(_, route)| {
+                let endpoint = self.destination(route, graph, lookup).ok()?;
+                Some(unnamed_key(endpoint, route.scope.as_ref()))
+            })
+            .collect();
+        let choice = |to, node| {
+            let key = unnamed_key((node, None), replaced.and_then(|r| r.scope.as_ref()));
+            let refusal = if graph.needs_output_facts {
+                Some(RouteRefusal::NeedsOutputFacts)
+            } else if upstream[node] {
+                Some(RouteRefusal::Feedback)
+            } else if replaced.is_none_or(|r| r.name.is_none()) && occupied.contains(&key) {
+                Some(RouteRefusal::Duplicate)
+            } else {
+                None
+            };
+            BusRouteOption { to, refusal }
+        };
+        Ok(Some(
+            std::iter::once(choice(BusRouteTarget::Master, graph.ids[&Node::Master]))
+                .chain(self.project.buses.iter().map(|bus| {
+                    choice(
+                        BusRouteTarget::Bus { bus_id: bus.id },
+                        graph.ids[&Node::Bus(bus.id)],
+                    )
+                }))
+                .collect(),
+        ))
+    }
+
     fn output_node(
         &self,
         graph: &Graph,
@@ -368,6 +552,7 @@ impl<'a> Context<'a> {
                 let (target, _) = match self.target(&t.target, None) {
                     Ok(v) => v,
                     Err(e) => {
+                        graph.needs_output_facts |= matches!(*e, F::OutputFacts { .. });
                         r.issue(at, *e)?;
                         continue;
                     }
@@ -420,3 +605,10 @@ impl<'a> Context<'a> {
 }
 
 type Endpoint = (usize, Option<(EffectId, u32)>);
+
+fn unnamed_key(
+    (node, input): Endpoint,
+    scope: Option<&RouteScope>,
+) -> (usize, Option<(EffectId, u32)>, RouteScope) {
+    (node, input, scope.cloned().unwrap_or_default())
+}

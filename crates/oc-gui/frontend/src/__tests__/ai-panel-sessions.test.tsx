@@ -343,8 +343,9 @@ const messageRows = () => {
 /** A promise the test resolves when it wants the provider to answer. */
 function held() {
   let resolve!: (value: unknown) => void;
-  const promise = new Promise((ok) => { resolve = ok; });
-  return { promise, resolve };
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
 }
 
 async function mountPanel() {
@@ -352,6 +353,15 @@ async function mountPanel() {
   const view = render(panel);
   await waitFor(() => expect(invokeMock.mock.calls.some(([command]) => command === "sessions_list")).toBe(true));
   await waitFor(() => expect(invokeMock.mock.calls.some(([command]) => command === "ai_tools")).toBe(true));
+  return view;
+}
+
+/** Mount a panel on the already loaded document, as moving the panel does. */
+async function remountPanel() {
+  const lists = () => invokeMock.mock.calls.filter(([command]) => command === "sessions_list").length;
+  const before = lists();
+  const view = render(panel);
+  await waitFor(() => expect(lists()).toBeGreaterThan(before));
   return view;
 }
 
@@ -527,6 +537,149 @@ describe("Explicit desktop conversations", () => {
     await waitFor(() => expect(fresh().disabled).toBe(false));
     expect(aiSession.open()).toBeNull();
     expect(openTitle()).not.toBe("New session");
+  });
+
+  it.each([false, true])("remembers a New conversation when the panel closes before its reply (prior=%s)", async (prior) => {
+    backend.projectPath = empty().project_path!;
+    const scope = "/music\n/music/song.ocp";
+    if (prior) aiSession.setOpenScoped(scope, "s1");
+    else backend.sessions = [];
+    const gate = held();
+    interceptStart(() => gate.promise);
+    const view = await mountPanel();
+    if (prior) await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    fireEvent.click(fresh());
+    view.unmount();
+    const created = empty();
+    backend.sessions = [created, ...backend.sessions];
+    gate.resolve(created);
+    await waitFor(() => expect(aiSession.open()).toBe("empty"));
+    expect(aiSession.rememberedOpen(scope)).toBe("empty");
+    const again = await remountPanel();
+    await waitFor(() => expect(openTitle()).toBe("New session"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "empty" }));
+    again.unmount();
+  });
+
+  it.each([false, true])("keeps the native lock on New while another panel mounts (prior=%s)", async (prior) => {
+    backend.projectPath = empty().project_path!;
+    const scope = "/music\n/music/song.ocp";
+    if (prior) aiSession.setOpenScoped(scope, "s1");
+    else backend.sessions = [];
+    const gate = held();
+    let nativeSelected: string | null = prior ? "s1" : null;
+    let finishOldRestore: (() => void) | undefined;
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (command === "sessions_start") {
+        const created = empty();
+        backend.sessions = [created, ...backend.sessions];
+        nativeSelected = created.id;
+        return gate.promise;
+      }
+      if (command === "sessions_open") {
+        const id = (args as { id: string }).id;
+        if (id === "s1" && nativeSelected === "empty") {
+          // Native keeps the same lock when the panel opens the current id.
+          // An old restore that starts here could publish after that open.
+          const previous = nativeSelected;
+          return new Promise(resolve => {
+            finishOldRestore = () => {
+              if (nativeSelected === previous) nativeSelected = id;
+              resolve(original(command, args));
+            };
+          });
+        }
+        nativeSelected = id;
+      }
+      return original(command, args);
+    });
+    const first = await mountPanel();
+    if (prior) await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    const opens = () => invokeMock.mock.calls.filter(([command]) => command === "sessions_open").length;
+    const before = opens();
+    fireEvent.click(fresh());
+    expect(nativeSelected).toBe("empty");
+    first.unmount();
+    await remountPanel();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(opens()).toBe(before);
+    gate.resolve(empty());
+    await waitFor(() => expect(openTitle()).toBe("New session"));
+    expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "empty" });
+    finishOldRestore?.();
+    await Promise.resolve();
+    expect(nativeSelected).toBe("empty");
+    expect(aiSession.rememberedOpen(scope)).toBe("empty");
+  });
+
+  it("restores the cached conversation after a pending New is refused", async () => {
+    backend.projectPath = empty().project_path!;
+    aiSession.rememberOpen("/music\n/music/song.ocp", "s1");
+    const gate = held();
+    interceptStart(() => gate.promise);
+    const first = await mountPanel();
+    await waitFor(() => expect(openTitle()).toBe("intro idea"));
+    fireEvent.click(fresh());
+    first.unmount();
+    await remountPanel();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(invokeMock.mock.calls.filter(([command]) => command === "sessions_open")).toHaveLength(1);
+
+    gate.reject({ kind: "conflict", message: "Check the open project." });
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "sessions_open")).toHaveLength(2));
+    await waitFor(() => expect(messageRows()).toHaveLength(2));
+    expect(openTitle()).toBe("intro idea");
+  });
+
+  it("clears the untitled composer when New finishes after moving the panel", async () => {
+    backend.sessions = [];
+    const gate = held();
+    interceptStart(() => gate.promise);
+    const first = await mountPanel();
+    fireEvent.input(input(), { target: { value: "Untitled draft" } });
+    fireEvent.click(fresh());
+    first.unmount();
+    await remountPanel();
+    expect(input()).toHaveValue("Untitled draft");
+    gate.resolve(null);
+    await waitFor(() => expect(input()).toHaveValue(""));
+    expect(aiSession.open()).toBeNull();
+  });
+
+  it("rejects a disposed panel's New reply after replacing the same project path", async () => {
+    backend.projectPath = empty().project_path!;
+    const gate = held();
+    interceptStart(() => gate.promise);
+    const first = await mountPanel();
+    fireEvent.click(fresh());
+    first.unmount();
+    const generation = store.documentIdentity().generation;
+    await store.initProject();
+    expect(store.documentIdentity().generation).not.toBe(generation);
+    gate.resolve(empty());
+    await gate.promise;
+    expect(aiSession.open()).toBeNull();
+    expect(aiSession.rememberedOpen("/music\n/music/song.ocp")).toBeNull();
+  });
+
+  it("keeps a later explicit switch when a New reply reaches the disposed panel", async () => {
+    backend.projectPath = empty().project_path!;
+    backend.sessions.push(session({ id: "s2", title: "Other session", project_path: backend.projectPath }));
+    const gate = held();
+    interceptStart(() => gate.promise);
+    const first = await mountPanel();
+    fireEvent.click(fresh());
+    first.unmount();
+    await remountPanel();
+    await openSwitcher();
+    fireEvent.click(screen.getByText("Other session"));
+    await waitFor(() => expect(openTitle()).toBe("Other session"));
+    backend.sessions.push(empty());
+    gate.resolve(empty());
+    await gate.promise;
+    expect(aiSession.open()).toBe("s2");
+    expect(openTitle()).toBe("Other session");
   });
 });
 
@@ -1523,6 +1676,37 @@ describe("the draft and the open conversation outlive the panel", () => {
     await mountPanel();
     await waitFor(() => expect(openTitle()).toBe("intro idea"));
     expect(aiSession.open()).toBe("s1");
+  });
+
+  it.each([
+    { nextFile: "one.ocp", rejects: false },
+    { nextFile: "two.ocp", rejects: true },
+  ])("preserves the cached conversation when a delayed restore settles after opening $nextFile", async ({ nextFile, rejects }) => {
+    const folder = "/Users/me/songs";
+    backend.projectPath = `${folder}/one.ocp`;
+    const scope = `${folder}\n${backend.projectPath}`;
+    aiSession.setOpenScoped(scope, "s1");
+    aiSession.setDraft("Keep this draft");
+    const gate = held();
+    const original = invokeMock.getMockImplementation()!;
+    const page = await original("sessions_open", { id: "s1" });
+    invokeMock.mockImplementation((command: string, args?: unknown) =>
+      command === "sessions_open" ? gate.promise : original(command, args));
+    await mountPanel();
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sessions_open", { id: "s1" }));
+
+    const generation = store.documentIdentity().generation;
+    backend.projectPath = `${folder}/${nextFile}`;
+    await store.initProject();
+    expect(store.documentIdentity().generation).not.toBe(generation);
+    if (rejects) gate.reject(new Error("Conversation could not be opened"));
+    else gate.resolve(page);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    expect(aiSession.rememberedOpen(scope)).toBe("s1");
+    expect(aiSession.open()).toBe("s1");
+    expect(input()).toHaveValue("Keep this draft");
+    expect(messageRows()).toHaveLength(0);
   });
 
   it("comes back on the conversation it was showing, repainted from the store", async () => {

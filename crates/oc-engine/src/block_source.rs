@@ -1063,6 +1063,7 @@ impl BlockSource {
 pub struct SmartSource {
     source: BlockSource,
     gate: idle_gate::IdleGate,
+    declared_tail_samples: u32,
     /// An instrument event arrived since the last block.
     input: bool,
     /// Test hook: the lane stands in for a plugin that cannot restore its DSP
@@ -1078,6 +1079,34 @@ pub struct SmartSource {
 static NEXT_SOURCE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SmartSource {
+    /// The instrument release budget captured when this lane is prepared.
+    pub fn declared_tail_samples(&self) -> u32 {
+        self.declared_tail_samples
+    }
+
+    /// SoundFont regions and envelopes depend on the prepared lane score.
+    pub fn prepares_score_regions(&self) -> bool {
+        matches!(self.source, BlockSource::SoundFont(_))
+    }
+
+    /// Restartable engine-owned lanes can be recycled after a playback pass.
+    pub fn can_restart_without_host(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.non_rewindable {
+            return false;
+        }
+        matches!(
+            self.source,
+            BlockSource::Synth(_)
+                | BlockSource::Performance(_)
+                | BlockSource::Sampler(_)
+                | BlockSource::DrumKit(_)
+                | BlockSource::SoundFont(_)
+                | BlockSource::Builtin { .. }
+                | BlockSource::Silent
+        )
+    }
+
     /// Whether opening a stopped project may process this source's score.
     pub fn can_prefill_before_play(&self) -> bool {
         match &self.source {
@@ -1129,7 +1158,8 @@ impl SmartSource {
     /// Enable the gate unless the lane opts out. Built-in sources have no
     /// reported tail and keep processing.
     pub fn new(source: BlockSource, sample_rate: u32, smart_disable: bool) -> Self {
-        let mut gate = match source.plugin_tail_samples() {
+        let declared_tail = source.plugin_tail_samples();
+        let mut gate = match declared_tail {
             Some(tail) => idle_gate::IdleGate::new(sample_rate, Some(tail), !smart_disable),
             None => idle_gate::IdleGate::disabled(),
         };
@@ -1137,6 +1167,7 @@ impl SmartSource {
         Self {
             source,
             gate,
+            declared_tail_samples: declared_tail.unwrap_or(0),
             input: false,
             #[cfg(any(test, feature = "test-support"))]
             non_rewindable: false,

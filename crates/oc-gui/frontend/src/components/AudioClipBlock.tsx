@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show, untrack } from "solid-js";
 import type { AudioClip, BarBeat } from "../types/project";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
@@ -24,7 +24,7 @@ import type { AudioClipEnvelope } from "../stores/api";
 import { useTooltip, type TooltipContent } from "./Tooltip";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
 import { beginPointerDrag } from "../utils/pointerDrag";
-import { scheduleFrameWork } from "../utils/frameWorkQueue";
+import { scheduleFrameWork, type FrameWork } from "../utils/frameWorkQueue";
 
 const MIN_QUARTERS = 0.25;
 const LABEL_HEIGHT = 15;
@@ -107,6 +107,10 @@ const MIN_LOOP_SECONDS = 0.1;
 
 type DragMode = "move" | "trim-start" | "trim-end" | "stretch-end" | "gain" | "fade-in" | "fade-out" | "slip" | "loop";
 
+function hasReadout(mode: DragMode): boolean {
+  return mode === "gain" || mode === "fade-in" || mode === "fade-out" || mode === "slip" || mode === "loop";
+}
+
 interface DragSession {
   mode: DragMode;
   pointerId: number;
@@ -146,6 +150,7 @@ export interface AudioClipBlockProps {
   height: number;
   /** Quarter at the containing clip's left edge, when the timeline virtualizes it. */
   originQuarter?: number;
+  onScreen?: boolean;
   pxPerBeat: number;
   selected: boolean;
   tooltipContent: () => TooltipContent | null;
@@ -199,7 +204,7 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
   const tooltip = useTooltip(() => props.tooltipContent());
 
   const clock = () => projectClock(store.project.properties);
-  const bounds = () => audioClipBounds(clock(), props.clip);
+  const bounds = createMemo(() => audioClipBounds(clock(), props.clip));
   const startQuarter = () => bounds().startQuarter;
   const endQuarter = () => bounds().endQuarter;
 
@@ -238,9 +243,9 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
   };
   const clipDurationSeconds = () =>
     Math.max(0, clock().secondsAt(endQuarter()) - clock().secondsAt(startQuarter()));
-  const gainDb = () => preview().gainDb;
-  const fadeIn = () => preview().fadeIn;
-  const fadeOut = () => preview().fadeOut;
+  const gainDb = createMemo(() => preview().gainDb);
+  const fadeIn = createMemo(() => preview().fadeIn);
+  const fadeOut = createMemo(() => preview().fadeOut);
   const waveHeight = () => Math.max(1, Math.round(props.height - LABEL_HEIGHT));
   const gainY = () => LABEL_HEIGHT + gainLineY(gainDb(), waveHeight());
 
@@ -259,8 +264,8 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
   const durationRatio = (mediaSeconds: number) =>
     clipDurationRatio(props.clip, clipDurationSeconds(), mediaSeconds);
   const warpMarkers = () => processingBypassed() ? [] : props.clip.warp_markers ?? [];
-  const stretchPreview = () => session()?.mode === "stretch-end" && !props.clip.bypass_processing && clipDurationSeconds() > 0
-    ? durationSeconds() / clipDurationSeconds() : 1;
+  const stretchPreview = createMemo(() => session()?.mode === "stretch-end" && !props.clip.bypass_processing && clipDurationSeconds() > 0
+    ? durationSeconds() / clipDurationSeconds() : 1);
   const [warpPreview, setWarpPreview] = createSignal<{ index: number; target: number } | null>(null);
   const displayedWarpMarkers = () => {
     const active = warpPreview();
@@ -298,9 +303,10 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
         ? i18n.t("clip.nothingToSlip")
         : null;
 
-  const loopSeconds = () => preview().loopSeconds;
+  const loopSeconds = createMemo(() => preview().loopSeconds);
+  const offsetSeconds = createMemo(() => preview().offsetSeconds);
   /// Match the engine's loop window, clamped to the media after the offset.
-  const loopPeriod = () => Math.min(loopSeconds(), Math.max(0, contentSeconds() - preview().offsetSeconds));
+  const loopPeriod = createMemo(() => Math.min(loopSeconds(), Math.max(0, contentSeconds() - offsetSeconds())));
   const loopPosition = (elapsed: number) => {
     const start = preview().startQuarter;
     return (clock().quarterAtSeconds(clock().secondsAt(start) + elapsed * stretchPreview()) - start) * props.pxPerBeat;
@@ -336,7 +342,7 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
 
   const readout = createMemo(() => {
     const drag = session();
-    if (!drag || !drag.active) return null;
+    if (!drag?.active || !hasReadout(drag.mode)) return null;
     if (drag.mode === "slip") {
       const limit =
         drag.offsetSeconds <= 1e-9
@@ -392,6 +398,19 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
 
   const showWaveform = createMemo(() =>
     visible() && (props.originQuarter === undefined || widthPx() >= 8));
+  const fixedTempoMove = createMemo(() => session()?.mode === "move" && !store.project.properties.tempo_map?.length);
+  // A constant-tempo move shifts the block without changing its media-to-pixel mapping.
+  const waveformRange = createMemo(() => {
+    const drag = session();
+    if (drag && fixedTempoMove()) return { start: drag.originStartQuarter, end: drag.originEndQuarter };
+    return { start: preview().startQuarter, end: preview().endQuarter };
+  }, undefined, { equals: (a, b) => a.start === b.start && a.end === b.end });
+  const paintingEdit = createMemo(() => (session() !== null && !fixedTempoMove()) || warpPreview() !== null);
+  let pendingPaint: FrameWork | undefined;
+  createEffect(() => {
+    const onScreen = props.onScreen ?? false;
+    pendingPaint?.setOnScreen(onScreen);
+  });
 
   createEffect(() => {
     if (!showWaveform()) return;
@@ -412,22 +431,24 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
     const accent = props.color;
     const canvas = canvasRef;
     if (!canvas) return;
-    const width = Math.max(1, Math.min(MAX_CANVAS_WIDTH, Math.round(widthPx())));
+    const range = waveformRange();
+    const quarters = range.end - range.start;
+    const width = Math.max(2, Math.min(MAX_CANVAS_WIDTH, Math.round(quarters * props.pxPerBeat)));
     const height = waveHeight();
     const dpr = window.devicePixelRatio || 1;
     const pyramid = peaksFor(props.clip.file);
-    const range = preview();
-    const duration = durationSeconds();
-    const offset = range.offsetSeconds;
+    const clockNow = clock();
+    const startSeconds = clockNow.secondsAt(range.start);
+    const duration = Math.max(0, clockNow.secondsAt(range.end) - startSeconds);
+    const offset = offsetSeconds();
     // Peak data is in source time, while clip edits and fades use output time.
     const mediaSeconds = pyramid ? pyramid.frames / pyramid.sample_rate : 0;
     const ratio = durationRatio(mediaSeconds);
     const markers = displayedWarpMarkers();
     const scale = stretchPreview();
-    const startSeconds = clock().secondsAt(range.startQuarter);
     const elapsedAt = (fraction: number) => {
-      const quarter = range.startQuarter + fraction * (range.endQuarter - range.startQuarter);
-      return Math.max(0, clock().secondsAt(quarter) - startSeconds) / scale;
+      const quarter = range.start + fraction * quarters;
+      return Math.max(0, clockNow.secondsAt(quarter) - startSeconds) / scale;
     };
     const frameAt = (target: number) => {
       let previousSource = 0;
@@ -454,7 +475,7 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
         : [[frameAt(offset + elapsedAt(start)), frameAt(offset + elapsedAt(end))]],
       durationSeconds: duration,
       offsetSeconds: offset,
-      loopSeconds: preview().loopSeconds,
+      loopSeconds: loopSeconds(),
       reverse: props.clip.reverse,
       durationRatio: ratio,
       contentSeconds: contentSeconds(),
@@ -480,8 +501,13 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
       const { waveform: color, envelope: envelopeColor, halo: envelopeHalo } = waveformInk(canvas, theme, accent);
       paintWaveform(context, { ...request, color, envelopeColor, envelopeHalo });
     };
-    if (props.originQuarter !== undefined && !session() && !warpPreview()) {
-      onCleanup(scheduleFrameWork(paint));
+    if (props.originQuarter !== undefined && !paintingEdit()) {
+      const work = scheduleFrameWork(paint, untrack(() => props.onScreen ?? false));
+      pendingPaint = work;
+      onCleanup(() => {
+        work.cancel();
+        pendingPaint = undefined;
+      });
     } else {
       paint();
     }
@@ -692,8 +718,10 @@ export function AudioClipBlock(props: AudioClipBlockProps) {
       const raw = snapBlockQuarter(pointer - grabOffset, gridDivision());
       drag.endQuarter = Math.max(drag.startQuarter + MIN_QUARTERS, raw);
     }
-    const blockLeft = blockRef?.getBoundingClientRect().left ?? 0;
-    drag.readoutX = clamp(clientX - blockLeft, 0, widthPx());
+    if (hasReadout(drag.mode)) {
+      const blockLeft = blockRef?.getBoundingClientRect().left ?? 0;
+      drag.readoutX = clamp(clientX - blockLeft, 0, widthPx());
+    }
     setSession({ ...drag });
   };
 

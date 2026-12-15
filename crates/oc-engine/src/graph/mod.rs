@@ -1538,6 +1538,12 @@ impl AudioGraph {
         }
     }
 
+    /// Update the mixer at a pristine origin, where no audible gain ramp begins.
+    pub fn apply_mixer_state_at_origin(&mut self, project: &Project) {
+        self.apply_mixer_state(project);
+        self.ramps.snap();
+    }
+
     /// True when this track's output is gated to silence: it is muted,
     /// solo-silenced, or feeds a control source without reaching the mix.
     pub fn track_is_silenced(&self, index: usize) -> bool {
@@ -2570,6 +2576,11 @@ impl AudioGraph {
     /// Tracks whose post-insert buffer a key reads.
     pub fn sidechain_source_tracks(&self) -> Vec<usize> {
         self.key_plan.tapped_tracks().collect()
+    }
+
+    /// The source latency before each track's mixer insert chain.
+    pub fn source_latencies(&self) -> &[u32] {
+        &self.source_latencies
     }
 
     /// True when a key tap reads this track's post-insert buffer.

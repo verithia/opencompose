@@ -264,7 +264,7 @@ export function ClipRoll(props: Props) {
   function cell(x: number, y: number) {
     const rect = grid.getBoundingClientRect(), view = viewport.getBoundingClientRect();
     const row = viewport.querySelector(".ce-lanes > div")?.getBoundingClientRect().height;
-    if (!row || !rect.width || x < Math.max(rect.left, view.left + grid.offsetLeft) ||
+    if (!row || !rect.width || x < Math.max(rect.left, view.left, lanes.getBoundingClientRect().right) ||
       x >= Math.min(rect.right, view.right) || y < Math.max(rect.top, view.top) || y >= Math.min(rect.bottom, view.bottom)) return;
     const lane = roll().lanes[Math.floor((y - rect.top) / row)];
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };

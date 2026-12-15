@@ -210,10 +210,22 @@ impl PlaybackWindows {
         }
     }
 
+    pub(super) fn supersede(&mut self) {
+        self.prepared_through = None;
+        if let Some(demand) = self
+            .reader
+            .as_ref()
+            .and_then(|reader| reader.pending.as_ref())
+        {
+            demand.superseded.store(true, Ordering::Release);
+        }
+    }
+
     pub(super) fn ready(
         &mut self,
         lanes: &mut [PlaybackLane],
         block: Range<u64>,
+        track_mask: Option<&[bool]>,
     ) -> Result<bool, String> {
         if self.spooled.is_empty() {
             return Ok(true);
@@ -231,6 +243,9 @@ impl PlaybackWindows {
                     reader.pending = None;
                     for (index, result) in results {
                         let slot = &mut lanes[index];
+                        if !track_is_included(track_mask, slot.lane.track) {
+                            continue;
+                        }
                         let range = slot.overlap(&block);
                         match result {
                             Ok(window) if !range.is_empty() && window.get(&range).is_some() => {
@@ -258,6 +273,10 @@ impl PlaybackWindows {
         let mut sequential = self.prepared_through == Some(block.start);
         for &index in &self.spooled {
             let slot = &mut lanes[index];
+            if !track_is_included(track_mask, slot.lane.track) {
+                slot.window = None;
+                continue;
+            }
             let range = slot.overlap(&block);
             if !range.is_empty()
                 && let Some(window) = &slot.window
@@ -296,6 +315,9 @@ impl PlaybackWindows {
             for &index in &self.spooled {
                 let slot = &mut lanes[index];
                 slot.window = None;
+                if !track_is_included(track_mask, slot.lane.track) {
+                    continue;
+                }
                 let range = slot.overlap(&block);
                 if !range.is_empty() {
                     missing.push(index);
@@ -366,7 +388,11 @@ impl PlaybackWindows {
 }
 
 impl ClipLanes {
-    pub(super) fn with_lanes(lanes: Vec<ClipLane>, loading: Option<PendingClips>) -> Self {
+    pub(super) fn with_lanes(
+        lanes: Vec<ClipLane>,
+        loading: Option<PendingClips>,
+        track_mask: Option<Arc<[bool]>>,
+    ) -> Self {
         let mut windows = PlaybackWindows::default();
         let lanes = lanes
             .into_iter()
@@ -380,6 +406,7 @@ impl ClipLanes {
             lanes,
             windows,
             loading,
+            track_mask,
         }
     }
 
@@ -391,7 +418,9 @@ impl ClipLanes {
     /// Mix a block after the same readiness check as the parallel path.
     pub fn mix_prepared(&self, start: u64, tracks: &mut [Vec<f32>]) -> Result<(), String> {
         for slot in &self.lanes {
-            if let Some(output) = tracks.get_mut(slot.lane.track) {
+            if self.track_included(slot.lane.track)
+                && let Some(output) = tracks.get_mut(slot.lane.track)
+            {
                 slot.mix_into(start, output)?;
             }
         }
@@ -439,7 +468,7 @@ mod tests {
             playback_pin: None,
             media: None,
         };
-        (ClipLanes::with_lanes(vec![lane], None), file)
+        (ClipLanes::with_lanes(vec![lane], None, None), file)
     }
 
     fn wait(lanes: &mut ClipLanes, start: u64) -> Result<(), String> {
@@ -470,6 +499,43 @@ mod tests {
         assert_eq!(reference, actual);
         assert!(lanes.mix_prepared(40000, &mut actual).is_err());
         assert!(wait(&mut lanes, 40000).is_err());
+    }
+
+    #[test]
+    fn a_preview_mask_supersedes_an_in_flight_spool_read_and_keeps_the_media() {
+        let (mut lanes, _) = spooled();
+        let (call, calls) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        lanes.windows.reader = Some(
+            Reader::spawn_with(move |window, start, samples| {
+                call.send(start).unwrap();
+                if start == 0 {
+                    paused.recv().unwrap();
+                    return Err("Masked read failed".into());
+                }
+                window.source.mix_into(start, samples)
+            })
+            .unwrap(),
+        );
+        assert!(!lanes.ready_for(0, 4096).unwrap());
+        assert_eq!(calls.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+
+        lanes.set_track_mask(Some(Arc::from([false])), 0);
+        assert!(lanes.ready_for(0, 4096).unwrap());
+        let mut silent = [vec![0.0; 8192]];
+        lanes.mix_prepared(0, &mut silent).unwrap();
+        assert!(silent[0].iter().all(|&sample| sample == 0.0));
+        resume.send(()).unwrap();
+
+        lanes.set_track_mask(None, 8192);
+        wait(&mut lanes, 8192).unwrap();
+        assert_eq!(calls.recv_timeout(Duration::from_secs(3)).unwrap(), 8192);
+        let mut direct = [vec![0.0; 8192]];
+        let mut prepared = direct.clone();
+        lanes.mix_into(8192, &mut direct).unwrap();
+        lanes.mix_prepared(8192, &mut prepared).unwrap();
+        assert_eq!(prepared, direct);
+        assert!(prepared[0].iter().any(|&sample| sample != 0.0));
     }
 
     #[test]

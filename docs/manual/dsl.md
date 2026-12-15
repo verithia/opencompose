@@ -2,6 +2,8 @@
 
 Start with a two-bar piano part. Put the notes in one clip and play the same part twice. The second placement is quieter only if you give it its own processing or change the automation. Editing the notes changes both plays.
 
+The `@ocp` version line is optional. Formatting a project preserves its existing version.
+
 ```ocp
 @ocp "0.1.0"
 

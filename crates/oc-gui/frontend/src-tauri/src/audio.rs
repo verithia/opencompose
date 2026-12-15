@@ -288,6 +288,12 @@ impl PendingStart {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PlayTarget {
+    Arrangement,
+    TrackPreview { start_frame: u64 },
+}
+
 /// Bounded, asynchronous wait for the first chunk; never spins the UI thread.
 const FIRST_CHUNK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -1586,50 +1592,45 @@ impl AudioState {
         self.first_block_start = Some((now_ns(), path));
         // What plays is the length a later edit is compared with.
         self.remember_arrangement(project);
-        let prepared =
+        let mut prepared =
             oc_engine::block_source::prepare_project(project, self.resource_root.as_deref())?;
         #[cfg(test)]
         crate::profile_phase("press_prepare", phase);
-        self.play_prepared(prepared, plugin_instances)
+        Self::check_streaming_sources(&prepared)?;
+        self.sync_sample_rate();
+        if self.render_dirty || self.render_thread.is_none() {
+            Self::capture_playback_clap_states(&mut prepared, plugin_instances)?;
+        }
+        self.play_prepared(prepared, PlayTarget::Arrangement)
     }
 
-    /// Start playback for a project already prepared outside the app lock.
-    fn play_prepared(
-        &mut self,
-        mut prepared: Project,
-        plugin_instances: &mut std::collections::HashMap<
-            String,
-            oc_host::clap_instance::ClapInstance,
-        >,
-    ) -> Result<PlayDispatch, String> {
-        self.sync_sample_rate();
-        self.track_preview = None;
-        self.pending_live_seek = None;
-        self.stop_audition();
-        // A preview end bound covers this dispatch only.
-        let play_end_frame = self.pending_play_end_frame.take();
-        if self.render_dirty || self.render_thread.is_none() {
-            for preset in &mut prepared.presets {
-                if preset.source.as_deref() == Some("clap")
-                    && let Some(instance) = plugin_instances.get(&preset.name)
-                {
-                    let bytes = instance.state_bytes()?;
-                    let hex = bytes
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>();
-                    preset.params.retain(|(key, _)| key != "clap_state_hex");
-                    preset.params.insert(
-                        0,
-                        (
-                            "clap_state_hex".into(),
-                            oc_dsl::ast::ParamValue::String(hex),
-                        ),
-                    );
-                }
+    fn capture_playback_clap_states(
+        prepared: &mut Project,
+        plugin_instances: &std::collections::HashMap<String, oc_host::clap_instance::ClapInstance>,
+    ) -> Result<(), String> {
+        for preset in &mut prepared.presets {
+            if preset.source.as_deref() == Some("clap")
+                && let Some(instance) = plugin_instances.get(&preset.name)
+            {
+                let bytes = instance.state_bytes()?;
+                let hex = bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                preset.params.retain(|(key, _)| key != "clap_state_hex");
+                preset.params.insert(
+                    0,
+                    (
+                        "clap_state_hex".into(),
+                        oc_dsl::ast::ParamValue::String(hex),
+                    ),
+                );
             }
         }
-        let project = &prepared;
+        Ok(())
+    }
+
+    fn check_streaming_sources(project: &Project) -> Result<(), String> {
         if !supports_resolved_block_sources(project) {
             let sources = project
                 .tracks
@@ -1659,7 +1660,21 @@ impl AudioState {
                 "Streaming playback does not support this source or performance configuration ({sources}); use offline export for rendering"
             ));
         }
+        Ok(())
+    }
 
+    /// Start playback with validated sources and captured editor state.
+    fn play_prepared(
+        &mut self,
+        prepared: Project,
+        target: PlayTarget,
+    ) -> Result<PlayDispatch, String> {
+        self.track_preview = None;
+        self.pending_live_seek = None;
+        self.stop_audition();
+        // A preview end bound covers this dispatch only.
+        let play_end_frame = self.pending_play_end_frame.take();
+        let project = &prepared;
         let soundfont_path = self.soundfont_path.clone().unwrap_or_default();
 
         // Ensure render thread is spawned
@@ -1705,14 +1720,27 @@ impl AudioState {
         let captured = live_clap::clap_states(project);
         let stale_state = self.clap_states_unconfirmed && captured != self.clap_states;
         let load_in_flight = self.load_queued && !loaded;
-        let did_render = (!load_in_flight && self.render_dirty) || stale_state;
+        let did_render = matches!(target, PlayTarget::TrackPreview { .. })
+            || (!load_in_flight && self.render_dirty)
+            || stale_state;
         if did_render {
-            self.queue_project_load(RenderCommand::ProjectChanged {
-                root: self.resource_root.clone(),
-                project: Box::new(self.project_for_playback(project)),
-                soundfont_path,
-                warm: false,
-            });
+            let project = Box::new(self.project_for_playback(project));
+            let root = self.resource_root.clone();
+            let command = match target {
+                PlayTarget::Arrangement => RenderCommand::ProjectChanged {
+                    project,
+                    root,
+                    soundfont_path,
+                    warm: false,
+                },
+                PlayTarget::TrackPreview { start_frame } => RenderCommand::TrackPreviewChanged {
+                    project,
+                    root,
+                    soundfont_path,
+                    start_frame,
+                },
+            };
+            self.queue_project_load(command);
             self.clap_states = captured;
             self.clap_states_unconfirmed = false;
         } else if captured == self.clap_states {
@@ -2879,7 +2907,8 @@ impl AudioState {
         self.build_floor = crate::build_progress::retire();
         #[cfg(test)]
         if let RenderCommand::ProjectChanged { project, .. }
-        | RenderCommand::SavedRackMacro { project, .. } = &command
+        | RenderCommand::SavedRackMacro { project, .. }
+        | RenderCommand::TrackPreviewChanged { project, .. } = &command
         {
             self.last_queued = Some((**project).clone());
         }
@@ -3367,40 +3396,52 @@ impl AudioState {
         let phase = std::time::Instant::now();
         let started_ns = now_ns();
         let solo_project = solo_preview_project(project, track_index)?;
-        if project_needs_plugin_aware_render(&solo_project)
-            && !supports_block_sources(&solo_project)
-        {
-            return Err("Track preview requires a supported streaming source; this project uses an unsupported source or performance timeline".into());
-        }
-        // An audition is a fresh pass, not a resume at the previous track's
-        // cursor (which may already be beyond this track's material).
+        let admit = || -> Result<Project, String> {
+            let mut prepared =
+                oc_engine::block_source::prepare_project(&solo_project, resource_root)?;
+            Self::check_streaming_sources(&prepared).map_err(|error| {
+                format!("Track preview requires a supported streaming source. {error}")
+            })?;
+            Self::capture_playback_clap_states(&mut prepared, plugin_instances)?;
+            Ok(prepared)
+        };
+        let prepared = admit().map_err(|error| {
+            // A first audition can fail before the worker learns the written extent.
+            if self.arrangement_seconds.is_none() {
+                self.remember_arrangement(project);
+            }
+            format!("Track '{}': {error}", project.tracks[track_index].name)
+        })?;
+        let clock = oc_dsl::timing::ProjectClock::new(&solo_project.properties)?;
+        let range = track_preview_range_quarters(&solo_project, track_index, &clock)?;
+        self.sync_sample_rate();
+        let (start_frame, end_frame) = match range {
+            Some((start, end)) => (
+                clock.sample_at_quarter(start, self.sample_rate)?,
+                Some(preview_end_frame(&clock, end, self.sample_rate)?),
+            ),
+            None => (0, None),
+        };
+        start_frame
+            .checked_mul(2)
+            .ok_or("Stereo seek position overflow")?;
+        self.remember_arrangement(project);
         self.transport_pause_intent
             .store(start_paused, Ordering::Release);
         self.stop();
-        self.sync_sample_rate();
-        // Start at the first content and stop after the last one plus the
-        // effect tail; a track with none falls back to the whole-project pass.
-        let clock = oc_dsl::timing::ProjectClock::new(&solo_project.properties)?;
-        if let Some((start, end)) =
-            track_preview_range_quarters(&solo_project, track_index, &clock)?
-        {
-            self.seek(start, &clock)?;
-            self.pending_play_end_frame = Some(preview_end_frame(&clock, end, self.sample_rate)?);
-        } else {
-            self.pending_play_end_frame = None;
-        }
+        self.parked_cursor = Some(ParkedCursor::Seek(start_frame));
+        self.pending_play_end_frame = end_frame;
         #[cfg(test)]
         crate::profile_phase("preview_stop", phase);
         #[cfg(test)]
         let phase = std::time::Instant::now();
         self.resource_root = resource_root.map(std::path::Path::to_path_buf);
         self.mark_dirty();
-        let end_frame = self.pending_play_end_frame;
-        let start_frame = self.parked_cursor.map_or(0, ParkedCursor::frame);
         self.first_block_start = Some((started_ns, StartPath::TrackPreview));
-        let result = self.play(&solo_project, plugin_instances).map(|_| ());
+        let result = self
+            .play_prepared(prepared, PlayTarget::TrackPreview { start_frame })
+            .map(|_| ());
         if result.is_err() {
-            // Preparation can fail before Play consumes the preview bound.
             self.pending_play_end_frame = None;
             self.first_block_start = None;
         }
@@ -3449,8 +3490,13 @@ impl AudioState {
             return Err("Track preview has finished; start it again".into());
         }
         let solo_project = solo_preview_project(project, track_index)?;
+        let mut prepared =
+            oc_engine::block_source::prepare_project(&solo_project, self.resource_root.as_deref())?;
+        Self::check_streaming_sources(&prepared)?;
+        Self::capture_playback_clap_states(&mut prepared, plugin_instances)?;
+        self.remember_arrangement(project);
         self.pending_play_end_frame = end_frame;
-        let result = self.play(&solo_project, plugin_instances);
+        let result = self.play_prepared(prepared, PlayTarget::TrackPreview { start_frame });
         self.mark_dirty();
         if result.is_ok() {
             self.track_preview = Some((track_index, end_frame));

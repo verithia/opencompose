@@ -11,7 +11,7 @@
  * chips carry the descriptor the picker produced (a path and its metadata), and
  * a conversation's own attachments already live in its saved messages.
  */
-import { createSignal } from "solid-js";
+import { batch, createSignal } from "solid-js";
 import type { MediaAttachment } from "../ai/media";
 
 /** A message composed while a turn ran; it goes out when that turn settles. */
@@ -214,6 +214,10 @@ const [openScope, setOpenScopeSignal] = createSignal<string | null>(null);
 const [turn, setTurnSignal] = createSignal<InFlightTurn | null>(null);
 
 let stored = readState();
+/** Every user-requested selection change claims this value; older replies lose. */
+let selectionRevision = 0;
+const [acceptedSelection, setAcceptedSelection] = createSignal<{ scope: string; id: string | null }>();
+const [pendingNew, setPendingNew] = createSignal<{ scope: string; settled: Promise<void>; release: () => void }[]>([]);
 /**
  * Steers whose reply this page is still waiting for. A mark the store read back
  * without one of these was left by a page that went away, so its reply is lost.
@@ -428,6 +432,49 @@ export const aiSession = {
     }
     persist();
   },
+  /** Claims the right to change the open conversation. A later claim wins. */
+  claimSelection(): number {
+    selectionRevision += 1;
+    setAcceptedSelection(undefined);
+    return selectionRevision;
+  },
+  isSelectionCurrent(claim: number): boolean {
+    return claim === selectionRevision;
+  },
+  acceptedSelection,
+  pendingNew(scope: string) {
+    return pendingNew().find(selection => selection.scope === scope)?.settled;
+  },
+  /** An automatic restore may change the native lock, so it waits for New. */
+  beginNew(scope: string) {
+    const claim = this.claimSelection();
+    let release!: () => void;
+    const settled = new Promise<void>(resolve => { release = resolve; });
+    const pending = { scope, settled, release };
+    setPendingNew(previous => [...previous, pending]);
+    return {
+      claim,
+      finish() {
+        setPendingNew(previous => previous.filter(selection => selection !== pending));
+        release();
+      },
+    };
+  },
+  /**
+   * A completed native New owns a fresh composer even if its panel unmounted.
+   * The previous conversation keeps its own drafts.
+   */
+  acceptNew(scope: string, value: string | null, claim: number): boolean {
+    if (!this.isSelectionCurrent(claim)) return false;
+    batch(() => {
+      this.setOpenScoped(scope, value);
+      setDraftSignal("");
+      setAttachmentsSignal([]);
+      this.clearQueue();
+      setAcceptedSelection({ scope, id: value });
+    });
+    return true;
+  },
   /** The turn running when the window went away; the backend says if it still is. */
   turn,
   setTurn(value: InFlightTurn | null) {
@@ -457,6 +504,9 @@ export const aiSession = {
     }
     stored = emptyState();
     writeState(stored);
+    this.claimSelection();
+    for (const pending of pendingNew()) pending.release();
+    setPendingNew([]);
     setDraftSignal("");
     setAttachmentsSignal([]);
     setQueueSignal([]);

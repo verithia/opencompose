@@ -241,6 +241,10 @@ fn starter_is_written_complete_with_builtins_before_installation() {
     let mut inner = state.lock_inner();
     let snap = crate::commands::create_starter_project_in(&mut inner, path.clone()).unwrap();
     assert_eq!(snap.project.name.as_deref(), Some("My sketch"));
+    assert_eq!(
+        snap.project.ocp_version.as_deref(),
+        Some(oc_dsl::DSL_VERSION)
+    );
     assert_eq!(snap.project.tracks.len(), 3);
     assert!(
         snap.project

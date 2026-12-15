@@ -22,6 +22,10 @@ An instrument sends its output through the preset's insert chain and then throug
 - Use `routes: [room]` to hear only the return. Include `master` explicitly for a parallel dry path.
 - Use `routes: []` to disconnect the output. Turning a fader back up cannot reconnect an empty list.
 
+In the clip editor, the route picker lists the existing destinations available for the selected output and edit scope. It explains when it hides destinations because the send already exists or the connection would create feedback through an audio, sidechain or control dependency.
+
+When a route uses a plug-in output name that has yet to be verified, start playback with the plug-in installed and reopen the picker. Playback prepares the output layout for the current document.
+
 ## Route controls
 
 ```ocp

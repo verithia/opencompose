@@ -2244,14 +2244,18 @@ fn unmuting_a_clip_only_track_keeps_the_clip() {
         state.preroll_chunk();
     }
     let patched = state.render_chunk(CHUNK_FRAMES);
+    assert!(state.lane_buffers[0].is_empty());
 
     let mut fresh = RenderState::new(48_000);
+    fresh.block_workers =
+        Some(oc_engine::block_workers::BlockWorkers::new(2, "ocp-test-clip-only", || {}).unwrap());
     fresh.load_project(&unmuted, PathBuf::new()).unwrap();
     fresh.seek_to(lane_start).unwrap();
     while fresh.seek_target.is_some() {
         fresh.preroll_chunk();
     }
     assert_eq!(patched, fresh.render_chunk(CHUNK_FRAMES));
+    assert!(fresh.lane_buffers[0].is_empty());
     assert!(patched.iter().any(|sample| sample.abs() > 0.001));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -6687,6 +6691,50 @@ fn prepared_count_in_keeps_plan_storage_until_control_plane_replacement() {
     assert_eq!(emitted, total);
     assert!(state.completed_count_in.is_some());
     assert_eq!(state.dsp_cursor, 0);
+}
+
+#[test]
+fn streaming_delivers_the_same_pcm_with_or_without_queued_lookahead() {
+    let project = tone_project();
+    let mut direct = RenderState::new(48_000);
+    let mut queued = RenderState::new(48_000);
+    for state in [&mut direct, &mut queued] {
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.prepare_streaming().unwrap();
+    }
+
+    // Direct delivery leaves the scratch block used to refill lookahead alone.
+    direct.dsp_block.clear();
+    direct.dsp_block.push(1.0);
+    let mut output = Vec::with_capacity(CHUNK_FRAMES * 2);
+    let mut reference = Vec::with_capacity(CHUNK_FRAMES * 2);
+    let mut cursor = 0;
+    for frames in [256, 317, 64] {
+        queued.render_dsp_chunk_into(frames, false, &mut reference);
+        assert_eq!(reference.len(), frames * 2);
+        queued.rendered_ahead.extend(reference.iter().copied());
+        assert_eq!(queued.render_cursor, cursor);
+        assert_eq!(queued.dsp_cursor, cursor + frames as u64);
+
+        assert_eq!(
+            crate::test_alloc::operations(|| direct.render_chunk_into(frames, &mut output)),
+            0
+        );
+        assert_eq!(direct.dsp_block.as_slice(), &[1.0]);
+        assert!(output.iter().any(|sample| sample.abs() > 0.001));
+
+        let first = frames / 2;
+        let actual_first = queued.render_chunk(first);
+        let actual_second = queued.render_chunk(frames - first);
+        assert_eq!(actual_first, output[..first * 2]);
+        assert_eq!(actual_second, output[first * 2..]);
+        cursor += frames as u64;
+        assert_eq!(direct.render_cursor, cursor);
+        assert_eq!(direct.dsp_cursor, cursor);
+        assert_eq!(queued.render_cursor, cursor);
+        assert!(direct.rendered_ahead.is_empty());
+        assert!(queued.rendered_ahead.is_empty());
+    }
 }
 
 #[test]

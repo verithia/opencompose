@@ -360,6 +360,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::clip_label,
             commands::clip_notes,
             commands::clip_edit_output,
+            commands::clip_route_options,
             commands::clip_instrument_sources,
             commands::clip_add_instrument,
             commands::clip_project,

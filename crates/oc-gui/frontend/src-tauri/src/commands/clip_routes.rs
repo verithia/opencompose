@@ -1,18 +1,22 @@
 //! One authored output or send per operation. Route indices belong to the
 //! exact base revision, including when cloning expands a detector send.
 use super::{
-    clip_scoped::{self, Base, Ids, Scope, body, target},
-    shared::ProjectSnapshot,
+    clip_scoped::{self, Base, Ids, Scope, body, publication, target},
+    shared::{ProjectSnapshot, run_blocking},
 };
-use crate::state::{AppState, clip_document::Issue};
+use crate::state::{
+    AppState,
+    clip_document::{Issue, RouteFactsRead},
+};
 use oc_dsl::{
-    address::{RouteDestination, RouteScope, SidechainOwner},
+    address::{OutputSelector, RouteDestination, RouteScope, SidechainOwner},
     authored::{
-        AuthoredRoutes, Bus, BusId, ClipId, InstrumentClip, InstrumentId, OutputConfigurationId,
-        OutputMix, PlacementId, Project, Route,
+        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, InstrumentClip, InstrumentId,
+        OutputConfigurationId, OutputMix, PlacementId, Project, Route,
+        validation::{BusRouteEditError, BusRouteOption, Capabilities, Severity},
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,14 +102,10 @@ fn companion(
     original: ClipId,
     selected: ClipId,
     routes: &[Route],
-    action: &Action,
+    index: Option<usize>,
 ) -> Result<Option<usize>, Issue> {
-    if original == selected {
+    let Some(index) = index.filter(|_| original != selected) else {
         return Ok(None);
-    }
-    let index = match *action {
-        Action::Retarget { index, .. } | Action::Remove { index } => index,
-        Action::Add { .. } => return Ok(None),
     };
     let name = |id| {
         project
@@ -168,12 +168,13 @@ fn change(
     ids: &mut Ids,
     selected: ClipId,
 ) -> Result<(), Issue> {
-    let mut routes = match &mix.routes {
-        AuthoredRoutes::Omitted => vec![route(RouteDestination::Master)],
-        AuthoredRoutes::Explicit(routes) => routes.clone(),
-    };
+    let mut routes = mix.routes.effective().to_vec();
     // The companion is always later, so the submitted index stays valid.
-    if let Some(at) = companion(project, ids.original, selected, &routes, &action)? {
+    let index = match action {
+        Action::Retarget { index, .. } | Action::Remove { index } => Some(index),
+        Action::Add { .. } => None,
+    };
+    if let Some(at) = companion(project, ids.original, selected, &routes, index)? {
         routes.remove(at);
     }
     match action {
@@ -237,18 +238,145 @@ fn resolve_output(
     Ok((part, port))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OptionsRequest {
+    base: Base,
+    scope: Scope,
+    placement_id: PlacementId,
+    clip_id: ClipId,
+    instrument_id: InstrumentId,
+    output_id: Option<OutputConfigurationId>,
+    replace: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Options {
+    base: Base,
+    choices: Vec<BusRouteOption>,
+}
+
+#[tauri::command]
+pub(crate) async fn clip_route_options(
+    request: OptionsRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<Options, Issue> {
+    options(&state, request).await
+}
+
+async fn options(state: &AppState, request: OptionsRequest) -> Result<Options, Issue> {
+    let (project, facts) = {
+        let inner = state.lock_inner();
+        request.base.check(&inner)?;
+        (
+            inner.authored.as_ref().ok_or_else(target)?.project.clone(),
+            RouteFactsRead::capture(&inner),
+        )
+    };
+    options_with(state, request, project, facts).await
+}
+
+async fn options_with(
+    state: &AppState,
+    request: OptionsRequest,
+    project: Project,
+    facts: RouteFactsRead,
+) -> Result<Options, Issue> {
+    let base = request.base;
+    let captured = facts.clone();
+    let choices = run_blocking(move || Ok(inspect(project, request, captured.capabilities())))
+        .await
+        .map_err(publication)?;
+    let inner = state.lock_inner();
+    base.check(&inner)?;
+    facts.check(&inner)?;
+    Ok(Options {
+        base,
+        choices: choices?,
+    })
+}
+
+fn inspect(
+    mut project: Project,
+    request: OptionsRequest,
+    capabilities: &Capabilities,
+) -> Result<Vec<BusRouteOption>, Issue> {
+    let source = body(&mut project, request.clip_id)?;
+    let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
+    let prepared = clip_scoped::prepare(project, request.placement_id, request.scope)?;
+    if prepared.ids.original != request.clip_id {
+        return Err(target());
+    }
+    let project = prepared.project;
+    let clip = project
+        .definitions()
+        .find(|clip| clip.id == prepared.selected)
+        .ok_or_else(target)?;
+    let ClipContent::Instrument(draft) = &clip.content else {
+        return Err(target());
+    };
+    let instrument = &draft.instruments[part].name;
+    let (selector, mix) = port.map_or_else(
+        || {
+            (
+                OutputSelector::Main,
+                draft.instruments[part].main_mix.as_ref(),
+            )
+        },
+        |port| {
+            let output = &draft.outputs[port];
+            (output.selector.clone(), Some(&output.mix))
+        },
+    );
+    let routes = mix
+        .map_or(&AuthoredRoutes::Omitted, |mix| &mix.routes)
+        .effective();
+    companion(
+        &project,
+        prepared.ids.original,
+        prepared.selected,
+        routes,
+        request.replace,
+    )?;
+    project
+        .bus_route_options(
+            &clip.name,
+            instrument,
+            &selector,
+            request.replace,
+            capabilities,
+        )
+        .map_err(|error| Issue::from(*error))?
+        .ok_or_else(target)
+}
+
 async fn apply(state: &AppState, request: OutputEdit) -> Result<ProjectSnapshot, Issue> {
-    let label = match &request.action {
+    let facts = {
+        let inner = state.lock_inner();
+        request.base.check(&inner)?;
+        RouteFactsRead::capture(&inner)
+    };
+    apply_with(state, request, facts).await
+}
+
+async fn apply_with(
+    state: &AppState,
+    request: OutputEdit,
+    facts: RouteFactsRead,
+) -> Result<ProjectSnapshot, Issue> {
+    let (label, existing_destination) = match &request.action {
         Action::Add {
             to: To::NewBus { .. },
         }
         | Action::Retarget {
             to: To::NewBus { .. },
             ..
-        } => "Create and connect bus",
-        _ => "Edit output",
+        } => ("Create and connect bus", false),
+        Action::Add { .. } | Action::Retarget { .. } => ("Edit output", true),
+        Action::Remove { .. } => ("Edit output", false),
     };
-    clip_scoped::edit(
+    let captured = facts.clone();
+    clip_scoped::edit_if(
         state,
         request.base,
         request.placement_id,
@@ -278,8 +406,24 @@ async fn apply(state: &AppState, request: OutputEdit) -> Result<ProjectSnapshot,
             } else {
                 destination.instruments[part].main_mix = Some(mix);
             }
+            let capabilities = captured.capabilities();
+            if existing_destination {
+                project.validate_bus_route_edit(capabilities).map_err(|error| match error {
+                    BusRouteEditError::Invalid(error) => Issue::from(*error),
+                    BusRouteEditError::NeedsOutputFacts => Issue::refusal(
+                        "authored.output_facts",
+                        "Start playback to verify the named plug-in outputs, then reopen the route picker.",
+                    ),
+                })?;
+            } else if !capabilities.native_outputs.is_empty()
+                && let Some(error) = project.validate_with(capabilities).into_iter()
+                    .find(|finding| finding.severity() == Severity::Error)
+            {
+                return Err(Issue::from(error));
+            }
             Ok(())
         },
+        move |inner| facts.check(inner),
     )
     .await
 }

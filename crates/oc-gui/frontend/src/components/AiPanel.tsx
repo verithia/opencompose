@@ -11,7 +11,7 @@ import { AiStepGroup } from "./AiStepGroup";
 import { AiAudition } from "./AiAudition";
 import { LazyDetails } from "./LazyDetails";
 import { openContextMenu } from "./ContextMenu";
-import { For, Index, Show, createEffect, createSignal, createMemo, on, onMount, onCleanup, untrack } from "solid-js";
+import { For, Index, Show, batch, createEffect, createSignal, createMemo, on, onMount, onCleanup, untrack } from "solid-js";
 import { aiApi } from "../stores/api";
 import { store } from "../stores/project";
 import { previewStore } from "../stores/preview";
@@ -273,9 +273,12 @@ export function AiPanel(props: { onClose?: () => void }) {
     onError: (message) => setSessionError(message),
     disposed: () => disposed,
   });
+  // A cached id on a new panel still needs its transcript read.
+  let paintedId: string | null | undefined;
   /** Empties the screen and forgets the page it showed, for a switch or a new
    * conversation: no older page of the previous one remains to load. */
   const clearTranscript = () => {
+    paintedId = undefined;
     setMessages([]);
     goal.reset();
     pager.reset();
@@ -766,18 +769,30 @@ export function AiPanel(props: { onClose?: () => void }) {
   const turnReleased = () => void followOpenProject(openId());
 
   /** Paints a saved conversation and installs its own draft and attachments. */
-  async function paintSession(id: string): Promise<boolean> {
+  async function paintSession(id: string, claim?: number): Promise<boolean> {
+    if (disposed || (claim !== undefined && !aiSession.isSelectionCurrent(claim))) return false;
     const epoch = scopeEpoch;
+    const scope = sessionScope();
+    const generation = store.documentIdentity().generation;
+    const selection = aiSession.acceptedSelection();
     bindingFollower.reset();
     const request = ++paintRequest;
+    const current = () => !disposed && epoch === scopeEpoch && request === paintRequest
+      && scope === sessionScope() && generation === store.documentIdentity().generation
+      && (claim === undefined ? selection === aiSession.acceptedSelection() : aiSession.isSelectionCurrent(claim));
     const usageRead = beginUsageHydration(id);
     pendingUsageRead = usageRead;
     try {
       let loaded = loadedPage(await aiApi.openSession(id));
-      if (!loaded || disposed || epoch !== scopeEpoch || request !== paintRequest) return false;
+      if (!loaded || !current()) return false;
       if (usageHydrationNeedsReconcile(usageRead, loaded.usage)) {
+        const pending = claim === undefined && aiSession.pendingNew(scope);
+        if (pending) {
+          await pending;
+          if (!current()) return false;
+        }
         loaded = loadedPage(await aiApi.openSession(id));
-        if (!loaded || disposed || epoch !== scopeEpoch || request !== paintRequest) return false;
+        if (!loaded || !current()) return false;
       }
       const restored = restoredTranscript(loaded.messages, loaded.start);
       setMessages(restored);
@@ -795,8 +810,11 @@ export function AiPanel(props: { onClose?: () => void }) {
       queueMicrotask(() => {
         transcriptFollow?.resume();
       });
-      aiSession.setOpenScoped(sessionScope(), loaded.meta.id);
-      setOpenId(loaded.meta.id);
+      paintedId = loaded.meta.id;
+      batch(() => {
+        aiSession.setOpenScoped(scope, loaded.meta.id);
+        setOpenId(loaded.meta.id);
+      });
       // A goal saved by the panel before goals were session state is written
       // once as a typed row, then dropped from the window's own store. A paint
       // with nothing staged stays synchronous past its rows.
@@ -804,7 +822,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       if (aiSession.goal()
         && !await flushStagedGoal(
           loaded.meta.id,
-          () => !disposed && epoch === scopeEpoch && request === paintRequest,
+          current,
           hasSavedGoal,
         )) {
         return false;
@@ -824,7 +842,17 @@ export function AiPanel(props: { onClose?: () => void }) {
    * A remembered id that no longer lists is forgotten instead of retried.
    */
   async function restoreScope(scope: string, epoch: number): Promise<void> {
-    if (disposed || epoch !== scopeEpoch) return;
+    const generation = store.documentIdentity().generation;
+    const paint = paintRequest;
+    const sameDocument = () => !disposed && epoch === scopeEpoch && scope === sessionScope()
+      && generation === store.documentIdentity().generation;
+    // The native New can already own the lock while its reply is in transit.
+    // Never submit an automatic open of the remembered conversation then.
+    for (let pending = aiSession.pendingNew(scope); pending; pending = aiSession.pendingNew(scope)) {
+      await pending;
+      if (!sameDocument() || paint !== paintRequest) return;
+    }
+    if (!sameDocument() || aiSession.acceptedSelection()?.scope === scope) return;
     const list = sessions();
     const previous = aiSession.open();
     const previousScope = aiSession.openScope();
@@ -843,7 +871,8 @@ export function AiPanel(props: { onClose?: () => void }) {
     }
     const request = paintRequest + 1;
     restoring = { request, id: candidate };
-    const current = () => !disposed && epoch === scopeEpoch && request === paintRequest;
+    const current = () => sameDocument() && request === paintRequest
+      && aiSession.acceptedSelection()?.scope !== scope;
     try {
       if (!(await paintSession(candidate)) && current()) {
         aiSession.forgetOpen(scope);
@@ -859,6 +888,30 @@ export function AiPanel(props: { onClose?: () => void }) {
       if (restoring?.request === request) restoring = null;
     }
   }
+
+  /** A module-owned selection can arrive after this view restored its cache. */
+  let adopting: ReturnType<typeof aiSession.acceptedSelection>;
+  createEffect(on([aiSession.acceptedSelection, sessionScope, conversationLocked], ([selection, scope, locked]) => {
+    if (disposed || !selection || selection.scope !== scope || locked || selection.id === paintedId || selection === adopting) return;
+    if (selection.id === null) {
+      paintRequest += 1;
+      clearTranscript();
+      paintedId = null;
+      setOpenId(null);
+      bindingFollower.reset();
+      aiWorkspace.adoptPermission(DEFAULT_PERMISSION);
+      setAllowed([]);
+      return;
+    }
+    adopting = selection;
+    void paintSession(selection.id).then(painted => {
+      if (painted) void refreshSessions();
+    }).catch(error => {
+      if (!disposed && selection === aiSession.acceptedSelection()) setSessionError(errorMessage(error));
+    }).finally(() => {
+      if (selection === adopting) adopting = undefined;
+    });
+  }));
 
   /**
    * The `/` palette: local conversation commands. `/compact` and `/clear` ask
@@ -1373,10 +1426,11 @@ export function AiPanel(props: { onClose?: () => void }) {
 
   const switchSession = async (id: string) => {
     if (conversationLocked()) return;
+    const claim = aiSession.claimSelection();
     setSessionBusy(true);
     setSessionError(null);
     try {
-      if (await paintSession(id)) {
+      if (await paintSession(id, claim)) {
         // setOpenScoped installs this conversation's draft and media.
         aiSession.clearQueue();
         setSessionsOpen(false);
@@ -1387,7 +1441,8 @@ export function AiPanel(props: { onClose?: () => void }) {
   /** Only the explicit New action can create an empty desktop conversation.
    * Ordinary panels retain first-send creation and can abandon a stalled turn.
    * A terminal host refuses a busy switch before the panel changes anything. */
-  const newConversationBlocked = () => !!reattached() || !!stoppingInherited() || sessionBusy();
+  const newConversationBlocked = () => !!reattached() || !!stoppingInherited() || sessionBusy() ||
+    !!aiSession.pendingNew(sessionScope());
   const startConversation = async () => {
     if (newConversationBlocked()) return;
     const epoch = scopeEpoch;
@@ -1398,9 +1453,14 @@ export function AiPanel(props: { onClose?: () => void }) {
     const restore = restoring?.request === paintRequest ? restoring : null;
     const generation = store.documentIdentity().generation;
     const token = turnToken;
+    const path = store.filePath();
+    const workspace = workspaceStore.scopePath();
+    const { claim, finish } = aiSession.beginNew(scope);
     const current = () => !disposed && epoch === scopeEpoch && scope === sessionScope()
       && generation === store.documentIdentity().generation && token === turnToken
       && (previous === openId() || (restore?.request === paintRequest && restore.id === openId()));
+    const sameDocument = () => generation === store.documentIdentity().generation
+      && path === store.filePath() && workspace === workspaceStore.scopePath();
     setSessionBusy(true);
     setSessionError(null);
     try {
@@ -1412,10 +1472,19 @@ export function AiPanel(props: { onClose?: () => void }) {
         ...(restore && { restoring: restore.id }),
         turnActive: loading() || !!pendingSend() || flushing,
       });
-      if (!current()) return;
-      if (meta !== null && (!meta?.id || !meta.project_path)) {
-        throw new Error(i18n.t("ai.turn.notStarted"));
+      if (meta !== null && (typeof meta?.id !== "string" || !meta.id || typeof meta.project_path !== "string" || !meta.project_path)) {
+        if (!disposed && current()) throw new Error(i18n.t("ai.turn.notStarted"));
+        return;
       }
+      if (!sameDocument()) return;
+      if (disposed) {
+        // The native mutation already happened. Remember its accepted
+        // selection for the next mount even though this view is gone.
+        aiSession.acceptNew(scope, meta?.id ?? null, claim);
+        return;
+      }
+      if (!current()) return;
+      if (!aiSession.acceptNew(scope, meta?.id ?? null, claim)) return;
       if (loading()) {
         void cancel();
         abandonTurn();
@@ -1423,17 +1492,14 @@ export function AiPanel(props: { onClose?: () => void }) {
       paintRequest += 1;
       listRequest += 1;
       clearTranscript();
-      aiSession.setOpenScoped(scope, meta?.id ?? null);
-      setOpenId(meta?.id ?? null);
+      paintedId = meta?.id ?? null;
+      setOpenId(paintedId);
       bindingFollower.reset();
       aiWorkspace.adoptPermission(meta?.permission ?? DEFAULT_PERMISSION);
       setAllowed([]);
       setCompactedSession(false);
       setSessionNamed(false);
       setOriginalView(false);
-      setInput("");
-      setAttachments([]);
-      aiSession.clearQueue();
       setSessionsOpen(false);
       if (meta) {
         setSessions(previous => [meta, ...previous.filter(entry => entry.id !== meta.id)]);
@@ -1446,6 +1512,7 @@ export function AiPanel(props: { onClose?: () => void }) {
         setSessionsOpen(true);
       }
     } finally {
+      finish();
       if (!disposed) setSessionBusy(false);
     }
   };
@@ -1464,13 +1531,14 @@ export function AiPanel(props: { onClose?: () => void }) {
       } catch (e) { setSessionError(errorMessage(e)); }
       return;
     }
+    const claim = aiSession.claimSelection();
     setSessionBusy(true);
     setSessionError(null);
     try {
       const meta = await aiApi.newSession(undefined, id);
       if (!meta || typeof meta.id !== "string") return;
       await refreshSessions();
-      if (await paintSession(meta.id)) {
+      if (await paintSession(meta.id, claim)) {
         setInput("");
         setAttachments([]);
         aiSession.clearQueue();
@@ -1498,11 +1566,13 @@ export function AiPanel(props: { onClose?: () => void }) {
   const forkFromTurn = async (msg: ChatMessage): Promise<void> => {
     const id = openId();
     if (!id || conversationLocked() || originalView()) return;
+    const claim = aiSession.claimSelection();
     let keep = msg.wireIndex;
     if (keep === undefined) {
       const loaded = loadedSession(await aiApi.loadSession(id));
       keep = (loaded && savedWireIndex(msg, loaded.messages)) ?? undefined;
     }
+    if (disposed || openId() !== id || conversationLocked() || !aiSession.isSelectionCurrent(claim)) return;
     if (keep === undefined) {
       notify(i18n.t("ai.fork.unsaved"), "error");
       return;
@@ -1513,7 +1583,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       const meta = await aiApi.newSession(undefined, id, keep + 1);
       if (!meta || typeof meta.id !== "string") return;
       await refreshSessions();
-      if (await paintSession(meta.id)) {
+      if (await paintSession(meta.id, claim)) {
         setInput("");
         setAttachments([]);
         aiSession.clearQueue();
@@ -1544,12 +1614,15 @@ export function AiPanel(props: { onClose?: () => void }) {
     setDeleting(null);
     // Deleting the open conversation empties the screen, which is a switch.
     if (openId() === id && conversationLocked()) return;
+    const claim = openId() === id ? aiSession.claimSelection() : undefined;
+    const scope = sessionScope();
     setSessionError(null);
     try {
       await aiApi.deleteSession(id);
-      if (openId() === id) {
+      if (!disposed && openId() === id && scope === sessionScope() &&
+        claim !== undefined && aiSession.isSelectionCurrent(claim)) {
         clearTranscript();
-        aiSession.setOpenScoped(sessionScope(), null);
+        aiSession.setOpenScoped(scope, null);
         aiSession.clearQueue();
         setOpenId(null);
       }
@@ -1564,7 +1637,8 @@ export function AiPanel(props: { onClose?: () => void }) {
     setSessionError(null);
     try {
       if (openId() !== id) {
-        if (!(await paintSession(id))) return;
+        const claim = aiSession.claimSelection();
+        if (!(await paintSession(id, claim))) return;
         setInput("");
         setAttachments([]);
         aiSession.clearQueue();
@@ -2096,12 +2170,15 @@ export function AiPanel(props: { onClose?: () => void }) {
     // turn into a conversation, and the store has a title for it.
     let startError: unknown = null;
     if (!openId()) {
+      const claim = aiSession.claimSelection();
       try {
         const meta = await aiApi.newSession(question.content);
-        if (!liveTurn(token)) return posted;
+        if (!liveTurn(token) || !aiSession.isSelectionCurrent(claim)) return posted;
         if (meta && typeof meta.id === "string") {
-          aiSession.setOpenScoped(sessionScope(), meta.id);
-          setOpenId(meta.id);
+          batch(() => {
+            aiSession.setOpenScoped(sessionScope(), meta.id);
+            setOpenId(meta.id);
+          });
           // The mode shown here applies to the conversation this turn started.
           await persistPermission(meta.id);
           if (!liveTurn(token)) return posted;

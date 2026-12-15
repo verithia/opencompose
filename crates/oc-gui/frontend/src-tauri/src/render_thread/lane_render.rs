@@ -37,6 +37,7 @@ struct LaneParts<'a> {
     sounding: &'a mut [u64],
     aux_delays: &'a mut [StereoDelayCompensator],
     chain: &'a mut oc_engine::graph::EffectChain,
+    has_main_delay: bool,
     audio: &'a mut Vec<f32>,
     aux: &'a mut Vec<Vec<f32>>,
 }
@@ -52,11 +53,28 @@ fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Resu
         sounding,
         aux_delays,
         chain,
+        has_main_delay,
         audio,
         aux,
     } = parts;
     let frames_total = block.actual_frames * 2;
     audio.clear();
+    let track_events = &block.events_by_track[lane];
+    let performance = &block.performance_events[lane];
+    // Clip PCM is mixed by the track after the silent source has consumed
+    // its setup events and has no inserts or delay to advance.
+    if renderer.is_silent()
+        && *cursor == track_events.len()
+        && *performance_cursor == performance.len()
+        && chain.effects.is_empty()
+        && !has_main_delay
+        && aux_delays.is_empty()
+    {
+        for buffer in aux {
+            buffer.clear();
+        }
+        return Ok(());
+    }
     let aux_pairs = output.aux_pairs().len();
     if aux.len() != aux_pairs {
         aux.resize_with(aux_pairs, || Vec::with_capacity(CHUNK_FRAMES * 2));
@@ -65,8 +83,6 @@ fn render_lane(block: &LaneBlock<'_>, lane: usize, parts: LaneParts<'_>) -> Resu
         buffer.clear();
         buffer.resize(frames_total, 0.0);
     }
-    let track_events = &block.events_by_track[lane];
-    let performance = &block.performance_events[lane];
     let chunk_start = block.chunk_start;
     let source_end = block.source_end;
     let mut pos = chunk_start;
@@ -303,6 +319,7 @@ impl RenderState {
             errors: DisjointSlice::new(&mut self.lane_errors),
             costs: DisjointSlice::new(&mut self.lane_costs),
             source_tracks: &self.source_tracks,
+            preview: self.preview_timing.as_ref(),
             tables: &self.track_sources,
             clip_errors: DisjointSlice::new(&mut self.clip_errors),
             peaks: meter.then(|| DisjointSlice::new(&mut self.meter_input_peaks)),
@@ -568,7 +585,8 @@ impl TrackSources {
             &mut self.cursor,
             tracks,
             (0..clip_lanes.len())
-                .map(|clip| (clip, clip_lanes.get(clip).map_or(0, |lane| lane.track()))),
+                .filter_map(|clip| clip_lanes.get(clip).map(|lane| (clip, lane.track())))
+                .filter(|&(_, track)| clip_lanes.track_included(track)),
         );
         self.clip_lanes.clear();
         self.clip_lanes
@@ -670,6 +688,7 @@ pub(super) struct LaneSources<'a> {
     errors: DisjointSlice<'a, Option<String>>,
     costs: DisjointSlice<'a, u64>,
     source_tracks: &'a [usize],
+    preview: Option<&'a super::track_preview::PreviewTiming>,
     tables: &'a TrackSources,
     clip_errors: DisjointSlice<'a, Option<String>>,
     /// Pre-graph input peak per track, when meters are on.
@@ -682,13 +701,18 @@ impl BlockSources for LaneSources<'_> {
     }
 
     unsafe fn render(&self, lane: usize) {
-        if self.block.suspended.get(lane) == Some(&true) {
+        if self.block.suspended.get(lane) == Some(&true)
+            || self
+                .preview
+                .is_some_and(|preview| !preview.keeps_source(self.source_tracks[lane]))
+        {
             // SAFETY: this job owns these lane outputs. Empty buffers
             // contribute silence in both the staged and scheduled mix.
             unsafe {
                 self.audio.get(lane).clear();
                 self.aux.get(lane).iter_mut().for_each(Vec::clear);
                 *self.errors.get(lane) = None;
+                *self.costs.get(lane) = 0;
             }
             return;
         }
@@ -708,6 +732,7 @@ impl BlockSources for LaneSources<'_> {
                     sounding: self.sounding.get(lane),
                     aux_delays: self.aux_delays.get(lane),
                     chain: self.chains.get(lane),
+                    has_main_delay: !self.main_delays.get(lane).is_empty(),
                     audio: self.audio.get(lane),
                     aux: self.aux.get(lane),
                 },

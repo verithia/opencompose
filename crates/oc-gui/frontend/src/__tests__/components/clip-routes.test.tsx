@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { i18n, LOCALES } from "../../stores/i18n";
+import type { BusRouteOption, ClipBase, RouteOptionsRequest } from "../../stores/projectApi";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
@@ -44,12 +45,30 @@ const input = () => screen.getByRole("combobox", { name: "Connection target" });
 const search = (value: string) => fireEvent.input(input(), { target: { value } });
 const key = (key: string) => fireEvent.keyDown(input(), { key });
 let edit: () => Promise<ReturnType<typeof fixture>>;
+type OptionsRequest = RouteOptionsRequest & { base: ClipBase };
+const optionsRequest = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_route_options").at(-1)?.[1].request;
+const option = (name: RegExp) => screen.findByRole("option", { name });
+
+function nativeOptions(request: OptionsRequest) {
+  // Fixtures describe IPC answers. The graph and retarget policy are exercised
+  // by the native tests. These tests exercise target labels and user intents.
+  const disconnected = request.output_id === 33;
+  const master: BusRouteOption = { to: { kind: "master" },
+    refusal: disconnected || request.replace != null ? null : "duplicate" };
+  const buses = (store.authored()!.project as ReturnType<typeof fixture>["authored"]["project"]).buses;
+  const choices: BusRouteOption[] = buses.map(bus => ({
+    to: { kind: "bus", bus_id: bus.id },
+    refusal: !disconnected && [14, 15].includes(bus.id) ? "feedback" : null,
+  }));
+  return { base: request.base, choices: [master, ...choices] };
+}
 
 beforeEach(async () => {
   i18n.setLocale("en");
   invokeMock.mockReset();
   edit = async () => fixture(11);
-  invokeMock.mockImplementation(async command => {
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") return nativeOptions(args.request);
     if (command === "get_project") return fixture();
     if (command === "get_undo_state") return { can_undo: true, can_redo: false };
     if (command === "clip_edit_output") return edit();
@@ -68,7 +87,7 @@ it("shows the existing graph, skips duplicate, feedback and unsupported inputs, 
   await waitFor(() => expect(input()).toHaveFocus());
   const list = within(screen.getByRole("listbox"));
   expect(screen.getByRole("dialog")).toHaveTextContent("→ Master");
-  expect(list.getByRole("option", { name: /^Bus · Room · → Bus · Return/ })).toBeVisible();
+  expect(await option(/^Bus · Room · → Bus · Return/)).toBeVisible();
   expect(list.queryByRole("option", { name: /^Master/ })).toBeNull();
   expect(list.queryByRole("option", { name: /feedback/i })).toBeNull();
   expect(list.queryByRole("option", { name: /trim/ })).toBeNull();
@@ -82,6 +101,7 @@ it("shows the existing graph, skips duplicate, feedback and unsupported inputs, 
 it("keeps a route search usable when an admitted replacement fails", async () => {
   fireEvent.click(add());
   await waitFor(() => expect(input()).toHaveFocus());
+  await option(/^Bus · Return/);
   search("Return");
   const owner = store.beginDocumentDecision()!;
   const identity = store.documentIdentity();
@@ -120,6 +140,7 @@ it("keeps a rejected retarget open and retries with a single send replacement", 
   fireEvent.click(button(/^out3/));
   fireEvent.click(button(/^Connection target/));
   search("Return");
+  await option(/^Bus · Return/);
   key("Enter");
   expect(await screen.findByRole("alert")).toHaveTextContent("Feedback");
   expect(store.documentRevision()).toBe(10);
@@ -142,6 +163,7 @@ it("shows and submits linked ownership after a named clip loses its other placem
   fireEvent.click(add());
   expect(screen.getByRole("dialog")).toHaveAccessibleDescription("Shared clip · 1 placement");
   search("room");
+  await option(/^Bus · Room/);
   edit = async () => fixture(12);
   key("Enter");
   await waitFor(() => expect(store.documentRevision()).toBe(12));
@@ -225,6 +247,7 @@ it("restores focus on the replacement route control after committing from the ke
   fireEvent.click(opener);
   await waitFor(() => expect(input()).toHaveFocus());
   search("room");
+  await option(/^Bus · Room/);
   key("Enter");
   await waitFor(() => expect(add()).toHaveFocus());
   expect(opener.isConnected).toBe(false);
@@ -365,33 +388,57 @@ it("cancels to the original search and invalidates stale drafts on scope or docu
   expect(requests()).toEqual([]);
 });
 
-it("withholds existing buses for control links while retaining a new bus and Master", () => {
+it("shows native safe choices and explains hidden feedback when a control link exists", async () => {
   const snap = fixture(11);
   Object.assign(snap.authored.project, { controls: { links: [{ name: "Duck" }] } });
   store.applyPreviewSnapshot(snap);
-  fireEvent.click(button(/^out2/));
   fireEvent.click(add());
-  expect(screen.getByRole("dialog")).toHaveTextContent(/control links/);
-  expect(within(screen.getByRole("listbox")).getAllByRole("option")).toHaveLength(1);
-  expect(screen.getByRole("option", { name: /^Master/ })).toBeVisible();
-  newBus();
+  expect(await option(/^Bus · Room/)).toBeVisible();
+  expect(screen.getByRole("dialog")).toHaveTextContent(/destinations that would create feedback/i);
+  search("feedback");
+  key("Enter");
+  expect(within(screen.getByRole("listbox")).queryByRole("option")).toBeNull();
+  expect(requests()).toEqual([]);
+  expect(optionsRequest()).toMatchObject({ placement_id: 2, clip_id: 8, instrument_id: 21, scope: "linked",
+    base: { document_start: 3, revision: 11, content_epoch: 12, save_epoch: 4 } });
+});
+
+it("reports unverified plug-in outputs without offering existing destinations", async () => {
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_route_options") {
+      const { base, choices } = nativeOptions(args.request);
+      return { base, choices: choices.map(choice => ({ ...choice, refusal: "needs_output_facts" })) };
+    }
+    return previous(command, args);
+  });
+  fireEvent.click(add());
+  expect(await screen.findByText(/^Some plug-in outputs are unverified/)).toHaveAttribute("role", "status");
+  expect(within(screen.getByRole("listbox")).queryByRole("option")).toBeNull();
+  key("Enter");
   expect(requests()).toEqual([]);
 });
 
-it("traces a bus key through an unplaced definition before offering destinations", () => {
-  const snap = fixture(11);
-  const project = snap.authored.project;
-  const relay = { id: 71, name: "Relay", main_mix: route(keyReturn), events: [], preset: "Synth" };
-  Object.assign(project, { clips: [...project.clips, {
-    id: 70, name: "Dormant", content: { Instrument: { instruments: [relay] } },
-  }] });
-  project.buses[0].mix = route({ Sidechain: { ...keyReturn.Sidechain, owner: {
-    Clip: { clip: "Dormant", instrument: "Relay", output: { Output: 1 } },
-  } } });
-  store.applyPreviewSnapshot(snap);
+it("ignores a delayed option list after the output changes", async () => {
+  const previous = invokeMock.getMockImplementation()!;
+  let reply!: () => void;
+  invokeMock.mockImplementation(async (command, args) => {
+    const request = args?.request;
+    if (command === "clip_route_options" && request.output_id === undefined) {
+      return new Promise(resolve => { reply = () => resolve(nativeOptions(request)); });
+    }
+    return previous(command, args);
+  });
   fireEvent.click(add());
-  expect(screen.queryByRole("option", { name: /^Bus · Room/ })).toBeNull();
-  expect(screen.getByRole("option", { name: /^Bus · Return/ })).toBeVisible();
+  key("Escape");
+  fireEvent.click(button(/^out2/));
+  fireEvent.click(add());
+  expect(await option(/^Bus · Feedback/)).toBeVisible();
+  reply();
+  await Promise.resolve();
+  expect(screen.getByRole("option", { name: /^Bus · Feedback/ })).toBeVisible();
+  expect(optionsRequest()).toMatchObject({ output_id: 33 });
+  expect(requests()).toEqual([]);
 });
 
 it("distinguishes Master from a same-name bus and prioritizes target matches over paths", async () => {
@@ -400,7 +447,7 @@ it("distinguishes Master from a same-name bus and prioritizes target matches ove
   store.applyPreviewSnapshot(snap);
   fireEvent.click(button(/^out2/));
   fireEvent.click(add());
-  expect(screen.getByRole("option", { name: /^Master ·/ })).toBeVisible();
+  expect(await option(/^Master ·/)).toBeVisible();
   expect(screen.getByRole("option", { name: /^Bus · Master ·/ })).toBeVisible();
   search("return");
   expect(within(screen.getByRole("listbox")).getByRole("option", { selected: true })).toHaveAccessibleName(/^Bus · Return ·/);
@@ -427,6 +474,7 @@ it("retires a picker after Save As publishes a new path and uses the new save ep
   edit = async () => ({ ...fixture(11), file_path: saved.path, save_epoch: 5 });
   fireEvent.click(add());
   search("room");
+  await option(/^Bus · Room/);
   key("Enter");
   await waitFor(() => expect(store.documentRevision()).toBe(11));
   expect(requests()).toMatchObject([{ base: { save_epoch: 5 }, action: { kind: "add", to: { kind: "bus", bus_id: 12 } } }]);
@@ -499,7 +547,7 @@ it.each([true, false])("distinguishes literal Bus Master and Master in either de
   fireEvent.click(button(/^out2/));
   fireEvent.click(add());
   const list = within(screen.getByRole("listbox"));
-  expect(list.getByRole("option", { name: "Bus · Hall · → Bus · Master" })).toBeVisible();
+  expect(await option(/^Bus · Hall · → Bus · Master$/)).toBeVisible();
   expect(list.getByRole("option", { name: "Bus · Key · → Bus · Bus Master" })).toBeVisible();
   search("master");
   expect(list.getByRole("option", { selected: true })).toHaveAccessibleName("Master · Main");
@@ -590,6 +638,7 @@ it("reserves every route entry point through a stale snapshot until the terminal
   await waitFor(() => expect(add()).toBeEnabled());
   fireEvent.keyDown(button(/^Main/), { key: "B", shiftKey: true });
   search("room");
+  await option(/^Bus · Room/);
   edit = async () => fixture(13);
   key("Enter");
   await waitFor(() => expect(store.documentRevision()).toBe(13));

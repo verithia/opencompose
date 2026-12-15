@@ -379,7 +379,7 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapsh
             }
             add(project, clip, ids, request.source, font.as_deref())
         },
-        move || {
+        move |_| {
             stamp
                 .map(|stamp| {
                     oc_host::pin_plugin_inventory_generation(stamp).ok_or_else(stale_inventory)

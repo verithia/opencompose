@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State};
 
-use oc_dsl::ast;
+use oc_dsl::{
+    ast,
+    authored::{Project as AuthoredProject, validation::Capabilities},
+};
 
 use crate::state::AppState;
+use crate::state::clip_document::RouteFactsStamp;
 use crate::state::{UndoEdit, UndoScope, lock_vst3_preview};
 
 use super::plugin_catalog::find_plugin_requirement;
@@ -278,6 +282,24 @@ impl ClapPlaybackPreparation {
             && inner.audio.sample_rate == self.sample_rate
     }
 }
+
+pub(crate) fn prepare_authored_route_facts(
+    state: &AppState,
+    stamp: RouteFactsStamp,
+    project: &AuthoredProject,
+    sample_rate: u32,
+    root: Option<&std::path::Path>,
+) -> Result<Arc<Capabilities>, String> {
+    let capabilities = Arc::new(oc_engine::authored_routes::capabilities(
+        project,
+        sample_rate,
+        root,
+    )?);
+    oc_engine::authored_routes::validate_captured(project, &capabilities)?;
+    stamp.publish(&mut state.lock_inner(), sample_rate, &capabilities);
+    Ok(capabilities)
+}
+
 pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPreparation, String> {
     let warnings = ensure_clap_instances_ready(state);
     let (mut preparation, plans, authored) = {
@@ -297,14 +319,19 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 sample_rate: inner.audio.sample_rate,
             },
             plans,
-            inner
-                .authored
-                .as_ref()
-                .map(|doc| (doc.project.clone(), doc.playback_gap.clone())),
+            inner.authored.as_ref().map(|doc| {
+                (
+                    doc.project.clone(),
+                    doc.playback_gap.clone(),
+                    RouteFactsStamp::capture(&inner),
+                )
+            }),
         )
     };
-    if let Some((project, gap)) = authored {
-        let capabilities = oc_engine::authored_routes::capabilities(
+    if let Some((project, gap, stamp)) = authored {
+        let capabilities = prepare_authored_route_facts(
+            state,
+            stamp,
             &project,
             preparation.sample_rate,
             preparation
@@ -312,7 +339,6 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 .as_deref()
                 .and_then(std::path::Path::parent),
         )?;
-        oc_engine::authored_routes::validate_captured(&project, &capabilities)?;
         if capabilities.native_outputs.is_empty() {
             if let Some(gap) = gap {
                 return Err(gap.message);

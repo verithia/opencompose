@@ -142,6 +142,12 @@ export type OutputEdit = {
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
   invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
 
+export type ExistingBusTarget = Exclude<BusTarget, { kind: "new_bus" }>;
+export type BusRouteOption = { to: ExistingBusTarget; refusal: "duplicate" | "feedback" | "needs_output_facts" | null };
+export type RouteOptionsRequest = Omit<OutputEdit, "action"> & { replace?: number };
+export const clipRouteOptions = (base: ClipBase, request: RouteOptionsRequest) =>
+  invoke<{ base: ClipBase; choices: BusRouteOption[] }>("clip_route_options", { request: { base, ...request } });
+
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
 export type ClipNoteChange =

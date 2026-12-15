@@ -141,13 +141,18 @@ pub(super) fn body(project: &mut Project, id: ClipId) -> Result<&mut InstrumentC
     }
 }
 
-pub(super) fn stage(
+pub(super) struct Prepared {
+    pub project: Project,
+    pub selected: ClipId,
+    pub ids: Ids,
+    index: usize,
+}
+
+pub(super) fn prepare(
     mut project: Project,
-    source: &str,
     id: PlacementId,
     scope: Scope,
-    apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
-) -> Result<Option<Candidate>, Issue> {
+) -> Result<Prepared, Issue> {
     let index = project
         .tracks
         .iter()
@@ -187,7 +192,28 @@ pub(super) fn stage(
         project = editor.preview(&gesture).map_err(operation)?;
         selected = project.clips.last().ok_or_else(target)?.id;
     }
-    let mut ids = Ids::for_project(&project, original)?;
+    let ids = Ids::for_project(&project, original)?;
+    Ok(Prepared {
+        project,
+        selected,
+        ids,
+        index,
+    })
+}
+
+pub(super) fn stage(
+    project: Project,
+    source: &str,
+    id: PlacementId,
+    scope: Scope,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
+) -> Result<Option<Candidate>, Issue> {
+    let Prepared {
+        mut project,
+        selected,
+        mut ids,
+        index,
+    } = prepare(project, id, scope)?;
     let before = body(&mut project, selected)?.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
@@ -213,7 +239,7 @@ pub(super) async fn edit(
     + Send
     + 'static,
 ) -> Result<ProjectSnapshot, Issue> {
-    edit_if(state, base, id, scope, label, apply, || Ok(())).await
+    edit_if(state, base, id, scope, label, apply, |_| Ok(())).await
 }
 
 pub(super) async fn edit_if<Permit>(
@@ -225,7 +251,7 @@ pub(super) async fn edit_if<Permit>(
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
     + Send
     + 'static,
-    check_dependencies: impl FnOnce() -> Result<Permit, Issue>,
+    check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
 ) -> Result<ProjectSnapshot, Issue> {
     let (project, source, root) = {
         let inner = state.lock_inner();
@@ -245,6 +271,6 @@ pub(super) async fn edit_if<Permit>(
     .map_err(publication)??;
     let mut inner = state.lock_inner();
     base.check(&inner)?;
-    let _permit = check_dependencies()?;
+    let _permit = check_dependencies(&inner)?;
     base.publish(&mut inner, next, label)
 }

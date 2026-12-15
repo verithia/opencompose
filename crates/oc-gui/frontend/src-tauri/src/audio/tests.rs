@@ -1402,6 +1402,43 @@ fn track_preview_starts_transport_at_the_first_content() {
 }
 
 #[test]
+fn track_preview_dispatches_its_position_only_to_the_new_mix() {
+    let project = late_phrase_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.simulate_output = true;
+    audio.sample_rate = 8_000;
+    let mut plugins = std::collections::HashMap::new();
+    audio.seek(16.5, &clock).unwrap();
+    audio.play(&project, &mut plugins).unwrap();
+    wait_for_audio(|| audio.transport_snapshot(&clock).unwrap().position_beats > 16.5);
+    let render = audio.render_thread.as_ref().unwrap();
+    let playback = Arc::clone(&render.playback);
+    let (entered, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    render.send(RenderCommand::TestBarrier {
+        entered,
+        release: blocked,
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let requested = playback.position_requested.load(Ordering::Acquire);
+
+    let preview = audio.preview_track(&project, 0, &mut plugins, None);
+    let position = audio.transport_snapshot(&clock);
+    release.send(()).unwrap();
+
+    preview.unwrap();
+    assert_eq!(
+        playback.position_requested.load(Ordering::Acquire),
+        requested + 1
+    );
+    assert_eq!(position.unwrap().position_beats, 16.0);
+    wait_for_audio(|| audio.transport_snapshot(&clock).unwrap().position_beats > 16.0);
+    audio.reset_project();
+}
+
+#[test]
 fn track_preview_stops_at_the_last_content_plus_the_tail() {
     // One clip at the start; the section leaves ~60 s of empty bars after it.
     let project = oc_dsl::parse(
@@ -2096,6 +2133,42 @@ fn unsupported_preview_reports_error_instead_of_discarding_render_plan() {
     assert!(error.contains("streaming source"), "{error}");
     assert!(!audio.streaming_active);
     assert!(audio.playback.is_none());
+}
+
+#[test]
+fn unsupported_track_preview_keeps_the_active_arrangement_playing() {
+    let project = late_phrase_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.simulate_output = true;
+    audio.sample_rate = 8_000;
+    let mut plugins = std::collections::HashMap::new();
+    audio.seek(16.0, &clock).unwrap();
+    audio.play(&project, &mut plugins).unwrap();
+    wait_for_audio(|| audio.transport_snapshot(&clock).unwrap().position_beats > 16.0);
+    let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
+    let requested = playback.position_requested.load(Ordering::Acquire);
+    let frame = playback.timeline_frames();
+    let extent = audio.arrangement_seconds;
+    let mut unsupported = project.clone();
+    unsupported.presets[0].source = Some("sample".into());
+    unsupported.presets[0].plugin = Some("unknown.sample".into());
+    crate::project_extent::tests::add_section(&mut unsupported, 33);
+    assert!(!project_needs_plugin_aware_render(&unsupported));
+    assert!(!supports_block_sources(&unsupported));
+
+    let error = audio
+        .preview_track(&unsupported, 0, &mut plugins, None)
+        .unwrap_err();
+    assert!(error.contains("unknown.sample"), "{error}");
+    assert_eq!(audio.playback_state, PlaybackState::Playing);
+    assert_eq!(audio.arrangement_seconds, extent);
+    assert_eq!(
+        playback.position_requested.load(Ordering::Acquire),
+        requested
+    );
+    wait_for_audio(|| playback.timeline_frames() > frame);
+    audio.reset_project();
 }
 
 #[test]

@@ -66,12 +66,27 @@ const rows = {
     "ルーティングを変更する前に、ノート編集を完了するかキャンセルしてください。",
     "Termina o cancela la edición de la nota antes de cambiar las rutas.",
   ],
-  "clipEditor.controlRoutes": [
-    "With control links, connect existing buses in the project source to check for feedback.",
-    "工程含控制链接，请在工程源码中连接已有总线并检查反馈回路。",
-    "專案含控制連結，請在專案原始碼中連接現有總線並檢查回授路徑。",
-    "制御リンクがある場合、既存バスはプロジェクトのソースで接続し、フィードバックを確認してください。",
-    "Si hay enlaces de control, conecta los buses existentes en el código del proyecto para comprobar si hay realimentación.",
+  "clipEditor.duplicateRoute": [
+    "Destinations that already have this send are hidden.",
+    "已接收此发送的目标已隐藏。", "已接收此傳送的目標已隱藏。",
+    "このセンドが接続済みの宛先は非表示です。", "Se ocultan los destinos que ya tienen este envío.",
+  ],
+  "clipEditor.feedbackRoute": [
+    "Destinations that would create feedback are hidden.",
+    "会产生反馈回路的目标已隐藏。", "會產生回授迴路的目標已隱藏。",
+    "フィードバックが発生する宛先は非表示です。", "Se ocultan los destinos que crearían realimentación.",
+  ],
+  "clipEditor.routeOutputFacts": [
+    "Some plug-in outputs are unverified. Start playback to verify them, then reopen the picker.",
+    "部分插件输出尚未验证。请开始播放以验证输出，再重新打开选择器。",
+    "部分外掛輸出尚未驗證。請開始播放以驗證輸出，再重新開啟選擇器。",
+    "未確認のプラグイン出力があります。再生して確認し、選択画面を開き直してください。",
+    "Falta verificar algunas salidas de plug-ins. Inicia la reproducción para verificarlas y vuelve a abrir el selector.",
+  ],
+  "clipEditor.routeOptionsError": [
+    "Could not load destinations. Reopen the picker to try again.",
+    "无法载入目标。请重新打开选择器再试。", "無法載入目標。請重新開啟選擇器再試。",
+    "宛先を読み込めません。選択画面を開き直してください。", "No se pudieron cargar los destinos. Vuelve a abrir el selector.",
   ],
   "clipEditor.routes": ["Routes", "路由", "路由", "ルーティング", "Rutas"],
   "clipEditor.timeOut": ["Zoom out in time · Ctrl/⌘ + scroll", "缩小时间轴 · Ctrl/⌘ + 滚轮", "縮小時間軸 · Ctrl/⌘ + 滾輪", "時間軸を縮小 · Ctrl/⌘ + スクロール", "Alejar en el tiempo · Ctrl/⌘ + rueda"],
