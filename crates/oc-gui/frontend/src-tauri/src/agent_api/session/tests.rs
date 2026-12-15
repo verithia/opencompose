@@ -359,8 +359,14 @@ fn history_and_archive_failures_are_separate_from_file_publication() {
 fn reopened_standalone_confirms_publication_and_journal_after_a_lost_ack() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
-    let next = CLIPS.replace("C4 q", "F4 q");
-    let request = json!({"action":"invoke","id":"lost-standalone-ack","calls":[edit(CLIPS,&next,rig.revision())]});
+    // A second commit captures its history cursor while the previous
+    // journal entry already exists on disk.
+    let first = CLIPS.replace("C4 q", "E4 q");
+    let prior = rig
+        .send(json!({"action":"invoke","id":"prior","calls":[edit(CLIPS,&first,rig.revision())]}));
+    assert_eq!(prior["ok"], true, "{prior}");
+    let next = first.replace("E4 q", "F4 q");
+    let request = json!({"action":"invoke","id":"lost-standalone-ack","calls":[edit(&first,&next,rig.revision())]});
     receipt::FAIL_ACK.set(true);
     let reply = rig.send(request.clone());
     assert_eq!(reply["outcome"]["journaled"]["state"], "done");
@@ -387,7 +393,7 @@ fn reopened_standalone_confirms_publication_and_journal_after_a_lost_ack() {
             .view(&reopened.binding.session)
             .unwrap()
             .len(),
-        1
+        2
     );
 }
 

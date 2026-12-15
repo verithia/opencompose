@@ -290,25 +290,27 @@ impl UndoStack {
     }
 
     /// Where a zero-based position in the whole history lives.
-    fn slot(&self, position: usize) -> Slot {
+    fn slot(&self, position: usize) -> Option<Slot> {
         if position < self.below {
-            return Slot::Below(position);
+            return Some(Slot::Below(position));
         }
         let applied = self.below + self.undo.len();
         if position < applied {
-            return Slot::Undo(position - self.below);
+            return Some(Slot::Undo(position - self.below));
         }
         let after = applied + self.redo.len();
         if position < after {
-            return Slot::Redo(self.redo.len() - 1 - (position - applied));
+            return Some(Slot::Redo(self.redo.len() - 1 - (position - applied)));
         }
-        Slot::Above(position - after)
+        // Journal positions are absolute on both sides of the memory window.
+        // A cursor at the history tip has no following entry.
+        (position - after < self.above).then_some(Slot::Above(position))
     }
 
     /// The id at a zero-based position in the whole history, from the window
     /// where it holds the entry and from the journal elsewhere.
     fn id_at_level(&self, position: usize) -> Option<u64> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) | Slot::Above(position) => self.journal.as_ref()?.id_at(position),
             Slot::Undo(index) => self.undo.get(index).map(|entry| entry.id),
             Slot::Redo(index) => self.redo.get(index).map(|entry| entry.id),
@@ -455,7 +457,7 @@ impl UndoStack {
     /// One applied entry as its author, cause and forward-oriented patches.
     /// Applied positions live in the window or below it, never on the redo side.
     fn applied_entry_at(&self, position: usize) -> Option<(Author, EditCause, Vec<u8>, Vec<u8>)> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) => {
                 let entry = self
                     .journal
@@ -480,7 +482,7 @@ impl UndoStack {
 
     /// The author at any history level, from the window or the journal.
     fn author_at(&self, position: usize) -> Option<Author> {
-        match self.slot(position) {
+        match self.slot(position)? {
             Slot::Below(position) | Slot::Above(position) => self
                 .journal
                 .as_ref()?
