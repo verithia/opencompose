@@ -82,6 +82,12 @@ establish the behavior.
       public API contracts and user instructions in the same PR. Check examples
       and translated counterparts against the implementation. Apply the
       [repository documentation rules](AGENTS-repo.md#documentation).
+- [ ] **Local verification.** Run the [full suite and applicable private
+      regressions](AGENTS-testing.md#merge-evidence) on the clean reviewed head.
+      Record coverage, failures and missing prerequisites privately.
+- [ ] **Hosted verification.** Require every non-macOS CI check to pass.
+      Pending macOS jobs may be covered by equivalent passing local jobs on
+      the same head. Investigate any failure and respect branch protection.
 - [ ] **Delivery.** Review the changed files and commits for scope, licensing,
       private data and generated artifacts. Resolve review threads and conflicts.
       Require all mandatory checks on the reviewed head. Recheck affected paths
