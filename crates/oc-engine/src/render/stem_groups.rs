@@ -16,7 +16,7 @@ use oc_dsl::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StemGroups {
     tracks: BTreeMap<String, String>,
     buses: BTreeMap<String, String>,

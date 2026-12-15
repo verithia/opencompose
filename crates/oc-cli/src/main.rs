@@ -1473,16 +1473,6 @@ fn run() -> Result<()> {
                     progress: None,
                     workers: oc_engine::render_parallel::RenderWorkerOptions::default(),
                 };
-                let rendered = oc_engine::render::render_with_stem_groups(
-                    &project,
-                    &soundfont,
-                    &mut plugin_instances,
-                    options,
-                    stem_selection,
-                    stem_groups.as_ref(),
-                );
-                let export = rendered.map_err(|e| anyhow::anyhow!("Render error: {}", e))?;
-                render_output::print_warnings();
                 let song = project
                     .name
                     .clone()
@@ -1493,29 +1483,35 @@ fn run() -> Result<()> {
                             .map(|stem| stem.to_string_lossy().to_string())
                             .unwrap_or_else(|| "untitled".into())
                     });
-                let publication = oc_engine::render::write_stems_export_batch(
+                let written = oc_engine::render::render_stems_to_files(
                     &project,
-                    stem_dir,
-                    &song,
-                    &export,
-                    spec,
-                    oc_engine::render::StemPublicationOptions {
-                        manifest: oc_engine::render::StemManifestOptions {
-                            analyze_levels: !no_stem_analysis,
+                    &soundfont,
+                    &mut plugin_instances,
+                    stem_groups.as_ref(),
+                    oc_engine::render::StemFileExportOptions {
+                        directory: stem_dir,
+                        song: &song,
+                        render: options,
+                        selection: stem_selection,
+                        spec,
+                        publication: oc_engine::render::StemPublicationOptions {
+                            manifest: oc_engine::render::StemManifestOptions {
+                                analyze_levels: !no_stem_analysis,
+                            },
+                            mix_output: Some(&output),
                         },
-                        mix_output: Some(&output),
                     },
-                )
-                .map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
+                );
                 render_output::print_warnings();
+                let written = written.map_err(|e| anyhow::anyhow!("Stems export error: {}", e))?;
                 println!(
                     "  Stems: mix + {} stem(s) at {} Hz, {} frames; manifest {}",
-                    export.stems.len(),
+                    written.stems,
                     sample_rate,
-                    export.mix.len() / 2,
-                    render_output::path(&publication.manifest)
+                    written.frames,
+                    render_output::path(&written.publication.manifest)
                 );
-                exported = Some(publication.mix_report);
+                exported = Some(written.publication.mix_report);
             } else {
                 let render_once =
                     |target: &std::path::Path| -> Result<oc_engine::encode::EncodeReport, String> {

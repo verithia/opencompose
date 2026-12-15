@@ -45,6 +45,16 @@ const DEFAULT_RENDER_TAIL_SECONDS: u32 = 2;
 pub const MAX_DECLARED_PLUGIN_TAIL_SECONDS: u32 = 30;
 
 type AuxOutputBuffers = HashMap<(usize, usize), Vec<f32>>;
+pub(crate) type StemBlockSink = Box<
+    dyn FnMut(
+            &Project,
+            std::ops::Range<usize>,
+            usize,
+            &mut crate::graph::StemCapture,
+        ) -> Result<(), String>
+        + Send
+        + Sync,
+>;
 
 mod builtin;
 mod cache;
@@ -65,6 +75,7 @@ pub(crate) use vst2_runtime::encode_vst2_score;
 pub(crate) use vst2_runtime::queue_translated_score;
 mod source_horizon;
 mod spill;
+pub(crate) use spill::disk_pool as render_disk_pool;
 mod vst2_batch;
 mod vst2_group;
 mod vst2_prepare;
@@ -351,6 +362,7 @@ pub struct RenderCache {
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
     consume_source_buffers: bool,
+    pub(crate) stem_block_sink: Option<StemBlockSink>,
     /// Directory used to resolve relative external plugin-state resources.
     /// CLI/GUI callers should bind this to the containing project directory.
     resource_root: Option<PathBuf>,
@@ -448,6 +460,7 @@ impl RenderCache {
             master_buffer: None,
             stem_capture: None,
             consume_source_buffers: false,
+            stem_block_sink: None,
             resource_root: None,
             pre_roll_seconds: 0.0,
             native_state_stamps: HashMap::new(),

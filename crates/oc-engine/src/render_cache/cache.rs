@@ -575,7 +575,10 @@ impl RenderCache {
             .iter()
             .try_for_each(|&frames| source_memory.stereo(frames, 1))
         {
-            if scope.is_full() && self.stem_capture.is_none() && spill::eligible(project) {
+            if scope.is_full()
+                && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
+                && spill::eligible(project)
+            {
                 return self.render_spilled_mix(
                     requested_project,
                     project,
@@ -1852,22 +1855,36 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        let mut mix_memory = PcmBudget::default();
-        let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
-        mix_memory.stereo(layout.render_total, selected_tracks)?;
-        if !self.consume_source_buffers {
-            for samples in self.track_buffers.iter().flatten() {
-                mix_memory.mono(samples.capacity(), 1)?;
-            }
-        }
-        if purpose == GraphMixPurpose::Audio {
-            mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
-            if selection.is_some() {
-                for samples in self.aux_buffers.values() {
+        let admit = || -> Result<(), String> {
+            let mut mix_memory = PcmBudget::default();
+            let selected_tracks = selection.map_or(self.track_buffers.len(), <[usize]>::len);
+            mix_memory.stereo(layout.render_total, selected_tracks)?;
+            if !self.consume_source_buffers {
+                for samples in self.track_buffers.iter().flatten() {
                     mix_memory.mono(samples.capacity(), 1)?;
                 }
             }
-            graph.admit_offline_pcm(&mut mix_memory, layout.render_total, stems.as_ref())?;
+            if purpose == GraphMixPurpose::Audio {
+                mix_memory.stereo(layout.render_total, self.aux_buffers.len())?;
+                if selection.is_some() {
+                    for samples in self.aux_buffers.values() {
+                        mix_memory.mono(samples.capacity(), 1)?;
+                    }
+                }
+                graph.admit_offline_pcm(&mut mix_memory, layout.render_total, stems.as_ref())?;
+            }
+            Ok(())
+        };
+        if let Err(error) = admit() {
+            if purpose == GraphMixPurpose::Audio
+                && self.stem_block_sink.is_some()
+                && selection.is_none()
+                && timeline_start == 0
+                && spill::eligible(project)
+            {
+                return self.spill_cached_mix(project, total_samples, stems, graph);
+            }
+            return Err(error);
         }
         let mut track_bufs: Vec<Vec<f32>> = Vec::with_capacity(self.track_buffers.len());
         for (index, buffer) in self.track_buffers.iter_mut().enumerate() {

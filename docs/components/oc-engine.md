@@ -53,10 +53,12 @@ only the mix and requested taps.
 For a full mix with compatible source devices and static mixer routing, an
 oversized source pass renders batches to temporary PCM and replays them through
 the same graph in blocks. The source pass measures each track's width over its
-full signal, and the replay preserves routing delays. Temporary PCM shares a
-16 GiB process budget and is removed when the render ends, including on error
-or cancellation. Renders that require a whole-span pass return an error if its
-PCM exceeds the budget.
+full signal, and the replay preserves routing delays. CLI stem exports can
+spool the grouped taps from the same block pass. The publisher reads one stem
+at a time and stages the complete set before replacing any export files.
+Temporary PCM shares a 16 GiB process budget and is removed when the render
+ends, including on error or cancellation. Renders that require a whole-span
+pass return an error if its PCM exceeds the budget.
 
 ## Key types
 

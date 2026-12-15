@@ -12,6 +12,11 @@ const BLOCK_FRAMES: usize = 8192;
 const SPOOL_WRITE_FRAMES: usize = 1 << 17;
 const DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
+pub(crate) fn disk_pool() -> &'static ScratchDisk {
+    static DISK: OnceLock<ScratchDisk> = OnceLock::new();
+    DISK.get_or_init(|| ScratchDisk::for_pool(DISK_BYTES, "render"))
+}
+
 pub(super) struct Plan<'a> {
     pub(super) frames: u64,
     pub(super) track_frames: &'a [usize],
@@ -72,6 +77,11 @@ struct TrackPcm {
     width: SourceWidth,
 }
 
+struct SpilledSources {
+    pcm: ClipPcm,
+    tracks: Vec<TrackPcm>,
+}
+
 impl TrackPcm {
     fn append(
         spool: &mut PcmBuilder<'_>,
@@ -128,14 +138,7 @@ impl RenderCache {
         soundfont: &Path,
         plan: Plan<'_>,
     ) -> Result<Vec<f32>, String> {
-        static DISK: OnceLock<ScratchDisk> = OnceLock::new();
-        self.render_spilled_mix_with_disk(
-            requested,
-            expanded,
-            soundfont,
-            plan,
-            DISK.get_or_init(|| ScratchDisk::for_pool(DISK_BYTES, "render")),
-        )
+        self.render_spilled_mix_with_disk(requested, expanded, soundfont, plan, disk_pool())
     }
 
     fn render_spilled_mix_with_disk(
@@ -149,6 +152,7 @@ impl RenderCache {
         let frames =
             usize::try_from(plan.frames).map_err(|_| "Render length exceeds platform size")?;
         PcmBudget::default().stereo(frames, 1)?;
+        let mut capture = self.stem_capture.take();
         // Free any previous timeline before preparing another source batch.
         // The spilled result has no resident source cache to reuse.
         self.discard_cached_pcm();
@@ -202,13 +206,63 @@ impl RenderCache {
                 plan.track_frames.len(),
             );
         }
-        let pcm = spool.finish()?;
-        let mut graph = self.graph_for(expanded, self.sample_rate, None)?;
+        let graph = self.graph_for(expanded, self.sample_rate, None)?;
         let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
+        let sources = SpilledSources {
+            pcm: spool.finish()?,
+            tracks,
+        };
+        let master = self.mix_spilled_blocks(expanded, &layout, graph, sources, &mut capture)?;
+        self.refresh_clip_fingerprints(expanded, self.sample_rate);
+        if self.track_clip_fingerprints != clip_fingerprints {
+            return Err("Render clip media changed during the spill pass".into());
+        }
+        self.duration_seconds = master.len() as f64 / (2.0 * f64::from(self.sample_rate));
+        Ok(master)
+    }
+
+    pub(super) fn spill_cached_mix(
+        &mut self,
+        project: &Project,
+        frames: usize,
+        capture: &mut Option<crate::graph::StemCapture>,
+        graph: AudioGraph,
+    ) -> Result<(Vec<f32>, MixLayout), String> {
+        let dir =
+            tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
+        let mut spool = PcmBuilder::new(Some((dir.path(), 0, disk_pool())));
+        let mut tracks = Vec::with_capacity(self.track_buffers.len());
+        let mut file_frame = 0;
+        for samples in &mut self.track_buffers {
+            let samples = samples.take().unwrap_or_default();
+            let track = TrackPcm::append(&mut spool, file_frame, &samples, self.cancel.as_ref())?;
+            file_frame += track.timeline.len();
+            tracks.push(track);
+        }
+        let sources = SpilledSources {
+            pcm: spool.finish()?,
+            tracks,
+        };
+        let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
+        let master = self.mix_spilled_blocks(project, &layout, graph, sources, capture)?;
+        Ok((master, layout))
+    }
+
+    fn mix_spilled_blocks(
+        &mut self,
+        project: &Project,
+        layout: &MixLayout,
+        mut graph: AudioGraph,
+        sources: SpilledSources,
+        capture: &mut Option<crate::graph::StemCapture>,
+    ) -> Result<Vec<f32>, String> {
+        let SpilledSources { pcm, tracks } = sources;
+        let cancel = self.cancel.clone();
+        let cancel = cancel.as_ref();
         let mut memory = PcmBudget::default();
         memory.stereo(layout.render_total, 1)?;
-        memory.stereo(BLOCK_FRAMES, tracks.len())?;
-        graph.admit_offline_pcm(&mut memory, BLOCK_FRAMES, None)?;
+        memory.stereo(BLOCK_FRAMES, tracks.len() + 1)?;
+        graph.admit_offline_pcm(&mut memory, BLOCK_FRAMES, capture.as_ref())?;
         let widths: Vec<_> = tracks.iter().map(|track| track.width).collect();
         graph.set_track_widths(&widths);
         graph
@@ -228,11 +282,27 @@ impl RenderCache {
             for (track, buffer) in tracks.iter().zip(&mut buffers) {
                 track.read(&pcm, start..end, buffer)?;
             }
-            let transport = project_transport(expanded, start as u64, self.sample_rate);
-            let block =
-                graph.mix_processed_in_pool(&mut buffers, Some(transport), None, &aux, 1, None);
+            let transport = project_transport(project, start as u64, self.sample_rate);
+            let block = graph.mix_processed_in_pool(
+                &mut buffers,
+                Some(transport),
+                capture.as_mut(),
+                &aux,
+                1,
+                None,
+            );
             if block.len() != (end - start) * 2 {
                 return Err("The offline graph did not render a complete block".into());
+            }
+            if let Some(capture) = capture.as_mut() {
+                self.stem_block_sink
+                    .as_mut()
+                    .ok_or("Missing stem spool writer")?(
+                    project,
+                    start..end.min(layout.output_total),
+                    layout.output_total,
+                    capture,
+                )?;
             }
             master.extend(block);
             self.report_progress(RenderStage::Mixing, end, layout.render_total);
@@ -248,13 +318,9 @@ impl RenderCache {
         {
             return Err("Render source files changed during the spill pass".into());
         }
-        self.refresh_clip_fingerprints(expanded, self.sample_rate);
-        if self.track_clip_fingerprints != clip_fingerprints {
-            return Err("Render clip media changed during the spill pass".into());
-        }
+        *capture = None;
         master.copy_within(layout.master_latency * 2.., 0);
         master.truncate(layout.output_total * 2);
-        self.duration_seconds = layout.output_total as f64 / f64::from(self.sample_rate);
         Ok(master)
     }
 }
