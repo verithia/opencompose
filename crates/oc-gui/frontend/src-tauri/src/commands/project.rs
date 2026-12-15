@@ -252,6 +252,37 @@ pub(crate) fn create_starter_project_in(
     Ok(snapshot)
 }
 
+impl super::shared::DocumentBase {
+    /// Callers without a panel snapshot start at command admission. Never
+    /// refresh a panel's base after asynchronous file or plugin preparation.
+    pub(super) fn admit_open(
+        state: &AppState,
+        base: Option<Self>,
+        revision: u64,
+    ) -> Result<Self, ProjectError> {
+        let inner = state.lock_inner();
+        inner
+            .check_revision(Some(revision))
+            .map_err(ProjectError::other)?;
+        let current = Self::capture(&inner);
+        if base.is_some_and(|expected| expected != current) {
+            return Err(stale_open());
+        }
+        Ok(current)
+    }
+
+    pub(super) fn check_open(self, inner: &AppStateInner) -> Result<(), ProjectError> {
+        if self != Self::capture(inner) {
+            return Err(stale_open());
+        }
+        Ok(())
+    }
+}
+
+fn stale_open() -> ProjectError {
+    ProjectError::other("The project changed while it was being opened. Try opening it again.")
+}
+
 /// Clip projects always enter through the authored reader, even when
 /// the document is empty or has no currently playable placements.
 #[tauri::command]
@@ -259,11 +290,13 @@ pub async fn clip_project(
     path: String,
     create: bool,
     expected_revision: u64,
+    base: Option<super::shared::DocumentBase>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let state = app.state::<AppState>();
     state.ensure_writable().map_err(ProjectError::other)?;
     state.refuse_in_transaction().map_err(ProjectError::other)?;
+    let admitted = super::shared::DocumentBase::admit_open(&state, base, expected_revision)?;
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
@@ -289,7 +322,7 @@ pub async fn clip_project(
     .await?;
     save_before_replacement(&app);
     let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_clip_leased(inner, path, candidate, create, expected_revision, lease)?;
+        install_requested_clip_leased(inner, path, candidate, create, admitted, lease)?;
         Ok(())
     })
     .await?;
@@ -309,7 +342,9 @@ pub(crate) fn install_requested_clip(
     if !create {
         read_project_source(&mut lease)?;
     }
-    install_requested_clip_leased(inner, path, candidate, create, expected_revision, lease)
+    let mut admitted = super::shared::DocumentBase::capture(inner);
+    admitted.revision = expected_revision;
+    install_requested_clip_leased(inner, path, candidate, create, admitted, lease)
 }
 
 pub(crate) fn install_requested_clip_leased(
@@ -317,12 +352,10 @@ pub(crate) fn install_requested_clip_leased(
     path: PathBuf,
     candidate: crate::state::clip_document::Candidate,
     create: bool,
-    expected_revision: u64,
+    admitted: super::shared::DocumentBase,
     lease: ProjectLease,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    inner
-        .check_revision(Some(expected_revision))
-        .map_err(ProjectError::other)?;
+    admitted.check_open(inner)?;
     install_clip_project_leased(inner, path, candidate, create, lease)
 }
 
@@ -440,6 +473,7 @@ pub async fn clip_operation(
 pub async fn open_file(
     path: String,
     expected_revision: u64,
+    base: Option<super::shared::DocumentBase>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     app.state::<AppState>()
@@ -448,6 +482,8 @@ pub async fn open_file(
     app.state::<AppState>()
         .refuse_in_transaction()
         .map_err(ProjectError::other)?;
+    let admitted =
+        super::shared::DocumentBase::admit_open(&app.state::<AppState>(), base, expected_revision)?;
     let load_epoch = begin_project_load(&app.state::<AppState>());
     let started = std::time::Instant::now();
     // Reading, parsing and plugin resolution are all blocking work; the commit
@@ -464,14 +500,7 @@ pub async fn open_file(
     let parsed = started.elapsed();
     save_before_replacement(&app);
     let snapshot = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_score_leased(
-            inner,
-            path.into(),
-            project,
-            text,
-            expected_revision,
-            lease,
-        )?;
+        install_requested_score_leased(inner, path.into(), project, text, admitted, lease)?;
         Ok(())
     })
     .await?;
@@ -525,7 +554,9 @@ pub(crate) fn install_requested_score(
 ) -> Result<ProjectSnapshot, ProjectError> {
     let mut lease = ProjectLease::acquire(&path).map_err(ProjectError::from_lock)?;
     read_project_source(&mut lease)?;
-    install_requested_score_leased(inner, path, project, text, expected_revision, lease)
+    let mut admitted = super::shared::DocumentBase::capture(inner);
+    admitted.revision = expected_revision;
+    install_requested_score_leased(inner, path, project, text, admitted, lease)
 }
 
 pub(crate) fn install_requested_score_leased(
@@ -533,12 +564,10 @@ pub(crate) fn install_requested_score_leased(
     path: PathBuf,
     project: Project,
     text: ProjectText,
-    expected_revision: u64,
+    admitted: super::shared::DocumentBase,
     lease: ProjectLease,
 ) -> Result<ProjectSnapshot, ProjectError> {
-    inner
-        .check_revision(Some(expected_revision))
-        .map_err(ProjectError::other)?;
+    admitted.check_open(inner)?;
     replace_project_with_lease(inner, project, Some(path), false, Some(text), false, lease)
 }
 

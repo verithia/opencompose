@@ -103,15 +103,13 @@ fn desktop_score_open_checks_the_lock_before_the_reader_and_keeps_it_after_insta
 
     let state = AppState::new();
     let mut inner = state.lock_inner();
-    let revision = inner.revision;
+    let base = crate::commands::DocumentBase::capture(&inner);
     let (project, text, lease) = crate::commands::project::read_score_project(&target).unwrap();
     assert_eq!(text.source, saved);
     let observed = lease.observed().cloned().unwrap();
     let generation = lease.lock_generation();
-    crate::commands::install_requested_score_leased(
-        &mut inner, target, project, text, revision, lease,
-    )
-    .unwrap();
+    crate::commands::install_requested_score_leased(&mut inner, target, project, text, base, lease)
+        .unwrap();
     assert_eq!(inner.project_file, Some(observed));
     assert_eq!(
         inner.project_lock.as_ref().unwrap().generation(),
@@ -137,9 +135,9 @@ fn desktop_score_open_refuses_replaced_bytes_before_install() {
 
     let state = AppState::new();
     let mut inner = state.lock_inner();
-    let revision = inner.revision;
+    let base = crate::commands::DocumentBase::capture(&inner);
     let error = crate::commands::install_requested_score_leased(
-        &mut inner, target, project, text, revision, lease,
+        &mut inner, target, project, text, base, lease,
     )
     .unwrap_err();
     assert!(
@@ -147,7 +145,28 @@ fn desktop_score_open_refuses_replaced_bytes_before_install() {
             .message()
             .contains("changed while it was being opened")
     );
-    assert_eq!(inner.revision, revision);
+    assert_eq!(crate::commands::DocumentBase::capture(&inner), base);
+    assert!(inner.file_path.is_none());
+    assert!(inner.project_lock.is_none());
+}
+
+#[test]
+fn intervening_save_stops_an_open_before_the_document_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = project_file(dir.path(), "score.ocp", "@project \"New\"\n");
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    let base = crate::commands::DocumentBase::capture(&inner);
+    let (project, text, lease) = crate::commands::project::read_score_project(&target).unwrap();
+    inner.save_epoch += 1;
+    let saved = crate::commands::DocumentBase::capture(&inner);
+    assert!(
+        crate::commands::install_requested_score_leased(
+            &mut inner, target, project, text, base, lease,
+        )
+        .is_err()
+    );
+    assert_eq!(crate::commands::DocumentBase::capture(&inner), saved);
     assert!(inner.file_path.is_none());
     assert!(inner.project_lock.is_none());
 }

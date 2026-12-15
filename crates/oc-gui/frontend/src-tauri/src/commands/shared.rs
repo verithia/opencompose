@@ -6,6 +6,29 @@ use serde::{Deserialize, Serialize};
 
 use oc_dsl::ast::{self, *};
 
+/// One complete edit base for scoped edits and project replacement.
+/// An inverse edit can restore the revision without restoring the content
+/// epoch. A save can change the file base without changing the revision.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentBase {
+    document_start: u64,
+    pub(super) revision: u64,
+    content_epoch: u64,
+    save_epoch: u64,
+}
+
+impl DocumentBase {
+    pub(super) fn capture(inner: &crate::state::AppStateInner) -> Self {
+        Self {
+            document_start: inner.document_start,
+            revision: inner.revision,
+            content_epoch: inner.content_epoch,
+            save_epoch: inner.save_epoch,
+        }
+    }
+}
+
 /// Directory the project's relative media paths resolve against.
 pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
     inner

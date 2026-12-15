@@ -19,6 +19,20 @@ The frontend (`crates/oc-gui/frontend`) is SolidJS + Vite: timeline, piano roll,
 mixer, device rack, patch editor, plugin browser, DSL editor and AI panel. It
 holds no audio code; every audio decision is a command into this backend.
 
+## Replacing the current project
+
+The desktop captures a document base before it stops playback for Open.
+Scoped clip edits and both project readers use the same four fields. The
+document start identifies the session, the revision orders edits, the
+content epoch catches an inverse edit that restores the revision, and the
+save epoch catches a publication without a new edit.
+
+A command without a panel base captures one at admission. After file and
+plugin work, the load gate orders competing opens. Under the document lock,
+the command compares the admitted base again before installing either type
+of project. A mismatch leaves the current document installed. Retry from
+its latest snapshot.
+
 ## Key types
 
 | Type | Role |
