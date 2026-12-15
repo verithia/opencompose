@@ -1176,6 +1176,26 @@ impl SmartSource {
         self.supports_score_offsets() || matches!(self.source, BlockSource::Clap(_))
     }
 
+    /// Number of chase messages a hosted source may queue before processing.
+    /// Each score message can expand to two MIDI packets. Limiting the batch
+    /// to 256 packets leaves room even in the LV2 atom buffer. Native sources
+    /// consume messages immediately and need no intermediate audio block.
+    pub fn chase_batch_messages(&self) -> Option<usize> {
+        let hosted = match self.source {
+            BlockSource::Clap(_)
+            | BlockSource::Vst2(_)
+            | BlockSource::Vst3(_)
+            | BlockSource::Lv2(_) => true,
+            #[cfg(target_os = "macos")]
+            BlockSource::Au(_)
+            | BlockSource::AuPerformance(_)
+            | BlockSource::TranslatedVst2(_)
+            | BlockSource::TranslatedVst3(_) => true,
+            _ => false,
+        };
+        hosted.then_some(128)
+    }
+
     /// Send a performance command through the idle gate.
     pub fn send_performance_at(
         &mut self,

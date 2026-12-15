@@ -217,9 +217,7 @@ impl ChaseState {
     }
 }
 
-pub(super) fn score_chase<'a>(
-    events: impl Iterator<Item = (usize, &'a MidiMessage)>,
-) -> Vec<usize> {
+fn score_chase<'a>(events: impl Iterator<Item = (usize, &'a MidiMessage)>) -> Vec<usize> {
     let mut state = ChaseState::default();
     for (index, event) in events {
         state.push(index, event);
@@ -227,7 +225,7 @@ pub(super) fn score_chase<'a>(
     state.events()
 }
 
-pub(super) fn performance_chase(events: &[ScheduledCommand]) -> Vec<usize> {
+fn performance_chase(events: &[ScheduledCommand]) -> Vec<usize> {
     let mut state = ChaseState::default();
     for (index, command) in events.iter().enumerate() {
         let channel = command.channel;
@@ -276,8 +274,24 @@ pub(super) struct LoopChase {
 }
 
 impl RenderState {
+    /// Catch a newly admitted lane up to the current DSP cursor.
+    pub(super) fn replay_channel_state(&mut self, lane: usize) -> Result<(), String> {
+        let score_end = self.track_event_cursors[lane];
+        let performance_end = self.performance_cursors[lane];
+        let score = self.events_by_track[lane][..score_end]
+            .iter()
+            .map(|&index| (index, &self.events[index].event));
+        let chase = LaneChase {
+            score_end,
+            performance_end,
+            score: score_chase(score),
+            performance: performance_chase(&self.performance_events[lane][..performance_end]),
+        };
+        self.dispatch_lane_chase(lane, self.dsp_cursor, &chase)
+    }
+
     pub(super) fn restore_loop_chase(&mut self, frame: u64) -> Result<(), String> {
-        let chase = self.loop_chase.get_or_insert_with(|| {
+        let chase = self.loop_chase.take().unwrap_or_else(|| {
             let lanes = self
                 .events_by_track
                 .iter()
@@ -311,24 +325,75 @@ impl RenderState {
             {
                 continue;
             }
-            let source = &mut self.renderers[lane];
-            source.set_project_frame(frame);
-            let sounding = lane_sounding(&mut self.sounding, lane);
-            for &index in &events.score {
-                let event = &self.events[index].event;
-                source.send(event)?;
-                track_sounding(sounding, event);
-            }
-            for &index in &events.performance {
-                let command = &self.performance_events[lane][index];
-                source.send_performance_at(command, 0, 1)?;
-                track_sounding_command(sounding, command.channel, &command.message);
-            }
+            self.dispatch_lane_chase(lane, frame, events)?;
         }
+        self.loop_chase = Some(chase);
         self.render_cursor = frame;
         self.dsp_cursor = frame;
         self.seek_target = None;
         self.preroll_deadline = None;
+        Ok(())
+    }
+
+    fn dispatch_lane_chase(
+        &mut self,
+        lane: usize,
+        frame: u64,
+        chase: &LaneChase,
+    ) -> Result<(), String> {
+        enum Event<'a> {
+            Score(&'a MidiMessage),
+            Performance(&'a ScheduledCommand),
+        }
+        let source = &mut self.renderers[lane];
+        source.set_project_frame(frame);
+        let sounding = lane_sounding(&mut self.sounding, lane);
+        let events = chase
+            .score
+            .iter()
+            .map(|&index| Event::Score(&self.events[index].event))
+            .chain(
+                chase
+                    .performance
+                    .iter()
+                    .map(|&index| Event::Performance(&self.performance_events[lane][index])),
+            );
+        let count = chase.score.len() + chase.performance.len();
+        let batch = source.chase_batch_messages();
+        for (index, event) in events.enumerate() {
+            match event {
+                Event::Score(message) => {
+                    source.send(message)?;
+                    track_sounding(sounding, message);
+                }
+                Event::Performance(command) => {
+                    source.send_performance_at(command, 0, 1)?;
+                    track_sounding_command(sounding, command.channel, &command.message);
+                }
+            }
+            if let Some(batch) = batch
+                && ((index + 1).is_multiple_of(batch) || index + 1 == count)
+            {
+                // Deliver these events before submitting the first audible
+                // block, which needs its full event capacity. The lane's own
+                // output scratch is overwritten when the graph renders.
+                let batches_left = (count - index - 1).div_ceil(batch) as u64;
+                let transport = self
+                    .transport
+                    .as_ref()
+                    .expect("a project with source lanes has a transport")
+                    .at_sample(frame.saturating_sub(batches_left + 1));
+                source.render_into(
+                    1,
+                    self.sample_rate,
+                    transport,
+                    &mut self.source_outputs[lane],
+                );
+                if source.processing_failed() {
+                    return Err("Hosted instrument failed while restoring channel state".into());
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -336,6 +401,79 @@ impl RenderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_hosted_chase_leaves_the_first_audible_blocks_midi_queue_free() {
+        use oc_dsl::performance::{PerformanceEvent, PerformanceTimeline};
+        use oc_host::vst2::MAX_PENDING_MIDI;
+
+        let _executor = oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+            .expect("test application executor");
+        let mut project = oc_dsl::parse(
+            "@project\n  tempo: 120\n@preset tone | source: vst2, plugin: \"test.fixture.vst2.tone\"\n\
+             @track lead | preset: tone, instrument: synth/lead\n",
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        for channel in 0..16 {
+            for controller in (0..81).filter(|&controller| controller != 64) {
+                events.push(PerformanceEvent {
+                    quarter: events.len() as f64 / 1000.0,
+                    channel,
+                    message: ChannelCommand::ControlChange {
+                        controller,
+                        // CC7 sets the fixture gain. Keep the held tone audible.
+                        value: if controller == 7 { 100 } else { 0 },
+                    },
+                });
+            }
+        }
+        assert_eq!(events.len(), 1_280);
+        events.push(PerformanceEvent {
+            quarter: 2.0,
+            channel: 0,
+            message: ChannelCommand::NoteOn {
+                note: 60,
+                velocity: 100,
+            },
+        });
+        // This valid burst leaves no room for restoration events in the
+        // first audible block. The tone must already hold the chased key.
+        events.extend((0..MAX_PENDING_MIDI).map(|_| PerformanceEvent {
+            quarter: 5.0,
+            channel: 0,
+            message: ChannelCommand::ControlChange {
+                controller: 1,
+                value: 0,
+            },
+        }));
+        events.push(PerformanceEvent {
+            quarter: 6.0,
+            channel: 0,
+            message: ChannelCommand::NoteOff {
+                note: 60,
+                velocity: 0,
+            },
+        });
+        project.tracks[0].performance = Some(PerformanceTimeline { events });
+
+        let mut state = RenderState::new(8_000);
+        state.load_project(&project, PathBuf::new()).unwrap();
+        let region = LoopRegion {
+            start: 20_000,
+            end: 20_256,
+        };
+        state.start_playing();
+        for _ in 0..2 {
+            state.begin_seek(SeekTarget::LoopStart(region)).unwrap();
+            assert_eq!(state.dsp_cursor, region.start);
+            assert!(!state.processing_failed());
+            let head = state.render_chunk(128);
+            assert_eq!(head.len(), 256);
+            assert!(head.iter().any(|sample| sample.abs() > 0.01));
+            assert!(!state.processing_failed());
+        }
+    }
 
     #[test]
     fn short_native_notes_do_not_evict_a_held_bass_from_the_loop_chase() {

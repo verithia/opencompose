@@ -373,7 +373,7 @@ impl super::RenderState {
             self.deferred = None;
         }
         let super::lane_build::Lane {
-            mut source,
+            source,
             mut chain,
             spec,
         } = built;
@@ -382,11 +382,9 @@ impl super::RenderState {
         chain
             .prepare_block(super::CHUNK_FRAMES)
             .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
-        source.set_project_frame(self.dsp_cursor);
         self.renderers[lane] = source;
         self.source_chains[lane] = chain;
         self.source_specs[lane] = spec;
-        self.replay_channel_state(lane);
 
         let target = self.source_tracks[lane];
         let planned = self.track_latency_plan.get(target).copied().unwrap_or(0);
@@ -404,13 +402,14 @@ impl super::RenderState {
                 graph.apply_send_state(&project);
                 graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
             }
-            return self.prepare_streaming();
+            self.prepare_streaming()?;
+        } else {
+            // The stand-in was silent, so the lane's delay lines start empty.
+            self.source_delays[lane] =
+                std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
+            self.admit_lane_outputs(&project, lane, planned);
         }
-        // The stand-in was silent, so the lane's delay lines start empty.
-        self.source_delays[lane] =
-            std::collections::VecDeque::from(vec![0.0; (planned - latency) as usize * 2]);
-        self.admit_lane_outputs(&project, lane, planned);
-        Ok(())
+        self.replay_channel_state(lane)
     }
 
     /// Plan the admitted lane's output pairs and their delay lines without
@@ -448,35 +447,6 @@ impl super::RenderState {
             // block renders in stages.
             self.rebuild_aux_buffers();
             self.prepare_lane_buffers();
-        }
-    }
-
-    /// Send a joining lane the program, controller, bend and pressure values
-    /// its score set before the DSP position, then the notes held there.
-    fn replay_channel_state(&mut self, lane: usize) {
-        let cursor = self.track_event_cursors[lane];
-        let events = self.events_by_track[lane][..cursor]
-            .iter()
-            .map(|&index| (index, &self.events[index].event));
-        let words = super::lane_sounding(&mut self.sounding, lane);
-        for index in super::loop_chase::score_chase(events) {
-            let event = &self.events[index].event;
-            if let Err(error) = self.renderers[lane].send(event) {
-                log::warn!("[render_thread] a joining lane rejected its channel state: {error}");
-                continue;
-            }
-            super::track_sounding(words, event);
-        }
-        let performance = &self.performance_events[lane][..self.performance_cursors[lane]];
-        for index in super::loop_chase::performance_chase(performance) {
-            let command = &performance[index];
-            if let Err(error) = self.renderers[lane].send_performance_at(command, 0, 1) {
-                log::warn!(
-                    "[render_thread] a joining lane rejected its performance state: {error}"
-                );
-                continue;
-            }
-            super::track_sounding_command(words, command.channel, &command.message);
         }
     }
 }

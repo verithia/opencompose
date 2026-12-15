@@ -1140,9 +1140,12 @@ by the sustain pedal after key-up.
 
 The worker scans past events once to prepare that state, then reuses it for
 subsequent wraps of the same region and event schedule. Restored voices start
-with fresh envelopes, and effects restart with fresh history. Moving or
-disarming the loop discards the pending pass and the saved event state. A new
-seek takes over with its own budget.
+with fresh envelopes, and effects restart with fresh history. The worker
+restores held keys without reconstructing earlier voice stealing. Hosted
+instruments receive restoration events in bounded batches in discarded source
+frames, leaving their event capacity available for the first audible block.
+Moving or disarming the loop discards the pending pass and the saved event
+state. A new seek takes over with its own budget.
 
 Two fades keep the seam click-free. The closing chunk fades out over `RESUME_FADE_FRAMES` (96 frames, 2 ms at
 48 kHz), and the chunk that opens the next pass fades in over the same length.
@@ -1174,7 +1177,8 @@ incorrectly releases held notes fails regardless of machine speed.
 The render-worker tests also force the loop deadline to expire and exercise a
 short region late in the project. They check sound after the restart,
 reuse of the event state on later passes, and that the original pedal lift
-still releases an authored or performance note.
+still releases an authored or performance note. A hosted fixture restores a
+held note and 1 280 earlier controls before a full MIDI burst at the loop head.
 
 | Measurement | Measured |
 |---|---|
