@@ -408,7 +408,13 @@ pub(crate) fn plugin_load_plan(
             .then(|| inner.presets.find_clap_plugin(&plugin_id))
             .flatten()
             .or_else(|| {
-                oc_host::resolve_inventory_selector(&inner.scanned_plugins, format, &plugin_id)
+                inner
+                    .scanned_plugins
+                    .iter()
+                    .find(|plugin| {
+                        plugin.format == format
+                            && (plugin.id == plugin_id || plugin.name == plugin_id)
+                    })
                     .cloned()
             })
     };

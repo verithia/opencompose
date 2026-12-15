@@ -60,15 +60,16 @@ fn publish_inventory(
     mut snapshot: Option<InventorySnapshot>,
     plugins: Vec<PluginInfo>,
 ) -> &'static [PluginInfo] {
-    published.generation = published
-        .generation
-        .saturating_add(1)
-        .max(snapshot.as_ref().map_or(0, |scan| scan.generation));
+    // A cache restored from disk cannot allocate a process generation.
+    published.generation = published.generation.saturating_add(1);
     if let Some(scan) = &mut snapshot {
         scan.generation = published.generation;
     }
     published.snapshot = snapshot.map(Arc::new);
-    let plugins = Box::leak(plugins.into_boxed_slice());
+    let plugins = published
+        .plugins
+        .filter(|previous| *previous == plugins.as_slice())
+        .unwrap_or_else(|| Box::leak(plugins.into_boxed_slice()));
     published.plugins = Some(plugins);
     clear_resolved_plugin_cache();
     plugins
@@ -649,7 +650,7 @@ pub fn effect_plugin_selector(reference: &str) -> (Option<PluginFormat>, &str) {
     let Some((prefix, selector)) = reference.split_once('.') else {
         return (None, reference);
     };
-    let format = match prefix {
+    let format = match prefix.to_ascii_lowercase().as_str() {
         "clap" => PluginFormat::Clap,
         "vst2" => PluginFormat::Vst2,
         "vst3" => PluginFormat::Vst3,
