@@ -29,6 +29,7 @@ pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 enum Error {
     Arguments,
     Binding,
+    SelectConversation,
     Stale,
     Busy,
     Unavailable,
@@ -71,7 +72,7 @@ impl Error {
     fn startup_exit(self) -> i32 {
         match self {
             Self::Busy => 3,
-            Self::Binding => 4,
+            Self::Binding | Self::SelectConversation => 4,
             Self::Project => 5,
             Self::ProjectNotFound => 6,
             Self::ProjectAccessDenied => 7,
@@ -82,7 +83,10 @@ impl Error {
     }
 
     fn reply(self) -> Value {
-        json!({"ok":false,"code":self})
+        match self {
+            Self::SelectConversation => json!({"ok":false,"code":Self::Binding,"hint":self}),
+            _ => json!({"ok":false,"code":self}),
+        }
     }
 }
 
@@ -126,6 +130,17 @@ struct Binding {
 }
 
 impl Binding {
+    // A remembered conversation is a panel preference. Discovery can explain
+    // the missing selection without opening the store or probing the filesystem.
+    fn needs_selection(inner: &AppStateInner) -> bool {
+        let Some(project) = inner.file_path.as_deref() else {
+            return false;
+        };
+        inner.project_lock.is_some()
+            && inner.session_lock.is_none()
+            && !matches!(&inner.workspace, Some(WorkspaceChoice::Folder(root)) if !project.starts_with(root))
+    }
+
     fn installed(host: &str, inner: &AppStateInner) -> Result<Self> {
         use sha2::{Digest, Sha256};
         let lock = inner.session_lock.as_ref().ok_or(Error::Binding)?;
@@ -492,6 +507,9 @@ impl Client<'_> {
         let binding = match &action {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
                 return Err(Error::NotOwner);
+            }
+            Action::Discover if !self.host.standalone() && Binding::needs_selection(&inner) => {
+                return Err(Error::SelectConversation);
             }
             Action::Discover if missing => {
                 control.attached.as_deref().cloned().ok_or(Error::Binding)?

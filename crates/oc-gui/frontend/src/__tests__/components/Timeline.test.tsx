@@ -135,13 +135,9 @@ describe("Timeline", () => {
     expect(container.querySelectorAll(".timeline-ruler-mark").length).toBe(20);
   });
 
-  it("renders without crashing", () => {
-    const { container } = render(() => <Timeline />);
-    expect(container.querySelector(".timeline-panel")).toBeTruthy();
-  });
-
   it("renders track headers for all tracks", () => {
     const { container } = render(() => <Timeline />);
+    expect(container.querySelector(".timeline-panel")).toBeTruthy();
     const headers = container.querySelectorAll(".track-header");
     expect(headers.length).toBe(2);
   });

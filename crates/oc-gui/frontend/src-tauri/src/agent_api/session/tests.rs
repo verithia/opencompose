@@ -1476,6 +1476,81 @@ fn selection(rig: &Rig) -> DesktopSelection {
 }
 
 #[test]
+fn desktop_discovery_waits_for_panel_selection_without_disclosing_a_saved_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    fs::create_dir(workspace.join("set")).unwrap();
+    let project = workspace.join("set/song.ocp");
+    fs::write(&project, CLIPS).unwrap();
+    let store = Store::new(workspace.join("sessions"));
+    let saved = store
+        .create(Some(&workspace), Some(&project), Some("Sketch"), None)
+        .unwrap();
+
+    // A fresh desktop has no launch binding, even if its workspace contains
+    // exactly one conversation for the startup project.
+    let state = AppState::new();
+    let host = Host::open(&state, store, None).unwrap();
+    let requests = Requests::default();
+    let client = Client {
+        host: &host,
+        state: &state,
+        requests: &requests,
+        dispatch: &|_, _, _| panic!("discovery cannot run a tool"),
+        ready: &|_| panic!("discovery cannot call the webview"),
+        notify: &|_| panic!("discovery cannot publish an edit"),
+    };
+    let discover = || client.handle(br#"{"action":"discover"}"#);
+    let unbound = json!({"ok":false, "code":"binding"});
+    assert_eq!(discover(), unbound);
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let candidate = state::clip_document::Candidate::parse(CLIPS.into()).unwrap();
+        commands::install_clip_project(&mut inner, project.clone(), candidate, false).unwrap();
+        inner.workspace = Some(WorkspaceChoice::Folder(workspace.join("elsewhere")));
+    }
+    assert_eq!(discover(), unbound);
+    state.lock_inner().workspace = Some(WorkspaceChoice::Folder(workspace.clone()));
+    for _ in 0..2 {
+        assert_eq!(
+            discover(),
+            json!({"ok":false, "code":"binding", "hint":"select_conversation"})
+        );
+        assert!(state.lock_inner().session_lock.is_none());
+    }
+    assert_eq!(
+        host.store
+            .list(crate::ai::sessions::Scope::All)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let stale = json!({
+        "action": "status",
+        "binding": {"host":"old", "workspace":workspace, "project":project, "session":saved.id},
+    });
+    assert_eq!(client.handle(stale.to_string().as_bytes()), unbound);
+
+    commands::open_session_from(&state, &host.store, &saved.id, None).unwrap();
+    let selected = discover();
+    assert_eq!(selected["ok"], true);
+    assert_eq!(selected["mode"], "desktop");
+    assert_eq!(selected["attached"], false);
+    assert_eq!(selected["session"], saved.id);
+    assert_eq!(selected["workspace"], json!(workspace));
+    assert_eq!(selected["project"], json!(project));
+    assert!(selected.get("hint").is_none());
+    commands::open_session_from(&state, &host.store, &saved.id, None).unwrap();
+    assert_eq!(discover(), selected);
+
+    // A different binding with a selected conversation needs no selection hint.
+    state.lock_inner().workspace = Some(WorkspaceChoice::Folder(workspace.join("set")));
+    assert_eq!(discover(), unbound);
+}
+
+#[test]
 fn a_nested_panel_conversation_reopens_in_the_same_workspace_on_saved_and_standalone_hosts() {
     use super::super::saved_completion;
     let dir = tempfile::tempdir().unwrap();

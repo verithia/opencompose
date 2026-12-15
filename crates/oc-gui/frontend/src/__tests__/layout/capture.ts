@@ -1,4 +1,38 @@
+import { mkdirSync } from "node:fs";
+import path from "node:path";
 import type { Page } from "@playwright/test";
+
+export async function writePassingLayoutArtifact(name: string, write: (file: string) => void | Promise<unknown>) {
+  const dir = process.env.OCP_LAYOUT_ARTIFACT_DIR;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await write(path.join(dir, name));
+}
+
+/** Capture the failed page before cleanup and preserve the original check error. */
+export async function withLayoutDiagnostics(page: Page, name: () => string, check: () => Promise<void>) {
+  try {
+    await check();
+  } catch (error) {
+    try {
+      const dir = process.env.OCP_LAYOUT_FAILURE_ARTIFACT_DIR
+        || path.resolve(process.cwd(), "../../../private/layout-check/failures");
+      mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, `${name()}-failure.png`);
+      await page.screenshot({ path: file, type: "png", animations: "disabled", timeout: 5_000 });
+      console.info(`Saved layout failure screenshot to ${file}`);
+    } catch (captureError) {
+      console.warn("Could not capture the failed layout.", captureError);
+    }
+    try {
+      await page.close();
+    } catch (closeError) {
+      console.warn("Could not close the failed layout page.", closeError);
+    }
+    throw error;
+  }
+  await page.close();
+}
 
 // Chromium can finish layout and font loading before the compositor has a
 // surface to read. Keep the same page and scroll position for one more paint.

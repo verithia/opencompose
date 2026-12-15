@@ -122,3 +122,98 @@ pub fn check(input: &Path, json: bool, playback: bool) -> Result<()> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_reports_removed_syntax_with_the_parser_diagnostic() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.ocp");
+        let directives = [
+            "@audio_clip",
+            "@vocal_tune",
+            "@vocal_harmony",
+            "@automation",
+            "@gain_automation",
+        ];
+        let fields = [
+            "automation",
+            "gain_automation",
+            "playlist_rows",
+            "playlist_lane",
+            "preset",
+            "instrument",
+            "engine",
+            "engine_params",
+            "channel",
+            "ch",
+            "port",
+            "pair",
+            "output",
+            "effects",
+            "mix",
+            "vol",
+            "volume",
+            "pan",
+            "route",
+            "routes",
+            "send",
+            "performance",
+            "events",
+            "hits",
+            "repeat",
+            "id",
+            "extends",
+            "patch",
+            "solo",
+            "muted",
+            "transpose",
+            "offset",
+            "loop",
+            "trim",
+            "fade_in",
+            "fade_out",
+            "take",
+            "take_group",
+            "stereo_offset",
+            "crossfade",
+        ];
+
+        for (spelling, text) in directives
+            .into_iter()
+            .map(|spelling| (spelling, format!("{spelling} old")))
+            .chain(
+                fields
+                    .into_iter()
+                    .map(|spelling| (spelling, format!("@track \"🌊\" | {spelling}: old"))),
+            )
+        {
+            let error = authored::parse(&text).unwrap_err();
+            let authored::DiagnosticKind::Removed {
+                spelling: rejected,
+                replacement,
+            } = &error.kind
+            else {
+                panic!("{text}: {error:?}");
+            };
+            assert_eq!(rejected, spelling, "{text}");
+            assert!(!replacement.is_empty(), "{text}");
+            assert_eq!(error.span.text(&text), Some(spelling), "{text}");
+
+            std::fs::write(&path, &text).unwrap();
+            let mut diagnostics = Vec::new();
+            assert!(collect(&path, false, &mut diagnostics).is_err(), "{text}");
+            let [diagnostic] = diagnostics.as_slice() else {
+                panic!("{text}: expected one diagnostic, got {diagnostics:?}");
+            };
+            assert_eq!(diagnostic["severity"], "error", "{text}");
+            assert_eq!(diagnostic["code"], error.code(), "{text}");
+            assert_eq!(diagnostic["hint"], error.hint(), "{text}");
+            assert_eq!(diagnostic["message"], error.kind.to_string(), "{text}");
+            assert_eq!(diagnostic["start"], error.span.start(), "{text}");
+            assert_eq!(diagnostic["end"], error.span.end(), "{text}");
+        }
+    }
+}

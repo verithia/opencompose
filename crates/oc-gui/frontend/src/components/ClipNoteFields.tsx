@@ -1,4 +1,4 @@
-import { createSignal, For, onMount, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { i18n } from "../stores/i18n";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
 import { midiNoteName } from "../utils/keyswitches";
@@ -10,6 +10,7 @@ export type NoteFields = {
 
 export function ClipNoteFields(props: {
   initial: NoteFields;
+  onDirty(value: boolean): void;
   selected?: { event: number; member: number };
   pads: string[];
   disabled: boolean;
@@ -21,8 +22,12 @@ export function ClipNoteFields(props: {
   const [start, setStart] = createSignal(initial.startText);
   const [gate, setGate] = createSignal(initial.gate);
   const [velocity, setVelocity] = createSignal(initial.velocity?.toString() ?? "");
-  const changed = () => key() !== (initial.pad ?? String(initial.pitch)) || start() !== initial.startText ||
+  // An incomplete number and an unset optional velocity can both read as "".
+  const [incomplete, setIncomplete] = createSignal(false);
+  const changed = () => incomplete() || key() !== (initial.pad ?? String(initial.pitch)) || start() !== initial.startText ||
     gate() !== initial.gate || velocity() !== (initial.velocity?.toString() ?? "");
+  createEffect(() => props.onDirty(changed()));
+  onCleanup(() => props.onDirty(false));
   let form!: HTMLFormElement;
   onMount(() => { if (!props.selected) form.querySelector<HTMLElement>("input, select")?.focus(); });
   const quarters = (s: string) => /^\d+(?:[./]\d+)?$/.test(s.trim()) ? s.trim() + "q" : s.trim();
@@ -40,6 +45,8 @@ export function ClipNoteFields(props: {
     if (gate() !== initial.gate) patch.duration = quarters(gate());
     if (velocity() && Number(velocity()) !== initial.velocity) patch.velocity = Number(velocity());
     if (Object.keys(patch).length) props.submit({ action: "update", event_id: note.event, member: note.member, ...patch });
+    // A numeric spelling change such as 75.0 has no authored edit to submit.
+    else if (changed()) props.cancel();
   }
   return <form class="ce-note-fields" ref={form} onSubmit={event => { event.preventDefault(); submit(); }}
     onKeyDown={event => {
@@ -71,7 +78,7 @@ export function ClipNoteFields(props: {
     <label>{t("menu.note.velocity")}
       <input type="number" min={1} max={127} required={initial.velocity != null} value={velocity()}
         aria-label={t("menu.note.velocity")} placeholder="—" disabled={props.disabled}
-        onInput={e => setVelocity(e.currentTarget.value)} />
+        onInput={e => { setIncomplete(e.currentTarget.validity.badInput); setVelocity(e.currentTarget.value); }} />
     </label>
     <button type="submit" disabled={props.disabled || (!!props.selected && !changed())}>
       {t(props.selected ? "toolbar.apply" : "clipEditor.insert")}</button>

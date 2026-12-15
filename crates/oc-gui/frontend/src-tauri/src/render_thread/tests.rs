@@ -1627,6 +1627,42 @@ fn a_backward_seek_rebuilds_only_a_lane_that_cannot_rewind() {
 }
 
 #[test]
+fn authored_sustain_survives_key_up_during_a_zero_budget_seek() {
+    use super::*;
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip c
+  - keys | preset: p
+    @0 cc64 127
+    @0 C4 q
+@track t
+  clip: c [0 - 4]"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let at_target = |playing| {
+        let mut state = RenderState::new(8000);
+        state.preroll_budget = std::time::Duration::ZERO;
+        state.load_project(&project, PathBuf::new()).unwrap();
+        state.seek_to(12000).unwrap();
+        if playing {
+            state.start_playing();
+        }
+        assert!(!state.preroll_expired());
+        while state.seek_target.is_some() {
+            assert!(state.preroll_chunk() > 0);
+        }
+        state.render_chunk(CHUNK_FRAMES)
+    };
+    let expected = at_target(false);
+    assert!(expected.iter().any(|s| s.abs() > 0.001));
+    assert_eq!(at_target(true), expected);
+}
+
+#[test]
 fn playing_during_a_paused_seek_limits_preroll() {
     let project = tone_project();
     let mut state = RenderState::new(8000);
@@ -2103,6 +2139,8 @@ fn intel_vst3_insert_stream_matches_offline_and_rewind() {
 
 #[test]
 fn native_vst2_streaming_routes_the_typed_pair_and_the_auxiliary_return() {
+    oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+        .expect("test application executor");
     let project = vst2_multi_output_project("test.fixture.vst2.multi");
     let pcm = first_streamed_plugin_test_frames(project, None);
     let (left, right) = (pcm[0], pcm[1]);
@@ -2433,6 +2471,98 @@ fn stream_that_never_acks_cannot_wedge_the_producer() {
     );
 }
 
+/// No device callback runs until the worker has committed a complete short
+/// pass. Its first acknowledgement must leave all of that pass in the ring.
+#[test]
+fn delayed_first_callback_keeps_the_playthrough_after_the_ack_timeout() {
+    use super::*;
+    use crate::audio::streaming_audio_callback;
+    let handle = RenderThreadHandle::spawn(8_000);
+    handle.send(RenderCommand::ProjectChanged {
+        root: None,
+        project: Box::new(tone_project()),
+        soundfont_path: PathBuf::new(),
+        warm: false,
+    });
+    handle
+        .wait_project_loaded(std::time::Duration::from_secs(10))
+        .unwrap();
+    handle.send(RenderCommand::Play {
+        start_frame: 0,
+        resume: false,
+        end_frame: Some(FIRST_CHUNK_FRAMES as u64),
+    });
+    assert!(handle.wait_ready(std::time::Duration::from_secs(10)));
+    let playback = &handle.playback;
+    assert_ne!(
+        playback.callback_generation.load(Ordering::Acquire),
+        playback.seek_generation.load(Ordering::Acquire)
+    );
+    assert_eq!(ring_slots(&handle), FIRST_CHUNK_FRAMES * 2);
+    let mut block = [1.0; 256];
+    streaming_audio_callback(&mut block, playback);
+    assert_eq!(block, [0.0; 256]);
+    assert_eq!(playback.timeline_frames(), 0);
+    assert_eq!(ring_slots(&handle), FIRST_CHUNK_FRAMES * 2);
+    let mut heard = false;
+    for _ in 0..FIRST_CHUNK_FRAMES / 128 {
+        streaming_audio_callback(&mut block, playback);
+        heard |= block.iter().any(|sample| sample.abs() > 1e-5);
+    }
+    assert!(heard);
+    assert_eq!(playback.timeline_frames(), FIRST_CHUNK_FRAMES as u64);
+    assert!(playback.has_played_out());
+    streaming_audio_callback(&mut block, playback);
+    assert_eq!(block, [0.0; 256]);
+    assert_eq!(playback.underruns.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn delayed_seek_ack_skips_only_the_old_prefix_and_keeps_the_count_in() {
+    use super::*;
+    use crate::audio::streaming_audio_callback;
+    let (mut producer, consumer) = rtrb::RingBuffer::new(32);
+    let playback = streaming_playback(consumer);
+    playback.active.store(true, Ordering::Release);
+    write_ring_chunk(&playback, &mut producer, &[0.25; 24]);
+    streaming_audio_callback(&mut [0.0; 16], &playback);
+    // Leave eight old samples, then supersede one more run before the
+    // callback returns. The fresh count-in and timeline wrap the ring.
+    invalidate_playback_buffer(&playback);
+    write_ring_chunk(&playback, &mut producer, &[-0.75; 4]);
+    invalidate_playback_buffer(&playback);
+    playback.active.store(false, Ordering::Release);
+    playback.play_cursor_frames.store(40, Ordering::Release);
+    playback.count_in_remaining.store(4, Ordering::Release);
+    write_ring_chunk(&playback, &mut producer, &[0.5; 8]);
+    write_ring_chunk(&playback, &mut producer, &[0.75; 8]);
+    playback.ready.store(true, Ordering::Release);
+    let mut out = [1.0; 8];
+    assert_eq!(
+        crate::test_alloc::operations(|| streaming_audio_callback(&mut out, &playback)),
+        0
+    );
+    assert_eq!(out, [0.0; 8]);
+    assert_eq!(
+        playback.callback_generation.load(Ordering::Acquire),
+        playback.seek_generation.load(Ordering::Acquire)
+    );
+    streaming_audio_callback(&mut out, &playback);
+    assert_eq!(out, [0.0; 8]);
+    assert_eq!(playback.count_in_remaining.load(Ordering::Acquire), 4);
+    playback.active.store(true, Ordering::Release);
+    assert_eq!(
+        crate::test_alloc::operations(|| streaming_audio_callback(&mut out, &playback)),
+        0
+    );
+    assert_eq!(out, [0.5; 8]);
+    assert_eq!(playback.timeline_frames(), 40);
+    streaming_audio_callback(&mut out, &playback);
+    assert_eq!(out, [0.75; 8]);
+    assert_eq!(playback.timeline_frames(), 44);
+    assert_eq!(playback.underruns.load(Ordering::Acquire), 0);
+}
+
 fn wait_for_warm(handle: &RenderThreadHandle) {
     let start = std::time::Instant::now();
     while handle.playback.warm_state.load(Ordering::Acquire) != WARM_READY {
@@ -2466,6 +2596,7 @@ fn play_and_drain(handle: &RenderThreadHandle) -> Vec<f32> {
         out[..first.len()].copy_from_slice(first);
         out[first.len()..].copy_from_slice(second);
         chunk.commit_all();
+        handle.playback.consumed_samples(slots);
     }
     out
 }
@@ -4908,7 +5039,7 @@ fn the_count_in_holds_the_playhead_at_the_record_start() {
     // Count-in audio first, then the timeline. The samples do not matter:
     // only how the callback assigns them to the cursor does.
     let audio = vec![0.25f32; ((COUNT_IN + TIMELINE) * 2) as usize];
-    super::write_ring_chunk(&mut producer, &audio);
+    super::write_ring_chunk(&playback, &mut producer, &audio);
 
     let mut output = [0.0f32; (BLOCK * 2) as usize];
     while playback.count_in_remaining.load(Ordering::Acquire) > 0 {
@@ -4981,7 +5112,7 @@ fn the_count_in_holds_a_nonzero_record_start() {
         .total_frames
         .store(RECORD_START + TIMELINE, Ordering::Release);
     let audio = vec![0.25f32; ((COUNT_IN + TIMELINE) * 2) as usize];
-    super::write_ring_chunk(&mut producer, &audio);
+    super::write_ring_chunk(&playback, &mut producer, &audio);
 
     let mut output = [0.0f32; 512];
     while playback.count_in_remaining.load(Ordering::Acquire) > 0 {
@@ -5011,7 +5142,7 @@ fn take_progress_counts_the_device_frames_even_after_a_loop_wrap() {
     playback.count_in_remaining.store(8, Ordering::Release);
     playback.publish_play_run(1_990, 1);
     playback.active.store(true, Ordering::Release);
-    super::write_ring_chunk(&mut producer, &[0.25; 256]);
+    super::write_ring_chunk(&playback, &mut producer, &[0.25; 256]);
     let mut block = [0.0; 64];
     crate::audio::streaming_audio_callback(&mut block, &playback);
     assert_eq!(playback.timeline_frames(), 1_014);
@@ -5699,7 +5830,7 @@ fn a_starve_fades_back_into_the_waveform() {
         .flat_map(|frame| [program(frame), program(frame)])
         .collect();
 
-    super::write_ring_chunk(&mut producer, &block);
+    super::write_ring_chunk(&playback, &mut producer, &block);
     let mut output = [0.0f32; 256];
     for _ in 0..4 {
         crate::audio::streaming_audio_callback(&mut output, &playback);
@@ -5722,7 +5853,7 @@ fn a_starve_fades_back_into_the_waveform() {
 
     // The audio returns at its peak; the fade keeps the first frame near zero
     // and reaches the program within the fade.
-    super::write_ring_chunk(&mut producer, &block);
+    super::write_ring_chunk(&playback, &mut producer, &block);
     crate::audio::streaming_audio_callback(&mut output, &playback);
     assert!(
         output[0].abs() < 0.01,
@@ -5754,7 +5885,7 @@ fn a_short_read_fades_out() {
     let short: Vec<f32> = (0..72)
         .flat_map(|frame| [program(frame), program(frame)])
         .collect();
-    super::write_ring_chunk(&mut producer, &short);
+    super::write_ring_chunk(&playback, &mut producer, &short);
 
     let mut output = [0.0f32; 256];
     crate::audio::streaming_audio_callback(&mut output, &playback);
@@ -5807,7 +5938,7 @@ fn the_end_of_a_pass_is_not_an_underrun() {
                 "a starve mid-pass was not counted"
             );
         }
-        super::write_ring_chunk(&mut producer, &block);
+        super::write_ring_chunk(&playback, &mut producer, &block);
         crate::audio::streaming_audio_callback(&mut output, &playback);
         fed += BLOCK;
     }
@@ -5877,7 +6008,13 @@ fn playthrough_run() -> Option<String> {
     while !handle.playback.has_played_out() {
         assert!(
             deadline.elapsed() < std::time::Duration::from_secs(15),
-            "the pass never played out"
+            "the pass never played out: cursor {}, end {}, generation {}/{}, underruns {}, active {}",
+            handle.playback.timeline_frames(),
+            handle.playback.run_output_end_frame(),
+            handle.playback.callback_generation.load(Ordering::Acquire),
+            handle.playback.seek_generation.load(Ordering::Acquire),
+            handle.playback.underruns.load(Ordering::Acquire),
+            handle.playback.active.load(Ordering::Acquire),
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

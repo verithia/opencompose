@@ -32,6 +32,11 @@ required-features = ["json-schema"]
 oc-test-support = { path = "../oc-test-support" }
 pretty_assertions = "1"
 
+[[bin]]
+name = "ocp_parse_smoke"
+path = "src/bin/ocp_parse_smoke.rs"
+test = false
+
 [[test]]
 name = "all"
 path = "tests/all.rs"

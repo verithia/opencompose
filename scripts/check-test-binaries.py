@@ -12,12 +12,6 @@ import subprocess
 import sys
 
 ALLOWED: dict[str, set[str]] = {
-    "oc-synth": {
-        "all",
-        "drumkit_synth_alloc",
-        "fx_parallel_alloc",
-        "source_render_alloc",
-    },
     "oc-host": {
         "all",
         "vst3_editor_lifecycle",
