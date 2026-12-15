@@ -160,6 +160,17 @@ pub fn validate_args(def: &ToolSpec, args: &Value) -> Result<(), String> {
 }
 
 fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String> {
+    if let Some(options) = schema.get("oneOf").and_then(Value::as_array)
+        && options
+            .iter()
+            .filter(|option| validate_node(option, value, tool).is_ok())
+            .count()
+            != 1
+    {
+        return Err(format!(
+            "'{tool}': arguments must match exactly one schema alternative"
+        ));
+    }
     if let Some(enum_values) = schema.get("enum").and_then(Value::as_array)
         && !enum_values.contains(value)
     {
@@ -211,6 +222,8 @@ fn validate_node(schema: &Value, value: &Value, tool: &str) -> Result<(), String
                 validate_node(property, inner, tool)?;
             }
         }
+    }
+    if let Some(object) = value.as_object() {
         for required in schema
             .get("required")
             .and_then(Value::as_array)

@@ -490,6 +490,9 @@ impl Client<'_> {
     }
 
     fn route(&self, action: Action) -> Result<Value> {
+        if let Action::Invoke { calls, .. } = &action {
+            policy::check_envelope(calls)?;
+        }
         let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
         if control.stopping {
             return Err(Error::Busy);

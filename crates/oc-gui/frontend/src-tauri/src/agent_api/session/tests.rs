@@ -148,6 +148,49 @@ fn edit(source: &str, target: &str, revision: u64) -> Value {
 }
 
 #[test]
+fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let inspected = rig.call("base-inspect", "project_get", json!({}));
+    let base = &inspected["result"]["base"];
+    assert_eq!(base["revision"], rig.revision());
+    assert_eq!(base["source_sha256"].as_str().unwrap().len(), 64);
+
+    let revision = rig.revision();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let args = json!({"path":"project","expected_revision":revision,"base":base,"dsl":next});
+    let mut mixed = args.clone();
+    mixed["expected_dsl"] = json!(CLIPS);
+    assert_eq!(
+        rig.call("mixed", "project_edit", mixed)["code"],
+        "invalid_args"
+    );
+    let mut large = args.clone();
+    large["dsl"] = json!(" ".repeat(1024 * 1024));
+    assert_eq!(
+        rig.call("large", "project_edit", large)["code"],
+        "too_large"
+    );
+    assert_eq!(
+        rig.send(json!({"action":"progress","id":"large"}))["code"],
+        "not_found"
+    );
+
+    assert_eq!(
+        rig.call("apply-base", "project_edit", args.clone())["ok"],
+        true
+    );
+    assert_eq!(rig.source(), next);
+    let mut stale = args;
+    stale["expected_revision"] = json!(rig.revision());
+    assert_eq!(
+        rig.call("stale-base", "project_edit", stale)["tool_code"],
+        "clip.source_changed"
+    );
+    assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
 fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);

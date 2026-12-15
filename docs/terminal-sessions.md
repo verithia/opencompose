@@ -113,7 +113,7 @@ def call(name, **args):
 current = call("project_dsl")
 source = current["result"]["dsl"]
 edit = call("project_edit", path="project", expected_revision=current["revision"],
-            expected_dsl=source, dsl=source.replace("C4 q", "F4 q"))
+            base=current["result"]["base"], dsl=source.replace("C4 q", "F4 q"))
 print(edit["revision"], edit["changed"])
 audition_id = uuid.uuid4().hex
 run("call", "audition_range", "--id", audition_id, body={"start": 0, "end": 2})
@@ -129,7 +129,15 @@ session shutdown
 ```
 
 Pass `expected_revision` from a current read on every edit, undo or redo.
-For clip replacements pass the full exact `expected_dsl`. For placement
+For a clip replacement, pass the `base` from `project_get`, `project_extract`,
+`project_context`, or `project_dsl` and the current `expected_revision`.
+You can also pass the exact old source as `expected_dsl`. Choose one form
+per call. The combined JSON arguments of all mutations in one invoke have
+a 1 MiB limit. Use a base and a small subtree replacement for large
+documents. Mutation acknowledgements are compact. To refresh clip targets,
+call `project_get` explicitly.
+
+For placement
 edits pass the current `expected_content_epoch` and IDs from `project_get`.
 For one undo boundary use `batch --id ID` with up to 16 edit objects in a
 JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.

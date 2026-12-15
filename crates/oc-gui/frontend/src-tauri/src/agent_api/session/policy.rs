@@ -17,6 +17,37 @@ impl Call {
     }
 }
 
+const MAX_WRITE_ARGS_BYTES: usize = 1024 * 1024;
+
+pub(super) fn check_envelope(calls: &[Call]) -> Result<()> {
+    struct Budget(usize);
+    impl std::io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    if calls.is_empty() || calls.len() > 16 {
+        return Err(Error::Arguments);
+    }
+    let mut budget = Budget(MAX_WRITE_ARGS_BYTES);
+    for call in calls
+        .iter()
+        .filter(|call| call.identity().is_some_and(|id| id.metadata().mutation))
+    {
+        serde_json::to_writer(&mut budget, &call.args).map_err(|_| Error::TooLarge)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Checked {
     pub id: ToolId,
     pub args: Value,
@@ -119,6 +150,7 @@ fn excluded(id: ToolId) -> &'static [&'static str] {
 
 fn describe(spec: &ToolSpec, meta: &SessionMeta, clips: bool, edits: bool) -> Value {
     let mut value = spec.panel_wire();
+    crate::agent_tools::clips::scope_schema(spec.id, clips, &mut value["inputSchema"]);
     let decision = access(spec.id, meta, clips, edits);
     value["available"] = json!(decision.is_ok());
     value["reason"] = json!(decision.err());
@@ -208,7 +240,16 @@ pub(super) fn check(
             if excluded(id).iter().any(|key| args.get(*key).is_some()) {
                 return Err(Error::Unavailable);
             }
-            tool_registry::validate_args(spec, &args).map_err(|_| Error::InvalidArgs)?;
+            let mut spec = ToolSpec {
+                id,
+                description: spec.description,
+                schema: spec.schema.clone(),
+            };
+            crate::agent_tools::clips::scope_schema(id, clips, &mut spec.schema);
+            if spec.mutation && args["expected_revision"].is_null() {
+                return Err(Error::RevisionRequired);
+            }
+            tool_registry::validate_args(&spec, &args).map_err(|_| Error::InvalidArgs)?;
             if spec.mutation {
                 let expected = args["expected_revision"]
                     .as_u64()

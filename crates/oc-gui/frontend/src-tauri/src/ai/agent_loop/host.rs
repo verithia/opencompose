@@ -384,8 +384,13 @@ impl Host for AppHost {
 
     async fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<Dispatched, Value> {
         let refusal = crate::ai::skill_hints::refusal;
-        let checked = crate::tool_registry::panel_tool_in(tool, self.toolsets.as_deref())
-            .and_then(|def| crate::tool_registry::validate_args(&def, args));
+        let clips = self.app.state::<AppState>().lock_inner().authored.is_some();
+        let checked = crate::tool_registry::panel_tool_in(tool, self.toolsets.as_deref()).and_then(
+            |mut def| {
+                crate::agent_tools::clips::scope_schema(def.id, clips, &mut def.schema);
+                crate::tool_registry::validate_args(&def, args)
+            },
+        );
         if let Err(message) = checked {
             return Err(refusal(&message));
         }
