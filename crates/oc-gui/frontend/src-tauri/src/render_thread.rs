@@ -3166,18 +3166,11 @@ impl RenderState {
         self.playing = playing;
         self.play_end_frame = play_end_frame;
         self.seek_target = (target > self.render_cursor).then_some(target);
-        match destination {
-            SeekTarget::Position(_) => {
-                self.loop_seam_fade = 0;
-                self.update_preroll_deadline();
-            }
-            SeekTarget::LoopStart(_) => {
-                // The queued tail is still playing. Expiring this replay
-                // would release notes that must sound across the seam.
-                self.loop_seam_fade = crate::audio::RESUME_FADE_FRAMES;
-                self.preroll_deadline = None;
-            }
-        }
+        self.loop_seam_fade = match destination {
+            SeekTarget::Position(_) => 0,
+            SeekTarget::LoopStart(_) => crate::audio::RESUME_FADE_FRAMES,
+        };
+        self.update_preroll_deadline();
         Ok(())
     }
 
@@ -3191,7 +3184,9 @@ impl RenderState {
         // after key-up. Replay those projects in interruptible chunks.
         self.preroll_deadline = self
             .seek_target
-            .filter(|_| self.playing)
+            // A resume during an unfinished loop rewind still needs the
+            // held voices at the seam, regardless of the interactive budget.
+            .filter(|_| self.playing && self.loop_seam_fade == 0)
             .filter(|_| {
                 !self.project.as_ref().is_some_and(|project| {
                     project.tracks.iter().flat_map(|t| &t.phrases).any(|p| {

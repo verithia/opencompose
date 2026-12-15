@@ -1696,6 +1696,9 @@ fn a_position_change_interrupts_loop_history_and_recovers_the_seek_budget() {
         .unwrap();
     assert!(!state.preroll_expired());
     state.preroll_chunk();
+    state.playing = false;
+    state.start_playing();
+    assert!(!state.preroll_expired());
     assert_eq!(state.seek_target, Some(8_000));
     state.seek_to(12_000).unwrap();
     assert_eq!(state.seek_target, Some(12_000));
