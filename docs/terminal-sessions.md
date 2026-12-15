@@ -172,8 +172,10 @@ and the full render path when available. You can repeat it after reopening
 the conversation. Copy material you need to keep outside the archive.
 Clearing the archive or exhausting its budget can make a file unavailable.
 If archiving stopped before it retained an audition, recovery reports
-`result_expired`. Use a new ID for another render. Terminal
-archive recovery refuses transcript records greater than 16 MiB.
+`result_expired`. Use a new ID for another render. If older activity was
+pruned or recovery encounters a transcript record over 16 MiB before it
+can verify the activity, the archive stage reports `unconfirmed` and
+`retry: "inspect"`.
 
 Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
 `source_render` files from that conversation. Analysis refuses arbitrary

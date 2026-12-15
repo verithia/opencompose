@@ -11,7 +11,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, Read};
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// The record format this build writes.
@@ -101,21 +101,30 @@ pub fn read_original(dir: &Path) -> Result<(Vec<Value>, u64, u64), String> {
 /// it or concluding that no prior activity exists.
 const MAX_TERMINAL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, PartialEq)]
+pub(super) enum TerminalLookup {
+    Recorded(Value),
+    Missing,
+    Unconfirmed,
+}
+
 pub(super) fn find_terminal_operation(
     dir: &Path,
     operation: &str,
-) -> Result<Option<Value>, String> {
+) -> Result<TerminalLookup, String> {
     let path = dir.join(MESSAGES_FILE);
     let file = match oc_audio::bounded_file::open_regular_no_follow(&path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TerminalLookup::Missing);
+        }
         Err(error) => return Err(format!("sessions: {error}")),
     };
     let metadata = file
         .metadata()
         .map_err(|error| format!("sessions: {error}"))?;
     if metadata.len() > super::MAX_SESSION_BYTES {
-        return Err("Session transcript exceeds its byte limit".into());
+        return Ok(TerminalLookup::Unconfirmed);
     }
     let mut reader = std::io::BufReader::new((&file).take(metadata.len()));
     let found = find_terminal_record(&mut reader, operation, MAX_TERMINAL_RECORD_BYTES)?;
@@ -125,7 +134,7 @@ pub(super) fn find_terminal_operation(
     if after.len() != metadata.len() || after.modified().ok() != metadata.modified().ok() {
         return Err("Session transcript changed while checking terminal activity".into());
     }
-    if found.is_none() && reader.get_ref().limit() != 0 {
+    if found == TerminalLookup::Missing && reader.get_ref().limit() != 0 {
         return Err("Session transcript ended before its recorded length".into());
     }
     Ok(found)
@@ -135,11 +144,17 @@ fn find_terminal_record(
     reader: &mut impl BufRead,
     operation: &str,
     limit: usize,
-) -> Result<Option<Value>, String> {
+) -> Result<TerminalLookup, String> {
+    #[derive(Deserialize)]
+    struct Header {
+        kind: RecordKind,
+    }
+
     if !crate::project_data::is_sha256(operation) {
         return Err("Invalid terminal operation".into());
     }
     let mut line = Vec::new();
+    let mut first_kind = None;
     loop {
         line.clear();
         let read = reader
@@ -147,10 +162,20 @@ fn find_terminal_record(
             .read_until(b'\n', &mut line)
             .map_err(|error| format!("sessions: {error}"))?;
         if read == 0 {
-            return Ok(None);
+            return Ok(match first_kind {
+                // A trim replaces the file. Clear Old History starts the
+                // retained file at a compaction. Either can drop activity.
+                Some(RecordKind::Trim | RecordKind::Compaction) => TerminalLookup::Unconfirmed,
+                _ => TerminalLookup::Missing,
+            });
         }
         if line.len() > limit {
-            return Err("Session transcript record exceeds the terminal lookup limit".into());
+            return Ok(TerminalLookup::Unconfirmed);
+        }
+        if first_kind.is_none() {
+            first_kind = serde_json::from_slice::<Header>(&line)
+                .ok()
+                .map(|header| header.kind);
         }
         if !line
             .windows(operation.len())
@@ -161,16 +186,15 @@ fn find_terminal_record(
         let Ok(record) = serde_json::from_slice::<Record>(&line) else {
             continue;
         };
-        if let Some(row) = record.messages.into_iter().find(|row| {
+        if let Some(mut row) = record.messages.into_iter().find(|row| {
             row["terminal_operation"] == operation
                 && matches!(
                     message_protocol::kind(row),
                     Some(MessageKind::HostNotice | MessageKind::Audition)
                 )
         }) {
-            let mut rows = [row];
-            canonicalize_media(&mut rows);
-            return Ok(Some(rows.into_iter().next().expect("one matched row")));
+            canonicalize_media(std::slice::from_mut(&mut row));
+            return Ok(TerminalLookup::Recorded(row));
         }
     }
 }
@@ -188,9 +212,12 @@ mod terminal_lookup_tests {
             serde_json::to_string(&super::super::turn_record("stamp", vec![row.clone()])).unwrap();
         let log = format!("unrelated\n{record}\n{}", "z".repeat(4096));
         let found = find_terminal_record(&mut log.as_bytes(), &operation, 1024).unwrap();
-        assert_eq!(found, Some(row));
+        assert_eq!(found, TerminalLookup::Recorded(row));
         let log = format!("{}\n{record}", "z".repeat(4096));
-        assert!(find_terminal_record(&mut log.as_bytes(), &operation, 1024).is_err());
+        assert_eq!(
+            find_terminal_record(&mut log.as_bytes(), &operation, 1024).unwrap(),
+            TerminalLookup::Unconfirmed
+        );
     }
 }
 
@@ -302,6 +329,13 @@ pub(super) fn append_records_under(
 ) -> Result<AppendOutcome, String> {
     let path = dir.join(MESSAGES_FILE);
     let mut bytes = Vec::new();
+    let (current, needs_newline) =
+        append_position(&path).map_err(|error| format!("sessions: {error}"))?;
+    if needs_newline {
+        // A stopped append may leave an incomplete line. Separate it from
+        // the next record, preserving any valid record at the old EOF.
+        bytes.push(b'\n');
+    }
     for record in records {
         bytes.extend(
             serde_json::to_vec(record)
@@ -310,7 +344,6 @@ pub(super) fn append_records_under(
         );
         bytes.push(b'\n');
     }
-    let current = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
     if current + bytes.len() as u64 <= cap {
         crate::private_fs::append_private(&path, &bytes)
             .map_err(|error| format!("sessions: {error}"))?;
@@ -358,6 +391,22 @@ pub(super) fn append_records_under(
     // The rows the trim dropped were the only owners of their results.
     tool_results::collect(dir);
     Ok(AppendOutcome::Trimmed { tokens_after })
+}
+
+fn append_position(path: &Path) -> std::io::Result<(u64, bool)> {
+    let mut file = match oc_audio::bounded_file::open_regular_no_follow(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, false)),
+        Err(error) => return Err(error),
+    };
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok((len, last != [b'\n']))
 }
 
 /// The newest messages of a conversation that fit in `budget` bytes, in order.

@@ -257,6 +257,7 @@ impl Client<'_> {
             commit.archived = match archive {
                 Ok(TerminalArchive::Recorded) => Stage::Done,
                 Ok(TerminalArchive::AudioExpired) => Stage::Failed(Error::ResultExpired),
+                Ok(TerminalArchive::Unconfirmed) => Stage::Unconfirmed,
                 Err(error) => Stage::Failed(error),
             };
         }
