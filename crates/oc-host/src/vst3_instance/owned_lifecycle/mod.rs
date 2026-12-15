@@ -17,6 +17,7 @@ pub use authored_preparation_audit::{
 #[cfg(any(test, feature = "test-support"))]
 pub use authored_runtime_audit::{Vst3AuthoredRuntimeAudit, audit_owned_authored_runtime};
 mod preparation;
+pub(super) use preparation::apply_streaming_authored_initialization;
 pub use preparation::{
     MAX_VST3_AUTHORED_NAME_BYTES, MAX_VST3_AUTHORED_PARAMETERS, MAX_VST3_AUTHORED_TOTAL_NAME_BYTES,
     Vst3AuthoredInput, Vst3OwnedAuthoredPlan, Vst3OwnedLoadJob,
@@ -364,9 +365,9 @@ pub fn poll_owned_vst3_retirements() -> Result<usize, Vst3OwnedError> {
 // The checked authored adapter consumes the same bounded native inventory as owned preparation.
 pub(super) fn capture_authored_metadata(
     instance: &Vst3Instance,
+    check: impl Fn() -> Result<(), Vst3OwnedError>,
 ) -> Result<Vst3OwnedSnapshot, Vst3OwnedError> {
-    let token = application_main::ui_authority()?;
-    metadata::capture(&token, instance, 0)
+    metadata::capture_with_authority(instance, 0, check)
 }
 pub(super) fn same_authored_inventory(a: &Vst3OwnedSnapshot, b: &Vst3OwnedSnapshot) -> bool {
     a.inventory_revision == b.inventory_revision

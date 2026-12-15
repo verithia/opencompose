@@ -12,14 +12,27 @@ pub(super) fn capture(
     instance: &Vst3Instance,
     source: u64,
 ) -> Result<Vst3OwnedSnapshot, Vst3OwnedError> {
-    application_main::ui_authority()?;
+    capture_with_authority(instance, source, || {
+        application_main::ui_authority()
+            .map(|_| ())
+            .map_err(Into::into)
+    })
+}
+
+pub(super) fn capture_with_authority(
+    instance: &Vst3Instance,
+    source: u64,
+    check: impl Fn() -> Result<(), Vst3OwnedError>,
+) -> Result<Vst3OwnedSnapshot, Vst3OwnedError> {
+    check()?;
+
     instance
         .healthy()
         .map_err(|error| Vst3OwnedError::Native(Box::new(error)))?;
     let inventory_revision = instance.parameter_inventory_revision();
     let mut parameters = Vec::new();
     if let Some(controller) = instance.controller.as_ref() {
-        // SAFETY: real UI admission and the registry's control permit retain this controller.
+        // SAFETY: the caller owns an admitted control turn or is preparing an unpublished controller.
         let count = native(instance, Operation::ParameterCount, unsafe {
             vst3_guard::parameter_count(controller.as_ptr())
         })?;
@@ -30,10 +43,10 @@ pub(super) fn capture(
         }
         parameters.reserve(count as usize);
         for index in 0..count {
-            application_main::ui_authority()?;
+            check()?;
             // SAFETY: metadata has only inline primitive fields and the output is retained across the call.
             let mut info: ParameterInfo = unsafe { std::mem::zeroed() };
-            // SAFETY: the bounded index, UI-owned controller and stack output are live.
+            // SAFETY: the bounded index, admitted controller and stack output are live.
             let code = native(instance, Operation::ParameterInfo, unsafe {
                 vst3_guard::parameter_info(controller.as_ptr(), index, &mut info)
             })?;
@@ -61,9 +74,9 @@ pub(super) fn capture(
             });
         }
     }
-    application_main::ui_authority()?;
+    check()?;
     let latency_samples = instance.processor_latency_samples();
-    application_main::ui_authority()?;
+    check()?;
     let tail_samples = instance.tail_samples();
     instance
         .healthy()

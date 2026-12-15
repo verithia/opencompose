@@ -397,44 +397,7 @@ impl BlockSource {
             return BridgedVst3::load(plan, bridge_mode().unwrap_or(BridgeMode::Offline))
                 .map(|instance| Self::TranslatedVst3(Box::new(instance)));
         }
-        let oc_host::vst3_instance::Vst3OwnedAuthoredPlan {
-            path,
-            class_name,
-            sample_rate,
-            max_frames,
-            component_state,
-            parameters,
-            budget,
-        } = plan;
-        let preset_name = preset.name.clone();
-        let initialize = move |plugin: &mut oc_host::vst3_instance::Vst3Instance| {
-            if let Some(state) = component_state {
-                plugin.set_state_bytes(&state)?;
-            }
-            plugin
-                .apply_authored_initialization(parameters, budget)
-                .map_err(|error| error.to_string())?;
-            plugin.bind_preset_edits(&preset_name);
-            Ok(())
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(mut instance) = oc_host::vst3_instance::test_support::fake_instance_for_id(
-            &path.to_string_lossy(),
-            max_frames,
-        ) {
-            initialize(&mut instance)?;
-            return Ok(Self::Vst3(PreparedVst3Instance::from_fixture(instance)));
-        }
-        PreparedVst3Instance::load(
-            &path,
-            class_name
-                .as_deref()
-                .ok_or("VST3 request has no resolved class")?,
-            sample_rate,
-            max_frames,
-            initialize,
-        )
-        .map(Self::Vst3)
+        PreparedVst3Instance::load_authored(plan, preset.name.clone()).map(Self::Vst3)
     }
 
     /// Build a source from a preset, parameters and optional project root.

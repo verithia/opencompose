@@ -1,4 +1,5 @@
 //! Complete UI preparation shared by metadata probes and processor publication.
+use super::super::authored_parameters::{PreparationAuthority, Vst3AuthoredParameterOwner};
 use super::*;
 use crate::PluginFormat;
 use crate::preset_parameters::{
@@ -80,17 +81,18 @@ impl Vst3OwnedAuthoredPlan {
         })
     }
 }
-impl Vst3Instance {
-    /// Apply admitted authored values to a processor prepared on its owning
-    /// thread. Streaming shares native/external collision rules with UI hosts.
-    pub fn apply_authored_initialization(
-        &mut self,
-        rows: Vec<Vst3AuthoredInput>,
-        budget: Vst3ProcessingBudget,
-    ) -> Result<(), Vst3OwnedError> {
-        validate_authored_ingress(&rows, budget)?;
-        apply_authored(self, rows)
-    }
+/// Admission during construction uses the same inventory as the UI owner.
+pub(in crate::vst3_instance) fn apply_streaming_authored_initialization(
+    instance: &mut Vst3Instance,
+    rows: Vec<Vst3AuthoredInput>,
+    budget: Vst3ProcessingBudget,
+) -> Result<(), Vst3OwnedError> {
+    validate_authored_ingress(&rows, budget)?;
+    apply_authored(
+        instance,
+        rows,
+        PreparationAuthority::Creation(std::thread::current().id()),
+    )
 }
 
 /// Cancellation and result ownership use the application's existing control job.
@@ -145,8 +147,12 @@ fn validate_authored_ingress(
 fn apply_authored(
     instance: &mut Vst3Instance,
     rows: Vec<Vst3AuthoredInput>,
+    authority: PreparationAuthority,
 ) -> Result<(), Vst3OwnedError> {
-    let mut owner = instance.authored_parameter_owner().map_err(|kind| {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut owner = Vst3AuthoredParameterOwner::new(instance, authority).map_err(|kind| {
         Vst3OwnedError::Authored(Box::new(ParameterApplyError {
             format: PluginFormat::Vst3,
             parameter: "<batch>".into(),
@@ -254,7 +260,9 @@ pub(super) fn complete_candidate(
             admit_normalized_verification(before.parameters.len(), values.len())?;
             metadata::apply_initial(token, &mut candidate.native, before, &values)?;
         }
-        InitialParameters::Authored(rows) => apply_authored(&mut candidate.native, rows)?,
+        InitialParameters::Authored(rows) => {
+            apply_authored(&mut candidate.native, rows, PreparationAuthority::Ui)?
+        }
     }
     activation::activate(token, &mut candidate.native)?;
     if restoring_state {
