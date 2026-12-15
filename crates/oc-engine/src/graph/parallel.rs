@@ -72,7 +72,8 @@ pub trait BlockSources: Sync {
     unsafe fn render(&self, source: usize);
 
     /// Sum the sources of `track` into `buffer`, which holds the block's
-    /// silence, and into the track's auxiliary outputs.
+    /// silence, and into the track's auxiliary outputs. An offline pass with
+    /// prefilled tracks and no source jobs leaves that existing sum in place.
     ///
     /// # Safety
     /// Called once per block for each track, after `render` returned for

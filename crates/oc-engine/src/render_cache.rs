@@ -388,6 +388,8 @@ pub(crate) struct RenderCounters {
     pub full_timeline_mix_passes: usize,
     #[cfg(test)]
     pub direct_clip_mix_frames: usize,
+    #[cfg(test)]
+    pub offline_graph_dag: usize,
 }
 
 /// A track's post-track-FX stereo buffer, prefixed at frame 0.

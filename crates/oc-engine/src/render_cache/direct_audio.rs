@@ -1,5 +1,10 @@
 //! Static audio-only seeks. Track order determines both sum order and
 //! diagnostic precedence. Only independent source preparation runs in parallel.
+//!
+//! This is an offline-only, history-free pass outside the block DAG: its
+//! bounded tape/musical windows, width witnesses and media validation are not
+//! live block-source nodes. The live DAG deliberately does not carry these
+//! whole-window proofs.
 mod linked;
 
 use super::*;

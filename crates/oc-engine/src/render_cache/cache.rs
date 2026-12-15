@@ -1,6 +1,33 @@
 //! Incremental render driver and mixing.
 
 use super::*;
+use crate::block_workers::BlockWorkers;
+use crate::graph::BlockSources;
+
+/// Whole-window sources prepared by the offline cache, submitted to the graph
+/// flow as the track inputs. Source decoding, decode caches, source inserts and
+/// width evidence stay in offline preparation: the live `BlockSources`
+/// contract is block-synchronous and owns per-block instrument state, which is
+/// not the whole-window offline source cache. Track chains, routing, buses and
+/// master are scheduled by the graph DAG.
+struct PreparedTrackSources;
+
+impl BlockSources for PreparedTrackSources {
+    fn source_tracks(&self) -> &[usize] {
+        &[]
+    }
+
+    unsafe fn render(&self, _: usize) {
+        unreachable!("prepared offline sources have no block source nodes")
+    }
+
+    // The offline track buffers already contain the sum of the sources.
+    unsafe fn mix_track(&self, _: usize, _: &mut [f32]) {}
+
+    unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
+        None
+    }
+}
 
 impl RenderCache {
     /// Incrementally render only dirty tracks, then remix.
@@ -1702,6 +1729,13 @@ impl RenderCache {
     }
 
     /// Mix the cached track buffers through the graph.
+    ///
+    /// Source preparation above this point is whole-window offline work:
+    /// decoding, media caches, source inserts and width evidence are not live
+    /// block-source nodes. The prepared track inputs are submitted to the
+    /// graph flow so the graph's track chains, routing, buses and master use
+    /// the same DAG schedule as playback. Requests whose contract the block
+    /// flow cannot carry use the explicit fallbacks in `mix_graph_inner`.
     fn mix_cached(
         &mut self,
         project: &Project,
@@ -1828,71 +1862,115 @@ impl RenderCache {
             }
             track_bufs.push(samples);
         }
-        // Apply per-track effects in PARALLEL (the expensive part).
-        // Each track's effect chain is independent — no shared state between tracks.
-        let fx_start = std::time::Instant::now();
-        // A window only processes the selected tracks: the rest stay empty and
-        // are skipped by the routing pass. A muted key source still runs so its
-        // tap carries the pre-mute signal.
-        let fx_indices: Vec<usize> = (0..track_bufs.len())
-            .filter(|&index| {
-                selection.is_none_or(|tracks| tracks.contains(&index))
-                    && post_fx.is_none_or(|buffers| !buffers.contains_key(&index))
-                    && (graph.routing.get(index).is_some_and(|route| !route.mute)
-                        || graph.is_key_source(index))
-            })
-            .collect();
-        if graph.has_track_inputs() {
-            graph.process_track_effects_for(
-                &mut track_bufs,
-                Some(project_transport(
-                    project,
-                    timeline_start,
-                    graph.sample_rate,
-                )),
-                &fx_indices,
-            );
-        } else {
-            let fx_set: std::collections::HashSet<usize> = fx_indices.iter().copied().collect();
-            let track_chains = std::mem::take(&mut graph.track_chains);
-            let mut returned = Vec::with_capacity(track_chains.len());
-            let mut worker_panicked = false;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for (index, (buffer, mut chain)) in
-                    track_bufs.iter_mut().zip(track_chains).enumerate()
+        // The DAG consumes the working copies in place. Snapshot windows, stems
+        // and auxiliary captures still require separate pre-routing buffers.
+        // Hosted inserts need per-thread teardown and offline main-loop service.
+        let workers = worker_options
+            .workers()
+            .min(track_bufs.len() + graph.bus_chains.len());
+        let hosted = crate::graph::hosted_effect_count(project) > 0;
+        let mut scheduled = None;
+        if purpose == GraphMixPurpose::Audio
+            && selection.is_none()
+            && window.is_none()
+            && control_only.is_empty()
+            && stems.is_none()
+            && self.aux_buffers.is_empty()
+            && !hosted
+            && workers > 1
+            && let Ok(mut pool) = BlockWorkers::offline(workers, "offline-cache")
+        {
+            let mut master = vec![0.0; layout.render_stereo()];
+            let transport = project_transport(project, timeline_start, graph.sample_rate);
+            if graph
+                .process_offline_with_sources(
+                    &mut track_bufs,
+                    Some(&transport),
+                    &mut master,
+                    &mut pool,
+                    &PreparedTrackSources,
+                )
+                .map_err(|error| error.to_string())?
+            {
+                #[cfg(test)]
                 {
-                    if !fx_set.contains(&index) || chain.effects.is_empty() {
-                        returned.push((index, chain));
-                        continue;
-                    }
-                    let sample_rate = graph.sample_rate;
-                    let transport = project_transport(project, timeline_start, sample_rate);
-                    handles.push(scope.spawn(move || {
-                        chain.process_with_transport(buffer, sample_rate, Some(transport));
-                        chain.end_processing();
-                        (index, chain)
-                    }));
+                    self.counters.offline_graph_dag += 1;
                 }
-                for handle in handles {
-                    while oc_host::clap_main::offline_main_is_active() && !handle.is_finished() {
-                        // CLI owns the main loop while track effects run in
-                        // parallel. GUI workers have no offline-main scope.
-                        if let Err(error) = oc_host::clap_main::service_offline_main() {
-                            log::warn!("CLAP offline main service: {error}");
+                scheduled = Some(master);
+            } else {
+                graph.set_block_sources(None);
+            }
+        }
+        let fx_start = std::time::Instant::now();
+        if scheduled.is_none() {
+            // A window only processes the selected tracks: the rest stay empty and
+            // are skipped by the routing pass. A muted key source still runs so its
+            // tap carries the pre-mute signal.
+            let fx_indices: Vec<usize> = (0..track_bufs.len())
+                .filter(|&index| {
+                    selection.is_none_or(|tracks| tracks.contains(&index))
+                        && post_fx.is_none_or(|buffers| !buffers.contains_key(&index))
+                        && (graph.routing.get(index).is_some_and(|route| !route.mute)
+                            || graph.is_key_source(index))
+                })
+                .collect();
+            if graph.has_track_inputs() {
+                graph.process_track_effects_for(
+                    &mut track_bufs,
+                    Some(project_transport(
+                        project,
+                        timeline_start,
+                        graph.sample_rate,
+                    )),
+                    &fx_indices,
+                );
+            } else {
+                let sample_rate = graph.sample_rate;
+                let transport = project_transport(project, timeline_start, sample_rate);
+                let mut jobs: Vec<_> = track_bufs
+                    .iter_mut()
+                    .zip(&mut graph.track_chains)
+                    .enumerate()
+                    .filter(|(i, (_, chain))| {
+                        !chain.effects.is_empty() && fx_indices.binary_search(i).is_ok()
+                    })
+                    .map(|(_, pair)| pair)
+                    .collect();
+                let group = jobs.len().div_ceil(workers.max(1)).max(1);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = jobs
+                        .chunks_mut(group)
+                        .map(|chunk| {
+                            let transport = &transport;
+                            scope.spawn(move || {
+                                for (buffer, chain) in chunk {
+                                    chain.process_with_transport(
+                                        buffer,
+                                        sample_rate,
+                                        Some(transport.clone()),
+                                    );
+                                    chain.end_processing();
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut failed = false;
+                    for handle in handles {
+                        while oc_host::application_main::offline_main_is_active()
+                            && !handle.is_finished()
+                        {
+                            if let Err(error) = oc_host::application_main::service_offline_main() {
+                                log::warn!("Plugin main service: {error}");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        failed |= handle.join().is_err();
                     }
-                    match handle.join() {
-                        Ok(chain) => returned.push(chain),
-                        Err(_) => worker_panicked = true,
+                    if failed {
+                        return Err("Render refused: a track effect worker panicked");
                     }
-                }
-            });
-            returned.sort_unstable_by_key(|(index, _)| *index);
-            graph.track_chains = returned.into_iter().map(|(_, chain)| chain).collect();
-            if worker_panicked {
-                return Err("Render refused: a track effect worker panicked".into());
+                    Ok(())
+                })?;
             }
         }
         for chain in &mut graph.track_chains {
@@ -1960,17 +2038,21 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
         }
-        let mut master_buf = graph.mix_processed_once(
-            &mut track_bufs,
-            Some(project_transport(
-                project,
-                timeline_start,
-                graph.sample_rate,
-            )),
-            stems.as_mut(),
-            aux_buffers,
-            worker_options.workers(),
-        );
+        let mut master_buf = if let Some(master) = scheduled {
+            master
+        } else {
+            graph.mix_processed_once(
+                &mut track_bufs,
+                Some(project_transport(
+                    project,
+                    timeline_start,
+                    graph.sample_rate,
+                )),
+                stems.as_mut(),
+                aux_buffers,
+                worker_options.workers(),
+            )
+        };
         for bus in graph.bus_chains.values_mut() {
             bus.chain.end_processing();
         }

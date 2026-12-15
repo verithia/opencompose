@@ -51,6 +51,23 @@ still match.
 | [`RenderPool`](../api/oc_engine/render_parallel/struct.RenderPool.html) | Parallel offline track rendering. See the [prepared graph](../architecture.md#execution-order) for scheduling across sources, tracks and buses. |
 | `PresetRegistry`, `Sf2Renderer`, `VocalAnalysis` | Preset resolution, the in-crate SoundFont player and the cached vocal analysis. |
 
+## Offline graph execution
+
+The render cache prepares source audio before dispatch. A full mix can give
+its working track buffers to the same graph scheduler used for playback.
+Those buffers already contain the audio, so the scheduler adds no source
+jobs and makes no second copy of the tracks. The track chains, sends, buses
+and master follow the graph's dependency order. Both paths share failure
+checks, width publication and latency trimming.
+
+A selection, width proof, stem capture or auxiliary-output pass can require
+pre-routing buffers. Hosted inserts can require thread-owned teardown and
+main-loop service. These requests keep the separate insert and routing
+passes. Independent insert work is grouped within the requested worker count.
+Key and control dependencies follow the graph's track order. Direct static
+clip seeks validate earlier media, share transformed blocks within a pass and
+prove the full track's pan law before mixing an ambiguous mono passage.
+
 ## WAV analysis
 
 The WAV reader visits normalized interleaved samples from the selected frame
