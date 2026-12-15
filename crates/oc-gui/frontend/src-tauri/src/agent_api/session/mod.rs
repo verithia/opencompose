@@ -17,6 +17,7 @@ use std::{
 };
 
 mod execution;
+mod outcome;
 mod panel;
 mod permit;
 mod policy;
@@ -26,7 +27,7 @@ mod tests;
 
 pub(crate) use panel::{DesktopSelection, desktop_requested, start_conversation};
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Error {
     Arguments,
@@ -57,6 +58,7 @@ enum Error {
     ProjectAccessTimeout,
     ProjectUnavailable,
     SaveFailed,
+    History,
     Archive,
 }
 
@@ -321,10 +323,12 @@ impl Host {
         let Some(proof) = &self.proof else {
             return Ok(());
         };
-        let control = self.control.lock().map_err(|_| std::io::ErrorKind::Other)?;
-        let binding = control
+        let binding = self
+            .control
+            .lock()
+            .map_err(|_| std::io::ErrorKind::Other)?
             .attached
-            .as_ref()
+            .clone()
             .ok_or(std::io::ErrorKind::InvalidData)?;
         let owner = json!({"host":binding.host,"pid":std::process::id(),"proof":proof});
         crate::private_fs::write_atomic(
@@ -481,16 +485,23 @@ impl Client<'_> {
     /// Retry a failed save only at the original, unchanged destination.
     /// A completed standalone publication is already durable and must not
     /// be repeated on exit after a file was removed or externally replaced.
-    fn flush_standalone(&self, binding: &Binding, inner: &mut AppStateInner) -> Result<()> {
-        if !self.host.standalone() || !inner.dirty {
+    fn flush_standalone(&self, binding: &Binding) -> Result<()> {
+        if !self.host.standalone() || !self.state.lock_inner().dirty {
             return Ok(());
         }
         let mut saved = self.checked_destination(binding)?;
-        let next = crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes())
-            .ok_or(Error::SaveFailed)?;
-        crate::project_persist::flush_checked(inner, saved.as_deref())
+        let inner = self.state.lock_inner();
+        let expected = saved.as_deref().ok_or(Error::SaveFailed)?;
+        crate::project_persist::flush_terminal(self.state, inner, expected)
             .map_err(|_| Error::SaveFailed)?;
-        *saved = Some(next);
+        let mut inner = self.state.lock_inner();
+        *saved = Some(
+            inner
+                .project_file
+                .as_ref()
+                .ok_or(Error::SaveFailed)?
+                .hex_digest(),
+        );
         inner.dirty = false;
         Ok(())
     }
@@ -615,14 +626,16 @@ impl Client<'_> {
                 drop(control);
                 let stopped = (|| {
                     let _claim = self.claim(&binding)?;
+                    let _writing = self.state.terminal_edit();
                     let mut inner = self.state.lock_inner();
                     self.check_selection(&selected, &inner)?;
                     execution::idle(&inner)?;
                     if missing && inner.dirty {
                         return Err(Error::SaveFailed);
                     }
-                    inner.sync_history();
-                    self.flush_standalone(&binding, &mut inner)
+                    inner.try_sync_history().map_err(|_| Error::History)?;
+                    drop(inner);
+                    self.flush_standalone(&binding)
                 })();
                 if stopped.is_err() {
                     self.host.control.lock().map_err(|_| Error::Busy)?.stopping = false;

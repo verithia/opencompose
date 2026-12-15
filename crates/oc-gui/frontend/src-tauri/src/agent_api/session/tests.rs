@@ -148,6 +148,45 @@ fn edit(source: &str, target: &str, revision: u64) -> Value {
 }
 
 #[test]
+fn publication_retries_at_the_exact_destination_without_another_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    assert_eq!(
+        rig.send(
+            json!({"action":"invoke","id":"write","calls":[edit(CLIPS,&next,rig.revision())]})
+        )["ok"],
+        true
+    );
+    let original = &rig.binding.project;
+    let moved = dir.path().join("holding.ocp");
+    let revision = rig.revision();
+    let undo = json!({"action":"invoke","id":"undo-to-retry","binding":rig.binding,
+        "calls":[{"tool":"undo","args":{"expected_revision":revision}}]});
+    let partial = rig
+        .client(
+            &|id, args, owner| {
+                let reply = rig.dispatch(id, args, owner);
+                fs::rename(original, &moved).unwrap();
+                reply
+            },
+            &|_| true,
+            &|_| true,
+        )
+        .handle(undo.to_string().as_bytes());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    assert_eq!(partial["outcome"]["journaled"]["state"], "done");
+    assert_eq!(partial["outcome"]["persisted"]["code"], "save_failed");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), next);
+    fs::rename(&moved, original).unwrap();
+    let settled = rig.send(undo);
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["persisted"]["state"], "done");
+    assert_eq!(fs::read_to_string(original).unwrap(), CLIPS);
+    assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
 fn near_transport_limit_source_supports_a_small_subtree_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let comment = format!("// {}\n", "\"".repeat(65_500));
@@ -242,6 +281,101 @@ fn sixteen_placement_moves_skip_target_walks_and_publish_once() {
         true
     );
     assert_eq!(WALKS.get(), 1);
+}
+
+#[test]
+fn unfinished_acknowledgement_recovers_without_another_mutation_or_activity_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"ack-gap","calls":[edit(CLIPS,&next,revision)]});
+    receipt::FAIL_ACK.set(true);
+    let interrupted = rig.send(body.clone());
+    assert_eq!(interrupted["outcome"]["applied"]["state"], "done");
+    assert_eq!(interrupted["outcome"]["acknowledged"]["state"], "failed");
+    assert_eq!(interrupted["outcome"]["retry"], "resume");
+    assert_eq!(rig.source(), next);
+    assert_eq!(rig.revision(), revision + 1);
+
+    let persisted = rig.send(json!({"action":"progress","id":"ack-gap"}));
+    assert_eq!(persisted["outcome"]["acknowledged"]["state"], "pending");
+    let settled = rig.send(body.clone());
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(rig.send(body), settled);
+    assert_eq!(rig.revision(), revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
+}
+
+#[test]
+fn history_and_archive_failures_are_separate_from_file_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"partial","calls":[edit(CLIPS,&next,revision)]});
+    outcome::FAIL_HISTORY.set(true);
+    outcome::FAIL_ARCHIVE_ACK.set(true);
+    let partial = rig.send(body.clone());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    assert_eq!(partial["outcome"]["journaled"]["code"], "history");
+    assert_eq!(partial["outcome"]["persisted"]["state"], "done");
+    assert_eq!(partial["outcome"]["archived"]["code"], "session_store");
+    assert_eq!(partial["outcome"]["acknowledged"]["state"], "done");
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
+    assert_eq!(
+        rig.send(json!({"action":"progress","id":"partial"})),
+        partial
+    );
+    let settled = rig.send(body.clone());
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["outcome"]["journaled"]["state"], "done");
+    assert_eq!(settled["outcome"]["archived"]["state"], "done");
+    assert_eq!(rig.send(body), settled);
+    assert_eq!(rig.revision(), revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.host.store.view(&rig.binding.session).unwrap().len(), 1);
+}
+
+#[test]
+fn reopened_document_does_not_replay_or_publish_an_interrupted_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let next = CLIPS.replace("C4 q", "F4 q");
+    let revision = rig.revision();
+    let body = json!({"action":"invoke","id":"reopen","calls":[edit(CLIPS,&next,revision)]});
+    receipt::FAIL_ACK.set(true);
+    let partial = rig.send(body.clone());
+    assert_eq!(partial["outcome"]["applied"]["state"], "done");
+    let session = rig.binding.session.clone();
+    drop(rig);
+
+    let reopened = Rig::new(dir.path(), true, Some(session));
+    let before = reopened.source();
+    let revision = reopened.revision();
+    let retry = reopened.send(body);
+    assert_eq!(retry["outcome"]["applied"]["state"], "done");
+    assert_eq!(retry["outcome"]["journaled"]["state"], "superseded");
+    assert_eq!(retry["outcome"]["retry"], "await_reopen");
+    assert_eq!(reopened.source(), before);
+    assert_eq!(reopened.revision(), revision);
+    assert_eq!(
+        fs::read_to_string(&reopened.binding.project).unwrap(),
+        CLIPS
+    );
+    assert_eq!(
+        reopened
+            .host
+            .store
+            .view(&reopened.binding.session)
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -371,8 +505,14 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
     );
     assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), next);
     assert_eq!(rig.events.load(Ordering::SeqCst), 3);
-    let audio = rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    receipt::FAIL_ACK.set(true);
+    let audition = || rig.call("listen", "audition_range", json!({"start":0.0,"end":0.5}));
+    let first = audition();
+    assert_eq!(first["outcome"]["archived"]["state"], "done");
+    assert_eq!(first["outcome"]["acknowledged"]["state"], "failed");
+    let audio = audition();
     assert_eq!(audio["ok"], true, "{audio}");
+    assert_eq!(audio["result"]["clip"], first["result"]["clip"]);
     let path = audio["result"]["source_render"].as_str().unwrap();
     assert!(std::path::Path::new(path).is_file());
     assert!(audio["result"]["audio"].get("base64").is_none());
@@ -381,6 +521,12 @@ fn standalone_owns_history_and_persisted_audio_across_restarts() {
         message_kind(row),
         Some(MessageKind::HostNotice | MessageKind::Audition)
     )));
+    assert_eq!(
+        view.iter()
+            .filter(|row| message_kind(row) == Some(MessageKind::Audition))
+            .count(),
+        1
+    );
     let row = view.last().unwrap();
     assert_eq!(row["source_render"], path);
     assert_eq!(row["media"][0], audio["result"]["clip"]);
@@ -952,18 +1098,18 @@ fn replay_uses_current_permission_and_reservations_survive_an_interruption() {
     );
     let calls = json!([{"tool":"project_get","args":{}}]);
     let prepared: Vec<policy::Call> = serde_json::from_value(calls.clone()).unwrap();
-    drop(
-        receipt::Receipt::reserve(
-            &rig.host.store,
-            &rig.binding,
-            "unfinished",
-            &prepared,
-            |_| Ok(()),
-        )
-        .unwrap(),
-    );
+    let reserve = |id| {
+        receipt::Receipt::reserve(&rig.host.store, &rig.binding, id, &prepared, |_| Ok(())).unwrap()
+    };
+    drop(reserve("reserved"));
     assert_eq!(
-        rig.send(json!({"action":"invoke","id":"unfinished","calls":calls}))["code"],
+        rig.send(json!({"action":"invoke","id":"reserved","calls":calls}))["ok"],
+        true
+    );
+
+    reserve("started").start().unwrap();
+    assert_eq!(
+        rig.send(json!({"action":"invoke","id":"started","calls":calls}))["code"],
         "indeterminate"
     );
 }

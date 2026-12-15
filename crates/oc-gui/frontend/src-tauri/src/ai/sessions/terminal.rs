@@ -6,17 +6,55 @@ use super::{
 use serde_json::{Value, json};
 use std::path::Path;
 
+fn attach_result(result: &mut Value, row: &Value) {
+    result["clip"] = row["media"][0].clone();
+    result["source_render"] = row["source_render"].clone();
+    result["source_render_unavailable"] = json!(!row["source_render"].is_string());
+}
+
+pub(crate) enum TerminalArchive {
+    Recorded,
+    AudioExpired,
+}
+
 impl Store {
-    pub(crate) fn record_terminal(
+    pub(crate) fn record_terminal_once(
         &self,
         session: &str,
+        operation: &str,
         tools: &str,
         revision: u64,
-        audition: Option<&mut Value>,
-    ) -> Result<(), String> {
+        mut audition: Option<&mut Value>,
+        recovery: bool,
+    ) -> Result<TerminalArchive, String> {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(session)?;
         let (mut view, _) = read_view(&dir)?;
+        if recovery {
+            let previous = |row: &Value| row["terminal_operation"] == operation;
+            let row = match view.iter().find(|row| previous(row)) {
+                Some(row) => Some(row.clone()),
+                None => super::journal::read_original(&dir)?
+                    .0
+                    .into_iter()
+                    .find(previous),
+            };
+            if let Some(row) = row {
+                if let Some(result) = &mut audition {
+                    if row["media"][0].is_null() {
+                        return Ok(TerminalArchive::AudioExpired);
+                    }
+                    attach_result(result, &row);
+                }
+                return Ok(TerminalArchive::Recorded);
+            }
+            if audition.is_some() {
+                // Only a live render handoff may supply bytes or a scratch
+                // path to the archive. A stored receipt may refer to a
+                // retained row but cannot reconstruct a missing render.
+                return Ok(TerminalArchive::AudioExpired);
+            }
+        }
         // Resolve a panel round interrupted before the terminal took its
         // claim. Only dispatched calls can have an unknown outcome.
         let mut rows = super::close_unanswered_round(&dir, &mut view, &[]);
@@ -46,10 +84,9 @@ impl Store {
                 .and_then(Value::as_object_mut)
                 .ok_or("Missing audio")?
                 .remove("base64");
-            result["clip"] = row["media"][0].clone();
-            result["source_render"] = row["source_render"].clone();
-            result["source_render_unavailable"] = json!(!row["source_render"].is_string());
+            attach_result(result, &row);
         }
+        row["terminal_operation"] = json!(operation);
         let saved = saved_message(&row).ok_or("Invalid activity")?;
         view.push(saved.clone());
         rows.push(saved);
@@ -61,7 +98,8 @@ impl Store {
         }
         meta.tokens = written.kept_tokens(&view);
         meta.updated = stamp;
-        write_meta(&dir, &meta)
+        write_meta(&dir, &meta)?;
+        Ok(TerminalArchive::Recorded)
     }
 
     fn terminal_rows(

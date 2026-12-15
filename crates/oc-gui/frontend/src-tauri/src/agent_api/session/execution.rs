@@ -2,7 +2,9 @@
 //! activity recording and the durable final receipt, even after a disconnect.
 use super::{
     Action, AppState, AppStateInner, Binding, Client, Error, Host, Result, SessionMeta, Value,
-    json, policy, receipt,
+    json,
+    outcome::{Commit, Stage, archive_preview},
+    policy, receipt,
 };
 use crate::{state, tool_registry::ToolId};
 use std::sync::{
@@ -10,7 +12,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct Version {
     revision: u64,
     document_start: u64,
@@ -19,6 +21,10 @@ pub(crate) struct Version {
 }
 
 impl Version {
+    pub(super) fn revision(self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn of(inner: &AppStateInner) -> Self {
         Self {
             revision: inner.revision,
@@ -159,6 +165,11 @@ impl Drop for Batch<'_> {
     }
 }
 
+enum Delivery {
+    Reply(Value),
+    Committed { commit: Commit, recorded: bool },
+}
+
 impl Client<'_> {
     fn checkpoint(&self, completed: usize, finalizing: bool) -> Result<Arc<AtomicBool>> {
         let mut control = self.host.control.lock().map_err(|_| Error::Busy)?;
@@ -178,12 +189,43 @@ impl Client<'_> {
         clips: bool,
         meta: SessionMeta,
         calls: Vec<policy::Call>,
-        receipt: receipt::Receipt,
+        mut receipt: receipt::Receipt,
     ) -> Result<Value> {
         let _running = Running(self.host);
+        let tools = calls
+            .iter()
+            .filter_map(policy::Call::identity)
+            .map(ToolId::name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(mut commit) = receipt.committed() {
+            self.checkpoint(calls.len(), true)?;
+            if commit.journaled.unfinished() || commit.persisted.unfinished() {
+                let _writing = self.state.terminal_edit();
+                self.settle_document(binding, &mut commit);
+            }
+            let mut result = commit.reply["result"].take();
+            self.settle_archive(
+                binding,
+                &receipt.operation(),
+                &tools,
+                &mut commit,
+                &mut result,
+                true,
+            );
+            commit.reply["result"] = result;
+            return Ok(receipt.acknowledge(commit, true));
+        }
         let checked = policy::check(calls, &meta, clips, self.host.edits, version.revision);
-        let reply = checked.and_then(|calls| self.execute(binding, version, &meta, calls));
-        let mut reply = reply.unwrap_or_else(Error::reply);
+        let delivery = checked
+            .and_then(|calls| self.execute(binding, version, &meta, calls, &mut receipt, &tools));
+        let mut reply = match delivery {
+            Ok(Delivery::Committed { commit, recorded }) => {
+                return Ok(receipt.acknowledge(commit, recorded));
+            }
+            Ok(Delivery::Reply(reply)) => reply,
+            Err(error) => error.reply(),
+        };
         reply["host"] = json!(binding.host);
         if !reply["revision"].is_u64() {
             reply["revision"] = json!(self.state.lock_inner().revision);
@@ -270,7 +312,9 @@ impl Client<'_> {
         version: Version,
         meta: &SessionMeta,
         mut calls: Vec<policy::Checked>,
-    ) -> Result<Value> {
+        receipt: &mut receipt::Receipt,
+        tools: &str,
+    ) -> Result<Delivery> {
         let revision = version.revision;
         // Only the base IDs are visible to the caller. Reject guesses at
         // provisional epochs even when a source edit precedes the operation.
@@ -326,6 +370,9 @@ impl Client<'_> {
             }
             super::super::guard_mutation(self.state, call.id.name(), &call.args, &owner)
                 .map_err(|_| Error::Busy)?;
+            if history {
+                receipt.start()?;
+            }
             let result = if audition {
                 super::super::dispatch_audition(
                     self.state,
@@ -350,8 +397,10 @@ impl Client<'_> {
             if result["ok"] == false || result["valid"] == false {
                 // A failure is a typed refusal. Never echo user DSL or
                 // untrusted text from an exception as a transport diagnostic.
-                return Ok(json!({"ok":false,"code":Error::ToolFailed,"index":index,
-                    "tool_code":result["code"],"skill":result["skill"]}));
+                return Ok(Delivery::Reply(
+                    json!({"ok":false,"code":Error::ToolFailed,"index":index,
+                    "tool_code":result["code"],"skill":result["skill"]}),
+                ));
             }
             if placements {
                 staged_epoch = result["content_epoch"].as_u64().ok_or(Error::ToolFailed)?;
@@ -371,8 +420,9 @@ impl Client<'_> {
         // Writers still hold the document guard through publication. Reads
         // keep the final validation lock until their revision and content
         // epoch are captured, so a later edit cannot stamp an older result.
-        let mut inner = if let Some(batch) = batch {
+        let inner = if let Some(batch) = batch {
             drop(self.checked_document(binding, version, meta, true)?);
+            receipt.start()?;
             batch.commit()?;
             self.state.lock_inner()
         } else if history {
@@ -398,54 +448,81 @@ impl Client<'_> {
             })
             .flatten();
         let changed = edit && inner.revision != revision;
-        let current = inner.revision;
-        let epoch = inner.content_epoch;
-        let mut warning = None;
-        if changed {
-            inner.sync_history();
-            if self.flush_standalone(binding, &mut inner).is_err() {
-                warning = Some(Error::SaveFailed);
-            }
-        }
+        let current = Version::of(&inner);
+        let destination = inner.file_path.clone().ok_or(Error::Binding)?;
         // A clip batch can return to its original text and IDs with a new
         // epoch. The desktop still needs the committed base for its next edit.
-        // No save, undo entry or activity record belongs to this refresh.
-        let refresh_base =
-            edit && !self.host.standalone() && inner.authored.is_some() && epoch != version.epoch;
+        let refresh_base = edit
+            && !self.host.standalone()
+            && inner.authored.is_some()
+            && current.epoch != version.epoch;
         let notification = (changed || refresh_base)
             .then(|| {
                 super::super::external_project_notification(&inner, first.name(), &owner, &result)
             })
             .flatten();
         drop(inner);
-        drop(writing);
-        let synchronized = notification.is_none_or(self.notify);
-        if changed || audition {
-            let tools = calls
-                .iter()
-                .map(|call| call.id.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            if self
-                .host
-                .store
-                .record_terminal(
-                    &binding.session,
-                    &tools,
-                    current,
-                    audition.then_some(&mut result),
-                )
-                .is_err()
-            {
-                warning.get_or_insert(Error::SessionStore);
-                result = Value::Null;
-            }
-        }
-        let mut receipt = json!({"ok":warning.is_none(),"code":warning,"revision":current,"content_epoch":epoch,
-            "changed":changed,"ui_synced":synchronized,"result":result});
+        let mut reply = json!({
+            "ok":true, "code":null, "host": binding.host, "revision":current.revision,
+            "content_epoch":current.epoch, "changed":changed, "ui_synced":notification.is_none()
+        });
         if let Some(code) = playback_gap_code {
-            receipt["playback_gap_code"] = Value::String(code);
+            reply["playback_gap_code"] = Value::String(code);
         }
-        Ok(receipt)
+
+        if !edit && !audition {
+            reply["result"] = result;
+            return Ok(Delivery::Reply(reply));
+        }
+
+        if audition {
+            receipt.start()?;
+        }
+        reply["result"] = if audition {
+            archive_preview(&result)
+        } else {
+            result.clone()
+        };
+        let mut commit = Commit {
+            host: binding.host.clone(),
+            destination,
+            version: current,
+            acknowledged: Stage::Pending,
+            audition,
+            reply,
+            journaled: if changed {
+                Stage::Pending
+            } else {
+                Stage::Skipped
+            },
+            persisted: if changed && self.host.standalone() {
+                Stage::Pending
+            } else {
+                Stage::Skipped
+            },
+            archived: if changed || audition {
+                Stage::Pending
+            } else {
+                Stage::Skipped
+            },
+        };
+        // The terminal writer keeps the committed document private until its
+        // marker is stored. Files, history and notifications follow that point.
+        let recorded = receipt.commit(commit.clone()).is_ok();
+        if edit {
+            self.settle_document(binding, &mut commit);
+        }
+        drop(writing);
+        commit.reply["ui_synced"] = json!(notification.is_none_or(self.notify));
+        self.settle_archive(
+            binding,
+            &receipt.operation(),
+            tools,
+            &mut commit,
+            &mut result,
+            false,
+        );
+        commit.reply["result"] = result;
+        Ok(Delivery::Committed { commit, recorded })
     }
 }

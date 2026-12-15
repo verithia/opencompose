@@ -137,12 +137,27 @@ a 1 MiB limit. Use a base and a small subtree replacement for large
 documents. Mutation acknowledgements are compact. To refresh clip targets,
 call `project_get` explicitly.
 
-For placement
-edits pass the current `expected_content_epoch` and IDs from `project_get`.
+For placement edits pass the current `expected_content_epoch` and IDs from `project_get`.
 For one undo boundary use `batch --id ID` with up to 16 edit objects in a
 JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.
 Use the same base revision throughout. Send reads, auditions, undo and redo
 as separate calls. A rejected member rolls back the batch.
+
+A committed edit reports its document version and stage results in
+`outcome`. `applied` describes the in-memory commit. `journaled` describes
+undo history. `persisted` describes standalone file publication and is
+skipped for an attached desktop. `archived` describes the activity entry
+or audition. `acknowledged` describes whether the server saved the reply.
+
+After an interrupted response, run `progress ID` or invoke the same request
+with the same ID. A completed request returns its saved reply. A request
+with `retry: "resume"` retries pending completion stages. An interrupted
+request that had only reserved its ID can run on retry. If execution
+started and the server could not save its commit record, the reply is
+`indeterminate` or reports `retry: "inspect"`. Inspect the document before
+choosing another edit. If the live document no longer matches a pending
+commit, `retry: "await_reopen"` reports the earlier commit and refuses to
+write its contents to the replacement document.
 
 Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
@@ -151,6 +166,8 @@ bounded WAV clip as base64, the original time range, the truncation flag
 and the full render path when available. You can repeat it after reopening
 the conversation. Copy material you need to keep outside the archive.
 Clearing the archive or exhausting its budget can make a file unavailable.
+If archiving stopped before it retained an audition, recovery reports
+`result_expired`. Use a new ID for another render.
 
 Use `audio_analyze`, `analyze_notes` or `audio_compare` on retained
 `source_render` files from that conversation. Analysis refuses arbitrary
@@ -243,12 +260,10 @@ preserve the original host and revision and require current access.
   On `pending_draft`, check the desktop editor. On `stale`, read the project
   again and plan a fresh edit. On `binding` or `wrong_host`, verify the open
   project and conversation again. There is no automatic fallback.
-- On interruption, check progress before doing anything else. An identical
-  request with the same ID returns the original receipt. Changed arguments
-  return `request_conflict`. A reservation left without a final receipt returns
-  `indeterminate`. Inspect the current project and history before deciding
-  whether to send a new request. Never replay a mutation automatically.
-- On `save_failed` or `session_store`, check `changed`. A committed edit can
+- On interruption, check progress before sending a new edit. Changed
+  arguments under an existing ID return `request_conflict`. Follow the
+  saved outcome when you retry the same request.
+- On `history`, `save_failed`, or `session_store`, check `outcome`. A committed edit can
   remain in memory. Correct the storage problem and check status before
   shutdown. Only the launching profile with the matching proof can stop a
   standalone host, and shutdown refuses an active job or failed final save.

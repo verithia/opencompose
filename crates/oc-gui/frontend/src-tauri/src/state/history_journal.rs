@@ -781,7 +781,10 @@ impl AppStateInner {
     /// is open (its entries are provisional until it commits) and while a
     /// preview holds the document (neither side is at a history cursor).
     pub(crate) fn sync_history(&mut self) {
-        if let Err(error) = self.try_sync_history() {
+        // The terminal records its commit marker before the checked sync.
+        if self.terminal_writer.is_none()
+            && let Err(error) = self.try_sync_history()
+        {
             log::warn!("[history] {error}");
         }
     }

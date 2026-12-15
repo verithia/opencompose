@@ -46,6 +46,7 @@ use summary::{
 use summary::{
     compaction_input, retained_comparison_pair, retained_media_row, summary_metadata, summary_text,
 };
+pub(crate) use terminal::TerminalArchive;
 mod audition_archive;
 mod binding;
 #[cfg(test)]

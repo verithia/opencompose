@@ -59,7 +59,7 @@ typed_arguments! {
         /// Current project revision from project_get
         pub expected_revision: ProjectRevision,
     }
-    /// Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.
+    /// Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.
     pub struct EditArgs => ProjectEdit {
         #[schemars(schema_with = "crate::tool_registry::arguments::subtree_path_schema")]
         pub path: String,

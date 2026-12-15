@@ -362,7 +362,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.",
         ),
         arguments::tool::<crate::agent_tools::project_mutation::EditArgs>(
-            "Apply one complete DSL subtree replacement. Returns the new snapshot and a diff; path grammar is described by `read_skill dsl-subtree-paths`.",
+            "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
         ),
         arguments::tool::<crate::agent_tools::project_query::ExtractArgs>(
             "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",
