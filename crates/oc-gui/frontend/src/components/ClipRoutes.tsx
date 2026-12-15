@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
@@ -41,7 +42,7 @@ export function ClipRoutes(props: Props) {
   const same = () => store.authored() === source && !store.documentLoadPending && !store.dslDraft() && !store.loading();
   const currentIntent = (target: Intent) => same() && target.scope === props.scope && target.path === store.filePath()
     && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation;
-  const blocked = () => !live || props.noteEditing || !same() || store.selectedPlacementId() !== placement.id || pending();
+  const blocked = () => terminalEditing() || !live || props.noteEditing || !same() || store.selectedPlacementId() !== placement.id || pending();
   const close = () => { setIntent(undefined); setError(""); };
   createEffect(() => {
     const target = intent();

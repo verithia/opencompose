@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { TooltipLayer } from "../../components/Tooltip";
@@ -7,7 +6,7 @@ import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
-import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -458,39 +457,42 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
   await Promise.resolve();
   const check = listenMock.mock.calls.find(([name]) => name === "terminal_edit_check")![1];
   const reply = "terminal-ready-" + "a".repeat(64);
-  const probe = (ready: boolean) => {
-    vi.mocked(emit).mockClear();
-    check({ payload: { revision: 1, reply } });
-    expect(emit).toHaveBeenCalledExactlyOnceWith(reply, ready);
+  const probe = async (ready: boolean) => {
+    const { document_start, content_epoch, revision } = store.clockTarget();
+    const stamp = { document_start, content_epoch, revision };
+    invokeMock.mockResolvedValueOnce(stamp);
+    check({ payload: { ...stamp, reply } });
+    expect(invokeMock).toHaveBeenLastCalledWith("terminal_edit_answer", { reply, accept: ready });
+    await waitFor(() => expect(terminalEditing()).toBe(false));
   };
   const root = render(() => <ClipEditor />);
   screen.getByLabelText("Velocity").focus();
-  probe(true);
+  await probe(true);
   enter("Velocity", "128");
   fireEvent.blur(screen.getByLabelText("Velocity"));
-  probe(false);
+  await probe(false);
   enter("Velocity", "75");
-  probe(true);
+  await probe(true);
   enter("Gate", "invalid");
   invokeMock.mockRejectedValueOnce({ message: "Invalid duration" });
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(button(/^Apply$/)).toBeEnabled());
   expect(screen.getByLabelText("Gate")).toHaveValue("invalid");
-  probe(false);
+  await probe(false);
   fireEvent.keyDown(screen.getByLabelText("Gate"), { key: "Escape" });
-  probe(true);
+  await probe(true);
   fireEvent.click(button(/^Insert note$/));
-  probe(false);
+  await probe(false);
   fireEvent.click(button(/^Groove/));
-  probe(true);
+  await probe(true);
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
-  probe(false);
+  await probe(false);
   fireEvent.click(button(/^Cancel$/));
-  probe(true);
+  await probe(true);
   fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
-  probe(false);
+  await probe(false);
   root.unmount();
-  probe(true);
+  await probe(true);
   expect(edits()).toHaveLength(1);
 });
 
@@ -610,6 +612,70 @@ function drumsBoard() {
   lane.getBoundingClientRect = () => new DOMRect(0, 0, 96, 20);
   return { grid, key };
 }
+
+async function reserveEditor() {
+  listenMock.mockClear();
+  onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+  await Promise.resolve();
+  const listener = (name: string) => listenMock.mock.calls.find(([event]) => event === name)![1];
+  const reply = "terminal-ready-" + "a".repeat(64);
+  const stamp = { revision: 1, document_start: 3, content_epoch: 1 };
+  let finish!: (end: typeof stamp) => void;
+  let protectedAtAnswer = false;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+    protectedAtAnswer = screen.getByRole("button", { name: "Insert note" }).matches(":disabled");
+    finish = resolve;
+  }));
+  listener("terminal_edit_check")({ payload: { ...stamp, reply } });
+  expect(invokeMock).toHaveBeenCalledWith("terminal_edit_answer", { reply, accept: true });
+  expect(protectedAtAnswer).toBe(true);
+  return {
+    release: (revision: number) => finish({ ...stamp, revision, content_epoch: revision }),
+    publish: () => listener("agent_project_changed")({ payload: {
+      replaces_document: false, snapshot: { ...fixture(2), dsl_source: store.dslSource().replace("128", "131") },
+    } }),
+  };
+}
+
+it("protects the pitch field before answering a terminal request through publication", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  const pitch = screen.getByLabelText("MIDI pitch");
+  pitch.focus();
+  expect(pitch).toHaveValue(64);
+  const { release, publish } = await reserveEditor();
+  expect(pitch).toBeDisabled();
+  expect(button(/^Insert note$/)).toBeDisabled();
+  fireEvent.keyDown(button(/^E4 ·/), { key: "ArrowUp" });
+  expect(edits()).toEqual([]);
+  publish();
+  expect(store.documentRevision()).toBe(2);
+  expect(pitch).not.toBeInTheDocument();
+  expect(document.querySelector(".clip-editor")).toHaveAttribute("aria-busy", "true");
+  release(2);
+  await waitFor(() => expect(document.querySelector(".clip-editor")).not.toHaveAttribute("aria-busy", "true"));
+  fireEvent.click(button(/^Theme$/));
+  enter("MIDI pitch", "65");
+  expect(button(/^Apply$/)).toBeEnabled();
+});
+
+it("prevents fresh pad drags until a cancelled terminal edit releases", async () => {
+  render(() => <ClipEditor />);
+  const { grid, key } = drumsBoard();
+  const down = { button: 0, pointerId: 7, clientX: 10, clientY: 10 };
+  const move = { pointerId: 7, clientX: 110, clientY: 30 };
+  const { release } = await reserveEditor();
+  fireEvent.pointerDown(key, down);
+  fireEvent.pointerMove(window, move);
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  fireEvent.pointerUp(window, move);
+  release(1);
+  await waitFor(() => expect(screen.getByLabelText("Pad")).toBeEnabled());
+  expect(edits()).toEqual([]);
+  fireEvent.keyDown(key, { key: "ArrowDown" });
+  expect(edits()[0].request.change).toMatchObject({ pad: "Hat" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
 
 it("discards unsent note fields only when Save As publishes the new path", async () => {
   render(() => <ClipEditor />);

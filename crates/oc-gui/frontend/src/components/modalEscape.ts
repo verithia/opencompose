@@ -3,9 +3,8 @@
  * modal opened from another modal takes the key and the one below it stays.
  */
 import { onCleanup, onMount } from "solid-js";
-import { registerDialog } from "../stores/dialogs";
-
-export { dialogOpen } from "../stores/dialogs";
+import { trackDialog } from "../stores/dialog";
+export { dialogOpen } from "../stores/dialog";
 
 const stack: (() => void)[] = [];
 
@@ -15,7 +14,7 @@ export function useTopmostEscape(close: () => void, canClose: () => boolean = ()
   };
   onMount(() => {
     stack.push(entry);
-    registerDialog();
+    trackDialog();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (stack[stack.length - 1] !== entry) return;

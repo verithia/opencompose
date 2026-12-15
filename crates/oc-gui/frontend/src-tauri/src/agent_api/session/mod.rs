@@ -17,6 +17,7 @@ use std::{
 
 mod execution;
 mod panel;
+mod permit;
 mod policy;
 mod receipt;
 #[cfg(test)]
@@ -213,6 +214,7 @@ pub(super) struct Host {
     edits: bool,
     store: Store,
     control: Mutex<Control>,
+    desktop: permit::Slot,
     saved_digest: Mutex<Option<String>>,
 }
 
@@ -239,6 +241,7 @@ impl Host {
             edits: true,
             store,
             control: Mutex::default(),
+            desktop: permit::Slot::default(),
             saved_digest: Mutex::default(),
         };
         if let Some(Launch {
@@ -432,7 +435,7 @@ struct Client<'a> {
     state: &'a AppState,
     requests: &'a Requests,
     dispatch: &'a dyn Fn(crate::tool_registry::ToolId, &Value, &str) -> Result<Value>,
-    ready: &'a dyn Fn(u64) -> bool,
+    ready: &'a dyn Fn(permit::Preflight) -> bool,
     notify: &'a dyn Fn(Value) -> bool,
 }
 
@@ -491,7 +494,11 @@ impl Client<'_> {
             return Err(Error::Busy);
         }
         if let Some(job) = &mut control.running {
-            return job.poll(&action);
+            let result = job.poll(&action);
+            if result.is_ok() && matches!(action, Action::Cancel { .. }) {
+                self.host.desktop.cancel_pending();
+            }
+            return result;
         }
         let inner = self.state.lock_inner();
         // A moved file is never a target for a write. Allow only discovery
@@ -668,27 +675,19 @@ pub(crate) fn conversation_changed(app: &AppHandle) {
     }
 }
 
-fn webview_ready(app: &AppHandle, revision: u64) -> bool {
-    use tauri::Listener;
-    let Ok(nonce) = make_token() else {
-        return false;
-    };
-    let event = format!("terminal-ready-{nonce}");
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let listener = app.once(event.clone(), move |reply| {
-        let _ = tx.send(reply.payload() == "true");
-    });
-    let ready = app
-        .emit(
-            "terminal_edit_check",
-            json!({"revision":revision,"reply":event}),
-        )
-        .is_ok()
-        && rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .unwrap_or(false);
-    app.unlisten(listener);
-    ready
+/// Only the document window can reserve the editing surface. An accepted
+/// command waits asynchronously, without taking the document or service lock.
+#[tauri::command]
+pub(crate) async fn terminal_edit_answer(
+    window: tauri::WebviewWindow,
+    reply: String,
+    accept: bool,
+) -> Option<execution::Version> {
+    if window.label() != "main" {
+        return None;
+    }
+    let mut released = window.try_state::<Host>()?.desktop.answer(&reply, accept)?;
+    released.wait().await
 }
 
 pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
@@ -696,6 +695,7 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
         return Error::Unavailable.reply();
     };
     let state = app.state::<AppState>();
+    let permit = permit::Scope::new(&host.desktop, &state);
     let client = Client {
         host: &host,
         state: &state,
@@ -711,10 +711,16 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
             )
             .map_err(|_| Error::ToolFailed)
         },
-        ready: &|revision| host.standalone() || webview_ready(app, revision),
+        ready: &|check| {
+            host.standalone()
+                || permit.ask(check, std::time::Duration::from_secs(3), |check| {
+                    app.emit_to("main", "terminal_edit_check", check).is_ok()
+                })
+        },
         notify: &|payload| host.standalone() || app.emit("agent_project_changed", payload).is_ok(),
     };
     let reply = client.handle(body);
+    drop(permit);
     if !host.standalone() && (reply["attached"] == true || reply["detached"] == true) {
         host.publish_attachment(app);
     }

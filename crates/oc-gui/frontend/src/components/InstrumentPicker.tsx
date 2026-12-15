@@ -5,6 +5,7 @@ import { addInstrument, instrumentSources, type InstrumentSource, type Instrumen
 import type { ClipScope } from "../stores/projectApi";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { presetProgramLabel } from "../stores/presetNames";
 import type { Preset, Score } from "../utils/clipMusic";
 import { useDialogFocus } from "./dialogFocus";
@@ -40,7 +41,7 @@ function locate(placement: number) {
 // to the same request, even if another panel selects a placement meanwhile.
 export function createInstrumentPicker(added: (placement: number) => void) {
   const [target, setTarget] = createSignal<{ id: number; scope: ClipScope }>();
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() || store.loading();
+  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() || store.loading();
   function open(id: number, scope?: ClipScope) {
     if (blocked() || dialogOpen() || store.selectedPlacementId() !== id) return false;
     const item = locate(id);
@@ -131,7 +132,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const index = () => indices().get(selected() ?? "") ?? 0;
 
   async function choose(choice: Choice) {
-    if (!mounted || !current() || pending() || !active()) return;
+    if (terminalEditing() || !mounted || !current() || pending() || !active()) return;
     setPending(true);
     setError("");
     try {

@@ -2,10 +2,10 @@ import { createSignal, onCleanup } from "solid-js";
 
 const [openDialogs, setOpenDialogs] = createSignal(0);
 
-/** Includes nested dialogs and portals, regardless of which element has focus. */
+/** Escape and external edits must respect every open dialog, including nested ones. */
 export const dialogOpen = () => openDialogs() > 0;
 
-export function registerDialog() {
+export function trackDialog() {
   setOpenDialogs(count => count + 1);
-  onCleanup(() => setOpenDialogs(count => count - 1));
+  onCleanup(() => setOpenDialogs(count => Math.max(0, count - 1)));
 }

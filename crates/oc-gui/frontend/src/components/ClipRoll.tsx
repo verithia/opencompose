@@ -5,6 +5,7 @@ import { holdDockDraft, useDockDraft } from "../stores/dockDrafts";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { editClipNote, type ClipNoteChange, type ClipNoteUpdate, type ClipScope } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
 import { timedSounds, type Part, type Preset, type Step } from "../utils/clipMusic";
@@ -115,7 +116,7 @@ export function ClipRoll(props: Props) {
   onCleanup(() => props.onEditing(false));
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => submitting() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
+  const blocked = () => terminalEditing() || submitting() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -134,6 +135,7 @@ export function ClipRoll(props: Props) {
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
   createEffect(on(context, () => { cancel?.(); insert(undefined); }));
+  createEffect(() => { if (terminalEditing()) cancel?.(); });
   onCleanup(() => cancel?.());
   createEffect(() => {
     const note = selected();
@@ -241,7 +243,7 @@ export function ClipRoll(props: Props) {
     return pitch != null ? { pitch } : undefined;
   }
   function navigate(event: KeyboardEvent, index: number) {
-    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (terminalEditing() || event.altKey || event.metaKey || event.ctrlKey) return;
     const notes = roll().notes;
     const note = notes[index];
     const key = event.key;

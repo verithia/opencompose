@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { emit } from "@tauri-apps/api/event";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { store } from "../../stores/project";
-import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { panelStore } from "../../stores/panels";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
@@ -165,35 +164,38 @@ async function mountTerminal() {
   await Promise.resolve();
   const check = listenMock.mock.calls.find(([name]) => name === "terminal_edit_check")![1];
   const reply = "terminal-ready-" + "a".repeat(64);
-  return (accepted: boolean) => {
-    vi.mocked(emit).mockClear();
-    check({ payload: { revision: 10, reply } });
-    expect(emit).toHaveBeenCalledExactlyOnceWith(reply, accepted);
+  return async (accepted: boolean) => {
+    const { document_start, content_epoch, revision } = store.clockTarget();
+    const stamp = { document_start, content_epoch, revision };
+    invokeMock.mockResolvedValueOnce(stamp);
+    check({ payload: { ...stamp, reply } });
+    expect(invokeMock).toHaveBeenLastCalledWith("terminal_edit_answer", { reply, accept: accepted });
+    await waitFor(() => expect(terminalEditing()).toBe(false));
   };
 }
 
 it("refuses terminal edits during a picker search and releases on Escape or unmount", async () => {
   const probe = await mountTerminal();
   const editor = render(() => <ClipEditor />);
-  probe(true);
+  await probe(true);
   fireEvent.click(addButton());
   await waitFor(() => expect(combo()).toHaveFocus());
   find("studio bright");
-  probe(false);
+  await probe(false);
   expect(combo()).toHaveValue("studio bright");
   key("Escape");
-  probe(true);
+  await probe(true);
   fireEvent.click(addButton());
-  probe(false);
+  await probe(false);
   editor.unmount();
-  probe(true);
+  await probe(true);
   expect(requests()).toEqual([]);
 });
 
 it("adopts an already approved terminal edit without dispatching a stale picker choice", async () => {
   const probe = await mountTerminal();
   render(() => <ClipEditor />);
-  probe(true);
+  await probe(true);
   fireEvent.click(addButton());
   find("OpenSynth");
   const input = combo();
