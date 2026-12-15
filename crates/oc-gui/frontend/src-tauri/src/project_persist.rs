@@ -98,12 +98,14 @@ fn admit(permit: Option<&Permit>) -> Result<Option<MutexGuard<'_, bool>>, String
     Ok(Some(live))
 }
 
+use crate::project_ownership::{FileExpectation, FileFingerprint, read_project_file};
+
 /// What one publication did.
 enum Published {
     /// The file already held these bytes; nothing was written.
-    Current,
+    Current(FileFingerprint),
     /// Bytes written to the project file.
-    Bytes(usize),
+    Bytes(usize, FileFingerprint),
 }
 
 /// The document one publication writes, captured under the document lock.
@@ -111,6 +113,7 @@ struct Publication {
     project: Project,
     source: String,
     path: PathBuf,
+    base: Option<FileFingerprint>,
 }
 
 /// What a publication left on disk, for the caller that records the marker.
@@ -118,6 +121,7 @@ struct PublishResult {
     bytes: Option<usize>,
     path: PathBuf,
     sha256: Option<String>,
+    fingerprint: FileFingerprint,
 }
 
 /// Publish the open document to its project file after an agent mutation.
@@ -142,6 +146,7 @@ pub(crate) fn flush_checked(
     let Some(published) = publish_captured(publication, expected, None)? else {
         return Ok(None);
     };
+    inner.project_file = Some(published.fingerprint);
     inner.record_written(&published.path, published.sha256.clone());
     if inner.authored.is_some() {
         inner
@@ -227,6 +232,7 @@ fn flush_worker(
             return other.map(|_| None);
         }
     };
+    inner.project_file = Some(file.fingerprint);
     inner.record_written(&file.path, file.sha256.clone());
     let saved = file
         .sha256
@@ -250,6 +256,7 @@ fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, St
         project: inner.project.clone(),
         source: inner.dsl_source.clone(),
         path,
+        base: inner.project_file.clone(),
     }))
 }
 
@@ -263,28 +270,30 @@ fn publish_captured(
         project,
         source,
         path,
+        base,
     }) = publication
     else {
         return Ok(None);
     };
-    let sha256 = crate::project_data::content_sha256_bytes(source.as_bytes());
     let _publishing = PUBLISH_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     // Captures may have been superseded before acquiring PUBLISH_LOCK.
     drop(admit(permit)?);
-    match publish(&project, &source, &path, expected, permit) {
-        Ok(Published::Current) => Ok(Some(PublishResult {
+    match publish(&project, &source, &path, base.as_ref(), expected, permit) {
+        Ok(Published::Current(fingerprint)) => Ok(Some(PublishResult {
             bytes: None,
             path,
-            sha256,
+            sha256: Some(fingerprint.hex_digest()),
+            fingerprint,
         })),
-        Ok(Published::Bytes(bytes)) => {
+        Ok(Published::Bytes(bytes, fingerprint)) => {
             report_write(&path, bytes);
             Ok(Some(PublishResult {
                 bytes: Some(bytes),
                 path,
-                sha256,
+                sha256: Some(fingerprint.hex_digest()),
+                fingerprint,
             }))
         }
         Err(reason) => {
@@ -425,53 +434,57 @@ fn publish(
     project: &Project,
     source: &str,
     path: &Path,
+    base: Option<&FileFingerprint>,
     expected: Option<&str>,
     permit: Option<&Permit>,
 ) -> Result<Published, String> {
-    // The save path refuses a symlinked project; refuse it before the backup
-    // step so a refused write leaves the directory alone.
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("refusing to write through a project symlink".into());
-    }
-    // Bytes already on disk are the durable record: a second exit event, or an
-    // edit that changed nothing, must not rewrite the file.
-    let previous = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if expected.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
-            let staged =
-                crate::project_resources::stage_score(project, source, Some(path), path, None)
-                    .map_err(|error| format!("could not write the project file: {error}"))?;
+    use oc_audio::bounded_file::{FileAccess, ReadError};
+    let (previous, observed) = match read_project_file(path) {
+        Ok(read) => read,
+        Err(ReadError::Io(FileAccess::Missing, _))
+            if expected.is_none() && crate::project_data::is_gone(path) =>
+        {
+            let staged = crate::project_resources::stage_score_with_expectation(
+                project,
+                source,
+                Some(path),
+                path,
+                None,
+                FileExpectation::Absent,
+            )
+            .map_err(|error| format!("could not write the project file: {error}"))?;
             let _commit = admit(permit)?;
-            staged
+            let fingerprint = staged
                 .file
                 .publish()
                 .map_err(|error| format!("could not write the project file: {error}"))?;
-            return Ok(Published::Bytes(source.len()));
+            return Ok(Published::Bytes(source.len(), fingerprint));
         }
-        Err(error) => return Err(format!("could not read the previous project: {error}")),
+        Err(ReadError::Io(_, message) | ReadError::Invalid(message)) => {
+            return Err(format!("could not read the previous project: {message}"));
+        }
     };
-    if expected.is_some()
-        && crate::project_data::content_sha256_bytes(&previous).as_deref() != expected
+    if base.is_some_and(|base| &observed.fingerprint != base)
+        || expected.is_some_and(|expected| observed.fingerprint.hex_digest() != expected)
     {
         return Err("The project file changed before saving.".into());
     }
     if previous == source.as_bytes() {
-        return Ok(Published::Current);
+        return Ok(Published::Current(observed.fingerprint));
     }
-    let staged = crate::project_resources::stage_score(project, source, Some(path), path, None)
-        .map_err(|error| format!("could not stage the project file: {error}"))?;
-    with_backup(&backup_path(path), &previous, permit, || {
-        // A standalone host owns the original bytes only. Rechecking after
-        // both syncs narrows the race with external editors but cannot exclude them.
-        if expected.is_some()
-            && (!path.symlink_metadata().is_ok_and(|meta| meta.is_file())
-                || crate::project_data::content_sha256(path).as_deref() != expected)
-        {
-            return Err("The project file changed before saving.".into());
-        }
+    let staged = crate::project_resources::stage_score_with_expectation(
+        project,
+        source,
+        Some(path),
+        path,
+        None,
+        FileExpectation::Observed(Arc::new(observed)),
+    )
+    .map_err(|error| format!("could not stage the project file: {error}"))?;
+    let fingerprint = with_backup(&backup_path(path), &previous, permit, || {
         staged.file.publish()
     })?;
-    Ok(Published::Bytes(source.len()))
+    Ok(Published::Bytes(source.len(), fingerprint))
 }
 
 fn backup_temp(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
@@ -552,12 +565,12 @@ fn withdraw_backup(path: &Path, installed: &std::fs::File, bytes: &[u8]) -> Resu
 
 /// Two filenames cannot be committed in one rename. Finish both staged
 /// writes before rotating the backup, and undo that rotation on refusal.
-fn with_backup(
+fn with_backup<T>(
     path: &Path,
     bytes: &[u8],
     permit: Option<&Permit>,
-    publish: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+    publish: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     use std::io::Write;
     let prepare = || -> std::io::Result<_> {
         let mut staged = backup_temp(path)?;
@@ -576,8 +589,9 @@ fn with_backup(
     let mut reason = match staged.persist_noclobber(path) {
         Err(error) => format!("could not keep the previous content: {error}"),
         Ok(installed) => {
-            let Err(mut reason) = publish() else {
-                return Ok(());
+            let mut reason = match publish() {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
             };
             if let Err(error) = withdraw_backup(path, &installed, bytes) {
                 reason.push_str(&format!(". Backup rollback failed: {error}"));
@@ -858,7 +872,7 @@ mod backup_tests {
             let path = root.path().join("song.ocp.bak");
             let moved = root.path().join("moved.bak");
             std::fs::write(&path, b"Previous recovery point").unwrap();
-            let result = super::with_backup(&path, b"Original", None, || {
+            let result = super::with_backup::<()>(&path, b"Original", None, || {
                 assert_eq!(std::fs::read(&path).unwrap(), b"Original");
                 if replace {
                     std::fs::rename(&path, &moved).unwrap();

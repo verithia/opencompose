@@ -185,17 +185,31 @@ impl FileStamp {
     }
 }
 
-struct ObservedFile {
+pub(crate) struct FileEvidence {
     stamp: FileStamp,
-    fingerprint: FileFingerprint,
+    pub(crate) fingerprint: FileFingerprint,
     file: File,
+}
+
+mod publication;
+pub(crate) use publication::{
+    FileExpectation, PreparedTarget, capture_expectation, replace_staged,
+};
+
+pub(crate) fn read_project_file(path: &Path) -> Result<(Vec<u8>, FileEvidence), ReadError> {
+    FileEvidence::open(path, project_source_limit())
+}
+
+pub(crate) fn project_source_limit() -> usize {
+    let limits = oc_dsl::source_map::SourceLimits::default().document;
+    limits.max_encoded_bytes.min(limits.max_decoded_bytes)
 }
 
 /// A target lock plus the fingerprint observed while reading under it.
 pub(crate) struct ProjectLease {
     path: PathBuf,
     lock: Option<ProcessLock>,
-    observed: Option<ObservedFile>,
+    observed: Option<FileEvidence>,
     created: Option<FileFingerprint>,
 }
 
@@ -214,16 +228,7 @@ impl ProjectLease {
     }
 
     pub(crate) fn read(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
-        let input = BoundedRegularFile::try_open_no_follow(&self.path, limit)?;
-        let stamp = FileStamp::read(input.handle())?;
-        let (bytes, file) = input.read_with_handle()?;
-        let fingerprint = FileFingerprint::of_bytes(Some(stamp.identity), &bytes);
-        let observed = ObservedFile {
-            stamp,
-            fingerprint,
-            file,
-        };
-        observed.verify(&self.path)?;
+        let (bytes, observed) = FileEvidence::open(&self.path, limit)?;
         self.observed = Some(observed);
         Ok(bytes)
     }
@@ -258,7 +263,7 @@ impl ProjectLease {
         if FileFingerprint::of_handle(&mut file, fingerprint.length)? != fingerprint {
             return Err(io::Error::other("the new project file has changed"));
         }
-        let observed = ObservedFile {
+        let observed = FileEvidence {
             stamp,
             fingerprint,
             file,
@@ -298,7 +303,7 @@ fn parent_directory(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-pub(super) fn park_file(path: &Path) -> io::Result<tempfile::TempPath> {
+fn park_file(path: &Path) -> io::Result<tempfile::TempPath> {
     let parked = tempfile::Builder::new()
         .prefix(".ocp-park-")
         .tempfile_in(parent_directory(path))?
@@ -309,7 +314,7 @@ pub(super) fn park_file(path: &Path) -> io::Result<tempfile::TempPath> {
 
 /// Restore a parked file only if its public name is free. Retain the
 /// parked file when a different writer owns the name.
-pub(super) fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()> {
+fn restore_parked_file(parked: tempfile::TempPath, path: &Path) -> io::Result<()> {
     if let Err(error) = parked.persist_noclobber(path) {
         let reason = error.error;
         let retained = error.path.keep()?;
@@ -343,7 +348,47 @@ fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()
     Ok(())
 }
 
-impl ObservedFile {
+impl FileEvidence {
+    /// Qualify bytes that the caller wrote and synced through this handle.
+    pub(crate) fn written(file: File, bytes: &[u8]) -> io::Result<Self> {
+        let stamp = FileStamp::read(&file)?;
+        let fingerprint = FileFingerprint::of_bytes(Some(stamp.identity), bytes);
+        if stamp.length != fingerprint.length {
+            return Err(io::Error::other("the staged project file changed length"));
+        }
+        Ok(Self {
+            stamp,
+            fingerprint,
+            file,
+        })
+    }
+
+    pub(crate) fn inspect(mut file: File, limit: u64) -> io::Result<Self> {
+        let stamp = FileStamp::read(&file)?;
+        let fingerprint = FileFingerprint::of_handle(&mut file, limit)?;
+        if FileStamp::read(&file)? != stamp {
+            return Err(io::Error::other("the file changed while it was being read"));
+        }
+        Ok(Self {
+            stamp,
+            fingerprint,
+            file,
+        })
+    }
+
+    fn open(path: &Path, limit: usize) -> Result<(Vec<u8>, Self), ReadError> {
+        let input = BoundedRegularFile::try_open_no_follow(path, limit)?;
+        let stamp = FileStamp::read(input.handle())?;
+        let (bytes, file) = input.read_with_handle()?;
+        let fingerprint = FileFingerprint::of_bytes(Some(stamp.identity), &bytes);
+        let observed = FileEvidence {
+            stamp,
+            fingerprint,
+            file,
+        };
+        observed.verify(path)?;
+        Ok((bytes, observed))
+    }
     /// Recheck both the held inode and the current path. The initial hash
     /// describes bytes read under the same change stamp, so publication only
     /// requires a metadata check.

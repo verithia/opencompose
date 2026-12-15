@@ -1155,16 +1155,12 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
     let limit = Duration::from_secs(15);
     let (ready, staged) = mpsc::channel();
     let (resume, proceed) = mpsc::channel();
-    let (contended, waiting) = mpsc::channel();
     std::thread::scope(|scope| {
         let app = &state;
         let worker = scope.spawn(move || {
             crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
                 ready.send(()).unwrap();
                 proceed.recv_timeout(limit).unwrap();
-                crate::project_persist::BEFORE_WAIT.set(Some(Box::new(move || {
-                    contended.send(()).unwrap();
-                })));
             })));
             crate::project_persist::flush_on_exit_state(app);
         });
@@ -1172,12 +1168,14 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
         edit_source(&mut state.lock_inner(), latest.clone());
         let save =
             commands::snapshot_for_save(Some(blocked.display().to_string()), &state).unwrap();
-        // The commit will fail, but only once Exit is contending for its
-        // permit. A recapture would either skip the write or publish E4.
-        fs::create_dir(&blocked).unwrap();
+        // The authored save to the directory fails during publication. It no
+        // longer holds the exit publication permit while staging media, so
+        // this callback only releases the old exit stage; the failed save must
+        // still leave the newer in-memory edit eligible.
+        let destination = blocked.clone();
         crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+            fs::create_dir(destination).unwrap();
             resume.send(()).unwrap();
-            waiting.recv_timeout(limit).unwrap();
         })));
         assert!(commands::save_captured(save, &state).is_err());
         worker.join().unwrap();

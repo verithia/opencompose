@@ -24,7 +24,10 @@ pub struct Collected {
 /// Publish DSL last, so a failed Save As does not replace a valid saved project.
 #[cfg(test)]
 pub fn save(project: &Project, source: &str, old: Option<&Path>, new: &Path) -> Result<(), String> {
-    stage_score(project, source, old, new, None)?.file.publish()
+    stage_score(project, source, old, new, None)?
+        .file
+        .publish()
+        .map(|_| ())
 }
 
 pub(crate) struct StagedScore {
@@ -33,12 +36,31 @@ pub(crate) struct StagedScore {
 }
 
 /// Copy the assets and sync the score without replacing the destination.
+#[cfg(test)]
+fn test_expectation(path: &Path) -> Result<crate::project_ownership::FileExpectation, String> {
+    crate::project_ownership::capture_expectation(path)
+        .map_err(|error| format!("Cannot inspect the save destination: {error}"))
+}
+
+#[cfg(test)]
 pub(crate) fn stage_score(
     project: &Project,
     source: &str,
     old: Option<&Path>,
     new: &Path,
     library: Option<&Path>,
+) -> Result<StagedScore, String> {
+    let expected = test_expectation(new)?;
+    stage_score_with_expectation(project, source, old, new, library, expected)
+}
+
+pub(crate) fn stage_score_with_expectation(
+    project: &Project,
+    source: &str,
+    old: Option<&Path>,
+    new: &Path,
+    library: Option<&Path>,
+    expected: crate::project_ownership::FileExpectation,
 ) -> Result<StagedScore, String> {
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
@@ -85,18 +107,42 @@ pub(crate) fn stage_score(
     };
     let source = rewritten.as_ref().map_or(source, |(_, text)| text);
     Ok(StagedScore {
-        file: stage_text(collection, &destination, new, source)?,
+        file: stage_text(collection, &destination, new, source, expected)?,
         rewritten,
     })
 }
 
 /// A lowered score omits muted and unplaced clips. Collect their media too.
+#[cfg(test)]
 pub(crate) fn save_clips(
     project: &oc_dsl::authored::Project,
     source: &str,
     old: Option<&Path>,
     new: &Path,
 ) -> Result<(), String> {
+    stage_clips(project, source, old, new)?
+        .publish()
+        .map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn stage_clips(
+    project: &oc_dsl::authored::Project,
+    source: &str,
+    old: Option<&Path>,
+    new: &Path,
+) -> Result<StagedFile, String> {
+    let expected = test_expectation(new)?;
+    stage_clips_with_expectation(project, source, old, new, expected)
+}
+
+pub(crate) fn stage_clips_with_expectation(
+    project: &oc_dsl::authored::Project,
+    source: &str,
+    old: Option<&Path>,
+    new: &Path,
+    expected: crate::project_ownership::FileExpectation,
+) -> Result<StagedFile, String> {
     use oc_dsl::authored::{ClipContent, PresetSource};
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
@@ -131,7 +177,7 @@ pub(crate) fn save_clips(
             collection.declare(&declaration)?;
         }
     }
-    stage_text(collection, &destination, new, source)?.publish()
+    stage_text(collection, &destination, new, source, expected)
 }
 
 // A fork can retain the same open file description until exec. Closing
@@ -156,20 +202,28 @@ impl Drop for ResourceLocks {
 pub(crate) struct StagedFile {
     temporary: PathBuf,
     target: PathBuf,
+    staged: crate::project_ownership::FileEvidence,
+    prepared: crate::project_ownership::PreparedTarget,
     collected: Option<Collected>,
     // StagedFile::drop rolls back new files before the fields are dropped.
     _resource_locks: ResourceLocks,
 }
 
 impl StagedFile {
-    pub(crate) fn publish(mut self) -> Result<(), String> {
-        std::fs::rename(&self.temporary, &self.target).map_err(|e| e.to_string())?;
+    pub(crate) fn publish(mut self) -> Result<crate::project_ownership::FileFingerprint, String> {
+        let fingerprint = crate::project_ownership::replace_staged(
+            &self.temporary,
+            &self.target,
+            &self.prepared,
+            &self.staged,
+        )
+        .map_err(|error| format!("Could not publish the project file: {error}"))?;
         if let Some(collected) = self.collected.take() {
             for warning in collected.warnings {
                 log::warn!("save as: {warning}");
             }
         }
-        Ok(())
+        Ok(fingerprint)
     }
 }
 
@@ -192,9 +246,10 @@ fn stage_text(
     destination: &Path,
     new: &Path,
     source: &str,
+    expected: crate::project_ownership::FileExpectation,
 ) -> Result<StagedFile, String> {
     let account = crate::process_lock::ProcessLock::account_data().map_err(|e| e.to_string())?;
-    stage_text_in(collection, destination, new, source, &account)
+    stage_text_in(collection, destination, new, source, expected, &account)
 }
 
 fn stage_text_in(
@@ -202,8 +257,11 @@ fn stage_text_in(
     destination: &Path,
     new: &Path,
     source: &str,
+    expected: crate::project_ownership::FileExpectation,
     account: &Path,
 ) -> Result<StagedFile, String> {
+    let prepared = crate::project_ownership::PreparedTarget::prepare(new, expected)
+        .map_err(|error| format!("Could not prepare the project file: {error}"))?;
     let parent = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -257,17 +315,25 @@ fn stage_text_in(
             rollback(&collected.created);
             error.to_string()
         })?;
-    let staged = StagedFile {
-        temporary,
-        target: new.to_owned(),
-        collected: Some(collected),
-        _resource_locks: resource_locks,
-    };
     let result = file
         .write_all(source.as_bytes())
-        .and_then(|_| file.sync_all());
-    drop(file);
-    result.map_err(|error| error.to_string())?;
+        .and_then(|_| file.sync_all())
+        .and_then(|_| crate::project_ownership::FileEvidence::written(file, source.as_bytes()));
+    let staged = match result {
+        Ok(evidence) => StagedFile {
+            temporary,
+            target: new.to_owned(),
+            staged: evidence,
+            prepared,
+            collected: Some(collected),
+            _resource_locks: resource_locks,
+        },
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            rollback(&collected.created);
+            return Err(error.to_string());
+        }
+    };
     #[cfg(test)]
     if let Some(after) = AFTER_STAGE.take() {
         after();
@@ -1209,7 +1275,10 @@ mod tests {
             let old = folder.join("old/song.ocp");
             let target = folder.join("new/other.ocp");
             let (destination, media) = prepare_collection(&kit, Some(&old), &target).unwrap();
-            if let Ok(staged) = stage_text_in(media, &destination, &target, KIT_SOURCE, &account) {
+            let expected = crate::project_ownership::capture_expectation(&target).unwrap();
+            if let Ok(staged) =
+                stage_text_in(media, &destination, &target, KIT_SOURCE, expected, &account)
+            {
                 staged.publish().unwrap();
             }
             return;
@@ -1307,7 +1376,6 @@ mod tests {
         let kit = oc_dsl::parse(KIT_SOURCE).unwrap();
         let stage = |path: &Path| stage_score(&kit, KIT_SOURCE, Some(&f.source()), path, None);
         let blocked = f.new_dir().join("occupied.ocp");
-        std::fs::create_dir(&blocked).unwrap();
         let sample = f.new_dir().join("media/kick.wav");
 
         // Like an inherited descriptor, try_clone shares the open file
@@ -1325,7 +1393,9 @@ mod tests {
 
         drop(reserve(&f.target()));
         assert!(!sample.exists());
-        assert!(reserve(&blocked).publish().is_err());
+        let staged = reserve(&blocked);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(staged.publish().is_err());
         assert!(!sample.exists());
         reserve(&f.target()).publish().unwrap();
         assert!(sample.is_file());
@@ -1365,12 +1435,13 @@ mod tests {
         assert!(oc_dsl::media::missing(&kit, &separate.new_dir()).is_empty());
 
         // A failed replacement gives up the reservation and its own assets.
+        let staged = stage(&other).unwrap();
         std::fs::create_dir(&other).unwrap();
-        assert!(stage(&other).unwrap().file.publish().is_err());
+        assert!(staged.file.publish().is_err());
         assert!(!sample.exists());
         stage(&f.target()).unwrap().file.publish().unwrap();
-        // A later failed writer reuses the winner's assets and leaves them intact.
-        assert!(stage(&other).unwrap().file.publish().is_err());
+        // An occupied target is refused before touching the winner's assets.
+        assert!(stage(&other).is_err());
         let winner = oc_dsl::parse(&std::fs::read_to_string(f.target()).unwrap()).unwrap();
         assert!(oc_dsl::media::missing(&winner, &f.new_dir()).is_empty());
         assert_eq!(render(&winner, f.new_dir()), render(&kit, f.old()));

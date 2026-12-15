@@ -606,57 +606,33 @@ fn the_exit_flush_writes_a_dirty_project_once_and_leaves_a_clean_one_alone() {
     assert_eq!(fixture.bytes(), edited.as_bytes());
 }
 
-/// The write half of a flush runs without the document lock.
-///
-/// A FIFO at the project path blocks the read that publication starts with.
-/// Opening its writer end returns only once the publisher is inside that read,
-/// so the peer can take the document lock exactly while the write is in
-/// progress, which proves publication does not hold the lock across its I/O.
-#[cfg(unix)]
+/// A flush stages while another caller can take the document lock.
 #[test]
 fn a_publish_does_not_hold_the_document_lock() {
-    use std::io::Write;
-
-    let dir = TempDir::new("agent-lock-free");
-    std::fs::create_dir_all(dir.path()).unwrap();
-    let state = std::sync::Arc::new(state_with_project(SONG, dir.path()));
-    let fifo = dir.path().join("song.ocp");
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap();
-    assert!(made.success(), "mkfifo failed");
-    let source = {
-        let mut inner = state.lock_inner();
-        inner.file_path = Some(fifo.clone());
+    let fixture = Fixture::new("agent-lock-free");
+    {
+        let mut inner = fixture.state.lock_inner();
+        inner.dsl_source.push_str("\n// flush test\n");
         inner.dirty = true;
-        inner.dsl_source.clone()
-    };
-
-    let writer = {
-        let state = std::sync::Arc::clone(&state);
-        let fifo = fifo.clone();
-        std::thread::spawn(move || {
-            let mut pipe = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-            let lock_free = state.try_lock_inner().is_some();
-            pipe.write_all(source.as_bytes()).unwrap();
-            drop(pipe);
-            lock_free
-        })
-    };
-
-    let published = flush_state(&state);
-    let lock_free = writer.join().unwrap();
-
-    assert!(
-        lock_free,
-        "the document lock must be free while the project file is written"
-    );
-    assert_eq!(
-        published.unwrap(),
-        None,
-        "the file already held the document, so nothing was written"
-    );
+    }
+    let (ready, staged) = std::sync::mpsc::channel();
+    let (resume, proceed) = std::sync::mpsc::channel();
+    let limit = std::time::Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let state = &fixture.state;
+        let worker = scope.spawn(move || {
+            crate::project_resources::AFTER_STAGE.set(Some(Box::new(move || {
+                ready.send(()).unwrap();
+                proceed.recv_timeout(limit).unwrap();
+            })));
+            flush_state(state)
+        });
+        staged.recv_timeout(limit).unwrap();
+        let lock_free = state.try_lock_inner().is_some();
+        resume.send(()).unwrap();
+        assert!(lock_free, "staging held the document lock");
+        assert!(worker.join().unwrap().unwrap().is_some());
+    });
 }
 
 fn check_refused_backup<T>(block: impl Fn(&Fixture) -> T) {

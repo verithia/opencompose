@@ -1386,7 +1386,6 @@ pub struct AppStateInner {
     /// The exact on-disk content the open document came from, or last
     /// published to. `None` for an untitled document and until a fresh
     /// expectation is captured.
-    #[allow(dead_code)] // A5-2 reads the base when publishing a save.
     pub(crate) project_file: Option<crate::project_ownership::FileFingerprint>,
     /// Only overlapping captures need to remember a destination's last written revision.
     save_targets: HashMap<PathBuf, Weak<AtomicU64>>,

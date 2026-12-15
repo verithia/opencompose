@@ -21,10 +21,71 @@ fn saved_state(label: &str) -> (TempDir, crate::state::AppState) {
     (dir, state)
 }
 
-/// A save that changes nothing on disk must not touch the audio graph.
-///
-/// The observable is the audio state, not a mock: a preload would spawn a
-/// render thread and clear the dirty flag, and `mark_dirty` would set it.
+#[test]
+fn a_save_refuses_a_project_file_changed_outside_the_app() {
+    let (_dir, state) = saved_state("save-external-change");
+    let first = save_document(None, &state, None).unwrap();
+    let path = Path::new(&first.path);
+    assert!(
+        state.lock_inner().project_file.is_some(),
+        "a published save records the on-disk base"
+    );
+    std::fs::write(path, "@project \"External writer\"\n  tempo: 90\n").unwrap();
+
+    {
+        let mut inner = state.lock_inner();
+        inner.project.name = Some("Local edit".into());
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+    }
+    let error = save_document(None, &state, None)
+        .err()
+        .expect("the stale save must fail");
+    assert!(
+        error.message().contains("project file"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "@project \"External writer\"\n  tempo: 90\n"
+    );
+}
+
+#[test]
+fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
+    let (_dir, state) = saved_state("save-after-agent");
+    let initial = save_document(None, &state, None).unwrap();
+    let first = state.lock_inner().project_file.clone().unwrap();
+
+    let revision = {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 130.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        inner.bump_revision();
+        inner.revision
+    };
+    crate::project_persist::flush_receipt(&state, &serde_json::json!({"revision": revision}))
+        .unwrap()
+        .unwrap();
+    assert_ne!(state.lock_inner().project_file.as_ref(), Some(&first));
+
+    {
+        let mut inner = state.lock_inner();
+        inner.project.properties.tempo = 140.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dirty = true;
+        inner.bump_revision();
+    }
+    assert!(save_document(None, &state, None).unwrap().published);
+    assert!(
+        std::fs::read_to_string(initial.path)
+            .unwrap()
+            .contains("140")
+    );
+}
+
+/// A save that changes nothing on disk leaves the audio graph running.
 #[test]
 fn a_plain_save_leaves_playback_alone() {
     let (dir, state) = saved_state("save-in-place");
