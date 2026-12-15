@@ -148,6 +148,103 @@ fn edit(source: &str, target: &str, revision: u64) -> Value {
 }
 
 #[test]
+fn near_transport_limit_source_supports_a_small_subtree_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let comment = format!("// {}\n", "\"".repeat(65_500));
+    let mut source = comment.repeat(64);
+    source.push_str(CLIPS);
+    fs::write(dir.path().join("large.ocp"), &source).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "large.ocp");
+    let inspection = rig.call("targets", "project_get", json!({}));
+    let clip = inspection["result"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["kind"] == "clip")
+        .unwrap();
+    let subtree = rig.call(
+        "declaration",
+        "project_extract",
+        json!({"path":clip["path"]}),
+    );
+    let text = subtree["result"]["dsl_text"]
+        .as_str()
+        .unwrap()
+        .replace("C4 q", "F4 q");
+    let args = json!({
+        "path":clip["path"], "expected_revision":rig.revision(),
+        "base":subtree["result"]["base"], "dsl":text,
+    });
+    assert!(args.to_string().len() < 1024);
+    let mut legacy = args.clone();
+    legacy.as_object_mut().unwrap().remove("base");
+    legacy["expected_dsl"] = json!(source);
+    assert_eq!(
+        rig.call("legacy", "project_edit", legacy)["code"],
+        "too_large"
+    );
+    let edited = rig.call("delta", "project_edit", args);
+    assert_eq!(edited["ok"], true, "{edited}");
+    assert!(rig.source().contains("F4 q"));
+}
+
+#[test]
+fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
+    use crate::agent_tools::clips::BEFORE_WALK;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let entered = std::sync::Arc::new(Barrier::new(2));
+    let resume = std::sync::Arc::new(Barrier::new(2));
+    std::thread::scope(|scope| {
+        let rig = &rig;
+        let reading = entered.clone();
+        let continue_read = resume.clone();
+        let read = scope.spawn(move || {
+            BEFORE_WALK.set(Some(Box::new(move || {
+                reading.wait();
+                continue_read.wait();
+            })));
+            rig.call("expanded", "project_get", json!({}))
+        });
+        entered.wait();
+        let next = CLIPS.replace("C4 q", "F4 q");
+        let reply = rig.dispatch(
+            ToolId::ProjectEdit,
+            &edit(CLIPS, &next, rig.revision())["args"],
+            "test",
+        );
+        let revision = rig.revision();
+        resume.wait();
+        assert_eq!(reply.unwrap()["ok"], true);
+        assert_eq!(read.join().unwrap()["tool_code"], "clip.stale");
+        assert_eq!(rig.revision(), revision);
+    });
+}
+
+#[test]
+fn sixteen_placement_moves_skip_target_walks_and_publish_once() {
+    use crate::agent_tools::clips::WALKS;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let revision = rig.revision();
+    let calls = (2..=17)
+        .map(|bar| placement_move(&rig, &format!("{bar}:1")))
+        .collect::<Vec<_>>();
+    WALKS.set(0);
+    let reply = rig.send(json!({"action":"invoke","id":"sixteen","calls":calls}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(WALKS.get(), 0);
+    assert_eq!(reply["revision"], revision + 1);
+    assert_eq!(rig.events.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.state().lock_inner().undo.undo_entries().len(), 1);
+    assert_eq!(
+        rig.call("targets", "project_get", json!({}))["result"]["targets"].is_array(),
+        true
+    );
+    assert_eq!(WALKS.get(), 1);
+}
+
+#[test]
 fn progress_storage_does_not_block_status_and_cannot_outlive_an_attachment() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);

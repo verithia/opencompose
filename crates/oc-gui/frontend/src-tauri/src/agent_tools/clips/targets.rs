@@ -14,7 +14,20 @@ pub(super) struct Hit {
     pub affected_placements: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BEFORE_WALK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn targets(project: &Project) -> Vec<Hit> {
+    #[cfg(test)]
+    {
+        WALKS.set(WALKS.get() + 1);
+        if let Some(signal) = BEFORE_WALK.take() {
+            signal();
+        }
+    }
     let mut uses = BTreeMap::new();
     for placement in project.tracks.iter().flat_map(|t| &t.placements) {
         let id = match &placement.content {

@@ -21,8 +21,11 @@ use serde_json::{Value, json};
 
 mod splice;
 mod targets;
+
 pub(crate) use splice::{isolate, labels};
 pub(crate) use targets::replacement;
+#[cfg(test)]
+pub(crate) use targets::{BEFORE_WALK, WALKS};
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -287,11 +290,6 @@ pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Valu
     if clips {
         tools.retain(|tool| tool["name"].as_str().is_some_and(offers));
     }
-    for tool in &mut tools {
-        if tool["name"] == ToolId::ProjectEdit.name() {
-            scope_schema(ToolId::ProjectEdit, clips, &mut tool["inputSchema"]);
-        }
-    }
     tools
 }
 
@@ -406,8 +404,6 @@ fn execute(
         Issue::refusal("clip.arguments", error.to_string())
     };
     let denied = |message: String| Issue::refusal("clip.refused", message);
-    let doc = inner.authored.as_ref().unwrap();
-    let project = &doc.project;
     if id.metadata().mutation {
         if expected.is_none() {
             return Err(Issue::refusal(
@@ -433,31 +429,6 @@ fn execute(
         }
     }
     match id {
-        ToolId::ProjectSearch => {
-            let args = SearchArgs::decode(args).map_err(invalid)?;
-            if args.query.is_empty()
-                || args.query.chars().count() > oc_dsl::search::MAX_QUERY_CHARS
-                || args.kinds.is_some()
-            {
-                return Err(Issue::refusal(
-                    "clip.search",
-                    "Use a short query without score kind filters.",
-                ));
-            }
-            let key = args.query.to_lowercase();
-            let hits: Vec<_> = targets::targets(project)
-                .into_iter()
-                .filter(|hit| hit.name.to_lowercase().contains(&key) || hit.path.contains(&key))
-                .take(
-                    args.limit
-                        .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
-                        .clamp(1, oc_dsl::search::MAX_LIMIT),
-                )
-                .collect();
-            return Ok(
-                json!({"content_epoch":inner.content_epoch,"revision":inner.revision,"results":hits,"count":hits.len()}),
-            );
-        }
         ToolId::Undo | ToolId::Redo => {
             if id == ToolId::Undo {
                 inner.undo_step()
@@ -487,10 +458,42 @@ fn execute(
         ToolId::ProjectContext => {
             Some(input.extract(&query::ContextArgs::decode(args).map_err(invalid)?.path)?)
         }
+        ToolId::ProjectSearch => {
+            let args = SearchArgs::decode(args).map_err(invalid)?;
+            if args.query.is_empty()
+                || args.query.chars().count() > oc_dsl::search::MAX_QUERY_CHARS
+                || args.kinds.is_some()
+            {
+                return Err(Issue::refusal(
+                    "clip.search",
+                    "Use a short query without score kind filters.",
+                ));
+            }
+            let key = args.query.to_lowercase();
+            let hits: Vec<_> = targets::targets(&input.document.project)
+                .into_iter()
+                .filter(|hit| hit.name.to_lowercase().contains(&key) || hit.path.contains(&key))
+                .take(
+                    args.limit
+                        .map_or(oc_dsl::search::DEFAULT_LIMIT, |n| n as usize)
+                        .clamp(1, oc_dsl::search::MAX_LIMIT),
+                )
+                .collect();
+            Some(
+                json!({"content_epoch":input.epoch,"revision":input.revision,"results":hits,"count":hits.len()}),
+            )
+        }
         _ => None,
     };
     if let Some(result) = inspected {
-        input.current(&state.lock_inner())?;
+        let current = state.lock_inner();
+        input.current(&current)?;
+        if id == ToolId::ProjectGet && input.dirty != current.dirty {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "The save status changed. Read the current document and retry.",
+            ));
+        }
         return Ok(result);
     }
 
@@ -544,6 +547,7 @@ fn execute(
     let warnings = next.warnings.clone();
     input.commit(&mut inner, next, caller)?;
     let mut receipt = MutationReceipt::of(&inner);
+    receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
     receipt.publish = changed && inner.transaction.is_none();
     receipt.warnings = warnings;
     receipt.placement_id = args["placement_id"]
@@ -564,6 +568,8 @@ struct MutationReceipt<'a> {
     warnings: Vec<Issue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
 }
 
 impl<'a> MutationReceipt<'a> {
@@ -579,6 +585,7 @@ impl<'a> MutationReceipt<'a> {
             publish: inner.transaction.is_none(),
             warnings: Vec::new(),
             placement_id: None,
+            path: None,
         }
     }
 }
