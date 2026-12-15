@@ -2,13 +2,12 @@
  * Escape belongs to the topmost dialog. Close callbacks sit on a stack, so a
  * modal opened from another modal takes the key and the one below it stays.
  */
-import { createSignal, onCleanup, onMount } from "solid-js";
+import { onCleanup, onMount } from "solid-js";
+import { registerDialog } from "../stores/dialogs";
+
+export { dialogOpen } from "../stores/dialogs";
 
 const stack: (() => void)[] = [];
-const [openDialogs, setOpenDialogs] = createSignal(0);
-
-/** True while a dialog owns Escape, so hover cards can stack above its overlay. */
-export const dialogOpen = () => openDialogs() > 0;
 
 export function useTopmostEscape(close: () => void, canClose: () => boolean = () => true) {
   const entry = () => {
@@ -16,7 +15,7 @@ export function useTopmostEscape(close: () => void, canClose: () => boolean = ()
   };
   onMount(() => {
     stack.push(entry);
-    setOpenDialogs((count) => count + 1);
+    registerDialog();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (stack[stack.length - 1] !== entry) return;
@@ -29,7 +28,6 @@ export function useTopmostEscape(close: () => void, canClose: () => boolean = ()
       document.removeEventListener("keydown", onKeyDown, true);
       const index = stack.indexOf(entry);
       if (index >= 0) stack.splice(index, 1);
-      setOpenDialogs((count) => Math.max(0, count - 1));
     });
   });
   return () => stack[stack.length - 1] === entry;
