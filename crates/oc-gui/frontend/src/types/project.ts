@@ -853,6 +853,7 @@ export type ParameterTargetStamp = string & { readonly __parameterTargetStamp: u
 export interface ProjectSnapshot {
   /** Revision at installation, stable through edits and saves. */
   document_start?: number;
+  workspace_epoch?: number;
   /** Successful saves and moves advance this even when the content is unchanged. */
   save_epoch?: number;
   authored?: {

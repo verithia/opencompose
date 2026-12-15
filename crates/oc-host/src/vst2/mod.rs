@@ -2713,23 +2713,17 @@ pub fn resolve_executable(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     };
-    let expected = path.file_stem().and_then(|stem| stem.to_str());
-    let mut candidates: Vec<PathBuf> = entries
+    if let Some(expected) = path.file_stem().and_then(|stem| stem.to_str()) {
+        let candidate = macos.join(expected);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|entry| entry.is_file())
-        .collect();
-    candidates.sort();
-    if let Some(expected) = expected
-        && let Some(matching) = candidates.iter().find(|candidate| {
-            candidate.file_name().and_then(|name| name.to_str()) == Some(expected)
-        })
-    {
-        return Ok(matching.clone());
-    }
-    candidates
-        .into_iter()
-        .next()
+        .min()
         .ok_or_else(|| format!("VST2 bundle contains no binary: {}", path.display()))
 }
 

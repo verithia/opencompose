@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 mod splice;
 mod targets;
-pub(crate) use splice::{isolate, labels};
+pub(crate) use splice::{append_placement, isolate, labels};
 pub(crate) use targets::replacement;
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]

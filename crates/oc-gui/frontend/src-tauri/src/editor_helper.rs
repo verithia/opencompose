@@ -125,6 +125,7 @@ fn helper_command(
 /// the ready file appears is monitored in the background.
 pub fn spawn(
     plugin: &Path,
+    class: &str,
     preset_name: &str,
     state: Option<&[u8]>,
 ) -> Result<(EditorHelper, (u32, u32)), String> {
@@ -167,6 +168,8 @@ pub fn spawn(
         edit_socket.as_deref(),
     )?;
     command
+        .arg("--class")
+        .arg(class)
         // The helper is isolated by design: the in-process gate stays in place,
         // while the child is allowed to attempt the attach.
         .env("OCP_VST3_EDITOR_FORCE", "1")

@@ -21,6 +21,40 @@ pub(super) fn prepare<'a>(
     params: &'a [(String, ParamValue)],
     resource_root: Option<&Path>,
 ) -> Result<Prepared<'a>, String> {
+    prepare_with_context(
+        format,
+        plugin,
+        place,
+        params,
+        resource_root,
+        PluginStateContext::new(format, Some(plugin), place),
+    )
+}
+
+pub(super) fn prepare_for_plugin<'a>(
+    info: &oc_host::PluginInfo,
+    place: &str,
+    params: &'a [(String, ParamValue)],
+    resource_root: Option<&Path>,
+) -> Result<Prepared<'a>, String> {
+    prepare_with_context(
+        info.format,
+        &info.id,
+        place,
+        params,
+        resource_root,
+        PluginStateContext::for_plugin(info, place),
+    )
+}
+
+fn prepare_with_context<'a>(
+    format: PluginFormat,
+    plugin: &str,
+    place: &str,
+    params: &'a [(String, ParamValue)],
+    resource_root: Option<&Path>,
+    context: PluginStateContext<'_>,
+) -> Result<Prepared<'a>, String> {
     let mut winners = HashMap::new();
     let mut controls = HashMap::new();
     for (name, value) in params {
@@ -53,7 +87,6 @@ pub(super) fn prepare<'a>(
                     ));
                 }
             };
-            let context = PluginStateContext::new(format, Some(plugin), place);
             state = materialize_plugin_state_input(Some(input), &context, resource_root)
                 .map_err(|error| format!("effect '{plugin}' {place}: {error}"))?;
         }

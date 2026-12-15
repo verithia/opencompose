@@ -3396,10 +3396,15 @@ fn dispatch_tool(
                 }
                 return open_clip(app, id, args, request.path, true);
             }
+            let expected = crate::tool_registry::arguments::RevisionGuard::decode(id, args)
+                .map_err(|error| error.to_string())?
+                .expected();
+            let base = commands::DocumentBase::admit_open(&state(app), None, expected)?;
             to_value(
                 block_on(commands::new_project_at(
                     request.path,
                     request.template,
+                    Some(base),
                     app.clone(),
                 ))
                 .map_err(ToolError::from)?,

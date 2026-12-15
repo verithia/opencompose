@@ -354,6 +354,7 @@ struct LaneLoadRequest {
     generation: u64,
     lane: usize,
     project: Arc<Project>,
+    preset_definitions: Arc<Vec<oc_dsl::ast::PresetDef>>,
     tracks: Arc<Vec<oc_dsl::ast::Track>>,
     events: Vec<MidiMessage>,
     has_musical: bool,
@@ -378,6 +379,7 @@ impl LaneLoadRequest {
         let events = self.events.iter().collect::<Vec<_>>();
         lane_build::build_lane(lane_build::LaneInput {
             project: &self.project,
+            preset_definitions: &self.preset_definitions,
             track,
             preset,
             soundfont_path: &self.soundfont_path,
@@ -1784,6 +1786,7 @@ impl RenderState {
         let phase = std::time::Instant::now();
         let worker_options = crate::gui_settings::load().worker_options();
         self.worker_options = worker_options;
+        let preset_definitions = &project.presets;
         let resolved = oc_dsl::preset::resolve(project)?;
         let project = &resolved;
         // A pattern's preset overrides its host track's preset for its clips.
@@ -2007,6 +2010,7 @@ impl RenderState {
             let mut deferred = deferred_lanes::DeferredLanes::new(
                 self.lane_generation,
                 Arc::clone(&lane_project),
+                Arc::new(preset_definitions.clone()),
                 Arc::clone(&lane_tracks),
                 spans,
             );
@@ -2104,6 +2108,7 @@ impl RenderState {
                         .collect::<Vec<_>>();
                     let lane = lane_build::build_lane(lane_build::LaneInput {
                         project,
+                        preset_definitions,
                         track,
                         preset,
                         soundfont_path: &self.soundfont_path,
@@ -2389,6 +2394,7 @@ impl RenderState {
             return Ok(MixerOutcome::Reloaded);
         }
         self.soundfont_path = soundfont_path;
+        let authored = project;
         let resolved = oc_dsl::preset::resolve(project)?;
         let project = &resolved;
         let audible = oc_engine::graph::audible_tracks(project);
@@ -2421,7 +2427,7 @@ impl RenderState {
             .any(|&index| project.tracks[index].performance.is_some())
         {
             let end = self.play_end_frame;
-            self.load_project(project, self.soundfont_path.clone())?;
+            self.load_project(authored, self.soundfont_path.clone())?;
             self.play_end_frame = end;
             return Ok(MixerOutcome::Reloaded);
         }
@@ -2463,7 +2469,7 @@ impl RenderState {
             oc_engine::graph::ChainPatch::Patched { chains } => chains as u64,
             oc_engine::graph::ChainPatch::Structural => {
                 let end = self.play_end_frame;
-                self.load_project(&resolved, soundfont_path)?;
+                self.load_project(project, soundfont_path)?;
                 self.play_end_frame = end;
                 return Ok(ChainOutcome::Reloaded);
             }
@@ -3569,6 +3575,9 @@ fn build_lanes(
     root: Option<&std::path::Path>,
     worker_options: oc_engine::render_parallel::RenderWorkerOptions,
 ) -> Result<Vec<BuiltLane>, String> {
+    let preset_definitions = &project.presets;
+    let resolved = oc_dsl::preset::resolve(project)?;
+    let project = &resolved;
     let settings = InterpretSettings {
         sample_rate,
         ..Default::default()
@@ -3594,6 +3603,7 @@ fn build_lanes(
         let messages = events.iter().map(|event| &event.event).collect::<Vec<_>>();
         let built = lane_build::build_lane(lane_build::LaneInput {
             project,
+            preset_definitions,
             track: &lane,
             preset,
             soundfont_path,
@@ -4332,22 +4342,19 @@ fn render_loop(
                                 .first_block
                                 .begin_at(requested_ns, StartPath::LaneUnmute);
                             state.publish_ends(&playback);
-                            if let Some(project) = state.project.clone() {
-                                let _ = build_tx.send(SourceWork::Tracks(Box::new(
-                                    SourceBuildRequest {
-                                        epoch: state.source_epoch,
-                                        worker_options: state.worker_options,
-                                        project,
-                                        tracks,
-                                        soundfont_path: state.soundfont_path.clone(),
-                                        sample_rate,
-                                        instrument_instantiations: Arc::clone(
-                                            &state.instrument_instantiations,
-                                        ),
-                                        root: state.root.clone(),
-                                    },
-                                )));
-                            }
+                            let _ =
+                                build_tx.send(SourceWork::Tracks(Box::new(SourceBuildRequest {
+                                    epoch: state.source_epoch,
+                                    worker_options: state.worker_options,
+                                    project: *project,
+                                    tracks,
+                                    soundfont_path: state.soundfont_path.clone(),
+                                    sample_rate,
+                                    instrument_instantiations: Arc::clone(
+                                        &state.instrument_instantiations,
+                                    ),
+                                    root: state.root.clone(),
+                                })));
                         }
                         Err(error) => {
                             log::error!("[render_thread] Mixer change failed: {error}");

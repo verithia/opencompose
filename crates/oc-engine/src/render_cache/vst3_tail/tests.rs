@@ -294,3 +294,39 @@ fn shared_group_compares_native_initialization_but_retains_all_external_claims()
     changed.plan.component_state = Some(vec![1, 2, 3]);
     assert!(first.merge_shared(changed).is_err());
 }
+
+#[test]
+fn streaming_consumes_the_offline_request_order_and_state_aliases() {
+    let mut original = project();
+    original.presets[0]
+        .params
+        .push(("state_file".into(), ParamValue::String("losing.bin".into())));
+    original.presets[1]
+        .params
+        .push(("vst3_state_hex".into(), ParamValue::String("0102".into())));
+    let resolved = oc_dsl::preset::resolve(&original).unwrap();
+    let preset = &resolved.presets[1];
+    let track = &resolved.tracks[0];
+    let offline = instrument_request(
+        &mut Default::default(),
+        &original.presets,
+        preset,
+        track,
+        48_000,
+        None,
+    )
+    .unwrap()
+    .plan;
+    let streaming = streaming_request(&original.presets, preset, Some(track), 48_000, None)
+        .unwrap()
+        .plan;
+    assert_eq!(offline.component_state, streaming.component_state);
+    assert_eq!(offline.component_state, Some(vec![1, 2]));
+    let rows = |plan: Vst3OwnedAuthoredPlan| {
+        plan.parameters
+            .into_iter()
+            .map(|row| (row.name, row.native_value, row.domain, row.external_claim))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(offline), rows(streaming));
+}

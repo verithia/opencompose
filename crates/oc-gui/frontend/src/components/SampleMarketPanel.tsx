@@ -108,6 +108,7 @@ export function SampleMarketPanel() {
   const [licencePrompt, setLicencePrompt] = createSignal<{
     item: SampleMarketItem;
     message: string;
+    current: () => boolean;
   } | null>(null);
   // Files from this computer's sound folders, listed before the markets.
   const [localItems, setLocalItems] = createSignal<LocalSample[]>([]);
@@ -116,6 +117,8 @@ export function SampleMarketPanel() {
   const [localFolders, setLocalFolders] = createSignal<number | null>(null);
   const [localError, setLocalError] = createSignal<string | null>(null);
   let localToken = 0;
+  let mounted = true;
+  onCleanup(() => { mounted = false; });
   const previewOwner = createUniqueId();
   /** Stops the preview this panel started last, if it is still playing. */
   let stopPreview: (() => void) | undefined;
@@ -328,9 +331,9 @@ export function SampleMarketPanel() {
     setAdding(localKey(item));
     setStatus(null);
     try {
-      const result = await api.localSampleAdd(item.path, store.selectedTrack()?.name ?? null);
-      store.applySampleSnapshot(result.snapshot);
-      setStatus(i18n.t("sample.added", { track: result.track }));
+      const track = store.sampleAddTrack();
+      const result = await store.addSample(base => api.localSampleAdd(item.path, track, base), () => mounted);
+      if (result) setStatus(i18n.t("sample.added", { track: result.track }));
     } catch (error) {
       setStatus(commandErrorText(error));
     } finally {
@@ -341,22 +344,23 @@ export function SampleMarketPanel() {
   async function addItem(item: SampleMarketItem, acceptLicence = false) {
     setAdding(item.id);
     setStatus(null);
+    const current = store.captureDocumentAuthority();
     try {
-      const result = await api.sampleMarketAdd(
-        item.provider,
-        item.id,
-        store.selectedTrack()?.name ?? null,
-        acceptLicence,
+      const track = store.sampleAddTrack();
+      const result = await store.addSample(
+        base => api.sampleMarketAdd(item.provider, item.id, track, acceptLicence, base),
+        () => mounted,
       );
-      store.applySampleSnapshot(result.snapshot);
-      setLicencePrompt(null);
-      setStatus(i18n.t("sample.added", { track: result.track }));
+      if (result) {
+        setLicencePrompt(null);
+        setStatus(i18n.t("sample.added", { track: result.track }));
+      }
     } catch (error) {
       const refusal = api.sampleMarketError(error);
       // The backend states the licence; the user decides, and the file keeps
       // its licence and credit either way.
-      if (refusal.code === "licence_notice") {
-        setLicencePrompt({ item, message: refusal.message });
+      if (refusal.code === "licence_notice" && current() && mounted) {
+        setLicencePrompt({ item, message: refusal.message, current });
       } else {
         setStatus(commandErrorText(error));
       }
@@ -742,7 +746,7 @@ export function SampleMarketPanel() {
         </Show>
       </div>
 
-      <Show when={licencePrompt()}>
+      <Show when={licencePrompt()?.current() && licencePrompt()}>
         {(prompt) => (
           <div class="sample-market-licence-prompt" role="alertdialog">
             <p class="sample-market-licence-text">
@@ -756,7 +760,7 @@ export function SampleMarketPanel() {
               <button
                 type="button"
                 class="toolbar-btn text-btn"
-                onClick={() => void addItem(prompt().item, true)}
+                onClick={() => { if (prompt().current()) void addItem(prompt().item, true); }}
               >
                 {i18n.t("sample.licenseAccept")}
               </button>

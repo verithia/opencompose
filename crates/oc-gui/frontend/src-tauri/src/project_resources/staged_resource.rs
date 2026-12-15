@@ -1,15 +1,71 @@
 //! Withdraw only the staged media still owned by this save.
-use crate::project_ownership::{FileEvidence, FileFingerprint, identity_of, withdraw_if};
+use crate::project_ownership::{
+    FileEvidence, FileFingerprint, FileStamp, identity_of, withdraw_if, withdraw_owned_file,
+};
 use oc_audio::bounded_file::open_regular_no_follow;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub(super) struct Created {
+pub(crate) struct Created {
     target: PathBuf,
     pin: Pin,
-    fingerprint: FileFingerprint,
+    evidence: ResourceEvidence,
+}
+
+/// Content evidence for a regular file in the project resource tree.
+#[derive(Debug)]
+pub(crate) struct ResourceEvidence {
+    path: PathBuf,
+    stamp: FileStamp,
+    pub(crate) fingerprint: FileFingerprint,
+}
+
+impl ResourceEvidence {
+    pub(crate) fn capture(path: PathBuf, limit: u64) -> io::Result<Self> {
+        if !path.parent().is_some_and(safe_directory) {
+            return Err(io::Error::other(
+                "The resource directory is unavailable or redirected",
+            ));
+        }
+        let mut file = open_regular_no_follow(&path)?;
+        let stamp = FileStamp::read(&file)?;
+        let fingerprint = FileFingerprint::of_handle(&mut file, limit)?;
+        let evidence = Self {
+            path,
+            stamp,
+            fingerprint,
+        };
+        if FileStamp::read(&file)? != evidence.stamp {
+            return Err(io::Error::other("The resource changed while it was read"));
+        }
+        evidence.verify()?;
+        Ok(evidence)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        self.open_verified().map(drop)
+    }
+
+    /// Read from the qualified handle, even if the filename changes later.
+    pub(crate) fn open_verified(&self) -> io::Result<File> {
+        if !self.path.parent().is_some_and(safe_directory) {
+            return Err(io::Error::other("The resource directory changed"));
+        }
+        let file = open_regular_no_follow(&self.path)?;
+        if FileStamp::read(&file)? != self.stamp {
+            return Err(io::Error::other(format!(
+                "Project resource changed before publication: {}",
+                self.path.display(),
+            )));
+        }
+        Ok(file)
+    }
 }
 
 #[derive(Debug)]
@@ -169,7 +225,7 @@ pub(super) fn stage_document(
 }
 
 impl Created {
-    pub(super) fn install(target: PathBuf, bytes: &[u8], prefer_link: bool) -> io::Result<Self> {
+    pub(crate) fn install(target: PathBuf, bytes: &[u8], prefer_link: bool) -> io::Result<Self> {
         Self::install_checked(target, bytes, prefer_link, try_installed_file)
     }
 
@@ -192,16 +248,44 @@ impl Created {
         };
         let fingerprint = FileFingerprint::of_bytes(Some(identity), bytes);
         let pin = Pin::install(file, &target, prefer_link)?;
-        Ok(Self {
-            target,
-            pin,
-            fingerprint,
-        })
+        let evidence =
+            ResourceEvidence::capture(target.clone(), fingerprint.length).and_then(|evidence| {
+                if evidence.fingerprint != fingerprint {
+                    return Err(io::Error::other("The resource changed before installation"));
+                }
+                Ok(evidence)
+            });
+        match evidence {
+            Ok(evidence) => Ok(Self {
+                target,
+                pin,
+                evidence,
+            }),
+            Err(error) => {
+                if target.parent().is_some_and(safe_directory)
+                    && let Err(cleanup) = withdraw_owned_file(&target, &fingerprint)
+                {
+                    log::warn!("Could not withdraw staged media: {cleanup}");
+                }
+                #[cfg(unix)]
+                if let Pin::Link { path, .. } = &pin
+                    && path.parent().is_some_and(safe_directory)
+                    && let Err(cleanup) = withdraw_owned_file(path, &fingerprint)
+                {
+                    log::warn!("Could not withdraw the staged media link: {cleanup}");
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        self.evidence.verify()
     }
 
     fn unchanged(&self, mut file: File) -> bool {
-        FileFingerprint::of_handle(&mut file, self.fingerprint.length)
-            .is_ok_and(|actual| actual == self.fingerprint)
+        FileFingerprint::of_handle(&mut file, self.evidence.fingerprint.length)
+            .is_ok_and(|actual| actual == self.evidence.fingerprint)
     }
 
     fn withdraw(&self, path: &Path, helper: bool) {
@@ -232,7 +316,7 @@ impl Created {
         });
     }
 
-    pub(super) fn rollback(&self) {
+    pub(crate) fn rollback(&self) {
         self.withdraw(&self.target, false);
     }
 }
@@ -246,7 +330,7 @@ impl Drop for Created {
     }
 }
 
-fn safe_directory(directory: &Path) -> bool {
+pub(crate) fn safe_directory(directory: &Path) -> bool {
     let mut cursor = PathBuf::new();
     for part in directory.components() {
         cursor.push(part);

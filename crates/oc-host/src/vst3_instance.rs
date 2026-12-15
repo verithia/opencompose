@@ -1507,6 +1507,8 @@ struct Vst3LoadContext {
     failure: Arc<Vst3Failure>,
 }
 
+pub use preset_file::class_id_bytes as vst3_class_id_bytes;
+
 struct Vst3LoadTarget<'a> {
     bundle: &'a Path,
     class: Vst3ClassSelector<'a>,
@@ -1520,7 +1522,10 @@ enum Vst3ClassSelector<'a> {
 
 impl<'a> From<Option<&'a str>> for Vst3ClassSelector<'a> {
     fn from(name: Option<&'a str>) -> Self {
-        name.map_or(Self::First, Self::Name)
+        name.map_or(Self::First, |selector| {
+            crate::parse_vst3_class_selector(selector)
+                .map_or(Self::Name(selector), |class| Self::Uid(class.cid))
+        })
     }
 }
 
@@ -2789,7 +2794,7 @@ impl Vst3Instance {
         Self::load_selected(
             Vst3LoadTarget {
                 bundle,
-                class: Vst3ClassSelector::Name(name),
+                class: Some(name).into(),
             },
             sample_rate,
             max_frames,
@@ -2841,6 +2846,25 @@ impl Vst3Instance {
         sample_rate: u32,
         max_frames: u32,
     ) -> Result<Self, String> {
+        Self::load_selected_on_main_thread(vst3_path, None, sample_rate, max_frames)
+    }
+
+    /// Instantiate the resolved class on the editor owner's executor.
+    pub fn load_class_on_main_thread(
+        bundle: &Path,
+        class: &str,
+        sample_rate: u32,
+        max_frames: u32,
+    ) -> Result<Self, String> {
+        Self::load_selected_on_main_thread(bundle, Some(class), sample_rate, max_frames)
+    }
+
+    fn load_selected_on_main_thread(
+        vst3_path: &Path,
+        class: Option<&str>,
+        sample_rate: u32,
+        max_frames: u32,
+    ) -> Result<Self, String> {
         let _timer = oc_diag::perf_counter("plugin.vst3.load.ms").map(oc_diag::Timer::start);
         oc_diag::diag_info!(
             "plugin: vst3 load path={} sample_rate={} max_frames={}",
@@ -2854,7 +2878,10 @@ impl Vst3Instance {
                 "VST3 plugin instantiation must run on the AppKit main thread"
             );
             Self::load_with_context(
-                vst3_path.into(),
+                Vst3LoadTarget {
+                    bundle: vst3_path,
+                    class: class.into(),
+                },
                 sample_rate,
                 max_frames,
                 ptr::null_mut(),

@@ -16,7 +16,7 @@ import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
-import { captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite } from "./documentAdmission";
+import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -500,6 +500,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
       dslDraft()?.source === snap.dsl_source) setDslDraft(null);
+  if (snap.workspace_epoch !== undefined) admitWorkspaceView(snap.workspace_epoch);
   setFilePath(snap.file_path);
   setDirty(snap.dirty);
   setError(null);
@@ -610,6 +611,7 @@ async function updateWindowTitle(name: string | null, path: string | null, isDir
 export type UnsavedAnswer = "save" | "discard" | "cancel";
 
 export interface DocumentDecision {
+  clean: boolean;
   current(): boolean;
   refreshAfterWrite(): void;
   coversDrafts(): boolean;
@@ -624,16 +626,18 @@ const unsavedBusy = () => !!unsavedPrompt() && savingPrompt() === unsavedPrompt(
 // The first save can rebind editor targets to collected resources or a new path.
 const canSaveAlongsideDrafts = () => filePath() !== null || !hasDocumentDraft();
 const documentDecisionActive = () => decision() !== null;
+const cleanAuthorityActive = () => decision()?.clean === true;
 const documentDecisionPending = () => documentDecisionActive() || loadingDocument() || documentWritePending();
 
 function captureDecisionBase() {
   const target = clockTarget();
   const path = filePath();
+  const workspace = workspaceEpoch();
   return () => {
     const live = clockTarget();
     return target.generation === live.generation && target.document_start === live.document_start
       && target.revision === live.revision && target.content_epoch === live.content_epoch
-      && target.save_epoch === live.save_epoch && path === filePath();
+      && target.save_epoch === live.save_epoch && path === filePath() && workspace === workspaceEpoch();
   };
 }
 
@@ -642,7 +646,7 @@ function holdProjectWrite(scope?: "clip") {
   return holdDocumentWrite(() => generation === documentIdentity().generation, scope);
 }
 
-function beginDocumentDecision({ reportBusy = false } = {}): DocumentDecision | null {
+function beginDocumentDecision({ reportBusy = false, clean = false } = {}): DocumentDecision | null {
   if (documentDecisionPending()) {
     if (reportBusy && documentWritePending()) setError(i18n.t("project.waitForEdit"));
     return null;
@@ -651,6 +655,7 @@ function beginDocumentDecision({ reportBusy = false } = {}): DocumentDecision | 
   let matchesBase = captureDecisionBase();
   const matchesFields = captureDocumentDrafts();
   const owner: DocumentDecision = {
+    clean,
     current: () => decision() === owner && matchesBase(),
     refreshAfterWrite: () => {
       if (decision() === owner && documentIdentity().generation === generation) matchesBase = captureDecisionBase();
@@ -666,6 +671,50 @@ function beginDocumentDecision({ reportBusy = false } = {}): DocumentDecision | 
   };
   setDecision(owner);
   return owner;
+}
+
+function beginCleanAuthority() {
+  if (hasDocumentDraft() || dslDraft()) throw new Error(i18n.t("project.finishDraft"));
+  const owner = beginDocumentDecision({ clean: true });
+  if (!owner) throw new Error(i18n.t("project.waitForEdit"));
+  return owner;
+}
+
+/** The panel can accept media only while the captured document is clean. */
+async function addSample(
+  prepare: (base?: api.ClipBase) => Promise<api.SampleAddTicket>,
+  panelCurrent: () => boolean,
+) {
+  const capture = beginCleanAuthority();
+  const current = captureDecisionBase();
+  const generation = documentIdentity().generation;
+  let pending: Promise<api.SampleAddTicket>;
+  try {
+    pending = prepare(replacementBase(documentRevision()));
+  } finally {
+    capture.release();
+  }
+  const { ticket } = await pending;
+  let submitted = false;
+  try {
+    if (!panelCurrent()) return;
+    if (!current()) throw new Error(i18n.t("workspace.projectChanged"));
+    const publish = beginCleanAuthority();
+    const releaseWrite = holdProjectWrite("clip");
+    try {
+      submitted = true;
+      const result = await api.finishSampleAdd(ticket, true);
+      // A workspace selection can arrive first even when the Add already
+      // committed. Let the snapshot's revision and save epoch order that reply.
+      if (result.status !== "ok" || generation !== documentIdentity().generation) return;
+      if (applyWithUndo(result.snapshot, "placementEdit") && panelCurrent()) return result;
+    } finally {
+      releaseWrite();
+      publish.release();
+    }
+  } finally {
+    if (!submitted) await api.finishSampleAdd(ticket, false).catch(() => undefined);
+  }
 }
 
 /** Hold the decision through the prompt, picker and replacement. */
@@ -786,7 +835,7 @@ async function initProject() {
  * history the panel shows stays; only the path and the title change.
  */
 function moveBase() {
-  return documentBase(appliedRevision);
+  return replacementBase(appliedRevision);
 }
 
 async function moveProject(to: string, base = moveBase()): Promise<boolean> {
@@ -815,12 +864,13 @@ export type ProjectReader = "clip" | "score";
  */
 async function newProjectAt(path: string, template: ProjectReader | "starter" = "clip", owner?: DocumentDecision): Promise<boolean> {
   if (template === "clip") return clipProject(path, true, owner);
-  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined), owner);
+  const base = replacementBase(Math.max(0, appliedRevision));
+  return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined, base), owner);
 }
 
 function clipProject(path: string, create: boolean, owner?: DocumentDecision) {
   const expected = Math.max(0, appliedRevision);
-  const base = create ? undefined : documentBase(expected);
+  const base = replacementBase(expected);
   return installNewProject(() => api.clipProject(path, create, expected, base), owner);
 }
 
@@ -865,7 +915,7 @@ async function setProjectName(name: string): Promise<boolean> {
 async function openFile(path: string, reader: ProjectReader = "clip", owner?: DocumentDecision): Promise<boolean> {
   if (reader === "clip") return clipProject(path, false, owner);
   const expected = Math.max(0, appliedRevision);
-  const base = documentBase(expected);
+  const base = replacementBase(expected);
   const loadEpoch = await prepareProjectReplacement(owner);
   if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
@@ -1036,6 +1086,7 @@ async function restoreFromRecovery(path: string): Promise<boolean> {
 }
 
 async function restoreRecoveryUnderDecision(path: string, owner: DocumentDecision): Promise<boolean> {
+  const base = replacementBase(appliedRevision);
   const draft = dslDraft();
   const sameFields = captureDocumentDrafts();
   if (draft || hasDocumentDraft()) {
@@ -1058,7 +1109,7 @@ async function restoreRecoveryUnderDecision(path: string, owner: DocumentDecisio
   setLoading(true);
   invalidatePluginPanelCache();
   try {
-    const snap = await api.restoreRecovery(path);
+    const snap = await api.restoreRecovery(path, base);
     if (loadEpoch !== projectLoadEpoch) return false;
     applySnapshot(snap, loadEpoch);
     void restoreLoopForProject(filePath());
@@ -1148,6 +1199,12 @@ function documentBase(expected: number): api.ClipBase | undefined {
   if (documentStart === undefined || contentEpoch === undefined) return undefined;
   return { document_start: documentStart, revision: expected,
     content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
+}
+
+function replacementBase(expected: number): api.ClipBase | undefined {
+  const base = documentBase(expected);
+  const workspace = workspaceEpoch();
+  return base && workspace !== undefined ? { ...base, workspace_epoch: workspace } : base;
 }
 
 async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>, owner?: DraftReader) {
@@ -2397,8 +2454,11 @@ export const store = {
   canSaveAlongsideDrafts,
   hasPendingInput: hasDocumentDraft,
   documentDecisionActive,
+  cleanAuthorityActive,
   documentDecisionPending,
   beginDocumentDecision,
+  captureDocumentAuthority: captureDecisionBase,
+  addSample,
   confirmDiscardChanges,
   answerUnsavedPrompt,
   saveForUnsavedPrompt,
@@ -2418,8 +2478,10 @@ export const store = {
     && !dslDraft() && !hasTerminalDraft(),
   /** Repaint the history after the preview's accept wrote its one entry. */
   refreshPreviewHistory: refreshUndoState,
-  /** A sample add commits its own undo entry; the panel only publishes it. */
-  applySampleSnapshot: applyWithUndo,
+  applyImportedAudioSnapshot: applyWithUndo,
+  sampleAddTrack: () => authored()
+    ? authoredRows().find(row => row.placements.some(placement => placement.id === selectedPlacementId()))?.name ?? null
+    : selectedTrack()?.name ?? null,
   undo,
   redo,
   restoreUndoLevel,

@@ -39,6 +39,7 @@ enum Source {
     Plugin {
         format: PluginFormat,
         plugin_id: String,
+        inventory_stamp: Option<u64>,
     },
 }
 
@@ -46,6 +47,16 @@ enum Source {
 pub(crate) struct Sources {
     plugins: Vec<Plugin>,
     programs: Vec<Program>,
+    inventory_stamp: Option<u64>,
+    plugin_inventory: PluginInventoryStatus,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PluginInventoryStatus {
+    Ready,
+    Unavailable,
+    Incomplete,
 }
 
 #[derive(Serialize)]
@@ -74,7 +85,12 @@ fn unavailable() -> Issue {
 fn plugins(inventory: &[PluginInfo]) -> Vec<Plugin> {
     let mut seen = HashSet::new();
     let mut ambiguous = HashSet::new();
-    let key = |p: &PluginInfo| (p.format, p.id.to_ascii_lowercase());
+    let key = |p: &PluginInfo| {
+        (
+            p.format,
+            oc_host::persisted_plugin_selector(p).to_ascii_lowercase(),
+        )
+    };
     for info in inventory {
         if !seen.insert(key(info)) {
             ambiguous.insert(key(info));
@@ -88,11 +104,11 @@ fn plugins(inventory: &[PluginInfo]) -> Vec<Plugin> {
                 && !p.id.trim().is_empty()
                 && !p.name.trim().is_empty()
                 && !ambiguous.contains(&key(p))
-                && Path::new(&p.path).exists()
+                && !p.path.is_empty()
         })
         .map(|p| Plugin {
             format: p.format,
-            id: p.id.clone(),
+            id: oc_host::persisted_plugin_selector(p),
             name: p.name.clone(),
             vendor: p.vendor.clone(),
         })
@@ -126,15 +142,56 @@ fn programs(path: Option<&Path>) -> Vec<Program> {
     }
 }
 
+fn plugin_section(
+    snapshot: Option<&oc_host::InventorySnapshot>,
+) -> (Vec<Plugin>, Option<u64>, PluginInventoryStatus) {
+    let Some(snapshot) = snapshot else {
+        return (Vec::new(), None, PluginInventoryStatus::Unavailable);
+    };
+    let available: Vec<_> = snapshot
+        .plugins
+        .iter()
+        .filter(|info| snapshot.bundle_available(info))
+        .cloned()
+        .collect();
+    (
+        plugins(&available),
+        Some(snapshot.generation),
+        if snapshot.is_complete() {
+            PluginInventoryStatus::Ready
+        } else {
+            PluginInventoryStatus::Incomplete
+        },
+    )
+}
+
+fn stale_inventory() -> Issue {
+    Issue::refusal(
+        "clip.instrument_source_stale",
+        "The plugin inventory changed. Select the instrument again.",
+    )
+}
+
+fn check_inventory_stamp(stamp: Option<u64>, current: Option<u64>) -> Result<(), Issue> {
+    if stamp.is_none() || stamp != current {
+        return Err(stale_inventory());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn clip_instrument_sources(
     state: tauri::State<'_, AppState>,
 ) -> Result<Sources, String> {
     let font = state.lock_inner().audio.soundfont_path.clone();
     run_blocking(move || {
+        let snapshot = oc_host::published_scan_snapshot();
+        let (plugins, inventory_stamp, plugin_inventory) = plugin_section(snapshot.as_deref());
         Ok(Sources {
-            plugins: plugins(oc_host::published_plugins().unwrap_or_default()),
+            plugins,
             programs: programs(font.as_deref()),
+            inventory_stamp,
+            plugin_inventory,
         })
     })
     .await
@@ -227,11 +284,25 @@ fn add(
             };
             (name, device(DeviceKind::Soundfont, None, Some(program)))
         }
-        Source::Plugin { format, plugin_id } => {
-            let info = plugins(oc_host::published_plugins().unwrap_or_default())
-                .into_iter()
-                .find(|p| p.format == format && p.id == plugin_id)
-                .ok_or_else(unavailable)?;
+        Source::Plugin {
+            format,
+            plugin_id,
+            inventory_stamp,
+        } => {
+            let snapshot = oc_host::published_scan_snapshot();
+            check_inventory_stamp(
+                inventory_stamp,
+                snapshot.as_ref().map(|scan| scan.generation),
+            )?;
+            let snapshot = snapshot.ok_or_else(stale_inventory)?;
+            let info = oc_host::resolve_inventory_selector(&snapshot.plugins, format, &plugin_id)
+                .filter(|info| {
+                    snapshot.bundle_available(info) && info.category == PluginCategory::Instrument
+                })
+                .ok_or_else(stale_inventory)?;
+            if !Path::new(&info.path).exists() {
+                return Err(unavailable());
+            }
             let kind = match format {
                 PluginFormat::Internal => return Err(unavailable()),
                 PluginFormat::Vst2 => DeviceKind::Vst2,
@@ -240,7 +311,10 @@ fn add(
                 PluginFormat::Au => DeviceKind::Au,
                 PluginFormat::Lv2 => DeviceKind::Lv2,
             };
-            (info.name, device(kind, Some(info.id), None))
+            (
+                info.name.clone(),
+                device(kind, Some(oc_host::persisted_plugin_selector(info)), None),
+            )
         }
     };
     let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
@@ -287,7 +361,13 @@ pub(crate) async fn clip_add_instrument(
 
 async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
     let font = state.lock_inner().audio.soundfont_path.clone();
-    clip_scoped::edit(
+    let stamp = match &request.source {
+        Source::Plugin {
+            inventory_stamp, ..
+        } => *inventory_stamp,
+        _ => None,
+    };
+    clip_scoped::edit_if(
         state,
         request.base,
         request.placement_id,
@@ -298,6 +378,13 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapsh
                 return Err(clip_scoped::target());
             }
             add(project, clip, ids, request.source, font.as_deref())
+        },
+        move || {
+            stamp
+                .map(|stamp| {
+                    oc_host::pin_plugin_inventory_generation(stamp).ok_or_else(stale_inventory)
+                })
+                .transpose()
         },
     )
     .await

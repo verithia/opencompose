@@ -46,6 +46,7 @@ pub struct PluginStateContext<'a> {
     /// Canonical id, normally `PluginInfo.id`; `None` skips the id check.
     plugin_id: Option<&'a str>,
     preset: &'a str,
+    resolved: Option<&'a PluginInfo>,
 }
 
 impl<'a> PluginStateContext<'a> {
@@ -55,8 +56,19 @@ impl<'a> PluginStateContext<'a> {
             format,
             plugin_id,
             preset,
+            resolved: None,
         }
     }
+    /// Construct the context from the plugin descriptor the host will load.
+    pub fn for_plugin(info: &'a PluginInfo, preset: &'a str) -> Self {
+        Self {
+            format: info.format,
+            plugin_id: Some(&info.id),
+            preset,
+            resolved: Some(info),
+        }
+    }
+
     /// Display label for the plugin format.
     pub fn format_label(&self) -> &'static str {
         plugin_format_label(self.format)
@@ -109,6 +121,22 @@ pub fn decode_plugin_state(
     encoded: &[u8],
     context: &PluginStateContext<'_>,
 ) -> Result<Vec<u8>, String> {
+    decode_with_identity(encoded, context, |stored, expected| {
+        state_identity_matches(
+            context,
+            stored,
+            expected,
+            crate::published_plugins().unwrap_or_default(),
+            crate::scanner::verified_vst3_bundle_classes,
+        )
+    })
+}
+
+fn decode_with_identity(
+    encoded: &[u8],
+    context: &PluginStateContext<'_>,
+    identity_matches: impl FnOnce(&str, &str) -> bool,
+) -> Result<Vec<u8>, String> {
     if !encoded.starts_with(MAGIC) {
         return Ok(encoded.to_vec());
     }
@@ -150,8 +178,7 @@ pub fn decode_plugin_state(
         ));
     }
     if let Some(expected) = context.plugin_id
-        && header.plugin_id != expected
-        && identifier_key(&header.plugin_id) != identifier_key(expected)
+        && !identity_matches(&header.plugin_id, expected)
     {
         return Err(format!(
             "plugin state for preset '{}' belongs to plugin '{}' but this preset uses '{}'",
@@ -174,6 +201,110 @@ pub fn decode_plugin_state(
         ));
     }
     Ok(payload.to_vec())
+}
+
+fn state_identity_matches(
+    context: &PluginStateContext<'_>,
+    stored: &str,
+    expected: &str,
+    published: &[PluginInfo],
+    verified_bundle: impl FnOnce(&PluginInfo) -> Vec<PluginInfo>,
+) -> bool {
+    let Some(info) = context.resolved.filter(|info| {
+        info.format == PluginFormat::Vst3 && crate::parse_vst3_class_selector(&info.id).is_some()
+    }) else {
+        return state_identity_in_inventory(context.format, stored, expected, published);
+    };
+    if crate::parse_vst3_class_selector(stored) == crate::parse_vst3_class_selector(expected) {
+        return true;
+    }
+    let Some(query) = PluginQuery::parse(stored) else {
+        return false;
+    };
+    if published
+        .iter()
+        .any(|candidate| same_vst3_class(candidate, info))
+    {
+        return resolution_match_selected(
+            published
+                .iter()
+                .filter(|info| info.format == PluginFormat::Vst3),
+            &query,
+            info,
+        );
+    }
+    let verified_local = verified_bundle(info);
+    state_identity_for_selected_vst3(&query, info, published, &verified_local)
+}
+
+/// Receipts use the unqualified CID; inventories may qualify the same class
+/// after observing another installation.
+pub(super) fn same_vst3_class(first: &PluginInfo, second: &PluginInfo) -> bool {
+    first.format == PluginFormat::Vst3
+        && second.format == PluginFormat::Vst3
+        && first.path == second.path
+        && matches!(
+            (crate::parse_vst3_class_selector(&first.id), crate::parse_vst3_class_selector(&second.id)),
+            (Some(first), Some(second)) if first.cid == second.cid
+        )
+}
+
+fn state_identity_for_selected_vst3(
+    query: &PluginQuery,
+    selected: &PluginInfo,
+    published: &[PluginInfo],
+    verified_local: &[PluginInfo],
+) -> bool {
+    if !verified_local
+        .iter()
+        .any(|info| same_vst3_class(info, selected))
+    {
+        return false;
+    }
+    // A current receipt supersedes all older descriptors for its bundle. A
+    // legacy alias must still be unambiguous across the known installations.
+    let candidates = published
+        .iter()
+        .filter(|info| info.path != selected.path)
+        .chain(verified_local)
+        .filter(|info| info.format == PluginFormat::Vst3);
+    resolution_match_selected(candidates, query, selected)
+}
+
+fn resolution_match_selected<'a>(
+    candidates: impl Iterator<Item = &'a PluginInfo> + Clone,
+    query: &PluginQuery,
+    selected: &PluginInfo,
+) -> bool {
+    super::resolution::resolve_vst3(candidates, query)
+        .ok()
+        .flatten()
+        .is_some_and(|matched| same_vst3_class(matched, selected))
+}
+
+fn state_identity_in_inventory(
+    format: PluginFormat,
+    stored: &str,
+    expected: &str,
+    plugins: &[crate::PluginInfo],
+) -> bool {
+    if stored == expected {
+        return true;
+    }
+    if format != PluginFormat::Vst3 {
+        return identifier_key(stored) == identifier_key(expected);
+    }
+    let stored_class = crate::parse_vst3_class_selector(stored);
+    let expected_class = crate::parse_vst3_class_selector(expected);
+    if stored_class.is_none() && expected_class.is_none() {
+        return identifier_key(stored) == identifier_key(expected);
+    }
+    if stored_class.is_some() && stored_class == expected_class {
+        return true;
+    }
+    let resolve = |selector| crate::resolve_inventory_selector(plugins, format, selector);
+    matches!((resolve(stored), resolve(expected)),
+        (Some(stored), Some(expected)) if same_vst3_class(stored, expected))
 }
 
 fn malformed(context: &PluginStateContext<'_>, reason: &str) -> String {
@@ -474,6 +605,56 @@ mod tests {
 
     fn envelope(version: u32, payload: &[u8]) -> Vec<u8> {
         encode_plugin_state_versioned(PluginFormat::Vst3, "vst3:halcyon_2", version, payload)
+    }
+
+    #[test]
+    fn legacy_state_uses_the_verified_classes_of_an_explicit_bundle() {
+        let mut selected = crate::builtin::builtin_plugin_list().remove(0);
+        selected.format = PluginFormat::Vst3;
+        selected.name = "Portable Keys".into();
+        selected.path = "/explicit/Keys.vst3".into();
+        selected.id = crate::vst3_class_id_selector([15; 16]);
+        let context = PluginStateContext::for_plugin(&selected, "keys");
+        let encoded = encode_plugin_state(PluginFormat::Vst3, "vst3:portable_keys", b"opaque");
+        let decode = |published: &[PluginInfo], classes: Vec<PluginInfo>| {
+            decode_with_identity(&encoded, &context, |stored, expected| {
+                state_identity_matches(&context, stored, expected, published, |info| {
+                    assert_eq!(info.path, "/explicit/Keys.vst3");
+                    classes
+                })
+            })
+        };
+        assert_eq!(decode(&[], vec![selected.clone()]).unwrap(), b"opaque");
+        assert!(decode(&[], vec![]).is_err());
+        let mut same_name = selected.clone();
+        same_name.id = crate::vst3_class_id_selector([16; 16]);
+        assert!(decode(&[], vec![selected.clone(), same_name.clone()]).is_err());
+        same_name.path = "/catalog/Other.vst3".into();
+        assert!(decode(&[same_name], vec![selected.clone()]).is_err());
+    }
+
+    #[test]
+    fn legacy_vst3_state_accepts_only_an_unambiguous_class_alias() {
+        let mut first = crate::builtin::builtin_plugin_list().remove(0);
+        first.format = PluginFormat::Vst3;
+        first.name = "Shared Keys".into();
+        first.path = "/test/keys.vst3".into();
+        first.id = crate::vst3_class_id_selector([1; 16]);
+        let mut second = first.clone();
+        second.id = crate::vst3_class_id_selector([2; 16]);
+        let selector = first.id.clone();
+        assert!(state_identity_in_inventory(
+            PluginFormat::Vst3,
+            "vst3:shared_keys",
+            &selector,
+            std::slice::from_ref(&first)
+        ));
+        assert!(!state_identity_in_inventory(
+            PluginFormat::Vst3,
+            "vst3:shared_keys",
+            &selector,
+            &[first, second]
+        ));
     }
 
     #[test]

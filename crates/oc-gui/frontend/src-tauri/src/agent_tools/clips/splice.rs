@@ -142,6 +142,31 @@ fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result
     Ok((at..at, text))
 }
 
+/// Add the canonical row or its final inline placement while preserving
+/// comments and spelling in all existing source blocks.
+pub(crate) fn append_placement(source: &str, canonical: &str, row: usize) -> Result<String, Issue> {
+    let old = parse_document(source)?;
+    let new = parse_document(canonical)?;
+    let track = new.project.tracks.get(row).ok_or_else(missing)?;
+    if let Some(previous) = old.project.tracks.get(row) {
+        let placement = track.placements.last().ok_or_else(missing)?;
+        let child = line(&new, placement.id.0)?;
+        let indent = margin(canonical, child).len();
+        let block = &canonical[child.span.start() - indent..end(child)];
+        let patch = insert(source, line(&old, previous.id.0)?, block, indent)?;
+        return apply(source, vec![patch]);
+    }
+    let block = line(&new, track.id.0)?;
+    let nl = newline(source);
+    let mut result = source.to_owned();
+    if !result.is_empty() && !result.ends_with('\n') {
+        result.push_str(nl);
+    }
+    result.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
+    result.push_str(nl);
+    Ok(result)
+}
+
 pub(super) fn move_placement(
     source: &str,
     canonical: &str,

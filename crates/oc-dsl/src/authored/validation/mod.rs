@@ -292,6 +292,11 @@ pub enum FindingKind {
     UnknownTarget { target: Address },
     #[error("output {} needs the loaded device's port names", selector.canonical_text())]
     OutputFacts { selector: OutputSelector },
+    #[error("inactive Dynamic EQ automation target '{target}': {kind}")]
+    InactiveDynamicEq {
+        target: Address,
+        kind: crate::automation::DynamicEqLaneError,
+    },
     #[error("invalid automation mapping: {reason}")]
     InvalidMapping { reason: String },
     #[error("invalid {domain:?} value on {subject:?}")]
@@ -432,6 +437,11 @@ impl Finding {
                 "authored.unknown_target",
                 Automation,
                 "Select one existing parameter, output or send.",
+            ),
+            InactiveDynamicEq { .. } => (
+                "authored.inactive_dynamic_eq",
+                Automation,
+                "Choose a control that can affect the band over the automation range.",
             ),
             InvalidMapping { .. } => (
                 "authored.invalid_mapping",

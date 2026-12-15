@@ -33,7 +33,7 @@ export async function openAlignedStemsDialog() {
     const title = i18n.t("command.file.importAlignedStems");
     if (!await ask(i18n.t("handoff.confirm"), { title })) return;
     const imported = await importAlignedStems(paths, revision);
-    if (!store.applySampleSnapshot(imported.snapshot)) return;
+    if (!store.applyImportedAudioSnapshot(imported.snapshot)) return;
     store.setSelectedTrackIndex(imported.midi_track_count);
     const summary = i18n.t("handoff.summary", {
       stems: imported.stem_count,

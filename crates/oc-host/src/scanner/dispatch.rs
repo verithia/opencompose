@@ -88,7 +88,11 @@ impl Request<'_> {
         format: PluginFormat,
         launch: impl FnOnce() -> PluginScanReceipt,
     ) -> Attempt {
-        let key = (path.to_owned(), format, bundle_identity(Path::new(path)));
+        let key = (
+            path.to_owned(),
+            format,
+            bundle_identity(Path::new(path), format),
+        );
         let flight = self.0.active().bundles.entry(key).or_default().clone();
         let mut launched = false;
         let receipt = flight

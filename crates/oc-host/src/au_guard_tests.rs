@@ -10,6 +10,7 @@ unsafe extern "C" {}
 #[link(name = "oc_au_guard_fixture", kind = "static")]
 unsafe extern "C" {
     fn oc_au_fixture_mode(mode: u32);
+    fn oc_au_fixture_arm_sentinel(armed: bool);
     fn oc_au_fixture_calls(index: u32) -> u32;
     fn oc_au_unit_config(operation: u32, hit: u32, mode: u32, status: i32);
     fn oc_au_unit_parameter_value(value: f32);
@@ -1482,6 +1483,43 @@ fn prepared_au_retires_valid_input_frames_after_render_and_reset_without_resizin
     unit.reset_prepared().unwrap();
     assert_eq!(unit.input.valid_frames.load(Ordering::Acquire), 0);
     assert_eq!(unit.input.capacity.load(Ordering::Relaxed), capacity);
+}
+
+#[test]
+fn au_constructor_guard_sits_ahead_of_a_destructor_registered_during_construction() {
+    // Child shape: register a native destructor in AudioComponentInstanceNew,
+    // then take the ordinary framework exit. The post-construction guard must
+    // have been registered after it, so the sentinel must not run and the app
+    // flush must already have happened.
+    const MODE: &str = "OCP_AU_GUARD_ORDER_CHILD";
+    if std::env::var_os(MODE).is_some() {
+        configure(u32::MAX, 1, 0, 0);
+        // SAFETY: this child configures the fixture before any constructor runs.
+        unsafe { oc_au_fixture_arm_sentinel(true) };
+        let unit = fixture_with(unit_api(), false);
+        drop(unit);
+        println!("au-guard-order: app-flush");
+        // The framework shape, not the host's explicit exit helper.
+        std::process::exit(0);
+    }
+    let name = std::thread::current().name().unwrap().to_owned();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+        .env(MODE, "1")
+        .env(crate::EXIT_GUARD_UNDER_TEST_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("au-guard-order: app-flush"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("au-guard-sentinel"),
+        "the constructor's destructor ran before the exit guard: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
 }
 
 #[test]

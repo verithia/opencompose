@@ -131,6 +131,7 @@ pub(crate) struct DeferredLanes {
     pub generation: u64,
     /// The resolved project the lanes belong to.
     pub project: Arc<Project>,
+    pub preset_definitions: Arc<Vec<PresetDef>>,
     /// The lanes' own tracks, as the full load built them.
     pub tracks: Arc<Vec<Track>>,
     /// Lanes not built yet, by lane index.
@@ -154,6 +155,7 @@ impl DeferredLanes {
     pub(crate) fn new(
         generation: u64,
         project: Arc<Project>,
+        preset_definitions: Arc<Vec<PresetDef>>,
         tracks: Arc<Vec<Track>>,
         spans: Vec<NoteSpans>,
     ) -> Self {
@@ -161,6 +163,7 @@ impl DeferredLanes {
         Self {
             generation,
             project,
+            preset_definitions,
             tracks,
             pending: vec![false; lanes],
             remaining: 0,
@@ -312,6 +315,7 @@ impl super::RenderState {
             generation: deferred.generation,
             lane,
             project: Arc::clone(&deferred.project),
+            preset_definitions: Arc::clone(&deferred.preset_definitions),
             tracks: Arc::clone(&deferred.tracks),
             events,
             has_musical,
@@ -535,7 +539,8 @@ mod tests {
             NoteSpans::of(&[on(1_000, 60), off(2_000, 60)]),
             NoteSpans::default(),
         ];
-        let mut lanes = DeferredLanes::new(1, Arc::new(project), tracks, spans);
+        let mut lanes =
+            DeferredLanes::new(1, Arc::new(project), Arc::new(Vec::new()), tracks, spans);
         for lane in 0..3 {
             lanes.defer(lane, 0, 0);
         }

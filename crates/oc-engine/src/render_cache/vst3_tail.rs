@@ -21,12 +21,12 @@ pub(super) fn execute_probe(plan: Vst3OwnedAuthoredPlan) -> Result<u32, Vst3Owne
         .map(|snapshot| snapshot.tail_samples)
 }
 
-pub(super) struct Vst3InstrumentRequest {
+pub(crate) struct Vst3InstrumentRequest {
     pub plan: Vst3OwnedAuthoredPlan,
     invalid_claims: Vec<(String, String)>,
 }
 impl Vst3InstrumentRequest {
-    pub fn execute(self) -> Result<super::vst3_group::Vst3GroupInstance, String> {
+    pub(super) fn execute(self) -> Result<super::vst3_group::Vst3GroupInstance, String> {
         let Self {
             plan,
             invalid_claims,
@@ -55,6 +55,10 @@ impl Vst3InstrumentRequest {
                 format!("{error}{detail}")
             })
     }
+    pub(crate) fn into_streaming_plan(self) -> Vst3OwnedAuthoredPlan {
+        self.plan
+    }
+
     pub fn merge_shared(&mut self, other: Self) -> Result<(), String> {
         let native = |rows: &[Vst3AuthoredInput]| {
             rows.iter()
@@ -152,15 +156,46 @@ pub(super) fn instrument_request(
     sample_rate: u32,
     resource_root: Option<&Path>,
 ) -> Result<Vst3InstrumentRequest, String> {
+    build_request(
+        definitions,
+        preset,
+        Some(track),
+        sample_rate,
+        resource_root,
+        Some(state_files),
+    )
+}
+
+pub(crate) fn streaming_request(
+    definitions: &[PresetDef],
+    preset: &PresetDef,
+    track: Option<&oc_dsl::ast::Track>,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+) -> Result<Vst3InstrumentRequest, String> {
+    let mut request = build_request(definitions, preset, track, sample_rate, resource_root, None)?;
+    request.plan.max_frames = 4096;
+    Ok(request)
+}
+
+/// All instrument adapters consume the same authored, resource and state admission.
+fn build_request(
+    definitions: &[PresetDef],
+    preset: &PresetDef,
+    track: Option<&oc_dsl::ast::Track>,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+    mut state_files: Option<&mut VstStateFiles>,
+) -> Result<Vst3InstrumentRequest, String> {
     let plugin_id = preset
         .plugin
         .as_deref()
         .ok_or_else(|| format!("VST3 preset '{}' has no plugin id", preset.name))?;
-    let (path, identity, class_name) = resolve_plugin(plugin_id, &preset.name)?;
+    let info = resolve_plugin(plugin_id, &preset.name, state_files.as_deref_mut())?;
     let assembled = assemble_hosted_parameters(HostedPresetInput {
         definitions,
         preset_name: &preset.name,
-        track: Some(track),
+        track,
         derived: &[],
         format: PluginFormat::Vst3,
     })
@@ -214,15 +249,12 @@ pub(super) fn instrument_request(
                 )
             })
             .collect::<Vec<_>>();
-        let context =
-            PluginStateContext::new(PluginFormat::Vst3, Some(identity.as_str()), &preset.name);
-        materialize_vst3_state(
-            &state_parameters,
-            &context,
-            resource_root,
-            Some(state_files),
-        )?
-        .map(|bytes| bytes.as_ref().clone())
+        let context = info.as_ref().map_or_else(
+            || PluginStateContext::new(PluginFormat::Vst3, Some(plugin_id), &preset.name),
+            |info| PluginStateContext::for_plugin(info, &preset.name),
+        );
+        materialize_vst3_state(&state_parameters, &context, resource_root, state_files)?
+            .map(|bytes| bytes.as_ref().clone())
     };
     let invalid_claims = assembled
         .authored
@@ -238,8 +270,10 @@ pub(super) fn instrument_request(
         .collect();
     Ok(Vst3InstrumentRequest {
         plan: Vst3OwnedAuthoredPlan {
-            path,
-            class_name,
+            path: PathBuf::from(info.as_ref().map_or(plugin_id, |info| &info.path)),
+            class_name: info
+                .as_ref()
+                .map(|info| oc_host::vst3_load_selector(info).to_owned()),
             sample_rate,
             max_frames: 512,
             component_state,
@@ -256,14 +290,16 @@ pub(super) fn instrument_request(
 fn resolve_plugin(
     plugin_id: &str,
     preset_name: &str,
-) -> Result<(PathBuf, String, Option<String>), String> {
+    state_files: Option<&mut VstStateFiles>,
+) -> Result<Option<oc_host::PluginInfo>, String> {
     #[cfg(any(test, feature = "test-support"))]
     if oc_host::vst3_instance::test_support::fake_plugin_bus_count(plugin_id).is_some() {
-        return Ok((PathBuf::from(plugin_id), plugin_id.to_owned(), None));
+        return Ok(None);
     }
-    find_plugin_info(plugin_id, PluginFormat::Vst3)
-        .map(|info| (PathBuf::from(info.path), info.id, Some(info.name)))
-        .ok_or_else(|| {
-            format!("VST3 plugin '{plugin_id}' for preset '{preset_name}' was not found")
-        })
+    let info = oc_host::resolve_plugin_selector(plugin_id, PluginFormat::Vst3)
+        .map_err(|error| format!("VST3 preset '{preset_name}': {error}"))?;
+    if let Some(files) = state_files {
+        files.record_device(plugin_id, &info)?;
+    }
+    Ok(Some(info))
 }

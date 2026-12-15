@@ -135,6 +135,29 @@ afterEach(() => {
 });
 
 describe("gain envelope window", () => {
+  it("protects typed gain-window placement input during a project decision", async () => {
+    await mount();
+    const start = screen.getByLabelText<HTMLInputElement>("Start time (s)");
+    const nudge = screen.getByLabelText<HTMLInputElement>("Nudge (ms)");
+    fireEvent.input(start, { target: { value: "2.125" } });
+    fireEvent.input(nudge, { target: { value: "3.5" } });
+    expect(store.hasPendingInput()).toBe(true);
+    expect(store.acceptsTerminalEdit(store.projectRevision)).toBe(false);
+
+    const answer = store.confirmDiscardChanges();
+    expect(store.unsavedPrompt()).not.toBeNull();
+    store.answerUnsavedPrompt("cancel");
+    await expect(answer).resolves.toBe(false);
+    expect(start.value).toBe("2.125");
+    expect(nudge.value).toBe("3.5");
+    expect(getLastCallArgs("audio_clip_set_placement")).toBeUndefined();
+
+    fireEvent.input(start, { target: { value: "0" } });
+    expect(store.hasPendingInput()).toBe(true);
+    fireEvent.input(nudge, { target: { value: "1" } });
+    expect(store.hasPendingInput()).toBe(false);
+  });
+
   it("sets an exact start and nudges placement through the shared operation", async () => {
     await mount();
     const start = screen.getByLabelText("Start time (s)");

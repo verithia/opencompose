@@ -43,7 +43,7 @@ fn operation(error: EditError) -> Issue {
 
 impl Base {
     pub(super) fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
-        if self != Self::capture(inner) {
+        if !self.matches(inner) {
             return Err(Issue::refusal(
                 "clip.stale",
                 "The project changed. Select the clip again.",
@@ -99,6 +99,13 @@ pub(super) struct Ids {
 }
 
 impl Ids {
+    pub(super) fn for_project(project: &Project, original: ClipId) -> Result<Self, Issue> {
+        Ok(Self {
+            original,
+            last: project.checked_last_id().map_err(|_| target())?,
+        })
+    }
+
     pub fn next(&mut self) -> Result<u64, Issue> {
         self.last = self
             .last
@@ -180,10 +187,7 @@ pub(super) fn stage(
         project = editor.preview(&gesture).map_err(operation)?;
         selected = project.clips.last().ok_or_else(target)?.id;
     }
-    let mut ids = Ids {
-        original,
-        last: project.checked_last_id().map_err(|_| target())?,
-    };
+    let mut ids = Ids::for_project(&project, original)?;
     let before = body(&mut project, selected)?.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
@@ -209,6 +213,20 @@ pub(super) async fn edit(
     + Send
     + 'static,
 ) -> Result<ProjectSnapshot, Issue> {
+    edit_if(state, base, id, scope, label, apply, || Ok(())).await
+}
+
+pub(super) async fn edit_if<Permit>(
+    state: &AppState,
+    base: Base,
+    id: PlacementId,
+    scope: Scope,
+    label: &'static str,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
+    + Send
+    + 'static,
+    check_dependencies: impl FnOnce() -> Result<Permit, Issue>,
+) -> Result<ProjectSnapshot, Issue> {
     let (project, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
@@ -225,5 +243,8 @@ pub(super) async fn edit(
     })
     .await
     .map_err(publication)??;
-    base.publish(&mut state.lock_inner(), next, label)
+    let mut inner = state.lock_inner();
+    base.check(&inner)?;
+    let _permit = check_dependencies()?;
+    base.publish(&mut inner, next, label)
 }

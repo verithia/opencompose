@@ -71,7 +71,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const uses = store.authoredRows().reduce((n, row) => n + row.placements.filter(p => p.clipId === placement.clipId).length, 0);
   const namespace = path ? "project:" + path : "session:" + documentId;
   const project = source?.project as { name?: string; presets?: (Preset & { id: number })[] };
-  const [catalog, setCatalog] = createSignal<InstrumentSources>({ plugins: [], programs: [] });
+  const [catalog, setCatalog] = createSignal<InstrumentSources>({ plugins: [], programs: [], inventory_stamp: null, plugin_inventory: "ready" });
   const [query, setQuery] = createSignal("");
   const [selected, select] = createSignal<string>();
   const initiallyLinked = placement.shared && props.scope === "linked";
@@ -92,10 +92,12 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   createEffect(() => {
     if (!store.documentLoadPending && (!same() || (!pending() && !current()))) props.close();
   });
+  async function refreshCatalog() {
+    const list = await instrumentSources();
+    if (mounted && current() && list) setCatalog(list);
+  }
   onMount(() => {
-    void instrumentSources().then(list => {
-      if (mounted && current() && list) setCatalog(list);
-    }, e => { if (mounted && current()) setError(String(e)); });
+    void refreshCatalog().catch(e => { if (mounted && current()) setError(String(e)); });
   });
 
   const rank = new Map(recents().map((key, index) => [key, index]));
@@ -104,10 +106,11 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
       { key: "synth", name: "OpenSynth", detail: t("preset.builtin"), source: { kind: "synth" } },
       { key: "kit", name: t("preset.drumkit"), detail: t("clipEditor.synthKit"), source: { kind: "kit" } },
     ];
-    for (const { name, vendor, format, id } of catalog().plugins) {
+    const inventory_stamp = catalog().inventory_stamp;
+    for (const { name, vendor, format, id } of inventory_stamp == null ? [] : catalog().plugins) {
       create.push({ key: format + ":" + id, name,
         detail: [pluginFormatLabel(format), vendor, t("clipEditor.initial"), id].filter(Boolean).join(" · "),
-        source: { kind: "plugin", format, plugin_id: id } });
+        source: { kind: "plugin", format, plugin_id: id, inventory_stamp: inventory_stamp! } });
     }
     for (const { name, program } of catalog().programs) {
       create.push({ key: "sf:" + program, name: name || presetProgramLabel(program),
@@ -159,7 +162,17 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
     } catch (cause) {
       if (mounted && current()) {
         const refusal = cause as { code?: string; message?: string };
-        setError(refusal?.code === "clip.instrument" ? t("clipEditor.missingSource") : refusal?.message ?? String(cause));
+        if (refusal?.code === "clip.instrument_source_stale") {
+          setError(t("clipEditor.inventoryChanged"));
+          try {
+            await refreshCatalog();
+          } catch (error) {
+            if (mounted && current()) setError(String(error));
+          }
+        } else {
+          setError(refusal?.code === "clip.instrument" ? t("clipEditor.missingSource") : refusal?.message ?? String(cause));
+        }
+        if (!mounted || !current()) return;
         input.focus({ preventScroll: true });
       }
     } finally { if (mounted) setPending(false); }
@@ -190,6 +203,10 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
             value={query()} readOnly={pending() || store.documentLoadPending} onInput={e => { setQuery(e.currentTarget.value); select(undefined); }} onKeyDown={keydown} />
           <button type="button" disabled={pending()} aria-label={t("preferences.close")} onClick={props.close}>×</button>
         </header>
+        <Show when={catalog().plugin_inventory === "unavailable" || catalog().plugin_inventory === "incomplete"}>
+          <p role="status">{t(catalog().plugin_inventory === "incomplete"
+            ? "clipEditor.inventoryIncomplete" : "clipEditor.inventoryUnavailable")}</p>
+        </Show>
         <div class="ce-results" id={id} role="listbox" aria-label={t("clipEditor.instrumentPreset")}>
           <For each={sections()} fallback={<p>{t("sample.noResults")}</p>}>{group =>
             <section role="group" aria-label={group.label}>

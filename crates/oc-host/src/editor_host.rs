@@ -88,6 +88,7 @@ fn shutdown_main() {
 #[derive(Clone)]
 struct Config {
     plugin: PathBuf,
+    class: Option<String>,
     title: String,
     state_file: Option<PathBuf>,
     ready_file: Option<PathBuf>,
@@ -97,6 +98,7 @@ struct Config {
 
 fn parse_config() -> Result<Config, String> {
     let mut plugin = None;
+    let mut class = None;
     let mut title = "Plugin Editor".to_string();
     let mut state_file = None;
     let mut ready_file = None;
@@ -107,6 +109,7 @@ fn parse_config() -> Result<Config, String> {
         match arg.as_str() {
             MODE_ARG => {}
             "--plugin" => plugin = Some(PathBuf::from(args.next().ok_or("--plugin value")?)),
+            "--class" => class = Some(args.next().ok_or("--class value")?),
             "--title" => title = args.next().ok_or("--title value")?,
             "--state-file" => {
                 state_file = Some(PathBuf::from(args.next().ok_or("--state-file value")?))
@@ -132,6 +135,7 @@ fn parse_config() -> Result<Config, String> {
             "usage: oc-vst3-editor-host --plugin <bundle> [--title <t>] \
              [--state-file <s>] [--ready-file <r>] [--edit-socket <p>] [--delay-ms <n>]",
         )?,
+        class,
         title,
         state_file,
         ready_file,
@@ -222,7 +226,10 @@ fn load_instance(config: &Config) -> Result<crate::vst3_instance::Vst3Instance, 
     // neither filesystem confinement nor a safe per-instance setting.
     // A null context makes the instance create its own host services,
     // including the `IMessage` factory editors need while attaching.
-    let mut instance = Vst3Instance::load_on_main_thread(&config.plugin, 48_000, 512)?;
+    let mut instance = match &config.class {
+        Some(class) => Vst3Instance::load_class_on_main_thread(&config.plugin, class, 48_000, 512),
+        None => Vst3Instance::load_on_main_thread(&config.plugin, 48_000, 512),
+    }?;
     eprintln!("oc-vst3-editor-host: loaded");
     // The module built its process-global UI state while it loaded, so a guard
     // registered now runs ahead of that state's destructors.

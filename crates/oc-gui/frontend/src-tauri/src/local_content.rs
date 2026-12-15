@@ -217,82 +217,73 @@ fn bounded(mut items: Vec<FoundItem>) -> (Vec<FoundItem>, bool) {
     (items, truncated)
 }
 
-/// Plugins in `folders`. With an inventory, every plugin it lists is an item
-/// and a CLAP, VST3 or VST2 bundle it has no entry for is listed as unreadable;
-/// before the first scan, each bundle is one item named after its file.
-fn plugin_summary(
-    folders: &[oc_host::PluginFolder],
-    inventory: Option<&[oc_host::PluginInfo]>,
-) -> ContentSummary {
-    let mut bundles: BTreeMap<PathBuf, &'static str> = BTreeMap::new();
-    let mut searched = Vec::with_capacity(folders.len());
-    for folder in folders {
-        let path = Path::new(&folder.path);
-        let mut count = 0;
-        for (bundle, format) in oc_host::discover_plugin_files_in(path) {
-            if let Some(format) = plugin_format(format) {
-                count += 1;
-                bundles.entry(bundle).or_insert(format);
+/// Project the last scan without opening any plugin directories.
+fn plugin_summary(snapshot: Option<&oc_host::InventorySnapshot>) -> ContentSummary {
+    let mut bundles = BTreeMap::new();
+    let mut searched = Vec::new();
+    let mut items = Vec::new();
+    if let Some(snapshot) = snapshot {
+        for root in &snapshot.roots {
+            let denied = |failure: &&oc_host::RootFailure| {
+                failure.kind == oc_host::RootFailureKind::PermissionDenied
+            };
+            searched.push(SearchedFolder {
+                path: root.path.clone(),
+                origin: root.origin.into(),
+                exists: root.access != oc_host::RootAccess::Removed,
+                count: root.bundles.len(),
+                library_id: None,
+                unreadable: root
+                    .failures
+                    .iter()
+                    .filter(|failure| !denied(failure))
+                    .count(),
+                refused: root.failures.iter().filter(denied).count(),
+                refused_area: root.failures.iter().filter(denied).find_map(|failure| {
+                    crate::folder_access::guarded_area(Path::new(&failure.path))
+                }),
+            });
+            for bundle in &root.bundles {
+                if let Some(format) = plugin_format(bundle.format) {
+                    let readable = !root.stale && bundle.outcome.passed();
+                    bundles
+                        .entry(bundle.path.as_str())
+                        .and_modify(|entry: &mut (&str, bool)| {
+                            entry.1 |= readable;
+                        })
+                        .or_insert((format, readable));
+                }
             }
         }
-        searched.push(SearchedFolder {
-            path: folder.path.clone(),
-            origin: folder.origin.into(),
-            exists: path.is_dir(),
-            count,
-            library_id: None,
-            unreadable: 0,
-            refused: 0,
-            refused_area: None,
-        });
-    }
-
-    let items: Vec<FoundItem> = match inventory {
-        Some(inventory) => {
-            let mut seen = HashSet::new();
-            let mut items: Vec<FoundItem> = inventory
-                .iter()
-                .filter_map(|info| {
-                    let format = plugin_format(info.format)?;
-                    seen.insert((info.path.clone(), info.name.clone()))
-                        .then(|| FoundItem {
-                            name: info.name.clone(),
-                            detail: info.vendor.clone(),
-                            format: format.to_string(),
-                            path: info.path.clone(),
-                            readable: true,
-                        })
-                })
-                .collect();
-            let listed: HashSet<&str> = inventory.iter().map(|info| info.path.as_str()).collect();
-            items.extend(
-                bundles
-                    .iter()
-                    .filter(|(bundle, format)| {
-                        matches!(**format, "clap" | "vst3" | "vst2")
-                            && !listed.contains(bundle.to_string_lossy().as_ref())
-                    })
-                    .map(|(bundle, format)| FoundItem {
-                        name: file_stem(bundle),
-                        detail: String::new(),
-                        format: (*format).to_string(),
-                        path: bundle.display().to_string(),
-                        readable: false,
-                    }),
-            );
-            items
+        let mut seen = HashSet::new();
+        let mut listed = HashSet::new();
+        for info in &snapshot.plugins {
+            if let Some(format) = plugin_format(info.format)
+                && seen.insert((&info.path, &info.id))
+            {
+                listed.insert(info.path.as_str());
+                items.push(FoundItem {
+                    name: info.name.clone(),
+                    detail: info.vendor.clone(),
+                    format: format.into(),
+                    path: info.path.clone(),
+                    readable: bundles.get(info.path.as_str()).is_none_or(|entry| entry.1),
+                });
+            }
         }
-        None => bundles
-            .iter()
-            .map(|(bundle, format)| FoundItem {
-                name: file_stem(bundle),
-                detail: String::new(),
-                format: (*format).to_string(),
-                path: bundle.display().to_string(),
-                readable: true,
-            })
-            .collect(),
-    };
+        items.extend(
+            bundles
+                .into_iter()
+                .filter(|(path, _)| !listed.contains(path))
+                .map(|(path, (format, readable))| FoundItem {
+                    name: file_stem(Path::new(path)),
+                    detail: String::new(),
+                    format: format.into(),
+                    path: path.into(),
+                    readable,
+                }),
+        );
+    }
     let total = items.len();
     let formats = format_counts(
         items.iter().map(|item| item.format.as_str()),
@@ -511,10 +502,7 @@ pub fn summary_with(progress: &dyn Fn(ScanProgressEvent)) -> LocalContentSummary
     );
     let (instruments, samples) = sound_summaries(&roots, &libraries(), progress);
     let summary = LocalContentSummary {
-        plugins: plugin_summary(
-            &oc_host::plugin_search_folders(),
-            oc_host::published_plugins(),
-        ),
+        plugins: plugin_summary(oc_host::published_scan_snapshot().as_deref()),
         instruments,
         samples,
         scanning: crate::plugin_inventory::refreshing(),
@@ -575,10 +563,25 @@ fn listed_plugins(
 /// on the same folder. Adding or removing a folder, which is how the user
 /// gets out of that, therefore answers from the settings alone.
 pub fn listing() -> LocalContentSummary {
-    let last = LAST_SUMMARY
+    let mut last = LAST_SUMMARY
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clone();
+    let snapshot = oc_host::published_scan_snapshot();
+    if let Some(snapshot) = snapshot.as_deref() {
+        let plugins = plugin_summary(Some(snapshot));
+        if let Some(last) = &mut last {
+            last.plugins = plugins;
+        } else {
+            let empty = plugin_summary(None);
+            last = Some(LocalContentSummary {
+                plugins,
+                instruments: empty.clone(),
+                samples: empty,
+                scanning: false,
+            });
+        }
+    }
     listing_from(
         last.as_ref(),
         &listed_plugins(
@@ -700,7 +703,15 @@ fn plugin_progress(progress: Option<oc_host::scanner::ScanProgress>) -> ScanProg
 /// Report the inventory scan's progress until `running` turns false.
 fn follow_plugin_scan(running: &dyn Fn() -> bool, progress: &dyn Fn(ScanProgressEvent)) {
     while running() {
-        progress(plugin_progress(oc_host::scanner::scan_progress()));
+        let mut event = plugin_progress(oc_host::scanner::scan_progress());
+        if let Some(path) = crate::plugin_inventory::waiting_folder() {
+            event.waiting = Some(
+                crate::folder_access::guarded_area(Path::new(&path))
+                    .map_or(ScanWait::Slow, |area| ScanWait::Permission { area }),
+            );
+            event.current = Some(path);
+        }
+        progress(event);
         std::thread::sleep(POLL_INTERVAL);
     }
 }
@@ -933,8 +944,23 @@ mod tests {
         info
     }
 
+    fn observed_plugin_summary(
+        folders: &[oc_host::PluginFolder],
+        inventory: &[oc_host::PluginInfo],
+    ) -> ContentSummary {
+        let mut observations =
+            oc_host::walk_plugin_roots(folders, &mut oc_host::DirectDirectoryAccess);
+        for bundle in observations.iter_mut().flat_map(|root| &mut root.bundles) {
+            if inventory.iter().any(|plugin| plugin.path == bundle.path) {
+                bundle.outcome = oc_host::BundleOutcome::Passed;
+            }
+        }
+        let snapshot = oc_host::merge_inventory(None, &observations, inventory, 1);
+        plugin_summary(Some(&snapshot))
+    }
+
     #[test]
-    fn before_a_scan_each_plugin_bundle_is_one_item() {
+    fn a_walk_lists_one_item_per_bundle_before_class_inspection() {
         let scratch = Scratch::new("plugins");
         let standard = scratch.dir("VST3");
         scratch.dir("VST3/Synth.vst3/Contents");
@@ -944,7 +970,7 @@ mod tests {
         scratch.file("Mine/Delay.clap", b"clap");
         scratch.dir("Mine/Comp.lv2");
 
-        let summary = plugin_summary(
+        let summary = observed_plugin_summary(
             &[
                 folder(&standard, oc_host::FolderOrigin::Standard),
                 folder(&user, oc_host::FolderOrigin::User),
@@ -952,7 +978,7 @@ mod tests {
                 folder(&standard, oc_host::FolderOrigin::HostSettings),
                 folder(&scratch.0.join("Missing"), oc_host::FolderOrigin::Standard),
             ],
-            None,
+            &[],
         );
 
         assert_eq!(summary.total, 4);
@@ -988,9 +1014,9 @@ mod tests {
             oc_host::builtin::builtin_plugin_list().remove(0),
         ];
 
-        let summary = plugin_summary(
+        let summary = observed_plugin_summary(
             &[folder(&root, oc_host::FolderOrigin::Standard)],
-            Some(&inventory),
+            &inventory,
         );
 
         assert_eq!(summary.total, 3);
@@ -1301,7 +1327,7 @@ mod tests {
     fn review_local_content_on_this_machine() {
         let started = std::time::Instant::now();
         let folders = oc_host::plugin_search_folders();
-        let plugins = plugin_summary(&folders, None);
+        let plugins = observed_plugin_summary(&folders, &[]);
         let plugin_time = started.elapsed();
         let started = std::time::Instant::now();
         let roots = sound_roots(

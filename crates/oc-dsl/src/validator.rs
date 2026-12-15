@@ -2956,6 +2956,8 @@ fn validate_automation_lanes<'a>(
     subject: SourceSubject,
 ) {
     let start = errors.len();
+    let lanes: Vec<_> = lanes.into_iter().collect();
+    validate_dynamic_eq_lanes(&lanes, effects, properties, owner, errors);
     for lane in lanes {
         let field = format!("{owner}.automation.{}", lane.param);
         if lane.ppq > 96000 {
@@ -3168,6 +3170,80 @@ fn validate_automation_lanes<'a>(
         }
     }
     emissions.attribute(start, errors.len(), subject);
+}
+
+fn validate_dynamic_eq_lanes(
+    lanes: &[&AutomationLane],
+    effects: &[Effect],
+    properties: &ProjectProperties,
+    owner: &str,
+    errors: &mut Vec<ValidationError>,
+) {
+    use crate::automation::{
+        DynamicEqLaneControl, DynamicEqLaneMode, LaneCurve, dynamic_eq_kind,
+        dynamic_eq_lane_control, dynamic_eq_octaves, resolve_effect,
+    };
+    let clock = crate::timing::ProjectClock::new(properties).ok();
+    let mut modes: HashMap<_, DynamicEqLaneMode> = HashMap::new();
+    let mut targets = Vec::new();
+    for lane in lanes
+        .iter()
+        .filter(|lane| lane.address.is_none() && !lane.muted)
+    {
+        let Some((effect, parameter)) = lane.effect_lane() else {
+            continue;
+        };
+        let Ok(index) = resolve_effect(effects, effect) else {
+            continue;
+        };
+        if effects[index].effect_type != EffectType::DynamicEq {
+            continue;
+        }
+        let Some((band, control)) = dynamic_eq_lane_control(parameter) else {
+            continue;
+        };
+        let bounds = if control == DynamicEqLaneControl::Width {
+            clock.as_ref().and_then(|clock| {
+                LaneCurve::new(lane, clock, 48_000, |value| {
+                    dynamic_eq_octaves(value).ok_or_else(|| "width requires octaves".into())
+                })
+                .ok()?
+                .value_bounds()
+            })
+        } else {
+            None
+        };
+        modes
+            .entry((index, band))
+            .or_default()
+            .observe(control, bounds);
+        targets.push((lane, index, band, control, bounds));
+    }
+    for (lane, index, band, control, bounds) in targets {
+        let effect = &effects[index];
+        let param = |suffix| {
+            let name = format!("{band}_{suffix}");
+            effect
+                .params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|entry| &entry.1)
+        };
+        if let Some(kind) = modes[&(index, band)].inactive(
+            control,
+            param("type").and_then(dynamic_eq_kind).unwrap_or_default(),
+            param("width")
+                .and_then(dynamic_eq_octaves)
+                .unwrap_or_default(),
+            bounds,
+        ) {
+            errors.push(ValidationError::InactiveDynamicEqLane {
+                owner: owner.into(),
+                lane: lane.param.clone(),
+                kind,
+            });
+        }
+    }
 }
 
 /// General MIDI control names a control lane may use on a built-in synth track.
@@ -4540,6 +4616,10 @@ fn dynamic_eq_channel(name: &str) -> bool {
 }
 
 fn validate_dynamic_eq(params: &[(String, ParamValue)], errors: &mut Vec<ValidationError>) {
+    let fields: HashMap<_, _> = params
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect();
     for (name, value) in params {
         if name == oc_device_schema::effect_slot::SlotControl::WET_ID {
             continue;
@@ -4617,13 +4697,7 @@ fn validate_dynamic_eq(params: &[(String, ParamValue)], errors: &mut Vec<Validat
                 }
             }
             DynamicEqField::Width => {
-                let number = match value {
-                    ParamValue::Number(number) => Some(*number),
-                    ParamValue::String(text) => {
-                        oc_device_schema::ParamUnit::Octaves.parse_suffixed_number(text)
-                    }
-                    _ => None,
-                };
+                let number = crate::automation::dynamic_eq_octaves(value);
                 if let Some(number) = number {
                     validate_finite_range(
                         &field_name,
@@ -4632,6 +4706,20 @@ fn validate_dynamic_eq(params: &[(String, ParamValue)], errors: &mut Vec<Validat
                         oc_device_schema::DYNAMIC_EQ_MAX_WIDTH_OCTAVES,
                         errors,
                     );
+                    let band = name.trim_end_matches("_width");
+                    let kind = fields
+                        .get(format!("{band}_type").as_str())
+                        .and_then(|value| crate::automation::dynamic_eq_kind(value))
+                        .unwrap_or_default();
+                    if oc_device_schema::validate_dynamic_eq_width(
+                        kind,
+                        number,
+                        fields.contains_key(format!("{band}_q").as_str()),
+                    )
+                    .is_err()
+                    {
+                        invalid(errors);
+                    }
                 } else {
                     invalid(errors);
                 }
@@ -6696,6 +6784,41 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_eq_automation_respects_the_reachable_width_mode() {
+        let report = |settings: &str, lanes: &str| {
+            let source = format!(
+                "@project\n@bus wet\n  routes: [master]\n  effects:\n    - dynamic_eq: {settings}\n  automation: {lanes}\n"
+            );
+            validate(&crate::parse(&source).unwrap())
+                .err()
+                .unwrap_or_default()
+        };
+        let q = "fx1.band1_q {1:1=1, 2:1=3}";
+        assert!(report("band1_width=1", q).iter().any(|error| matches!(
+            error,
+            ValidationError::InactiveDynamicEqLane {
+                kind: crate::automation::DynamicEqLaneError::QHiddenByWidth,
+                ..
+            }
+        )));
+        let shelf = "fx1.band1_width {1:1=1, 2:1=2}";
+        assert!(
+            report("band1_type=low_shelf", shelf)
+                .iter()
+                .any(|error| matches!(
+                    error,
+                    ValidationError::InactiveDynamicEqLane {
+                        kind: crate::automation::DynamicEqLaneError::WidthInactive,
+                        ..
+                    }
+                ))
+        );
+        let moving = format!("{q}\n  automation: fx1.band1_width {{1:1=1, 2:1=0}}");
+        assert!(report("band1_width=1", &moving).is_empty());
+        assert!(!report("band1_width=1, band1_q=2", q).is_empty());
+    }
+
+    #[test]
     fn dynamic_eq_validates_numeric_ranges_and_param_names() {
         let valid = crate::parse(
             "@project\n@track t | instrument: piano/acoustic_grand\n  effects:\n    - dynamic_eq: band1_enabled=true, band1_type=bell, band1_freq=1kHz, band1_q=1, band1_gain=+3dB, band1_dynamic=true, band1_threshold=-30dB, band1_range=-6dB, band1_attack=10ms, band1_release=120ms, low_cut_enabled=true, low_cut_freq=30Hz, low_cut_q=0.707, high_cut_enabled=true, high_cut_freq=18kHz\n",
@@ -6708,7 +6831,7 @@ mod tests {
         .unwrap();
         assert!(validate(&seventh).is_ok());
         let width = crate::parse(
-            "@project\n@master\n  effects:\n    - dynamic_eq: band1_q=2, band1_width=1.25oct, band2_width=0\n",
+            "@project\n@master\n  effects:\n    - dynamic_eq: band1_width=1.25oct, band2_q=2, band2_width=0\n",
         )
         .unwrap();
         assert!(validate(&width).is_ok());

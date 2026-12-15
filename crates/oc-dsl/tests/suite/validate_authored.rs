@@ -1263,6 +1263,32 @@ fn warnings_never_hide_an_error_or_move_the_first_excess_site() {
 }
 
 #[test]
+fn authored_dynamic_eq_reports_dormant_modes_and_accepts_crossing_zero() {
+    let diagnostics = |settings: &str, lanes: &str| {
+        let text = format!("@bus wet\n  effects:\n    - dynamic_eq: {settings}\n{lanes}");
+        let doc = parse_document(&text).unwrap();
+        validate(&doc)
+    };
+    let q = "@clip q | automation: bus(wet).fx1.band1_q\n  @1 2\n";
+    assert!(
+        diagnostics("band1_width=1", q)
+            .iter()
+            .any(|issue| issue.code() == "authored.inactive_dynamic_eq")
+    );
+    let width = "@clip width | automation: bus(wet).fx1.band1_width\n  @1 1\n  @2 0\n";
+    assert!(
+        diagnostics("band1_type=low_shelf", width)
+            .iter()
+            .any(|issue| issue.code() == "authored.inactive_dynamic_eq")
+    );
+    assert!(
+        !diagnostics("band1_width=1", &format!("{q}{width}"))
+            .iter()
+            .any(|issue| issue.code() == "authored.inactive_dynamic_eq")
+    );
+}
+
+#[test]
 fn dynamic_eq_width_checks_authored_fields_before_defaults() {
     let source = |params: &str| format!("@bus wet\n  effects:\n    - dynamic_eq: {params}");
     for params in [

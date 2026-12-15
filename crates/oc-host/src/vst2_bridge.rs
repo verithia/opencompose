@@ -296,7 +296,13 @@ fn connect<T: serde::de::DeserializeOwned>(
     }
     let helper = helper_path().ok_or("The OpenCompose Intel plugin worker is missing")?;
     let header = encode_header(&request).map_err(|error| error.to_string())?;
-    let key = startup::SetupKey::new(&request.plugin, &helper, &header, state);
+    let format = if request.vst3.is_some() {
+        crate::PluginFormat::Vst3
+    } else {
+        crate::PluginFormat::Vst2
+    };
+    let binary = crate::scanner::bundle_identity(&request.plugin, format);
+    let key = startup::SetupKey::new(binary, &helper, &header, state);
     startup::admit(key, || {
         let mut command = Command::new("/usr/bin/arch");
         command.arg("-x86_64").arg(helper);

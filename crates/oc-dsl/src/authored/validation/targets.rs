@@ -56,6 +56,66 @@ fn payload(target: &CanonicalTarget) -> usize {
     port + point
 }
 
+struct EqTarget {
+    band_key: CanonicalTarget,
+    control: automation::DynamicEqLaneControl,
+    kind: usize,
+    width: f64,
+}
+
+impl EqTarget {
+    fn new(target: &CanonicalTarget, fx: &Effect) -> Option<Self> {
+        if fx.device != EffectType::DynamicEq {
+            return None;
+        }
+        let CanonicalPoint::EffectParameter {
+            effect,
+            parameter: CanonicalParameter::Schema(parameter),
+        } = &target.point
+        else {
+            return None;
+        };
+        let (band, control) = automation::dynamic_eq_lane_control(parameter)?;
+        let field = |suffix| {
+            let name = format!("{band}_{suffix}");
+            fx.attributes.iter().find_map(|(id, value)| {
+                let ParameterIdentity::SchemaPath(path) = id else {
+                    return None;
+                };
+                (path.parts().len() == 1 && path.parts()[0] == name).then_some(value)
+            })
+        };
+        let width = field("width").and_then(eq_width).unwrap_or_default();
+        let kind = match field("type") {
+            Some(Value::Text(label) | Value::Symbol(label)) => {
+                oc_device_schema::dynamic_eq_band_code(label).unwrap_or_default()
+            }
+            _ => 0,
+        };
+        let mut band_key = target.clone();
+        band_key.point = CanonicalPoint::EffectParameter {
+            effect: effect.clone(),
+            parameter: CanonicalParameter::Schema(band.to_owned()),
+        };
+        Some(Self {
+            band_key,
+            control,
+            kind,
+            width,
+        })
+    }
+}
+
+fn eq_width(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(value) => Some(*value),
+        Value::Text(text) | Value::Symbol(text) => {
+            oc_device_schema::ParamUnit::Octaves.parse_suffixed_number(text)
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Context<'a> {
     pub(super) fn instrument_preset(&self, clip: &str, name: &str) -> Option<&'a PresetDefinition> {
         let d = self.entries.get(&(clip, name))?;
@@ -66,6 +126,15 @@ impl<'a> Context<'a> {
         a: &Address,
         mapped: Option<(f64, f64)>,
     ) -> Result<(CanonicalTarget, Option<ValueRule>), Box<F>> {
+        self.resolved_target(a, mapped)
+            .map(|(target, rule, _)| (target, rule))
+    }
+
+    fn resolved_target(
+        &self,
+        a: &Address,
+        mapped: Option<(f64, f64)>,
+    ) -> Result<(CanonicalTarget, Option<ValueRule>, Option<EqTarget>), Box<F>> {
         let bad = || Box::new(F::UnknownTarget { target: a.clone() });
         let binding_error = |error| match error {
             RouteIssue::NeedsOutputFacts => Box::new(F::OutputFacts {
@@ -99,6 +168,7 @@ impl<'a> Context<'a> {
             .map_err(|_| bad())?;
         let mut rule = ValueRule::target(a);
         let mut device = preset.map(|p| Device::Preset(p.id));
+        let mut eq = None;
         if let Some(selector) = a.effect_selector() {
             let (index, fx) = match a {
                 Address::BusEffect { bus, .. } => self
@@ -137,6 +207,7 @@ impl<'a> Context<'a> {
                     _ => {}
                 }
             }
+            eq = EqTarget::new(&target, fx);
         }
         if let (Some(d), Some(param)) = (device, a.parameter_identity())
             && let Some(issue) = self.missing_id(d, param)
@@ -210,7 +281,7 @@ impl<'a> Context<'a> {
             }
             _ => {}
         }
-        Ok((target, rule))
+        Ok((target, rule, eq))
     }
 
     /// Whole-preset ownership is authored, including muted local lanes. The
@@ -267,6 +338,8 @@ impl<'a> Context<'a> {
         let mut targets = HashMap::new();
         let mut ids = HashMap::new();
         let mut streams = Vec::new();
+        let mut modes: HashMap<_, automation::DynamicEqLaneMode> = HashMap::new();
+        let mut eq_lanes = Vec::new();
         for clip in self.project.definitions() {
             let ClipContent::Automation(a) = &clip.content else {
                 continue;
@@ -281,13 +354,32 @@ impl<'a> Context<'a> {
                     continue;
                 }
             };
-            let (target, rule) = match self.target(&a.target, mapped) {
+            let (target, rule, eq) = match self.resolved_target(&a.target, mapped) {
                 Ok(target) => target,
                 Err(error) => {
                     r.issue(site, *error)?;
                     continue;
                 }
             };
+            if let Some(eq) = eq {
+                let bounds = mapped.or_else(|| {
+                    if a.mode
+                        .is_some_and(|mode| mode != crate::ast::LaneMode::Envelope)
+                    {
+                        return None;
+                    }
+                    a.points
+                        .iter()
+                        .filter_map(|point| eq_width(&point.value))
+                        .map(|value| (value, value))
+                        .reduce(|(min, max), (value, _)| (min.min(value), max.max(value)))
+                });
+                modes
+                    .entry(eq.band_key.clone())
+                    .or_default()
+                    .observe(eq.control, bounds);
+                eq_lanes.push((site, &a.target, eq, bounds));
+            }
             if let Some(rule) = rule {
                 for point in &a.points {
                     if !rule.accepts(&point.value) {
@@ -323,6 +415,18 @@ impl<'a> Context<'a> {
                 groups.push(i);
             }
             targets.insert(clip.id, (clip, a, groups));
+        }
+        for (site, target, eq, bounds) in eq_lanes {
+            if let Some(kind) = modes[&eq.band_key].inactive(eq.control, eq.kind, eq.width, bounds)
+            {
+                r.issue(
+                    site,
+                    F::InactiveDynamicEq {
+                        target: target.clone(),
+                        kind,
+                    },
+                )?;
+            }
         }
         for row in &self.project.tracks {
             for p in &row.placements {

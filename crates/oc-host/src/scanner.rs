@@ -10,29 +10,35 @@ pub(crate) mod parent_lifetime;
 pub use parameter_inventory::{PluginParameterInventory, inspect_plugin_parameters};
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A timeout quarantines a bundle for a day, not forever: the stall may have
 /// been the machine, not the plugin.
 const TIMEOUT_QUARANTINE_SECS: u64 = 24 * 60 * 60;
 
+use oc_audio::bounded_file::{BoundedRegularFile, FileStamp};
 use serde::{Deserialize, Serialize};
 
 use super::resolution::{self, PluginQuery};
-use super::{PluginFormat, PluginInfo, discover_plugin_files, display_path};
+use super::{BundleOutcome, PluginFormat, PluginInfo, discover_plugin_files, display_path};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 /// Schema of every receipt this host writes.
 const RECEIPT_SCHEMA: &str = "opencompose_plugin_scan_receipt_v1";
+// The outer receipt tag is stable. The host version also identifies the
+// descriptor contract, so name-only VST3 receipts are scanned again.
+const VST3_CLASS_RECEIPT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/vst3-cid");
 const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A helper's JSON inventory is far smaller than this; the bound keeps a
 /// broken or malicious helper from allocating without limit.
 const MAX_HELPER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// Diagnostics are read for the receipt, not for the user's console.
 const MAX_HELPER_STDERR_BYTES: usize = 64 * 1024;
+const MAX_RECEIPT_FILE_BYTES: usize = 64 * 1024 * 1024;
 /// CLI flag that runs the scanner as a helper.
 pub const HELPER_MODE_ARG: &str = "--opencompose-plugin-scan-helper";
 
@@ -79,6 +85,9 @@ pub struct BundleIdentity {
     pub path: String,
     pub modified_nanos: Option<u64>,
     pub bytes: u64,
+    // Older receipts keep their schema and are refreshed when the binary is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<FileStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +172,18 @@ impl Drop for ProgressPass {
 /// skipped. Each bundle still runs at most once per pass, so one that keeps
 /// crashing costs one bounded helper run.
 pub fn scan_discovered_plugins_isolated(force: bool) -> (Vec<PluginInfo>, ScanReport) {
+    let (plugins, report, _) = scan_observed_files(discover_plugin_files(), force);
+    (plugins, report)
+}
+
+pub(crate) fn scan_observed_files(
+    files: Vec<(PathBuf, PluginFormat)>,
+    force: bool,
+) -> (
+    Vec<PluginInfo>,
+    ScanReport,
+    std::collections::HashMap<String, BundleOutcome>,
+) {
     let request = dispatch::request();
     let receipt_file = receipts_path();
     let receipts = receipt_file
@@ -170,8 +191,8 @@ pub fn scan_discovered_plugins_isolated(force: bool) -> (Vec<PluginInfo>, ScanRe
         .map(read_receipts)
         .unwrap_or_default();
     let _pass = ProgressPass;
-    scan_files_isolated(
-        discover_plugin_files(),
+    scan_files_with_outcomes(
+        files,
         force || rescan_requested(),
         &receipts,
         receipt_file.as_deref(),
@@ -225,20 +246,31 @@ fn quarantines(receipt: &PluginScanReceipt, now_unix: u64) -> bool {
     };
     status_quarantines
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(&receipt.path), receipt.format)
-        && receipt.binary.as_ref() == Some(&bundle_identity(Path::new(&receipt.path)))
+        && receipt.binary.as_ref()
+            == Some(&bundle_identity(Path::new(&receipt.path), receipt.format))
 }
 
-pub(super) fn bundle_identity(bundle: &Path) -> BundleIdentity {
-    let binary = super::bundle::binary_path(bundle).unwrap_or_else(|| bundle.to_path_buf());
-    let metadata = fs::metadata(&binary).ok();
-    BundleIdentity {
-        path: binary.to_string_lossy().into_owned(),
-        modified_nanos: metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos() as u64),
-        bytes: metadata.map(|metadata| metadata.len()).unwrap_or(0),
+pub(super) fn bundle_identity(bundle: &Path, format: PluginFormat) -> BundleIdentity {
+    let binary = match format {
+        PluginFormat::Vst2 => crate::vst2::resolve_executable(bundle).ok(),
+        PluginFormat::Clap => crate::clap_module::resolve_executable(bundle).ok(),
+        _ => crate::bundle::binary_path(bundle),
+    };
+    BundleIdentity::from_executable(binary.as_deref().unwrap_or(bundle))
+}
+
+impl BundleIdentity {
+    pub(crate) fn from_executable(path: &Path) -> Self {
+        let stamp = crate::plugin_identity::open_executable(path)
+            .and_then(|file| FileStamp::read(&file).ok());
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            modified_nanos: stamp
+                .and_then(|stamp| stamp.modified.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos() as u64),
+            bytes: stamp.map_or(0, |stamp| stamp.length),
+            stamp,
+        }
     }
 }
 
@@ -294,8 +326,13 @@ fn select_plugin(
         .plugins
         .iter()
         .filter(|info| info.format == format && info.path == path);
-    // An exact class ID or name takes precedence over a normalized sibling.
-    if let Some(info) = resolution::resolve_candidates(candidates.clone(), query) {
+    // Exact class aliases remain ambiguous even if they also name the bundle.
+    let matched = if format == PluginFormat::Vst3 {
+        resolution::resolve_vst3(candidates.clone(), query).ok()?
+    } else {
+        resolution::resolve_candidates(candidates.clone(), query)
+    };
+    if let Some(info) = matched {
         return Some(info.clone());
     }
     // A path or bundle id identifies the bundle; pick its default class.
@@ -319,6 +356,7 @@ fn select_plugin(
 /// retried in a loop.
 ///
 /// `progress` hears the pass's size first, then each helper start and finish.
+#[cfg(test)]
 fn scan_files_isolated<R: Into<dispatch::Attempt>>(
     files: Vec<(PathBuf, PluginFormat)>,
     force: bool,
@@ -327,8 +365,26 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
     scan: &(dyn Fn(&str, PluginFormat) -> R + Sync),
     progress: &(dyn Fn(ScanProgress) + Sync),
 ) -> (Vec<PluginInfo>, ScanReport) {
+    let (plugins, report, _) =
+        scan_files_with_outcomes(files, force, receipts, receipt_file, scan, progress);
+    (plugins, report)
+}
+
+fn scan_files_with_outcomes<R: Into<dispatch::Attempt>>(
+    files: Vec<(PathBuf, PluginFormat)>,
+    force: bool,
+    receipts: &[PluginScanReceipt],
+    receipt_file: Option<&Path>,
+    scan: &(dyn Fn(&str, PluginFormat) -> R + Sync),
+    progress: &(dyn Fn(ScanProgress) + Sync),
+) -> (
+    Vec<PluginInfo>,
+    ScanReport,
+    std::collections::HashMap<String, BundleOutcome>,
+) {
     let now = now_unix();
     let mut report = ScanReport::default();
+    let mut outcomes = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
     // One slot per bundle in discovery order, so the inventory order does not
     // depend on which helper finishes first.
@@ -353,10 +409,12 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         let quarantined = quarantining_receipt(receipts, &path, now).is_some();
         if quarantined && !force {
             log::warn!("Skipping quarantined plugin bundle: {path}");
+            outcomes.insert(path, BundleOutcome::Quarantined);
             continue;
         }
         if !force && let Some(receipt) = reusable_receipt(receipts, &path, format) {
             report.reused += 1;
+            outcomes.insert(path, BundleOutcome::Passed);
             slots.push(receipt.plugins.clone());
             continue;
         }
@@ -384,13 +442,19 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         } else {
             shared += 1;
         }
-        if matches!(
-            receipt.status,
-            ScanStatus::Crashed | ScanStatus::Failed | ScanStatus::TimedOut
-        ) {
+        let outcome = match receipt.status {
+            ScanStatus::Passed => BundleOutcome::Passed,
+            ScanStatus::Failed => BundleOutcome::Failed,
+            ScanStatus::Crashed => BundleOutcome::Crashed,
+            ScanStatus::TimedOut => BundleOutcome::TimedOut,
+            ScanStatus::HelperMissing => BundleOutcome::NotInspected,
+        };
+        outcomes.insert(pending[index].1.clone(), outcome);
+        if outcome.passed() {
+            slots[slot] = receipt.plugins.clone();
+        } else {
             report.failed += 1;
         }
-        slots[slot] = receipt.plugins.clone();
         if launched {
             fresh.push(receipt);
         }
@@ -406,10 +470,18 @@ fn scan_files_isolated<R: Into<dispatch::Attempt>>(
         report.retried,
         report.failed
     );
-    (slots.into_iter().flatten().collect(), report)
+    (slots.into_iter().flatten().collect(), report, outcomes)
 }
 
 /// A passing receipt that still describes the bundle on disk.
+fn receipt_version(format: PluginFormat) -> &'static str {
+    if format == PluginFormat::Vst3 {
+        VST3_CLASS_RECEIPT_VERSION
+    } else {
+        HOST_VERSION
+    }
+}
+
 fn reusable_receipt<'a>(
     receipts: &'a [PluginScanReceipt],
     path: &str,
@@ -420,9 +492,11 @@ fn reusable_receipt<'a>(
         .find(|receipt| receipt.path == path && receipt.format == format)?;
     (receipt.status == ScanStatus::Passed
         && receipt.schema == RECEIPT_SCHEMA
-        && receipt.host_version.as_deref() == Some(HOST_VERSION)
+        && receipt.host_version.as_deref() == Some(receipt_version(format))
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(path), format)
-        && receipt.binary.as_ref() == Some(&bundle_identity(Path::new(path))))
+        && receipt.binary.as_ref().is_some_and(|binary| {
+            binary.stamp.is_some() && *binary == bundle_identity(Path::new(path), format)
+        }))
     .then_some(receipt)
 }
 
@@ -502,7 +576,11 @@ fn run_pending<R: Into<dispatch::Attempt>>(
 fn scan_candidate(path: &str, format: PluginFormat) -> Option<PluginScanReceipt> {
     let request = dispatch::request();
     let force = rescan_requested();
-    let receipts = if force { Vec::new() } else { load_receipts() };
+    let receipts = if force {
+        Arc::default()
+    } else {
+        load_receipts()
+    };
     scan_candidate_with_receipts(path, format, &receipts, || {
         let dispatch::Attempt { receipt, launched } = request.scan(path, format, || {
             scan_bundle_isolated(Path::new(path), format, scan_timeout())
@@ -601,6 +679,23 @@ pub(super) fn resolve_plugin_isolated(
     files.dedup_by(|left, right| left.0 == right.0);
     resolve_bundle_from(query, format, files, scan_candidate)
         .or_else(|| resolve_scanned_class(&load_receipts(), query, format))
+}
+
+/// A matching receipt attests the full audio class list for one selected
+/// installation, including siblings that may share its legacy name.
+pub(super) fn verified_vst3_bundle_classes(info: &PluginInfo) -> Vec<PluginInfo> {
+    let receipts = load_receipts();
+    let Some(receipt) = reusable_receipt(&receipts, &info.path, PluginFormat::Vst3) else {
+        return Vec::new();
+    };
+    if !receipt
+        .plugins
+        .iter()
+        .any(|class| crate::plugin_state::same_vst3_class(class, info))
+    {
+        return Vec::new();
+    }
+    receipt.plugins.clone()
 }
 
 fn resolve_scanned_class(
@@ -722,8 +817,8 @@ fn new_receipt(path: &Path, format: PluginFormat) -> PluginScanReceipt {
         duration_ms: 0,
         exit_code: None,
         error: None,
-        binary: Some(bundle_identity(path)),
-        host_version: Some(HOST_VERSION.to_string()),
+        binary: Some(bundle_identity(path, format)),
+        host_version: Some(receipt_version(format).to_string()),
         runtime: ScanRuntime::Native,
         plugins: Vec::new(),
     }
@@ -1074,7 +1169,7 @@ fn run_helper_cli_for_runtime(args: &[String], runtime: ScanRuntime) -> Result<(
             .into_iter()
             .filter(|class| class.category == "Audio Module Class")
             .map(|class| PluginInfo {
-                id: format!("vst3:{}", class.name.replace(' ', "_").to_lowercase()),
+                id: crate::vst3_class_id_selector(class.cid),
                 name: class.name,
                 vendor: class.vendor,
                 format: PluginFormat::Vst3,
@@ -1111,7 +1206,11 @@ fn run_helper_cli_for_runtime(args: &[String], runtime: ScanRuntime) -> Result<(
         plugin.state_abi = Some(format!(
             "{}:{}:{}:{state_kind}",
             format,
-            plugin.id,
+            if plugin.format == PluginFormat::Vst3 {
+                crate::legacy_vst3_selector(&plugin.name)
+            } else {
+                plugin.id.clone()
+            },
             plugin.version.as_deref().unwrap_or("unknown")
         ));
     }
@@ -1194,16 +1293,53 @@ fn receipts_path() -> Option<PathBuf> {
 }
 
 fn read_receipts(path: &Path) -> Vec<PluginScanReceipt> {
-    fs::read(path)
+    crate::plugin_state_io::read_regular_state_file(path, MAX_RECEIPT_FILE_BYTES)
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_default()
 }
 
-fn load_receipts() -> Vec<PluginScanReceipt> {
+#[derive(Default)]
+struct ReceiptCache(Mutex<Option<CachedReceipts>>);
+
+struct CachedReceipts {
+    path: PathBuf,
+    stamp: FileStamp,
+    receipts: Arc<[PluginScanReceipt]>,
+}
+
+impl ReceiptCache {
+    fn load(&self, path: &Path) -> Option<Arc<[PluginScanReceipt]>> {
+        let mut cached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let file = BoundedRegularFile::open(path, MAX_RECEIPT_FILE_BYTES).ok()?;
+        let stamp = FileStamp::read(file.handle()).ok()?;
+        if let Some(cached) = cached
+            .as_ref()
+            .filter(|entry| entry.path == path && entry.stamp == stamp)
+        {
+            return Some(cached.receipts.clone());
+        }
+        let (bytes, handle) = file.read_with_handle().ok()?;
+        if FileStamp::read(&handle).ok()? != stamp {
+            return None;
+        }
+        let receipts: Vec<PluginScanReceipt> = serde_json::from_slice(&bytes).ok()?;
+        let receipts = Arc::from(receipts);
+        *cached = Some(CachedReceipts {
+            path: path.to_owned(),
+            stamp,
+            receipts: Arc::clone(&receipts),
+        });
+        Some(receipts)
+    }
+}
+
+fn load_receipts() -> Arc<[PluginScanReceipt]> {
+    static CACHE: std::sync::LazyLock<ReceiptCache> =
+        std::sync::LazyLock::new(ReceiptCache::default);
     receipts_path()
         .as_deref()
-        .map(read_receipts)
+        .and_then(|path| CACHE.load(path))
         .unwrap_or_default()
 }
 
@@ -1239,6 +1375,14 @@ fn record_receipts(path: &Path, fresh: &[PluginScanReceipt]) {
 }
 
 fn merge_receipts(path: &Path, fresh: &[&PluginScanReceipt]) -> io::Result<()> {
+    merge_receipts_with_limit(path, fresh, MAX_RECEIPT_FILE_BYTES)
+}
+
+fn merge_receipts_with_limit(
+    path: &Path,
+    fresh: &[&PluginScanReceipt],
+    limit: usize,
+) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -1261,7 +1405,8 @@ fn merge_receipts(path: &Path, fresh: &[&PluginScanReceipt]) -> io::Result<()> {
                 old.path == receipt.path
                     && old.format == receipt.format
                     && old.binary != receipt.binary
-            }) || receipt.binary.as_ref() == Some(&bundle_identity(Path::new(&receipt.path)))
+            }) || receipt.binary.as_ref()
+                == Some(&bundle_identity(Path::new(&receipt.path), receipt.format))
         })
         .collect();
     receipts.retain(|old| {
@@ -1271,9 +1416,37 @@ fn merge_receipts(path: &Path, fresh: &[&PluginScanReceipt]) -> io::Result<()> {
     });
     receipts.extend(current.into_iter().cloned());
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(&serde_json::to_vec_pretty(&receipts)?)?;
+    let mut writer = ReceiptWriter {
+        output: BufWriter::new(temp.as_file_mut()),
+        remaining: limit,
+    };
+    serde_json::to_writer_pretty(&mut writer, &receipts)?;
+    writer.flush()?;
+    drop(writer);
     temp.persist(path)?;
     Ok(())
+}
+
+struct ReceiptWriter<'a> {
+    output: BufWriter<&'a mut fs::File>,
+    remaining: usize,
+}
+
+impl Write for ReceiptWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::other(
+                "plugin scan receipt catalog exceeds its size limit",
+            ));
+        }
+        let written = self.output.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 #[cfg(test)]
@@ -1589,8 +1762,7 @@ mod tests {
     fn native_failure_does_not_quarantine_the_translated_vst2_runtime() {
         let fixture = QuarantineFixture::new("translated-vst2");
         fixture.write_binary(&[0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]);
-        let mut receipt = fixture.failed_receipt();
-        receipt.format = PluginFormat::Vst2;
+        let mut receipt = new_receipt(&fixture.bundle, PluginFormat::Vst2);
         assert!(!quarantines(&receipt, now_unix()));
         receipt.runtime = ScanRuntime::IntelVst2Playback;
         assert!(quarantines(&receipt, now_unix()));
@@ -1601,6 +1773,86 @@ mod tests {
         );
         receipt.runtime = ScanRuntime::Native;
         assert!(reusable_receipt(&[receipt], &path, PluginFormat::Vst2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_replacement_with_the_same_mtime_invalidates_the_receipt() {
+        let fixture = QuarantineFixture::new("same-size-replacement");
+        let bundle = fixture.path();
+        let receipt = passed_receipt(&bundle, PluginFormat::Vst3, Vec::new());
+        let binary = super::super::bundle::binary_path(&fixture.bundle).unwrap();
+        let metadata = fs::metadata(&binary).unwrap();
+        let temporary = tempfile::NamedTempFile::new_in(binary.parent().unwrap()).unwrap();
+        fs::write(temporary.path(), vec![0; metadata.len() as usize]).unwrap();
+        temporary
+            .as_file()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        temporary.persist(&binary).unwrap();
+        let current = bundle_identity(&fixture.bundle, PluginFormat::Vst3);
+        let previous = receipt.binary.as_ref().unwrap();
+        assert_eq!(current.modified_nanos, previous.modified_nanos);
+        assert_eq!(current.bytes, previous.bytes);
+        assert!(reusable_receipt(&[receipt], &bundle, PluginFormat::Vst3).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn receipt_tracks_the_actual_executable_of_a_renamed_vst2_bundle() {
+        let directory = tempfile::tempdir().unwrap();
+        let bundle = directory.path().join("Renamed.vst");
+        let binary = bundle.join("Contents/MacOS/Original");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"first").unwrap();
+        let path = bundle.to_str().unwrap();
+        let format = PluginFormat::Vst2;
+        let receipt = passed_receipt(path, format, Vec::new());
+        assert_eq!(
+            receipt.binary.as_ref().unwrap().path,
+            binary.to_str().unwrap()
+        );
+        assert!(reusable_receipt(std::slice::from_ref(&receipt), path, format).is_some());
+        let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+        fs::rename(&bundle, directory.path().join("previous.vst")).unwrap();
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"other").unwrap();
+        fs::File::open(&binary)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(reusable_receipt(&[receipt], path, format).is_none());
+    }
+
+    #[test]
+    fn receipt_cache_reuses_unchanged_catalogs_and_reloads_published_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts.json");
+        let first = passed_receipt("one.clap", PluginFormat::Clap, Vec::new());
+        let second = passed_receipt("two.clap", PluginFormat::Clap, Vec::new());
+        let cache = ReceiptCache::default();
+        merge_receipts(&path, &[&first]).unwrap();
+        let original = cache.load(&path).unwrap();
+        assert!(Arc::ptr_eq(&original, &cache.load(&path).unwrap()));
+        merge_receipts(&path, &[&second]).unwrap();
+        let updated = cache.load(&path).unwrap();
+        assert!(!Arc::ptr_eq(&original, &updated));
+        assert_eq!(updated.len(), 2);
+    }
+
+    #[test]
+    fn a_catalog_over_the_write_limit_leaves_the_previous_receipts_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts.json");
+        let first = passed_receipt("one.clap", PluginFormat::Clap, Vec::new());
+        let second = passed_receipt("two.clap", PluginFormat::Clap, Vec::new());
+        merge_receipts(&path, &[&first]).unwrap();
+        let limit = fs::metadata(&path).unwrap().len() as usize;
+        merge_receipts_with_limit(&path, &[&first], limit).unwrap();
+        assert!(merge_receipts_with_limit(&path, &[&second], limit).is_err());
+        let receipts = read_receipts(&path);
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].path, "one.clap");
     }
 
     #[test]
@@ -2321,19 +2573,6 @@ mod tests {
         assert!(receipt.error.is_some());
     }
 
-    /// A temporary directory holding one bundle directory.
-    #[cfg(target_os = "macos")]
-    fn bundle_root(tag: &str, bundle: &str) -> (PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join(format!(
-            "ocp-scan-{tag}-{}-{}",
-            std::process::id(),
-            now_unix()
-        ));
-        let path = base.join(bundle);
-        fs::create_dir_all(&path).expect("create the bundle");
-        (base, path)
-    }
-
     /// A bundle path whose bytes are not valid UTF-8.
     ///
     /// APFS refuses to create such a name, so the path is built in memory; a
@@ -2394,10 +2633,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_au_pass_lists_a_component_with_a_path() {
-        let (base, bundle) = bundle_root("au", "Legacy.component");
-        let mut listed = Vec::new();
-        crate::au_instance::collect_au_bundles(&base, &mut listed);
-        let _ = fs::remove_dir_all(&base);
+        let base = tempfile::tempdir().unwrap();
+        let bundle = base.path().join("Legacy.component");
+        fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let files = crate::discover_plugin_files_in(base.path());
+        assert_eq!(files, [(bundle.clone(), PluginFormat::Au)]);
+        assert!(crate::au_instance::inspect_bundle_inventory(&bundle).is_err());
+        // A valid legacy package has a plist but no AudioComponents table.
+        fs::write(
+            bundle.join("Contents/Info.plist"),
+            br#"<plist version="1.0"><dict/></plist>"#,
+        )
+        .unwrap();
+        let listed = crate::au_instance::inspect_bundle_inventory(&bundle).unwrap();
 
         assert_eq!(listed.len(), 1);
         assert!(!listed[0].id.is_empty(), "an AU id is never empty");
@@ -2426,8 +2674,7 @@ mod tests {
         let bundle = root.join("Legacy.vst3");
         fs::create_dir_all(&bundle).expect("create the non-UTF-8 directory");
 
-        let mut found = Vec::new();
-        super::super::collect_plugin_files(&root, super::super::MAX_BUNDLE_DEPTH, &mut found);
+        let found = crate::discover_plugin_files_in(&root);
         let _ = fs::remove_dir_all(&base);
 
         assert_eq!(found.len(), 1, "found {found:?}");
