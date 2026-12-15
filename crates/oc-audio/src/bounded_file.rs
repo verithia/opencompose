@@ -8,6 +8,9 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
+mod identity;
+pub use identity::{FileIdentity, FileStamp, identity_of};
+
 /// A path-free classification of the operation that actually failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileAccess {

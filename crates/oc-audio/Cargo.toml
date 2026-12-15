@@ -36,6 +36,7 @@ core-foundation-sys = { version = "0.8", optional = true }
 coreaudio-sys = { version = "0.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 windows = { version = "0.54", optional = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
