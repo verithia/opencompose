@@ -2,9 +2,10 @@
  * Toolbar interaction tests.
  * Tests transport controls, tempo input, and button rendering.
  */
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, onTestFinished, vi } from "vitest";
 import { render, fireEvent, within } from "@solidjs/testing-library";
-import { invokeMock, makeSnapshot, makeSavedFile, expectInvoked, TRANSPORT_PLAYING, TRANSPORT_STOPPED, saveDialogMock } from "../setup";
+import { invokeMock, listenMock, makeSnapshot, makeSavedFile, expectInvoked, TRANSPORT_PLAYING, TRANSPORT_STOPPED, saveDialogMock } from "../setup";
+import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { preferencesUi } from "../../stores/preferencesUi";
@@ -570,6 +571,125 @@ describe("authored transport clock", () => {
 
   const edits = () => invokeMock.mock.calls.filter(([cmd]) =>
     ["clip_clock", "set_tempo", "set_time_signature"].includes(cmd));
+
+  async function admission() {
+    listenMock.mockClear();
+    onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+    await Promise.resolve();
+    const check = listenMock.mock.calls.find(([event]) => event === "terminal_edit_check")![1];
+    let id = 0;
+    return (accept: boolean) => {
+      const { revision, content_epoch, document_start } = store.clockTarget();
+      const stamp = { revision, content_epoch, document_start };
+      const reply = "terminal-ready-" + (++id).toString(16).padStart(64, "0");
+      let finish!: () => void;
+      if (accept) invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(stamp); }));
+      else invokeMock.mockResolvedValueOnce(null);
+      check({ payload: { ...stamp, reply } });
+      expect(invokeMock).toHaveBeenCalledWith("terminal_edit_answer", { reply, accept });
+      return async () => {
+        finish();
+        await vi.waitFor(() => expect(terminalEditing()).toBe(false));
+      };
+    };
+  }
+
+  it("keeps an authored clock draft until Escape or blur, then locks only editing for the writer", async () => {
+    const { tempo, meter, form } = await open();
+    const check = await admission();
+    tempo.focus();
+    check(false);
+    tempo.blur();
+    await check(true)();
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "123" } });
+    check(false);
+    expect(tempo).toHaveValue(123);
+    fireEvent.keyDown(tempo, { key: "Escape" });
+    fireEvent.click(meter);
+    check(false);
+    fireEvent.keyDown(form()!, { key: "Escape" });
+    const release = check(true);
+    expect(tempo.readOnly).toBe(true);
+    fireEvent.input(tempo, { target: { value: "122" } });
+    expect(tempo).toHaveValue(128);
+    expect(meter).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(meter);
+    expect(form()).toBeNull();
+    expect(document.querySelector(".transport-btn.stop")).toBeEnabled();
+    await release();
+    expect(tempo.readOnly).toBe(false);
+    expect(meter).toHaveAttribute("aria-disabled", "false");
+  });
+
+  it.each([true, false])("reserves fresh tempo input after a focused publication (replace=%s)", async replace => {
+    const { tempo } = await open();
+    const check = await admission();
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "117" } });
+    const document_start = replace ? 8 : 4;
+    expect(store.applyExternalSnapshot({ ...clips(8), document_start }, replace)).toBe(true);
+    expect(tempo).toHaveFocus();
+    expect(tempo).toHaveValue(128);
+    fireEvent.input(tempo, { target: { value: "137" } });
+    check(false);
+    invokeMock.mockResolvedValueOnce({ ...clips(9, 137), document_start });
+    fireEvent.keyDown(tempo, { key: "Enter" });
+    expect(edits()).toEqual([["clip_clock", { request: {
+      document_start, revision: 8, content_epoch: 11, save_epoch: 2, edit: { kind: "tempo", tempo: 137 },
+    } }]]);
+    await vi.waitFor(() => expect(tempo).toHaveValue(137));
+    await check(true)();
+  });
+
+  it.each([true, false])("keeps a delayed tempo blur on its original target (replace=%s)", async replace => {
+    const { tempo } = await open();
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "117" } });
+    expect(store.applyExternalSnapshot({ ...clips(8), document_start: replace ? 8 : 4 }, replace)).toBe(true);
+    // A late browser commit without another input event cannot own the new score.
+    tempo.value = "117";
+    tempo.blur();
+    expect(edits()).toEqual([]);
+    expect(tempo).toHaveValue(128);
+  });
+
+  it("protects local clock submissions until they finish or fail", async () => {
+    const { tempo, meter, form } = await open();
+    const check = await admission();
+    let publish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { publish = () => resolve(clips(8, 131)); }));
+    tempo.focus();
+    fireEvent.input(tempo, { target: { value: "131" } });
+    fireEvent.keyDown(tempo, { key: "Enter" });
+    check(false);
+    publish();
+    await vi.waitFor(() => expect(tempo.readOnly).toBe(false));
+    await check(true)();
+    fireEvent.click(meter);
+    fireEvent.input(form()!.querySelector("input")!, { target: { value: "7" } });
+    check(false);
+    invokeMock.mockRejectedValueOnce({ message: "unavailable" });
+    fireEvent.submit(form()!);
+    check(false);
+    await vi.waitFor(() => expect(store.error()).toContain("unavailable"));
+    await check(true)();
+    expect(edits()).toHaveLength(2);
+  });
+
+  it("leaves score clock controls alone during a terminal edit", async () => {
+    invokeMock.mockResolvedValueOnce({ ...clips(), authored: null });
+    await store.initProject();
+    const { container } = render(() => <Toolbar />);
+    const check = await admission();
+    const tempo = container.querySelector<HTMLInputElement>(".tempo-input")!;
+    tempo.focus();
+    const release = check(true);
+    expect(tempo.readOnly).toBe(false);
+    fireEvent.click(container.querySelector(".time-sig-display")!);
+    expect(container.querySelector(".time-sig-popover")).toBeVisible();
+    await release();
+  });
 
   it("submits one stamped edit on Enter, then uses the next revision for the meter", async () => {
     const { tempo, meter, form } = await open();

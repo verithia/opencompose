@@ -32,6 +32,18 @@ plugin work, the load gate orders competing opens. Under the document lock,
 the command compares the admitted base again before installing either type
 of project. A mismatch leaves the current document installed. Retry from
 its latest snapshot.
+## Attached terminal writes
+
+The desktop answers each edit request once. The backend holds the permit
+through publication or rollback. The frontend keeps the editor reserved until
+a snapshot covers the released document, revision and content epoch. A late
+snapshot cannot overwrite a newer document or clear another request.
+
+If an approval reply is lost, the frontend sends a refusal with the same
+request ID. This joins or retires the original decision before recovery reads
+the project. A failed recovery keeps the editor reserved for **Retry sync**.
+A publication can supersede a recovery read. In that case the old request
+must leave the new status and editor alone. See [terminal sessions](../terminal-sessions.md).
 
 ## Key types
 

@@ -1,6 +1,7 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -198,7 +199,7 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => store.documentLoadPending || !!store.dslDraft() ||
+  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() ||
     pendingOwner() === store.documentIdentity().generation;
   async function edit(id: number | { track: number }, run: () => Promise<boolean>) {
     if (blocked()) return;
@@ -239,8 +240,10 @@ export function ClipTimeline() {
     setRename(undefined);
     setPrompt(undefined);
   }, { defer: true }));
+  createEffect(() => { if (terminalEditing() && dragging()) cancel?.(); });
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
+    if (p && terminalEditing()) return;
     if (p) store.setSelectedPlacementId(p.id);
     if (p && blocked()) return;
     const revision = store.documentRevision();
@@ -292,13 +295,14 @@ export function ClipTimeline() {
 
   function context(e: MouseEvent | KeyboardEvent, row: ClipRow, p?: ClipRowPlacement) {
     e.preventDefault();
+    if (terminalEditing()) return;
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
     if (p) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
-      store.documentRevision() === revision && rows().includes(row);
+      store.documentRevision() === revision && rows().includes(row) && !terminalEditing();
     const keyboard = !("clientX" in e) || (!e.clientX && !e.clientY);
     const rect = opener.getBoundingClientRect();
     const x = keyboard ? rect.left : e.clientX;
@@ -390,7 +394,7 @@ export function ClipTimeline() {
       commands.forEach(dispose => dispose());
     });
   });
-  return <div class="timeline-panel clip-arrangement" onPointerDown={() => panelStore.setActiveRegion("timeline")}>
+  return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
     <Show when={store.authored()?.playback_gap}>{gap =>
       <div class="clip-warning" role="status">
@@ -455,7 +459,7 @@ export function ClipTimeline() {
               <span title={row.name}>{row.name}</span>
               <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
             </button>
-            <div class="clip-band" onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+            <div class="clip-band" inert={terminalEditing()} onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
               <PlacementButtons placements={visible()}>{p => {
                 const w = () => (p.end - p.start) * scale();
                 const count = instrumentCount(p);
@@ -469,14 +473,16 @@ export function ClipTimeline() {
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={e => {
+                    if (terminalEditing()) return;
                     tabOpener = undefined;
                     store.setSelectedPlacementId(p.id);
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
                     e.currentTarget.focus({ preventScroll: true });
                   }}
-                  onDblClick={() => showClipEditor(p.id)}
+                  onDblClick={() => { if (!terminalEditing()) showClipEditor(p.id); }}
                   onKeyDown={e => {
+                    if (terminalEditing()) return;
                     // After Escape restores focus, the next Tab leaves the block.
                     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
                       && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {

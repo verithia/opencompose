@@ -109,6 +109,9 @@ export const quitNow = () => invoke<void>("quit_now");
 export const setTimeSignature = (numerator: number, denominator: number) =>
   invoke<ProjectSnapshot>("set_time_signature", { numerator, denominator });
 export const getProject = () => invoke<ProjectSnapshot>("get_project");
+export type TerminalEditStamp = Pick<ClipBase, "document_start" | "revision" | "content_epoch">;
+export const terminalEditAnswer = (reply: string, accept: boolean) =>
+  invoke<TerminalEditStamp | null>("terminal_edit_answer", { reply, accept });
 export const takeStartupProject = () => invoke<string | null>("take_startup_project");
 export const listRecoveries = () => invoke<RecoveryEntry[]>("list_recoveries");
 export const restoreRecovery = (path: string) =>

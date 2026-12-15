@@ -7,6 +7,7 @@
  */
 import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
 import { Portal } from "solid-js/web";
+import { holdClockDraft, terminalEditing } from "../stores/externalProjectChanges";
 import { store } from "../stores/project";
 import { panelStore } from "../stores/panels";
 import { recoveryStore } from "../stores/recovery";
@@ -160,8 +161,14 @@ export function Toolbar() {
   let meterTarget: ClockTarget | undefined;
   const [pendingClock, setPendingClock] = createSignal<ClockTarget>();
   const clockBusy = () => pendingClock()?.generation === store.documentIdentity().generation;
-  const readOnly = (kind: "tempo" | "meter") => clockBusy()
-    ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
+  const readOnly = (kind: "tempo" | "meter") => {
+    if (store.authored() && terminalEditing()) return i18n.t("status.terminalWriting");
+    return clockBusy() ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
+  };
+  const ownsTempo = () => tempoTarget?.generation === store.documentIdentity().generation &&
+    tempoTarget.revision === store.documentRevision();
+  onCleanup(holdClockDraft(() => !!store.authored() && (timeSigOpen() ||
+    (ownsTempo() && !readOnly("tempo")))));
   const tempo = () => store.authored() ? projectClock(store.project.properties).tempoAt(0)
     : store.project.properties.tempo;
   const meter = () => store.authored() ? projectClock(store.project.properties).meterAtBar(1)
@@ -176,9 +183,13 @@ export function Toolbar() {
   }, { defer: true }));
 
   const submitClock = async (target: ClockTarget, save: () => Promise<void>) => {
+    const release = holdClockDraft(() => target.clips && target.generation === store.documentIdentity().generation);
     setPendingClock(target);
     try { await save(); }
-    finally { if (pendingClock() === target) setPendingClock(undefined); }
+    finally {
+      release();
+      if (pendingClock() === target) setPendingClock(undefined);
+    }
   };
   const applyTempo = () => {
     const value = tempoInput.valueAsNumber;
@@ -614,8 +625,14 @@ export function Toolbar() {
           readOnly={!!readOnly("tempo")}
           aria-description={readOnly("tempo") ?? undefined}
           title={readOnly("tempo") ?? undefined}
-          onFocus={() => { tempoTarget = store.clockTarget(); }}
-          onInput={() => { tempoTarget ??= store.clockTarget(); }}
+          onFocus={() => { if (!readOnly("tempo")) tempoTarget = store.clockTarget(); }}
+          onInput={() => {
+            if (readOnly("tempo")) tempoInput.value = String(tempo());
+            // Focus can survive publication. Only fresh input may retarget
+            // the field. A delayed change or blur still belongs to the old edit.
+            else if (!ownsTempo()) tempoTarget = store.clockTarget();
+          }}
+          onBlur={() => { if (tempoTarget?.clips) applyTempo(); }}
           onChange={applyTempo}
           onKeyDown={(e) => {
             if (e.key !== "Escape" && e.key !== "Enter") return;

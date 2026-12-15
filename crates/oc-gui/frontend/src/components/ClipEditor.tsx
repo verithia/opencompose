@@ -3,6 +3,7 @@ import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
 import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
@@ -136,7 +137,8 @@ export function ClipEditor() {
     }
   });
 
-  return <div ref={editor} class="clip-editor" data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
+  return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
+    data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
     onFocus={event => { if (event.target === editor && item()) setColumn("roll"); }}>
     <picker.View />
     <div class="ce-heading">

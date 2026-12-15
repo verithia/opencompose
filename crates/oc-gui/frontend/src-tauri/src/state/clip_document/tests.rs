@@ -438,6 +438,7 @@ fn clip_workspace_refuses_stale_or_unrecordable_edits_and_score_writers() {
     assert!(!clip_command("move_clip"));
     assert!(!clip_command("apply_plugin_state"));
     assert!(!clip_command("start_recording"));
+    assert!(clip_command("terminal_edit_answer"));
 }
 
 #[test]
