@@ -6,7 +6,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use oc_audio::bounded_file::FileStamp;
 use sha2::{Digest, Sha256};
 
 use crate::{PluginFormat, PluginInfo};
@@ -140,14 +140,11 @@ pub(crate) fn qualify_vst3_installations(plugins: &mut [PluginInfo]) {
 ///
 /// The digest is deliberately separate from `PluginInfo.id`: it must not be
 /// written into a project selector.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginBinaryIdentity {
     pub path: String,
-    pub bytes: u64,
-    pub modified_nanos: Option<u64>,
     pub digest: [u8; 32],
-    #[cfg(unix)]
-    file_identity: (u64, u64, i64, i64),
+    stamp: FileStamp,
 }
 
 const MAX_HASH_BYTES: u64 = 1024 * 1024 * 1024;
@@ -166,8 +163,37 @@ pub fn plugin_binary_identity(info: &PluginInfo) -> Option<PluginBinaryIdentity>
 /// Fingerprint a bundle or bare executable path.
 pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity> {
     let binary = crate::bundle::binary_path(bundle).unwrap_or_else(|| bundle.to_path_buf());
-    let listed = std::fs::metadata(&binary).ok()?;
-    if !listed.is_file() || listed.len() > MAX_HASH_BYTES {
+    let mut file = open_executable(&binary)?;
+    let stamp = FileStamp::read(&file).ok()?;
+    if stamp.length > MAX_HASH_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 128 * 1024];
+    let mut constrained = (&mut file).take(stamp.length + 1);
+    let mut bytes = 0;
+    loop {
+        let read = constrained.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        bytes += read as u64;
+        hasher.update(&buffer[..read]);
+    }
+    if bytes != stamp.length {
+        return None;
+    }
+    let identity = PluginBinaryIdentity {
+        path: binary.to_string_lossy().into_owned(),
+        digest: hasher.finalize().into(),
+        stamp,
+    };
+    (FileStamp::read(&file).ok() == Some(stamp) && identity.metadata_matches(&binary))
+        .then_some(identity)
+}
+
+fn open_executable(path: &Path) -> Option<std::fs::File> {
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut options = std::fs::OpenOptions::new();
@@ -178,71 +204,15 @@ pub fn plugin_binary_identity_path(bundle: &Path) -> Option<PluginBinaryIdentity
         // A replacement with a FIFO between stat and open cannot block preparation.
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let mut file = options.open(&binary).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_HASH_BYTES {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 128 * 1024];
-    let mut constrained = (&mut file).take(metadata.len() + 1);
-    let mut bytes = 0;
-    loop {
-        let read = constrained.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        bytes += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-    if bytes != metadata.len() {
-        return None;
-    }
-    let stamp = PluginBinaryIdentity {
-        path: binary.to_string_lossy().into_owned(),
-        bytes,
-        modified_nanos: modified_nanos(&metadata),
-        digest: hasher.finalize().into(),
-        #[cfg(unix)]
-        file_identity: unix_file_identity(&metadata),
-    };
-    (stamp.matches_metadata(&file.metadata().ok()?) && stamp.metadata_matches(&binary))
-        .then_some(stamp)
-}
-
-fn modified_nanos(metadata: &std::fs::Metadata) -> Option<u64> {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as u64)
-}
-
-#[cfg(unix)]
-fn unix_file_identity(metadata: &std::fs::Metadata) -> (u64, u64, i64, i64) {
-    use std::os::unix::fs::MetadataExt;
-    (
-        metadata.dev(),
-        metadata.ino(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-    )
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 impl PluginBinaryIdentity {
-    fn matches_metadata(&self, metadata: &std::fs::Metadata) -> bool {
-        #[cfg(unix)]
-        if unix_file_identity(metadata) != self.file_identity {
-            return false;
-        }
-        metadata.is_file()
-            && metadata.len() == self.bytes
-            && modified_nanos(metadata) == self.modified_nanos
-    }
-
     pub fn metadata_matches(&self, binary: &Path) -> bool {
         binary.as_os_str() == self.path.as_str()
-            && std::fs::metadata(binary).is_ok_and(|metadata| self.matches_metadata(&metadata))
+            && open_executable(binary).and_then(|file| FileStamp::read(&file).ok())
+                == Some(self.stamp)
     }
 }
 
@@ -308,7 +278,7 @@ mod tests {
             state_abi: None,
         };
         let identity = plugin_binary_identity(&info).unwrap();
-        assert_eq!(identity.bytes, 6);
+        assert_eq!(identity.stamp.length, 6);
         assert_eq!(identity.digest, Sha256::digest(b"binary").as_slice());
         assert_eq!(info.id, "vst3:cid:00000000000000000000000000000000");
         let _ = std::fs::remove_dir_all(&root);

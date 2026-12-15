@@ -55,6 +55,13 @@ impl VstStateFiles {
         plugin: &oc_host::PluginInfo,
     ) -> Result<(), String> {
         let generation = oc_host::published_scan_generation();
+        if oc_host::published_scan_snapshot().is_some_and(|snapshot| !snapshot.admits_load(plugin))
+        {
+            return Err(format!(
+                "VST3 executable for '{}' is no longer available",
+                plugin.name
+            ));
+        }
         let binary = oc_host::plugin_binary_identity(plugin).ok_or_else(|| {
             format!(
                 "Could not fingerprint the VST3 executable for '{}'",
@@ -107,6 +114,16 @@ impl VstStateFiles {
     /// only files actually admitted by the successful render, once per path.
     pub(super) fn current(&self, cancel: Option<&crate::render_cancel::CancelToken>) -> bool {
         let generation = oc_host::published_scan_generation();
+        self.current_at(cancel, generation, oc_host::published_scan_snapshot)
+            && (self.devices.is_empty() || generation == oc_host::published_scan_generation())
+    }
+
+    pub(super) fn current_at(
+        &self,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+        generation: u64,
+        snapshot: impl Fn() -> Option<Arc<oc_host::InventorySnapshot>>,
+    ) -> bool {
         self.devices.iter().all(|(selector, device)| {
             if crate::render_cancel::stopped(cancel) {
                 return false;
@@ -117,14 +134,14 @@ impl VstStateFiles {
                 return false;
             }
             if device.generation.load(Ordering::Relaxed) != generation {
-                let descriptor = oc_host::published_plugins().and_then(|plugins| {
-                    oc_host::resolve_inventory_selector(plugins, PluginFormat::Vst3, selector)
-                });
+                let descriptor = snapshot().filter(|snapshot| snapshot.generation == generation);
+                let descriptor = descriptor
+                    .as_deref()
+                    .and_then(|snapshot| snapshot.resolve_for_load(PluginFormat::Vst3, selector));
                 if !descriptor.is_some_and(|info| {
                     info.id == device.id && Path::new(&info.path) == device.bundle
                 }) || oc_host::plugin_binary_identity_path(&binary).as_ref()
                     != Some(&device.binary)
-                    || generation != oc_host::published_scan_generation()
                 {
                     return false;
                 }

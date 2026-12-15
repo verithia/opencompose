@@ -35,8 +35,10 @@ request to the Intel worker.
 
 Retained VST3 instrument PCM carries the resolved class, bundle and executable
 fingerprint alongside the state content identity. Warm output and stem reads
-check the executable metadata and recheck its digest when a new inventory
-generation changes the evidence used by the cache.
+check the executable's file identity and change stamps. A new inventory
+generation also rechecks load eligibility and the executable digest. A lost
+or refused bundle invalidates retained PCM even when its executable bytes
+still match.
 
 ## Key types
 

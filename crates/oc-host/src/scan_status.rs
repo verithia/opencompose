@@ -144,6 +144,19 @@ impl InventorySnapshot {
         })
     }
 
+    /// Resolve against the published classes and their load eligibility.
+    /// This never runs discovery or a plugin helper.
+    pub fn resolve_for_load(&self, format: PluginFormat, selector: &str) -> Option<&PluginInfo> {
+        let info = crate::resolve_inventory_selector(&self.plugins, format, selector)?;
+        self.admits_load(info).then_some(info)
+    }
+
+    /// A refused bundle's descriptor is useful for browsing but cannot authorize a load.
+    /// An explicitly verified bundle can be outside the scanned roots.
+    pub fn admits_load(&self, info: &PluginInfo) -> bool {
+        self.retained_bundle_outcome(info).is_none()
+    }
+
     /// Retained metadata remains available for browsing. An earlier class
     /// listing cannot authorize constructing a bundle the latest scan refused.
     pub(crate) fn retained_bundle_outcome(&self, info: &PluginInfo) -> Option<BundleOutcome> {
