@@ -25,15 +25,3 @@ rustfft.workspace = true
 [[test]]
 name = "all"
 path = "tests/all.rs"
-
-[[test]]
-name = "drumkit_synth_alloc"
-path = "tests/drumkit_synth_alloc.rs"
-
-[[test]]
-name = "fx_parallel_alloc"
-path = "tests/fx_parallel_alloc.rs"
-
-[[test]]
-name = "source_render_alloc"
-path = "tests/source_render_alloc.rs"

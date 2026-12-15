@@ -12,6 +12,11 @@ license.workspace = true
 name = "oc_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "oc-gui"
+path = "src/main.rs"
+test = false
+
 [features]
 # MP3 export ships by default; `--no-default-features` builds the dialog variant
 # that lists MP3 disabled with the reason.

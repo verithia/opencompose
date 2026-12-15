@@ -75,6 +75,17 @@ harness = false
 [[bin]]
 name = "opencompose-plugin-scan-helper"
 path = "src/bin/opencompose-plugin-scan-helper.rs"
+test = false
+
+[[bin]]
+name = "oc-vst3-editor-host"
+path = "src/bin/oc-vst3-editor-host.rs"
+test = false
+
+[[bin]]
+name = "opencompose-vst2-bridge-x86_64"
+path = "src/bin/opencompose-vst2-bridge-x86_64.rs"
+test = false
 
 [[bin]]
 name = "oc-x86-vst3-probe"
