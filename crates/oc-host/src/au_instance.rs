@@ -301,20 +301,22 @@ impl HostClock {
             self.playing.store(false, Ordering::Relaxed);
             return;
         };
-        let (numerator, denominator, bar_start, _) = transport.musical_position();
+        let position = transport.musical_snapshot();
         self.beat
-            .store(transport.quarter_notes().to_bits(), Ordering::Relaxed);
+            .store(position.quarter_notes.to_bits(), Ordering::Relaxed);
         self.tempo
-            .store(transport.current_tempo().to_bits(), Ordering::Relaxed);
+            .store(position.tempo.to_bits(), Ordering::Relaxed);
         self.sample_pos.store(sample_pos, Ordering::Relaxed);
         self.measure_down_beat
-            .store(bar_start.to_bits(), Ordering::Relaxed);
-        self.delta_to_next_beat
-            .store(transport.frames_to_next_beat(), Ordering::Relaxed);
+            .store(position.bar_start_quarter.to_bits(), Ordering::Relaxed);
+        self.delta_to_next_beat.store(
+            transport.frames_to_next_beat_at(position),
+            Ordering::Relaxed,
+        );
         self.numerator
-            .store(u32::from(numerator), Ordering::Relaxed);
+            .store(u32::from(position.time_sig_numerator), Ordering::Relaxed);
         self.denominator
-            .store(u32::from(denominator), Ordering::Relaxed);
+            .store(u32::from(position.time_sig_denominator), Ordering::Relaxed);
         self.playing.store(transport.playing, Ordering::Relaxed);
     }
 }

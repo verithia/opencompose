@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use tauri::{Manager, State};
 
+use oc_device_schema::SCORE_TEMPO_EDIT_MIN_BPM;
 use oc_dsl::ast::{self, *};
+use oc_dsl::timing::{PROJECT_TEMPO_BPM, valid_tempo};
 
 use crate::process_lock::{LockError, ProcessLock};
 use crate::project_ownership::{ProjectLease, project_source_limit};
@@ -2176,8 +2178,11 @@ pub fn remove_track(track_index: usize, state: State<AppState>) -> Result<Projec
 }
 #[tauri::command]
 pub fn set_tempo(tempo: f64, state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    if !tempo.is_finite() || !(20.0..=999.0).contains(&tempo) {
-        return Err("Tempo must be 20-999 BPM".into());
+    if tempo < SCORE_TEMPO_EDIT_MIN_BPM || !valid_tempo(tempo) {
+        return Err(format!(
+            "Tempo must be {SCORE_TEMPO_EDIT_MIN_BPM}-{} BPM",
+            PROJECT_TEMPO_BPM.end()
+        ));
     }
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();

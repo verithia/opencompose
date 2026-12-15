@@ -20,6 +20,12 @@ pub use limits::{
 };
 mod smf;
 
+const MICROS_PER_MINUTE: f64 = 60_000_000.0;
+
+fn rounded_tempo_micros(bpm: f64) -> f64 {
+    (MICROS_PER_MINUTE / bpm).round()
+}
+
 pub use export::export_smf;
 pub use import::{
     AuthoringProfile, import_smf, import_smf_authored, import_smf_cancellable,

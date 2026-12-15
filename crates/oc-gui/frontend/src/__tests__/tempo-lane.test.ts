@@ -105,9 +105,9 @@ describe("tempo lane geometry", () => {
     expect(formatTempo(128.05)).toBe("128.05");
     expect(formatMeter(3, 4)).toBe("3/4");
     expect(isValidTempo(20)).toBe(true);
-    expect(isValidTempo(400)).toBe(true);
+    expect(isValidTempo(999)).toBe(true);
     expect(isValidTempo(19.9)).toBe(false);
-    expect(isValidTempo(401)).toBe(false);
+    expect(isValidTempo(1000)).toBe(false);
     expect(isValidMeter(32, 32)).toBe(true);
     expect(isValidMeter(0, 4)).toBe(false);
     expect(isValidMeter(4, 64)).toBe(false);
@@ -127,7 +127,7 @@ describe("tempo point edits", () => {
     // A second point at the same quarter is ambiguous, not merged.
     expect(insertTempoPoint(p, 0, 90, 4)).toEqual({ ok: false, error: "duplicatePosition" });
     expect(insertTempoPoint(p, 4, 10, 4)).toEqual({ ok: false, error: "invalidTempo" });
-    expect(insertTempoPoint(p, 4, 401, 4)).toEqual({ ok: false, error: "invalidTempo" });
+    expect(insertTempoPoint(p, 4, 1000, 4)).toEqual({ ok: false, error: "invalidTempo" });
   });
 
   it("drags with snap, reorders and keeps the value", () => {
@@ -149,7 +149,8 @@ describe("tempo point edits", () => {
     expect(value.ok).toBe(true);
     if (!value.ok) return;
     expect(value.points[1].bpm).toBe(151.5);
-    expect(setTempoPointBpm(p, 1, 999)).toEqual({ ok: false, error: "invalidTempo" });
+    expect(setTempoPointBpm(p, 1, 999)).toEqual({ ok: true, points: [tempo(1, 1, 120), tempo(2, 1, 999)], index: 1 });
+    expect(setTempoPointBpm(p, 1, 1000)).toEqual({ ok: false, error: "invalidTempo" });
 
     const removed = removeTempoPoint(p, 0);
     expect(removed).toEqual({ ok: true, points: [tempo(2, 1, 140)], index: 0 });

@@ -122,6 +122,102 @@ fn effect_renders_exact_gain_and_offset() {
 }
 
 #[test]
+fn dropping_the_key_between_blocks_only_clears_unconnected_inputs() {
+    let bundle = crate::vst2::test_support::fixture_path("OpenCompose Sidechain Fixture")
+        .expect("sidechain fixture must be built");
+    let mut instance = Vst2Instance::load(&bundle, 48_000, 64).expect("load fixture");
+    let input = [0.125, -0.25, 0.375, -0.5];
+    let mut audio = input;
+    let key = [0.25, 0.125, -0.125, 0.25];
+    let operations = oc_test_support::operations(|| {
+        instance
+            .process_effect_with_key_into(&mut audio, &key, 48_000, None)
+            .unwrap();
+        assert_eq!(audio, [0.375, -0.125, 0.25, -0.25]);
+
+        audio = input;
+        instance
+            .process_effect_into(&mut audio[..2], 48_000, None)
+            .unwrap();
+        assert_eq!(audio, input);
+
+        instance
+            .process_effect_into(&mut audio, 48_000, None)
+            .unwrap();
+        assert_eq!(audio, input);
+
+        instance.process_block_into(&mut audio, None).unwrap();
+        assert_eq!(audio, [0.0; 4]);
+    });
+    assert_eq!(operations, 0);
+    assert!(
+        instance
+            .input_channels
+            .iter()
+            .all(|plane| plane.len() == 64)
+    );
+    assert!(
+        instance
+            .output_channels
+            .iter()
+            .all(|plane| plane.len() == 64)
+    );
+}
+
+#[test]
+fn borrowed_effect_context_preserves_mapped_clock_and_key_validation() {
+    let bundle = crate::vst2::test_support::fixture_path("OpenCompose Sidechain Fixture")
+        .expect("sidechain fixture must be built");
+    let mut instance = Vst2Instance::load(&bundle, 48_000, 64).expect("load fixture");
+    let properties = oc_dsl::parse("@project\n  tempo: 120\n    @1:2 60\n")
+        .unwrap()
+        .properties;
+    let transport = PluginTransport::from_project(24_001, 48_000, &properties).unwrap();
+    let key = [0.125, -0.125];
+    let mut pcm = [0.25, -0.25];
+    let context = AudioProcessContext {
+        sample_rate: 48_000,
+        transport: Some(&transport),
+        input: AudioProcessInput::Sidechain(&key),
+    };
+    instance.process_with_context(&mut pcm, context);
+    assert_eq!(pcm, [0.375, -0.375]);
+    assert_eq!(instance.last_time_info().sample_pos, 24_001.0);
+    assert_eq!(instance.last_time_info().tempo, 60.0);
+    assert_eq!(
+        instance.last_time_info().ppq_pos,
+        transport.musical_snapshot().quarter_notes
+    );
+
+    let origin = transport.at_sample(0);
+    instance.process_with_context(
+        &mut pcm,
+        AudioProcessContext {
+            transport: Some(&origin),
+            input: AudioProcessInput::Control(&[1.0]),
+            ..context
+        },
+    );
+    assert_eq!(pcm, [0.375, -0.375]);
+    assert_eq!(instance.last_time_info().tempo, 120.0);
+    assert_eq!(instance.last_time_info().sample_pos, 0.0);
+
+    instance.process_with_context(
+        &mut pcm,
+        AudioProcessContext {
+            input: AudioProcessInput::Sidechain(&[]),
+            ..context
+        },
+    );
+    assert_eq!(pcm, [0.375, -0.375]);
+    assert_eq!(instance.last_time_info().sample_pos, 0.0);
+    assert_eq!(
+        instance.process_error,
+        Some(Vst2ProcessError::InvalidAuxiliaryInput)
+    );
+}
+
+#[test]
 fn effect_reset_clears_native_history_and_keeps_parameter_bindings() {
     let bundle = fixture_or_skip!("OpenCompose Gain Fixture");
     let mut instance = Vst2Instance::load(&bundle, 48_000, 64).expect("load fixture");

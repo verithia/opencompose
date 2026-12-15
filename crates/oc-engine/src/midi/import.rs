@@ -8,14 +8,14 @@ use midly::{MetaMessage, MidiMessage, TrackEventKind};
 use oc_dsl::ast::*;
 use oc_dsl::controller::BendInterval;
 use oc_dsl::position::{ExactMeterMap, Position};
-use oc_dsl::timing::ProjectClock;
+use oc_dsl::timing::{PROJECT_TEMPO_BPM, ProjectClock, valid_tempo};
 use oc_dsl::units::{MAX_COEFFICIENT, MAX_PARSE_DENOMINATOR, Rational};
 
 use super::{
     IgnoredEvent, ImportOptions, ImportResult, ImportStage, ImportSummary, ImportTrackSummary,
     MidiError, TrackMapping, TrackTarget,
 };
-use super::{ImportLimit, ImportLimits, gm, smf};
+use super::{ImportLimit, ImportLimits, MICROS_PER_MINUTE, gm, rounded_tempo_micros, smf};
 use std::cell::Cell;
 
 pub(crate) const TARGET_PPQ: u16 = 480;
@@ -1461,12 +1461,19 @@ fn build_properties(
                 message: format!("zero tempo at tick {source_tick}"),
             });
         }
-        let mut bpm = 60_000_000.0 / f64::from(micros);
-        if !(1.0..=400.0).contains(&bpm) {
+        let min = *PROJECT_TEMPO_BPM.start();
+        let max = *PROJECT_TEMPO_BPM.end();
+        let micros = f64::from(micros);
+        let mut bpm = MICROS_PER_MINUTE / micros;
+        if micros == rounded_tempo_micros(max) {
+            // A MIDI tempo rounds to whole microseconds. The encoded upper
+            // endpoint belongs to the project even when the reciprocal is higher.
+            bpm = max;
+        } else if !valid_tempo(bpm) {
             warnings.push(format!(
-                "Clamped tempo {bpm:.3} bpm at tick {source_tick} into 1..=400"
+                "Clamped tempo {bpm:.3} bpm at tick {source_tick} into {min}..={max}"
             ));
-            bpm = bpm.clamp(1.0, 400.0);
+            bpm = bpm.clamp(min, max);
         }
         let tick = ticks.convert(source_tick);
         if tick == 0 {

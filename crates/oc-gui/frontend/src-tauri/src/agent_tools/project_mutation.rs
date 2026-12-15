@@ -232,10 +232,10 @@ mod tests {
         let changed = run(
             &app,
             ToolId::ProjectSetTempo,
-            json!({"tempo":150, "legacy_extension":true}),
+            json!({"tempo":999, "legacy_extension":true}),
         )
         .unwrap();
-        assert_eq!(changed["project"]["properties"]["tempo"], 150.0);
+        assert_eq!(changed["project"]["properties"]["tempo"], 999.0);
         assert!(changed["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
         assert_eq!(
             app.state::<AppState>()
@@ -260,7 +260,9 @@ mod tests {
             2
         );
         let stable = snapshot(&app);
-        assert!(run(&app, ToolId::ProjectSetTempo, json!({"tempo":19})).is_err());
+        for tempo in [19, 1000] {
+            assert!(run(&app, ToolId::ProjectSetTempo, json!({"tempo": tempo})).is_err());
+        }
         assert_eq!(snapshot(&app), stable);
     }
 

@@ -111,6 +111,9 @@ pub struct PluginScanReceipt {
     pub host_version: Option<String>,
     #[serde(default)]
     runtime: ScanRuntime,
+    /// A translated scan also describes the worker that classified the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    worker_binary: Option<BundleIdentity>,
     pub plugins: Vec<PluginInfo>,
 }
 
@@ -246,8 +249,30 @@ fn quarantines(receipt: &PluginScanReceipt, now_unix: u64) -> bool {
     };
     status_quarantines
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(&receipt.path), receipt.format)
+        && matches_scan_worker(receipt, intel_scan_worker)
         && receipt.binary.as_ref()
             == Some(&bundle_identity(Path::new(&receipt.path), receipt.format))
+}
+
+fn intel_scan_worker() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return crate::vst2_bridge::helper_path();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+fn matches_scan_worker(
+    receipt: &PluginScanReceipt,
+    helper: impl FnOnce() -> Option<PathBuf>,
+) -> bool {
+    if let Some(worker) = &receipt.worker_binary {
+        return worker.stamp.is_some()
+            && helper().is_some_and(|path| *worker == BundleIdentity::from_executable(&path));
+    }
+    // A legacy Intel VST3 helper may lack a VST3 probe. A crash or timeout
+    // still counts as an attempted scan and retains its quarantine.
+    receipt.runtime != ScanRuntime::IntelVst3Playback
+        || matches!(receipt.status, ScanStatus::Crashed | ScanStatus::TimedOut)
 }
 
 pub(super) fn bundle_identity(bundle: &Path, format: PluginFormat) -> BundleIdentity {
@@ -494,6 +519,7 @@ fn reusable_receipt<'a>(
         && receipt.schema == RECEIPT_SCHEMA
         && receipt.host_version.as_deref() == Some(receipt_version(format))
         && receipt.runtime == ScanRuntime::for_bundle(Path::new(path), format)
+        && matches_scan_worker(receipt, intel_scan_worker)
         && receipt.binary.as_ref().is_some_and(|binary| {
             binary.stamp.is_some() && *binary == bundle_identity(Path::new(path), format)
         }))
@@ -820,6 +846,7 @@ fn new_receipt(path: &Path, format: PluginFormat) -> PluginScanReceipt {
         binary: Some(bundle_identity(path, format)),
         host_version: Some(receipt_version(format).to_string()),
         runtime: ScanRuntime::Native,
+        worker_binary: None,
         plugins: Vec::new(),
     }
 }
@@ -832,6 +859,18 @@ fn scan_bundle_with_helper(
     timeout: Duration,
 ) -> PluginScanReceipt {
     let started = Instant::now();
+    if matches!(
+        receipt.runtime,
+        ScanRuntime::IntelVst2Playback | ScanRuntime::IntelVst3Playback
+    ) {
+        let worker = BundleIdentity::from_executable(helper);
+        if worker.stamp.is_none() {
+            receipt.status = ScanStatus::HelperMissing;
+            receipt.error = Some("The Intel plugin worker could not be identified".into());
+            return receipt;
+        }
+        receipt.worker_binary = Some(worker);
+    }
     let format_arg = match format {
         PluginFormat::Clap => "clap",
         PluginFormat::Vst3 => "vst3",
@@ -915,6 +954,13 @@ fn scan_bundle_with_helper(
         }
     }
     receipt.duration_ms = started.elapsed().as_millis();
+    if receipt.status == ScanStatus::Passed
+        && !matches_scan_worker(&receipt, || Some(helper.to_path_buf()))
+    {
+        receipt.status = ScanStatus::HelperMissing;
+        receipt.error = Some("The Intel plugin worker changed during the scan".into());
+        receipt.plugins.clear();
+    }
     receipt
 }
 
@@ -1773,6 +1819,44 @@ mod tests {
         );
         receipt.runtime = ScanRuntime::Native;
         assert!(reusable_receipt(&[receipt], &path, PluginFormat::Vst2).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn translated_scan_results_require_the_same_worker_revision() {
+        let fixture = QuarantineFixture::new("worker-replacement");
+        let format = PluginFormat::Vst3;
+        let helper = fixture.successful_helper(&fixture.root.join("runs"));
+        let mut legacy = fixture.failed_receipt();
+        legacy.runtime = ScanRuntime::IntelVst3Playback;
+        let worker = || Some(helper.clone());
+        assert!(!matches_scan_worker(&legacy, worker));
+        for status in [ScanStatus::Crashed, ScanStatus::TimedOut] {
+            legacy.status = status;
+            let restored: PluginScanReceipt =
+                serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert!(restored.worker_binary.is_none());
+            assert!(matches_scan_worker(&restored, worker));
+        }
+
+        let mut receipt = scan_bundle_with_helper(
+            legacy,
+            &helper,
+            &fixture.bundle,
+            format,
+            Duration::from_secs(5),
+        );
+        assert_eq!(receipt.status, ScanStatus::Passed, "{:?}", receipt.error);
+        assert!(receipt.worker_binary.as_ref().unwrap().stamp.is_some());
+        assert!(matches_scan_worker(&receipt, worker));
+        assert!(!matches_scan_worker(&receipt, || None));
+        fs::write(&helper, b"replacement worker with a different payload").unwrap();
+        assert!(!matches_scan_worker(&receipt, worker));
+        receipt.status = ScanStatus::Crashed;
+        assert!(!matches_scan_worker(&receipt, worker));
+        let round_trip: PluginScanReceipt =
+            serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert_eq!(round_trip.worker_binary, receipt.worker_binary);
     }
 
     #[cfg(unix)]

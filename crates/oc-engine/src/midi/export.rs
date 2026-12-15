@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::rounded_tempo_micros;
 use midly::{Format, MetaMessage, MidiMessage, PitchBend, TrackEvent, TrackEventKind};
 use oc_dsl::ast::*;
-use oc_dsl::timing::ProjectClock;
+use oc_dsl::timing::{ProjectClock, valid_tempo};
 
 use crate::interpret::{
     pattern_occurrences, placed_pedal_marks, shifted_pattern_onset, swing_offset_quarters,
@@ -1221,12 +1222,12 @@ fn push_clock_events(
 }
 
 fn tempo_micros(bpm: f64) -> Result<u32, MidiError> {
-    if !bpm.is_finite() || bpm <= 0.0 {
+    if !valid_tempo(bpm) {
         return Err(MidiError::InvalidExport {
             message: format!("invalid tempo {bpm}"),
         });
     }
-    let micros = (60_000_000.0 / bpm).round();
+    let micros = rounded_tempo_micros(bpm);
     if !(1.0..=16_777_215.0).contains(&micros) {
         return Err(MidiError::InvalidExport {
             message: format!("tempo {bpm} bpm needs more than 24 bits of microseconds"),

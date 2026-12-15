@@ -25,6 +25,18 @@ pub struct PluginTransport {
     musical_position_snapshot: Option<(u64, f64, f64, u32)>,
 }
 
+/// Musical coordinates delivered together to a hosted processor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PluginMusicalPosition {
+    pub quarter_notes: f64,
+    pub tempo: f64,
+    pub time_sig_numerator: u16,
+    pub time_sig_denominator: u16,
+    pub bar_start_quarter: f64,
+    /// Zero-based, as expected by plugin hosts.
+    pub bar_number: u32,
+}
+
 impl PluginTransport {
     /// Start a transport at an absolute sample position and tempo.
     pub fn new(sample_pos: u64, sample_rate: u32, tempo: f64) -> Self {
@@ -80,16 +92,18 @@ impl PluginTransport {
     pub fn quarter_notes(&self) -> f64 {
         self.clock_position()
             .map(|position| position.quarter)
-            .unwrap_or_else(|| {
-                self.musical_position_snapshot.map_or_else(
-                    || self.seconds() * self.tempo / 60.0,
-                    |(sample, quarter, _, _)| {
-                        quarter
-                            + (self.sample_pos as f64 - sample as f64) * self.tempo
-                                / (f64::from(self.sample_rate) * 60.0)
-                    },
-                )
-            })
+            .unwrap_or_else(|| self.unmapped_quarter_notes())
+    }
+
+    fn unmapped_quarter_notes(&self) -> f64 {
+        self.musical_position_snapshot.map_or_else(
+            || self.seconds() * self.tempo / 60.0,
+            |(sample, quarter, _, _)| {
+                quarter
+                    + (self.sample_pos as f64 - sample as f64) * self.tempo
+                        / (f64::from(self.sample_rate) * 60.0)
+            },
+        )
     }
 
     /// Attach the authored project clock used for musical positions.
@@ -129,42 +143,57 @@ impl PluginTransport {
 
     /// (numerator, denominator, bar start in quarters, zero-indexed bar number).
     pub fn musical_position(&self) -> (u16, u16, f64, u32) {
+        let position = self.musical_snapshot();
+        (
+            position.time_sig_numerator,
+            position.time_sig_denominator,
+            position.bar_start_quarter,
+            position.bar_number,
+        )
+    }
+
+    /// Resolve the musical fields with one clock lookup, including across
+    /// mapped tempo and meter boundaries and after a backwards seek.
+    pub fn musical_snapshot(&self) -> PluginMusicalPosition {
         if let Some(position) = self.clock_position() {
-            return (
-                u16::from(position.signature.numerator),
-                u16::from(position.signature.denominator),
-                position.bar_start_quarter,
-                position.bar_number - 1,
-            );
+            return PluginMusicalPosition {
+                quarter_notes: position.quarter,
+                tempo: position.bpm,
+                time_sig_numerator: u16::from(position.signature.numerator),
+                time_sig_denominator: u16::from(position.signature.denominator),
+                bar_start_quarter: position.bar_start_quarter,
+                bar_number: position.bar_number - 1,
+            };
         }
+        let quarter_notes = self.unmapped_quarter_notes();
+        let (bar_start_quarter, bar_number) = self.unmapped_bar(quarter_notes);
+        PluginMusicalPosition {
+            quarter_notes,
+            tempo: self.tempo,
+            time_sig_numerator: self.time_sig_numerator,
+            time_sig_denominator: self.time_sig_denominator,
+            bar_start_quarter,
+            bar_number,
+        }
+    }
+
+    fn unmapped_bar(&self, quarter: f64) -> (f64, u32) {
         let length = f64::from(self.time_sig_numerator.max(1)) * 4.0
             / f64::from(self.time_sig_denominator.max(1));
         if let Some((sample, _, start, bar)) = self.musical_position_snapshot {
             if self.sample_pos == sample {
-                return (
-                    self.time_sig_numerator,
-                    self.time_sig_denominator,
-                    start,
-                    bar,
-                );
+                return (start, bar);
             }
-            let advance = ((self.quarter_notes() - start) / length).floor() as i64;
+            let advance = ((quarter - start) / length).floor() as i64;
             return (
-                self.time_sig_numerator,
-                self.time_sig_denominator,
                 start + advance as f64 * length,
                 i64::from(bar)
                     .saturating_add(advance)
                     .clamp(0, i64::from(u32::MAX)) as u32,
             );
         }
-        let bar = (self.quarter_notes() / length).floor();
-        (
-            self.time_sig_numerator,
-            self.time_sig_denominator,
-            bar * length,
-            bar as u32,
-        )
+        let bar = (quarter / length).floor();
+        (bar * length, bar as u32)
     }
 
     /// Clone this transport at another absolute sample position.
@@ -180,9 +209,14 @@ impl PluginTransport {
     /// boundaries and each is an eighth note. This is a host-callback hint; it
     /// never changes how audio is rendered.
     pub fn frames_to_next_beat(&self) -> u32 {
-        let (_, denominator, bar_start, _) = self.musical_position();
-        let beat_quarters = 4.0 / f64::from(denominator.max(1));
-        let beat = self.quarter_notes();
+        self.frames_to_next_beat_at(self.musical_snapshot())
+    }
+
+    /// Calculate the beat hint from the snapshot for this same transport position.
+    pub fn frames_to_next_beat_at(&self, position: PluginMusicalPosition) -> u32 {
+        let beat_quarters = 4.0 / f64::from(position.time_sig_denominator.max(1));
+        let beat = position.quarter_notes;
+        let bar_start = position.bar_start_quarter;
         let index = ((beat - bar_start) / beat_quarters).floor().max(0.0);
         let next = bar_start + (index + 1.0) * beat_quarters;
         let frames = self
@@ -195,7 +229,7 @@ impl PluginTransport {
                     .map(|sample| sample.saturating_sub(self.sample_pos))
             })
             .unwrap_or_else(|| {
-                ((next - beat).max(0.0) * 60.0 / self.current_tempo() * f64::from(self.sample_rate))
+                ((next - beat).max(0.0) * 60.0 / position.tempo * f64::from(self.sample_rate))
                     .round() as u64
             });
         u32::try_from(frames).unwrap_or(u32::MAX)

@@ -2673,9 +2673,8 @@ impl Drop for ClapInstance {
 }
 
 fn clap_transport_event(transport: PluginTransport) -> clap_event_transport {
-    let quarter_notes = transport.quarter_notes();
+    let position = transport.musical_snapshot();
     let seconds = transport.seconds();
-    let (numerator, denominator, bar_start, bar_number) = transport.musical_position();
     let mut flags = CLAP_TRANSPORT_HAS_TEMPO
         | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
         | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
@@ -2693,18 +2692,18 @@ fn clap_transport_event(transport: PluginTransport) -> clap_event_transport {
             flags: 0,
         },
         flags,
-        song_pos_beats: fixed_point_time(quarter_notes, CLAP_BEATTIME_FACTOR),
+        song_pos_beats: fixed_point_time(position.quarter_notes, CLAP_BEATTIME_FACTOR),
         song_pos_seconds: fixed_point_time(seconds, CLAP_SECTIME_FACTOR),
-        tempo: transport.current_tempo(),
+        tempo: position.tempo,
         tempo_inc: 0.0,
         loop_start_beats: 0,
         loop_end_beats: 0,
         loop_start_seconds: 0,
         loop_end_seconds: 0,
-        bar_start: fixed_point_time(bar_start, CLAP_BEATTIME_FACTOR),
-        bar_number: bar_number as i32,
-        tsig_num: numerator,
-        tsig_denom: denominator,
+        bar_start: fixed_point_time(position.bar_start_quarter, CLAP_BEATTIME_FACTOR),
+        bar_number: position.bar_number as i32,
+        tsig_num: position.time_sig_numerator,
+        tsig_denom: position.time_sig_denominator,
     }
 }
 
