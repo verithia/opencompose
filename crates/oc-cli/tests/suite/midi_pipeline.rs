@@ -879,3 +879,94 @@ fn midi_export_does_not_consult_named_audio_output_eligibility() {
         1
     );
 }
+
+#[test]
+fn disjoint_sustain_uses_share_one_ordered_midi_stream() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("repeated-pedal.ocp");
+    let output = temp.path().join("repeated-pedal.mid");
+    std::fs::write(
+        &input,
+        r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - keys | preset: p, channel: 3
+    @0 cc64 127
+    @0 A4 q
+@track later
+  clip: line [2 - 4]
+@track earlier
+  clip: line [0 - 2]"#,
+    )
+    .unwrap();
+    for format in ["0", "1"] {
+        let result = run(&[
+            "midi",
+            "export",
+            path(&input),
+            "--out",
+            path(&output),
+            "--format",
+            format,
+            "--ppq",
+            "480",
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let bytes = std::fs::read(&output).unwrap();
+        let midi = Smf::parse(&bytes).unwrap();
+        assert_eq!(midi.tracks.len(), if format == "1" { 2 } else { 1 });
+        let mut tick = 0;
+        let events: Vec<_> = midi
+            .tracks
+            .last()
+            .unwrap()
+            .iter()
+            .filter_map(|event| {
+                tick += event.delta.as_int();
+                if let TrackEventKind::Midi { channel, message } = event.kind {
+                    assert_eq!(channel.as_int(), 2);
+                    Some((tick, message))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (0, cc(64, 127)),
+                (0, key_down(69, 80)),
+                (480, key_up(69)),
+                (960, cc(64, 0)),
+                (960, cc(64, 127)),
+                (960, key_down(69, 80)),
+                (1440, key_up(69)),
+                (1920, cc(64, 0)),
+            ]
+        );
+    }
+}
+
+#[test]
+fn overlapping_public_midi_keys_refuse_before_replacing_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("overlap.ocp");
+    let output = temp.path().join("existing.mid");
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - keys | preset: p, channel: 3
+    A4 h
+@track first
+  clip: line [0 - 2]
+@track second
+  clip: line [1 - 3]"#;
+    std::fs::write(&input, source).unwrap();
+    std::fs::write(&output, b"existing").unwrap();
+    let result = run(&["midi", "export", path(&input), "--out", path(&output)]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("overlapping notes on the same key"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+}

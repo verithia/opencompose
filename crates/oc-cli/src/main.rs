@@ -2712,7 +2712,7 @@ fn export_midi_file(
         scope,
         channels: Vec::new(),
     };
-    let result = oc_engine::midi::export_smf(&project, &options)?;
+    let result = oc_engine::midi::export_authored_smf(&project, &options)?;
     project::publish(out, &result.bytes)?;
     if json_report {
         println!("{}", serde_json::to_string_pretty(&result.report)?);

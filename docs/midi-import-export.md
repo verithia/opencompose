@@ -154,6 +154,11 @@ too, and the report counts it per placement. An unplaced clip is never exported,
 dialog lists which of these losses occur in the current selection and how many
 objects each one affects.
 
+The CLI exports compatible clip performances that share a MIDI channel as
+one ordered stream. Disjoint uses keep their pedal release and entry order.
+Assign separate channels to overlapping instances of the same key or to
+performances with incompatible program or controller state.
+
 ## Guarantees
 
 - `import → export → import` keeps the notes, tempo map, meter map, programs
