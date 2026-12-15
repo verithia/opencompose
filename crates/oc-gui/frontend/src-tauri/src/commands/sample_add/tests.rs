@@ -1,0 +1,188 @@
+use super::*;
+use oc_sample::{
+    license::License,
+    model::{Quality, SampleItem, SampleKind},
+    provider::{FetchError, FetchResponse, SampleFetch},
+};
+
+fn wave() -> Vec<u8> {
+    oc_engine::wav::pcm_wav_bytes(&vec![0.1; 6400], 8_000, 2).unwrap()
+}
+
+fn authored_state(path: &Path, source: &str) -> AppState {
+    let state = AppState::new();
+    let candidate = Candidate::parse(source.into()).unwrap();
+    crate::commands::project::install_clip_project(
+        &mut state.lock_inner(),
+        path.to_owned(),
+        candidate,
+        true,
+    )
+    .unwrap();
+    state
+}
+
+fn complete(state: &AppState, value: &Value) -> Result<Value, SampleCommandError> {
+    finish(state, value["ticket"].as_str().unwrap(), true)
+}
+
+#[test]
+fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
+    let project = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let source = library.path().join("Snare Tight.wav");
+    std::fs::write(&source, wave()).unwrap();
+    let text = "@project\n  tempo: 120\n\n@track Paper\n\n// Honor this comment.\n";
+    let path = project.path().join("song.ocp");
+    let state = authored_state(&path, text);
+    let base = DocumentBase::capture(&state.lock_inner());
+    let prepared = prepare(&state, Some("Paper"), Some(base), || {
+        Ok(Input::Local(source.clone()))
+    })
+    .unwrap();
+    assert!(!project.path().join("media").exists());
+    let outcome = complete(&state, &prepared).unwrap();
+    assert_eq!(outcome["track"], "Paper");
+    assert_eq!(
+        complete(&state, &prepared).unwrap_err().code,
+        Some("sample_add_stale")
+    );
+    let file = project.path().join("media/local-samples/Snare-Tight.wav");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        std::fs::read(source).unwrap()
+    );
+    {
+        let inner = state.lock_inner();
+        assert!(inner.dsl_source.contains("// Honor this comment."));
+        assert_eq!(
+            inner.authored.as_ref().unwrap().project.tracks[0]
+                .placements
+                .len(),
+            1
+        );
+        assert_eq!(inner.undo.undo_entries().len(), 1);
+        assert_eq!(
+            inner.project.audio_clip(0).unwrap().file,
+            "media/local-samples/Snare-Tight.wav"
+        );
+    }
+    crate::commands::project::save_file_inner(None, &state).unwrap();
+    let reopened = Candidate::parse(std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(reopened.document.project.tracks[0].placements.len(), 1);
+    state.lock_inner().undo_step().unwrap();
+    assert!(
+        state.lock_inner().authored.as_ref().unwrap().project.tracks[0]
+            .placements
+            .is_empty()
+    );
+    assert!(file.is_file(), "redo keeps its media");
+}
+
+struct Audio(Vec<u8>);
+impl SampleFetch for Audio {
+    fn get(&self, _: &str, max: usize) -> Result<FetchResponse, FetchError> {
+        assert!(self.0.len() < max);
+        Ok(FetchResponse {
+            status: 200,
+            body: self.0.clone(),
+        })
+    }
+}
+
+fn market_item(provider: &str) -> SampleItem {
+    SampleItem {
+        id: format!("{provider}:snare"),
+        provider: provider.into(),
+        name: "Snare".into(),
+        kind: SampleKind::DrumOneShot,
+        duration_seconds: None,
+        channels: None,
+        sample_rate: None,
+        license: License::unknown("Review required"),
+        attribution: "Snare credit".into(),
+        source_url: "https://example.org/snare".into(),
+        preview_url: None,
+        download_url: "https://example.org/snare.wav".into(),
+        sha256: None,
+        bytes: None,
+        quality: Quality::Original,
+        tags: vec![],
+    }
+}
+
+#[test]
+fn market_add_checks_licence_then_keeps_one_credit_pair_without_an_index() {
+    let project = tempfile::tempdir().unwrap();
+    let destination = tempfile::tempdir().unwrap();
+    let state = authored_state(&project.path().join("song.ocp"), "@project\n  tempo: 120\n");
+    let item = market_item("commons");
+    let fetch = Audio(wave());
+    let download =
+        |accept| crate::commands::sample_market::stage_download(&item, &fetch, accept, None);
+    let error = prepare(&state, None, None, || download(false)).unwrap_err();
+    assert_eq!(error.code, Some("licence_notice"));
+    assert!(!project.path().join("media").exists());
+    let added = prepare(&state, None, None, || download(true)).unwrap();
+    let result = complete(&state, &added).unwrap();
+    let file = PathBuf::from(result["receipt"]["path"].as_str().unwrap());
+    let credit = local::credit_path(&file);
+    let document: Value = serde_json::from_slice(&std::fs::read(&credit).unwrap()).unwrap();
+    assert_eq!(document["attribution"], "Snare credit");
+    assert_eq!(document["licence_accepted"], true);
+    assert_eq!(state.lock_inner().undo.undo_entries().len(), 1);
+    assert!(!project.path().join("media/samples").exists());
+
+    let saved = destination.path().join("other.ocp");
+    crate::commands::project::save_file_inner(Some(saved.display().to_string()), &state).unwrap();
+    let reopened = Candidate::parse(std::fs::read_to_string(&saved).unwrap()).unwrap();
+    let sample = destination
+        .path()
+        .join(&reopened.score.audio_clip(0).unwrap().file);
+    assert_eq!(std::fs::read(sample).unwrap(), fetch.0);
+    assert_eq!(
+        std::fs::read(
+            destination
+                .path()
+                .join(credit.strip_prefix(project.path()).unwrap())
+        )
+        .unwrap(),
+        std::fs::read(credit).unwrap()
+    );
+}
+
+#[test]
+fn provider_resolution_cannot_retarget_an_add_and_epoch_changes_refuse_prepared_work() {
+    let project = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let state = authored_state(&project.path().join("song.ocp"), "@project\n  tempo: 120\n");
+    let item = market_item("openverse");
+    let fetch = Audio(wave());
+    let download = || crate::commands::sample_market::stage_download(&item, &fetch, true, None);
+    let error = prepare(&state, None, None, || {
+        state.lock_inner().file_path = Some(other.path().join("new.ocp"));
+        download()
+    })
+    .unwrap_err();
+    assert_eq!(error.code, Some("sample_add_stale"));
+    for change in [
+        |inner: &mut AppStateInner| inner.content_epoch += 1,
+        |inner: &mut AppStateInner| inner.save_epoch += 1,
+        |inner: &mut AppStateInner| inner.workspace_epoch += 1,
+    ] {
+        let pending = prepare(&state, None, None, download).unwrap();
+        change(&mut state.lock_inner());
+        let error = complete(&state, &pending).unwrap_err();
+        assert_eq!(error.code, Some("sample_add_stale"));
+    }
+    let cancelled = prepare(&state, None, None, download).unwrap();
+    let id = cancelled["ticket"].as_str().unwrap();
+    assert_eq!(finish(&state, id, false).unwrap()["status"], "cancelled");
+    assert_eq!(
+        complete(&state, &cancelled).unwrap_err().code,
+        Some("sample_add_stale")
+    );
+    assert!(!project.path().join("media").exists());
+    assert!(!other.path().join("media").exists());
+    assert!(state.lock_inner().undo.undo_entries().is_empty());
+}

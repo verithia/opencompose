@@ -165,6 +165,7 @@ export function Toolbar() {
   const [pendingClock, setPendingClock] = createSignal<ClockTarget>();
   const clockBusy = () => pendingClock()?.generation === store.documentIdentity().generation;
   const readOnly = (kind: "tempo" | "meter") => {
+    if (store.cleanAuthorityActive()) return i18n.t("project.waitForEdit");
     if (store.authored() && terminalEditing()) return i18n.t("status.terminalWriting");
     return clockBusy() ? i18n.t("toolbar.clockApplying") : store.clockReadOnly(kind);
   };
@@ -707,7 +708,7 @@ export function Toolbar() {
                     max="32"
                     step="1"
                     value={numeratorDraft()}
-                    readOnly={store.documentLoadPending}
+                    readOnly={store.documentLoadPending || store.cleanAuthorityActive()}
                     onInput={(e) => setNumeratorDraft(e.currentTarget.valueAsNumber)}
                   />
                 </label>
@@ -716,7 +717,7 @@ export function Toolbar() {
                   <span>{i18n.t("toolbar.denominator")}</span>
                   <select
                     value={denominatorDraft()}
-                    disabled={store.documentLoadPending}
+                    disabled={store.documentLoadPending || store.cleanAuthorityActive()}
                     onChange={(e) => setDenominatorDraft(parseInt(e.currentTarget.value, 10))}
                   >
                     <For each={METER_DENOMINATORS}>

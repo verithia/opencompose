@@ -43,7 +43,7 @@ fn operation(error: EditError) -> Issue {
 
 impl Base {
     pub(super) fn check(self, inner: &AppStateInner) -> Result<(), Issue> {
-        if self != Self::capture(inner) {
+        if !self.matches(inner) {
             return Err(Issue::refusal(
                 "clip.stale",
                 "The project changed. Select the clip again.",
@@ -99,6 +99,13 @@ pub(super) struct Ids {
 }
 
 impl Ids {
+    pub(super) fn for_project(project: &Project, original: ClipId) -> Result<Self, Issue> {
+        Ok(Self {
+            original,
+            last: project.checked_last_id().map_err(|_| target())?,
+        })
+    }
+
     pub fn next(&mut self) -> Result<u64, Issue> {
         self.last = self
             .last
@@ -180,10 +187,7 @@ pub(super) fn stage(
         project = editor.preview(&gesture).map_err(operation)?;
         selected = project.clips.last().ok_or_else(target)?.id;
     }
-    let mut ids = Ids {
-        original,
-        last: project.checked_last_id().map_err(|_| target())?,
-    };
+    let mut ids = Ids::for_project(&project, original)?;
     let before = body(&mut project, selected)?.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;

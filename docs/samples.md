@@ -478,13 +478,16 @@ again needs no network, and **Add** reuses the file when the
 download URL is the one previewed. The add still resolves the item and checks
 the declared size and checksum.
 
-**Add** downloads the file, writes the sidecar and receipt, and
-places a sample clip on the selected track. With no track selected, it adds
-a row named `Samples` (`Samples 2` and so on if that name is
-taken). The clip starts on the beat at or before the playhead and keeps the
-sample's real length. If the project changes while the file downloads (you
-edit it or open another project), the clip is not placed; the file stays in the
-media folder.
+**Add** places a sample clip at the captured playhead on the selected track
+in a clip or score project. With no track selected, it adds a row named
+`Samples` (`Samples 2` and so on if that name is taken). The clip starts at
+or before the playhead on the notated grid and covers the sample's duration.
+A successful Add makes one undo entry and keeps the audio and its
+`.credits.json` companion under `<project>/media/local-samples/`. Save As
+carries both files. The market index belongs to the separate Pull operation.
+If you edit, save or switch projects during a download, retry the Add against
+the current project. Finish or cancel any unapplied field before you add;
+an unapplied field entered during the download also cancels placement.
 A result with no downloadable file shows **Preview only** instead. A licence
 that needs a notice opens the notice first.
 

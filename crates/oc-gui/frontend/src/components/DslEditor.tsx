@@ -92,12 +92,13 @@ export function DslEditor() {
   };
 
   const handleInput = (e: InputEvent) => {
+    if (store.cleanAuthorityActive()) return;
     const source = (e.target as HTMLTextAreaElement).value;
     store.editDraft(source);
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.isComposing) return;
+    if (e.isComposing || store.cleanAuthorityActive()) return;
     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       const textarea = textareaRef!;
@@ -194,6 +195,7 @@ export function DslEditor() {
           ref={textareaRef}
           class="dsl-textarea dsl-input-layer"
           value={localSource()}
+          readOnly={store.cleanAuthorityActive()}
           onInput={handleInput}
           onKeyDown={handleKeyDown}
           onScroll={syncScroll}

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::project_ownership::{FileEvidence, FileFingerprint, FileStamp, withdraw_owned_file};
-use crate::project_resources::ResourceLocks;
+use crate::project_ownership::{FileFingerprint, FileStamp, withdraw_owned_file};
+use crate::project_resources::{CreatedResource, ResourceEvidence, ResourceLocks};
 use oc_audio::bounded_file::open_regular_no_follow;
 use oc_sample::model::{MAX_QUERY_CHARS, SampleKind, classify};
 use serde::{Deserialize, Serialize};
@@ -504,9 +504,32 @@ pub fn resolve(path: &str) -> Result<PathBuf, LocalSampleError> {
 pub struct ProjectCopy {
     pub path: PathBuf,
     created: bool,
-    evidence: FileEvidence,
+    evidence: ResourceEvidence,
+    credit: Option<ProjectCredit>,
+    kept: bool,
     // The directory stays reserved through acceptance or rollback.
     _directory: ResourceLocks,
+}
+
+#[derive(Debug)]
+enum ProjectCredit {
+    Created(CreatedResource),
+    Reused(ResourceEvidence),
+}
+
+impl ProjectCredit {
+    fn verify(&self) -> io::Result<()> {
+        match self {
+            Self::Created(credit) => credit.verify(),
+            Self::Reused(credit) => credit.verify(),
+        }
+    }
+}
+
+pub(crate) fn credit_path(audio: &Path) -> PathBuf {
+    let mut path = audio.as_os_str().to_owned();
+    path.push(".credits.json");
+    path.into()
 }
 
 pub(crate) struct AcceptedMedia<'a>(&'a ProjectCopy);
@@ -520,21 +543,49 @@ impl AcceptedMedia<'_> {
 impl ProjectCopy {
     /// Match the prepared copy while the placement still owns the directory.
     pub(crate) fn accept(&self) -> Result<AcceptedMedia<'_>, LocalSampleError> {
-        self.evidence.verify(&self.path).map_err(|_| {
-            LocalSampleError::failed("The project sample changed before it could be placed.")
-        })?;
+        let changed =
+            || LocalSampleError::failed("The project sample changed before it could be placed.");
+        if self
+            .path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .as_deref()
+            != self.evidence.path().parent()
+        {
+            return Err(changed());
+        }
+        self.evidence.verify().map_err(|_| changed())?;
+        if let Some(credit) = &self.credit {
+            credit.verify().map_err(|_| changed())?;
+        }
         Ok(AcceptedMedia(self))
     }
 
+    pub(crate) fn fingerprint(&self) -> &FileFingerprint {
+        &self.evidence.fingerprint
+    }
+
     pub fn keep(mut self) {
-        self.created = false;
+        self.kept = true;
     }
 }
 
 impl Drop for ProjectCopy {
     fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        if let Some(ProjectCredit::Created(credit)) = &self.credit {
+            credit.rollback();
+        }
         if self.created
-            && let Err(error) = withdraw_owned_file(&self.path, &self.evidence.fingerprint)
+            && self
+                .evidence
+                .path()
+                .parent()
+                .is_some_and(crate::project_resources::safe_resource_directory)
+            && let Err(error) =
+                withdraw_owned_file(self.evidence.path(), &self.evidence.fingerprint)
         {
             log::warn!("Could not withdraw the unaccepted sample copy: {error}");
         }
@@ -588,12 +639,12 @@ fn media_directory(root: &Path) -> io::Result<PathBuf> {
             }
             Err(error) => return Err(error),
         }
-        directory = child.canonicalize()?;
-        if !directory.starts_with(&root) || !directory.metadata()?.is_dir() {
+        if !child.symlink_metadata()?.is_dir() {
             return Err(io::Error::other(
                 "the media folder is outside the project folder",
             ));
         }
+        directory = child;
     }
     Ok(directory)
 }
@@ -629,6 +680,25 @@ pub fn copy_into_project(
     source: &Path,
     project_root: &Path,
 ) -> Result<ProjectCopy, LocalSampleError> {
+    copy_with_credit(source, project_root, None)
+}
+
+pub(crate) fn copy_with_credit(
+    source: &Path,
+    project_root: &Path,
+    credit: Option<&[u8]>,
+) -> Result<ProjectCopy, LocalSampleError> {
+    const MAX_CREDIT_BYTES: usize = 64 * 1024;
+    let credit_evidence = credit
+        .map(|bytes| {
+            if bytes.len() > MAX_CREDIT_BYTES {
+                return Err(LocalSampleError::failed(
+                    "The sample credit exceeds the size limit.",
+                ));
+            }
+            Ok(FileFingerprint::of_bytes(None, bytes))
+        })
+        .transpose()?;
     let source_error = LocalSampleError::source;
     let target_error = LocalSampleError::destination;
     let mut input = open_regular_no_follow(source).map_err(source_error)?;
@@ -700,18 +770,41 @@ pub fn copy_into_project(
             format!("{stem}-{index}.{extension}")
         };
         let target = canonical_directory.join(&name);
+        let companion = credit_path(&target);
         match target.symlink_metadata() {
             Ok(metadata) if metadata.is_file() && metadata.len() == bytes => {
                 comparison_budget = comparison_budget.checked_sub(bytes).ok_or_else(|| {
                     LocalSampleError::failed("Too many same-size sample copies share this name.")
                 })?;
-                let existing = open_regular_no_follow(&target).map_err(target_error)?;
-                let evidence = FileEvidence::inspect(existing, bytes).map_err(target_error)?;
-                evidence.verify(&target).map_err(target_error)?;
-                if evidence.fingerprint.sha256 == fingerprint.sha256 {
+                let evidence =
+                    ResourceEvidence::capture(target.clone(), bytes).map_err(target_error)?;
+                if evidence.fingerprint.length == fingerprint.length
+                    && evidence.fingerprint.sha256 == fingerprint.sha256
+                {
+                    let reused_credit = if let Some(expected) = &credit_evidence {
+                        comparison_budget = comparison_budget
+                            .checked_sub(expected.length)
+                            .ok_or_else(|| {
+                                LocalSampleError::failed("Too many sample credits share this name.")
+                            })?;
+                        let Ok(found) = ResourceEvidence::capture(companion, expected.length)
+                        else {
+                            continue;
+                        };
+                        if found.fingerprint.length != expected.length
+                            || found.fingerprint.sha256 != expected.sha256
+                        {
+                            continue;
+                        }
+                        Some(ProjectCredit::Reused(found))
+                    } else {
+                        None
+                    };
                     return Ok(ProjectCopy {
                         path: directory.join(&name),
                         created: false,
+                        kept: false,
+                        credit: reused_credit,
                         evidence,
                         _directory: guard,
                     });
@@ -722,17 +815,24 @@ pub fn copy_into_project(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(target_error(error)),
         }
+        if credit.is_some() {
+            match companion.symlink_metadata() {
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(target_error(error)),
+            }
+        }
         match staged.persist_noclobber(&target) {
-            Ok(installed) => {
-                let verified = FileEvidence::inspect(installed, bytes).and_then(|evidence| {
-                    if evidence.fingerprint != fingerprint {
-                        return Err(io::Error::other(
-                            "the staged sample changed before installation",
-                        ));
-                    }
-                    evidence.verify(&target)?;
-                    Ok(evidence)
-                });
+            Ok(_installed) => {
+                let verified =
+                    ResourceEvidence::capture(target.clone(), bytes).and_then(|evidence| {
+                        if evidence.fingerprint != fingerprint {
+                            return Err(io::Error::other(
+                                "the staged sample changed before installation",
+                            ));
+                        }
+                        Ok(evidence)
+                    });
                 let evidence = match verified {
                     Ok(evidence) => evidence,
                     Err(error) => {
@@ -742,12 +842,20 @@ pub fn copy_into_project(
                         return Err(target_error(error));
                     }
                 };
-                return Ok(ProjectCopy {
+                let mut copy = ProjectCopy {
                     path: directory.join(&name),
                     created: true,
+                    kept: false,
+                    credit: None,
                     evidence,
                     _directory: guard,
-                });
+                };
+                if let Some(credit) = credit {
+                    copy.credit = Some(ProjectCredit::Created(
+                        CreatedResource::install(companion, credit, false).map_err(target_error)?,
+                    ));
+                }
+                return Ok(copy);
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 staged = error.file;

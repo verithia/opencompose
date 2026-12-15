@@ -344,6 +344,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::sample_market_search,
             commands::sample_preview,
             commands::sample_market_add,
+            commands::sample_add_finish,
             commands::sample_market_save_key,
             commands::sample_market_key_status,
             commands::sample_market_remove_key,

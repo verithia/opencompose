@@ -1,3 +1,5 @@
+import { createRoot, createSignal } from "solid-js";
+import { useDocumentDraft } from "../../stores/documentAdmission";
 /**
  * Samples panel — the Sources list, a search, a preview and an add.
  *
@@ -226,7 +228,8 @@ beforeEach(async () => {
     }
     if (cmd === "stop_audition") return undefined;
     if (cmd === "sample_market_save_key") return { status: "ok", provider: "freesound" };
-    if (cmd === "sample_market_add") {
+    if (cmd === "sample_market_add") return { ticket: "market-add" };
+    if (cmd === "sample_add_finish") {
       return {
         status: "ok",
         provider: "openverse",
@@ -648,6 +651,55 @@ describe("SampleMarketPanel", () => {
     expect(getByText("Added to Samples")).toBeInTheDocument();
   });
 
+  it("refuses Add before preparing a source when a draft is live", async () => {
+    const dispose = createRoot(dispose => {
+      useDocumentDraft(() => "Unapplied text", "note");
+      return dispose;
+    });
+    try {
+      const { container, getByText } = render(() => <SampleMarketPanel />);
+      await ready(container);
+      await search(container);
+      const row = getByText("Snare hit 01").closest(".sample-market-row") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: "Add to project" }));
+      await waitFor(() => expect(getByText("Apply or cancel the current edit first.")).toBeInTheDocument());
+      expect(invokeMock.mock.calls.some(([command]) => command === "sample_market_add")).toBe(false);
+      expect(store.project.tracks).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("discards a prepared sample when new field input arrives during the download", async () => {
+    const backend = invokeMock.getMockImplementation()!;
+    let prepared!: (value: { ticket: string }) => void;
+    invokeMock.mockImplementation((command, args) => command === "sample_market_add"
+      ? new Promise(resolve => { prepared = resolve; })
+      : backend(command, args));
+    const [draft, setDraft] = createSignal<string>();
+    const dispose = createRoot(dispose => { useDocumentDraft(draft, "note"); return dispose; });
+    try {
+      const { container, getByText } = render(() => <SampleMarketPanel />);
+      await ready(container);
+      await search(container);
+      const row = getByText("Snare hit 01").closest(".sample-market-row") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: "Add to project" }));
+      await waitFor(() => expect(prepared).toBeDefined());
+      setDraft("Unapplied text");
+      prepared({ ticket: "stale-stage" });
+      await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sample_add_finish", {
+        ticket: "stale-stage", publishSample: false,
+      }));
+      expect(invokeMock).not.toHaveBeenCalledWith("sample_add_finish", {
+        ticket: "stale-stage", publishSample: true,
+      });
+      expect(draft()).toBe("Unapplied text");
+      expect(store.project.tracks).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
   it("asks before adding a result whose licence is not free to reuse", async () => {
     const { container, getByText } = render(() => <SampleMarketPanel />);
     await ready(container);
@@ -666,7 +718,7 @@ describe("SampleMarketPanel", () => {
     expect(getByText("Licence: CC BY-NC 4.0. The file keeps this licence.")).toBeInTheDocument();
     fireEvent.click(getByText("Download anyway"));
     await waitFor(() =>
-      expect(invokeMock).toHaveBeenLastCalledWith("sample_market_add", {
+      expect(invokeMock).toHaveBeenCalledWith("sample_market_add", {
         provider: "openverse",
         id: "openverse:night",
         track: null,
@@ -705,7 +757,8 @@ describe("local samples", () => {
       if (cmd === "local_sample_preview") {
         return { status: "ok", provider: "local", id: LOCAL_ITEMS[0].path, name: "Snare Tight", seconds: 0.4 };
       }
-      if (cmd === "local_sample_add") {
+      if (cmd === "local_sample_add") return { ticket: "local-add" };
+      if (cmd === "sample_add_finish") {
         return {
           status: "ok",
           track: "Samples",

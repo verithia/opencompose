@@ -1061,6 +1061,7 @@ pub struct AppState {
     pub(crate) preview_focus: crate::preview_focus::PreviewFocus,
     /// Linearizes project-load request acceptance and final replacement.
     pub(crate) project_load_epoch: Mutex<u64>,
+    pub(crate) sample_add: crate::commands::SampleAddSlot,
     /// Serializes off-lock writes through the history update. Only Exit
     /// can block here, and only after releasing the document.
     pub(crate) project_flush: Mutex<()>,
@@ -1407,6 +1408,7 @@ pub struct AppStateInner {
     pub session_id: String,
     /// The workspace this run works in, once the operator has chosen one.
     pub workspace: Option<WorkspaceChoice>,
+    pub(crate) workspace_epoch: u64,
     pub dirty: bool,
     /// The operator answered Don't Save: the document must never reach the file.
     /// An edit or a project load clears it, because both are about a document
@@ -1580,6 +1582,7 @@ impl AppState {
             transport_pause_intent: Arc::clone(&audio.transport_pause_intent),
             audition_pause_intent: Arc::clone(&audio.audition_pause_intent),
             project_load_epoch: Mutex::new(0),
+            sample_add: Default::default(),
             project_flush: Mutex::new(()),
             preview_focus: crate::preview_focus::PreviewFocus::default(),
             patch_load: PatchLoadGate::default(),
@@ -1609,6 +1612,7 @@ impl AppState {
                 session_lock: None,
                 session_id: crate::autosave::new_session_id(),
                 workspace: None,
+                workspace_epoch: 0,
                 dirty: false,
                 discard_pending: false,
                 discard_epoch: 0,

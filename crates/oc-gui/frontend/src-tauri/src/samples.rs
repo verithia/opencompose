@@ -1127,23 +1127,8 @@ fn samples_dir(project_root: Option<&Path>, dest: Option<&str>) -> Result<PathBu
     }
 }
 
-/// The directory holding the open project, or `None` when it has never been
-/// saved.
 fn project_root(state: &AppState) -> Option<PathBuf> {
-    let snapshot = {
-        let inner = state.lock_inner();
-        crate::commands::snapshot(&inner)
-    };
-    let path = snapshot.file_path?;
-    Path::new(&path).parent().map(Path::to_path_buf)
-}
-
-/// The store a pull writes into, plus the project root that makes its paths
-/// portable.
-pub(crate) fn store_for(state: &AppState) -> Result<(SampleStore, Option<PathBuf>), SampleError> {
-    let root = project_root(state);
-    let dir = samples_dir(root.as_deref(), None)?;
-    Ok((SampleStore::new(dir), root))
+    crate::commands::project_root(&state.lock_inner())
 }
 
 /// Resolve one id through a named market, for the panel's preview and add.

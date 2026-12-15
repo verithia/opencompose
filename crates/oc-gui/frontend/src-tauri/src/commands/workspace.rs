@@ -24,6 +24,7 @@ pub const MAX_PROJECTS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkspaceView {
     pub path: Option<String>,
+    pub selection_epoch: u64,
     pub name: Option<String>,
     pub detached: bool,
     /// True when a directory was chosen, not merely adopted from the open file.
@@ -164,13 +165,20 @@ fn select_workspace(
 ) -> WorkspaceView {
     let mut inner = state.lock_inner();
     let previous = effective_workspace(&inner);
-    inner.workspace = Some(choice);
+    set_choice(&mut inner, choice);
     // Leaving a scope closes its conversation even when the next workspace
     // has no sessions. Returning to it must acquire a fresh lock.
     if effective_workspace(&inner) != previous {
         inner.session_lock = None;
     }
     view(&inner, projects)
+}
+
+pub(crate) fn set_choice(inner: &mut AppStateInner, choice: WorkspaceChoice) {
+    if inner.workspace.as_ref() != Some(&choice) {
+        inner.workspace_epoch += 1;
+        inner.workspace = Some(choice);
+    }
 }
 
 /// The directory a workspace request names: the path itself, or the directory of
@@ -200,6 +208,7 @@ fn view(inner: &AppStateInner, projects: Option<Projects>) -> WorkspaceView {
     let exists = listing.is_some();
     let (projects, total_projects) = listing.unwrap_or_default();
     WorkspaceView {
+        selection_epoch: inner.workspace_epoch,
         exists,
         path: path.map(|path| path.to_string_lossy().to_string()),
         name,

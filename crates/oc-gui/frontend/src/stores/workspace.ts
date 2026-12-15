@@ -1,4 +1,4 @@
-import { captureDocumentDrafts } from "./documentAdmission";
+import { admitWorkspaceView, captureDocumentDrafts, workspaceEpoch } from "./documentAdmission";
 /**
  * The workspace the app is working in: one directory, the `.ocp` files it holds,
  * and the recent directories the chooser lists.
@@ -34,6 +34,7 @@ export interface WorkspaceEntry {
  */
 export interface WorkspaceView {
   path: string | null;
+  selection_epoch?: number;
   name?: string | null;
   detached: boolean;
   /** True when a directory was chosen, not merely adopted from the open file. */
@@ -45,7 +46,10 @@ export interface WorkspaceView {
   total_projects: number;
 }
 
-const [view, setView] = createSignal<WorkspaceView | null>(null);
+const [view, updateView] = createSignal<WorkspaceView | null>(null);
+function setView(next: WorkspaceView | null) {
+  if (admitWorkspaceView(next?.selection_epoch)) updateView(next);
+}
 const [recents, setRecents] = createSignal<WorkspaceEntry[]>([]);
 const [asked, setAsked] = createSignal(false);
 const [busy, setBusy] = createSignal(false);
@@ -69,6 +73,7 @@ export function workspaceView(payload: unknown): WorkspaceView | null {
     path: typeof value.path === "string" && value.path ? value.path : null,
     name: typeof value.name === "string" ? value.name : null,
     detached: value.detached,
+    ...(Number.isSafeInteger(value.selection_epoch) ? { selection_epoch: value.selection_epoch } : {}),
     // An answer that does not say is read as a chosen directory, which is what
     // its path means on a backend that predates the field.
     chosen: value.chosen !== false,
@@ -167,15 +172,11 @@ async function open(path: string, kind: "folder" | "project" = "folder"): Promis
 
 /** A native picker can stay open while an edit or a project replacement lands. */
 export function projectPickerTarget() {
-  const generation = store.documentIdentity().generation;
-  const revision = store.projectRevision;
-  const path = store.filePath();
+  const base = store.captureDocumentAuthority();
   const dirty = store.dirty();
   const draft = store.dslDraft();
   const sameFields = captureDocumentDrafts();
-  return () => !store.loading() && store.documentIdentity().generation === generation
-    && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty
-    && store.dslDraft() === draft && sameFields();
+  return () => !store.loading() && base() && store.dirty() === dirty && store.dslDraft() === draft && sameFields();
 }
 
 /** Both formats use .ocp. A rejected file never selects another reader. */
@@ -258,13 +259,14 @@ function freeProjectName(projects: WorkspaceProject[]): string {
 async function newProjectHere(template: "starter" | ProjectReader = "clip"): Promise<boolean> {
   const current = view();
   const dir = current?.path;
+  const selection = workspaceEpoch();
   if (busy() || store.loading() || store.filePath()) return false;
   const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return false;
   setBusy(true);
   setError(null);
   try {
-    if (!await store.confirmDiscardChanges(owner)) return false;
+    if (!await store.confirmDiscardChanges(owner) || selection !== workspaceEpoch()) return false;
     const stillCurrent = projectPickerTarget();
     const wasDirty = store.dirty();
     const name = freeProjectName(current?.projects ?? []);
