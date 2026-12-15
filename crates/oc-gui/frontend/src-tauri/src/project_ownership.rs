@@ -345,6 +345,9 @@ pub(crate) fn copy_backup(from: &Path, to: &Path, saved: &FileEvidence) -> io::R
 }
 
 pub(crate) fn withdraw_owned_file(path: &Path, expected: &FileFingerprint) -> io::Result<()> {
+    if expected.identity.is_none() {
+        return Err(io::Error::other("cannot verify file ownership for cleanup"));
+    }
     withdraw_checked(path, |current| {
         let mut file = open_regular_no_follow(current)?;
         Ok(identity_of(&file)? == expected.identity

@@ -1636,6 +1636,19 @@ pub(crate) fn move_project_at(
     let FileExpectation::Observed(source) = inspect(&from)? else {
         return Err(ProjectError::save_changed());
     };
+    // A rename must not adopt another editor's bytes as our next save base.
+    let check_move = |inner: &AppStateInner| {
+        check_source(inner)?;
+        if inner.file_path.as_ref() != Some(&from)
+            || inner
+                .project_file
+                .as_ref()
+                .is_some_and(|saved| *saved != source.fingerprint)
+        {
+            return Err(ProjectError::save_changed());
+        }
+        Ok(())
+    };
     let original_backup = inspect(&backup)?;
     let file_sha = Some(source.fingerprint.hex_digest());
     let retire = |path: &Path, evidence: &crate::project_ownership::FileEvidence| {
@@ -1659,12 +1672,7 @@ pub(crate) fn move_project_at(
         let next_lock = acquire_project_lock(&to)?;
         let pending = {
             let mut inner = state.lock_inner();
-            check_source(&inner)?;
-            if inner.file_path.as_ref() != Some(&from) {
-                return Err(ProjectError::other(
-                    "The open project changed before it could be moved.",
-                ));
-            }
+            check_move(&inner)?;
             // A rename moves the saved bytes only. Retiring a dirty Exit
             // writer here would leave its last edit at neither path.
             if inner.dirty && crate::project_persist::exit_write_allowed(&inner) {
@@ -1702,17 +1710,7 @@ pub(crate) fn move_project_at(
     }
     let mut request = {
         let mut inner = state.lock_inner();
-        if inner.file_path.as_ref() != Some(&from) {
-            return Err(ProjectError::save_changed());
-        }
-        check_source(&inner)?;
-        if inner
-            .project_file
-            .as_ref()
-            .is_some_and(|saved| *saved != source.fingerprint)
-        {
-            return Err(ProjectError::save_changed());
-        }
+        check_move(&inner)?;
         capture_save(&mut inner, to.clone())?
     };
     request.relocation = crate::project_data::Relocation::Move;

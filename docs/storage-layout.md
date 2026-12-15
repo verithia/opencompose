@@ -103,7 +103,8 @@ opening a project at a different path take the destination's lock before they
 move anything there.
 
 **Move Project** uses the document you selected before opening the file
-picker. If that document changes, retry the move. The destination must be
+picker. If the document changes, retry the move. If another application edits
+or replaces the saved file, review the changes and reopen it before moving. The destination must be
 free. A hard link to the source still needs a separate destination lock.
 A move keeps a changed source file or backup in place. If a backup already
 exists at the destination, both backups stay where they are.

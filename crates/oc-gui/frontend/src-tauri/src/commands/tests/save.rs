@@ -226,6 +226,50 @@ fn move_refuses_a_swapped_document_even_when_the_revision_is_reused() {
 }
 
 #[test]
+fn moves_never_adopt_an_external_edit_as_the_next_save_base() {
+    for across_folders in [false, true] {
+        for replace in [false, true] {
+            let (dir, state) = saved_state("move-external-edit");
+            let saved = save_document(None, &state, None).unwrap();
+            let from = Path::new(&saved.path);
+            let to = if across_folders {
+                let next = dir.path().join("next");
+                std::fs::create_dir(&next).unwrap();
+                next.join("new.ocp")
+            } else {
+                dir.path().join("new.ocp")
+            };
+            if replace {
+                let replacement = dir.path().join("external.ocp");
+                std::fs::copy(from, &replacement).unwrap();
+                std::fs::rename(&replacement, from).unwrap();
+            } else {
+                std::fs::write(from, b"updated externally").unwrap();
+            }
+            let expected = std::fs::read(from).unwrap();
+            assert!(matches!(
+                crate::commands::move_project_inner(&state, to.clone()),
+                Err(crate::commands::ProjectError::SaveChanged { .. })
+            ));
+            assert_eq!(state.lock_inner().file_path.as_deref(), Some(from));
+            assert_eq!(std::fs::read(from).unwrap(), expected);
+            assert!(!to.exists());
+        }
+    }
+}
+
+#[test]
+fn withdrawal_requires_a_known_file_identity() {
+    use crate::project_ownership::{FileFingerprint, withdraw_owned_file};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("unidentified.ocp");
+    std::fs::write(&file, b"same bytes").unwrap();
+    let expected = FileFingerprint::of_bytes(None, b"same bytes");
+    assert!(withdraw_owned_file(&file, &expected).is_err());
+    assert_eq!(std::fs::read(file).unwrap(), b"same bytes");
+}
+
+#[test]
 fn moving_across_folders_keeps_an_unrelated_destination_backup() {
     let (dir, state) = saved_state("move-foreign-backup");
     let saved = save_document(None, &state, None).unwrap();
