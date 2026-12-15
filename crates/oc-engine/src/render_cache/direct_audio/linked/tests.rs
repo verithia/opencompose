@@ -144,6 +144,36 @@ fn cold_integer_wav_seeks_decode_only_native_windows_and_match_the_full_mix() {
 }
 
 #[test]
+fn direct_integer_wav_defers_stale_metadata_lengths_to_the_decoder() {
+    let project = project();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    integer_wave(&path, RATE, 2, 16, 8000);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(b"LIST\x04\0\0\0INFO");
+    // The last chunk ends exactly at EOF, but the RIFF length overcounts by four.
+    let reported = bytes.len() as u32 - 4;
+    bytes[4..8].copy_from_slice(&reported.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let media = MediaCache::new(None, 8 << 20, 0);
+    let reader = Reader {
+        windows: Default::default(),
+        shared: &Shared::new(1, 0),
+        media: &media,
+        derived: &DerivedCache::new(None, 8 << 20, 0),
+        project: &project,
+        rate: RATE,
+        root: Some(root.path()),
+        cancel: Default::default(),
+    };
+    let mut output = [0.0; 32];
+    reader
+        .mix(&mut output, 4100, project.audio_clip(0).unwrap())
+        .unwrap();
+    assert!(output.iter().any(|sample| *sample != 0.0));
+}
+
+#[test]
 fn direct_integer_wav_rejects_a_truncation_outside_the_requested_window() {
     let project = project();
     let root = tempfile::tempdir().unwrap();

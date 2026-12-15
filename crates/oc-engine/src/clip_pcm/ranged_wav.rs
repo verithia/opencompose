@@ -74,9 +74,11 @@ impl RangedWav {
         }
         let data_bytes = u64::from(word(&data[4..]));
         let data_end = 28 + u64::from(format_len) + data_bytes;
-        if data_end > stamp.length.min(riff_end) || riff_end > stamp.length {
+        if data_end > stamp.length {
             return Err("Truncated WAV data".into());
         }
+        // A stale RIFF length can describe a trailing metadata chunk. If
+        // the PCM payload is intact, let the codec inspect that container.
         if data_end + data_bytes % 2 != riff_end || riff_end != stamp.length {
             return Ok(None);
         }
