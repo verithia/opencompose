@@ -267,10 +267,34 @@ pub fn write_atomic_with(
     write_atomic_at(path, SystemTime::now(), write)
 }
 
+/// Stage synced private bytes and publish them with the caller's rename policy.
+pub fn write_atomic_with_publish(
+    path: &Path,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::io::Write;
+    stage_and_publish(
+        path,
+        SystemTime::now(),
+        |file| file.write_all(bytes),
+        publish,
+    )
+}
+
 fn write_atomic_at(
     path: &Path,
     now: SystemTime,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    stage_and_publish(path, now, write, |from, to| std::fs::rename(from, to))
+}
+
+fn stage_and_publish(
+    path: &Path,
+    now: SystemTime,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = path
         .parent()
@@ -291,19 +315,16 @@ fn write_atomic_at(
         ".{name}.{}.{nanos}.{sequence}.tmp",
         std::process::id()
     ));
-    write_then_rename(path, &temporary, write)
+    write_then_publish(path, &temporary, write, publish)
 }
 
-/// Write `bytes` to `temporary`, then publish it at `path` with one `rename`.
-///
-/// `std::fs::rename` replaces an existing file on every platform; on Windows it
-/// is `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`. A failed rename therefore
-/// returns its original error and leaves the old file in place, so there is
-/// deliberately no delete-then-rename path.
-fn write_then_rename(
+/// Stage a complete private file. The publisher takes responsibility for its
+/// destination once the rename succeeds, including any subsequent sync errors.
+fn write_then_publish(
     path: &Path,
     temporary: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    publish: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -315,7 +336,7 @@ fn write_then_rename(
     let mut file = options.open(temporary)?;
     let written = write(&mut file).and_then(|()| file.sync_all());
     drop(file);
-    let write = written.and_then(|()| std::fs::rename(temporary, path));
+    let write = written.and_then(|()| publish(temporary, path));
     if write.is_err() {
         let _ = std::fs::remove_file(temporary);
     }

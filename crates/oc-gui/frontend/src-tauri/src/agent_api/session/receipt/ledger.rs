@@ -97,6 +97,11 @@ impl Ledger {
 pub(super) fn write(path: &Path, data: &[u8], new: bool) -> Result<()> {
     let dir = path.parent().ok_or(Error::SessionStore)?;
     private_fs::ensure_dir(dir).map_err(io)?;
+    let accounting_path = dir.join(NAME);
+    if length(&accounting_path)?.is_none() {
+        // Publish the terminal directory itself before its first receipt.
+        crate::file_rename::sync_parent(dir).map_err(io)?;
+    }
     let mut ledger = Ledger::read(dir)?;
     let previous = length(path)?;
     if new != previous.is_none() {
@@ -123,8 +128,9 @@ pub(super) fn write(path: &Path, data: &[u8], new: bool) -> Result<()> {
         size,
     });
     let accounting = serde_json::to_vec(&ledger).map_err(|_| Error::SessionStore)?;
-    private_fs::write_atomic(&dir.join(NAME), &accounting).map_err(io)?;
-    private_fs::write_atomic(path, data).map_err(io)
+    let publish = crate::file_rename::replace_durable;
+    private_fs::write_atomic_with_publish(&accounting_path, &accounting, publish).map_err(io)?;
+    private_fs::write_atomic_with_publish(path, data, publish).map_err(io)
 }
 
 #[cfg(test)]
