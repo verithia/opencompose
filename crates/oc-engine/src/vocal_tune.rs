@@ -2528,8 +2528,7 @@ mod tests {
         let refused_path = dir.path().join("reversed.ocp");
         project.audio_clips_mut().next().unwrap().reverse = true;
         let error = apply(&project, &input_path, "lead", RATE, Some(&refused_path))
-            .err()
-            .expect("a varying envelope needs a compatible source clock");
+            .expect_err("a varying envelope needs a compatible source clock");
         assert!(
             error.contains("harmony and a varying gain envelope"),
             "{error}"
