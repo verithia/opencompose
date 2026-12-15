@@ -357,7 +357,8 @@ fn indexed_sound_settings_reach_the_score() {
             .find(|path| path.ends_with(file))
             .unwrap();
         let source = std::fs::read_to_string(path).unwrap();
-        let score = authored::parse(&source).unwrap().lower().unwrap();
+        let project = authored::parse(&source).unwrap();
+        let score = project.lower().unwrap();
         let patch = score
             .presets
             .iter()
@@ -367,6 +368,7 @@ fn indexed_sound_settings_reach_the_score() {
         assert_eq!(setting(patch, "mod.1.destination"), 4.0);
         assert_eq!(setting(patch, "mod.1.amount"), amount);
         if file == BENCHMARK {
+            let plan = project.schedule().unwrap();
             for (name, pads) in [
                 (
                     "kit_house",
@@ -413,14 +415,31 @@ fn indexed_sound_settings_reach_the_score() {
                     ],
                 ),
             ] {
-                let instance = format!("clip.{name}_track_part.{name}_track");
-                let kit = score.presets.iter().find(|p| p.name == instance).unwrap();
-                for (pad, semitones) in pads {
-                    assert_eq!(
-                        setting(kit, &format!("pad.{pad}.tune")),
-                        semitones,
-                        "{name} {pad}"
-                    );
+                let instances: Vec<_> = plan
+                    .instances
+                    .values()
+                    .filter(|instance| instance.preset.name == name)
+                    .collect();
+                assert_eq!(instances.len(), 8, "{name}");
+                for instance in instances {
+                    let track = score
+                        .tracks
+                        .iter()
+                        .find(|track| track.name == instance.name)
+                        .unwrap();
+                    let kit = score
+                        .presets
+                        .iter()
+                        .find(|preset| Some(preset.name.as_str()) == track.preset.as_deref())
+                        .unwrap();
+                    for (pad, semitones) in pads {
+                        assert_eq!(
+                            setting(kit, &format!("pad.{pad}.tune")),
+                            semitones,
+                            "{} {pad}",
+                            instance.name
+                        );
+                    }
                 }
             }
             let kit = score

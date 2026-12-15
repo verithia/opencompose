@@ -206,8 +206,7 @@ impl ContributionMap {
     pub fn placements(&self) -> &BTreeMap<PlacementId, PlacementOrigin> {
         &self.placements
     }
-    /// The complete set of active rows for this voice, including silent passes.
-    /// Multiple owners share one signal for its whole lifetime.
+    /// The complete set of active rows using this clip, including silent passes.
     pub fn owners(&self, clip: ClipId) -> Option<&BTreeSet<TrackId>> {
         self.owners.get(&clip)
     }
