@@ -2,6 +2,7 @@ import { For, Show, batch, createEffect, createMemo, createRenderEffect, createS
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
+import { hasNoteDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -86,10 +87,10 @@ export function ClipTimeline() {
   const [dragging, setDragging] = createSignal<ClipRowPlacement>();
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
-  const [pendingOwner, setPendingOwner] = createSignal<number>();
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
   const [rename, setRename] = createSignal<RenameTarget>();
   const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
+  useDocumentDraft(() => prompt() ?? rename(), "terminal");
   // Menus and their inputs move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
@@ -199,8 +200,8 @@ export function ClipTimeline() {
     const x = cursor() * scale() - viewport.scrollLeft;
     if (x < 0 || x > available()) viewport.scrollLeft += x - available() / 6;
   });
-  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() ||
-    pendingOwner() === store.documentIdentity().generation;
+  const blocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || !!store.dslDraft() ||
+    store.clipEditBlocked();
   async function edit(id: number | { track: number }, run: () => Promise<boolean>) {
     if (blocked()) return;
     const generation = store.documentIdentity().generation;
@@ -210,7 +211,6 @@ export function ClipTimeline() {
     // A different focused placement can also disappear in the same snapshot.
     const moved = (event: FocusEvent) => { if (event.relatedTarget) restore = false; };
     opener?.addEventListener("focusout", moved);
-    setPendingOwner(generation);
     try {
       if (!await run() || !restore || opener?.isConnected || !viewport.isConnected ||
         document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
@@ -230,7 +230,6 @@ export function ClipTimeline() {
     catch (err) { if (generation === store.documentIdentity().generation) store.setError(String(err)); }
     finally {
       opener?.removeEventListener("focusout", moved);
-      setPendingOwner(owner => owner === generation ? undefined : owner);
     }
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
@@ -265,6 +264,7 @@ export function ClipTimeline() {
     cancel?.();
     if (!p) setSeeking(start);
     else setDragging(p);
+    const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
     cancel = beginPointerDrag({
       element: e.currentTarget, pointerId: e.pointerId,
       onMove(x, y) {
@@ -275,20 +275,23 @@ export function ClipTimeline() {
         setGhost(dropTarget(x, y));
       },
       onEnd(committed, release) {
+        cancel = undefined;
         if (owner !== undefined) endBlockGesture(owner);
         setDragging(undefined);
         setGhost(undefined);
         setSeeking(undefined);
-        if (!committed || !release || !current()) return;
-        if (!p) { void store.seek(at(release.clientX)); return; }
-        if (owner === undefined) return;
-        // Pointer capture can deliver a release after scrolling or crossing
-        // a row boundary without another move. The ghost is only a preview.
-        const end = dropTarget(release.clientX, release.clientY);
-        if (!end || (row?.id === end.row && p.start === end.start)) return;
-        // Vertical motion must preserve the source expression, including exact time.
-        const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
-        if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        try {
+          if (!committed || !release || !current()) return;
+          if (!p) { void store.seek(at(release.clientX)); return; }
+          if (owner === undefined) return;
+          // Pointer capture can deliver a release after scrolling or crossing
+          // a row boundary without another move. The ghost is only a preview.
+          const end = dropTarget(release.clientX, release.clientY);
+          if (!end || (row?.id === end.row && p.start === end.start)) return;
+          // Vertical motion must preserve the source expression, including exact time.
+          const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
+          if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
+        } finally { releaseDrag?.(); }
       },
     });
   }
@@ -298,7 +301,8 @@ export function ClipTimeline() {
     if (terminalEditing()) return;
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
-    if (p) store.setSelectedPlacementId(p.id);
+    // Opening another menu must not unmount the form before checking its draft.
+    if (p && (!hasNoteDraft() || store.clipMenuPending())) store.setSelectedPlacementId(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
@@ -309,7 +313,7 @@ export function ClipTimeline() {
     const y = keyboard ? rect.bottom : e.clientY;
     const labels = labelActions({
       row, placement: p, uses: p ? uses().get(p.clipId) ?? 1 : 0, anchor: opener,
-      current: () => current() && !store.clipMenuPending(), disabled: blocked() || store.clipMenuPending(), rename: setRename,
+      current: () => current() && !blocked(), disabled: blocked(), rename: setRename,
       edit: submit => { void edit(p?.id ?? { track: row.id }, submit); },
     });
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };

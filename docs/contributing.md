@@ -79,6 +79,15 @@ must not end a newer gesture, clear its draft or overwrite its value.
 Cancellation must define who retires resources and whether work actually
 stops. A timeout or dropped future alone does not prove cleanup.
 
+In the desktop editor, register unapplied fields with the document admission
+store and track submitted project writes through completion. A draft keeps its
+own value and focus when you cancel Open, New, or Quit. A local decision owns
+the document through its prompt, file picker and write. Recheck the document
+and any input the decision covers after a wait. Saving a project can leave
+unapplied fields, which still need an explicit choice. The terminal readiness
+vote observes active dialogs, drafts, and writes at the requested revision.
+Publication still uses the backend's own document checks.
+
 For media and AI sessions, persist the context needed to reopen the session,
 including required attachments and their references. Surface persistence
 failures. Do not replace required audio with an unsaved placeholder and

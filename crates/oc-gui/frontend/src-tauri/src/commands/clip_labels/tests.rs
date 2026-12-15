@@ -27,6 +27,15 @@ fn staged(input: &Candidate, edit: LabelEdit) -> Candidate {
 }
 
 #[test]
+fn oversized_label_input_is_refused_before_staging() {
+    let song = Candidate::parse(SONG.into()).unwrap();
+    let id = song.document.project.tracks[0].id;
+    let name = "音".repeat(oc_dsl::authored::MAX_LINE_BYTES / 3 + 1);
+    let edit = LabelEdit::TrackName { id, name };
+    assert_eq!(edit.validate().unwrap_err().code, "clip.name");
+}
+
+#[test]
 fn label_changes_keep_groups_uses_comments_and_inline_colors() {
     let song = Candidate::parse(SONG.replace('\n', "\r\n")).unwrap();
     let track = &song.document.project.tracks[0];
@@ -236,7 +245,7 @@ fn label_publication_rechecks_the_owner_and_commits_one_undo() {
             id: project.tracks[0].id,
             color: "url(x)".into()
         }
-        .stage(project.clone(), SONG)
+        .validate()
         .is_err()
     );
     assert!(

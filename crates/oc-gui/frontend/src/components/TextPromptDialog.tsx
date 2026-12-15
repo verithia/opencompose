@@ -6,8 +6,10 @@
  * therefore goes through this dialog, which is keyboard-operable and can be
  * cancelled with Escape or a click outside.
  */
-import { createSignal, onMount } from "solid-js";
+import { createEffect, createSignal, on, onMount } from "solid-js";
 import { i18n } from "../stores/i18n";
+import { useDocumentDraft } from "../stores/documentAdmission";
+import { store } from "../stores/project";
 
 export function TextPromptDialog(props: {
   title: string;
@@ -16,6 +18,8 @@ export function TextPromptDialog(props: {
   onConfirm: (value: string) => void;
 }) {
   const [value, setValue] = createSignal(props.initial);
+  useDocumentDraft(() => value() !== props.initial ? value() : undefined);
+  createEffect(on(() => store.documentIdentity().generation, () => props.onCancel(), { defer: true }));
   let input: HTMLInputElement | undefined;
 
   onMount(() => {
@@ -24,6 +28,7 @@ export function TextPromptDialog(props: {
   });
 
   const submit = () => {
+    if (store.documentDecisionActive()) return;
     const next = value().trim();
     if (next && next !== props.initial) props.onConfirm(next);
     else props.onCancel();
@@ -53,7 +58,7 @@ export function TextPromptDialog(props: {
             ref={input}
             class="text-prompt-input"
             aria-label={props.title}
-            value={value()}
+            value={value()} readOnly={store.documentLoadPending}
             onInput={(event) => setValue(event.currentTarget.value)}
           />
         </label>

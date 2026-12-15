@@ -1,9 +1,12 @@
-import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import { invokeMock, listenMock, makeSavedFile, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { mountOsProjectOpen } from "../../stores/osProjectOpen";
 import { store } from "../../stores/project";
+import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
 
+const stamp = { revision: 0, document_start: 7, content_epoch: 9 };
 let pending: { id: number; path: string }[];
 let dispose: (() => void) | undefined;
 let stop: (() => void) | undefined;
@@ -26,7 +29,7 @@ beforeEach(async () => {
     }
     if (command === "get_project") return {
       ...makeSnapshot(), file_path: "/music/current.ocp", dirty,
-      document_start: 7, content_epoch: 9, save_epoch: 0,
+      ...stamp, save_epoch: 0,
     };
     return undefined;
   });
@@ -125,6 +128,74 @@ describe("OS project delivery", () => {
     await vi.waitFor(() => expect(acked()).toHaveLength(1)); expect(store.filePath()).toBe("/music/current.ocp");
     expect(store.error()).toContain("Open failed");
   });
+  it("acknowledges a cancelled OS open while keeping a live field on a clean document", async () => {
+    const [draft, setDraft] = createSignal<string | undefined>("room");
+    createRoot(end => {
+      dispose = end;
+      useDocumentDraft(draft);
+      stop = mountOsProjectOpen(Promise.resolve());
+    });
+    pending.push({ id: 1, path: "/music/later.ocp" });
+    wake();
+    await vi.waitFor(() => expect(store.unsavedPrompt()).toBeTruthy());
+    expect(store.dirty()).toBe(false);
+    store.answerUnsavedPrompt("cancel");
+    await vi.waitFor(() => expect(acked()).toHaveLength(1));
+    expect(opened()).toHaveLength(0);
+    expect(draft()).toBe("room");
+
+    setDraft(undefined);
+    pending.push({ id: 2, path: "/music/later.ocp" });
+    wake();
+    await vi.waitFor(() => expect(acked()).toHaveLength(2));
+    expect(opened()).toHaveLength(1);
+  });
+
+  it("leaves an OS request queued through a local decision and a project write", async () => {
+    const decision = store.beginDocumentDecision()!;
+    const releaseWrite = holdDocumentWrite(() => true);
+    try {
+      pending.push({ id: 1, path: "/music/later.ocp" });
+      mount();
+      await vi.waitFor(() => expect(listenMock).toHaveBeenCalled());
+      expect(acked()).toHaveLength(0);
+      expect(opened()).toHaveLength(0);
+      decision.release();
+      wake();
+      expect(acked()).toHaveLength(0);
+      expect(opened()).toHaveLength(0);
+      releaseWrite();
+      await vi.waitFor(() => expect(acked()).toHaveLength(1));
+      expect(opened()).toHaveLength(1);
+    } finally {
+      decision.release();
+      releaseWrite();
+    }
+  });
+
+  it("drains an OS open only after the attached terminal writer settles", async () => {
+    onTestFinished(mountExternalProjectChanges(Promise.resolve()));
+    await Promise.resolve();
+    const check = listenMock.mock.calls.find(([event]) => event === "terminal_edit_check")![1];
+    const reply = "terminal-ready-" + "f".repeat(64);
+    let complete!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { complete = () => resolve(stamp); }));
+    check({ payload: { ...stamp, reply } });
+    expect(invokeMock).toHaveBeenCalledWith("terminal_edit_answer", { reply, accept: true });
+    expect(terminalEditing()).toBe(true);
+
+    pending.push({ id: 1, path: "/music/later.ocp" });
+    mount();
+    await vi.waitFor(() => expect(listenMock.mock.calls.some(([event]) => event === "project_open_requested")).toBe(true));
+    expect(acked()).toHaveLength(0);
+    expect(opened()).toHaveLength(0);
+    expect(store.beginDocumentDecision()).toBeNull();
+    complete();
+    await vi.waitFor(() => expect(acked()).toHaveLength(1));
+    expect(opened()).toHaveLength(1);
+    expect(terminalEditing()).toBe(false);
+  });
+
   it("defers while another modal owns the document", async () => {
     const [blocked, setBlocked] = createSignal(true); pending.push({id:1,path:"/music/later.ocp"});
     mount(Promise.resolve(), blocked); await Promise.resolve(); expect(opened()).toHaveLength(0);

@@ -1,3 +1,4 @@
+import { captureDocumentDrafts } from "./documentAdmission";
 /**
  * The workspace the app is working in: one directory, the `.ocp` files it holds,
  * and the recent directories the chooser lists.
@@ -171,9 +172,10 @@ export function projectPickerTarget() {
   const path = store.filePath();
   const dirty = store.dirty();
   const draft = store.dslDraft();
+  const sameFields = captureDocumentDrafts();
   return () => !store.loading() && store.documentIdentity().generation === generation
     && store.projectRevision === revision && store.filePath() === path && store.dirty() === dirty
-    && store.dslDraft() === draft;
+    && store.dslDraft() === draft && sameFields();
 }
 
 /** Both formats use .ocp. A rejected file never selects another reader. */
@@ -181,6 +183,8 @@ async function openProject(
   path: string | null, reader: ProjectReader = "clip", source: "workspace" | "toolbar" = "workspace",
 ): Promise<boolean> {
   if (busy() || store.loading()) return false;
+  const owner = store.beginDocumentDecision();
+  if (!owner) return false;
   setBusy(true);
   setError(null);
   const report = (message: string) => {
@@ -189,7 +193,7 @@ async function openProject(
     return false;
   };
   try {
-    if (!await store.confirmDiscardChanges()) return false;
+    if (!await store.confirmDiscardChanges(owner)) return false;
     if (path === null) {
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
@@ -198,11 +202,11 @@ async function openProject(
         filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
       });
       if (typeof picked !== "string" || !picked) return false;
-      if (!current()) return report(i18n.t("workspace.projectChanged"));
+      if (!owner.current() || !current()) return report(i18n.t("workspace.projectChanged"));
       path = picked;
     }
     const before = store.documentIdentity().generation;
-    const opened = await store.openFile(path, reader);
+    const opened = await store.openFile(path, reader, owner);
     if (store.loading() || (store.documentIdentity().generation !== before && store.filePath() !== path)) return false;
     if (!opened) {
       const hint = reader === "score"
@@ -222,6 +226,7 @@ async function openProject(
     return report(errorText(e));
   } finally {
     setBusy(false);
+    owner.release();
   }
 }
 
@@ -254,11 +259,14 @@ async function newProjectHere(template: "starter" | ProjectReader = "clip"): Pro
   const current = view();
   const dir = current?.path;
   if (busy() || store.loading() || store.filePath()) return false;
-  const stillCurrent = projectPickerTarget();
-  if (store.dirty()) { setError(i18n.t("dialog.unsavedTitle")); return false; }
+  const owner = store.beginDocumentDecision();
+  if (!owner) return false;
   setBusy(true);
   setError(null);
   try {
+    if (!await store.confirmDiscardChanges(owner)) return false;
+    const stillCurrent = projectPickerTarget();
+    const wasDirty = store.dirty();
     const name = freeProjectName(current?.projects ?? []);
     const defaultPath = dir ? `${dir.replace(/[\\/]+$/, "")}/${name}` : name;
     const { save: pick } = await import("@tauri-apps/plugin-dialog");
@@ -270,18 +278,18 @@ async function newProjectHere(template: "starter" | ProjectReader = "clip"): Pro
     });
     if (!picked) return false;
     // A project may have changed while the native picker was open.
-    if (store.filePath() || store.dirty()) {
+    if (store.filePath() || (!wasDirty && store.dirty())) {
       setError(i18n.t("dialog.unsavedTitle"));
       return false;
     }
-    if (!stillCurrent()) {
+    if (!owner.current() || !stillCurrent()) {
       setError(i18n.t("workspace.projectChanged"));
       return false;
     }
     const path = /\.ocp$/i.test(picked) ? picked : `${picked}.ocp`;
     // One command creates, names and writes the project; nothing to rename or
     // save afterwards, so the document never exists under a default name.
-    const created = await store.newProjectAt(path, template);
+    const created = await store.newProjectAt(path, template, owner);
     if (!created) {
       setError(store.error() ?? i18n.t("workspace.createFailed"));
       return false;
@@ -294,6 +302,7 @@ async function newProjectHere(template: "starter" | ProjectReader = "clip"): Pro
     return false;
   } finally {
     setBusy(false);
+    owner.release();
   }
 }
 

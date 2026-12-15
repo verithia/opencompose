@@ -4,6 +4,7 @@ import { invokeMock, listenMock, makeSavedFile, makeSnapshot, saveDialogMock, TR
 import { store } from "../../stores/project";
 import App from "../../App";
 import { DslEditor } from "../../components/DslEditor";
+import { RoutingToolbar } from "../../components/RoutingToolbar";
 
 const windowMock = vi.hoisted(() => ({
   destroy: vi.fn(),
@@ -68,6 +69,28 @@ describe("Save and Quit", () => {
     expect(preventDefault).toHaveBeenCalledOnce();
     expect(order).toContain("quit_now");
     expect(windowMock.destroy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a clean bus field on Quit Cancel and exits only after explicit discard", async () => {
+    const clean = { ...makeSnapshot(), file_path: "/old/song.ocp", dirty: false };
+    mockCommands({ take_startup_project: () => null, get_project: () => clean, discard_unsaved: () => clean });
+    const view = render(() => <><App /><RoutingToolbar onSelectNode={() => {}} /></>);
+    await waitFor(() => expect(windowMock.onCloseRequested).toHaveBeenCalled());
+    await waitFor(() => expect(store.filePath()).toBe(clean.file_path));
+    const bus = view.getByLabelText("New bus name") as HTMLInputElement;
+    bus.focus();
+    fireEvent.input(bus, { target: { value: "draft_bus" } });
+    const close = () => windowMock.onCloseRequested.mock.calls.at(-1)![0]({ preventDefault: vi.fn() });
+    await close();
+    expect(view.container.querySelector(".quit-btn-save")).toBeDisabled();
+    fireEvent.click(view.container.querySelector(".quit-btn-cancel")!);
+    expect(bus).toHaveFocus();
+    expect(bus).toHaveValue("draft_bus");
+    expect(order).toEqual(["prepare_quit"]);
+
+    await close();
+    fireEvent.click(view.container.querySelector(".quit-btn-discard")!);
+    await waitFor(() => expect(order).toEqual(["prepare_quit", "prepare_quit", "discard_unsaved", "quit_now"]));
   });
 
   it("protects an invalid hidden clip draft on a clean document until explicit discard", async () => {

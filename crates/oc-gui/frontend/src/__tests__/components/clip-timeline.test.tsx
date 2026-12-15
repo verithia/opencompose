@@ -8,6 +8,7 @@ import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ClipEditor } from "../../components/ClipEditor";
+import { Toolbar } from "../../components/Toolbar";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
 
@@ -164,11 +165,13 @@ it("keeps a draft or a same-ID replacement safe from a pending move", async () =
       pointer(placement(4), "down", 0);
       pointer(window, "move", 50);
       expect(root.container.querySelector(".clip-drop")).toBeVisible();
+      expect(store.acceptsTerminalEdit(1)).toBe(false);
       if (replace) await store.initProject();
       else store.editDraft("pending");
       pointer(window, "up", 50);
       store.editDraft(store.dslSource());
       expect(edits()).toEqual([]);
+      expect(store.acceptsTerminalEdit(1)).toBe(true);
     }
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
@@ -217,6 +220,23 @@ it("resolves both row and snapped time from release without a final pointermove"
   } finally {
     Reflect.deleteProperty(document, "elementFromPoint");
   }
+});
+
+it.each(["dsl.move", "arrangement.unique"] as const)("protects the %s prompt until canceled or replaced", async name => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  for (const replace of [false, true]) {
+    fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+    fireEvent.click(await screen.findByText(i18n.t(name)));
+    const field = screen.getByRole("textbox");
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
+    fireEvent.input(field, { target: { value: " " } });
+    expect(store.acceptsTerminalEdit(1)).toBe(false);
+    if (replace) await store.initProject();
+    else fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(store.acceptsTerminalEdit(1)).toBe(true);
+  }
+  expect(edits()).toEqual([]);
 });
 
 it("makes only the selected shared placement unique through the domain operation", async () => {
@@ -272,19 +292,38 @@ it("reveals and refocuses a keyboard move beyond the mounted range after commit"
   expect(placement(4)).toHaveFocus();
 });
 
+it("keeps the new document's move protected when the old move returns with the same IDs", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const move = vi.spyOn(store, "movePlacement");
+  const old = await submitMove();
+  snapshot = fixture();
+  await store.initProject();
+  expect(store.acceptsTerminalEdit(1)).toBe(true);
+  invokeMock.mockClear();
+  const current = await submitMove();
+  old.finish();
+  expect(await move.mock.results[0].value).toBe(false);
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
+  current.finish();
+  await waitFor(() => expect(store.acceptsTerminalEdit(2)).toBe(true));
+});
+
 it.each(["toolbar", "other placement", "new document"])("leaves focus with %s during a delayed move", async target => {
   const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
   const move = vi.spyOn(store, "movePlacement");
   const { finish, original } = await submitMove();
+  expect(store.acceptsTerminalEdit(1)).toBe(false);
   const toolbar = root.getByLabelText("Zoom in");
   if (target === "new document") {
     snapshot = fixture();
     await store.initProject();
+    expect(store.acceptsTerminalEdit(1)).toBe(true);
   } else if (target === "toolbar") toolbar.focus();
   else placement(6).focus();
   finish();
   await move.mock.results[0].value;
   expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
+  expect(store.acceptsTerminalEdit(store.documentRevision())).toBe(true);
   expect(original.isConnected).toBe(false);
   expect(placement(4)).not.toHaveFocus();
   if (target === "toolbar") expect(toolbar).toHaveFocus();
@@ -456,6 +495,28 @@ it("keeps the keyboard rename local, cancels on Escape and restores focus after 
   }
   expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]);
   expect(store.selectedPlacementId()).toBe(6);
+});
+
+it("retains the typed placement label when Open moves focus and is cancelled", async () => {
+  render(() => <><Toolbar /><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+  fireEvent.click(await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") }));
+  const field = screen.getByRole("textbox", { name: i18n.t("arrangement.placementLabel") });
+  fireEvent.input(field, { target: { value: "Bridge" } });
+  const open = screen.getByLabelText(i18n.t("toolbar.openFile"));
+  open.focus();
+  expect(field).toBeInTheDocument();
+  field.focus();
+  fireEvent.click(open);
+  const prompt = await screen.findByRole("dialog", { name: i18n.t("dialog.unsavedTitle") });
+  expect(prompt.querySelector(".quit-btn-save")).toBeDisabled();
+  fireEvent.click(prompt.querySelector(".quit-btn-cancel")!);
+  await waitFor(() => expect(store.documentDecisionActive()).toBe(false));
+  expect(field).toHaveFocus();
+  expect(field).toHaveValue("Bridge");
+  expect(labels()).toEqual([]);
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]));
 });
 
 it("identifies the shared clip before a keyboard colour change without forking the placement", async () => {
@@ -724,6 +785,52 @@ it("keeps stable swatch IDs and announces and reveals each focused option separa
   expect(menu).toHaveAttribute("aria-activedescendant", id);
   expect(mint.id).toBe(next);
   expect(labels()).toEqual([]);
+});
+
+it("protects the edited note from placement commands until the field is clean", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  const captured = store.captureLabelEdit();
+  const field = screen.getByLabelText("Velocity");
+  fireEvent.input(field, { target: { value: "86" } });
+  fireEvent.contextMenu(placement(4));
+  const mute = screen.getByRole("menuitem", { name: i18n.t("arrangement.muteUse") });
+  expect(mute).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(mute);
+  expect(await captured({ action: "placement_mute", id: 4, muted: true })).toBe(false);
+  expect(await store.movePlacement(4, 7, "1:1", 1)).toBe(false);
+  expect([...labels(), ...edits()]).toEqual([]);
+  closeContextMenu();
+  fireEvent.contextMenu(placement(6));
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(screen.getByLabelText("Velocity")).toHaveValue(86);
+  expect(screen.getByRole("menuitem", { name: i18n.t("arrangement.muteUse") })).toHaveAttribute("aria-disabled", "true");
+  closeContextMenu();
+  fireEvent.input(field, { target: { value: "80" } });
+  fireEvent.contextMenu(placement(4));
+  fireEvent.click(screen.getByText(i18n.t("arrangement.muteUse")));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(labels()).toEqual([{ base, edit: { action: "placement_mute", id: 4, muted: true } }]);
+});
+
+it("allows the note form to apply and keeps its write reserved across navigation", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  fireEvent.input(screen.getByLabelText("Velocity"), { target: { value: "86" } });
+  let finish!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(done => { finish = () => done(fixture(2)); }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  expect(invokeMock).toHaveBeenCalledWith("clip_notes", expect.anything());
+  fireEvent.contextMenu(placement(6));
+  expect(store.selectedPlacementId()).toBe(6);
+  expect(screen.getByRole("menuitem", { name: i18n.t("arrangement.muteUse") })).toHaveAttribute("aria-disabled", "true");
+  expect(await store.captureLabelEdit()({ action: "track_mute", id: 5, muted: true })).toBe(false);
+  expect(labels()).toEqual([]);
+  closeContextMenu();
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(store.selectedPlacementId()).toBe(6);
+  expect(screen.getByLabelText("Velocity")).toBeEnabled();
 });
 
 it("keeps label edits out of a pending route change, including a captured menu action", async () => {

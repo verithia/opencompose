@@ -59,11 +59,13 @@ impl LabelEdit {
         }
     }
 
-    fn stage(self, mut p: Project, source: &str) -> Result<Option<Candidate>, Issue> {
+    fn validate(&self) -> Result<(), Issue> {
         use LabelEdit::*;
-        match &self {
+        match self {
             TrackName { name, .. } | PlacementName { name, .. } | ClipName { name, .. }
-                if name.trim().is_empty() || name.chars().any(char::is_control) =>
+                if name.len() > oc_dsl::authored::MAX_LINE_BYTES
+                    || name.trim().is_empty()
+                    || name.chars().any(char::is_control) =>
             {
                 return Err(rename(RenameError::InvalidName));
             }
@@ -76,40 +78,45 @@ impl LabelEdit {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn stage(&self, mut p: Project, source: &str) -> Result<Option<Candidate>, Issue> {
+        use LabelEdit::*;
         let track = |id| p.tracks.iter().position(|t| t.id == id).ok_or_else(target);
         let revision = p.revision;
         let changed = match self {
             TrackName { id, name } => {
-                let i = track(id)?;
-                replace(&mut p.tracks[i].name, name)
+                let i = track(*id)?;
+                replace(&mut p.tracks[i].name, name.clone())
             }
             TrackColor { id, color } => {
-                let i = track(id)?;
-                replace(&mut p.tracks[i].color, Some(color))
+                let i = track(*id)?;
+                replace(&mut p.tracks[i].color, Some(color.clone()))
             }
             TrackMute { id, muted } => {
-                let i = track(id)?;
-                replace(&mut p.tracks[i].muted, muted)
+                let i = track(*id)?;
+                replace(&mut p.tracks[i].muted, *muted)
             }
             PlacementMute { id, muted } => {
                 let placement = p
                     .tracks
                     .iter_mut()
                     .flat_map(|t| &mut t.placements)
-                    .find(|item| item.id == id)
+                    .find(|item| item.id == *id)
                     .ok_or_else(target)?;
-                replace(&mut placement.muted, muted)
+                replace(&mut placement.muted, *muted)
             }
             ClipColor { id, color } => {
-                let clip = definition(&mut p, id)?;
-                replace(&mut clip.color, Some(color))
+                let clip = definition(&mut p, *id)?;
+                replace(&mut clip.color, Some(color.clone()))
             }
             PlacementName { id, name } => {
-                p.rename_placement(id, &name).map_err(rename)?;
+                p.rename_placement(*id, name).map_err(rename)?;
                 p.revision != revision
             }
             ClipName { id, name } => {
-                p.rename_clip(id, &name).map_err(rename)?;
+                p.rename_clip(*id, name).map_err(rename)?;
                 p.revision != revision
             }
         };
@@ -132,16 +139,20 @@ pub(crate) async fn clip_label(
     edit: LabelEdit,
     state: tauri::State<'_, AppState>,
 ) -> Result<ProjectSnapshot, Issue> {
+    edit.validate()?;
     let (project, source) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
         let doc = inner.authored.as_ref().ok_or_else(target)?;
         (doc.project.clone(), inner.dsl_source.clone())
     };
-    let request = edit.clone();
-    let next = run_blocking(move || Ok(request.stage(project, &source)))
-        .await
-        .map_err(publication)??;
+    let (edit, next) = run_blocking(move || {
+        let next = edit.stage(project, &source);
+        Ok((edit, next))
+    })
+    .await
+    .map_err(publication)?;
+    let next = next?;
     edit.publish(base, &mut state.lock_inner(), next)
 }
 

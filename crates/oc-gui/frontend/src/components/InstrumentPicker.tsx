@@ -6,6 +6,7 @@ import type { ClipScope } from "../stores/projectApi";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
+import { useDocumentDraft } from "../stores/documentAdmission";
 import { presetProgramLabel } from "../stores/presetNames";
 import type { Preset, Score } from "../utils/clipMusic";
 import { useDialogFocus } from "./dialogFocus";
@@ -41,7 +42,7 @@ function locate(placement: number) {
 // to the same request, even if another panel selects a placement meanwhile.
 export function createInstrumentPicker(added: (placement: number) => void) {
   const [target, setTarget] = createSignal<{ id: number; scope: ClipScope }>();
-  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() || store.loading();
+  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() || store.loading() || store.clipEditBlocked();
   function open(id: number, scope?: ClipScope) {
     if (blocked() || dialogOpen() || store.selectedPlacementId() !== id) return false;
     const item = locate(id);
@@ -73,7 +74,10 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const [catalog, setCatalog] = createSignal<InstrumentSources>({ plugins: [], programs: [] });
   const [query, setQuery] = createSignal("");
   const [selected, select] = createSignal<string>();
-  const [linked, setLinked] = createSignal(placement.shared && props.scope === "linked");
+  const initiallyLinked = placement.shared && props.scope === "linked";
+  const [linked, setLinked] = createSignal(initiallyLinked);
+  useDocumentDraft(createMemo(() => query() || selected() || linked() !== initiallyLinked
+    ? [query(), selected(), linked()] : undefined));
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal("");
   let root!: HTMLDivElement;
@@ -85,7 +89,9 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const same = () => store.documentIdentity().generation === documentId && store.selectedPlacementId() === props.placement
     && store.filePath() === path && !store.documentLoadPending && !store.dslDraft();
   const current = () => same() && store.documentRevision() === revision && store.authored() === source;
-  createEffect(() => { if (!same() || (!pending() && !current())) props.close(); });
+  createEffect(() => {
+    if (!store.documentLoadPending && (!same() || (!pending() && !current()))) props.close();
+  });
   onMount(() => {
     void instrumentSources().then(list => {
       if (mounted && current() && list) setCatalog(list);
@@ -132,7 +138,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
   const index = () => indices().get(selected() ?? "") ?? 0;
 
   async function choose(choice: Choice) {
-    if (terminalEditing() || !mounted || !current() || pending() || !active()) return;
+    if (terminalEditing() || store.documentDecisionActive() || !mounted || !current() || pending() || !active()) return;
     setPending(true);
     setError("");
     try {
@@ -181,7 +187,7 @@ function Picker(props: { placement: number; scope: ClipScope; close: () => void;
         <header>
           <input ref={input} type="search" role="combobox" aria-label={t("clipEditor.instrumentPreset")} placeholder={t("plugin.searchPlaceholder")}
             aria-expanded="true" aria-controls={id} aria-activedescendant={matches().length ? id + "-" + index() : undefined}
-            value={query()} readOnly={pending()} onInput={e => { setQuery(e.currentTarget.value); select(undefined); }} onKeyDown={keydown} />
+            value={query()} readOnly={pending() || store.documentLoadPending} onInput={e => { setQuery(e.currentTarget.value); select(undefined); }} onKeyDown={keydown} />
           <button type="button" disabled={pending()} aria-label={t("preferences.close")} onClick={props.close}>×</button>
         </header>
         <div class="ce-results" id={id} role="listbox" aria-label={t("clipEditor.instrumentPreset")}>

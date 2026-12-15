@@ -85,7 +85,6 @@ export function ClipEditor() {
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
-  const [noteEditing, setNoteEditing] = createSignal(false);
   const routeTarget = createMemo(() => {
     const placement = item(), voice = selected(), out = output();
     return placement && voice && out && { placement, part: voice.part, preset: voice.preset, output: out };
@@ -231,7 +230,7 @@ export function ClipEditor() {
             </div>
           </Show>
           <Show when={routeTarget()} keyed>{target =>
-            <ClipRoutes {...target} scope={scope()} uses={uses().length} noteEditing={noteEditing()} />
+            <ClipRoutes {...target} scope={scope()} uses={uses().length} />
           }</Show>
         </section>
         <Show when={!selected()}>
@@ -241,7 +240,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll onEditing={setNoteEditing} placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
     </div>

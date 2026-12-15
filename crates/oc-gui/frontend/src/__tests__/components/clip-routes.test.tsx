@@ -79,6 +79,30 @@ it("shows the existing graph, skips duplicate, feedback and unsupported inputs, 
   expect(requests()).toEqual([]);
 });
 
+it("keeps a route search usable when an admitted replacement fails", async () => {
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+  search("Return");
+  const owner = store.beginDocumentDecision()!;
+  const identity = store.documentIdentity();
+  const opening = store.confirmDiscardChanges(owner);
+  store.answerUnsavedPrompt("discard");
+  expect(await opening).toBe(true);
+  const previous = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_project") throw new Error("Open failed");
+    return previous(command, args);
+  });
+  try {
+    expect(await store.openFile("/next.ocp", "clip", owner)).toBe(false);
+  } finally { owner.release(); }
+  expect(store.documentIdentity()).toBe(identity);
+  expect(input()).toHaveValue("Return");
+  expect(input()).toHaveFocus();
+  key("Enter");
+  await waitFor(() => expect(requests()).toHaveLength(1));
+});
+
 it("reconnects a disconnected auxiliary output after switching shared placement", async () => {
   fireEvent.click(button(/^out2/));
   fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "3" } });

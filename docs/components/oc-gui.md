@@ -32,6 +32,20 @@ plugin work, the load gate orders competing opens. Under the document lock,
 the command compares the admitted base again before installing either type
 of project. A mismatch leaves the current document installed. Retry from
 its latest snapshot.
+## Editing a document
+
+The editor owns the draft value. The admission store keeps a reader for that
+field until the editor unmounts. It also tracks writes that outlive a
+component. A menu selection, picker reply or failed IPC call can arrive after
+a newer edit. The original operation may release only its own reservation.
+
+Open, New and Quit capture the current document and its draft values before
+asking for a decision. Check them again after a prompt or picker. Cancelling
+a field removes it from the decision. Changing or adding a field requires a
+new decision. A save of an existing file can succeed while unapplied input
+still needs a choice. The backend separately checks the document start,
+revision, content epoch and save epoch under the installation lock.
+
 ## Attached terminal writes
 
 The desktop answers each edit request once. The backend holds the permit
