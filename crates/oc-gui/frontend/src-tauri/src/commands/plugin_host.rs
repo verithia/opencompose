@@ -15,7 +15,7 @@ use crate::state::AppState;
 use crate::state::{UndoEdit, UndoScope, lock_vst3_preview};
 
 use super::plugin_catalog::find_plugin_requirement;
-use super::shared::{ProjectSnapshot, resync_with_undo, snapshot};
+use super::shared::{ProjectSnapshot, resync_with_undo, run_blocking, snapshot};
 use super::synth::apply_preset_params;
 
 // ============================================================================
@@ -324,6 +324,21 @@ pub(crate) struct PluginLoadPlan {
     load_epoch: u64,
 }
 
+impl PluginLoadPlan {
+    fn is_current(&self, inner: &crate::state::AppStateInner, load_epoch: u64) -> bool {
+        !inner.exit_ready
+            && load_epoch == self.load_epoch
+            && inner.revision == self.revision
+            && inner.content_epoch == self.content_epoch
+            && inner.file_path == self.file_path
+            && inner
+                .project
+                .presets
+                .iter()
+                .any(|preset| preset == &self.preset)
+    }
+}
+
 // Keep format-specific prepared buffers out of the load result's inline storage.
 pub(crate) enum LoadedPluginInstance {
     Clap(Box<oc_host::clap_instance::ClapInstance>),
@@ -608,17 +623,7 @@ where
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut inner = state.lock_inner();
-    if inner.exit_ready
-        || *load_epoch != plan.load_epoch
-        || inner.revision != plan.revision
-        || inner.content_epoch != plan.content_epoch
-        || inner.file_path != plan.file_path
-        || !inner
-            .project
-            .presets
-            .iter()
-            .any(|preset| preset == &plan.preset)
-    {
+    if !plan.is_current(&inner, *load_epoch) {
         return Err(format!(
             "Preset '{}' or its document changed while its plugin loaded",
             preset_name
@@ -964,11 +969,7 @@ async fn translated_preset_output_ports(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let inner = state.lock_inner();
-        if inner.exit_ready
-            || *epoch != plan.load_epoch
-            || inner.revision != plan.revision
-            || inner.content_epoch != plan.content_epoch
-        {
+        if !plan.is_current(&inner, *epoch) {
             return Err(format!(
                 "Preset '{}' or its document changed while its plugin loaded",
                 plan.preset_name,
@@ -1511,12 +1512,21 @@ pub(crate) fn save_plugin_state_embedded_inner(
 
 /// Apply an inline plugin state value to a preset.
 #[tauri::command]
-pub fn apply_plugin_state(
+pub async fn apply_plugin_state(
     preset_name: String,
     state_hex: String,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<PluginStateApplied, String> {
-    apply_plugin_state_value(&state, &preset_name, &state_hex)
+    let plan = plugin_load_plan(&app.state::<AppState>(), &preset_name)?;
+    run_blocking(move || {
+        apply_plugin_state_plan(
+            &app.state::<AppState>(),
+            plan,
+            &state_hex,
+            resolve_state_target,
+        )
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2009,6 +2019,34 @@ pub(crate) fn apply_plugin_state_value(
     state_hex: &str,
 ) -> Result<PluginStateApplied, String> {
     let plan = plugin_load_plan(state, preset_name)?;
+    apply_plugin_state_plan(state, plan, state_hex, resolve_state_target)
+}
+
+fn resolve_state_target(plan: &PluginLoadPlan) -> Result<Option<oc_host::PluginInfo>, String> {
+    if plan.format != oc_host::PluginFormat::Vst3 {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if oc_host::vst3_instance::test_support::fake_plugin_bus_count(&plan.plugin_id).is_some() {
+        return Ok(None);
+    }
+    match oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format) {
+        Ok(info) => Ok(Some(info)),
+        Err(
+            oc_host::PluginResolveError::NotFound { .. }
+            | oc_host::PluginResolveError::Unavailable { .. },
+        ) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(super) fn apply_plugin_state_plan(
+    state: &AppState,
+    plan: PluginLoadPlan,
+    state_hex: &str,
+    resolve: impl FnOnce(&PluginLoadPlan) -> Result<Option<oc_host::PluginInfo>, String>,
+) -> Result<PluginStateApplied, String> {
+    let preset_name = &plan.preset_name;
     let encoded = decode_hex(state_hex)?;
     if encoded.is_empty() {
         return Err("state_hex is empty".to_string());
@@ -2020,27 +2058,7 @@ pub(crate) fn apply_plugin_state_value(
             PLUGIN_STATE_INLINE_CEILING
         ));
     }
-    let resolved = if plan.format == oc_host::PluginFormat::Vst3 {
-        #[cfg(test)]
-        let fixture =
-            oc_host::vst3_instance::test_support::fake_plugin_bus_count(&plan.plugin_id).is_some();
-        #[cfg(not(test))]
-        let fixture = false;
-        if fixture {
-            None
-        } else {
-            match oc_host::resolve_plugin_selector(&plan.plugin_id, plan.format) {
-                Ok(info) => Some(info),
-                Err(
-                    oc_host::PluginResolveError::NotFound { .. }
-                    | oc_host::PluginResolveError::Unavailable { .. },
-                ) => None,
-                Err(error) => return Err(error.to_string()),
-            }
-        }
-    } else {
-        None
-    };
+    let resolved = resolve(&plan)?;
     let identity = resolved.as_ref().map_or_else(
         || {
             if plan.format == oc_host::PluginFormat::Vst3 {
@@ -2060,7 +2078,17 @@ pub(crate) fn apply_plugin_state_value(
     let canonical = oc_host::encode_plugin_state(plan.format, &identity, &payload);
     let digest = format!("{:x}", Sha256::digest(&canonical));
     let (file_key, hex_key) = plugin_state_keys(plan.format);
+    let load_epoch = state
+        .project_load_epoch
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let mut inner = state.lock_inner();
+    if !plan.is_current(&inner, *load_epoch) {
+        return Err(format!(
+            "Preset '{}' or its document changed while preparing plugin state",
+            preset_name,
+        ));
+    }
     let old_project = inner.project.clone();
     apply_preset_params(
         &mut inner.project,
@@ -2076,7 +2104,7 @@ pub(crate) fn apply_plugin_state_value(
         UndoEdit::new("plugin state", UndoScope::PluginState),
     )?;
     Ok(PluginStateApplied {
-        preset: preset_name.to_string(),
+        preset: preset_name.clone(),
         format: oc_host::programs::format_label(plan.format).to_string(),
         param: hex_key.to_string(),
         bytes: canonical.len(),
