@@ -7,6 +7,8 @@ use oc_audio::private_fs;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+mod ledger;
+
 pub(super) const MAX_RESULT: usize = 12 * 1024 * 1024;
 const MAX_RECEIPTS: usize = 4096;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
@@ -175,25 +177,7 @@ impl Receipt {
                 completed,
             });
         }
-        let dir = entry.path.parent().ok_or(Error::SessionStore)?;
-        let io = |_| Error::SessionStore;
-        private_fs::ensure_dir(dir).map_err(io)?;
-        let mut used = 0u64;
-        let mut count = 0;
-        for file in std::fs::read_dir(dir).map_err(io)? {
-            let file = file.map_err(io)?;
-            if file.file_name() == "reads" {
-                continue;
-            }
-            count += 1;
-            used = used.saturating_add(file.metadata().map_err(io)?.len());
-            if count >= MAX_RECEIPTS || used.saturating_add(MAX_RESULT as u64 + 4096) > MAX_TOTAL {
-                return Err(Error::TooLarge);
-            }
-        }
-        // The exclusive conversation lock and process-local request slot
-        // serialize this check and durable reservation across all clients.
-        private_fs::write_atomic(&entry.path, record.to_string().as_bytes()).map_err(io)?;
+        ledger::write(&entry.path, record.to_string().as_bytes(), true)?;
         Ok(Self {
             entry,
             record,
@@ -217,7 +201,7 @@ impl Receipt {
         if bytes.len() > MAX_RESULT + 4096 {
             return Err(Error::Indeterminate);
         }
-        private_fs::write_atomic(&self.entry.path, bytes.as_bytes())
+        ledger::write(&self.entry.path, bytes.as_bytes(), false)
             .map_err(|_| Error::Indeterminate)?;
         Ok(reply)
     }
