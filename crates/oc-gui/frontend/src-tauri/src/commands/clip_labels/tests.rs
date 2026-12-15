@@ -1,0 +1,397 @@
+use super::*;
+use crate::commands;
+use oc_dsl::authored::PlacedContent;
+use serde_json::json;
+
+const SONG: &str = r##"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip song // title
+  - keys | preset: p
+    C4 q // keep
+@track row
+  color: "#112233", mute // details
+  clip: song [0 - 1], name: first // one
+  clip: song [1 - 2], name: second // two
+@group pair | members: [first, second], link: [move] // pair"##;
+
+fn staged(input: &Candidate, edit: LabelEdit) -> Candidate {
+    let candidate = edit
+        .stage(input.document.project.clone(), &input.source)
+        .unwrap()
+        .unwrap();
+    let parsed = Candidate::parse(candidate.source.clone()).unwrap();
+    assert_eq!(
+        oc_dsl::authored::serialize(&parsed.document.project),
+        oc_dsl::authored::serialize(&candidate.document.project)
+    );
+    candidate
+}
+
+#[test]
+fn label_changes_keep_groups_uses_comments_and_inline_colors() {
+    let song = Candidate::parse(SONG.replace('\n', "\r\n")).unwrap();
+    let track = &song.document.project.tracks[0];
+    let id = track.id;
+    let placement = track.placements[0].id;
+    let clip = song.document.project.clips[0].id;
+    let named = staged(
+        &song,
+        LabelEdit::PlacementName {
+            id: placement,
+            name: "Bridge | 1".into(),
+        },
+    );
+    assert!(named.source.contains(r#"members: ["Bridge | 1", second]"#));
+    assert_eq!(
+        named.document.project.placement_groups[0].members[0],
+        placement
+    );
+    let muted = staged(
+        &named,
+        LabelEdit::PlacementMute {
+            id: placement,
+            muted: true,
+        },
+    );
+    assert!(muted.document.project.tracks[0].placements[0].muted);
+    assert!(!muted.document.project.tracks[0].placements[1].muted);
+    let renamed = staged(
+        &muted,
+        LabelEdit::TrackName {
+            id,
+            name: "Flûte".into(),
+        },
+    );
+    let recolored = staged(
+        &renamed,
+        LabelEdit::TrackColor {
+            id,
+            color: "#cc3311".into(),
+        },
+    );
+    let live = staged(&recolored, LabelEdit::TrackMute { id, muted: false });
+    let linked = staged(
+        &live,
+        LabelEdit::ClipColor {
+            id: clip,
+            color: "#00ffaa".into(),
+        },
+    );
+    let result = staged(
+        &linked,
+        LabelEdit::ClipName {
+            id: clip,
+            name: "Tune".into(),
+        },
+    );
+    let row = &result.document.project.tracks[0];
+    assert_eq!(row.color.as_deref(), Some("#cc3311"));
+    assert!(!row.muted);
+    assert_eq!(row.name, "Flûte");
+    assert_eq!(
+        result.document.project.clips[0].color.as_deref(),
+        Some("#00ffaa")
+    );
+    assert_eq!(result.source.matches("clip: Tune").count(), 2);
+    assert_eq!(
+        result.source.matches("\r\n").count(),
+        SONG.matches('\n').count()
+    );
+    for comment in ["title", "keep", "details", "one", "two", "pair"] {
+        assert_eq!(result.source.matches(&format!("// {comment}")).count(), 1);
+    }
+    let inline = Candidate::parse(
+        r#"@track row
+  @clip "A | B" [0 - 2], name: "bar | baz" | length: q // inline"#
+            .into(),
+    )
+    .unwrap();
+    let item = &inline.document.project.tracks[0].placements[0];
+    let PlacedContent::Inline(def) = &item.content else {
+        panic!()
+    };
+    let colored = staged(
+        &inline,
+        LabelEdit::ClipColor {
+            id: def.id,
+            color: "#00ccff".into(),
+        },
+    );
+    let result = staged(
+        &colored,
+        LabelEdit::PlacementMute {
+            id: item.id,
+            muted: true,
+        },
+    );
+    assert!(
+        result
+            .source
+            .contains(r##""bar | baz", mute | length: q, color: "#00ccff" // inline"##)
+    );
+}
+
+#[test]
+fn renaming_updates_control_automation_and_scoped_sidechain_dependencies() {
+    let song = Candidate::parse(
+        r#"@preset p | source: builtin
+  effects:
+    - compression: ratio=2:1
+@clip song
+  - x | preset: p
+    @2 A4 w
+@clip envelope | automation: clip(song).x.mix.vol
+  @0 100%
+  @1 50%
+@track row
+  clip: song [0 - 8], name: a
+  clip: song [8 - 10], name: b
+@control_link ctl | from: cc(1, 1)
+  -> target: clip(song).x.mix.pan, formula: linear // link
+@bus c
+  routes: [clip(song).x.out(main).fx1.sidechain1: {scope: placement(a)}] // scoped"#
+            .into(),
+    )
+    .unwrap();
+    let project = &song.document.project;
+    let renamed = staged(
+        &song,
+        LabelEdit::ClipName {
+            id: project.clips[0].id,
+            name: "echo".into(),
+        },
+    );
+    let result = staged(
+        &renamed,
+        LabelEdit::PlacementName {
+            id: project.tracks[0].placements[0].id,
+            name: "intro".into(),
+        },
+    );
+    assert_eq!(result.source.matches("clip(echo)").count(), 3);
+    assert!(result.source.contains("placement(intro)"));
+    assert!(result.source.contains("// link"));
+    assert!(result.source.contains("// scoped"));
+}
+
+#[test]
+fn label_publication_rechecks_the_owner_and_commits_one_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Song.ocp"),
+        Candidate::parse(SONG.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let stamp = json!({
+        "document_start": inner.document_start,
+        "revision": inner.revision,
+        "content_epoch": inner.content_epoch,
+        "save_epoch": inner.save_epoch,
+    });
+    let base: Base = serde_json::from_value(stamp.clone()).unwrap();
+    let project = inner.authored.as_ref().unwrap().project.clone();
+    let id = project.tracks[0].placements[0].id;
+    let stage = || {
+        LabelEdit::PlacementName {
+            id,
+            name: "Intro".into(),
+        }
+        .stage(project.clone(), SONG)
+        .unwrap()
+    };
+    for field in ["document_start", "revision", "content_epoch", "save_epoch"] {
+        let mut changed = stamp.clone();
+        changed[field] = json!(stamp[field].as_u64().unwrap() + 1);
+        let stale: Base = serde_json::from_value(changed).unwrap();
+        assert_eq!(
+            stale
+                .publish(&mut inner, stage(), "Timeline edit")
+                .err()
+                .unwrap()
+                .code,
+            "clip.stale"
+        );
+    }
+    let dup = LabelEdit::PlacementName {
+        id,
+        name: "second".into(),
+    }
+    .stage(project.clone(), SONG);
+    assert_eq!(dup.unwrap_err().code, "clip.duplicate");
+    assert!(
+        LabelEdit::PlacementName {
+            id,
+            name: "first".into()
+        }
+        .stage(project.clone(), SONG)
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        LabelEdit::TrackColor {
+            id: project.tracks[0].id,
+            color: "url(x)".into()
+        }
+        .stage(project.clone(), SONG)
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<LabelEdit>(
+            json!({"action":"placement_color","id":id,"color":"#123456"})
+        )
+        .is_err()
+    );
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, SONG);
+    base.publish(&mut inner, stage(), "Timeline edit").unwrap();
+    assert_eq!(inner.undo.applied_level(), 1);
+    let changed = inner.dsl_source.clone();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, changed);
+    assert_eq!(
+        inner.authored.as_ref().unwrap().project.tracks[0].placements[0].id,
+        id
+    );
+
+    drop(inner);
+    let mut save = commands::snapshot_for_save(None, &state).unwrap();
+    commands::write_save_with_library(&mut save, dir.path()).unwrap();
+    commands::publish_save(&state, &mut save).unwrap();
+    drop(state);
+
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let path = dir.path().join("Song.ocp");
+    let reopened = Candidate::parse(std::fs::read_to_string(&path).unwrap()).unwrap();
+    commands::install_clip_project(&mut inner, path, reopened, false).unwrap();
+    assert_eq!(inner.dsl_source, changed);
+    let item = &inner.authored.as_ref().unwrap().project.tracks[0].placements[0];
+    assert_eq!(item.name.as_deref(), Some("Intro"));
+    assert_eq!(item.id, id);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
+fn placement_edits_preserve_pass_and_repetition_spelling() {
+    let source = "@clip song | length: q\n@track row\n  clip: song [0 - 1], x3 // repeat";
+    let input = Candidate::parse(source.to_owned()).unwrap();
+    let id = input.document.project.tracks[0].placements[0].id;
+    let named = staged(
+        &input,
+        LabelEdit::PlacementName {
+            id,
+            name: "A | B".into(),
+        },
+    );
+    let muted = staged(&named, LabelEdit::PlacementMute { id, muted: true });
+    assert_eq!(
+        muted.source,
+        source.replace("x3", r#"x3, name: "A | B", mute"#)
+    );
+    let updated = staged(
+        &muted,
+        LabelEdit::PlacementName {
+            id,
+            name: "step".into(),
+        },
+    );
+    assert_eq!(updated.source, source.replace("x3", "x3, name: step, mute"));
+}
+
+#[test]
+fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
+    const TUNED: &str = r#"@clip vox | sample: "a.wav"
+  tune: | scale: G major, snap: scale, retune: 12ms
+@track vox
+  clip: vox [0 - 4]"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let stamp = |inner: &AppStateInner| -> Base {
+        serde_json::from_value(json!({
+            "document_start": inner.document_start,
+            "revision": inner.revision,
+            "content_epoch": inner.content_epoch,
+            "save_epoch": inner.save_epoch,
+        }))
+        .unwrap()
+    };
+    for (index, source) in [SONG, TUNED].into_iter().enumerate() {
+        commands::install_clip_project(
+            &mut inner,
+            dir.path().join(format!("test{index}.ocp")),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let base = stamp(&inner);
+        let input = Candidate::parse(TUNED.into()).unwrap();
+        let rename = LabelEdit::ClipName {
+            id: input.document.project.clips[0].id,
+            name: "lead".into(),
+        };
+        let candidate = || Some(staged(&input, rename.clone()));
+        if source == SONG {
+            assert!(inner.authored.as_ref().unwrap().playback_gap.is_none());
+            assert_eq!(
+                rename
+                    .publish(base, &mut inner, candidate())
+                    .err()
+                    .unwrap()
+                    .code,
+                "clip.playback"
+            );
+            assert_eq!(inner.dsl_source, SONG);
+            continue;
+        }
+        let old = inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .playback_gap
+            .clone()
+            .unwrap();
+        assert_eq!(old.owner.as_deref(), Some("vox"));
+        assert_eq!(
+            base.publish(&mut inner, candidate(), "Note edit")
+                .err()
+                .unwrap()
+                .code,
+            "clip.playback"
+        );
+        let mute = LabelEdit::PlacementMute {
+            id: input.document.project.tracks[0].placements[0].id,
+            muted: true,
+        };
+        assert_eq!(
+            mute.publish(base, &mut inner, candidate())
+                .err()
+                .unwrap()
+                .code,
+            "clip.playback"
+        );
+        assert_eq!(inner.dsl_source, TUNED);
+        rename.publish(base, &mut inner, candidate()).unwrap();
+        let gap = inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .playback_gap
+            .as_ref()
+            .unwrap();
+        assert_eq!(gap.owner.as_deref(), Some("lead"));
+        assert_eq!(gap.form, old.form);
+        assert!(inner.dsl_source.contains("clip: lead [0 - 4]"));
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, TUNED);
+    }
+}

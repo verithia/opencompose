@@ -736,6 +736,7 @@
 }
 .context-menu-chip:hover { transform: scale(1.08); }
 .context-menu-chip.current { outline: 2px solid var(--accent); outline-offset: 1px; }
+.context-menu-chip.keyboard-active { outline: 2px solid var(--text-primary); outline-offset: 2px; }
 .context-menu-palette-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .context-menu-palette-button {
   display: inline-flex;

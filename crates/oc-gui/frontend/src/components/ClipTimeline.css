@@ -106,3 +106,25 @@
 .clip-bars { overflow: hidden; }
 .clip-bars:focus-visible, .clip-use:focus-visible { outline: 2px solid var(--text-primary); outline-offset: -2px; }
 .clip-use:focus-visible { z-index: 4; }
+.clip-row-button {
+  cursor: pointer; color: inherit; text-align: left; font-family: inherit;
+  border-top: 0; border-bottom: 0; border-right: 0; border-radius: 0;
+}
+.clip-row-button:hover { background: var(--bg-surface); }
+.clip-row-button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.timeline-label-input {
+  position: fixed; z-index: 999; box-sizing: border-box; min-height: 28px;
+  background: var(--bg-surface); color: var(--text-primary);
+  padding: 4px 7px; border: 1px solid var(--accent); border-radius: 4px;
+  font: inherit; user-select: text;
+}
+.timeline-label-menu {
+  box-sizing: border-box; min-width: min(180px, 100vw - 16px);
+  max-width: min(460px, 100vw - 16px);
+}
+.timeline-label-menu .context-menu-label { white-space: normal; overflow-wrap: anywhere; }
+.timeline-label-menu .context-menu-palette-row,
+.timeline-label-menu .context-menu-palette-chips { flex-wrap: wrap; }
+.timeline-label-menu .context-menu-heading,
+.timeline-label-menu .context-menu-info dt { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+.timeline-label-input[aria-invalid] { border-color: var(--danger); }

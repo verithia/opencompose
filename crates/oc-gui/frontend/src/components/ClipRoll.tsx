@@ -114,7 +114,7 @@ export function ClipRoll(props: Props) {
   onCleanup(() => props.onEditing(false));
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => submitting() || store.routePending() || !!store.dslDraft() || store.documentLoadPending;
+  const blocked = () => submitting() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.

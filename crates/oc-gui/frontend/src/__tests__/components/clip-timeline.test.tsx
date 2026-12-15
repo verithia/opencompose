@@ -6,6 +6,7 @@ import { i18n } from "../../stores/i18n";
 import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
+import { ClipEditor } from "../../components/ClipEditor";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
 
@@ -27,7 +28,7 @@ function fixture(revision = 1) {
     clips: [{ id: 3, name: "Phrase", content: { Instrument: { instruments: [part(1), part(2)] } } }],
     buses: [{ id: 8, name: "Instruments" }],
   };
-  return { ...makeSnapshot(), revision, content_epoch: revision, authored: { project, playback_gap: null } };
+  return { ...makeSnapshot(), document_start: 1, save_epoch: 0, revision, content_epoch: revision, authored: { project, playback_gap: null } };
 }
 
 let snapshot: ReturnType<typeof fixture>;
@@ -38,6 +39,7 @@ beforeEach(async () => {
   invokeMock.mockImplementation(async (cmd, args) => {
     if (cmd === "get_project") return snapshot;
     if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+    if (cmd === "clip_label") return fixture(args.base.revision + 1);
     if (cmd === "clip_operation") return fixture(args.request.expected_revision + 1);
     if (cmd === "transport_seek") return { ...TRANSPORT_STOPPED(), position_beats: args.beat };
     throw new Error("Unexpected command: " + cmd);
@@ -71,7 +73,8 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(await screen.findByText(/Phrase · 2 placements/)).toBeVisible();
   expect(screen.getAllByText(/Soft bells · out1 → Bus · Instruments/)).toHaveLength(2);
   fireEvent.keyDown(placement(4), { key: "F10", shiftKey: true });
-  fireEvent.click(await screen.findByText(/Overlay · .*#6/));
+  expect(screen.getByRole("menu")).not.toHaveTextContent("#6");
+  fireEvent.click(await screen.findByText(/Overlay · .*2\/2/));
   expect(placement(6)).toHaveAttribute("aria-pressed", "true");
   expect(placement(6)).toHaveFocus();
   fireEvent.dblClick(placement(6));
@@ -301,14 +304,14 @@ async function scrollAwayFromFocus() {
   return { first, viewport };
 }
 
-it.each(["menu", "move prompt", "outside click"])("manages the offscreen opener during %s dismissal", async surface => {
+it.each(["menu", "move prompt", "rename", "outside click"])("manages the offscreen opener during %s dismissal", async surface => {
   const { first } = await scrollAwayFromFocus();
   fireEvent.keyDown(first, { key: "F10", shiftKey: true });
   const menu = await screen.findByRole("menu");
   expect(menu).toHaveFocus();
   expect(placement(4)).toBe(first);
-  if (surface === "move prompt") {
-    fireEvent.click(screen.getByText(i18n.t("dsl.move")));
+  if (surface === "move prompt" || surface === "rename") {
+    fireEvent.click(screen.getByText(i18n.t(surface === "rename" ? "arrangement.placementLabel" : "dsl.move")));
     const field = screen.getByRole("textbox");
     expect(field).toHaveFocus();
     expect(placement(4)).toBe(first);
@@ -397,4 +400,345 @@ it("spreads aligned entries across scroll steps and preserves overlapping ruler 
   Object.defineProperty(viewport, "scrollLeft", { get: scrollRead });
   fireEvent.scroll(viewport);
   expect(scrollRead).not.toHaveBeenCalled();
+});
+
+const labels = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_label").map(([, args]) => args);
+const base = { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0 };
+
+it("keeps the keyboard rename local, cancels on Escape and restores focus after commit", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  for (const key of ["Escape", "Enter"]) {
+    fireEvent.keyDown(placement(6), { key: "F10", shiftKey: true });
+    const menu = await screen.findByRole("menu");
+    await waitFor(() => expect(menu).toHaveFocus());
+    fireEvent.keyDown(menu, { key: "Enter" });
+    const field = await screen.findByRole("textbox", { name: i18n.t("arrangement.placementLabel") });
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("Overlay");
+    fireEvent.input(field, { target: { value: "Bridge" } });
+    fireEvent.keyDown(field, { key });
+    if (key === "Escape") expect(labels()).toEqual([]);
+    else await waitFor(() => expect(store.documentRevision()).toBe(2));
+    await waitFor(() => expect(placement(6)).toHaveFocus());
+  }
+  expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 6, name: "Bridge" } }]);
+  expect(store.selectedPlacementId()).toBe(6);
+});
+
+it("identifies the shared clip before a keyboard colour change without forking the placement", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.keyDown(placement(4), { key: "ContextMenu" });
+  const menu = await screen.findByRole("menu");
+  expect(menu).toHaveTextContent(i18n.t("arrangement.definition", { n: 2, name: "Phrase" }));
+  await waitFor(() => expect(menu).toHaveFocus());
+  for (const key of ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowRight"]) fireEvent.keyDown(menu, { key });
+  const current = document.getElementById(menu.getAttribute("aria-activedescendant")!);
+  expect(current).toHaveAttribute("aria-label", i18n.t("menu.colour.mint"));
+  fireEvent.keyDown(menu, { key: "Enter" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(labels()).toEqual([{ base, edit: { action: "clip_color", id: 3, color: "#5cc9a0" } }]);
+  expect(edits()).toEqual([]);
+  await waitFor(() => expect(placement(4)).toHaveFocus());
+});
+
+it("targets the empty authored row for both swatches and mute and restores the row button", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const row = () => screen.getByText("Empty").closest("button")!;
+  fireEvent.contextMenu(row());
+  fireEvent.click(await screen.findByLabelText(i18n.t("menu.colour.rose")));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  await waitFor(() => expect(row()).toHaveFocus());
+  fireEvent.keyDown(row(), { key: "ContextMenu" });
+  fireEvent.click(await screen.findByText(i18n.t("menu.track.mute")));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(labels()).toEqual([
+    { base, edit: { action: "track_color", id: 7, color: "#d98e8e" } },
+    { base: { ...base, revision: 2, content_epoch: 2 }, edit: { action: "track_mute", id: 7, muted: true } },
+  ]);
+});
+
+it("never sends label changes from a stale menu, a replaced owner or a draft", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.contextMenu(placement(4));
+  const rose = await screen.findByLabelText(i18n.t("menu.colour.rose"));
+  await store.initProject();
+  fireEvent.click(rose);
+  expect(labels()).toEqual([]);
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.renameClip")));
+  const input = await screen.findByRole("textbox");
+  expect(input).toHaveValue("Phrase");
+  await store.initProject();
+  expect(input).not.toBeInTheDocument();
+  fireEvent.contextMenu(placement(4));
+  const mute = await screen.findByText(i18n.t("arrangement.muteUse"));
+  store.editDraft("pending");
+  fireEvent.click(mute);
+  store.editDraft(store.dslSource());
+  expect(labels()).toEqual([]);
+});
+
+it("distinguishes a shared rename from a use label and localizes a rejected duplicate", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.renameClip")));
+  const field = await screen.findByRole("textbox");
+  expect(field).toHaveValue("Phrase");
+  fireEvent.input(field, { target: { value: "Chorus" } });
+  invokeMock.mockRejectedValueOnce({ code: "clip.duplicate" });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(store.error()).toBe(i18n.t("arrangement.duplicateName")));
+  expect(labels()).toEqual([{ base, edit: { action: "clip_name", id: 3, name: "Chorus" } }]);
+  expect(store.documentRevision()).toBe(1);
+  expect(store.selectedPlacementId()).toBe(6);
+  expect(placement(6)).toHaveFocus();
+  store.setError(null);
+});
+
+it("ignores a label reply after another document opens with the same IDs", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const submit = vi.fn(store.captureLabelEdit());
+  vi.spyOn(store, "captureLabelEdit").mockReturnValue(submit);
+  const row = screen.getByText("Opening").closest("button")!;
+  fireEvent.click(row);
+  fireEvent.click(await screen.findByText(i18n.t("menu.track.rename")));
+  const input = await screen.findByRole("textbox");
+  expect(input).toHaveValue("Opening");
+  fireEvent.input(input, { target: { value: "Verse" } });
+  let resolve!: (value: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(labels()).toEqual([{ base, edit: { action: "track_name", id: 5, name: "Verse" } }]);
+  snapshot = fixture();
+  snapshot.authored.project.tracks[0].name = "Replacement";
+  await store.initProject();
+  resolve(fixture(2));
+  expect(await submit.mock.results[0].value).toBe(false);
+  expect(store.documentRevision()).toBe(1);
+  expect(store.authoredRows()[0].name).toBe("Replacement");
+});
+
+it("groups four overlaps, preserves check state and reveals the keyboard choice", async () => {
+  snapshot = fixture();
+  const entries = snapshot.authored.project.tracks[0].placements;
+  entries.push({ ...entries[0], id: 31, name: "Third" }, { ...entries[0], id: 32, name: "Fourth" });
+  await store.initProject();
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.keyDown(placement(4), { key: "ContextMenu" });
+  const menu = screen.getByRole("menu");
+  await waitFor(() => expect(menu).toHaveFocus());
+  const group = screen.getByRole("menuitem", { name: i18n.t("arrangement.overlaps", { n: 4 }) });
+  expect(group).toHaveAttribute("aria-expanded", "false");
+  expect(menu).not.toHaveTextContent("Fourth");
+  const key = (key: string) => fireEvent.keyDown(menu, { key });
+  key("End");
+  key("Enter");
+  expect(screen.getAllByRole("menuitemradio", { name: /[1-4]\/4/ })).toHaveLength(4);
+  expect(screen.getByRole("menuitemradio", { checked: true, name: /1\/4/ })).toHaveTextContent("1/4");
+  key("ArrowLeft");
+  expect(group).toHaveAttribute("aria-expanded", "false");
+  key("ArrowRight");
+  key("End");
+  key("Enter");
+  expect(placement(32)).toHaveFocus();
+  expect(store.selectedPlacementId()).toBe(32);
+  expect(edits()).toEqual([]);
+});
+
+it("mutes only the chosen overlap and reflects the authored state after publishing", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.contextMenu(placement(4));
+  fireEvent.click(screen.getByText(/Overlay · .*2\/2/));
+  fireEvent.keyDown(placement(6), { key: "ContextMenu" });
+  const updated = fixture(2);
+  updated.authored.project.tracks[0].placements[1].muted = true;
+  invokeMock.mockResolvedValueOnce(updated);
+  fireEvent.click(screen.getByText(i18n.t("arrangement.muteUse")));
+  await waitFor(() => expect(placement(6)).toHaveClass("inactive"));
+  await waitFor(() => expect(placement(6)).toHaveFocus());
+  expect(placement(4)).not.toHaveClass("inactive");
+  expect(labels()).toEqual([{ base, edit: { action: "placement_mute", id: 6, muted: true } }]);
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(screen.getByText(i18n.t("arrangement.unmuteUse")));
+  await waitFor(() => expect(placement(6)).not.toHaveClass("inactive"));
+  expect(labels()[1].edit).toEqual({ action: "placement_mute", id: 6, muted: false });
+});
+
+it("allows correction of an empty name and waits for composition before renaming every use", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(screen.getByText(i18n.t("arrangement.renameClip")));
+  const input = await screen.findByRole("textbox");
+  fireEvent.input(input, { target: { value: "   " } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(input).toHaveAttribute("aria-invalid", "true");
+  expect(input).toHaveProperty("validationMessage", i18n.t("arrangement.nameRequired"));
+  fireEvent.input(input, { target: { value: "鈴声" } });
+  expect(input).not.toHaveAttribute("aria-invalid");
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(labels()).toEqual([]);
+  expect(input).toHaveFocus();
+  const updated = fixture(2);
+  updated.authored.project.clips[0].name = "鈴声";
+  for (const use of updated.authored.project.tracks[0].placements) use.content.Shared.name = "鈴声";
+  invokeMock.mockResolvedValueOnce(updated);
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(placement(6)).toHaveFocus());
+  expect(placement(4)).toHaveAccessibleName(/鈴声/);
+  expect(placement(6)).toHaveAccessibleName(/Overlay/);
+  expect(labels()).toEqual([{ base, edit: { action: "clip_name", id: 3, name: "鈴声" } }]);
+});
+
+it.each(["save_epoch", "content_epoch"] as const)("rejects an otherwise identical menu after %s changes", async field => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.contextMenu(placement(4));
+  const mute = screen.getByText(i18n.t("arrangement.muteUse"));
+  expect(store.applyAiSnapshot({ ...snapshot, [field]: snapshot[field] + 1 })).toBe(true);
+  fireEvent.click(mute);
+  await waitFor(() => expect(store.error()).toBe(i18n.t("arrangement.labelError")));
+  expect(labels()).toEqual([]);
+  expect(placement(4)).not.toHaveClass("inactive");
+});
+
+it("keeps the replacement timeline editable while a previous project awaits a reply", async () => {
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  async function mute() {
+    fireEvent.contextMenu(placement(4));
+    const action = await screen.findByRole("menuitem", { name: i18n.t("arrangement.muteUse") });
+    expect(action).not.toHaveAttribute("aria-disabled", "true");
+    let resolve!: (reply: ReturnType<typeof fixture>) => void;
+    invokeMock.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    fireEvent.click(action);
+    return resolve;
+  }
+  const pending = vi.fn(store.captureLabelEdit());
+  vi.spyOn(store, "captureLabelEdit").mockReturnValueOnce(pending);
+  const old = await mute();
+  snapshot = fixture();
+  snapshot.authored.project.tracks[0].name = "Other project";
+  await store.initProject();
+  const active = vi.fn(store.captureLabelEdit());
+  vi.mocked(store.captureLabelEdit).mockReturnValueOnce(active);
+  const current = await mute();
+  expect(labels()).toHaveLength(2);
+  old(fixture(2));
+  expect(await pending.mock.results[0].value).toBe(false);
+  await Promise.resolve();
+  expect(store.authoredRows()[0].name).toBe("Other project");
+  fireEvent.contextMenu(placement(6));
+  const disabled = await screen.findByRole("menuitem", { name: i18n.t("arrangement.muteUse") });
+  expect(disabled).toHaveAttribute("aria-disabled", "true");
+  closeContextMenu();
+  current(fixture(2));
+  expect(await active.mock.results[0].value).toBe(true);
+  await Promise.resolve();
+  expect(store.documentRevision()).toBe(2);
+  fireEvent.contextMenu(placement(6));
+  expect(await screen.findByRole("menuitem", { name: i18n.t("arrangement.muteUse") }))
+    .not.toHaveAttribute("aria-disabled", "true");
+});
+
+it("keeps the inline name and target when Follow scrolls past the selected placement", async () => {
+  const { first, viewport } = await scrollAwayFromFocus();
+  viewport.scrollLeft = 0;
+  fireEvent.scroll(viewport);
+  fireEvent.contextMenu(first);
+  fireEvent.click(screen.getByText(i18n.t("arrangement.placementLabel")));
+  const field = screen.getByRole("textbox");
+  fireEvent.input(field, { target: { value: "While playing" } });
+  try {
+    store.adoptTransport({ ...TRANSPORT_STOPPED(), playing: true, position_beats: 400 });
+    expect(viewport.scrollLeft).toBeGreaterThan(0);
+    fireEvent.scroll(viewport);
+    await Promise.resolve();
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("While playing");
+    expect(placement(4)).toBe(first);
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(store.documentRevision()).toBe(2));
+    expect(labels()).toEqual([{ base, edit: { action: "placement_name", id: 4, name: "While playing" } }]);
+  } finally {
+    store.adoptTransport(TRANSPORT_STOPPED());
+  }
+});
+
+it("keeps stable swatch IDs and announces and reveals each focused option separately from the current colour", async () => {
+  snapshot = fixture();
+  Object.assign(snapshot.authored.project.clips[0], { color: "#6bc0e8" });
+  await store.initProject();
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  fireEvent.keyDown(placement(4), { key: "ContextMenu" });
+  const menu = await screen.findByRole("menu");
+  const sky = screen.getByRole("menuitemradio", { name: i18n.t("menu.colour.sky"), checked: true });
+  const mint = screen.getByRole("menuitemradio", { name: i18n.t("menu.colour.mint"), checked: false });
+  const id = sky.id, next = mint.id;
+  expect(id).not.toBe("");
+  expect(next).not.toBe(id);
+  const key = (key: string) => fireEvent.keyDown(menu, { key });
+  for (let i = 0; i < 3; i++) key("ArrowDown");
+  await Promise.resolve();
+  expect(menu).toHaveAttribute("aria-activedescendant", id);
+  const reveal = vi.fn();
+  Object.defineProperty(mint, "scrollIntoView", { value: reveal });
+  key("ArrowRight");
+  await Promise.resolve();
+  expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+  expect(menu).toHaveAttribute("aria-activedescendant", next);
+  expect(sky.id).toBe(id);
+  expect(sky).toHaveAttribute("aria-checked", "true");
+  expect(mint).toHaveAttribute("aria-checked", "false");
+  key("ArrowLeft");
+  expect(menu).toHaveAttribute("aria-activedescendant", id);
+  expect(mint.id).toBe(next);
+  expect(labels()).toEqual([]);
+});
+
+it("keeps label edits out of a pending route change, including a captured menu action", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  const captured = store.captureLabelEdit();
+  let finish!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise(done => { finish = () => done(fixture(2)); }));
+  fireEvent.click(screen.getByRole("button", { name: /^Remove send to Bus · Instruments/ }));
+  expect(invokeMock).toHaveBeenCalledWith("clip_edit_output", expect.anything());
+  fireEvent.keyDown(placement(6), { key: "ContextMenu" });
+  const rename = await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") });
+  expect(rename).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(rename);
+  expect(screen.queryByRole("textbox", { name: i18n.t("arrangement.placementLabel") })).toBeNull();
+  expect(await captured({ action: "track_mute", id: 5, muted: true })).toBe(false);
+  expect(labels()).toEqual([]);
+  closeContextMenu();
+  finish();
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  fireEvent.contextMenu(placement(6));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.placementLabel")));
+  expect(await screen.findByRole("textbox", { name: i18n.t("arrangement.placementLabel") })).toHaveFocus();
+});
+
+it("prevents Shift+B and send changes while a submitted rename can replace the bus picker", async () => {
+  store.setSelectedPlacementId(4);
+  render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  fireEvent.contextMenu(placement(4));
+  fireEvent.click(await screen.findByText(i18n.t("arrangement.renameClip")));
+  const name = await screen.findByRole("textbox", { name: i18n.t("arrangement.renameClip") });
+  fireEvent.input(name, { target: { value: "New phrase" } });
+  let reject!: () => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_, fail) => { reject = () => fail({ code: "clip.duplicate" }); }));
+  fireEvent.keyDown(name, { key: "Enter" });
+  expect(labels()).toHaveLength(1);
+  const part = screen.getByRole("button", { name: /^Part 2/ });
+  fireEvent.click(part);
+  expect(part).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(part, { key: "B", shiftKey: true });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: /^Add send target/ })).toBeDisabled();
+  const remove = screen.getByRole("button", { name: /^Remove send to Bus · Instruments/ });
+  expect(remove).toBeDisabled();
+  fireEvent.click(remove);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_edit_output")).toBe(false);
+  reject();
+  await waitFor(() => expect(remove).toBeEnabled());
+  fireEvent.keyDown(part, { key: "B", shiftKey: true });
+  expect(await screen.findByRole("dialog")).toBeVisible();
 });

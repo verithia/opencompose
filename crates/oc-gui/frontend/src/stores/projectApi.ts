@@ -147,6 +147,14 @@ export type ClipNoteChange =
   | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
   | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
 
+export type LabelEdit =
+  | { action: "track_name" | "placement_name" | "clip_name"; id: number; name: string }
+  | { action: "track_color" | "clip_color"; id: number; color: string }
+  | { action: "track_mute" | "placement_mute"; id: number; muted: boolean };
+
+export const clipLabel = (base: ClipBase, edit: LabelEdit) =>
+  invoke<ProjectSnapshot>("clip_label", { base, edit });
+
 export const editClipNote = (base: ClipBase, request: {
   placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
 }) => invoke<ProjectSnapshot>("clip_notes", { base, request });

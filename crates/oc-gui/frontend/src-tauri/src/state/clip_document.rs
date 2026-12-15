@@ -733,6 +733,7 @@ fn clip_command(name: &str) -> bool {
                 | "update_clip_source"
                 | "clip_operation"
                 | "clip_clock"
+                | "clip_label"
                 | "clip_notes"
                 | "clip_edit_output"
                 | "clip_instrument_sources"
