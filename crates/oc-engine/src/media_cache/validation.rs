@@ -58,6 +58,7 @@ impl MediaCache {
     ) -> Result<Option<(u32, usize)>, ClipPreparationError> {
         cancellation.check()?;
         let key = media_key(path)?;
+        let packed_shape = super::direct::ranged_wav(&key)?.map(|wav| (wav.rate(), wav.frames()));
         let hit = || {
             if let Some(entry) = self.memory_hit(&key) {
                 return Some((entry.sample_rate(), entry.frames()));
@@ -73,6 +74,9 @@ impl MediaCache {
         // With a small or disabled cache keep the regular preparation policy.
         let limit = (self.memory_cap / (256 * 1024)).min(512);
         if limit == 0 || key.path.as_os_str().len() > 1024 {
+            if packed_shape.is_some() && media_key(path)? == key {
+                return Ok(packed_shape);
+            }
             return Ok(None);
         }
         let gate = self.decode_gates.for_key(&key);
@@ -100,8 +104,11 @@ impl MediaCache {
             }
             return Ok(None);
         }
-        let Some((rate, frames)) = audio_clip::inspect_earlier_audio(&key.path, cancellation)?
-        else {
+        let shape = match packed_shape {
+            Some(shape) => Some(shape),
+            None => audio_clip::inspect_earlier_audio(&key.path, cancellation)?,
+        };
+        let Some((rate, frames)) = shape else {
             return Ok(None);
         };
         cancellation.check()?;

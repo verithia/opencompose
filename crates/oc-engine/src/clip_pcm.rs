@@ -1,6 +1,12 @@
 //! Interleaved PCM storage read on render workers, never on the device callback.
 
+#[cfg(any(feature = "plugin-host", test))]
+mod ranged_wav;
 mod shared_scratch;
+#[cfg(test)]
+pub(crate) use ranged_wav::READS as RANGED_WAV_READS;
+#[cfg(any(feature = "plugin-host", test))]
+pub(crate) use ranged_wav::RangedWav;
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions, TryLockError as FileTryLockError};
@@ -13,6 +19,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 pub(crate) enum ClipPcm {
     Resident(Arc<Vec<f32>>),
     Spooled(Arc<Spool>),
+    /// A validated, seekable native PCM file used only by the direct pass.
+    #[cfg(any(feature = "plugin-host", test))]
+    RangedWav(Arc<RangedWav>),
     /// An immutable view of a shared native-rate buffer or spool.
     Selected(Arc<ClipPcm>, SourceWindow),
 }
@@ -827,6 +836,10 @@ impl PlaybackPins {
         let (key, resident_samples) = match pcm {
             ClipPcm::Resident(samples) => (Arc::as_ptr(samples) as usize, Some(samples)),
             ClipPcm::Spooled(spool) => (Arc::as_ptr(spool) as usize, None),
+            #[cfg(any(feature = "plugin-host", test))]
+            ClipPcm::RangedWav(_) => {
+                return Err("Direct WAV windows require prepared PCM for playback".into());
+            }
             ClipPcm::Selected(base, _) => {
                 return self.pin(base, memory_cap, dir, scratch, cancellation);
             }
@@ -1099,6 +1112,8 @@ impl ClipPcm {
         match self {
             Self::Resident(_) => true,
             Self::Spooled(_) => false,
+            #[cfg(any(feature = "plugin-host", test))]
+            Self::RangedWav(_) => false,
             Self::Selected(base, _) => base.is_resident(),
         }
     }
@@ -1106,14 +1121,14 @@ impl ClipPcm {
     pub(crate) fn spooled_bytes(&self) -> u64 {
         match self {
             Self::Spooled(spool) => (spool.frames as u64).saturating_mul(8),
-            Self::Resident(_) | Self::Selected(..) => 0,
+            _ => 0,
         }
     }
 
     pub(crate) fn resident_bytes(&self) -> usize {
         match self {
             Self::Resident(samples) => samples.len() * size_of::<f32>(),
-            Self::Spooled(_) | Self::Selected(..) => 0,
+            _ => 0,
         }
     }
 
@@ -1150,7 +1165,7 @@ impl ClipPcm {
     pub(crate) fn materialize(&self) -> Result<Arc<Vec<f32>>, String> {
         match self {
             Self::Resident(samples) => Ok(Arc::clone(samples)),
-            Self::Spooled(_) | Self::Selected(..) => Ok(Arc::new(self.window(0..self.frames())?)),
+            _ => Ok(Arc::new(self.window(0..self.frames())?)),
         }
     }
 
@@ -1158,6 +1173,8 @@ impl ClipPcm {
         match self {
             Self::Resident(samples) => samples.len() / 2,
             Self::Spooled(spool) => spool.frames,
+            #[cfg(any(feature = "plugin-host", test))]
+            Self::RangedWav(wav) => wav.frames(),
             Self::Selected(_, window) => window.frames,
         }
     }
@@ -1215,6 +1232,8 @@ impl ClipPcm {
                 }
             }
             Self::Resident(samples) => visit(0, &samples[source * 2..(source + frames) * 2])?,
+            #[cfg(any(feature = "plugin-host", test))]
+            Self::RangedWav(wav) => wav.visit(source, frames, visit)?,
             Self::Spooled(spool) => {
                 // The backing file can contain peak metadata after the PCM.
                 if frames > spool.frames.saturating_sub(source) {

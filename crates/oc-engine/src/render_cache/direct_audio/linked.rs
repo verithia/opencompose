@@ -7,13 +7,14 @@ use crate::clip_lane::PlacementMix;
 use crate::clip_pcm::{ClipCancellation, ClipPcm, PlacementSource};
 use crate::derived_cache::tape::{Selection, Span};
 use crate::derived_cache::{DerivedCache, StretchKey};
-use crate::media_cache::MediaCache;
+use crate::media_cache::{DirectSource, MediaCache, MediaEntry, MediaKey};
 use crate::resample::{self, ResampleQuality};
+use crate::stretch::StretchPlan;
 use oc_dsl::ast::{AudioClip, Project, StretchMode};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 mod blocks;
 
@@ -27,6 +28,39 @@ fn eligible(clip: &AudioClip) -> bool {
         && clip.formant == 0.0
         && clip.warp_markers.is_empty()
         && (clip.tempo_follow || clip.stretch != 1.0)
+}
+
+struct TapeSource<'a> {
+    native: ClipPcm,
+    native_rate: u32,
+    project_frames: usize,
+    key: &'a MediaKey,
+    owner: Weak<MediaEntry>,
+    resident: bool,
+}
+
+enum WholeSourceReason {
+    Container,
+    Transform,
+}
+
+impl WholeSourceReason {
+    fn record(self) {
+        let (counter, reason) = match self {
+            Self::Container => (
+                "media.direct.fallback_container",
+                "container has no qualified PCM range",
+            ),
+            Self::Transform => (
+                "media.direct.fallback_transform",
+                "transform has no independent native window",
+            ),
+        };
+        log::trace!(target: "oc_engine::media", "Direct clip uses ordinary whole-source preparation: {reason}");
+        if let Some(counter) = oc_diag::perf_counter(counter) {
+            counter.add(1);
+        }
+    }
 }
 
 pub(super) struct Reader<'a> {
@@ -69,18 +103,64 @@ impl<'a> Reader<'a> {
         if clip.muted {
             return Ok(());
         }
-        if eligible(clip) || blocks::eligible(clip) {
+        let transformed = eligible(clip) || blocks::eligible(clip);
+        if transformed {
             let (from, length) = audio_clip::range_frames(self.project, clip, self.rate)
                 .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
             if from >= start.saturating_add((buffer.len() / 2) as u64)
                 || from.saturating_add(length) <= start
-                || self.try_mix(clip, start, buffer)?
             {
                 return Ok(());
             }
         }
         self.cancel.check()?;
         audio_clip::validate_mix(clip)?;
+        let path = audio_clip::media_path(clip, self.root)?;
+        let source = self
+            .media
+            .direct_source(&path, self.rate, clip.source_slice, self.cancel)
+            .map_err(|error| {
+                error.context(format!(
+                    "audio clip '{}': cannot decode {}",
+                    clip.name,
+                    path.display()
+                ))
+            })?;
+        match source {
+            DirectSource::PreferCache => {}
+            DirectSource::WholeSource => WholeSourceReason::Container.record(),
+            DirectSource::Ranged {
+                key,
+                native,
+                native_rate,
+                project_frames,
+            } => {
+                let plan = crate::stretch::resolve(self.project, clip, self.rate, project_frames)?;
+                if (plan.is_bypass() || (eligible(clip) && plan.is_linked()))
+                    && self.mix_tape(
+                        clip,
+                        start,
+                        buffer,
+                        &plan,
+                        TapeSource {
+                            native,
+                            native_rate,
+                            project_frames,
+                            key: &key,
+                            owner: Weak::new(),
+                            resident: false,
+                        },
+                        self.derived.tape_generation(),
+                    )?
+                {
+                    return Ok(());
+                }
+                WholeSourceReason::Transform.record();
+            }
+        }
+        if transformed && self.try_mix(clip, start, buffer)? {
+            return Ok(());
+        }
         let (_, audio, clock) = audio_clip::clip_playback_pcm_with_cancel(
             self.media,
             self.derived,
@@ -122,6 +202,33 @@ impl<'a> Reader<'a> {
         if !plan.is_linked() {
             return self.mix_blocks(clip, start, buffer, source, plan, generation);
         }
+        let (native, native_rate) = source.native_view();
+        self.mix_tape(
+            clip,
+            start,
+            buffer,
+            &plan,
+            TapeSource {
+                native,
+                native_rate,
+                project_frames: source.frames,
+                key: source.key(),
+                owner: source.weak_owner(),
+                resident: source.resident,
+            },
+            generation,
+        )
+    }
+
+    fn mix_tape(
+        &self,
+        clip: &AudioClip,
+        start: u64,
+        buffer: &mut [f32],
+        plan: &StretchPlan,
+        source: TapeSource<'_>,
+        generation: u64,
+    ) -> Result<bool, String> {
         if plan.pitch_rate != 0
             || plan.preserve_formants
             || plan.formant_cents != 0.0
@@ -129,7 +236,7 @@ impl<'a> Reader<'a> {
         {
             return Ok(false);
         }
-        let (input, output) = crate::stretch::varispeed_rates(source.frames, plan.ratio)?;
+        let (input, output) = crate::stretch::varispeed_rates(source.project_frames, plan.ratio)?;
         // Let the normal cache amortize short, resident one-shot sounds
         // across repeated placements. Avoid requiring scratch disk to do so.
         if output as usize <= BLOCK
@@ -138,7 +245,13 @@ impl<'a> Reader<'a> {
         {
             return Ok(false);
         }
-        let (native, native_rate) = source.native_view();
+        let TapeSource {
+            native,
+            native_rate,
+            key,
+            owner,
+            ..
+        } = source;
         // Keep both halos bounded even for extreme input rate metadata.
         if native_rate == 0 || native_rate > self.rate.saturating_mul(64) {
             return Ok(false);
@@ -148,12 +261,14 @@ impl<'a> Reader<'a> {
             return Ok(true);
         }
         let quality = resample::render_quality(self.project);
-        let key = StretchKey::for_clip(source.key(), self.rate, &plan, quality, clip);
-        let baked = self.derived.lookup(&key);
+        let key = StretchKey::for_clip(key, self.rate, plan, quality, clip);
+        let baked = (!plan.is_bypass())
+            .then(|| self.derived.lookup(&key))
+            .flatten();
         self.windows.borrow_mut().select(Selection {
             generation,
             key,
-            owner: source.weak_owner(),
+            owner,
         });
         let tape = Tape {
             derived: self.derived,
@@ -168,7 +283,7 @@ impl<'a> Reader<'a> {
             shared: self.shared,
             cancel: self.cancel,
         };
-        let clock = SourceClock::from_plan(&plan, self.rate);
+        let clock = SourceClock::from_plan(plan, self.rate);
         PlacementMix::new(self.project, clip, self.rate, tape, clock)?.mix_into(start, buffer)?;
         self.cancel.check()?;
         Ok(true)

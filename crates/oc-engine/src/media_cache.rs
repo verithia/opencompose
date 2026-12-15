@@ -69,7 +69,11 @@ impl MediaKey {
 }
 
 #[cfg(any(feature = "plugin-host", test))]
+mod direct;
+#[cfg(any(feature = "plugin-host", test))]
 mod validation;
+#[cfg(any(feature = "plugin-host", test))]
+pub(crate) use direct::DirectSource;
 mod variants;
 use variants::Variants;
 
@@ -451,6 +455,7 @@ impl MediaCache {
             pcm = pcm.with_staged_header(&self.publishing, CACHE_HEADER_BYTES as u64);
         }
         let mut peaks = DecodedPeaks::new();
+        let decode_start = std::time::Instant::now();
         let rate = audio_clip::decode_packets(&key.path, |block| {
             cancellation.check()?;
             pcm.append(block)?;
@@ -460,6 +465,7 @@ impl MediaCache {
             }
             Ok(())
         })?;
+        crate::stage_log::push_worker("whole-source packet decode", decode_start);
         cancellation.check()?;
         let pcm = pcm.finish()?;
         let peaks = peaks.finish(rate);
@@ -590,6 +596,7 @@ impl MediaCache {
             self.disk_cap.saturating_sub(entry.pcm.spooled_bytes()),
         );
         drop(variants);
+        let conversion_start = std::time::Instant::now();
         let source_spill = self.source_spill();
         let samples = if let ClipPcm::Resident(source) = &pcm
             && resident
@@ -617,6 +624,7 @@ impl MediaCache {
             }
             output.finish()?
         };
+        crate::stage_log::push_worker("whole-source rate conversion", conversion_start);
         cancellation.check()?;
         // Publish the retained bytes under the same index -> metadata lock
         // order as eviction. A detached entry can still serve its own readers.

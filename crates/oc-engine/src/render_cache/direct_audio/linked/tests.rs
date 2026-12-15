@@ -60,6 +60,134 @@ fn tape(project: &Project) -> AudioClip {
     clip
 }
 
+fn integer_wave(path: &Path, rate: u32, channels: u16, bits: u16, frames: usize) {
+    let mut writer = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: bits,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    let magnitude = 1 << (bits - 1);
+    for index in 0..frames * usize::from(channels) {
+        let value = ((index as i32).wrapping_mul(15037) & (magnitude * 2 - 1)) - magnitude;
+        writer.write_sample(value).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+#[test]
+fn cold_integer_wav_seeks_decode_only_native_windows_and_match_the_full_mix() {
+    use crate::clip_pcm::RANGED_WAV_READS;
+
+    let project = project();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    for (native_rate, channels, bits) in [(RATE, 1, 16), (11025, 2, 24)] {
+        let frames = 16 * native_rate as usize;
+        integer_wave(&path, native_rate, channels, bits, frames);
+        for linked in [false, true] {
+            let mut clip = tape(&project);
+            clip.offset_seconds = 0.11;
+            clip.loop_seconds = 1.17;
+            clip.reverse = true;
+            clip.stereo_offset_seconds = 0.015;
+            clip.source_slice = Some(AudioSourceSlice {
+                range: Some(SourceRange {
+                    start: ExactDecimal::new(4, 0).unwrap(),
+                    end: ExactDecimal::new(15, 0).unwrap(),
+                }),
+                reverse: true,
+            });
+            if !linked {
+                clip.bypass_processing = true;
+            }
+            let media = MediaCache::new(None, 8 << 20, 0);
+            let reader = Reader {
+                windows: Default::default(),
+                shared: &Shared::new(1, 0),
+                media: &media,
+                derived: &DerivedCache::new(None, 8 << 20, 0),
+                project: &project,
+                rate: RATE,
+                root: Some(root.path()),
+                cancel: Default::default(),
+            };
+            let mut full = vec![0.037; 60_000 * 2];
+            audio_clip::mix_into_track_with_caches(
+                &MediaCache::new(None, 8 << 20, 0),
+                &DerivedCache::new(None, 8 << 20, 0),
+                &mut full,
+                &project,
+                &clip,
+                RATE,
+                Some(root.path()),
+            )
+            .unwrap();
+            let start = 44_101;
+            let mut actual = vec![0.037; 514 * 2];
+            RANGED_WAV_READS.with(|reads| reads.set(0));
+            reader.mix(&mut actual, start as u64, &clip).unwrap();
+            assert_eq!(actual, full[start * 2..start * 2 + 1028]);
+            assert!(actual.iter().any(|&sample| sample != 0.037));
+            let read = RANGED_WAV_READS.with(Cell::get);
+            assert!(
+                (1..4096).contains(&read),
+                "read {read} of {frames} native frames"
+            );
+            assert_eq!(media.stats().decoded_frames, 0);
+        }
+    }
+}
+
+#[test]
+fn direct_integer_wav_rejects_a_truncation_outside_the_requested_window() {
+    let project = project();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    integer_wave(&path, RATE, 2, 16, 8000);
+    let original = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(original - 8)
+        .unwrap();
+    let media = MediaCache::new(None, 8 << 20, 0);
+    let reader = Reader {
+        windows: Default::default(),
+        shared: &Shared::new(1, 0),
+        media: &media,
+        derived: &DerivedCache::new(None, 8 << 20, 0),
+        project: &project,
+        rate: RATE,
+        root: Some(root.path()),
+        cancel: Default::default(),
+    };
+    let seek = || {
+        let mut output = [0.0; 32];
+        let error = reader
+            .mix(&mut output, 4100, project.audio_clip(0).unwrap())
+            .unwrap_err();
+        assert!(error.contains("Truncated WAV data"), "{error}");
+        assert_eq!(output, [0.0; 32]);
+    };
+    seek();
+    assert_eq!(media.stats().decoded_frames, 0);
+    // A packet-based decode may retain a complete prefix. Subsequent direct
+    // reads and discarded-placement checks still validate the raw extent.
+    let _ = media.decoded(&path);
+    seek();
+    assert!(
+        media
+            .earlier_frames(&path, RATE, None, Default::default())
+            .is_err()
+    );
+}
+
 #[test]
 fn direct_clip_tape_windows_match_full_bakes_from_resident_and_spooled_crops() {
     let project = project();
@@ -306,6 +434,60 @@ fn direct_clip_tape_authored_seek_reads_the_guarded_window_only() {
         .unwrap();
     assert_eq!(result.audio, full[22000..22034]);
     assert_eq!(READS.with(Cell::get), 8017);
+}
+
+#[test]
+fn authored_direct_integer_wav_seek_is_cold_and_matches_the_render() {
+    use crate::clip_pcm::RANGED_WAV_READS;
+    use crate::render_cache::{RangeRenderRequest, RenderCache};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    let native_rate = 11025;
+    let frames = 16 * native_rate as usize;
+    integer_wave(&path, native_rate, 2, 24, frames);
+    let project = oc_dsl::authored::parse(r#"@project
+  tempo: 120
+@clip take | sample: "tape.wav", source_range: [125ms - 15125ms], reverse: true, speed: 1.4, keep_pitch: false
+@track deck
+  clip: take [1q - 20q], offset: 125ms"#).unwrap().lower().unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    RANGED_WAV_READS.with(|reads| reads.set(0));
+    let start = 51071;
+    let end = start + 217;
+    let result = cache
+        .render_range(
+            &project,
+            Path::new("unused.sf2"),
+            RATE,
+            &mut Default::default(),
+            RangeRenderRequest {
+                start_sample: start,
+                end_sample: end,
+                tracks: None,
+                stems: false,
+            },
+        )
+        .unwrap();
+    let read = RANGED_WAV_READS.with(Cell::get);
+    assert!(
+        (1..32_000).contains(&read),
+        "read {read} of {frames} native frames"
+    );
+    assert_eq!(crate::media_cache::shared().decodes_for(&path), 0);
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(
+            &project,
+            Path::new("unused.sf2"),
+            RATE,
+            &mut Default::default(),
+        )
+        .unwrap();
+    assert!(result.audio.iter().any(|&sample| sample != 0.0));
+    assert_eq!(result.audio, full[start as usize * 2..end as usize * 2]);
 }
 
 #[test]
