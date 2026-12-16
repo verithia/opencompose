@@ -33,6 +33,7 @@ def extract_host(bundle_dir, platform, work):
         command = ["dpkg-deb", "-x", installer, payload]
     else:
         command = ["msiexec.exe", "/a", installer, "/qn", "/norestart", f"TARGETDIR={payload}"]
+    print("Extracting the desktop installer")
     result = subprocess.run(command, timeout=180)
     if result.returncode != 0:
         raise RuntimeError(f"Installer extraction failed for {platform} with exit code {result.returncode}")
@@ -62,12 +63,28 @@ def check_session(client, host, work, version):
     scope = ["--workspace", str(work), "--project", str(project)]
 
     def invoke(*args):
-        reply = subprocess.run([client, "session", *scope, *args], env=env, capture_output=True, timeout=55, cwd=work)
-        # Never print discovery responses, endpoints or the profile contents in CI.
+        print(f"Checking session {args[0]}")
+        # Exercise the same reply pipes as a terminal harness. Session start
+        # must close both writers even while the desktop host stays alive.
+        try:
+            reply = subprocess.run(
+                [client, "session", *scope, *args],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=55,
+                cwd=work,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"Session {args[0]} timed out") from None
+        # Never print session arguments, discovery responses or profile contents.
         if reply.returncode:
             raise RuntimeError(f"Session {args[0]} failed with exit code {reply.returncode}")
-        data = json.loads(reply.stdout)
-        if data.get("ok") is not True:
+        try:
+            data = json.loads(reply.stdout)
+        except (UnicodeError, json.JSONDecodeError):
+            raise RuntimeError(f"Session {args[0]} returned invalid JSON") from None
+        if not isinstance(data, dict) or data.get("ok") is not True:
             raise RuntimeError(f"Session {args[0]} failed")
         return data
 
@@ -91,6 +108,7 @@ def package(binary, host, platform, output, *, bundle_dir=None):
     # Windows profiles must live under the local application data directory.
     with tempfile.TemporaryDirectory(dir=os.environ.get("LOCALAPPDATA") if os.name == "nt" else None) as tmp:
         work = Path(tmp).resolve()
+        print("Packaging the terminal client")
         archive = work / destination.name
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             bundle.write(binary, name)
@@ -103,11 +121,13 @@ def package(binary, host, platform, output, *, bundle_dir=None):
                 if not mode & 0o100:
                     raise RuntimeError("Archived client is not executable")
                 client.chmod(0o700)
+        print("Checking the extracted client version")
         actual = subprocess.check_output([client, "--version"], timeout=15, text=True).strip()
         if actual != f"ocp {version}":
             raise RuntimeError("Client version differs from the desktop manifest")
         native_host = extract_host(bundle_dir, platform, work) if bundle_dir else host
         check_session(client, native_host.resolve(strict=True), work, version)
+        print("Session stopped, copying the verified archive")
         shutil.copyfile(archive, destination)
     return destination
 

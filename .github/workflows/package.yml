@@ -117,34 +117,43 @@ jobs:
           test -x "$helper"
           test "$(lipo -archs "$helper")" = "x86_64"
 
-      - name: Package the matching terminal client and check its session host
+      - name: Build the matching terminal client
+        timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
           target="${{ matrix.target }}"
-          release="target/$target/release"
-          client="$release/ocp"
-          host_args=(--bundle-dir "$release/bundle")
-          runner=(python3)
           if [[ "$RUNNER_OS" == macOS ]]; then
             for arch in aarch64 x86_64; do
               cargo build --release --locked -p oc-cli --bin ocp --target "$arch-apple-darwin"
             done
+            client="target/$target/release/ocp"
             lipo -create target/{aarch64,x86_64}-apple-darwin/release/ocp -output "$client"
             lipo "$client" -verify_arch arm64 x86_64
+          else
+            cargo build --release --locked -p oc-cli --bin ocp --target "$target"
+          fi
+
+      - name: Package the client and verify a session with the bundled host
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          release="target/${{ matrix.target }}/release"
+          client="$release/ocp"
+          host_args=(--bundle-dir "$release/bundle")
+          runner=(python3)
+          if [[ "$RUNNER_OS" == macOS ]]; then
             app="$release/bundle/macos/OpenCompose.app"
             executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
             host_args=(--host "$app/Contents/MacOS/$executable")
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            client+=.exe
+            runner=(python)
           else
-            cargo build --release --locked -p oc-cli --bin ocp --target "$target"
-            if [[ "$RUNNER_OS" == Windows ]]; then
-              client+=.exe
-              runner=(python)
-            else
-              runner=(xvfb-run -a python3)
-            fi
+            runner=(xvfb-run -a python3)
           fi
-          "${runner[@]}" scripts/package-cli.py --platform "${{ matrix.name }}" \
+          "${runner[@]}" -u scripts/package-cli.py --platform "${{ matrix.name }}" \
             --binary "$client" "${host_args[@]}" --output artifacts
 
       - name: Check the bundle size budgets

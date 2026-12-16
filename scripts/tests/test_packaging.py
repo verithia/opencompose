@@ -154,6 +154,21 @@ class TerminalPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "endpoint on exit"):
                 self.cli.wait_for_host_exit(endpoint)
 
+    def test_client_timeout_does_not_report_the_command_or_its_output(self):
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["private"], 55)):
+            with self.assertRaisesRegex(RuntimeError, "^Session start timed out$") as caught:
+                self.cli.check_session(self.binary, self.binary, self.root, self.version)
+            self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_malformed_client_output_stays_private(self):
+        def malformed(command, **options):
+            return subprocess.CompletedProcess(command, 0, b"\xffprivate")
+
+        with mock.patch.object(subprocess, "run", side_effect=malformed):
+            with self.assertRaisesRegex(RuntimeError, "^Session start returned invalid JSON$") as caught:
+                self.cli.check_session(self.binary, self.binary, self.root, self.version)
+            self.assertTrue(caught.exception.__suppress_context__)
+
     def test_status_failure_still_shuts_down_only_the_bound_host(self):
         replies = [
             {
@@ -167,9 +182,13 @@ class TerminalPackageTests(unittest.TestCase):
             {"ok": False},
             {"ok": True, "shutdown": True},
         ]
-        with mock.patch.object(
-            subprocess, "run", side_effect=[subprocess.CompletedProcess([], 0, json.dumps(reply)) for reply in replies]
-        ) as run:
+
+        def invoke(command, **options):
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            self.assertTrue(options["capture_output"])
+            return subprocess.CompletedProcess(command, 0, json.dumps(replies.pop(0)).encode())
+
+        with mock.patch.object(subprocess, "run", side_effect=invoke) as run:
             with self.assertRaisesRegex(RuntimeError, "status"):
                 self.cli.check_session(self.binary, self.binary, self.root, self.version)
             self.assertEqual(

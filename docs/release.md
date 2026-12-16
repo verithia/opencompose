@@ -190,6 +190,11 @@ Each job includes an optional `OpenCompose-CLI-<version>-<platform>.zip`.
 The platform suffix is `macOS-universal`, `Linux-x86_64` or
 `Windows-x86_64`. CI checks startup, status and shutdown with the executable
 inside the macOS app bundle or extracted from the Linux deb or Windows MSI.
+The client build and the session check have separate deadlines. The check
+captures both reply streams, just as a terminal integration does. On Windows
+the launcher clears inheritance on its original redirected handles so the
+long-lived host cannot keep the caller waiting for the end of a reply.
+The log identifies each step without printing the session response.
 
 Before publishing, verify the downloads and test the installed app:
 
