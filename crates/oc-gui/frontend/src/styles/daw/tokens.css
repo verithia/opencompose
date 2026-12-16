@@ -152,7 +152,8 @@
   --record-red: var(--stop-red);
   --note-fill: var(--track-color-0);
   --note-selected: var(--accent);
-  --shadow-panel: none;
+  /* A transparent layer preserves focus and selection shadows in a list. */
+  --shadow-panel: 0 0 transparent;
   --shadow-elevated: 0 14px 36px color-mix(in srgb, #100E09 18%, transparent);
   --radius-sm: 3px;
   --radius-md: 4px;
@@ -838,7 +839,7 @@
 
   --bg-hover:       rgba(255, 255, 255, 0.09);
   --border-focus:   var(--accent);
-  --shadow-panel:   none;
+  --shadow-panel:   0 0 transparent;
   --shadow-elevated: 0 0 0 1px var(--border-light);
   --radius-sm: 3px;
   --radius-md: 5px;

@@ -96,8 +96,8 @@
   width: 100%; background: var(--title-fill); color: var(--bg-primary);
 }
 .clip-use[aria-pressed=true] small { background: transparent; color: var(--bg-primary); }
-/* At low zoom the caption is omitted. Keep the selection visible without
-   taking any height away from the thumbnail. */
+/* At low zoom the edge may be the only visible part of a placement. */
+.clip-use[aria-pressed=false]:not(:has(> span)) { --clip-edge-ink: 85%; }
 .clip-use[aria-pressed=true]:not(:has(> span))::after {
   content: ""; position: absolute; inset: 0 0 auto; height: 4px; background: var(--title-fill);
   pointer-events: none;

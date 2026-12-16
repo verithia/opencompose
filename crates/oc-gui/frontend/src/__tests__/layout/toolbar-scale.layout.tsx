@@ -300,12 +300,17 @@ it("distinguishes clip selection from keyboard focus with and without a caption"
         const thumbnail = getComputedStyle(button).backgroundColor;
         title.remove();
         const strip = getComputedStyle(button, "::after").backgroundColor;
-        button.prepend(title);
+        button.setAttribute("aria-pressed", "false");
         button.style.removeProperty("--clip-ink");
-        return { tint, changed, surface, thumbnail, strip, idleEdge, idleFill, edge };
+        const compactEdge = getComputedStyle(button).outlineColor;
+        button.prepend(title);
+        return { tint, changed, surface, thumbnail, strip, idleEdge, idleFill, edge, compactEdge };
       }, theme);
       expect(result.idleEdge).not.toBe(result.idleFill);
-      if (theme !== "signal") expect(result.edge).not.toBe(result.idleEdge);
+      if (theme !== "signal") {
+        expect(result.edge).not.toBe(result.idleEdge);
+        expect(result.compactEdge).not.toBe(result.idleEdge);
+      }
       expect(result.tint).not.toBe(result.changed);
       expect(result.surface).toBe(result.thumbnail);
       expect(result.strip).toBe(result.changed);
@@ -443,6 +448,37 @@ describe("the brand lockup sits below the caption row", () => {
         expect(geometry.top).toBeGreaterThanOrEqual(geometry.height * 0.5);
       } finally { await page.close(); }
     });
+  }
+});
+
+it("keeps toolbar labels at their rendered size and preserves score selection and active pane outlines", async () => {
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  try {
+    await page.setContent(fixtureHtml(1, "macos", true));
+    const themes = await page.evaluate(() => {
+      const root = document.documentElement;
+      const label = document.querySelector(".preferences-btn .toolbar-btn-label")!;
+      const panel = document.querySelector(".timeline-panel")!;
+      panel.closest(".split-top")!.classList.add("region-active");
+      const clip = document.createElement("div");
+      clip.className = "clip-block selected";
+      panel.append(clip);
+      return ["graphite", "ivory", "signal"].map(theme => {
+        root.dataset.theme = theme;
+        const sizes = [1, 1.5].map(scale => {
+          root.style.setProperty("--ui-scale", String(scale));
+          return parseFloat(getComputedStyle(label).fontSize) * scale;
+        });
+        return { theme, sizes, ring: getComputedStyle(clip).boxShadow, pane: getComputedStyle(panel).boxShadow };
+      });
+    });
+    for (const { theme, sizes, ring, pane } of themes) {
+      expect(sizes[1], theme).toBeCloseTo(sizes[0]);
+      expect(ring, theme).toContain("3px");
+      expect(pane, theme).toContain("inset");
+    }
+  } finally {
+    await page.close();
   }
 });
 

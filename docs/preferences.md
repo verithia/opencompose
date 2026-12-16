@@ -28,8 +28,9 @@ you leave it.
 - **Theme** offers **Follow system** and each theme family. **Variant** picks a
   variant of that family, and each variant has a preview card you can click.
   The default light and dark variants use warm gray and charcoal surfaces
-  with copper highlights. Selected clips have an inverted title or a strip
-  along the top when zoomed out. Changing themes preserves project colors.
+  with copper highlights. In clip projects, the selected placement has an
+  inverted title or a strip along the top when zoomed out. Changing themes
+  preserves project colors.
 - **Interface scale** runs from 70% to 150% in 10% steps. Drag the slider, or
   type a value in the number box and press **Apply** or Enter. **Reset**
   returns to the starting scale: 100%, or less if the window first opened
