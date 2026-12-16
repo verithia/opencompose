@@ -17,6 +17,7 @@ import { aiWorkspace } from "../stores/aiWorkspace";
 import { workspaceStore } from "../stores/workspace";
 import {
   compactionNotice,
+  directoryOf,
   sessionCompaction,
   sessionList,
   loadedSession,
@@ -1754,6 +1755,23 @@ describe("session compaction payload", () => {
     expect(loadedSession(null)).toBeNull();
     expect(loadedSession({ meta: session() })).toBeNull();
     expect(loadedSession({ meta: { id: "a" }, messages: [] })?.messages).toEqual([]);
+  });
+
+  it.each<[string, string | null]>([
+    ["/Song.ocp", "/"],
+    ["/tmp/work/Take\\2.ocp", "/tmp/work"],
+    ["C:\\Song.ocp", "C:\\"],
+    ["D:/Song.ocp", "D:/"],
+    ["C:/Songs\\Take.ocp", "C:/Songs"],
+    ["C:\\Songs/Take.ocp", "C:\\Songs"],
+    ["\\\\server\\share\\Song.ocp", "\\\\server\\share"],
+    ["//server/share\\Song.ocp", "//server/share"],
+    ["\\\\?\\C:\\Song.ocp", "\\\\?\\C:\\"],
+    ["\\\\?\\UNC\\server\\share\\Song.ocp", "\\\\?\\UNC\\server\\share"],
+    ["Song.ocp", null],
+  ])("finds the project directory for %s", (path, directory) => {
+    expect(directoryOf(path)).toBe(directory);
+    expect(workspaceScope([], path)).toBe(directory);
   });
 
   it("scopes the list to the directory, never to one project file", () => {
