@@ -20,7 +20,10 @@ pub(crate) fn open_directory_handle(path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        #[cfg(target_os = "linux")]
+        let flags = flags | libc::O_PATH;
+        options.custom_flags(flags);
     }
     #[cfg(windows)]
     {
@@ -28,7 +31,9 @@ pub(crate) fn open_directory_handle(path: &Path) -> Option<File> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        options
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
         let file = options.open(path).ok()?;
         let metadata = file.metadata().ok()?;
         (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
@@ -180,7 +185,11 @@ impl ProjectLease {
 
     pub(crate) fn verify_observed(&self) -> io::Result<()> {
         if let Some(observed) = &self.observed {
-            if !self.origin.names_resource_directory(&self.path) {
+            // A file picker can grant access to just the document. Keep
+            // checking that handle even when its parent was never readable.
+            // Collection and in-place publication still require the directory.
+            if self.origin.directory.is_some() && !self.origin.names_resource_directory(&self.path)
+            {
                 return Err(io::Error::other("the project folder changed while opening"));
             }
             observed.verify(&self.path)?;
@@ -381,6 +390,20 @@ impl FileEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_one_file_does_not_require_a_grant_for_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("only.ocp");
+        std::fs::write(&target, b"original").unwrap();
+        let mut lease = ProjectLease::acquire(&target).unwrap();
+        lease.origin.directory = None;
+        lease.read(128).unwrap();
+        lease.verify_observed().unwrap();
+        assert!(!lease.origin.names_resource_directory(&target));
+        std::fs::write(&target, b"changed").unwrap();
+        assert!(lease.verify_observed().is_err());
+    }
 
     #[test]
     fn aborting_a_new_project_removes_only_the_verified_created_file() {
