@@ -4290,6 +4290,74 @@ fn static_filter_coefficients_cache_and_dynamic_controls_refresh() {
 }
 
 #[test]
+fn triangle_readout_matches_breakpoints_through_wrap_bend_and_peak() {
+    let triangle = LfoShape::triangle();
+    let phases = (-2048..=4096)
+        .map(|i| f64::from(i) / 2048.0)
+        .chain([
+            -0.0,
+            0.5_f64.next_down(),
+            0.5_f64.next_up(),
+            1.0_f64.next_down(),
+        ])
+        .chain((0..1024).map(|i| warp_lfo_phase(f64::from(i) / 1024.0, -0.67)));
+    for phase in phases {
+        let actual = triangle_value(phase).to_bits();
+        assert_eq!(actual, curve_shape_value(&triangle, phase).to_bits());
+        assert_eq!(actual, path_shape_value(&triangle, phase).to_bits());
+    }
+}
+
+#[test]
+fn triangle_readout_preserves_lfo_state_across_edits_and_reset() {
+    let mut patch = SynthPatch {
+        lfo_pitch_cents: 42.0,
+        lfo_smooth: 0.1,
+        ..Default::default()
+    };
+    patch.extra_lfos[0].shape_type = LfoShapeType::Path;
+    patch.extra_lfos[1].shape = Arc::new(LfoShape::from_points(
+        &[0.0, 0.4, 1.0],
+        &[0.0, 1.0, 0.0],
+        &[],
+    ));
+    let mut fast = OpenSynth::new(patch.clone());
+    let mut reference = OpenSynth::new(patch);
+    for rate in [48000, 44100] {
+        for synth in [&mut fast, &mut reference] {
+            synth.reset();
+            synth.advance_idle(731, rate);
+            synth.note_on(0, 60, 100);
+        }
+        for (points, bend) in [(3.0, 0.0), (2.0, 0.4), (3.0, -0.2)] {
+            for synth in [&mut fast, &mut reference] {
+                synth.set_param("lfo.shape.points", points);
+                synth.set_param("lfo.bend", bend);
+                synth.next_stereo(rate);
+            }
+            assert_eq!(fast.lfo_runtime[0].triangle, points == 3.0);
+            assert!(fast.lfo_runtime[1].triangle);
+            assert!(!fast.lfo_runtime[2].triangle);
+            for state in &mut reference.lfo_runtime {
+                state.triangle = false;
+            }
+            let operations = crate::test_alloc::operations(|| {
+                for _ in 0..2048 {
+                    assert_eq!(
+                        fast.next_stereo(rate).map(f32::to_bits),
+                        reference.next_stereo(rate).map(f32::to_bits),
+                    );
+                    for (a, b) in fast.lfo_runtime.iter().zip(&reference.lfo_runtime) {
+                        assert_eq!(a.output.to_bits(), b.output.to_bits());
+                    }
+                }
+            });
+            assert_eq!(operations, 0);
+        }
+    }
+}
+
+#[test]
 fn sparse_track_skip_is_sample_identical_to_naive_iteration() {
     let on = MidiEvent {
         time_samples: 24_000,
