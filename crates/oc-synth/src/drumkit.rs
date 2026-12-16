@@ -1291,8 +1291,9 @@ pub fn try_render_track_with_symmetry(
     let warnings = kit.warnings().to_vec();
     let mut output = vec![0.0; total_samples * 2];
     let mut event_index = 0usize;
-    for frame in 0..total_samples {
-        while event_index < events.len() && events[event_index].time_samples as usize <= frame {
+    let mut frame = 0;
+    while frame < total_samples {
+        while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             match &events[event_index].event {
                 crate::MidiMessage::NoteOn { note, velocity, .. } => {
                     kit.note_on(*note, *velocity);
@@ -1302,9 +1303,18 @@ pub fn try_render_track_with_symmetry(
             }
             event_index += 1;
         }
-        let [left, right] = kit.next_stereo(sample_rate);
-        output[frame * 2] = left;
-        output[frame * 2 + 1] = right;
+        // Only active voices advance between events. Leave pre-zeroed
+        // spans untouched, including the gap after a one-shot decays.
+        let next = events.get(event_index).map_or(total_samples, |event| {
+            event.time_samples.min(total_samples as u64) as usize
+        });
+        while frame < next && kit.is_active() {
+            let end = next.min(frame + 128);
+            kit.render_into(&mut output[frame * 2..end * 2], sample_rate)
+                .map_err(|error| error.to_string())?;
+            frame = end;
+        }
+        frame = next;
     }
     Ok((output, warnings, symmetry))
 }
@@ -1855,6 +1865,22 @@ mod tests {
 
     fn tail_ratio(samples: &[f32], from: usize, to: usize) -> f32 {
         peak(&samples[from * 2..to * 2]) / peak(samples)
+    }
+
+    #[test]
+    fn sparse_hits_keep_the_same_attack_and_tail_as_single_frame_playback() {
+        let pads = one_pad("kick", 36);
+        let at = [997, 98_513, 98_514];
+        let events = at.map(|frame| note_event(frame, 36, 107));
+        let actual = render_events(&pads, &events, 120_000);
+        let mut kit = DrumKit::from_params(&pads, None, 48_000).unwrap();
+        for (frame, pair) in actual.chunks_exact(2).enumerate() {
+            if at.contains(&(frame as u64)) {
+                kit.note_on(36, 107);
+            }
+            assert_eq!(pair, kit.next_stereo(48_000), "frame {frame}");
+        }
+        assert!(peak(&actual) > 0.0);
     }
 
     #[test]

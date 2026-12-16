@@ -294,6 +294,7 @@ struct RenderPass<'a> {
 enum GraphMixPurpose {
     FullAudio,
     SparsePrefix,
+    SparseSubset,
     Audio,
     TrackWidths,
 }
