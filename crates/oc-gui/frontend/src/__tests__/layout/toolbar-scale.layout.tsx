@@ -274,8 +274,12 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
           for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
             await page.setContent(fixtureHtml(scale, platform, true));
-            const geometry = await page.evaluate(() => {
-              const brand = document.querySelector(".brand-block")!.getBoundingClientRect();
+            const geometry = await page.evaluate(theme => {
+              document.documentElement.dataset.theme = theme;
+              const brand = document.querySelector(".brand-block")!;
+              const ruler = document.querySelector(".timeline-ruler")!;
+              const brandStyle = getComputedStyle(brand);
+              const rulerStyle = getComputedStyle(ruler);
               const toolbar = document.querySelector(".daw-toolbar")!.getBoundingClientRect();
               const body = document.querySelector(".daw-body")!.getBoundingClientRect();
               const spacer = document.querySelector(".timeline-ruler-spacer")!.getBoundingClientRect();
@@ -287,11 +291,16 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 return hit === add || (hit !== null && add.contains(hit));
               });
               return {
-                brandBottom: brand.bottom, rowTop: row.top, spacerBottom: spacer.bottom,
+                brandBottom: brand.getBoundingClientRect().bottom,
+                rulerBottom: ruler.getBoundingClientRect().bottom,
+                brandBorder: brandStyle.borderBottom, rulerBorder: rulerStyle.borderBottom,
+                rowTop: row.top, spacerBottom: spacer.bottom,
                 toolbarBottom: toolbar.bottom, bodyTop: body.top,
                 addWidth: addBox.width, addHeight: addBox.height, reachable,
               };
-            });
+            }, width === 640 ? "signal" : "ivory");
+            expect(geometry.brandBorder).toBe(geometry.rulerBorder);
+            expect(Math.abs(geometry.brandBottom - geometry.rulerBottom)).toBeLessThanOrEqual(0.5);
             expect(geometry.brandBottom, `${width}px: brand paints into the add-track row`).toBeLessThanOrEqual(geometry.rowTop + 0.5);
             expect(geometry.brandBottom).toBeLessThanOrEqual(geometry.spacerBottom + 0.5);
             expect(geometry.bodyTop).toBeGreaterThanOrEqual(geometry.toolbarBottom - 0.5);

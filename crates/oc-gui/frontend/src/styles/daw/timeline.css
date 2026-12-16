@@ -889,12 +889,17 @@
    Timeline ruler & zoom
    ============================================================================ */
 
+/* One divider spans the corner and the ruler. */
+.brand-block,
+.timeline-ruler {
+  border-bottom: 1px solid var(--border-light);
+}
+
 .timeline-ruler {
   height: var(--ruler-height);
   position: sticky;
   top: 0;
   background: var(--ruler-bg);
-  border-bottom: 1px solid var(--border-light);
   box-shadow: var(--shadow-panel);
   z-index: 5;
 }

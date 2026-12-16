@@ -888,9 +888,13 @@
 :root[data-theme="signal"] .bottom-panel-tabs,
 :root[data-theme="signal"] .right-sidebar,
 :root[data-theme="signal"] .track-headers,
-:root[data-theme="signal"] .timeline-ruler,
 :root[data-theme="signal"] .status-bar {
   border-color: rgba(255, 255, 255, 0.42);
+}
+
+:root[data-theme="signal"] .brand-block,
+:root[data-theme="signal"] .timeline-ruler {
+  border-bottom-color: rgba(255, 255, 255, 0.42);
 }
 
 :root[data-theme="signal"] .track-header,

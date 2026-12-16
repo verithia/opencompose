@@ -8,7 +8,10 @@
   flex-direction: column;
   justify-content: center;
   width: var(--track-header-width);
-  height: calc(var(--effective-toolbar-height) + var(--ruler-height));
+  /* Anchor to the actual toolbar row, which can grow past its minimum at
+     larger UI scales. Its lower edge plus the ruler meets the first track. */
+  grid-row: 1 / 2;
+  height: calc(100% + var(--ruler-height));
   /* Non-macOS centres the lockup in the toolbar band; macOS pins it below the
      traffic lights instead (see the inset rule below). */
   padding: 0 14px var(--ruler-height);
