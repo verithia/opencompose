@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Source buffers and window mixes share the resolved, played timeline.
+/// The usual clip document already has concrete presets and no score repeats.
+pub(super) fn render_timeline(project: &Project) -> Result<std::borrow::Cow<'_, Project>, String> {
+    use std::borrow::Cow;
+    let resolved = if project
+        .presets
+        .iter()
+        .any(|preset| preset.extends.is_some())
+    {
+        Cow::Owned(oc_dsl::preset::resolve(project)?)
+    } else {
+        Cow::Borrowed(project)
+    };
+    if project.sections.is_empty() {
+        Ok(resolved)
+    } else {
+        oc_dsl::arrangement::expand(&resolved).map(Cow::Owned)
+    }
+}
+
 pub fn bounded_tail_samples(reported: u32, sample_rate: u32) -> u64 {
     let cap = u64::from(sample_rate) * u64::from(MAX_DECLARED_PLUGIN_TAIL_SECONDS);
     u64::from(reported).min(cap)
@@ -521,6 +541,27 @@ pub(super) fn fingerprint_with_clips(
         hash_u64(&mut hash, start);
         hash_u64(&mut hash, length);
     }
+    hash
+}
+
+/// Global note and automation timing, hashed once per refresh. Mixer-only
+/// changes must leave the instrument buffers reusable.
+pub(super) fn source_clock_fingerprint(project: &Project) -> u64 {
+    let p = &project.properties;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash_source_value(
+        &mut hash,
+        &(
+            p.tempo,
+            &p.tempo_map,
+            p.time_signature,
+            &p.time_sig_map,
+            p.swing,
+            &p.swing_subdivision,
+            p.mpe,
+            p.automation_normalization,
+        ),
+    );
     hash
 }
 

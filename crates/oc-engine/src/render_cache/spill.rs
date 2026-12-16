@@ -252,6 +252,7 @@ impl RenderCache {
                 self.sample_rate,
                 &mut plugins,
                 RenderPass {
+                    timeline: Some(expanded),
                     scope: RenderScope::SourceBatch {
                         tracks: &batch,
                         frames: plan.frames,

@@ -655,6 +655,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope,
                 target: RenderTarget::Scratch,
                 workers,

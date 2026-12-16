@@ -285,6 +285,8 @@ enum RenderTarget {
 /// One source-render pass, carrying the request's worker snapshot through any
 /// scratch caches without consulting process configuration again.
 struct RenderPass<'a> {
+    /// Played timeline already prepared for this request by a range or spill pass.
+    timeline: Option<&'a Project>,
     scope: RenderScope<'a>,
     target: RenderTarget,
     workers: crate::render_parallel::RenderWorkerOptions,
@@ -375,6 +377,7 @@ pub struct RenderCache {
     render_horizon_samples: usize,
     minimum_duration_seconds: f64,
     sample_rate: u32,
+    source_clock: Option<u64>,
     mix_dirty: bool,
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
@@ -479,6 +482,7 @@ impl RenderCache {
             render_horizon_samples: 0,
             minimum_duration_seconds: 0.0,
             sample_rate: 44100,
+            source_clock: None,
             mix_dirty: true,
             master_buffer: None,
             stem_capture: None,

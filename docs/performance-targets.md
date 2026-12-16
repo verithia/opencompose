@@ -65,6 +65,12 @@ measurements separately. External plugins may add loading or readiness delays;
 those remain part of the measured cold duration and are not a passing result
 when the one-second budget is exceeded.
 
+Before counting a warm range as a hit, the render cache checks the sample
+rate and the shared score clock as well as the individual sources. Changing
+tempo, meter or swing invalidates the master and post-insert snapshots even
+when the notes are unchanged. Check a warmed selection against a fresh
+render of the same selection before comparing timings.
+
 ## Protocol
 
 ```sh

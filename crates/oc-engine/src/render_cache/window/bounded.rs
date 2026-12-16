@@ -89,10 +89,7 @@ fn eligible(project: &Project) -> bool {
     {
         return false;
     }
-    let Ok(resolved) = oc_dsl::preset::resolve(project) else {
-        return false;
-    };
-    let Ok(expanded) = oc_dsl::arrangement::expand(&resolved) else {
+    let Ok(expanded) = render_timeline(project) else {
         return false;
     };
     let Ok(lanes) = crate::source_lanes::plan(&expanded) else {
@@ -247,10 +244,11 @@ impl RenderCache {
                 window: entry.selected.as_ref().map(|_| RangeWindowPath::Snapshot),
             }
         } else if let Some(selected) = selected {
+            let timeline = render_timeline(project)?;
             entry.source.progress = self.progress.take();
             let result = entry
                 .source
-                .render_subset_window(project, rate, &selected, pass);
+                .render_subset_window(&timeline, rate, &selected, pass);
             self.progress = entry.source.progress.take();
             result?
         } else {

@@ -112,6 +112,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope: RenderScope::Full,
                 target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),
@@ -125,6 +126,17 @@ impl RenderCache {
     /// even when no caller set a dirty flag, so a replaced media file re-renders
     /// and its cached post-FX snapshot is dropped.
     pub(super) fn refresh_clip_fingerprints(&mut self, project: &Project, sample_rate: u32) {
+        // A range can return a cached master or post-insert snapshot without
+        // entering the full renderer. Invalidate before either reuse decision.
+        let clock = helpers::source_clock_fingerprint(project);
+        if let Some(previous) = self.source_clock
+            && (self.sample_rate != sample_rate || previous != clock)
+        {
+            self.discard_cached_pcm();
+        }
+        self.source_clock = Some(clock);
+        self.sample_rate = sample_rate;
+
         let count = project.tracks.len();
         if self.track_clip_fingerprints.len() < count {
             self.track_clip_fingerprints.resize(count, 0);
@@ -235,15 +247,19 @@ impl RenderCache {
             .checked_automation_normalization()
             .map_err(|error| error.to_string())?;
         let RenderPass {
+            timeline,
             scope,
             target,
             workers: worker_options,
         } = pass;
         let requested_project = project;
         let authored_presets = &project.presets;
-        let resolved = oc_dsl::preset::resolve(project)?;
-        let expanded = oc_dsl::arrangement::expand(&resolved)?;
-        let project = &expanded;
+        let timeline = match timeline {
+            Some(prepared) => std::borrow::Cow::Borrowed(prepared),
+            None => render_timeline(project)?,
+        };
+        let project = timeline.as_ref();
+        let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         // Clone the flag once: every loop below can then poll it without
         // borrowing the cache field it is also mutating.
         let cancel = self.cancel.clone();
@@ -290,11 +306,6 @@ impl RenderCache {
             self.mark_all_dirty();
             self.aux_buffers.clear();
         }
-        if self.sample_rate != sample_rate {
-            self.mark_all_dirty();
-        }
-        self.sample_rate = sample_rate;
-
         let mut stamps = HashMap::new();
         for file in oc_dsl::media::insert_state_files(project) {
             let path = self.resource_root.as_deref().map_or_else(
@@ -458,7 +469,6 @@ impl RenderCache {
         while self.track_ramp_fingerprints.len() < num_tracks {
             self.track_ramp_fingerprints.push(0);
         }
-        let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         for (index, track) in project.tracks.iter().enumerate() {
             let fingerprint = track_ramp_fingerprint(project, track, &clock)?;
             if self.track_ramp_fingerprints[index] != fingerprint {
@@ -2449,9 +2459,14 @@ impl RenderCache {
                 return Err(error);
             }
         }
+        // Use the same timing, inherited presets and media stamps as the
+        // source pass before checking either master or subset readiness.
+        let timeline = render_timeline(project).inspect_err(|_| self.discard_cached_pcm())?;
+        self.refresh_clip_fingerprints(&timeline, sample_rate);
         let Some(tracks) = request.tracks.clone() else {
             return self.render_full_window(
                 project,
+                &timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,
@@ -2461,26 +2476,23 @@ impl RenderCache {
         let mut selected = tracks;
         selected.sort_unstable();
         selected.dedup();
-        expand_shared_output_groups(project, &mut selected);
+        expand_shared_output_groups(&timeline, &mut selected);
         // Keeping every track is the full-mix path: only it may fill the cache.
         if selected.len() == project.tracks.len() {
             return self.render_full_window(
                 project,
+                &timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,
                 pass,
             );
         }
-        // A subset window reuses the source and post-FX snapshots instead of
-        // re-running the source pass, so check the clip identity — including
-        // each media file's stamp — before deciding the cache is clean.
-        self.refresh_clip_fingerprints(project, sample_rate);
         let ready =
             !self.is_dirty() && self.master_buffer.is_some() && self.render_horizon_samples > 0;
         if ready {
             if self.vst_state_files.current(self.cancel.as_ref()) {
-                return self.render_subset_window(project, sample_rate, &selected, pass);
+                return self.render_subset_window(&timeline, sample_rate, &selected, pass);
             }
             self.mark_all_dirty();
         }
@@ -2499,6 +2511,7 @@ impl RenderCache {
     fn render_full_window(
         &mut self,
         project: &Project,
+        timeline: &Project,
         soundfont_path: &Path,
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
@@ -2509,7 +2522,6 @@ impl RenderCache {
             frames,
             workers,
         } = pass;
-        self.refresh_clip_fingerprints(project, sample_rate);
         let clean = (!self.is_dirty() && self.master_buffer.is_some()) || self.master_only();
         if request.stems {
             self.capture_stems(true);
@@ -2538,6 +2550,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: Some(timeline),
                 scope: RenderScope::Full,
                 target: RenderTarget::Cache,
                 workers,
@@ -2602,6 +2615,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope: RenderScope::Window(&request),
                 target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),
