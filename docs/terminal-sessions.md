@@ -324,6 +324,10 @@ preserve the original host and revision and require current access.
   remain in memory. Correct the storage problem and check status before
   shutdown. Only the launching profile with the matching proof can stop a
   standalone host, and shutdown refuses an active job or failed final save.
+- After a successful shutdown request, the client waits up to ten seconds
+  for the old host to release its profile. If it returns `shutdown_pending`,
+  check discovery before restarting. If another host has already taken over,
+  use its new binding only after checking the project and conversation.
 - If the project was moved or removed, use `discover` to recover the original
   binding. A standalone host reports `project_available: false`. Pass the
   original paths and identifiers to `shutdown`. The owner can stop a clean

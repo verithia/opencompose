@@ -213,6 +213,23 @@ impl Endpoint {
         Ok(endpoint)
     }
 
+    // The exit handler removes discovery before it flushes history and
+    // releases the listener lock. A client can immediately start the same
+    // project again after shutdown, so wait for both signals. A successor
+    // owns a different reservation and must never delay the old shutdown.
+    fn shutdown_finished(&self, current: Option<&Self>, lock: &Path) -> Result<bool> {
+        if let Some(current) = current {
+            return Ok(current.pid != self.pid || current.token != self.token);
+        }
+        let file =
+            oc_audio::bounded_file::open_regular_no_follow(lock).map_err(|_| "shutdown_pending")?;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+            Err(std::fs::TryLockError::Error(_)) => Err("shutdown_pending"),
+        }
+    }
+
     fn post(&self, request: &Value) -> Result<Value> {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port);
         let mut socket = TcpStream::connect_timeout(&address.into(), Duration::from_secs(2))
@@ -388,9 +405,8 @@ impl Session {
         let result = endpoint.post(&request)?;
         if request["action"] == "shutdown" && result["ok"] == true {
             let until = Instant::now() + Duration::from_secs(10);
-            while Endpoint::read()
-                .is_ok_and(|current| current.pid == endpoint.pid && current.token == endpoint.token)
-            {
+            let lock = private_fs::config_dir().join("agent.lock");
+            while !endpoint.shutdown_finished(Endpoint::read().ok().as_ref(), &lock)? {
                 if Instant::now() >= until {
                     return Err("shutdown_pending");
                 }
@@ -613,6 +629,43 @@ mod tests {
         assert_eq!(canonical(Some(&path), &Action::Status), Err("path"));
         assert_eq!(canonical(Some(&path), &Action::Shutdown), Ok(expected));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn shutdown_waits_for_the_listener_lock_but_never_for_a_replacement_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.lock");
+        let host = std::fs::File::create(&path).unwrap();
+        host.lock().unwrap();
+        let endpoint = Endpoint {
+            port: 1234,
+            pid: 10,
+            token: nonce().unwrap(),
+            version: String::new(),
+        };
+        let replacement = Endpoint {
+            port: endpoint.port,
+            pid: endpoint.pid,
+            token: nonce().unwrap(),
+            version: String::new(),
+        };
+        assert!(!endpoint.shutdown_finished(Some(&endpoint), &path).unwrap());
+        assert!(!endpoint.shutdown_finished(None, &path).unwrap());
+        assert!(
+            endpoint
+                .shutdown_finished(Some(&replacement), &path)
+                .unwrap()
+        );
+        drop(host);
+        assert!(endpoint.shutdown_finished(None, &path).unwrap());
+        // A successful check must drop its own shared probe immediately.
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .try_lock()
+            .unwrap();
     }
 
     #[test]

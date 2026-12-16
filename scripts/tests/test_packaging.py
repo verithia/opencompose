@@ -169,6 +169,31 @@ class TerminalPackageTests(unittest.TestCase):
                 self.cli.check_session(self.binary, self.binary, self.root, self.version)
             self.assertTrue(caught.exception.__suppress_context__)
 
+    def test_restart_uses_the_conversation_and_binds_to_a_fresh_host(self):
+        def reply(host):
+            return {
+                "ok": True,
+                "mode": "standalone",
+                "clips": True,
+                "version": self.version,
+                "host": host,
+                "session": "conversation",
+            }
+
+        stop = {"ok": True, "shutdown": True}
+        replies = [reply("first"), {"ok": True}, stop, reply("second"), {"ok": True}, stop]
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=[subprocess.CompletedProcess([], 0, json.dumps(row).encode()) for row in replies],
+        ) as run:
+            self.cli.check_session(self.binary, self.binary, self.root, self.version)
+        restart = run.call_args_list[3].args[0]
+        self.assertNotIn("--host", restart)
+        self.assertNotIn("--title", restart)
+        self.assertEqual(restart[-2:], ["--session", "conversation"])
+        self.assertEqual(run.call_args.args[0][-5:], ["--host", "second", "--session", "conversation", "shutdown"])
+
     def test_status_failure_still_shuts_down_only_the_bound_host(self):
         replies = [
             {

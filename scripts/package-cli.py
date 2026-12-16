@@ -60,15 +60,14 @@ def check_session(client, host, work, version):
     project = work / "First pass.ocp"
     shutil.copyfile(FRONTEND / "src/ai/clip-example.ocp", project)
     env = dict(os.environ, OPENCOMPOSE_CONFIG_DIR=str(work / "profile"), OPENCOMPOSE_AGENT_PORT="0")
-    scope = ["--workspace", str(work), "--project", str(project)]
 
-    def invoke(*args):
+    def invoke(binding, *args):
         print(f"Checking session {args[0]}")
         # Exercise the same reply pipes as a terminal harness. Session start
         # must close both writers even while the desktop host stays alive.
         try:
             reply = subprocess.run(
-                [client, "session", *scope, *args],
+                [client, "session", *binding, *args],
                 env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -88,16 +87,25 @@ def check_session(client, host, work, version):
             raise RuntimeError(f"Session {args[0]} failed")
         return data
 
-    ready = invoke("start", "--host-bin", str(host), "--title", "Package check")
-    scope.extend(["--host", ready["host"], "--session", ready["session"]])
-    try:
-        if ready["mode"] != "standalone" or not ready["clips"] or ready["version"] != version:
-            raise RuntimeError("Unexpected host mode or version")
-        invoke("status")
-    finally:
-        if invoke("shutdown").get("shutdown") is not True:
-            raise RuntimeError("Host did not acknowledge shutdown")
-        wait_for_host_exit(work / "profile" / "agent.json")
+    def cycle(previous=None):
+        scope = ["--workspace", str(work), "--project", str(project)]
+        selection = ["--session", previous["session"]] if previous else ["--title", "Package check"]
+        ready = invoke(scope, "start", "--host-bin", str(host), *selection)
+        scope.extend(["--host", ready["host"], "--session", ready["session"]])
+        try:
+            if ready["mode"] != "standalone" or not ready["clips"] or ready["version"] != version:
+                raise RuntimeError("Unexpected host mode or version")
+            if previous and (ready["host"] == previous["host"] or ready["session"] != previous["session"]):
+                raise RuntimeError("Restart did not restore the conversation on a fresh host")
+            invoke(scope, "status")
+        finally:
+            if invoke(scope, "shutdown").get("shutdown") is not True:
+                raise RuntimeError("Host did not acknowledge shutdown")
+            wait_for_host_exit(work / "profile" / "agent.json")
+        return ready
+
+    first = cycle()
+    cycle(first)
 
 
 def package(binary, host, platform, output, *, bundle_dir=None):
