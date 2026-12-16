@@ -5,7 +5,7 @@ import * as api from "./api";
 
 export function createMixerActions(
   project: Project,
-  applyWithUndo: (snapshot: ProjectSnapshot) => void,
+  applyWithUndo: (snapshot: ProjectSnapshot) => boolean,
   setError: (message: string) => void,
   requestOwner: () => ParameterRequestOwner,
 ) {
@@ -302,8 +302,7 @@ export function createMixerActions(
     try {
       const snapshot = await api.setEffectSidechain(target, effectIndex, source, expectedRevision, inputPort, expectedPorts);
       if (!owns()) return null;
-      applyWithUndo(snapshot);
-      return snapshot;
+      return applyWithUndo(snapshot) ? snapshot : null;
     } catch (e) {
       if (owns()) setError(String(e));
       return null;

@@ -66,6 +66,15 @@ export function Mixer() {
     focusNode(edgeSourceNode(edge));
   };
 
+  async function removeSelectedEdge(edge: RoutingEdge) {
+    const owner = selection();
+    if (!owner || !selectedEdge()) return;
+    const removed = await removeConnection(edge);
+    if (removed && selection() === owner && owner.generation === store.documentIdentity().generation) {
+      closeEdge(edge);
+    }
+  }
+
   // Escape leaves connection editing; Delete removes the selected connection.
   // Both work wherever focus is inside the mixer, but never while typing into
   // a field (except Escape, which is the way out of a field).
@@ -86,10 +95,7 @@ export function Mixer() {
       if (typing) return;
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
-        const owner = selection();
-        void removeConnection(edge).then((removed) => {
-          if (removed && selection() === owner) closeEdge(edge);
-        });
+        void removeSelectedEdge(edge);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -159,10 +165,7 @@ export function Mixer() {
                 if (owner?.edge === previous && owner.generation === store.documentIdentity().generation
                   && revision === store.documentRevision()) setSelection({ ...owner, revision });
               }}
-              onClose={(nodeId) => {
-                setSelection(null);
-                focusNode(nodeId);
-              }}
+              onRemove={removeSelectedEdge}
             />
           )}
         </Show>

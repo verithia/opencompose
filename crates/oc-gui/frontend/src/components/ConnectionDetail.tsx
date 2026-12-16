@@ -10,7 +10,7 @@ import { For, Show, createMemo, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import type { Send } from "../types/project";
-import { edgeSourceNode, type RoutingEdge } from "./BusGraph";
+import type { RoutingEdge } from "./BusGraph";
 import { SidechainInput, sidechainOwner, sidechainSource } from "./SidechainInput";
 import {
   amountToDb,
@@ -94,8 +94,8 @@ export function ConnectionDetail(props: {
   onSelectEdge: (edge: RoutingEdge) => void;
   /** An edit initiated here can carry this selection to the published revision. */
   onSidechainEdit?: (edge: RoutingEdge, revision: number) => void;
-  /** Called after a delete with the node that should get keyboard focus. */
-  onClose: (focusNodeId: string) => void;
+  /** Remove the active edge while retaining the parent’s selection owner. */
+  onRemove: (edge: RoutingEdge) => void;
 }) {
   let card: HTMLDivElement | undefined;
 
@@ -200,10 +200,9 @@ export function ConnectionDetail(props: {
     );
   }
 
-  async function remove() {
+  function remove() {
     const edge = current();
-    if (!edge) return;
-    if (await removeConnection(edge)) props.onClose(edgeSourceNode(edge));
+    if (edge) props.onRemove(edge);
   }
 
   /** A send is always removable. A bus route is removable unless removing it
