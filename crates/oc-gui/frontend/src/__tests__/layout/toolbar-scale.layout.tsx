@@ -271,6 +271,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
     for (const scale of [0.7, 1, 1.5]) {
       it(`${platform} at ${scale}x shares one divider with the authored clip ruler`, async () => {
         const page = await browser.newPage();
+        const documentState = vi.spyOn(store, "authored");
         const rows = vi.spyOn(store, "authoredRows").mockReturnValue([{
           id: 1, name: "Row", muted: false, placements: [{
             id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",
@@ -280,12 +281,18 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
         try {
           for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
+            documentState.mockReturnValue({
+              project: { tracks: [], buses: [] },
+              playback_gap: width === 640 ? { code: "missing", message: "Playback unavailable" } : null,
+            });
             await page.setContent(fixtureHtml(scale, platform, "clip"));
             const geometry = await page.evaluate(theme => {
               document.documentElement.dataset.theme = theme;
               const brand = document.querySelector(".brand-block")!;
               const axis = document.querySelector(".clip-axis")!;
               return {
+                warningTop: document.querySelector(".clip-warning")?.getBoundingClientRect().top,
+                scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
                 rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
                   document.querySelector(selector)!.getBoundingClientRect().height),
                 noteHeight: document.querySelector(".clip-picture svg")!.getBoundingClientRect().height,
@@ -294,6 +301,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 ruler: getComputedStyle(axis).borderBottom,
               };
             }, width === 640 ? "signal" : "ivory");
+            if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
+            else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(geometry.corner).toMatch(/^1px solid/);
@@ -302,6 +311,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
           }
         } finally {
           rows.mockRestore();
+          documentState.mockRestore();
           await page.close();
         }
       });

@@ -452,12 +452,6 @@ export function ClipTimeline() {
   });
   return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <Show when={store.authored()?.playback_gap}>{gap =>
-      <div class="clip-warning" role="status">
-        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
-        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
-      </div>
-    }</Show>
     <div class="clip-scroll" ref={viewport} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -601,6 +595,13 @@ export function ClipTimeline() {
         </Show>
       </div>
     </div>
+    {/* Keep the ruler adjacent to the toolbar even when playback is unavailable. */}
+    <Show when={store.authored()?.playback_gap}>{gap =>
+      <div class="clip-warning" role="status">
+        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
+        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      </div>
+    }</Show>
     <div class="clip-footer">
       <div class="timeline-zoom-center">
         <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>
