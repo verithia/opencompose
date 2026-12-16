@@ -2297,6 +2297,9 @@ fn editor_base(
     inner: &crate::state::AppStateInner,
     expected: Option<super::shared::DocumentBase>,
 ) -> Result<super::shared::DocumentBase, String> {
+    if expected.is_none() {
+        inner.require_score()?;
+    }
     if expected.is_some_and(|base| !base.matches(inner)) {
         return Err("The document changed before this plug-in editor request.".into());
     }

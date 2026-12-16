@@ -124,6 +124,7 @@ pub(crate) async fn open_insert_automation_controls(
             let mut inner = state.lock_inner();
             let (owner, effect) = match (owner, index, revision, authored) {
                 (Some(channel), Some(index), Some(revision), None) => {
+                    inner.require_score()?;
                     crate::commands::arrangement::guard_gui_clip_edit(&inner, Some(revision))?;
                     let effect =
                         super::find_channel_effect(&inner.project, &channel, index)?.clone();
@@ -449,6 +450,7 @@ pub async fn create_insert_automation_clip(
             index,
         } => {
             let mut inner = state.lock_inner();
+            inner.require_score()?;
             base.check(&inner).map_err(|issue| issue.message)?;
             if inner.insert_editor_serial != Some(session) {
                 return Err("The plug-in editor was replaced.".into());

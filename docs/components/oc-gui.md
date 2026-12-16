@@ -104,6 +104,14 @@ in one undo operation. Bus, master and instrument inserts share a capture
 session. Revision, owner and editor-session checks reject stale touches.
 The UI labels dormant bindings without deleting their automation points.
 
+The desktop command filter admits detector inspection and the complete
+instrument and insert capture lifecycle for clip documents. Opening an
+instrument editor requires the current document base. Shared insert
+commands reject positional score requests in clip documents. In the mixer,
+a selected detector cable expires on an unrelated revision so that moving
+an insert cannot redirect Delete. Editing its own input keeps the selection
+only for the revision that acknowledged the edit.
+
 ## Conversation selection
 
 The session store remembers a successful New conversation for its workspace
