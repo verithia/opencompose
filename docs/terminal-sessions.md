@@ -4,12 +4,32 @@ Use `ocp session` to give a script or external model one workspace, project
 and conversation. You control the reasoning loop. Tool calls need no model,
 provider key, microphone or playback device.
 
-Use matching builds of `ocp` and the native host. In a checkout, build them
-with `cargo build -p oc-cli -p oc-gui` and put the build directory on
-`PATH`. By default `ocp` looks for `oc-gui` beside it. With a packaged app,
-give `start` the path of its trusted executable with `--host-bin PATH`.
+## Get a matching CLI
+
+Download `OpenCompose-CLI-<version>-<platform>.zip` from the same release as
+your installed desktop app. Choose `macOS-universal`, `Linux-x86_64` or
+`Windows-x86_64`. Verify the ZIP against the release's `SHA256SUMS.txt`.
+Extract it and run `ocp` (or `ocp.exe` on Windows) from that folder or by its
+full path. The ZIP contains the CLI, `LICENSE` and
+`THIRD_PARTY_LICENSES.txt` at its root. Install the desktop app separately.
+To run `ocp` by name from any directory, add the extracted folder to `PATH`
+yourself.
+
+For a standalone session, add `--host-bin PATH` to `ocp session start` and
+give it the path to the native desktop executable.
+
+- **macOS.** Use the executable inside `OpenCompose.app/Contents/MacOS/`.
+  Look up its filename in the `CFBundleExecutable` entry of
+  `OpenCompose.app/Contents/Info.plist`.
+- **Linux.** Use the executable installed by the `.deb` package. The AppImage
+  launcher may run the host as a different process, which prevents the CLI
+  from confirming that it started the host.
+- **Windows.** Use the installed desktop app's native `.exe`.
+
 The host uses the desktop runtime without creating a webview. On Linux it
-still needs a graphical session.
+still needs a graphical session. To follow the examples from a checkout,
+build both binaries with `cargo build -p oc-cli -p oc-gui` and put the build
+directory on `PATH`. By default `ocp` looks for `oc-gui` beside itself.
 
 ## Start and inspect a clip project
 

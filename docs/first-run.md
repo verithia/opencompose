@@ -14,6 +14,13 @@ opening automatically. Return to your last page from
 **Preferences → Help & About → Getting started**. The guide saves your place
 on this device, separately from the first-run marker.
 
+## Optional command-line tools
+
+For terminal use, download `OpenCompose-CLI-<version>-<platform>.zip` for
+your desktop app's version and platform from the same release. The
+[terminal session guide](terminal-sessions.md#get-a-matching-cli) explains
+how to use the extracted CLI with your installed desktop app.
+
 ## Play the same clip twice
 
 Choose **Copy example** on **Put a clip on a track** or copy the text below.
