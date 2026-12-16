@@ -98,15 +98,19 @@ mod macos {
     pub(super) fn extract(request: DmgRequest<'_>) -> Result<DmgExtraction, String> {
         let workspace = crate::temporary::directory_in(&std::env::temp_dir(), "ocp-dmg-")
             .map_err(|error| format!("Failed to create a disk image workspace: {error}"))?;
-        let image = workspace.path().join("image.dmg");
-        write_image(&image, request.image)?;
-        let mount_root = workspace.path().join("mount");
-        fs::create_dir(&mount_root)
-            .map_err(|error| format!("Failed to create a disk image mount root: {error}"))?;
         // Declared after the workspace so it drops first: the volume is
         // detached before its mount root is removed.
-        let attached = Attached::attach(&image, &mount_root)?;
+        let attached = stage_and_attach(workspace.path(), request.image)?;
         install_from_volumes(&attached.mounts, request)
+    }
+
+    pub(super) fn stage_and_attach(workspace: &Path, bytes: &[u8]) -> Result<Attached, String> {
+        let image = workspace.join("image.dmg");
+        write_image(&image, bytes)?;
+        let mount_root = workspace.join("mount");
+        fs::create_dir(&mount_root)
+            .map_err(|error| format!("Failed to create a disk image mount root: {error}"))?;
+        Attached::attach(&image, &mount_root)
     }
 
     fn write_image(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -129,7 +133,7 @@ mod macos {
     }
 
     impl Attached {
-        pub(super) fn attach(image: &Path, root: &Path) -> Result<Self, String> {
+        fn attach(image: &Path, root: &Path) -> Result<Self, String> {
             let root = fs::canonicalize(root)
                 .map_err(|error| format!("Failed to resolve the mount root: {error}"))?;
             // The guard exists before hdiutil runs, so a timeout or a reply
@@ -687,7 +691,7 @@ mod tests {
     use std::process::Command;
     use std::sync::{Mutex, MutexGuard, TryLockError};
 
-    use super::macos::{Attached, discover, link_stays_inside, parse_attach_plist};
+    use super::macos::{discover, link_stays_inside, parse_attach_plist};
     use super::*;
 
     fn scratch(tag: &str) -> tempfile::TempDir {
@@ -900,12 +904,10 @@ mod tests {
         let work = ImageFixture::new("detach");
         let source = work.path().join("source");
         fake_bundle(&source, "Foo.vst3");
-        let image_path = work.path().join("detach.dmg");
-        build_image(&source, &image_path);
-        let root = work.path().join("mount");
-        fs::create_dir(&root).unwrap();
-
-        let attached = Attached::attach(&image_path, &root).unwrap();
+        // Match the installer. Attaching the file just produced by hdiutil
+        // create can fail as busy before we even exercise the failed install.
+        let bytes = build_image(&source, &work.path().join("detach.dmg"));
+        let attached = super::macos::stage_and_attach(work.path(), &bytes).unwrap();
         let mount: PathBuf = attached.mounts[0].clone();
         assert!(mount.join("Foo.vst3").is_dir());
         assert!(image_is_attached(&mount.display().to_string()));
