@@ -157,6 +157,17 @@ blend where parts play the same pitch together. Drum hits have separate rows.
 Dense previews sample notes from each part. Double-click the block and select
 an instrument in the clip editor to see all its notes.
 
+To change a sound, select the instrument and choose **Change preset** in
+the instrument header. Pick a compatible preset from this project. For a
+shared clip, choose **This occurrence** first to change only the selected
+block. The notes and routes stay in place. The replacement supplies its own
+sound and effects. Undo reverses the change in one step.
+
+Finish any pending note or route edit first. The picker supports main
+outputs and kits with matching pad names and notes. If automation, a
+control link or an incoming sidechain depends on the old sound, check its
+target in the source before changing the preset.
+
 Right-click a block or press **Shift+F10** on a focused block or track header.
 When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.
 

@@ -56,6 +56,12 @@ const authoredRows = createMemo(() => {
   const doc = authored();
   return doc ? clipRows(doc.project, projectClock(project.properties)) : [];
 });
+function findPlacement(id: number) {
+  for (const row of authoredRows()) {
+    const placement = row.placements.find(use => use.id === id);
+    if (placement) return placement;
+  }
+}
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -470,9 +476,11 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     }
     // A surviving placement ID identifies the same use after a source rewrite.
     const placement = selectedPlacementId();
+    const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
+    setAuthored(snap.authored);
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-    if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+    if (replacing || !hadPlacements) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
@@ -481,8 +489,9 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     } else if (!origin && snap.authored && snap.dsl_source !== dslSource()) {
       const pick = selectedClipPart();
       if (pick) {
-        const rows = clipRows(snap.authored.project, projectClock(snap.project.properties));
-        const use = rows.flatMap(row => row.placements).find(use => use.id === pick.placement);
+        // Resolve against the same memo as the timeline. A snapshot can reorder
+        // rows without changing the identity of the selected occurrence.
+        const use = findPlacement(pick.placement);
         const score = use?.kind === "notes" && use.clipId === pick.clip ? use.data as Score : undefined;
         const part = score?.instruments.find(part => part.id === pick.part);
         if (!score || !part || (pick.output !== undefined &&
@@ -494,7 +503,6 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       }
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
-    setAuthored(snap.authored);
   });
   setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);

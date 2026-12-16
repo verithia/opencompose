@@ -1,15 +1,16 @@
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
 import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { presetOccurrence } from "../stores/clipInstruments";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { editClipNote, type ClipNoteChange, type ClipNoteUpdate, type ClipScope } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
 import { timedSounds, type Part, type Preset, type Step } from "../utils/clipMusic";
-import { midiNoteName } from "../utils/keyswitches";
+import { midiNoteName, pitchLabel } from "../utils/keyswitches";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import type { ProjectClock } from "../utils/projectClock";
 import { ClipNoteFields, type NoteFields } from "./ClipNoteFields";
@@ -36,6 +37,7 @@ interface Props {
 
 function performance(props: Props) {
   const notes: Note[] = [];
+  const flats = new Map<number, string | null>();
   const kit = props.preset?.source.Kit;
   const pads = new Set(kit?.pads.map(pad => pad.name));
   const keys = new Map(kit?.pads.filter(pad => pad.note).map(pad => [pitchToMidi(pad.note), pad.name]));
@@ -57,13 +59,19 @@ function performance(props: Props) {
       const midi = pitchToMidi(pitch);
       const pad = keys.get(midi);
       if (!pad) { low = Math.min(low, midi); high = Math.max(high, midi); }
-      notes.push({ ...data, member, label: pad ?? pitchToString(pitch), lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
+      const spelling = pitchToString(pitch);
+      if (!pad) {
+        const flat = flats.get(midi);
+        // An enharmonic lane uses the default MIDI name when its spelling varies.
+        flats.set(midi, pitch.accidental === "Flat" && (flat === undefined || flat === spelling) ? spelling : null);
+      }
+      notes.push({ ...data, member, label: pad ?? spelling, spelling, lane: pad ?? midi, pitch: midi, count: sound.pitches.length });
     });
   }
   notes.sort((a, b) => a.start - b.start);
   const lanes: Lane[] = [...pads];
   for (let pitch = high; pitch >= low; pitch--) if (!keys.has(pitch)) lanes.push(pitch);
-  return { notes, lanes, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
+  return { notes, lanes, flats, pads: [...pads], end: Math.max(1, end), indices: new Map(lanes.map((lane, i) => [lane, i])) };
 }
 
 function description(note: Note) {
@@ -81,18 +89,20 @@ export function ClipRoll(props: Props) {
   type NotePick = Pick<Note, "event" | "member">;
   const [pick, setPick] = createSignal<NotePick & { generation: number }>();
   const select = ({ event, member }: NotePick) => setPick({ event, member, generation: store.documentIdentity().generation });
-  // Routing can isolate the whole clip while a different instrument or
-  // member is selected. Resolve the latest pick at publication, using the
-  // complete authored event order (including controllers and rests).
+  // An isolated preset edit or routing change copies all events, including
+  // rests and controllers. Remap only a proven copy of the selected part.
   createEffect(on(() => ({ part: props.part, placement: props.placement, source: store.authored() }),
     ({ part, placement, source }, previous) => {
       const current = pick();
       if (!current || current.generation !== store.documentIdentity().generation || !previous ||
-        previous.source === source || previous.placement !== placement || store.outputOccurrence(source) !== placement) return;
+        previous.source === source || previous.placement !== placement) return;
       const old = previous.part;
-      if (old.id === part.id || old.name !== part.name ||
-        old.preset !== part.preset ||
-        old.events.length !== part.events.length) return;
+      if (old.id === part.id || old.name !== part.name || old.events.length !== part.events.length) return;
+      const swap = presetOccurrence(source);
+      const replaced = swap && swap.placement_id === placement && swap.instrument_id === old.id &&
+        props.preset?.id === swap.preset_id;
+      const routed = store.outputOccurrence(source) === placement && old.preset === part.preset;
+      if (!replaced && !routed) return;
       const event = part.events[old.events.findIndex(e => e.id === current.event)];
       if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))
         select({ event: event.id, member: current.member });
@@ -105,8 +115,10 @@ export function ClipRoll(props: Props) {
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
   const [insertion, insert] = createSignal<NoteFields>();
   const [ghost, preview] = createSignal<Ghost>();
+  const currentLane = createSelector(() => ghost()?.lane ?? insertion()?.pad ?? insertion()?.pitch ?? selected()?.lane);
   const [reset, setReset] = createSignal(0);
-  useDocumentDraft(ghost, "note");
+  const [dragging, setDragging] = createSignal(false);
+  useDocumentDraft(() => dragging() || ghost() || undefined, "note");
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
   const blocked = () => terminalEditing() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
@@ -302,10 +314,12 @@ export function ClipRoll(props: Props) {
     };
     cancel?.();
     const releaseDrag = holdDocumentWrite(() => before.generation === store.documentIdentity().generation);
+    setDragging(true);
     cancel = beginPointerDrag({ element: e.currentTarget, pointerId: e.pointerId, cursor: resize ? "ew-resize" : "move",
       onMove: (x, y) => preview(proposal(x, y)),
       onEnd(committed, release) {
         cancel = undefined;
+        setDragging(false);
         preview(undefined);
         try {
           const final = committed && release && proposal(release.clientX, release.clientY);
@@ -347,11 +361,17 @@ export function ClipRoll(props: Props) {
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-lanes" ref={lanes}>
           <For each={roll().lanes}>{lane => {
-            const name = typeof lane === "number" ? midiNoteName(lane) : lane;
-            return <div classList={{ accidental: typeof lane === "number" && name.includes("#") }} title={name}>{name}</div>;
+            if (typeof lane === "string") return <div title={lane} classList={{ "ce-current": currentLane(lane) }}>{lane}</div>;
+            const midi = midiNoteName(lane);
+            const flat = () => roll().flats.get(lane);
+            const name = () => pitchLabel(flat() ?? midi);
+            const hint = () => flat() ? name() + " / " + pitchLabel(midi) : name();
+            return <div class="ce-pitch" classList={{ accidental: midi.includes("#"),
+              "ce-octave": lane % 12 === 0, "ce-current": currentLane(lane),
+            }} title={hint()}>{name()}</div>;
           }}</For>
         </div>
-        <div class="ce-grid" ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}
+        <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} style={{ "--ce-quarter": 100 / roll().end + "%" }}
           onDblClick={e => {
             if (e.target !== grid) return;
             const hit = cell(e.clientX, e.clientY);
@@ -361,7 +381,10 @@ export function ClipRoll(props: Props) {
             <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
               aria-pressed={note === selected()} tabIndex={note === selected() ? 0 : -1}
               onClick={() => { select(note); insert(undefined); }} onKeyDown={event => navigate(event, i())}
-              onPointerDown={e => gesture(e, note)} style={geometry(note)}>{note.label}<span class="ce-resize" /></button>
+              onPointerDown={e => gesture(e, note)} style={geometry(note)}>
+              <span class="ce-key-name">{typeof note.lane === "number" ? pitchLabel(note.label) : note.label}</span>
+              <span class="ce-resize" />
+            </button>
           }</For>
           <Show when={ghost()}>{preview => <div class="ce-ghost" style={geometry(preview())} />}</Show>
         </div>

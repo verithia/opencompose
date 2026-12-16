@@ -335,6 +335,76 @@ it("keeps the shared placement picker on the selected occurrence after a snapsho
   expect(placement()).toHaveDisplayValue(/Repeat/);
 });
 
+it("holds the output column when WebKit focuses the editor before a button click", () => {
+  const { container } = render(() => <ClipEditor />);
+  const editor = container.querySelector<HTMLElement>(".clip-editor")!;
+  const columns = container.querySelectorAll(".ce-switch button");
+  fireEvent.click(columns[2]);
+  expect(editor.dataset.column).toBe("outputs");
+  editor.focus();
+  expect(editor.dataset.column).toBe("outputs");
+  editor.dispatchEvent(new CustomEvent("oc:show-clip-roll"));
+  expect(editor.dataset.column).toBe("roll");
+});
+
+it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
+  "keeps the folder of %s in the instrument tooltip only", async path => {
+    const snap = fixture();
+    snap.authored.project.presets[0].source.Device!.plugin = path;
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "get_project") return snap;
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error("Unexpected command " + cmd);
+    });
+    await store.initProject();
+    render(() => <><ClipEditor /><TooltipLayer /></>);
+    const part = button(/^Upper/);
+    expect(part).toHaveTextContent("Bright Keys.clap");
+    expect(part).not.toHaveTextContent("Instruments");
+    fireEvent.focusIn(part);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(path);
+  },
+);
+
+it("keeps a named output on the second use across an attached edit, undo and redo", async () => {
+  render(() => <ClipEditor />);
+  store.setSelectedPlacementId(4);
+  fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Hats/));
+  const check = () => {
+    expect(screen.getByLabelText("Placement")).toHaveValue("4");
+    expect(button(/^Hats/)).toHaveAttribute("aria-pressed", "true");
+    expect(store.selectedClipPart()).toMatchObject({ placement: 4, part: 11, output: "port:Hats" });
+  };
+  function moved(revision: number) {
+    const snap = fixture(revision);
+    snap.authored.project.tracks[0].placements.reverse();
+    snap.authored.project.clips[0].content.Instrument.instruments.reverse();
+    snap.authored.project.clips[0].content.Instrument.outputs.reverse();
+    return { ...snap, dsl_source: "reordered" };
+  }
+  expect(store.applyExternalSnapshot(moved(2))).toBe(true);
+  check();
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "history_undo") return { status: "applied", snapshot: fixture(3) };
+    if (cmd === "history_redo") return { status: "applied", snapshot: moved(4) };
+    return fallback!(cmd, args);
+  });
+  await store.undo();
+  expect(store.documentRevision()).toBe(3);
+  check();
+  await store.redo();
+  expect(store.documentRevision()).toBe(4);
+  expect(store.applyExternalSnapshot({ ...fixture(5), document_start: 1 })).toBe(false);
+  check();
+  const removed = fixture(5);
+  removed.authored.project.tracks[0].placements.pop();
+  expect(store.applyExternalSnapshot(removed)).toBe(true);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.selectedClipPart()).toBeUndefined();
+});
+
 it("keeps routing accessible and preserves only surviving picks after a source edit", () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.outputs.splice(0, 1);
@@ -1279,6 +1349,35 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
   }
 });
 
+it("protects edited note fields through Apply and a held drag through Escape from both instrument actions", async () => {
+  render(() => <ClipEditor />);
+  const actions = () => [button(/^Add instrument$/), button(/^Change preset ·/)];
+  function blocked() {
+    for (const action of actions()) {
+      expect(action).toBeDisabled();
+      fireEvent.click(action);
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+  enter("Gate", "1/3q");
+  blocked();
+  expect(screen.getByLabelText("Gate")).toHaveValue("1/3q");
+  const complete = delayNoteEdit();
+  fireEvent.click(button(/^Apply$/));
+  expect(edits()[0].request.change.duration).toBe("1/3q");
+  blocked();
+  await complete(fixture(2));
+  for (const action of actions()) expect(action).toBeEnabled();
+  const { key } = drumsBoard();
+  fireEvent.pointerDown(key, { button: 0, pointerId: 7, clientX: 10, clientY: 10 });
+  blocked();
+  fireEvent.pointerMove(window, { pointerId: 7, clientX: 110, clientY: 30 });
+  blocked();
+  fireEvent.keyDown(window, { key: "Escape" });
+  for (const action of actions()) expect(action).toBeEnabled();
+  expect(edits()).toHaveLength(1);
+});
+
 function isolatedOutput() {
   const doc = fixture(2);
   const content = fixture(2, true).authored.project.tracks[0].placements[0].content;
@@ -1452,3 +1551,94 @@ it.each([0.8, 1.25].flatMap(scale => [false, true].map(drums => ({ scale, drums 
     expect(edits()[0].request.change).toMatchObject({ action: "update", start: "1/4q" });
   },
 );
+
+it("renders A5 at MIDI 81 and keeps authored pitch spellings in the roll and editor", () => {
+  const snapshot = fixture(2);
+  const score = snapshot.authored.project.clips[0].content.Instrument;
+  const kind = score.instruments[0].events[0].kind;
+  if (!("Notes" in kind && kind.Notes)) throw new Error("Expected chord fixture");
+  kind.Notes.pitches = [{ ...pitch("A"), octave: 5 }, { ...pitch("G"), accidental: "Flat" }];
+  store.applyExternalSnapshot(snapshot, true);
+  const { container } = render(() => <ClipEditor />);
+
+  const pitchInput = () => screen.getByRole("spinbutton", { name: "MIDI pitch" });
+  const readout = () => pitchInput().closest("label");
+  fireEvent.click(button(/^A5 ·/));
+  expect(pitchInput()).toHaveValue(81);
+  expect(readout()).toHaveTextContent("A5");
+  expect(container.querySelector(".ce-lanes > .ce-current")).toHaveTextContent("A5");
+  expect(container.querySelector(".ce-lanes > .ce-octave[title=C5]")).toBeVisible();
+  expect(screen.getByTitle("G♭4 / F♯4")).toHaveTextContent(/^G♭4$/);
+
+  const flat = button(/^Gb4 ·/);
+  expect(flat).toHaveTextContent("G♭4");
+  fireEvent.click(flat);
+  expect(pitchInput()).toHaveValue(66);
+  expect(readout()).toHaveTextContent("G♭4");
+  enter("MIDI pitch", "70");
+  expect(readout()).toHaveTextContent("B♭4");
+  enter("MIDI pitch", "81");
+  expect(readout()).toHaveTextContent("A5");
+  enter("MIDI pitch", "128");
+  expect(readout()).toHaveTextContent(/^MIDI pitch$/);
+  enter("MIDI pitch", "66");
+  expect(readout()).toHaveTextContent("G♭4");
+});
+
+it("uses the MIDI lane name when written pitch spellings differ and leaves pad names intact", () => {
+  const snapshot = fixture(2);
+  const score = snapshot.authored.project.clips[0].content.Instrument;
+  const chord = score.instruments[0].events[0].kind;
+  const hit = score.instruments[1].events[0].kind;
+  if (!("Notes" in chord && chord.Notes && "Hits" in hit)) throw new Error("Expected notes and hits");
+  chord.Notes.pitches = [
+    { ...pitch("F"), accidental: "Sharp" },
+    { ...pitch("G"), accidental: "Flat" },
+  ];
+  hit.Hits.pads = ["b# Pad"];
+  store.applyExternalSnapshot(snapshot, true);
+  render(() => <ClipEditor />);
+
+  expect(screen.getByTitle("F♯4")).toHaveTextContent(/^F♯4$/);
+  expect(screen.queryByTitle("G♭4 / F♯4")).toBeNull();
+  expect(button(/^F#4 ·/)).toHaveTextContent("F♯4");
+  expect(button(/^Gb4 ·/)).toHaveTextContent("G♭4");
+  fireEvent.click(button(/^Groove/));
+  expect(button(/^b# Pad ·/)).toHaveTextContent("b# Pad");
+});
+
+it("keeps a localized instrument count beside both preset actions", () => {
+  i18n.setLocale("zh-Hans");
+  render(() => <ClipEditor />);
+  const count = i18n.t("clipEditor.instrumentCount", { n: 2 });
+  expect(count).toBe("乐器 · 2");
+  const parts = within(screen.getByRole("region", { name: count }));
+  expect(parts.getByTitle(count)).toHaveTextContent("乐器2");
+  expect(parts.getByRole("button", { name: i18n.t("clipEditor.addInstrument") })).toBeEnabled();
+  expect(parts.getByRole("button", { name: i18n.t("clipEditor.changePreset") + " · Upper" })).toBeEnabled();
+});
+
+it("exposes untruncated clip, instrument and output details on focus and hover", () => {
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
+  const clip = button(/^Theme$/);
+  fireEvent.focusIn(clip);
+  expect(clip).toHaveAccessibleDescription(/Theme · Phrases · Repeat · 2:1:0/);
+  fireEvent.focusOut(clip);
+  const part = button(/^Upper/);
+  fireEvent.focusIn(part);
+  expect(part).toHaveAccessibleDescription(/Keys · CLAP · Bright Keys/);
+  fireEvent.focusOut(part);
+  fireEvent.click(button(/^Groove/));
+  const port = button(/^Hats/);
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(port);
+    vi.advanceTimersByTime(450);
+    expect(port).toHaveAccessibleDescription("Hats");
+    fireEvent.mouseLeave(port);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
