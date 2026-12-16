@@ -208,7 +208,7 @@ pub(crate) fn compare_reserved(
             project
                 .presets
                 .push(factory_preset(&name, &candidate.params, &candidate.effects));
-            crate::audio::prepare_preset_audition(&project, &name, context.root.as_deref())
+            crate::audio::prepare_preset_audition(&project, &name, context.media.root())
         };
         let a_project = prepare(&a)?;
         if !current() {

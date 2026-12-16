@@ -813,7 +813,7 @@ fn collection_roots(
         Err(error) => return Err(error.to_string()),
     };
     let observed_source = old.zip(origin);
-    if observed_source.is_some_and(|(path, origin)| !origin.names_resource_directory(path)) {
+    if observed_source.is_some_and(|(path, origin)| !origin.recover_resource_directory(path)) {
         if collection.in_place {
             return Err(
                 "The original project folder changed. Choose another folder for Save As.".into(),

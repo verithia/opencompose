@@ -38,19 +38,67 @@ impl DocumentBase {
     }
 }
 
+/// A worker must resolve media against the folder opened with the document.
+/// Capture cheaply under the app lock and check on the worker before reading.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectMedia {
+    pub(crate) path: Option<PathBuf>,
+    origin: Option<crate::project_ownership::ProjectOrigin>,
+}
+
+impl ProjectMedia {
+    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
+        Self {
+            path: inner.file_path.clone(),
+            origin: inner.project_origin.clone(),
+        }
+    }
+
+    /// No directory authority is passed to probes on a changed or inaccessible root.
+    pub(crate) fn root(&self) -> Option<&Path> {
+        let path = self.path.as_deref()?;
+        if self
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !origin.recover_resource_directory(path))
+        {
+            return None;
+        }
+        path.parent().map(nonempty_root)
+    }
+
+    /// Only the selected score can require a missing directory. Inspect its
+    /// declarations on the refusal path so ordinary playback stays constant-cost.
+    pub(crate) fn for_score(&self, project: &Project) -> Result<Option<&Path>, String> {
+        let root = self.root();
+        if root.is_none()
+            && self.origin.is_some()
+            && oc_dsl::media::declarations(project)
+                .iter()
+                .any(|media| Path::new(&media.path).is_relative())
+        {
+            return Err("The original project folder changed or is inaccessible. Restore it or grant access before playing or rendering relative media.".into());
+        }
+        Ok(root)
+    }
+}
+
+fn nonempty_root(root: &Path) -> &Path {
+    if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    }
+}
+
 /// Directory the project's relative media paths resolve against.
 pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
     inner
         .file_path
         .as_deref()
         .and_then(Path::parent)
-        .map(|root| {
-            if root.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                root.to_path_buf()
-            }
-        })
+        .map(nonempty_root)
+        .map(Path::to_path_buf)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

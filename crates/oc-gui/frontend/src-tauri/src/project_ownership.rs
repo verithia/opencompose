@@ -6,6 +6,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use oc_audio::bounded_file::{BoundedRegularFile, ReadError, open_regular_no_follow};
 use sha2::{Digest, Sha256};
@@ -57,7 +58,9 @@ pub(crate) fn still_names_directory(root: &Path, original: &File) -> bool {
 /// The resource directory and storage key observed when the document adopts its path.
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectOrigin {
-    directory: Option<std::sync::Arc<File>>,
+    directory: Arc<OnceLock<File>>,
+    directory_identity: Option<FileIdentity>,
+    file_only: Option<Arc<FileEvidence>>,
     pub(crate) storage_key: String,
 }
 
@@ -67,8 +70,28 @@ impl ProjectOrigin {
     }
 
     pub(crate) fn from_canonical(path: &Path) -> Self {
+        let root = parent_directory(path);
+        let directory = open_directory_handle(root);
+        let directory_identity = directory
+            .as_ref()
+            .and_then(|file| identity_of(file).ok().flatten());
+        #[cfg(unix)]
+        let directory_identity = directory_identity.or_else(|| {
+            use std::os::unix::fs::MetadataExt;
+            // A file-only grant can leave directory metadata visible
+            // even when opening a directory handle is denied.
+            std::fs::symlink_metadata(root)
+                .ok()
+                .filter(|metadata| metadata.is_dir() && metadata.ino() != 0)
+                .map(|metadata| FileIdentity::Unix {
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                })
+        });
         Self {
-            directory: open_directory_handle(parent_directory(path)).map(std::sync::Arc::new),
+            directory_identity,
+            directory: Arc::new(directory.map_or_else(OnceLock::new, OnceLock::from)),
+            file_only: None,
             storage_key: crate::project_data::canonical_key(path),
         }
     }
@@ -76,9 +99,40 @@ impl ProjectOrigin {
     pub(crate) fn names_resource_directory(&self, path: &Path) -> bool {
         parent_directory(path).canonicalize().is_ok_and(|root| {
             self.directory
-                .as_ref()
+                .get()
                 .is_some_and(|original| still_names_directory(&root, original))
         })
+    }
+
+    /// Pin the parent granted after opening a file-only project. Each clone
+    /// shares the pin, so subsequent calls enforce the same directory.
+    pub(crate) fn recover_resource_directory(&self, path: &Path) -> bool {
+        if self.directory.get().is_some() {
+            return self.names_resource_directory(path);
+        }
+        // An unchanged file may be a hard link in a replacement folder.
+        let (Some(original), Some(identity)) = (&self.file_only, self.directory_identity) else {
+            return false;
+        };
+        let Ok(root) = parent_directory(path).canonicalize() else {
+            return false;
+        };
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        let Some(directory) = open_directory_handle(&root) else {
+            return false;
+        };
+        if identity_of(&directory).ok().flatten() != Some(identity)
+            || crate::project_data::canonical_key(&root.join(name)) != self.storage_key
+            || original.verify(path).is_err()
+            || !still_names_directory(&root, &directory)
+        {
+            return false;
+        }
+        // A concurrent caller may have pinned the directory first.
+        let _ = self.directory.set(directory);
+        self.names_resource_directory(path)
     }
 }
 
@@ -158,7 +212,7 @@ pub(crate) struct ProjectLease {
     path: PathBuf,
     lock: Option<ProcessLock>,
     pub(crate) origin: ProjectOrigin,
-    observed: Option<FileEvidence>,
+    observed: Option<Arc<FileEvidence>>,
     created: Option<FileFingerprint>,
 }
 
@@ -179,7 +233,7 @@ impl ProjectLease {
 
     pub(crate) fn read(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
         let (bytes, observed) = FileEvidence::open(&self.path, limit)?;
-        self.observed = Some(observed);
+        self.remember(observed);
         Ok(bytes)
     }
 
@@ -188,7 +242,8 @@ impl ProjectLease {
             // A file picker can grant access to just the document. Keep
             // checking that handle even when its parent was never readable.
             // Collection and in-place publication still require the directory.
-            if self.origin.directory.is_some() && !self.origin.names_resource_directory(&self.path)
+            if self.origin.directory.get().is_some()
+                && !self.origin.names_resource_directory(&self.path)
             {
                 return Err(io::Error::other("the project folder changed while opening"));
             }
@@ -226,8 +281,16 @@ impl ProjectLease {
             file,
         };
         observed.verify(&self.path)?;
-        self.observed = Some(observed);
+        self.remember(observed);
         Ok(())
+    }
+
+    fn remember(&mut self, observed: FileEvidence) {
+        let observed = Arc::new(observed);
+        if self.origin.directory.get().is_none() {
+            self.origin.file_only = Some(Arc::clone(&observed));
+        }
+        self.observed = Some(observed);
     }
 
     #[cfg(test)]
@@ -391,18 +454,112 @@ impl FileEvidence {
 mod tests {
     use super::*;
 
+    fn file_only_lease(target: &Path) -> ProjectLease {
+        let mut lease = ProjectLease::acquire(target).unwrap();
+        let observed_parent = lease.origin.directory.get().unwrap();
+        assert_eq!(
+            lease.origin.directory_identity.unwrap(),
+            identity_of(observed_parent).unwrap().unwrap()
+        );
+        // Model a file-only grant with observable parent identity but no
+        // retained handle, independent of platform permission semantics.
+        lease.origin.directory = Arc::new(OnceLock::new());
+        lease.read(128).unwrap();
+        lease
+    }
+
     #[test]
     fn reading_one_file_does_not_require_a_grant_for_its_directory() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("only.ocp");
         std::fs::write(&target, b"original").unwrap();
-        let mut lease = ProjectLease::acquire(&target).unwrap();
-        lease.origin.directory = None;
-        lease.read(128).unwrap();
+        let mut lease = file_only_lease(&target);
+        lease.origin.directory_identity = None;
         lease.verify_observed().unwrap();
         assert!(!lease.origin.names_resource_directory(&target));
+        assert!(!lease.origin.recover_resource_directory(&target));
         std::fs::write(&target, b"changed").unwrap();
         assert!(lease.verify_observed().is_err());
+    }
+
+    #[test]
+    fn a_file_only_origin_pins_the_restored_parent_for_all_clones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("only.ocp");
+        std::fs::write(&target, b"original").unwrap();
+        let lease = file_only_lease(&target);
+        let origin = lease.origin.clone();
+        assert!(!origin.names_resource_directory(&target));
+        let state = crate::state::AppState::new();
+        let expected = {
+            let mut inner = state.lock_inner();
+            inner.file_path = Some(target.clone());
+            inner.project_file = lease.observed().cloned();
+            inner.project_origin = Some(origin.clone());
+            inner.dirty = true;
+            inner.dsl_source.clone()
+        };
+        assert_eq!(
+            crate::project_persist::flush_state(&state).unwrap(),
+            Some(expected.len())
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), expected);
+        assert_eq!(
+            std::fs::read(crate::project_persist::backup_path(&target)).unwrap(),
+            b"original"
+        );
+        assert!(lease.origin.names_resource_directory(&target));
+
+        let parked = dir.path().join("parked");
+        std::fs::rename(&root, &parked).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        assert!(!origin.recover_resource_directory(&target));
+        assert!(!lease.origin.names_resource_directory(&target));
+    }
+
+    #[test]
+    fn a_file_only_origin_refuses_changed_or_replaced_projects() {
+        for replace in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("only.ocp");
+            std::fs::write(&target, b"original").unwrap();
+            let lease = file_only_lease(&target);
+            if replace {
+                std::fs::rename(&target, dir.path().join("parked.ocp")).unwrap();
+                std::fs::write(&target, b"original").unwrap();
+            } else {
+                std::fs::write(&target, b"modified").unwrap();
+            }
+            assert!(!lease.origin.recover_resource_directory(&target));
+            assert!(!lease.origin.names_resource_directory(&target));
+        }
+    }
+
+    #[test]
+    fn a_file_only_origin_refuses_a_replaced_parent_with_a_preexisting_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let replacement = dir.path().join("replacement");
+        let parked = dir.path().join("parked");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        let target = root.join("only.ocp");
+        std::fs::write(&target, b"original").unwrap();
+        std::fs::hard_link(&target, replacement.join("only.ocp")).unwrap();
+        let lease = file_only_lease(&target);
+        let mut unknown_parent = lease.origin.clone();
+        unknown_parent.directory_identity = None;
+
+        std::fs::rename(&root, &parked).unwrap();
+        std::fs::rename(&replacement, &root).unwrap();
+        // Both path names still reach the file and stamp the lease saw.
+        lease.verify_observed().unwrap();
+        assert!(!lease.origin.recover_resource_directory(&target));
+        assert!(!unknown_parent.recover_resource_directory(&target));
+        assert!(!lease.origin.names_resource_directory(&target));
     }
 
     #[test]

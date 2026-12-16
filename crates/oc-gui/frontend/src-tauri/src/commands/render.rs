@@ -38,7 +38,7 @@ pub(crate) struct OfflineRenderSnapshot {
     pub(crate) sample_rate: u32,
     pub(crate) worker_options: oc_engine::render_parallel::RenderWorkerOptions,
     pub(crate) soundfont_path: PathBuf,
-    pub(crate) resource_root: Option<PathBuf>,
+    media: super::shared::ProjectMedia,
     pub(crate) plugin_instances: HashMap<String, ClapInstance>,
     pub(crate) pre_roll: f64,
     pub(crate) content_epoch: u64,
@@ -293,7 +293,7 @@ pub(crate) struct OfflinePluginSnapshot {
     pub(crate) instances: HashMap<String, ClapInstance>,
     revision: u64,
     content_epoch: u64,
-    file_path: Option<PathBuf>,
+    media: super::shared::ProjectMedia,
     // Last field. Callers returning worker snapshots MUST move this receipt
     // alongside instances; a partial move into a local is not a transfer.
     pub(crate) native_job: crate::native_jobs::NativeJobGuard,
@@ -302,7 +302,7 @@ impl OfflinePluginSnapshot {
     pub(crate) fn validate(&self, inner: &crate::state::AppStateInner) -> Result<(), String> {
         if inner.revision != self.revision
             || inner.content_epoch != self.content_epoch
-            || inner.file_path != self.file_path
+            || inner.file_path != self.media.path
             || inner.audio.sample_rate != self.device_rate
         {
             return Err(
@@ -371,7 +371,7 @@ fn fork_offline_plugin_instances_with_cancel(
                 instances: HashMap::new(),
                 revision: inner.revision,
                 content_epoch: inner.content_epoch,
-                file_path: inner.file_path.clone(),
+                media: super::shared::ProjectMedia::capture(&inner),
                 native_job,
             },
             plans,
@@ -385,7 +385,7 @@ fn fork_offline_plugin_instances_with_cancel(
             stamp,
             &project,
             snapshot.sample_rate,
-            snapshot.file_path.as_deref().and_then(Path::parent),
+            snapshot.media.root(),
         )?;
         snapshot.project = Some(match scope {
             ExportScope::Mix => project
@@ -398,6 +398,9 @@ fn fork_offline_plugin_instances_with_cancel(
                 score
             }
         });
+    }
+    if let Some(score) = &snapshot.project {
+        snapshot.media.for_score(score)?;
     }
     for (name, plan) in plans {
         snapshot.instances.insert(name, plan.execute_on_main()?);
@@ -436,11 +439,6 @@ fn capture_export_snapshot(
     let sample_rate = plugins.sample_rate;
     oc_engine::encode::validate_sample_rate(sample_rate)?;
     let soundfont_path = inner.audio.soundfont_path.clone().unwrap_or_default();
-    let resource_root = inner
-        .file_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
     let content_epoch = inner.content_epoch;
     // Each render claims its own token; a Cancel for another export cannot stop
     // this one or drop its staged file.
@@ -452,7 +450,7 @@ fn capture_export_snapshot(
         stem_groups: plugins.stem_groups,
         sample_rate,
         soundfont_path,
-        resource_root,
+        media: plugins.media,
         plugin_instances: plugins.instances,
         pre_roll: pre_roll.unwrap_or(0.0),
         content_epoch,
@@ -606,7 +604,7 @@ pub(crate) fn render_offline_snapshot_using_cache(
         &snapshot.soundfont_path,
         &mut plugin_instances,
         oc_engine::render::RenderOptions {
-            resource_root: snapshot.resource_root.as_deref(),
+            resource_root: snapshot.media.for_score(&snapshot.project)?,
             minimum_duration_seconds: minimum_duration,
             pre_roll_seconds: snapshot.pre_roll,
             cancel: snapshot.cancel,
@@ -979,7 +977,7 @@ pub(crate) fn render_stems_snapshot_with(
         &snapshot.soundfont_path,
         &mut plugin_instances,
         oc_engine::render::RenderOptions {
-            resource_root: snapshot.resource_root.as_deref(),
+            resource_root: snapshot.media.for_score(&snapshot.project)?,
             minimum_duration_seconds: crate::project_extent::section_seconds(&snapshot.project)?,
             pre_roll_seconds: snapshot.pre_roll,
             cancel: snapshot.cancel,
@@ -1638,11 +1636,7 @@ fn stage_window<'a>(
         }
         let (start, end) = range_seconds(&project, &request)?;
         let instances = plugins.instances;
-        let resource_root = inner
-            .file_path
-            .as_deref()
-            .and_then(std::path::Path::parent)
-            .map(std::path::Path::to_path_buf);
+        let resource_root = plugins.media;
         (
             project,
             plugins.sample_rate,
@@ -1714,7 +1708,7 @@ fn stage_window<'a>(
         cache.capture_export_stems();
     }
     cache.set_worker_options(crate::gui_settings::load().worker_options());
-    cache.set_resource_root(resource_root);
+    cache.set_resource_root(resource_root.for_score(&project)?.map(Path::to_owned));
     cache.set_cancel_token(cancel.clone());
     if let Some(pre_roll) = request.pre_roll {
         cache.set_pre_roll_seconds(pre_roll)?;

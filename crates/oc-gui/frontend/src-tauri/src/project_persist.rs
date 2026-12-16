@@ -457,7 +457,7 @@ fn publish(
     } = publication;
     if origin
         .as_ref()
-        .is_some_and(|origin| !origin.names_resource_directory(path))
+        .is_some_and(|origin| !origin.recover_resource_directory(path))
     {
         return Err(
             "The original project folder changed. Choose another folder for Save As.".into(),

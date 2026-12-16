@@ -102,6 +102,14 @@ by relative path, restore the original folder to its path before saving a
 copy. A replacement folder at that path cannot supply the resources. Ordinary
 saves, including agent and quit saves, refuse to write in a replacement folder.
 
+Playback, preview and export check the folder again before opening relative
+media. If you opened only the project file, grant access to its original
+folder and retry. OpenCompose can resume with pending edits when it can
+verify both the folder and the unchanged project file. A link to the same
+project in another folder cannot establish that the samples belong to it.
+If the original folder could not be identified, keep the editor open and
+preserve your edits before reopening the project with folder access.
+
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another
 project's history, note or recovery copies, takes that project's lock first and

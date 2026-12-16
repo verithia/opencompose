@@ -2436,3 +2436,70 @@ fn gui_export_worker_override_preserves_cancellation() {
     };
     assert!(error.contains("cancelled"), "{error}");
 }
+
+#[test]
+fn audio_requests_never_adopt_a_replacement_project_directory() {
+    use super::support::TempDir;
+    use crate::commands::{RangeRequest, capture_offline_snapshot, render_range_for_agent};
+    use crate::state::clip_document::Candidate;
+    let dir = TempDir::new("replacement-media");
+    let root = dir.path().join("song");
+    let moved = dir.path().join("moved");
+    let output = dir.path().join("window.wav");
+    let sample = root.join("hit.wav");
+    std::fs::create_dir_all(&root).unwrap();
+    let source = "@project\n@clip hit | sample: \"hit.wav\"\n@track drums\n  clip: hit [0 - 1]\n";
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        inner.audio.enable_simulated_output();
+        crate::commands::install_clip_project(
+            &mut inner,
+            root.join("Song.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let render = || {
+        render_range_for_agent(
+            output.display().to_string(),
+            RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.1),
+                ..Default::default()
+            },
+            None,
+            &state,
+        )
+    };
+    oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.2; 48_000], 48_000).unwrap();
+    let queued = capture_offline_snapshot(&state, None, &Default::default()).unwrap();
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.8; 48_000], 48_000).unwrap();
+    assert!(render().is_err(), "range published the other song's sample");
+    assert!(!output.exists());
+    assert!(capture_offline_snapshot(&state, None, &Default::default()).is_err());
+    assert!(crate::commands::transport::play_inner(&state).is_err());
+    assert!(crate::commands::render::render_offline_snapshot(queued).is_err());
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(true);
+        let project = inner.project.clone();
+        inner.audio.preload_project(&project);
+        let worker = inner.audio.render_thread.as_ref().unwrap();
+        let error = worker
+            .wait_project_loaded(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.contains("original project folder"), "{error}");
+    }
+    std::fs::remove_file(&sample).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+    render().unwrap();
+    assert!(output.exists());
+    assert!(capture_offline_snapshot(&state, None, &Default::default()).is_ok());
+    crate::commands::plugin_host::prepare_clap_playback(&state).unwrap();
+}

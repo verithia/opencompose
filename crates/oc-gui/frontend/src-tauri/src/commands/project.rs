@@ -1007,6 +1007,7 @@ fn replace_project_unchecked_with_lease(
             .map(crate::project_ownership::ProjectOrigin::capture);
     }
     inner.file_path = path;
+    inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.dirty = false;
     // A replacement is a different document: an earlier Don't Save answer, and
     // the exit write it armed, belong to the one it replaced.
@@ -1443,6 +1444,7 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.project_origin = request.destination_origin.take();
     }
     inner.file_path = Some(request.save_path.clone());
+    inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.project_file = request.published_fingerprint.clone();
     if request.authored.is_some() {
         inner.saved_clip.replace(
@@ -1726,7 +1728,7 @@ pub(crate) fn move_project_at(
         if inner.file_path.as_ref() != Some(&from)
             || origin
                 .as_ref()
-                .is_some_and(|origin| !origin.names_resource_directory(&from))
+                .is_some_and(|origin| !origin.recover_resource_directory(&from))
             || inner
                 .project_file
                 .as_ref()
@@ -1780,6 +1782,7 @@ pub(crate) fn move_project_at(
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
             inner.project_origin = Some(next_origin);
             inner.file_path = Some(to.clone());
+            inner.audio.project_media = Some(super::shared::ProjectMedia::capture(&inner));
             inner.project_file = Some(source.fingerprint.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);
