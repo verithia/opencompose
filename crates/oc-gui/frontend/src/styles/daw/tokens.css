@@ -893,6 +893,7 @@
 }
 
 :root[data-theme="signal"] .brand-block,
+:root[data-theme="signal"] .clip-axis,
 :root[data-theme="signal"] .timeline-ruler {
   border-bottom-color: rgba(255, 255, 255, 0.42);
 }

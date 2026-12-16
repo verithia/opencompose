@@ -891,6 +891,7 @@
 
 /* One divider spans the corner and the ruler. */
 .brand-block,
+.clip-axis,
 .timeline-ruler {
   border-bottom: 1px solid var(--border-light);
 }
