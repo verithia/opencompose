@@ -798,6 +798,7 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
                 owner,
                 super::InstallPolicy::Panel,
                 super::ReplyProjection::AgentReceipt,
+                None,
             )
             .map_err(|_| Error::ToolFailed)
         },

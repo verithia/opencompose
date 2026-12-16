@@ -50,6 +50,7 @@ midi_to_import                           Data conversion API, not an agent tool
 midi_to_project                          Data conversion API, not an agent tool
 midi_unit                                DSL or serialized project field, not an agent tool
 plugin_catalog                           Tauri command, not a published agent tool
+plugin_formats                           Host capabilities result field
 plugin_id                                Catalog install field, not an agent tool
 plugin_index                             Rust module, not an agent tool
 plugin_index_status                      Tauri command and hidden legacy status endpoint, not a published agent tool

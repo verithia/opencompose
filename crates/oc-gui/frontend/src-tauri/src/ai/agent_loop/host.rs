@@ -407,7 +407,14 @@ impl Host for AppHost {
                         },
                     );
                 }
-                crate::agent_api::dispatch_panel(&app, &tool, &args, &owner, toolsets.as_deref())
+                crate::agent_api::dispatch_panel(
+                    &app,
+                    &tool,
+                    &args,
+                    &owner,
+                    toolsets.as_deref(),
+                    &stop,
+                )
             })
             .await;
         let result = result

@@ -18,6 +18,7 @@ use comparison_budget::{
 };
 pub use comparison_inputs::{
     ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, read_comparison_pair,
+    read_comparison_pair_cancellable,
 };
 pub use export::measure_export;
 
@@ -186,6 +187,23 @@ pub fn source_window_frames(
     Ok(first..end)
 }
 
+/// A caller's stop signal for offline comparison input and analysis.
+#[derive(Clone, Copy, Default)]
+pub struct ComparisonCancellation<'a>(Option<&'a dyn Fn() -> bool>);
+
+impl<'a> ComparisonCancellation<'a> {
+    pub fn new(cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self(Some(cancelled))
+    }
+
+    pub fn check(self) -> Result<(), &'static str> {
+        if self.0.is_some_and(|cancelled| cancelled()) {
+            return Err("Audio comparison cancelled");
+        }
+        Ok(())
+    }
+}
+
 /// Read a PCM/IEEE-float RIFF/WAVE file into normalized f64 samples.
 pub fn read_wav(path: impl AsRef<Path>) -> Result<AudioBuffer, String> {
     read_wav_selection(path.as_ref(), None, 0).map(|(buffer, _)| buffer)
@@ -241,7 +259,13 @@ fn read_wav_selection(
         return Err("only mono and stereo files are supported".into());
     }
     let frames = window.unwrap_or(0..reader.duration() as usize);
-    decode_wav_frames(path, &mut reader, frames, 0)
+    decode_wav_frames(
+        path,
+        &mut reader,
+        frames,
+        0,
+        ComparisonCancellation::default(),
+    )
 }
 
 fn decode_wav_frames<R: std::io::Read + std::io::Seek>(
@@ -249,13 +273,15 @@ fn decode_wav_frames<R: std::io::Read + std::io::Seek>(
     reader: &mut hound::WavReader<R>,
     frames: std::ops::Range<usize>,
     capacity: usize,
+    cancel: ComparisonCancellation<'_>,
 ) -> Result<(AudioBuffer, f64), String> {
+    cancel.check()?;
     let spec = reader.spec();
     let start_s = frames.start as f64 / f64::from(spec.sample_rate);
     let mut deinterleaved: Vec<_> = (0..spec.channels)
         .map(|_| Vec::with_capacity(capacity))
         .collect();
-    visit_wav_samples(path, reader, frames, |channel, sample| {
+    visit_wav_samples_cancellable(path, reader, frames, cancel, |channel, sample| {
         deinterleaved[channel].push(sample);
     })?;
     Ok((
@@ -279,8 +305,21 @@ impl<R: std::io::Read + std::io::Seek> PreparedComparisonWav<'_, R> {
         self.shape
     }
 
-    fn decode(mut self) -> Result<(AudioBuffer, f64), String> {
-        decode_wav_frames(self.path, &mut self.reader, self.frames, self.shape.frames)
+    fn decode(self) -> Result<(AudioBuffer, f64), String> {
+        self.decode_cancellable(ComparisonCancellation::default())
+    }
+
+    fn decode_cancellable(
+        mut self,
+        cancel: ComparisonCancellation<'_>,
+    ) -> Result<(AudioBuffer, f64), String> {
+        decode_wav_frames(
+            self.path,
+            &mut self.reader,
+            self.frames,
+            self.shape.frames,
+            cancel,
+        )
     }
 }
 
@@ -318,6 +357,22 @@ pub(crate) fn visit_wav_samples<R: std::io::Read + std::io::Seek>(
     path: &Path,
     reader: &mut hound::WavReader<R>,
     frames: std::ops::Range<usize>,
+    consume: impl FnMut(usize, f64),
+) -> Result<(), String> {
+    visit_wav_samples_cancellable(
+        path,
+        reader,
+        frames,
+        ComparisonCancellation::default(),
+        consume,
+    )
+}
+
+fn visit_wav_samples_cancellable<R: std::io::Read + std::io::Seek>(
+    path: &Path,
+    reader: &mut hound::WavReader<R>,
+    frames: std::ops::Range<usize>,
+    cancel: ComparisonCancellation<'_>,
     mut consume: impl FnMut(usize, f64),
 ) -> Result<(), String> {
     if frames.is_empty() {
@@ -344,7 +399,10 @@ pub(crate) fn visit_wav_samples<R: std::io::Read + std::io::Seek>(
     };
     match spec.sample_format {
         hound::SampleFormat::Float => {
-            for sample in reader.samples::<f32>().take(limit) {
+            for (index, sample) in reader.samples::<f32>().take(limit).enumerate() {
+                if index.is_multiple_of(4_096) {
+                    cancel.check()?;
+                }
                 let value = sample.map_err(|error| error.to_string())?;
                 if !value.is_finite() {
                     return Err(format!("{}: non-finite sample", path.display()));
@@ -359,12 +417,16 @@ pub(crate) fn visit_wav_samples<R: std::io::Read + std::io::Seek>(
                 .and_then(|shift| 1_u64.checked_shl(u32::from(shift)))
                 .ok_or_else(|| format!("{}: invalid WAV sample width", path.display()))?;
             let scale = 1.0 / magnitude as f64;
-            for sample in reader.samples::<i32>().take(limit) {
+            for (index, sample) in reader.samples::<i32>().take(limit).enumerate() {
+                if index.is_multiple_of(4_096) {
+                    cancel.check()?;
+                }
                 let value = sample.map_err(|error| error.to_string())?;
                 emit(f64::from(value) * scale);
             }
         }
     }
+    cancel.check()?;
     if count != limit {
         return Err("Audio source ended before the requested passage was read".into());
     }
@@ -497,7 +559,8 @@ fn log_mel_spectrogram(
     n_mels: usize,
     fmin: f64,
     fmax: f64,
-) -> Vec<Vec<f64>> {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<Vec<f64>>, &'static str> {
     let mut analyzer = FramePower::new(n_fft, hop);
     let frames = analyzer.frames(buffer);
     let filters = mel_filterbank(buffer.sample_rate, n_fft, n_mels, fmin, fmax);
@@ -513,6 +576,7 @@ fn log_mel_spectrogram(
     }
     let mut rows = Vec::with_capacity(frames);
     for frame in 0..frames {
+        cancel.check()?;
         let power = analyzer.power(buffer, frame);
         let mut row = vec![0.0; n_mels];
         for (bin, weights) in bin_weights.iter().enumerate() {
@@ -527,7 +591,7 @@ fn log_mel_spectrogram(
         }
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
 /// Mean STFT power per octave band, normalized to mean square (a 0.5-amplitude
@@ -627,18 +691,20 @@ fn band_energies_scaled(
     centers: &[f64],
     factor: f64,
     scale: f64,
-) -> Vec<f64> {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<f64>, &'static str> {
     let n_fft = 16_384;
     let hop = 8_192;
     let mut analyzer = FramePower::new(n_fft, hop);
     let frames = analyzer.frames(buffer);
     if frames == 0 {
-        return vec![NEG_INF_DB; centers.len()];
+        return Ok(vec![NEG_INF_DB; centers.len()]);
     }
     let bins = n_fft / 2 + 1;
     let bin_hz = f64::from(buffer.sample_rate) / n_fft as f64;
     let mut totals = vec![0.0; centers.len()];
     for frame in 0..frames {
+        cancel.check()?;
         let power = analyzer.power(buffer, frame);
         for (band, center) in centers.iter().enumerate() {
             let low = center / factor;
@@ -648,10 +714,10 @@ fn band_energies_scaled(
             totals[band] += power[first..last].iter().sum::<f64>();
         }
     }
-    totals
+    Ok(totals
         .iter()
         .map(|total| power_db(total / frames as f64 * scale))
-        .collect()
+        .collect())
 }
 
 fn band_table(
@@ -660,29 +726,35 @@ fn band_table(
     centers: &[f64],
     factor: f64,
     scale: f64,
-) -> BandTable {
-    let reference_db = band_energies_scaled(reference, centers, factor, scale);
-    let candidate_db = band_energies_scaled(candidate, centers, factor, scale);
+    cancel: ComparisonCancellation<'_>,
+) -> Result<BandTable, &'static str> {
+    let reference_db = band_energies_scaled(reference, centers, factor, scale, cancel)?;
+    let candidate_db = band_energies_scaled(candidate, centers, factor, scale, cancel)?;
     let delta_db = candidate_db
         .iter()
         .zip(&reference_db)
         .map(|(candidate, reference)| candidate - reference)
         .collect();
-    BandTable {
+    Ok(BandTable {
         centers_hz: centers.to_vec(),
         reference_db,
         candidate_db,
         delta_db,
-    }
+    })
 }
 
-fn third_octave_table(reference: &AudioBuffer, candidate: &AudioBuffer) -> BandTable {
+fn third_octave_table(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<BandTable, &'static str> {
     band_table(
         reference,
         candidate,
         &THIRD_OCTAVE_CENTERS,
         2.0_f64.powf(1.0 / 6.0),
         16_384.0,
+        cancel,
     )
 }
 
@@ -725,10 +797,12 @@ fn mel_log_rows(
     bands: usize,
     scale: f64,
     floor: f64,
-) -> Vec<Vec<f64>> {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<Vec<f64>>, &'static str> {
     let frames = analyzer.frames(buffer);
     let mut rows = Vec::with_capacity(frames);
     for frame in 0..frames {
+        cancel.check()?;
         let power = analyzer.power(buffer, frame);
         let mut row = vec![0.0; bands];
         for (bin, weights) in bin_weights.iter().enumerate() {
@@ -741,21 +815,25 @@ fn mel_log_rows(
         }
         rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
-fn mfcc_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> MfccMetrics {
+fn mfcc_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<MfccMetrics, &'static str> {
     let mut ref_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let mut cand_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let frames = ref_analyzer
         .frames(reference)
         .min(cand_analyzer.frames(candidate));
     if frames < 2 {
-        return MfccMetrics {
+        return Ok(MfccMetrics {
             coefficients: MFCC_COEFFICIENTS,
             mean_cosine_distance: None,
             mean_vector_cosine_distance: None,
-        };
+        });
     }
     let filters = mel_filterbank(
         reference.sample_rate,
@@ -775,6 +853,7 @@ fn mfcc_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> MfccMetrics
     let mut ref_rows = Vec::with_capacity(frames);
     let mut cand_rows = Vec::with_capacity(frames);
     for frame in 0..frames {
+        cancel.check()?;
         for (analyzer, buffer, rows) in [
             (&mut ref_analyzer, reference, &mut ref_rows),
             (&mut cand_analyzer, candidate, &mut cand_rows),
@@ -895,29 +974,34 @@ fn mfcc_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> MfccMetrics
             usable += 1;
         }
     }
-    MfccMetrics {
+    Ok(MfccMetrics {
         coefficients: MFCC_COEFFICIENTS,
         mean_cosine_distance: (usable > 0).then(|| cosine_sum / usable as f64),
         mean_vector_cosine_distance: vector_cosine,
-    }
+    })
 }
 
-fn lsd_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> LsdMetrics {
+fn lsd_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<LsdMetrics, &'static str> {
     let mut ref_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let mut cand_analyzer = FramePower::new(SHAPE_N_FFT, SHAPE_HOP);
     let frames = ref_analyzer
         .frames(reference)
         .min(cand_analyzer.frames(candidate));
     if frames == 0 {
-        return LsdMetrics {
+        return Ok(LsdMetrics {
             broadband_db: 0.0,
             level_matched_db: 0.0,
-        };
+        });
     }
     let bins = SHAPE_N_FFT / 2 + 1;
     let mut broadband = 0.0;
     let mut level_matched = 0.0;
     for frame in 0..frames {
+        cancel.check()?;
         let ref_power = ref_analyzer.power(reference, frame);
         let ref_db: Vec<f64> = ref_power
             .iter()
@@ -945,13 +1029,17 @@ fn lsd_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> LsdMetrics {
             / bins as f64)
             .sqrt();
     }
-    LsdMetrics {
+    Ok(LsdMetrics {
         broadband_db: broadband / frames as f64,
         level_matched_db: level_matched / frames as f64,
-    }
+    })
 }
 
-fn onset_flux_floor(buffer: &AudioBuffer, floor: f64) -> Vec<f64> {
+fn onset_flux_floor(
+    buffer: &AudioBuffer,
+    floor: f64,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<f64>, &'static str> {
     let mut analyzer = FramePower::new(1024, 240);
     let filters = mel_filterbank(buffer.sample_rate, 1024, 48, MEL_FMIN, MEL_FMAX);
     let mut bin_weights: Vec<Vec<(usize, f64)>> = vec![Vec::new(); 1024 / 2 + 1];
@@ -962,7 +1050,15 @@ fn onset_flux_floor(buffer: &AudioBuffer, floor: f64) -> Vec<f64> {
             }
         }
     }
-    let rows = mel_log_rows(&mut analyzer, buffer, &bin_weights, 48, 1024.0, floor);
+    let rows = mel_log_rows(
+        &mut analyzer,
+        buffer,
+        &bin_weights,
+        48,
+        1024.0,
+        floor,
+        cancel,
+    )?;
     let mut flux = Vec::with_capacity(rows.len().saturating_sub(1));
     for pair in rows.windows(2) {
         let mut sum = 0.0;
@@ -973,13 +1069,18 @@ fn onset_flux_floor(buffer: &AudioBuffer, floor: f64) -> Vec<f64> {
         }
         flux.push(sum);
     }
-    flux
+    Ok(flux)
 }
 
-fn best_shift(a: &[f64], b: &[f64], max_frames: usize) -> (f64, i64) {
+fn best_shift(
+    a: &[f64],
+    b: &[f64],
+    max_frames: usize,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<(f64, i64), &'static str> {
     let n = a.len().min(b.len());
     if n < 4 {
-        return (0.0, 0);
+        return Ok((0.0, 0));
     }
     // A short passage can be smaller than the requested alignment search.
     let max_frames = max_frames.min(n - 4);
@@ -996,6 +1097,7 @@ fn best_shift(a: &[f64], b: &[f64], max_frames: usize) -> (f64, i64) {
     let mut best_corr = 0.0;
     let mut best_lag = -(max_frames as i64);
     for lag in -(max_frames as i64)..=(max_frames as i64) {
+        cancel.check()?;
         let (i0, i1, j0, j1) = if lag >= 0 {
             (0usize, n - lag as usize, lag as usize, n)
         } else {
@@ -1020,7 +1122,7 @@ fn best_shift(a: &[f64], b: &[f64], max_frames: usize) -> (f64, i64) {
             best_lag = lag;
         }
     }
-    (best_corr, best_lag)
+    Ok((best_corr, best_lag))
 }
 
 fn detect_onsets(strength: &[f64], frame_rate: f64) -> Vec<usize> {
@@ -1071,12 +1173,16 @@ fn detect_onsets(strength: &[f64], frame_rate: f64) -> Vec<usize> {
     accepted
 }
 
-fn onset_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> OnsetMetrics {
-    let flux_ref = onset_flux_floor(reference, 1e-12);
-    let flux_cand = onset_flux_floor(candidate, 1e-12);
+fn onset_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<OnsetMetrics, &'static str> {
+    let flux_ref = onset_flux_floor(reference, 1e-12, cancel)?;
+    let flux_cand = onset_flux_floor(candidate, 1e-12, cancel)?;
     let frame_rate: f64 = 200.0;
     let max_frames = (300.0 * frame_rate / 1000.0).round() as usize;
-    let (best_corr, best_lag) = best_shift(&flux_ref, &flux_cand, max_frames);
+    let (best_corr, best_lag) = best_shift(&flux_ref, &flux_cand, max_frames, cancel)?;
     let onsets_ref = detect_onsets(&flux_ref, frame_rate);
     let onsets_cand = detect_onsets(&flux_cand, frame_rate);
     let duration = reference.duration_s().min(candidate.duration_s()).max(1e-9);
@@ -1091,6 +1197,7 @@ fn onset_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> OnsetMetri
     };
     let mut strengths = Vec::new();
     for &index in &onsets_ref {
+        cancel.check()?;
         let time = index as f64 / frame_rate;
         let nearest = onsets_cand
             .iter()
@@ -1116,7 +1223,7 @@ fn onset_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> OnsetMetri
             strengths.push(20.0 * (after / before).log10());
         }
     }
-    OnsetMetrics {
+    Ok(OnsetMetrics {
         reference_count: onsets_ref.len(),
         candidate_count: onsets_cand.len(),
         best_lag_ms: best_lag as f64 * 5.0,
@@ -1127,7 +1234,7 @@ fn onset_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> OnsetMetri
         density_ratio_db: density_ratio,
         paired_count: strengths.len(),
         onset_strength_median_db: (!strengths.is_empty()).then(|| median(&strengths)),
-    }
+    })
 }
 
 // ============================================================================
@@ -1209,11 +1316,22 @@ pub fn true_peak_buffer(buffer: &AudioBuffer) -> f64 {
 
 /// Measure levels over the supplied samples without an alignment or spectrum pass.
 pub fn level_metrics(buffer: &AudioBuffer) -> LevelMetrics {
+    level_metrics_cancellable(buffer, ComparisonCancellation::default())
+        .expect("the default analysis signal never stops")
+}
+
+fn level_metrics_cancellable(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<LevelMetrics, &'static str> {
     let mut peak = 0.0_f64;
     let mut sum_squares = 0.0_f64;
     let mut count = 0usize;
     for channel in &buffer.channels {
-        for &sample in channel {
+        for (index, &sample) in channel.iter().enumerate() {
+            if index.is_multiple_of(4_096) {
+                cancel.check()?;
+            }
             peak = peak.max(sample.abs());
             sum_squares += sample * sample;
             count += 1;
@@ -1224,14 +1342,14 @@ pub fn level_metrics(buffer: &AudioBuffer) -> LevelMetrics {
     } else {
         (sum_squares / count as f64).sqrt()
     };
-    let loudness = loudness(buffer);
-    LevelMetrics {
+    let loudness = loudness_cancellable(buffer, cancel)?;
+    Ok(LevelMetrics {
         peak_dbfs: db(peak),
         rms_dbfs: db(rms),
         crest_db: db(peak) - db(rms),
         integrated_lufs: loudness.integrated(),
         short_term_max_lufs: loudness.short_term_max(),
-    }
+    })
 }
 
 #[derive(Default)]
@@ -1256,20 +1374,29 @@ impl Biquad {
 ///
 /// Analysis-only, f64 and uncached: the media/render path uses the quality
 /// ladder in `crate::resample`, which is f32 and would move these metrics.
-fn resample(channel: &[f64], source_rate: u32, target_rate: u32, out_len: usize) -> Vec<f64> {
+fn resample(
+    channel: &[f64],
+    source_rate: u32,
+    target_rate: u32,
+    out_len: usize,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<f64>, &'static str> {
     if source_rate == target_rate || channel.is_empty() {
-        return channel.to_vec();
+        return Ok(channel.to_vec());
     }
     let ratio = f64::from(target_rate) / f64::from(source_rate);
     (0..out_len)
         .map(|index| {
-            interpolated(
+            if index.is_multiple_of(1_024) {
+                cancel.check()?;
+            }
+            Ok(interpolated(
                 index as f64 / ratio,
                 source_rate,
                 target_rate,
                 channel.len(),
                 |i| channel[i],
-            )
+            ))
         })
         .collect()
 }
@@ -1380,14 +1507,25 @@ impl Loudness {
 }
 
 fn loudness(buffer: &AudioBuffer) -> Loudness {
+    loudness_cancellable(buffer, ComparisonCancellation::default())
+        .expect("the default analysis signal never stops")
+}
+
+fn loudness_cancellable(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Loudness, &'static str> {
     let mut meter = Loudness::default();
     let mut filters: Vec<_> = buffer.channels.iter().map(|_| KWeight::default()).collect();
     let frames = buffer.channels.iter().map(Vec::len).min().unwrap_or(0);
     if frames == 0 || buffer.sample_rate == 0 {
-        return meter;
+        return Ok(meter);
     }
     let ratio = f64::from(METER_RATE) / f64::from(buffer.sample_rate);
     for frame in 0..(frames as f64 * ratio).round() as usize {
+        if frame.is_multiple_of(1_024) {
+            cancel.check()?;
+        }
         let mut power = 0.0;
         for (channel, filter) in buffer.channels.iter().zip(&mut filters) {
             let x = if buffer.sample_rate == METER_RATE {
@@ -1406,7 +1544,7 @@ fn loudness(buffer: &AudioBuffer) -> Loudness {
         }
         meter.push(power);
     }
-    meter
+    Ok(meter)
 }
 
 /// Integrated loudness is unavailable for silence and passages below 400 ms.
@@ -2047,11 +2185,28 @@ fn estimate_alignment(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
     stems: bool,
-) -> (Alignment, i64) {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<(Alignment, i64), &'static str> {
     let hop = ALIGN_HOP;
     let n_fft = ALIGN_FFT;
-    let ref_mel = log_mel_spectrogram(reference, n_fft, hop, ALIGN_BANDS, MEL_FMIN, MEL_FMAX);
-    let cand_mel = log_mel_spectrogram(candidate, n_fft, hop, ALIGN_BANDS, MEL_FMIN, MEL_FMAX);
+    let ref_mel = log_mel_spectrogram(
+        reference,
+        n_fft,
+        hop,
+        ALIGN_BANDS,
+        MEL_FMIN,
+        MEL_FMAX,
+        cancel,
+    )?;
+    let cand_mel = log_mel_spectrogram(
+        candidate,
+        n_fft,
+        hop,
+        ALIGN_BANDS,
+        MEL_FMIN,
+        MEL_FMAX,
+        cancel,
+    )?;
     let frames = ref_mel.len().min(cand_mel.len());
     let max_lag_ms = alignment_max_ms(stems);
     let frame_ms = 1000.0 * hop as f64 / f64::from(reference.sample_rate);
@@ -2062,6 +2217,7 @@ fn estimate_alignment(
     let mut zero_corr = 0.0;
     if frames >= 8 {
         for lag in -max_frames..=max_frames {
+            cancel.check()?;
             let lag_usize = lag.unsigned_abs() as usize;
             if lag_usize >= frames {
                 continue;
@@ -2127,7 +2283,7 @@ fn estimate_alignment(
     let lag_frames = if confidence == "low" { 0 } else { lag_frames };
     let lag_ms = lag_frames as f64 * frame_ms;
     let lag_samples = (lag_ms * f64::from(reference.sample_rate) / 1000.0).round() as i64;
-    (
+    Ok((
         Alignment {
             lag_ms,
             lag_samples,
@@ -2138,7 +2294,7 @@ fn estimate_alignment(
             method: "log-mel 2-D correlation over the aligned overlap".to_string(),
         },
         lag_samples,
-    )
+    ))
 }
 
 fn sample_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> SampleMetrics {
@@ -2254,22 +2410,28 @@ fn envelope_correlation(reference: &AudioBuffer, candidate: &AudioBuffer) -> Env
     }
 }
 
-fn log_mel_distance(reference: &AudioBuffer, candidate: &AudioBuffer) -> LogMelDistance {
+fn log_mel_distance(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<LogMelDistance, &'static str> {
     let n_fft = 2048;
     let hop = 512;
-    let ref_mel = log_mel_spectrogram(reference, n_fft, hop, MEL_BANDS, MEL_FMIN, MEL_FMAX);
-    let cand_mel = log_mel_spectrogram(candidate, n_fft, hop, MEL_BANDS, MEL_FMIN, MEL_FMAX);
+    let ref_mel =
+        log_mel_spectrogram(reference, n_fft, hop, MEL_BANDS, MEL_FMIN, MEL_FMAX, cancel)?;
+    let cand_mel =
+        log_mel_spectrogram(candidate, n_fft, hop, MEL_BANDS, MEL_FMIN, MEL_FMAX, cancel)?;
     let frames = ref_mel.len().min(cand_mel.len());
     let frame_rate_hz = f64::from(reference.sample_rate) / hop as f64;
     if frames == 0 {
-        return LogMelDistance {
+        return Ok(LogMelDistance {
             bands: MEL_BANDS,
             floor_db: NEG_INF_DB,
             mean_abs_delta_db: 0.0,
             mean_abs_delta_db_level_matched: 0.0,
             p90_abs_delta_db: 0.0,
             frame_rate_hz,
-        };
+        });
     }
     let max_energy = ref_mel[..frames]
         .iter()
@@ -2293,14 +2455,14 @@ fn log_mel_distance(reference: &AudioBuffer, candidate: &AudioBuffer) -> LogMelD
         .sum::<f64>()
         / differences.len() as f64;
     let abs_values: Vec<f64> = differences.iter().map(|value| value.abs()).collect();
-    LogMelDistance {
+    Ok(LogMelDistance {
         bands: MEL_BANDS,
         floor_db,
         mean_abs_delta_db: mean_abs,
         mean_abs_delta_db_level_matched: level_matched,
         p90_abs_delta_db: percentile(&abs_values, 0.9),
         frame_rate_hz,
-    }
+    })
 }
 
 // ============================================================================
@@ -2308,11 +2470,16 @@ fn log_mel_distance(reference: &AudioBuffer, candidate: &AudioBuffer) -> LogMelD
 // ============================================================================
 
 /// Band mean square from the same 16k STFT used by the octave table.
-fn band_power_stft(buffer: &AudioBuffer, low_hz: f64, high_hz: f64) -> f64 {
+fn band_power_stft(
+    buffer: &AudioBuffer,
+    low_hz: f64,
+    high_hz: f64,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<f64, &'static str> {
     let mut analyzer = FramePower::new(16_384, 8_192);
     let frames = analyzer.frames(buffer);
     if frames == 0 {
-        return 0.0;
+        return Ok(0.0);
     }
     let bins = 16_384 / 2 + 1;
     let bin_hz = f64::from(buffer.sample_rate) / 16_384.0;
@@ -2320,11 +2487,12 @@ fn band_power_stft(buffer: &AudioBuffer, low_hz: f64, high_hz: f64) -> f64 {
     let last = ((high_hz / bin_hz).ceil() as usize).min(bins);
     let mut total = 0.0;
     for frame in 0..frames {
+        cancel.check()?;
         total += analyzer.power(buffer, frame)[first..last]
             .iter()
             .sum::<f64>();
     }
-    total / frames as f64
+    Ok(total / frames as f64)
 }
 
 fn mean_square(buffer: &AudioBuffer) -> f64 {
@@ -2345,13 +2513,14 @@ fn body_band(
     range: (f64, f64),
     gate: f64,
     fft: &mut BodyFft,
-) -> BodyBand {
-    let reference_power = band_power_stft(reference, range.0, range.1);
-    let candidate_power = band_power_stft(candidate, range.0, range.1);
-    let reference_peak = fft.band_peak(reference, range.0, range.1);
-    let candidate_peak = fft.band_peak(candidate, range.0, range.1);
+    cancel: ComparisonCancellation<'_>,
+) -> Result<BodyBand, &'static str> {
+    let reference_power = band_power_stft(reference, range.0, range.1, cancel)?;
+    let candidate_power = band_power_stft(candidate, range.0, range.1, cancel)?;
+    let reference_peak = fft.band_peak(reference, range.0, range.1, cancel)?;
+    let candidate_peak = fft.band_peak(candidate, range.0, range.1, cancel)?;
     let gated = reference_power.max(candidate_power) < gate;
-    BodyBand {
+    Ok(BodyBand {
         range_hz: [range.0, range.1],
         reference_rms_dbfs: power_db(reference_power),
         candidate_rms_dbfs: power_db(candidate_power),
@@ -2368,42 +2537,52 @@ fn body_band(
             db(candidate_peak) - db(reference_peak)
         }),
         gated,
-    }
-}
-
-fn body_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> Result<BodyMetrics, String> {
-    // Bands more than 60 dB below the louder file overall are numerical floor.
-    let gate = mean_square(reference).max(mean_square(candidate)) * 1e-6;
-    let mut fft = BodyFft::new(reference.frames())?;
-    Ok(BodyMetrics {
-        low: body_band(reference, candidate, BODY_LOW_HZ, gate, &mut fft),
-        mid: body_band(reference, candidate, BODY_MID_HZ, gate, &mut fft),
     })
 }
+
+fn body_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<BodyMetrics, String> {
+    // Bands more than 60 dB below the louder file overall are numerical floor.
+    let gate = mean_square(reference).max(mean_square(candidate)) * 1e-6;
+    cancel.check()?;
+    let mut fft = BodyFft::new(reference.frames())?;
+    Ok(BodyMetrics {
+        low: body_band(reference, candidate, BODY_LOW_HZ, gate, &mut fft, cancel)?,
+        mid: body_band(reference, candidate, BODY_MID_HZ, gate, &mut fft, cancel)?,
+    })
+}
+
+type OctaveDelta = (Vec<f64>, Vec<f64>, Vec<f64>);
 
 fn octave_delta(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<OctaveDelta, &'static str> {
     // Same absolute scale as compare.py, so the -120 dB floor gates the same bands.
     let reference = band_energies_scaled(
         reference,
         &OCTAVE_CENTERS,
         std::f64::consts::SQRT_2,
         16_384.0,
-    );
+        cancel,
+    )?;
     let candidate = band_energies_scaled(
         candidate,
         &OCTAVE_CENTERS,
         std::f64::consts::SQRT_2,
         16_384.0,
-    );
+        cancel,
+    )?;
     let delta = reference
         .iter()
         .zip(&candidate)
         .map(|(reference, candidate)| candidate - reference)
         .collect();
-    (reference, candidate, delta)
+    Ok((reference, candidate, delta))
 }
 
 fn octave_center_mean(centers: &[f64], deltas: &[f64]) -> Option<f64> {
@@ -2487,8 +2666,11 @@ fn tilt_metrics(reference: &[f64], candidate: &[f64], deltas: &[f64]) -> TiltMet
     }
 }
 
-fn onset_flux(buffer: &AudioBuffer) -> Vec<f64> {
-    let rows = log_mel_spectrogram(buffer, 1024, 240, 48, MEL_FMIN, MEL_FMAX);
+fn onset_flux(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<f64>, &'static str> {
+    let rows = log_mel_spectrogram(buffer, 1024, 240, 48, MEL_FMIN, MEL_FMAX, cancel)?;
     let mut flux = Vec::with_capacity(rows.len().saturating_sub(1));
     for pair in rows.windows(2) {
         let mut sum = 0.0;
@@ -2500,20 +2682,24 @@ fn onset_flux(buffer: &AudioBuffer) -> Vec<f64> {
         }
         flux.push(sum);
     }
-    flux
+    Ok(flux)
 }
 
-fn transient_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> TransientMetrics {
-    let reference_flux = onset_flux(reference);
-    let candidate_flux = onset_flux(candidate);
+fn transient_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<TransientMetrics, &'static str> {
+    let reference_flux = onset_flux(reference, cancel)?;
+    let candidate_flux = onset_flux(candidate, cancel)?;
     let frames = reference_flux.len().min(candidate_flux.len());
     if frames < 4 {
-        return TransientMetrics {
+        return Ok(TransientMetrics {
             frames,
             reference_flux_mean: None,
             candidate_flux_mean: None,
             flux_ratio_db: None,
-        };
+        });
     }
     let reference_mean = reference_flux[..frames].iter().sum::<f64>() / frames as f64;
     let candidate_mean = candidate_flux[..frames].iter().sum::<f64>() / frames as f64;
@@ -2522,20 +2708,23 @@ fn transient_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> Transi
     } else {
         None
     };
-    TransientMetrics {
+    Ok(TransientMetrics {
         frames,
         reference_flux_mean: Some(reference_mean),
         candidate_flux_mean: Some(candidate_mean),
         flux_ratio_db: ratio,
-    }
+    })
 }
 
 /// MFCC c0..c13 frames standardized per file; compare.py's DTW input.
-fn dtw_features(buffer: &AudioBuffer) -> Vec<Vec<f64>> {
+fn dtw_features(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<Vec<Vec<f64>>, &'static str> {
     let mut analyzer = FramePower::new(DTW_N_FFT, DTW_HOP);
     let frames = analyzer.frames(buffer);
     if frames < 2 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let filters = mel_filterbank(
         buffer.sample_rate,
@@ -2572,6 +2761,7 @@ fn dtw_features(buffer: &AudioBuffer) -> Vec<Vec<f64>> {
     let mut features = Vec::with_capacity(frames);
     let mut mel = vec![0.0; DTW_MEL_BANDS];
     for frame in 0..frames {
+        cancel.check()?;
         let power = analyzer.power(buffer, frame);
         mel.iter_mut().for_each(|value| *value = 0.0);
         for (bin, weights) in bin_weights.iter().enumerate() {
@@ -2618,7 +2808,7 @@ fn dtw_features(buffer: &AudioBuffer) -> Vec<Vec<f64>> {
             *value = (*value - mean[dimension]) / std[dimension];
         }
     }
-    features
+    Ok(features)
 }
 
 type DtwPath = (Vec<(usize, usize)>, f64);
@@ -2628,6 +2818,7 @@ fn banded_dtw(
     a: &[Vec<f64>],
     b: &[Vec<f64>],
     band: usize,
+    cancel: ComparisonCancellation<'_>,
 ) -> Result<Option<DtwPath>, &'static str> {
     let (n, m) = (a.len(), b.len());
     if n < 2 || m < 2 {
@@ -2639,6 +2830,7 @@ fn banded_dtw(
     let mut previous = vec![INFINITY; width];
     let mut back = vec![0u8; layout.cells];
     for i in 0..n {
+        cancel.check()?;
         let mut current = vec![INFINITY; width];
         let base = i as isize - band as isize;
         for k in 0..width {
@@ -2710,15 +2902,21 @@ fn dtw_metrics(
     reference: &AudioBuffer,
     candidate: &AudioBuffer,
     stems: bool,
+    cancel: ComparisonCancellation<'_>,
 ) -> Result<DtwMetrics, &'static str> {
-    let features_reference = dtw_features(reference);
-    let features_candidate = dtw_features(candidate);
+    let features_reference = dtw_features(reference, cancel)?;
+    let features_candidate = dtw_features(candidate, cancel)?;
     let hop_s = DTW_HOP as f64 / f64::from(reference.sample_rate);
     let duration = reference.duration_s().min(candidate.duration_s());
     let band_s = dtw_band_seconds(duration, stems);
     let band_frames = comparison_budget::dtw_band_frames(band_s, reference.sample_rate);
     let note = "Mean warp includes low-energy and silent regions, where the path can drift cheaply. On sparse arrangements it is an upper bound and a path-shape diagnostic, not a precise timing error.";
-    let result = banded_dtw(&features_reference, &features_candidate, band_frames)?;
+    let result = banded_dtw(
+        &features_reference,
+        &features_candidate,
+        band_frames,
+        cancel,
+    )?;
     let Some((path, cost)) = result else {
         return Ok(DtwMetrics {
             mean_abs_warp_ms: None,
@@ -2748,14 +2946,21 @@ fn dtw_metrics(
     })
 }
 
+type PitchTrack = (Vec<f64>, Vec<bool>, Vec<f64>);
+
 /// YIN-style f0 track: FFT autocorrelation, cumulative-mean normalization.
-fn f0_track(buffer: &AudioBuffer, fmin: f64, fmax: f64) -> (Vec<f64>, Vec<bool>, Vec<f64>) {
+fn f0_track(
+    buffer: &AudioBuffer,
+    fmin: f64,
+    fmax: f64,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<PitchTrack, &'static str> {
     let mono = buffer.mono();
     let rate = f64::from(buffer.sample_rate);
     let frame = PITCH_FRAME;
     let hop = ((PITCH_HOP_S * rate).round() as usize).max(1);
     if mono.len() < frame {
-        return (Vec::new(), Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let count = 1 + (mono.len() - frame) / hop;
     let mut estimates = vec![f64::NAN; count];
@@ -2764,7 +2969,7 @@ fn f0_track(buffer: &AudioBuffer, fmin: f64, fmax: f64) -> (Vec<f64>, Vec<bool>,
     let lag_min = ((rate / fmax * 0.9).floor() as usize).max(2);
     let tau_max = ((rate / fmin * 1.1).ceil() as usize).min(frame - 2);
     if tau_max <= lag_min + 2 {
-        return (estimates, voiced, clarity);
+        return Ok((estimates, voiced, clarity));
     }
     let nfft = (frame + tau_max).next_power_of_two();
     let mut planner = FftPlanner::<f64>::new();
@@ -2776,6 +2981,7 @@ fn f0_track(buffer: &AudioBuffer, fmin: f64, fmax: f64) -> (Vec<f64>, Vec<bool>,
     let mut difference = vec![0.0; tau_max + 1];
     let mut normalized = vec![1.0; tau_max + 1];
     for index in 0..count {
+        cancel.check()?;
         let segment = &mono[index * hop..index * hop + frame];
         let rms = (segment.iter().map(|value| value * value).sum::<f64>() / frame as f64).sqrt();
         if rms < 1e-4 {
@@ -2860,7 +3066,7 @@ fn f0_track(buffer: &AudioBuffer, fmin: f64, fmax: f64) -> (Vec<f64>, Vec<bool>,
             clarity[index] = 1.0 - normalized[best];
         }
     }
-    (estimates, voiced, clarity)
+    Ok((estimates, voiced, clarity))
 }
 
 fn pitch_metrics(
@@ -2868,14 +3074,17 @@ fn pitch_metrics(
     candidate: &AudioBuffer,
     stems: bool,
     audible: bool,
-) -> PitchMetrics {
+    cancel: ComparisonCancellation<'_>,
+) -> Result<PitchMetrics, &'static str> {
     let (fmin, fmax) = if stems {
         (30.0, 1000.0)
     } else {
         (50.0, 1000.0)
     };
-    let (f0_reference, voiced_reference, clarity_reference) = f0_track(reference, fmin, fmax);
-    let (f0_candidate, voiced_candidate, clarity_candidate) = f0_track(candidate, fmin, fmax);
+    let (f0_reference, voiced_reference, clarity_reference) =
+        f0_track(reference, fmin, fmax, cancel)?;
+    let (f0_candidate, voiced_candidate, clarity_candidate) =
+        f0_track(candidate, fmin, fmax, cancel)?;
     let count = f0_reference.len().min(f0_candidate.len());
     let mut errors = Vec::new();
     for index in 0..count {
@@ -2956,7 +3165,7 @@ fn pitch_metrics(
             None
         }
     };
-    PitchMetrics {
+    Ok(PitchMetrics {
         f0_range_hz: [fmin, fmax],
         status: status.to_string(),
         reason: reason.map(str::to_string),
@@ -2984,11 +3193,16 @@ fn pitch_metrics(
         } else {
             None
         },
-    }
+    })
 }
 
 /// Relative first-8 harmonic levels (dB re H1) of the detected bass f0.
-fn harmonic_rows(buffer: &AudioBuffer) -> (Vec<[f64; HARMONIC_COUNT]>, Vec<f64>) {
+type HarmonicRows = (Vec<[f64; HARMONIC_COUNT]>, Vec<f64>);
+
+fn harmonic_rows(
+    buffer: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<HarmonicRows, &'static str> {
     let mut analyzer = FramePower::new(HARMONIC_N_FFT, HARMONIC_HOP);
     let frames = analyzer.frames(buffer);
     let bins = HARMONIC_N_FFT / 2 + 1;
@@ -2998,9 +3212,10 @@ fn harmonic_rows(buffer: &AudioBuffer) -> (Vec<[f64; HARMONIC_COUNT]>, Vec<f64>)
     let mut rows = Vec::new();
     let mut fundamentals = Vec::new();
     if last <= first {
-        return (rows, fundamentals);
+        return Ok((rows, fundamentals));
     }
     for frame in 0..frames {
+        cancel.check()?;
         let power = analyzer.power(buffer, frame);
         let frame_peak = power.iter().fold(0.0_f64, |max, &value| max.max(value));
         if frame_peak <= 1e-12 {
@@ -3052,7 +3267,7 @@ fn harmonic_rows(buffer: &AudioBuffer) -> (Vec<[f64; HARMONIC_COUNT]>, Vec<f64>)
         rows.push(row);
         fundamentals.push(fundamental);
     }
-    (rows, fundamentals)
+    Ok((rows, fundamentals))
 }
 
 fn harmonic_thd(levels_db: &[f64]) -> f64 {
@@ -3065,11 +3280,15 @@ fn harmonic_thd(levels_db: &[f64]) -> f64 {
         * 100.0
 }
 
-fn harmonic_profile(reference: &AudioBuffer, candidate: &AudioBuffer) -> HarmonicProfile {
-    let (reference_rows, reference_f0) = harmonic_rows(reference);
-    let (candidate_rows, candidate_f0) = harmonic_rows(candidate);
+fn harmonic_profile(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<HarmonicProfile, &'static str> {
+    let (reference_rows, reference_f0) = harmonic_rows(reference, cancel)?;
+    let (candidate_rows, candidate_f0) = harmonic_rows(candidate, cancel)?;
     if reference_rows.len() < HARMONIC_MIN_FRAMES || candidate_rows.len() < HARMONIC_MIN_FRAMES {
-        return HarmonicProfile {
+        return Ok(HarmonicProfile {
             status: "not_applicable".into(),
             harmonics: HARMONIC_COUNT,
             frames: HarmonicFrames {
@@ -3080,7 +3299,7 @@ fn harmonic_profile(reference: &AudioBuffer, candidate: &AudioBuffer) -> Harmoni
             harmonic_delta_db: None,
             distance_db: None,
             thd_percent: [None, None],
-        };
+        });
     }
     let mut reference_db = [0.0_f64; HARMONIC_COUNT - 1];
     let mut candidate_db = [0.0_f64; HARMONIC_COUNT - 1];
@@ -3096,7 +3315,7 @@ fn harmonic_profile(reference: &AudioBuffer, candidate: &AudioBuffer) -> Harmoni
         .map(|(reference, candidate)| candidate - reference)
         .collect();
     let distance = delta.iter().map(|value| value.abs()).sum::<f64>() / delta.len() as f64;
-    HarmonicProfile {
+    Ok(HarmonicProfile {
         status: "ok".into(),
         harmonics: HARMONIC_COUNT,
         frames: HarmonicFrames {
@@ -3113,7 +3332,7 @@ fn harmonic_profile(reference: &AudioBuffer, candidate: &AudioBuffer) -> Harmoni
             Some(harmonic_thd(&reference_db)),
             Some(harmonic_thd(&candidate_db)),
         ],
-    }
+    })
 }
 
 fn component(term: Option<f64>, weight: f64) -> ScoreComponent {
@@ -3322,6 +3541,26 @@ pub fn compare_buffers(
     candidate: &AudioBuffer,
     options: CompareOptions,
 ) -> Result<CompareReport, String> {
+    compare_buffers_cancellable(
+        reference_path,
+        reference,
+        candidate_path,
+        candidate,
+        options,
+        ComparisonCancellation::default(),
+    )
+}
+
+/// Perform a budgeted comparison and return only a complete report.
+pub fn compare_buffers_cancellable(
+    reference_path: &str,
+    reference: &AudioBuffer,
+    candidate_path: &str,
+    candidate: &AudioBuffer,
+    options: CompareOptions,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<CompareReport, String> {
+    cancel.check()?;
     for buffer in [reference, candidate] {
         if buffer
             .channels
@@ -3346,14 +3585,23 @@ pub fn compare_buffers(
         channels: candidate.channel_count(),
         duration_s: candidate.duration_s(),
     };
+    cancel.check()?;
     let candidate_owned;
     let candidate = if candidate.sample_rate != reference.sample_rate {
         let rate = candidate.sample_rate;
-        let channels: Vec<Vec<f64>> = candidate
+        let channels = candidate
             .channels
             .iter()
-            .map(|channel| resample(channel, rate, reference.sample_rate, plan.candidate_frames))
-            .collect();
+            .map(|channel| {
+                resample(
+                    channel,
+                    rate,
+                    reference.sample_rate,
+                    plan.candidate_frames,
+                    cancel,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         warnings.push(format!(
             "sample-rate mismatch: candidate {rate} Hz resampled to {} Hz for analysis",
             reference.sample_rate
@@ -3377,8 +3625,10 @@ pub fn compare_buffers(
         warnings.push("mono input: stereo correlation and mid/side ratio are null".into());
     }
 
-    let reference_level = level_metrics(reference);
-    let candidate_level = level_metrics(candidate);
+    cancel.check()?;
+    let reference_level = level_metrics_cancellable(reference, cancel)?;
+    cancel.check()?;
+    let candidate_level = level_metrics_cancellable(candidate, cancel)?;
     let delta = LevelDelta {
         peak_dbfs: Some(candidate_level.peak_dbfs - reference_level.peak_dbfs),
         rms_dbfs: Some(candidate_level.rms_dbfs - reference_level.rms_dbfs),
@@ -3392,7 +3642,8 @@ pub fn compare_buffers(
         },
     };
 
-    let (alignment, lag_samples) = estimate_alignment(reference, candidate, stems);
+    cancel.check()?;
+    let (alignment, lag_samples) = estimate_alignment(reference, candidate, stems, cancel)?;
     if alignment.confidence == "low" {
         warnings.push(
             "weak alignment evidence; global lag forced to 0 ms and comparison uses the overlap"
@@ -3428,25 +3679,45 @@ pub fn compare_buffers(
             .collect(),
     };
 
+    cancel.check()?;
     let sample = sample_metrics(&aligned_reference, &aligned_candidate);
-    let log_mel = log_mel_distance(&aligned_reference, &aligned_candidate);
+    cancel.check()?;
+    let log_mel = log_mel_distance(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
     let envelope = envelope_correlation(&aligned_reference, &aligned_candidate);
-    let body = body_metrics(&aligned_reference, &aligned_candidate)?;
+    cancel.check()?;
+    let body = body_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
     let (octave_reference, octave_candidate, octave_deltas) =
-        octave_delta(&aligned_reference, &aligned_candidate);
+        octave_delta(&aligned_reference, &aligned_candidate, cancel)?;
     let tilt = tilt_metrics(&octave_reference, &octave_candidate, &octave_deltas);
-    let third_octave = third_octave_table(&aligned_reference, &aligned_candidate);
-    let mfcc = mfcc_metrics(&aligned_reference, &aligned_candidate);
-    let lsd = lsd_metrics(&aligned_reference, &aligned_candidate);
-    let harmonics = harmonic_profile(&aligned_reference, &aligned_candidate);
-    let transient = transient_metrics(&aligned_reference, &aligned_candidate);
-    let onset = onset_metrics(&aligned_reference, &aligned_candidate);
+    cancel.check()?;
+    let third_octave = third_octave_table(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
+    let mfcc = mfcc_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
+    let lsd = lsd_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
+    let harmonics = harmonic_profile(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
+    let transient = transient_metrics(&aligned_reference, &aligned_candidate, cancel)?;
+    cancel.check()?;
+    let onset = onset_metrics(&aligned_reference, &aligned_candidate, cancel)?;
     let audible = reference_level.rms_dbfs >= SILENCE_DBFS
         && candidate_level.rms_dbfs >= SILENCE_DBFS
         && reference_level.peak_dbfs >= SILENCE_DBFS
         && candidate_level.peak_dbfs >= SILENCE_DBFS;
-    let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems)?;
-    let pitch = pitch_metrics(&aligned_reference, &aligned_candidate, stems, audible);
+    cancel.check()?;
+    let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems, cancel)?;
+    cancel.check()?;
+    let pitch = pitch_metrics(
+        &aligned_reference,
+        &aligned_candidate,
+        stems,
+        audible,
+        cancel,
+    )?;
+    cancel.check()?;
     let level = CompareLevel {
         reference: reference_level,
         candidate: candidate_level,
@@ -3481,6 +3752,7 @@ pub fn compare_buffers(
             pitch.reason.as_deref().unwrap_or("unknown")
         ));
     }
+    cancel.check()?;
     Ok(CompareReport {
         reference: reference_info,
         candidate: candidate_info,
@@ -3571,7 +3843,8 @@ mod tests {
     #[test]
     fn short_alignment_search_cannot_run_past_its_frames() {
         let onset = [0.0, 0.8, 0.1, 0.3, 0.9, 0.0];
-        let (correlation, lag) = best_shift(&onset, &onset, 150);
+        let (correlation, lag) =
+            best_shift(&onset, &onset, 150, ComparisonCancellation::default()).unwrap();
         assert_eq!(lag, 0);
         assert!((correlation - 1.0).abs() < 1e-12);
     }
@@ -3926,6 +4199,76 @@ mod tests {
         assert!((level.peak_dbfs - -6.0206).abs() < 0.01, "{level:?}");
         assert!((level.rms_dbfs - -9.0309).abs() < 0.01, "{level:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comparison_cancellation_interrupts_active_spectral_analysis() {
+        let input = sine_buffer(440.0, 0.25, 1.0, 48_000);
+        let checkpoints = std::cell::Cell::new(0);
+        let cancelled = || {
+            checkpoints.set(checkpoints.get() + 1);
+            checkpoints.get() == 45
+        };
+        let result = estimate_alignment(
+            &input,
+            &input,
+            false,
+            ComparisonCancellation::new(&cancelled),
+        );
+        assert_eq!(result.unwrap_err(), "Audio comparison cancelled");
+        assert_eq!(checkpoints.get(), 45);
+        assert_eq!(
+            compare_buffers(
+                "reference.wav",
+                &input,
+                "candidate.wav",
+                &input,
+                CompareOptions::default()
+            )
+            .unwrap()
+            .score
+            .value,
+            100.0
+        );
+    }
+
+    #[test]
+    fn comparison_cancellation_interrupts_repeated_spectral_sweeps() {
+        let input = sine_buffer(440.0, 0.25, 1.0, 48_000);
+        let checks = std::cell::Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        };
+        let cancel = ComparisonCancellation::new(&stop);
+        assert!(matches!(
+            mfcc_metrics(&input, &input, cancel),
+            Err("Audio comparison cancelled")
+        ));
+        checks.set(0);
+        assert!(matches!(
+            lsd_metrics(&input, &input, cancel),
+            Err("Audio comparison cancelled")
+        ));
+        checks.set(0);
+        assert!(matches!(
+            third_octave_table(&input, &input, cancel),
+            Err("Audio comparison cancelled")
+        ));
+        checks.set(0);
+        assert!(matches!(
+            harmonic_profile(&input, &input, cancel),
+            Err("Audio comparison cancelled")
+        ));
+        checks.set(0);
+        assert!(matches!(
+            onset_metrics(&input, &input, cancel),
+            Err("Audio comparison cancelled")
+        ));
+        checks.set(0);
+        assert!(
+            matches!(body_metrics(&input, &input, cancel), Err(error) if error == "Audio comparison cancelled")
+        );
     }
 
     #[test]

@@ -259,14 +259,18 @@ impl Client<'_> {
         Ok(inner)
     }
 
-    fn dispatch_scoped(
+    pub(super) fn dispatch_scoped(
         &self,
         id: ToolId,
         args: &Value,
         binding: &Binding,
         owner: &str,
+        cancel: &AtomicBool,
     ) -> Result<Value> {
         use crate::{content_library, soundfont_store};
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         match id {
             ToolId::ContentLibraries => {
                 let listing = content_library::list(&content_library::default_catalogue_path())
@@ -291,6 +295,9 @@ impl Client<'_> {
                 };
                 let mut scoped = args.clone();
                 for &key in keys {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::Cancelled);
+                    }
                     let path = args[key].as_str().ok_or(Error::InvalidArgs)?;
                     let retained = self
                         .host
@@ -299,7 +306,7 @@ impl Client<'_> {
                         .map_err(|_| Error::Archive)?;
                     scoped[key] = json!(retained);
                 }
-                crate::agent_tools::audio_analysis::dispatch(id, &scoped)
+                crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
                     .map_err(|_| Error::ToolFailed)
             }
             _ => (self.dispatch)(id, args, owner),
@@ -382,7 +389,7 @@ impl Client<'_> {
                 )
                 .map_err(|_| Error::ToolFailed)
             } else {
-                self.dispatch_scoped(call.id, &call.args, binding, &owner)
+                self.dispatch_scoped(call.id, &call.args, binding, &owner, &cancel)
             };
             if audition && let Ok(delivery) = &result {
                 handoff.0 = delivery["source_render"].as_str().map(Into::into);
@@ -392,7 +399,12 @@ impl Client<'_> {
             }
             let mut result = result?;
             if call.id == ToolId::ReadSkill && self.state.lock_inner().authored.is_some() {
-                crate::agent_tools::reference::scope_clip_skill(&mut result, None);
+                let names = crate::tool_registry::catalog()
+                    .into_iter()
+                    .filter(|spec| policy::access(spec.id, meta, true, self.host.edits).is_ok())
+                    .map(|spec| spec.id.name())
+                    .collect();
+                crate::agent_tools::reference::terminal_clip_skill(&mut result, &names);
             }
             if result["code"] == crate::agent_tools::clips::RESULT_TOO_LARGE {
                 return Err(Error::TooLarge);
