@@ -999,6 +999,13 @@ fn replace_project_unchecked_with_lease(
     } else if inner.file_path != path || path.is_none() {
         inner.project_file = None;
     }
+    if let Some(lease) = &lease {
+        inner.project_origin = Some(lease.origin.clone());
+    } else if inner.file_path != path || path.is_none() || inner.project_origin.is_none() {
+        inner.project_origin = path
+            .as_deref()
+            .map(crate::project_ownership::ProjectOrigin::capture);
+    }
     inner.file_path = path;
     inner.dirty = false;
     // A replacement is a different document: an earlier Don't Save answer, and
@@ -1141,6 +1148,8 @@ pub(crate) struct SaveRequest {
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
+    origin: Option<crate::project_ownership::ProjectOrigin>,
+    destination_origin: Option<crate::project_ownership::ProjectOrigin>,
     pub(crate) save_path: PathBuf,
     written_revision: Arc<AtomicU64>,
     save_epoch: u64,
@@ -1294,6 +1303,8 @@ fn capture_save(
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
+        origin: inner.project_origin.clone(),
+        destination_origin: None,
         save_epoch: inner.save_epoch,
         discard_epoch: inner.discard_epoch,
         written_revision: inner.track_save_target(&save_path),
@@ -1344,19 +1355,22 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
-    if let Some(document) = &request.authored {
+    let file = if let Some(document) = &request.authored {
         let file = crate::project_resources::stage_clips_with_expectation(
             document,
             &request.dsl_source,
             request.old_path.as_deref(),
             &request.save_path,
             expected,
+            request.origin.as_ref(),
         )?;
         request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-        Ok(file)
+        file
     } else {
-        stage_score(request, library)
-    }
+        stage_score(request, library)?
+    };
+    request.destination_origin = Some(file.destination_origin.clone());
+    Ok(file)
 }
 
 fn stage_score(
@@ -1371,6 +1385,7 @@ fn stage_score(
         &request.save_path,
         Some(library),
         expected,
+        request.origin.as_ref(),
     )?;
     if let Some((project, source)) = prepared.rewritten {
         request.project = project;
@@ -1424,6 +1439,9 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.dsl_source = request.dsl_source.clone();
         inner.bump_revision();
     }
+    if request.changes_path() || inner.project_origin.is_none() {
+        inner.project_origin = request.destination_origin.take();
+    }
     inner.file_path = Some(request.save_path.clone());
     inner.project_file = request.published_fingerprint.clone();
     if request.authored.is_some() {
@@ -1445,6 +1463,10 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
             let pending = crate::project_data::PendingRelocation {
                 from,
                 to: request.save_path.clone(),
+                source_key: request
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.storage_key.clone()),
                 how: request.relocation,
             };
             inner.begin_history_move(pending.clone());
@@ -1659,7 +1681,7 @@ pub(crate) fn move_project_at(
         }
         Ok(())
     };
-    let from = {
+    let (from, origin) = {
         let inner = state.lock_inner();
         check_source(&inner)?;
         inner.refuse_in_preview().map_err(ProjectError::other)?;
@@ -1673,10 +1695,11 @@ pub(crate) fn move_project_at(
                 "Stop recording before moving the project.",
             ));
         }
-        inner
+        let path = inner
             .file_path
             .clone()
-            .ok_or_else(|| ProjectError::other("Save the project before moving it."))?
+            .ok_or_else(|| ProjectError::other("Save the project before moving it."))?;
+        (path, inner.project_origin.clone())
     };
     if to == from {
         return Ok((snapshot(&state.lock_inner()), false));
@@ -1701,6 +1724,9 @@ pub(crate) fn move_project_at(
     let check_move = |inner: &AppStateInner| {
         check_source(inner)?;
         if inner.file_path.as_ref() != Some(&from)
+            || origin
+                .as_ref()
+                .is_some_and(|origin| !origin.names_resource_directory(&from))
             || inner
                 .project_file
                 .as_ref()
@@ -1731,6 +1757,7 @@ pub(crate) fn move_project_at(
         // The destination's lock is taken before the rename; a path another
         // process holds leaves the project where it is.
         let next_lock = acquire_project_lock(&to)?;
+        let next_origin = crate::project_ownership::ProjectOrigin::capture(&to);
         let pending = {
             let mut inner = state.lock_inner();
             check_move(&inner)?;
@@ -1751,6 +1778,7 @@ pub(crate) fn move_project_at(
                 })
                 .map_err(ProjectError::other)?;
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
+            inner.project_origin = Some(next_origin);
             inner.file_path = Some(to.clone());
             inner.project_file = Some(source.fingerprint.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
@@ -1758,6 +1786,7 @@ pub(crate) fn move_project_at(
             let pending = crate::project_data::PendingRelocation {
                 from: from.clone(),
                 to: to.clone(),
+                source_key: origin.as_ref().map(|origin| origin.storage_key.clone()),
                 how: crate::project_data::Relocation::Move,
             };
             inner.begin_history_move(pending.clone());

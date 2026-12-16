@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use oc_dsl::ast::Project;
 use oc_dsl::media::{self, MediaDeclaration, MediaKind};
 
+use crate::project_ownership::ProjectOrigin;
+
 mod reservations;
 mod staged_resource;
 use CreatedResource as Created;
@@ -61,7 +63,7 @@ pub(crate) fn stage_score(
     library: Option<&Path>,
 ) -> Result<StagedScore, String> {
     let expected = test_expectation(new)?;
-    stage_score_with_expectation(project, source, old, new, library, expected)
+    stage_score_with_expectation(project, source, old, new, library, expected, None)
 }
 
 pub(crate) fn stage_score_with_expectation(
@@ -71,11 +73,12 @@ pub(crate) fn stage_score_with_expectation(
     new: &Path,
     library: Option<&Path>,
     expected: crate::project_ownership::FileExpectation,
+    origin: Option<&ProjectOrigin>,
 ) -> Result<StagedScore, String> {
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
-    let (destination, mut collection) = prepare_collection(project, old, new)?;
+    let (destination, mut collection) = prepare_collection(project, old, new, origin)?;
     let moved = old
         .and_then(Path::parent)
         .and_then(|parent| parent.canonicalize().ok())
@@ -143,7 +146,7 @@ pub(crate) fn stage_clips(
     new: &Path,
 ) -> Result<StagedFile, String> {
     let expected = test_expectation(new)?;
-    stage_clips_with_expectation(project, source, old, new, expected)
+    stage_clips_with_expectation(project, source, old, new, expected, None)
 }
 
 pub(crate) fn stage_clips_with_expectation(
@@ -152,12 +155,13 @@ pub(crate) fn stage_clips_with_expectation(
     old: Option<&Path>,
     new: &Path,
     expected: crate::project_ownership::FileExpectation,
+    origin: Option<&ProjectOrigin>,
 ) -> Result<StagedFile, String> {
     use oc_dsl::authored::{ClipContent, PresetSource};
     if std::fs::symlink_metadata(new).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("Refusing to save through a project symlink".into());
     }
-    let (destination, mut collection) = collection_roots(old, new)?;
+    let (destination, mut collection) = collection_roots(old, new, origin)?;
     for clip in project.definitions() {
         if let ClipContent::Sample(sample) = &clip.content {
             let audio = Path::new(&sample.sample);
@@ -197,6 +201,8 @@ pub(crate) struct StagedFile {
     staged: crate::project_ownership::FileEvidence,
     prepared: crate::project_ownership::PreparedTarget,
     collected: Option<Collected>,
+    source_guard: Option<(PathBuf, ProjectOrigin)>,
+    pub(crate) destination_origin: ProjectOrigin,
     // StagedFile::drop rolls back new files before the fields are dropped.
     _resource_locks: ResourceLocks,
 }
@@ -210,6 +216,19 @@ impl StagedFile {
             for reused in collected.reused.values() {
                 reused.verify().map_err(|error| error.to_string())?;
             }
+        }
+        if self
+            .source_guard
+            .as_ref()
+            .is_some_and(|(path, origin)| !origin.names_resource_directory(path))
+        {
+            return Err("The original project folder changed during Save As.".into());
+        }
+        if !self
+            .destination_origin
+            .names_resource_directory(&self.target)
+        {
+            return Err("The save destination folder changed.".into());
         }
         let fingerprint = crate::project_ownership::replace_staged(
             &self.temporary,
@@ -265,6 +284,24 @@ fn stage_text_in(
     expected: crate::project_ownership::FileExpectation,
     account: &Path,
 ) -> Result<StagedFile, String> {
+    let source_guard = collection
+        .observed_source
+        .as_ref()
+        .filter(|_| collection.has_relative || collection.in_place)
+        .cloned();
+    if source_guard
+        .as_ref()
+        .is_some_and(|(path, origin)| !origin.names_resource_directory(path))
+    {
+        return Err("The original project folder changed during Save As.".into());
+    }
+    let filename = new
+        .file_name()
+        .ok_or("The save destination has no filename.")?;
+    let destination_origin = ProjectOrigin::from_canonical(&destination.join(filename));
+    if !destination_origin.names_resource_directory(new) {
+        return Err("The save destination folder changed.".into());
+    }
     let prepared = crate::project_ownership::PreparedTarget::prepare(new, expected)
         .map_err(|error| format!("Could not prepare the project file: {error}"))?;
     let resource_locks = ResourceLocks::for_save(account, destination, &collection)?;
@@ -283,6 +320,8 @@ fn stage_text_in(
         staged,
         prepared,
         collected: Some(collected),
+        source_guard,
+        destination_origin,
         _resource_locks: resource_locks,
     };
     #[cfg(test)]
@@ -315,6 +354,8 @@ fn is_sfz(path: &Path) -> bool {
 struct Collection {
     root: PathBuf,
     source_missing: bool,
+    has_relative: bool,
+    observed_source: Option<(PathBuf, ProjectOrigin)>,
     files: BTreeMap<PathBuf, Vec<u8>>,
     in_place: bool,
     references: References,
@@ -326,6 +367,8 @@ impl Collection {
         Self {
             root: root.to_path_buf(),
             source_missing: false,
+            has_relative: false,
+            observed_source: None,
             files: BTreeMap::new(),
             in_place: false,
             references: References::default(),
@@ -340,7 +383,9 @@ impl Collection {
     // Plain saves preserve missing or nonportable references. Absolute media
     // also stays in place when the project moves to another directory.
     fn reserve_reference(&mut self, path: &Path, directory: bool) -> Result<bool, String> {
-        if self.source_missing && !path.is_absolute() {
+        let relative = !path.is_absolute();
+        self.has_relative |= relative;
+        if self.source_missing && relative {
             return Err(format!(
                 "The original project folder is unavailable. Cannot copy relative resource '{}'.",
                 path.display()
@@ -714,7 +759,7 @@ impl Collection {
 /// Returns the files it created for rollback, plus what it left behind.
 #[cfg(test)]
 pub fn collect(project: &Project, old: Option<&Path>, new: &Path) -> Result<Collected, String> {
-    let (destination, collection) = prepare_collection(project, old, new)?;
+    let (destination, collection) = prepare_collection(project, old, new, None)?;
     publish_collection(collection, &destination, new)
 }
 
@@ -722,8 +767,9 @@ fn prepare_collection(
     project: &Project,
     old: Option<&Path>,
     new: &Path,
+    origin: Option<&ProjectOrigin>,
 ) -> Result<(PathBuf, Collection), String> {
-    let (destination, mut collection) = collection_roots(old, new)?;
+    let (destination, mut collection) = collection_roots(old, new, origin)?;
     for declaration in media::declarations(project) {
         collection.declare(&declaration)?;
     }
@@ -733,7 +779,11 @@ fn prepare_collection(
     Ok((destination, collection))
 }
 
-fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collection), String> {
+fn collection_roots(
+    old: Option<&Path>,
+    new: &Path,
+    origin: Option<&ProjectOrigin>,
+) -> Result<(PathBuf, Collection), String> {
     let destination_path = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -745,7 +795,7 @@ fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collecti
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let collection = match source_path.canonicalize() {
+    let mut collection = match source_path.canonicalize() {
         Ok(source) => {
             let mut collection = Collection::new(&source);
             collection.in_place = source == destination;
@@ -762,6 +812,17 @@ fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collecti
         }
         Err(error) => return Err(error.to_string()),
     };
+    let observed_source = old.zip(origin);
+    if observed_source.is_some_and(|(path, origin)| !origin.names_resource_directory(path)) {
+        if collection.in_place {
+            return Err(
+                "The original project folder changed. Choose another folder for Save As.".into(),
+            );
+        }
+        collection.source_missing = true;
+    }
+    collection.observed_source =
+        observed_source.map(|(path, origin)| (path.to_owned(), origin.clone()));
     Ok((destination, collection))
 }
 
@@ -1339,7 +1400,7 @@ mod tests {
             let account = PathBuf::from(std::env::var_os(ACCOUNT).unwrap());
             let old = folder.join("old/song.ocp");
             let target = folder.join("new/other.ocp");
-            let (destination, media) = prepare_collection(&kit, Some(&old), &target).unwrap();
+            let (destination, media) = prepare_collection(&kit, Some(&old), &target, None).unwrap();
             let expected = crate::project_ownership::capture_expectation(&target).unwrap();
             if let Ok(staged) =
                 stage_text_in(media, &destination, &target, KIT_SOURCE, expected, &account)
@@ -1452,7 +1513,7 @@ mod tests {
             ),
         ] {
             let stage = || {
-                let (destination, mut collection) = collection_roots(Some(&old), &target)?;
+                let (destination, mut collection) = collection_roots(Some(&old), &target, None)?;
                 collection.add(&source, "kick")?;
                 stage_text_in(
                     collection,
@@ -1491,7 +1552,8 @@ mod tests {
         let text = KIT_SOURCE.replace("media/", "sample-link/");
         let project = oc_dsl::parse(&text).unwrap();
         let stage = || {
-            let (destination, collection) = prepare_collection(&project, Some(&target), &target)?;
+            let (destination, collection) =
+                prepare_collection(&project, Some(&target), &target, None)?;
             stage_text_in(
                 collection,
                 &destination,
@@ -1645,7 +1707,8 @@ mod tests {
         let text = KIT_SOURCE.replace("media/", "media/sub/");
         let local = oc_dsl::parse(&text).unwrap();
         let plain = || {
-            let (directory, mut collection) = prepare_collection(&local, Some(&target), &target)?;
+            let (directory, mut collection) =
+                prepare_collection(&local, Some(&target), &target, None)?;
             for index in 0..=MAX_FILES {
                 collection.add(&PathBuf::from(format!("absent-{index}/take.wav")), "take")?;
             }

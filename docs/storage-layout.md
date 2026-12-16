@@ -98,7 +98,9 @@ replacement after the final file check.
 
 If you move the original folder while the project is open, you can use
 **Save As** to save to an existing folder. If the project references resources
-by relative path, restore access to the original folder before saving a copy.
+by relative path, restore the original folder to its path before saving a
+copy. A replacement folder at that path cannot supply the resources. Ordinary
+saves, including agent and quit saves, refuse to write in a replacement folder.
 
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another

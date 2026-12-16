@@ -14,6 +14,69 @@ use crate::process_lock::ProcessLock;
 
 pub(crate) use oc_audio::bounded_file::{FileIdentity, FileStamp, identity_of};
 
+pub(crate) fn open_directory_handle(path: &Path) -> Option<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        let file = options.open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file)
+    }
+    #[cfg(not(windows))]
+    {
+        let file = options.open(path).ok()?;
+        file.metadata().ok()?.is_dir().then_some(file)
+    }
+}
+
+pub(crate) fn still_names_directory(root: &Path, original: &File) -> bool {
+    let Some(identity) = identity_of(original).ok().flatten() else {
+        return false;
+    };
+    open_directory_handle(root).and_then(|current| identity_of(&current).ok().flatten())
+        == Some(identity)
+}
+
+/// The resource directory and storage key observed when the document adopts its path.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectOrigin {
+    directory: Option<std::sync::Arc<File>>,
+    pub(crate) storage_key: String,
+}
+
+impl ProjectOrigin {
+    pub(crate) fn capture(path: &Path) -> Self {
+        Self::from_canonical(&crate::project_data::canonical_path(path))
+    }
+
+    pub(crate) fn from_canonical(path: &Path) -> Self {
+        Self {
+            directory: open_directory_handle(parent_directory(path)).map(std::sync::Arc::new),
+            storage_key: crate::project_data::canonical_key(path),
+        }
+    }
+
+    pub(crate) fn names_resource_directory(&self, path: &Path) -> bool {
+        parent_directory(path).canonicalize().is_ok_and(|root| {
+            self.directory
+                .as_ref()
+                .is_some_and(|original| still_names_directory(&root, original))
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileFingerprint {
     pub(crate) identity: Option<FileIdentity>,
@@ -89,6 +152,7 @@ pub(crate) fn project_source_limit() -> usize {
 pub(crate) struct ProjectLease {
     path: PathBuf,
     lock: Option<ProcessLock>,
+    pub(crate) origin: ProjectOrigin,
     observed: Option<FileEvidence>,
     created: Option<FileFingerprint>,
 }
@@ -98,6 +162,7 @@ impl ProjectLease {
         Ok(Self {
             path: path.to_path_buf(),
             lock: Some(ProcessLock::project(path)?),
+            origin: ProjectOrigin::capture(path),
             observed: None,
             created: None,
         })
@@ -115,6 +180,9 @@ impl ProjectLease {
 
     pub(crate) fn verify_observed(&self) -> io::Result<()> {
         if let Some(observed) = &self.observed {
+            if !self.origin.names_resource_directory(&self.path) {
+                return Err(io::Error::other("the project folder changed while opening"));
+            }
             observed.verify(&self.path)?;
         }
         Ok(())

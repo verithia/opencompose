@@ -7,7 +7,7 @@
 //! place that decides between the chosen directory, the open project's
 //! directory, and `detached`.
 use crate::commands::{sessions, shared::run_blocking};
-use crate::project_ownership::identity_of;
+use crate::project_ownership::{open_directory_handle, still_names_directory};
 use crate::state::{AppState, AppStateInner, WorkspaceChoice};
 use crate::workspaces::{self, Registry, WorkspaceEntry};
 use serde::{Deserialize, Serialize};
@@ -334,41 +334,6 @@ fn selected_for(project: &Path) -> Option<(PathBuf, File)> {
     included(&root, project)?;
     std::fs::read_dir(&root).ok()?;
     Some((root, directory))
-}
-
-fn open_directory_handle(path: &Path) -> Option<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
-        let file = options.open(path).ok()?;
-        let metadata = file.metadata().ok()?;
-        (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            .then_some(file)
-    }
-    #[cfg(not(windows))]
-    {
-        let file = options.open(path).ok()?;
-        file.metadata().ok()?.is_dir().then_some(file)
-    }
-}
-
-fn still_names_directory(root: &Path, original: &File) -> bool {
-    let Some(identity) = identity_of(original).ok().flatten() else {
-        return false;
-    };
-    open_directory_handle(root).and_then(|current| identity_of(&current).ok().flatten())
-        == Some(identity)
 }
 
 /// The outgoing file can be a picker alias. Resolve its directory off the

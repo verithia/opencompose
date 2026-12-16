@@ -1457,6 +1457,7 @@ pub struct AppStateInner {
     /// published to. `None` for an untitled document and until a fresh
     /// expectation is captured.
     pub(crate) project_file: Option<crate::project_ownership::FileFingerprint>,
+    pub(crate) project_origin: Option<crate::project_ownership::ProjectOrigin>,
     /// Only overlapping captures need to remember a destination's last written revision.
     save_targets: HashMap<PathBuf, Weak<AtomicU64>>,
     pub(crate) pending_flush: crate::project_persist::PendingFlush,
@@ -1672,6 +1673,7 @@ impl AppState {
                 document_start: 0,
                 save_epoch: 0,
                 project_file: None,
+                project_origin: None,
                 save_targets: HashMap::new(),
                 pending_flush: Default::default(),
                 project_lock: None,
