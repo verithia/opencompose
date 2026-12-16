@@ -139,14 +139,17 @@ before, and then counts the sound folders. The page shows the progress of both
 steps, as the first-run guide does, and the totals for plugins, instruments and
 samples update when the scan ends.
 
-On macOS, a sound folder in Documents, on the Desktop, in Downloads or on an
+On macOS, a plugin or sound folder in Documents, on the Desktop, in Downloads or on an
 external or network drive is read only after you allow it. The first scan that
 reaches such a folder shows **Waiting for your permission…** until you answer
 the system prompt, then carries on. A folder that does not answer within ten
 minutes is skipped, and its details say how many of its folders did not answer.
 If you deny access, the folder's details say so and offer **Open Privacy
 settings**; allow OpenCompose under **Files and Folders** and choose **Scan
-again**.
+again**. A plugin scan skips previously refused folders until you choose
+**Scan again**. If a folder request is still waiting for the system, a later
+scan leaves it in place and continues with the other folders. The **Plugins**
+storage scan counts the folders it can read.
 
 ## Storage
 
