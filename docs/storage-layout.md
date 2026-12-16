@@ -96,6 +96,10 @@ file can be recreated while its name is still available. The project lock
 coordinates OpenCompose writers. Other apps can still race an atomic
 replacement after the final file check.
 
+If you move the original folder while the project is open, you can use
+**Save As** to save to an existing folder. If the project references resources
+by relative path, restore access to the original folder before saving a copy.
+
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another
 project's history, note or recovery copies, takes that project's lock first and

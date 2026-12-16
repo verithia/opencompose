@@ -314,6 +314,7 @@ fn is_sfz(path: &Path) -> bool {
 /// The media a Save As carries, gathered before anything is written.
 struct Collection {
     root: PathBuf,
+    source_missing: bool,
     files: BTreeMap<PathBuf, Vec<u8>>,
     in_place: bool,
     references: References,
@@ -324,6 +325,7 @@ impl Collection {
     fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            source_missing: false,
             files: BTreeMap::new(),
             in_place: false,
             references: References::default(),
@@ -337,7 +339,13 @@ impl Collection {
 
     // Plain saves preserve missing or nonportable references. Absolute media
     // also stays in place when the project moves to another directory.
-    fn reserve_reference(&mut self, path: &Path, directory: bool) -> bool {
+    fn reserve_reference(&mut self, path: &Path, directory: bool) -> Result<bool, String> {
+        if self.source_missing && !path.is_absolute() {
+            return Err(format!(
+                "The original project folder is unavailable. Cannot copy relative resource '{}'.",
+                path.display()
+            ));
+        }
         if self.in_place || path.is_absolute() {
             let parent = if directory {
                 path
@@ -346,14 +354,14 @@ impl Collection {
             };
             self.references.insert(&self.root, parent);
         }
-        self.in_place
+        Ok(self.in_place)
     }
 
     /// Collect one declaration, dispatching on how the engine reads it.
     fn declare(&mut self, declaration: &MediaDeclaration) -> Result<(), String> {
         let path = PathBuf::from(&declaration.path);
         let kind = declaration.kind;
-        if self.reserve_reference(&path, matches!(kind, MediaKind::Directory)) {
+        if self.reserve_reference(&path, matches!(kind, MediaKind::Directory))? {
             return Ok(());
         }
         if declaration.optional && !self.present(&path) {
@@ -457,7 +465,7 @@ impl Collection {
     }
 
     fn add(&mut self, path: &Path, owner: &str) -> Result<(), String> {
-        if self.reserve_reference(path, false) {
+        if self.reserve_reference(path, false)? {
             return Ok(());
         }
         // Absolute references retain their meaning; they are not advertised as portable.
@@ -726,20 +734,34 @@ fn prepare_collection(
 }
 
 fn collection_roots(old: Option<&Path>, new: &Path) -> Result<(PathBuf, Collection), String> {
-    let destination = new
+    let destination_path = new
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
+        .unwrap_or(Path::new("."));
+    let destination = destination_path
         .canonicalize()
         .map_err(|e| format!("Save directory: {e}"))?;
-    let source = old
+    let source_path = old
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    let mut collection = Collection::new(&source);
-    collection.in_place = source == destination;
+        .unwrap_or(Path::new("."));
+    let collection = match source_path.canonicalize() {
+        Ok(source) => {
+            let mut collection = Collection::new(&source);
+            collection.in_place = source == destination;
+            collection
+        }
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound && source_path != destination_path =>
+        {
+            // A new project file can stand on its own unless collection needs
+            // its original folder to resolve a relative resource.
+            let mut collection = Collection::new(source_path);
+            collection.source_missing = true;
+            collection
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     Ok((destination, collection))
 }
 

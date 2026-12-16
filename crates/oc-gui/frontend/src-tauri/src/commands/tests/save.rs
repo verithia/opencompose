@@ -104,6 +104,112 @@ fn a_save_refuses_a_project_file_changed_outside_the_app() {
 }
 
 #[test]
+fn score_save_as_also_works_after_the_parent_directory_moves() {
+    let dir = TempDir::new("save-as-score-after-move");
+    let source = dir.path().join("before");
+    std::fs::create_dir_all(&source).unwrap();
+    let state = state_with_project(SONG, &source);
+    let initial = save_document(None, &state, None).unwrap();
+    let expected = std::fs::read(&initial.path).unwrap();
+    std::fs::rename(&source, dir.path().join("after")).unwrap();
+    let destination = dir.path().join("Score.ocp");
+    let saved = save_document(Some(destination.display().to_string()), &state, None).unwrap();
+    assert!(saved.published);
+    assert_eq!(std::fs::read(&destination).unwrap(), expected);
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&destination));
+}
+
+#[test]
+fn save_as_recovers_a_self_contained_project_after_its_folder_moves() {
+    use crate::state::clip_document::Candidate;
+    use crate::state::{UndoEdit, UndoScope};
+
+    let dir = TempDir::new("save-as-after-folder-move");
+    let root = dir.path().join("original");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let original = nested.join("Song.ocp");
+    let state = crate::state::AppState::new();
+    let edited = SONG.replace("120", "130");
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let before = &inner.authored.as_ref().unwrap().project;
+        let next = Candidate::parse_edit(edited.clone(), before).unwrap();
+        let revision = inner.revision;
+        inner
+            .commit_clip(
+                next,
+                UndoEdit::new("Tempo", UndoScope::Project),
+                revision,
+                None,
+            )
+            .unwrap();
+    }
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    assert!(save_document(None, &state, None).is_err());
+    assert!(state.lock_inner().dirty);
+
+    let target = dir.path().join("Recovered.ocp");
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
+    assert!(saved.published);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), edited);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("nested/Song.ocp")).unwrap(),
+        SONG
+    );
+    assert!(!original.exists());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_deref(), Some(target.as_path()));
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn save_as_does_not_bind_relative_media_to_a_different_file_after_its_folder_moves() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = TempDir::new("save-as-missing-relative-media");
+    let root = dir.path().join("original");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let original = nested.join("Song.ocp");
+    let source = "@project\n@clip hit | sample: \"hit.wav\"\n@track drums\n  clip: hit [0 - 1]\n";
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        inner.dirty = true;
+    }
+    std::fs::write(nested.join("hit.wav"), b"original media").unwrap();
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    let target = dir.path().join("Recovered.ocp");
+    let other_media = dir.path().join("hit.wav");
+    std::fs::write(&other_media, b"different media").unwrap();
+
+    assert!(save_document(Some(target.display().to_string()), &state, None).is_err());
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(other_media).unwrap(), b"different media");
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_deref(), Some(original.as_path()));
+    assert!(inner.dirty);
+}
+
+#[test]
 fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
     let (_dir, state) = saved_state("save-after-agent");
     let initial = save_document(None, &state, None).unwrap();
