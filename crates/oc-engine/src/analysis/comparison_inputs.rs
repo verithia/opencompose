@@ -1,0 +1,399 @@
+//! Pair admission for offline A/B analysis and matched listening.
+
+use std::io::{Read, Seek};
+use std::path::Path;
+
+use super::{
+    AudioBuffer, CompareOptions, ComparisonShape, PreparedComparisonWav, check_comparison_budget,
+    check_comparison_input, check_listening_pair_budget, prepare_comparison_wav,
+};
+use crate::audio_clip;
+
+/// Source times in seconds. Each file has its own frame clock.
+#[derive(Clone, Copy)]
+pub struct ComparisonWindow {
+    pub reference_start: f64,
+    pub candidate_start: f64,
+    pub duration: f64,
+}
+
+/// Listening converts the excerpts independently and has no alignment stage.
+pub enum ComparisonMode {
+    Metrics(CompareOptions),
+    ListeningOnly,
+}
+
+/// Decoded samples and the actual source position after rounding.
+pub struct ComparisonInput {
+    pub buffer: AudioBuffer,
+    pub start_s: f64,
+    pub decoded_to_stereo: bool,
+}
+
+/// A pair admitted together before comparison or listening.
+pub struct ComparisonPair {
+    pub reference: ComparisonInput,
+    pub candidate: ComparisonInput,
+}
+
+enum Pending<'a, R> {
+    Wav(PreparedComparisonWav<'a, R>),
+    Media(ComparisonInput),
+}
+
+impl<R: Read + Seek> Pending<'_, R> {
+    fn shape(&self) -> ComparisonShape {
+        match self {
+            Self::Wav(wav) => wav.shape(),
+            Self::Media(input) => (&input.buffer).into(),
+        }
+    }
+
+    fn finish(self) -> Result<ComparisonInput, String> {
+        match self {
+            Self::Wav(wav) => {
+                let (buffer, start_s) = wav.decode()?;
+                Ok(ComparisonInput {
+                    buffer,
+                    start_s,
+                    decoded_to_stereo: false,
+                })
+            }
+            Self::Media(input) => Ok(input),
+        }
+    }
+}
+
+fn stage_wav(
+    path: &Path,
+    window: Option<(f64, f64)>,
+) -> Result<Option<PreparedComparisonWav<'_, impl Read + Seek>>, String> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        return prepare_comparison_wav(path, window).map(Some);
+    }
+    Ok(None)
+}
+
+fn prepare<'a, R: Read + Seek>(
+    wav: Option<PreparedComparisonWav<'a, R>>,
+    path: &Path,
+    window: Option<(f64, f64)>,
+    other: Option<ComparisonShape>,
+) -> Result<Pending<'a, R>, String> {
+    if let Some(wav) = wav {
+        return Ok(Pending::Wav(wav));
+    }
+    let (buffer, start_s) = if let Some((start, duration)) = window {
+        decode_window(path, start, duration, other)?
+    } else {
+        (decode_stream(path, other)?, 0.0)
+    };
+    Ok(Pending::Media(ComparisonInput {
+        buffer,
+        start_s,
+        decoded_to_stereo: true,
+    }))
+}
+
+fn decode_window(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    other: Option<ComparisonShape>,
+) -> Result<(AudioBuffer, f64), String> {
+    let mut channels = vec![Vec::new(), Vec::new()];
+    let extent = audio_clip::visit_passage(path, start, duration, |event| {
+        match event {
+            audio_clip::PassageEvent::Start { rate, frames } => {
+                admit_pcm(
+                    ComparisonShape {
+                        sample_rate: rate,
+                        channels: 2,
+                        frames,
+                    },
+                    other,
+                )?;
+                for channel in &mut channels {
+                    channel
+                        .try_reserve_exact(frames)
+                        .map_err(|_| "Cannot reserve comparison PCM")?;
+                }
+            }
+            audio_clip::PassageEvent::Samples(block) => append_stereo(&mut channels, block),
+        }
+        Ok(())
+    })?;
+    let rate = f64::from(extent.sample_rate);
+    require_complete_passage(
+        channels[0].len(),
+        extent.requested_frames,
+        extent.source_frames,
+        rate,
+    )?;
+    Ok((
+        AudioBuffer {
+            sample_rate: extent.sample_rate,
+            channels,
+        },
+        extent.first_frame as f64 / rate,
+    ))
+}
+
+fn admit_pcm(shape: ComparisonShape, other: Option<ComparisonShape>) -> Result<(), String> {
+    match other {
+        Some(peer) => check_listening_pair_budget(peer, shape),
+        None => check_comparison_input(shape),
+    }
+}
+
+impl AudioBuffer {
+    /// Convert the decoder's interleaved stereo to analysis channels.
+    pub fn from_decoded_stereo(audio: &audio_clip::DecodedAudio) -> Self {
+        let mut channels = vec![
+            Vec::with_capacity(audio.frames()),
+            Vec::with_capacity(audio.frames()),
+        ];
+        append_stereo(&mut channels, &audio.samples);
+        Self {
+            sample_rate: audio.sample_rate,
+            channels,
+        }
+    }
+
+    /// Analysis requires the full requested interval, even for a short final packet.
+    pub fn from_passage(passage: audio_clip::DecodedPassage) -> Result<(Self, f64), String> {
+        let rate = f64::from(passage.audio.sample_rate);
+        require_complete_passage(
+            passage.audio.frames(),
+            passage.requested_frames,
+            passage.source_frames,
+            rate,
+        )?;
+        Ok((
+            Self::from_decoded_stereo(&passage.audio),
+            passage.first_frame as f64 / rate,
+        ))
+    }
+}
+
+fn require_complete_passage(
+    actual: usize,
+    requested: usize,
+    source_frames: Option<usize>,
+    rate: f64,
+) -> Result<(), String> {
+    if actual != requested {
+        let total = source_frames.ok_or("Incomplete audio passage")?;
+        return Err(format!(
+            "Audio passage exceeds the source duration of {:.6} s",
+            total as f64 / rate
+        ));
+    }
+    Ok(())
+}
+
+fn append_stereo(channels: &mut [Vec<f64>], samples: &[f32]) {
+    for frame in samples.chunks_exact(2) {
+        channels[0].push(f64::from(frame[0]));
+        channels[1].push(f64::from(frame[1]));
+    }
+}
+
+// Packet counts may be estimates. Charge each block before retaining its
+// samples, without holding a second interleaved copy of the entire stream.
+fn decode_stream(path: &Path, other: Option<ComparisonShape>) -> Result<AudioBuffer, String> {
+    let mut channels = vec![Vec::new(), Vec::new()];
+    let max_frames = super::comparison_budget::remaining_stereo_frames(other);
+    let mut first_rate = None;
+    let sample_rate = audio_clip::visit_native_packets(path, |block, rate| {
+        if *first_rate.get_or_insert(rate) != rate {
+            return Err("Comparison stream changes sample rate".into());
+        }
+        let frames = channels[0]
+            .len()
+            .checked_add(block.len() / 2)
+            .ok_or("Comparison frame count overflow")?;
+        let shape = ComparisonShape {
+            sample_rate: rate,
+            channels: 2,
+            frames,
+        };
+        admit_pcm(shape, other)?;
+        if frames > channels[0].capacity() {
+            // Bound geometric growth at the remaining joint allowance.
+            let capacity = frames.next_power_of_two().min(max_frames);
+            for channel in &mut channels {
+                channel
+                    .try_reserve_exact(capacity - channel.len())
+                    .map_err(|_| "Cannot reserve comparison PCM")?;
+            }
+        }
+        append_stereo(&mut channels, block);
+        Ok(())
+    })?;
+    // The next input can use the entire remaining budget.
+    for channel in &mut channels {
+        channel.shrink_to_fit();
+    }
+    Ok(AudioBuffer {
+        sample_rate,
+        channels,
+    })
+}
+
+/// Admit the requested ranges before reading WAV payloads. Compressed sources
+/// charge their actual decoded frames because the header can be an estimate.
+pub fn read_comparison_pair(
+    reference: &Path,
+    candidate: &Path,
+    window: Option<ComparisonWindow>,
+    mode: ComparisonMode,
+) -> Result<ComparisonPair, String> {
+    let reference_error = |error: String| format!("comparison reference failed: {error}");
+    let candidate_error = |error: String| format!("comparison candidate failed: {error}");
+    let reference_window = window.map(|w| (w.reference_start, w.duration));
+    let candidate_window = window.map(|w| (w.candidate_start, w.duration));
+    let reference_wav = stage_wav(reference, reference_window).map_err(reference_error)?;
+    let candidate_wav = stage_wav(candidate, candidate_window).map_err(candidate_error)?;
+    let candidate_shape = candidate_wav.as_ref().map(PreparedComparisonWav::shape);
+    let reference = prepare(reference_wav, reference, reference_window, candidate_shape)
+        .map_err(reference_error)?;
+    let candidate = prepare(
+        candidate_wav,
+        candidate,
+        candidate_window,
+        Some(reference.shape()),
+    )
+    .map_err(candidate_error)?;
+    match mode {
+        ComparisonMode::Metrics(options) => {
+            check_comparison_budget(reference.shape(), candidate.shape(), options)
+        }
+        ComparisonMode::ListeningOnly => {
+            check_listening_pair_budget(reference.shape(), candidate.shape())
+        }
+    }
+    .map_err(|error| format!("comparison failed: {error}"))?;
+    Ok(ComparisonPair {
+        reference: reference.finish().map_err(reference_error)?,
+        candidate: candidate.finish().map_err(candidate_error)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unequal_rate_comparison_excerpts_match_direct_decoded_pcm() {
+        let directory = tempfile::tempdir().unwrap();
+        let compressed =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sf3-tone-22050.ogg");
+        let wav = directory.path().join("candidate.wav");
+        let candidate_rate = 16_001;
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: candidate_rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for index in 0..candidate_rate {
+            writer
+                .write_sample((index as f32 * 0.05).sin() * 0.1)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let media = audio_clip::decode(&compressed).unwrap();
+        let duration = media.frames() as f64 / f64::from(media.sample_rate) / 3.0;
+        let window = ComparisonWindow {
+            reference_start: duration / 2.0,
+            candidate_start: 0.151_234,
+            duration,
+        };
+        let old_reference =
+            audio_clip::decode_passage(&compressed, window.reference_start, duration).unwrap();
+        let (reference, reference_start) = AudioBuffer::from_passage(old_reference).unwrap();
+        let (candidate, candidate_start) =
+            super::super::read_wav_window(&wav, window.candidate_start, duration).unwrap();
+        let options = CompareOptions {
+            allow_mismatch: true,
+            ..CompareOptions::default()
+        };
+        let pair = read_comparison_pair(
+            &compressed,
+            &wav,
+            Some(window),
+            ComparisonMode::Metrics(options),
+        )
+        .unwrap();
+        assert_eq!(pair.reference.start_s, reference_start);
+        assert_eq!(pair.candidate.start_s, candidate_start);
+        assert_eq!(pair.reference.buffer.channels, reference.channels);
+        assert_eq!(pair.candidate.buffer.channels, candidate.channels);
+        let report = |reference, candidate| {
+            serde_json::to_value(
+                super::super::compare_buffers("left", reference, "right", candidate, options)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            report(&pair.reference.buffer, &pair.candidate.buffer),
+            report(&reference, &candidate)
+        );
+
+        let incomplete = ComparisonWindow {
+            reference_start: 2.5 * duration,
+            candidate_start: 0.0,
+            duration,
+        };
+        let error = read_comparison_pair(
+            &compressed,
+            &wav,
+            Some(incomplete),
+            ComparisonMode::ListeningOnly,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.contains("Audio passage exceeds the source duration"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn comparison_stages_candidate_wav_before_decoding_reference_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let reference = directory.path().join("broken.ogg");
+        std::fs::write(&reference, b"invalid media").unwrap();
+        let candidate = directory.path().join("wide.wav");
+        hound::WavWriter::create(
+            &candidate,
+            hound::WavSpec {
+                channels: 3,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap()
+        .finalize()
+        .unwrap();
+        let error =
+            read_comparison_pair(&reference, &candidate, None, ComparisonMode::ListeningOnly)
+                .err()
+                .unwrap();
+        assert_eq!(
+            error,
+            "comparison candidate failed: only mono and stereo files are supported"
+        );
+    }
+}

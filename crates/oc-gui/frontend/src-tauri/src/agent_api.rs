@@ -1857,8 +1857,9 @@ pub(crate) fn audio_analyze_request(
                     .into(),
             );
         }
-        let (buffer, decoded, start) = read_comparison_input(&path, start, Some(duration))
-            .map_err(|error| format!("Mono fold analysis failed: {error}"))?;
+        let (buffer, decoded, start) =
+            read_passage_input(std::path::Path::new(&path), start, duration, 0)
+                .map_err(|error| format!("Mono fold analysis failed: {error}"))?;
         let report = oc_engine::analysis::mono_fold_octaves(&buffer)?;
         let warnings = if decoded {
             vec![
@@ -1886,8 +1887,9 @@ pub(crate) fn audio_analyze_request(
                 "Level analysis needs a nonnegative start and a duration up to 30 seconds".into(),
             );
         }
-        let (buffer, decoded, start) = read_comparison_input(&path, start, Some(duration))
-            .map_err(|error| format!("Level analysis failed: {error}"))?;
+        let (buffer, decoded, start) =
+            read_passage_input(std::path::Path::new(&path), start, duration, 0)
+                .map_err(|error| format!("Level analysis failed: {error}"))?;
         let warnings = if decoded {
             vec!["Media decoded to stereo for level analysis."]
         } else {
@@ -1943,8 +1945,9 @@ pub(crate) fn audio_analyze_request(
                 "Beat grid needs a nonnegative start and a duration of 4 to 30 seconds".into(),
             );
         }
-        let (buffer, _, start) = read_comparison_input(&path, start, Some(duration))
-            .map_err(|error| format!("Beat grid analysis failed: {error}"))?;
+        let (buffer, _, start) =
+            read_passage_input(std::path::Path::new(&path), start, duration, 0)
+                .map_err(|error| format!("Beat grid analysis failed: {error}"))?;
         let evidence = oc_engine::analysis::beat_evidence::estimate(&buffer, start);
         return Ok(json!({
             "path": path,
@@ -1978,34 +1981,9 @@ fn read_analysis_media(
     }
     let decoded = oc_engine::audio_clip::decode(source)?;
     Ok((
-        stereo_analysis_buffer(decoded.sample_rate, &decoded.samples),
+        oc_engine::analysis::AudioBuffer::from_decoded_stereo(&decoded),
         true,
     ))
-}
-
-fn stereo_analysis_buffer(sample_rate: u32, samples: &[f32]) -> oc_engine::analysis::AudioBuffer {
-    let mut left = Vec::with_capacity(samples.len() / 2);
-    let mut right = Vec::with_capacity(samples.len() / 2);
-    for frame in samples.chunks_exact(2) {
-        left.push(f64::from(frame[0]));
-        right.push(f64::from(frame[1]));
-    }
-    oc_engine::analysis::AudioBuffer {
-        sample_rate,
-        channels: vec![left, right],
-    }
-}
-
-fn read_comparison_input(
-    path: &str,
-    start: f64,
-    duration: Option<f64>,
-) -> Result<(oc_engine::analysis::AudioBuffer, bool, f64), String> {
-    let path = std::path::Path::new(path);
-    let Some(duration) = duration else {
-        return read_analysis_media(path).map(|(buffer, decoded)| (buffer, decoded, 0.0));
-    };
-    read_passage_input(path, start, duration, 0)
 }
 
 fn read_passage_input(
@@ -2023,22 +2001,8 @@ fn read_passage_input(
     }
     let passage =
         oc_engine::audio_clip::decode_passage_with_lead(path, start, duration, lead_frames)?;
-    let rate = passage.audio.sample_rate;
-    if passage.audio.frames() != passage.requested_frames {
-        let total = passage
-            .source_frames
-            .expect("a short decode reached the end");
-        return Err(format!(
-            "Audio passage exceeds the source duration of {:.6} s",
-            total as f64 / f64::from(rate)
-        ));
-    }
-    let actual = passage.first_frame as f64 / f64::from(rate);
-    Ok((
-        stereo_analysis_buffer(rate, &passage.audio.samples),
-        true,
-        actual,
-    ))
+    let (buffer, actual) = oc_engine::analysis::AudioBuffer::from_passage(passage)?;
+    Ok((buffer, true, actual))
 }
 
 pub fn audio_compare_tool(args: &Value) -> Result<Value, String> {
@@ -2087,26 +2051,37 @@ pub(crate) fn audio_compare_request(
     {
         return Err("Comparison starts must be finite and nonnegative".into());
     }
-    let (reference_buffer, reference_decoded, reference_start) =
-        read_comparison_input(&reference, reference_start.unwrap_or(0.0), duration)
-            .map_err(|error| format!("comparison reference failed: {error}"))?;
-    let (candidate_buffer, candidate_decoded, candidate_start) =
-        read_comparison_input(&candidate, candidate_start.unwrap_or(0.0), duration)
-            .map_err(|error| format!("comparison candidate failed: {error}"))?;
+    use oc_engine::analysis::{ComparisonMode, ComparisonWindow, read_comparison_pair};
+    let pair = read_comparison_pair(
+        reference.as_ref(),
+        candidate.as_ref(),
+        duration.map(|duration| ComparisonWindow {
+            duration,
+            reference_start: reference_start.unwrap_or_default(),
+            candidate_start: candidate_start.unwrap_or_default(),
+        }),
+        if listening_only {
+            ComparisonMode::ListeningOnly
+        } else {
+            ComparisonMode::Metrics(options)
+        },
+    )?;
+    let reference_buffer = &pair.reference.buffer;
+    let candidate_buffer = &pair.candidate.buffer;
     let mut result = if listening_only {
         json!({"listening_only": true, "reference": {"path": reference}, "candidate": {"path": candidate}})
     } else {
         let mut report = oc_engine::analysis::compare_buffers(
             &reference,
-            &reference_buffer,
+            reference_buffer,
             &candidate,
-            &candidate_buffer,
+            candidate_buffer,
             options,
         )
         .map_err(|error| format!("comparison failed: {error}"))?;
         for (role, decoded) in [
-            ("Reference", reference_decoded),
-            ("Candidate", candidate_decoded),
+            ("Reference", pair.reference.decoded_to_stereo),
+            ("Candidate", pair.candidate.decoded_to_stereo),
         ] {
             if decoded {
                 report.warnings.push(format!("{role} media decoded to stereo for comparison; channels describes the analyzed signal, not the source channel count."));
@@ -2116,16 +2091,16 @@ pub(crate) fn audio_compare_request(
     };
     if duration.is_some() {
         result["window"] = json!({
-            "reference_start_s": reference_start,
-            "reference_end_s": reference_start + reference_buffer.duration_s(),
-            "candidate_start_s": candidate_start,
-            "candidate_end_s": candidate_start + candidate_buffer.duration_s(),
+            "reference_start_s": pair.reference.start_s,
+            "reference_end_s": pair.reference.start_s + reference_buffer.duration_s(),
+            "candidate_start_s": pair.candidate.start_s,
+            "candidate_end_s": pair.candidate.start_s + candidate_buffer.duration_s(),
         });
     }
     if let Some((channel, rate)) = listening_format {
         result["listening"] = to_value(commands::listening_pair(
-            &reference_buffer,
-            &candidate_buffer,
+            reference_buffer,
+            candidate_buffer,
             channel,
             rate,
         )?)?;
@@ -4855,6 +4830,32 @@ providers:
         );
         drop(staged);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audio_compare_charges_mixed_inputs_before_reading_the_wav_payload() {
+        let dir = oc_test_support::temp_dir("agent-compare", "mixed-budget");
+        let wav = dir.join("reference.WAV");
+        write_two_tone_wav(&wav, 0.0);
+        // A mono PCM16 header claims the entire 192 MiB f64 allowance.
+        // With no payload, decoding either WAV first would report truncation.
+        let mut header = std::fs::read(&wav).unwrap();
+        let bytes = 48_u32 * 1024 * 1024;
+        header[4..8].copy_from_slice(&(36 + bytes).to_le_bytes());
+        header[40..44].copy_from_slice(&bytes.to_le_bytes());
+        std::fs::write(&wav, header).unwrap();
+        let ogg = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../oc-engine/tests/fixtures/sf3-tone-22050.ogg");
+        for (reference, candidate) in [(&wav, &ogg), (&ogg, &wav)] {
+            let error = audio_compare_tool(&json!({
+                "reference": reference, "candidate": candidate, "allow_mismatch": true,
+            }))
+            .unwrap_err();
+            assert!(
+                error.contains("pair exceeds the decoded PCM budget"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

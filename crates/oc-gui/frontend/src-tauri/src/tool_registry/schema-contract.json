@@ -3260,7 +3260,7 @@
           "type": "integer"
         },
         "duration": {
-          "description": "Shared passage length in seconds, greater than 0 and at most 30; omit for whole files",
+          "description": "Passage length in seconds, greater than 0 and at most 30. Omit for whole files. If a comparison exceeds its memory or work budget, retry with a shorter passage.",
           "type": "number"
         },
         "listen": {

@@ -134,6 +134,13 @@ files whose sample rates or lengths differ; pass `allow_mismatch: true` to
 compare them anyway. The absolute score's `value` uses the v1.3.0 formula, and
 `previous_value` reproduces the v1.2.0 number.
 
+For long files, compare passages. Set `duration` in seconds (up to 30) and
+use `reference_start` and `candidate_start` to line up the same phrase.
+Both files must contain the entire passage. If the comparison exceeds its
+memory or analysis limits, shorten the passage. For matched listening without
+scores, set `listen: true` and `listening_only: true` with a duration of
+0.4 to 8 seconds.
+
 ## The transaction model
 
 A batch of edits reaches the project as one change, or not at all.
