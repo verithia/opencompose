@@ -59,6 +59,22 @@ pub struct EncodeSpec {
     pub channels: u16,
 }
 
+/// An explicit MP3 rate selection overrides the project's saved mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mp3Rate {
+    Bitrate(u32),
+    VbrQuality(u8),
+}
+
+/// An invalid combination of export options, before container validation.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum Mp3RateOverrideError {
+    #[error("choose either MP3 bitrate or VBR quality")]
+    ConflictingOptions,
+    #[error("MP3 rate options require an MP3 export")]
+    WrongContainer(Mp3Rate),
+}
+
 impl EncodeSpec {
     /// The project's declared export choice at `sample_rate`.
     pub fn for_project(project: &Project, sample_rate: u32) -> Self {
@@ -83,6 +99,32 @@ impl EncodeSpec {
             sample_rate,
             channels: 2,
         }
+    }
+
+    /// Apply the request's rate choice, leaving saved project preferences
+    /// alone when neither option was supplied.
+    pub fn apply_mp3_rate_override(
+        &mut self,
+        bitrate: Option<u32>,
+        vbr_quality: Option<u8>,
+    ) -> Result<(), Mp3RateOverrideError> {
+        let rate = match (bitrate, vbr_quality) {
+            (None, None) => return Ok(()),
+            (Some(rate), None) => Mp3Rate::Bitrate(rate),
+            (None, Some(quality)) => Mp3Rate::VbrQuality(quality),
+            (Some(_), Some(_)) => return Err(Mp3RateOverrideError::ConflictingOptions),
+        };
+        if self.container != ExportContainer::Mp3 {
+            return Err(Mp3RateOverrideError::WrongContainer(rate));
+        }
+        match rate {
+            Mp3Rate::Bitrate(rate) => {
+                self.mp3.bitrate = rate;
+                self.mp3.vbr_quality = None;
+            }
+            Mp3Rate::VbrQuality(quality) => self.mp3.vbr_quality = Some(quality),
+        }
+        Ok(())
     }
 
     /// Sample depth the selected container writes.

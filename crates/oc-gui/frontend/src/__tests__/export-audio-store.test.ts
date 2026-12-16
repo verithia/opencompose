@@ -291,7 +291,7 @@ describe("renderAudio", () => {
   it("surfaces a failed render instead of swallowing it", async () => {
     installAuditBackend((command) => {
       if (command === "get_project") return snapshot();
-      if (command === "render_audio") throw "Export cancelled at the encoding checkpoint; nothing was published";
+      if (command === "render_audio") throw { code: "failed", message: "Could not read cancelled.wav" };
       return undefined;
     });
     await store.initProject();
@@ -302,7 +302,7 @@ describe("renderAudio", () => {
         output_path: "/tmp/mix.wav",
         options: { container: "wav", depth: "i16", dither: false, sample_rate: 44_100 },
       }),
-    ).rejects.toBe("Export cancelled at the encoding checkpoint; nothing was published");
+    ).rejects.toMatchObject({ code: "failed", message: "Could not read cancelled.wav" });
   });
 });
 

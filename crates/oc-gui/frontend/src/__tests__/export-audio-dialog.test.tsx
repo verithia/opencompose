@@ -339,11 +339,12 @@ describe("audio export dialog", () => {
       i18n.t("export.audio.phaseEncodingFlac"),
     );
 
-    reject(new Error("FLAC encoding failed: block size"));
+    const failure = "FLAC encoding failed while writing cancelled.flac";
+    reject({ code: "failed", message: failure });
     await settle();
-    expect(view.container.querySelector(".export-audio-error")?.textContent).toBe(
-      i18n.t("export.audio.flacFailed", { error: "FLAC encoding failed: block size" }),
-    );
+    const notice = view.container.querySelector<HTMLElement>(".export-audio-error");
+    expect(notice?.textContent).toBe(i18n.t("export.audio.flacFailed", { error: failure }));
+    expect(notice?.dataset.cancelled).toBe("false");
   });
 
   it("takes an MP3 bitrate, hides the depth and dither, and estimates the CBR size", async () => {
@@ -408,6 +409,7 @@ describe("audio export dialog", () => {
 
   it("switches MP3 to VBR and says the CBR bitrate no longer applies", async () => {
     await load(snapshot());
+    saveDialogMock.mockResolvedValue("/tmp/mix.mp3");
     const view = await mountDialog();
     fireEvent.click(formatButton(view.container, "mp3"));
     await settle();
@@ -434,6 +436,14 @@ describe("audio export dialog", () => {
     expect(
       view.container.querySelector(".export-audio-mp3-estimate")?.textContent,
     ).toContain("CBR at 192 kbps");
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    backend({ render_audio: () => result({ container: "mp3", path: "/tmp/mix.mp3" }) }, snapshot());
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+    const request = getLastCallArgs("render_audio")?.request as { options: Record<string, unknown> };
+    expect(request.options.mp3_vbr).toBe(2);
+    expect(request.options.mp3_bitrate).toBeUndefined();
   });
 
   it("renders MP3 with the chosen bitrate and stores the choice", async () => {
@@ -713,7 +723,7 @@ describe("audio export dialog", () => {
       i18n.t("export.audio.cancelling"),
     );
 
-    reject(new Error("Export cancelled at the encoding checkpoint; nothing was published"));
+    reject({ code: "cancelled", message: "Export cancelled at the encoding checkpoint; nothing was published" });
     await settle();
     expect(view.container.querySelector(".export-audio-error")?.textContent).toBe(
       "Export cancelled at the encoding checkpoint; nothing was published",
@@ -752,7 +762,7 @@ describe("audio export dialog", () => {
     // The window stays open until the worker answers.
     expect(onClose).not.toHaveBeenCalled();
 
-    reject(new Error("Export cancelled at the rendering checkpoint; nothing was published"));
+    reject({ code: "cancelled", message: "Export cancelled at the rendering checkpoint; nothing was published" });
     await settle();
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(

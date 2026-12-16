@@ -564,26 +564,45 @@ fn a_failed_stems_export_leaves_no_partial_set() {
 }
 
 #[test]
-fn a_stems_publish_failure_leaves_no_partial_set() {
+fn a_stems_publish_failure_preserves_existing_outputs() {
+    use crate::commands::render::{render_stems_off_thread, render_stems_snapshot};
+
     let state = render_state();
     let dir = output_dir("stems-publish-failed");
-    // The manifest moves last; a directory in its place fails that last move
-    // after every stem WAV already moved.
-    std::fs::create_dir(dir.join("stems.json")).unwrap();
-    let result = tauri::async_runtime::block_on(crate::commands::render::render_stems_off_thread(
-        &state,
-        dir.display().to_string(),
-        None,
-        crate::commands::render::render_stems_snapshot,
-    ));
-    let error = result.unwrap_err();
+    let export = || {
+        tauri::async_runtime::block_on(render_stems_off_thread(
+            &state,
+            dir.display().to_string(),
+            None,
+            render_stems_snapshot,
+        ))
+    };
+    export().expect("publish the original stem set");
+
+    let manifest = dir.join("stems.json");
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    let expected = stems_in(&dir);
+    let originals = expected
+        .iter()
+        .filter(|name| *name != "stems.json")
+        .map(|name| {
+            let path = dir.join(name);
+            let contents = format!("previous bytes for {name}").into_bytes();
+            std::fs::write(&path, &contents).unwrap();
+            (path, contents)
+        })
+        .collect::<Vec<_>>();
+    assert!(!originals.is_empty());
+
+    let error = export().unwrap_err();
     assert!(error.contains("failed to publish"), "{error}");
-    assert_eq!(
-        stems_in(&dir),
-        [String::from("stems.json")],
-        "a failed publish left a partial stem set"
-    );
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(stems_in(&dir), expected);
+    assert!(manifest.is_dir());
+    for (path, contents) in originals {
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1810,6 +1829,89 @@ fn an_mp3_export_writes_an_mp3_file_at_the_chosen_bitrate() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn conflicting_mp3_rate_options_refuse_before_replacing_the_mix() {
+    use crate::commands::render::{ExportError, ExportOverrides, ExportScope, RenderAudioRequest};
+    use oc_dsl::ast::ExportContainer;
+
+    let state = render_state();
+    let dir = output_dir("mp3-conflict");
+    let output = dir.join("mix.mp3");
+    std::fs::write(&output, b"previous mix").unwrap();
+    let result = tauri::async_runtime::block_on(crate::commands::render::render_mix_off_thread(
+        &state,
+        RenderAudioRequest {
+            scope: ExportScope::Mix,
+            output_path: Some(output.display().to_string()),
+            directory: None,
+            stem_name: None,
+            pre_roll: None,
+            options: ExportOverrides {
+                container: Some(ExportContainer::Mp3),
+                mp3_bitrate: Some(192),
+                mp3_vbr: Some(2),
+                ..Default::default()
+            },
+        },
+        None,
+    ));
+    assert!(
+        matches!(result, Err(ExportError::Failed(message)) if message.contains("either MP3 bitrate or VBR quality"))
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous mix");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn export_cancelled_text_only_reports_failure_when_the_engine_did_not_cancel() {
+    use crate::commands::render::ExportError;
+    use oc_engine::render_cancel::RenderError;
+
+    let diagnostic = "Failed to decode cancelled.wav".to_string();
+    let outcome = ExportError::from(RenderError::Message(diagnostic.clone()));
+    assert_eq!(
+        serde_json::to_value(outcome).unwrap(),
+        serde_json::json!({ "code": "failed", "message": diagnostic })
+    );
+    assert_eq!(
+        serde_json::to_value(ExportError::from(RenderError::Cancelled)).unwrap()["code"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn cancellation_before_stem_publication_preserves_the_previous_set() {
+    use crate::commands::render::{render_stems_off_thread, render_stems_snapshot};
+
+    let state = render_state();
+    let dir = output_dir("cancel-existing-stems");
+    let prior_manifest = dir.join("stems.json");
+    let prior_mix = dir.join("previous-mix.wav");
+    std::fs::write(&prior_manifest, b"previous manifest").unwrap();
+    std::fs::write(&prior_mix, b"previous mix").unwrap();
+    let result = tauri::async_runtime::block_on(render_stems_off_thread(
+        &state,
+        dir.display().to_string(),
+        None,
+        |snapshot, staging| {
+            let token = snapshot.cancel.clone().unwrap();
+            let summary = render_stems_snapshot(snapshot, staging)?;
+            token.cancel();
+            Ok(summary)
+        },
+    ));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("cancelled at the publishing checkpoint")
+    );
+    assert_eq!(std::fs::read(prior_manifest).unwrap(), b"previous manifest");
+    assert_eq!(std::fs::read(prior_mix).unwrap(), b"previous mix");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The MP3 options belong to MP3: another container refuses them, and MP3
 /// refuses the WAV-only ones.
 #[test]
@@ -1927,11 +2029,20 @@ fn a_cancelled_flac_export_leaves_no_file() {
     state.request_export_cancel();
     let checkpoint = crate::commands::render::cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::commands::render::ExportError::Cancelled(_)
+    ));
     assert!(
-        error.contains("cancelled at the publishing checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the publishing checkpoint"),
         "{error}"
     );
-    drop(staged);
+    assert!(matches!(
+        staged.publish(&state),
+        Err(crate::commands::render::ExportError::Cancelled(_))
+    ));
     assert!(!output.exists(), "a cancelled FLAC export must not publish");
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
@@ -2012,7 +2123,10 @@ fn a_cancelled_render_keeps_the_previous_export_and_the_cache_clean() {
         Ok(_) => panic!("a cancelled render staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        matches!(error, crate::commands::render::ExportError::Cancelled(_)),
+        "{error}"
+    );
     assert_eq!(
         std::fs::read(&output).unwrap(),
         b"previous export",
@@ -2060,7 +2174,7 @@ fn a_destination_under_a_file_fails_before_rendering() {
         Ok(_) => panic!("an impossible destination staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cannot write"), "{error}");
+    assert!(error.to_string().contains("cannot write"), "{error}");
     assert_eq!(std::fs::read(&parent).unwrap(), b"file");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2094,7 +2208,7 @@ fn a_read_only_destination_fails_before_rendering() {
         Ok(_) => panic!("a read-only destination staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cannot write"), "{error}");
+    assert!(error.to_string().contains("cannot write"), "{error}");
     // Leave the temp directory removable.
     std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -2128,7 +2242,7 @@ fn a_failed_publish_keeps_the_target_and_removes_the_staged_file() {
     std::fs::create_dir(&output).unwrap();
     std::fs::write(output.join("keep.txt"), b"keep").unwrap();
     let error = staged.publish(&state).unwrap_err();
-    assert!(error.contains("failed to publish"), "{error}");
+    assert!(error.to_string().contains("failed to publish"), "{error}");
     assert!(output.is_dir(), "the target is untouched");
     assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"keep");
     let staged_names: Vec<_> = std::fs::read_dir(&dir)
@@ -2173,7 +2287,9 @@ fn a_cancelled_export_leaves_no_file_at_all() {
         Err(error) => error,
     };
     assert!(
-        error.contains("cancelled at the start checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the start checkpoint"),
         "{error}"
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -2215,8 +2331,14 @@ fn a_cancelled_export_leaves_no_file_at_all() {
     state.request_export_cancel();
     let checkpoint = cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::commands::render::ExportError::Cancelled(_)
+    ));
     assert!(
-        error.contains("cancelled at the publishing checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the publishing checkpoint"),
         "{error}"
     );
     drop(staged);
@@ -2434,5 +2556,8 @@ fn gui_export_worker_override_preserves_cancellation() {
         Ok(_) => panic!("cancelled GUI export must not publish audio"),
         Err(error) => error,
     };
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        matches!(error, crate::commands::render::ExportError::Cancelled(_)),
+        "{error}"
+    );
 }

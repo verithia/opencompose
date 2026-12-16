@@ -101,8 +101,25 @@ export const previewBlock = (
 ) => startNativeAudio(() => invoke<string[]>("preview_block", {
   trackIndex, start, end, startPaused, audioClipName,
 }));
-export const renderAudio = (request: RenderAudioRequest) =>
-  invoke<RenderAudioResult>("render_audio", { request });
+export class RenderAudioError extends Error {
+  readonly code: "cancelled" | "failed";
+
+  constructor(code: "cancelled" | "failed", message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+export async function renderAudio(request: RenderAudioRequest): Promise<RenderAudioResult> {
+  try {
+    return await invoke<RenderAudioResult>("render_audio", { request });
+  } catch (cause) {
+    const error = cause as { code?: unknown; message?: unknown } | null;
+    const code = error?.code === "cancelled" ? "cancelled" : "failed";
+    const message = typeof error?.message === "string" ? error.message : String(cause);
+    throw new RenderAudioError(code, message);
+  }
+}
 export const cancelExport = () => invoke<void>("cancel_export");
 export const exportTargetExists = (path: string) =>
   invoke<boolean>("export_target_exists", { path });

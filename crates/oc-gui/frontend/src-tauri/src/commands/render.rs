@@ -137,21 +137,14 @@ pub(crate) fn resolve_export_options(
     if let Some(dither) = overrides.dither {
         spec.wav.dither = dither;
     }
-    if (overrides.mp3_bitrate.is_some() || overrides.mp3_vbr.is_some())
-        && spec.container != ExportContainer::Mp3
-    {
-        return Err(format!(
-            "the MP3 bitrate and quality only apply to an MP3 export; this one writes {}",
-            spec.container
-        ));
-    }
-    if let Some(bitrate) = overrides.mp3_bitrate {
-        spec.mp3.bitrate = bitrate;
-        spec.mp3.vbr_quality = None;
-    }
-    if let Some(quality) = overrides.mp3_vbr {
-        spec.mp3.vbr_quality = Some(quality);
-    }
+    spec.apply_mp3_rate_override(overrides.mp3_bitrate, overrides.mp3_vbr)
+        .map_err(|error| match error {
+            oc_engine::encode::Mp3RateOverrideError::ConflictingOptions => error.to_string(),
+            oc_engine::encode::Mp3RateOverrideError::WrongContainer(_) => format!(
+                "the MP3 bitrate and quality only apply to an MP3 export; this one writes {}",
+                spec.container
+            ),
+        })?;
     spec.validate()?;
     Ok(spec)
 }
@@ -566,28 +559,10 @@ fn check_publish_guard(
     Ok(())
 }
 
-/// Publish the output and a clean cache only if no edit or newer render won.
-fn publish_offline_output(
-    state: &AppState,
-    pending: &mut PendingOutput,
-    output: &Path,
-    content_epoch: u64,
-    generation: u64,
-    sample_rate: u32,
-    cache: RenderCache,
-) -> Result<(), String> {
-    let inner = state.lock_inner();
-    check_publish_guard(&inner, content_epoch, generation)?;
-    pending.publish(output)?;
-    if !cache.is_dirty() {
-        state.store_range_cache_locked(content_epoch, sample_rate, cache);
-    }
-    Ok(())
-}
-
+/// Render the captured project without holding application state.
 pub(crate) fn render_offline_snapshot(
     snapshot: OfflineRenderSnapshot,
-) -> Result<(Vec<f32>, RenderCache), String> {
+) -> Result<(Vec<f32>, RenderCache), ExportError> {
     render_offline_snapshot_using_cache(snapshot, RenderCache::new())
 }
 
@@ -596,9 +571,7 @@ pub(crate) fn render_offline_snapshot(
 pub(crate) fn render_offline_snapshot_using_cache(
     snapshot: OfflineRenderSnapshot,
     cache: RenderCache,
-) -> Result<(Vec<f32>, RenderCache), String> {
-    use oc_engine::render_cancel::RenderError;
-
+) -> Result<(Vec<f32>, RenderCache), ExportError> {
     let mut plugin_instances = snapshot.plugin_instances;
     let minimum_duration = crate::project_extent::section_seconds(&snapshot.project)?;
     oc_engine::render::render_full_for_export_with_options_and_cache(
@@ -615,10 +588,7 @@ pub(crate) fn render_offline_snapshot_using_cache(
         },
         cache,
     )
-    .map_err(|error| match error {
-        RenderError::Cancelled => cancelled_message("rendering"),
-        RenderError::Message(message) => message,
-    })
+    .map_err(ExportError::from)
 }
 
 /// A rendered mix staged beside its target, waiting for the publish guard.
@@ -629,22 +599,22 @@ pub(crate) struct StagedRender {
     generation: u64,
     spec: EncodeSpec,
     cache: RenderCache,
+    cancel: Option<oc_engine::render_cancel::CancelToken>,
     report: EncodeReport,
     frames: usize,
 }
 
 impl StagedRender {
     /// Publish only if no edit or newer render won; otherwise the staged WAV drops.
-    pub(crate) fn publish(mut self, state: &AppState) -> Result<(), String> {
-        publish_offline_output(
-            state,
-            &mut self.pending,
-            &self.output,
-            self.content_epoch,
-            self.generation,
-            self.spec.sample_rate,
-            self.cache,
-        )
+    pub(crate) fn publish(mut self, state: &AppState) -> Result<(), ExportError> {
+        let inner = state.lock_inner();
+        check_export_cancel(self.cancel.as_ref(), "publishing")?;
+        check_publish_guard(&inner, self.content_epoch, self.generation)?;
+        self.pending.publish(&self.output)?;
+        if !self.cache.is_dirty() {
+            state.store_range_cache_locked(self.content_epoch, self.spec.sample_rate, self.cache);
+        }
+        Ok(())
     }
 }
 
@@ -685,26 +655,67 @@ pub(super) fn engine_progress(
     })
 }
 
-/// True when a backend error is the cancellation path rather than a failure.
-pub(crate) fn is_cancelled(error: &str) -> bool {
-    error.contains("cancelled") || error == oc_engine::render_cancel::CANCELLED_MESSAGE
+/// Export failures crossing the desktop command boundary.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "code", content = "message", rename_all = "snake_case")]
+pub enum ExportError {
+    Cancelled(String),
+    Failed(String),
 }
 
-/// The sentence the dialog shows when the render stopped on request.
-fn cancelled_message(checkpoint: &str) -> String {
-    format!("Export cancelled at the {checkpoint} checkpoint; nothing was published")
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for ExportError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<ExportError> for String {
+    fn from(error: ExportError) -> Self {
+        error.to_string()
+    }
+}
+
+impl From<oc_engine::render_cancel::RenderError> for ExportError {
+    fn from(error: oc_engine::render_cancel::RenderError) -> Self {
+        use oc_engine::render_cancel::RenderError;
+        match error {
+            RenderError::Cancelled => Self::cancelled("rendering"),
+            RenderError::Message(message) => Self::Failed(message),
+        }
+    }
+}
+
+impl ExportError {
+    fn cancelled(checkpoint: &str) -> Self {
+        Self::Cancelled(format!(
+            "Export cancelled at the {checkpoint} checkpoint; nothing was published"
+        ))
+    }
+}
+
+fn check_export_cancel(
+    cancel: Option<&oc_engine::render_cancel::CancelToken>,
+    phase: &str,
+) -> Result<(), ExportError> {
+    if cancel.is_some_and(oc_engine::render_cancel::CancelToken::is_cancelled) {
+        return Err(ExportError::cancelled(phase));
+    }
+    Ok(())
 }
 
 /// Refuse to publish once the dialog asked to stop, naming the checkpoint.
 pub(crate) fn cancel_checkpoint(
     cancel: oc_engine::render_cancel::CancelToken,
-) -> impl Fn(&str) -> Result<(), String> {
-    move |phase| {
-        if cancel.is_cancelled() {
-            return Err(cancelled_message(phase));
-        }
-        Ok(())
-    }
+) -> impl Fn(&str) -> Result<(), ExportError> {
+    move |phase| check_export_cancel(Some(&cancel), phase)
 }
 
 /// Render a snapshot and stage its file without touching `AppState`; runs off-lock.
@@ -713,11 +724,11 @@ pub(crate) fn stage_offline_render<F>(
     output_path: &str,
     overrides: &ExportOverrides,
     progress: &dyn Fn(ExportPhase, f32),
-    checkpoint: &dyn Fn(&str) -> Result<(), String>,
+    checkpoint: &dyn Fn(&str) -> Result<(), ExportError>,
     render: F,
-) -> Result<StagedRender, String>
+) -> Result<StagedRender, ExportError>
 where
-    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), String>,
+    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), ExportError>,
 {
     let content_epoch = snapshot.content_epoch;
     let generation = snapshot.generation;
@@ -739,9 +750,7 @@ where
     let report = oc_engine::encode::encode_to_file(&pending.path, &spec, &audio)
         .map_err(|error| format!("failed to write '{}': {error}", output.display()))?;
     // A stop that arrived while the encoder wrote drops the staged file.
-    if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
-        return Err(cancelled_message("encoding"));
-    }
+    check_export_cancel(cancel.as_ref(), "encoding")?;
     Ok(StagedRender {
         output,
         pending,
@@ -749,6 +758,7 @@ where
         generation,
         spec,
         cache,
+        cancel,
         report,
         frames,
     })
@@ -765,7 +775,7 @@ pub(crate) fn render_offline_with<F>(
     render: F,
 ) -> Result<String, String>
 where
-    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), String>,
+    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), ExportError>,
 {
     let overrides = ExportOverrides {
         depth: format,
@@ -849,7 +859,7 @@ pub(crate) async fn render_offline_off_thread<F>(
     render: F,
 ) -> Result<String, String>
 where
-    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), String>
+    F: FnOnce(OfflineRenderSnapshot) -> Result<(Vec<f32>, RenderCache), ExportError>
         + std::marker::Send
         + 'static,
 {
@@ -873,6 +883,7 @@ where
                 &|_| Ok(()),
                 render,
             )
+            .map_err(String::from)
         },
     )
     .await?;
@@ -918,38 +929,24 @@ pub(crate) struct StemsSummary {
     files: Vec<String>,
 }
 
-/// A complete stem set staged in a hidden directory inside the target; only a
-/// publish moves its files out, and a dropped set removes every staged file.
+/// A complete stem set and the document authority needed to publish it.
 struct StagedStems {
-    directory: PathBuf,
-    staging: PathBuf,
+    output: oc_engine::render::StagedStemExport,
     content_epoch: u64,
     generation: u64,
-    published: bool,
+    cancel: Option<oc_engine::render_cancel::CancelToken>,
 }
 
 impl StagedStems {
-    /// Move the whole set into the target under the content + generation guard.
-    fn publish(mut self, state: &AppState) -> Result<PathBuf, String> {
+    fn publish(self, state: &AppState) -> Result<(), ExportError> {
         let inner = state.lock_inner();
+        check_export_cancel(self.cancel.as_ref(), "publishing")?;
         check_publish_guard(&inner, self.content_epoch, self.generation)?;
-        move_staged_stems(&self.staging, &self.directory)?;
-        self.published = true;
-        let _ = std::fs::remove_dir_all(&self.staging);
-        Ok(self.directory.join("stems.json"))
+        self.output
+            .publish("stems.json", None)
+            .map(|_| ())
+            .map_err(|error| ExportError::Failed(format!("failed to publish stems: {error}")))
     }
-}
-
-impl Drop for StagedStems {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = std::fs::remove_dir_all(&self.staging);
-        }
-    }
-}
-
-fn staging_stems_dir(directory: &Path, generation: u64) -> PathBuf {
-    directory.join(format!(".stems.oc-render-{generation}.tmp"))
 }
 
 /// Render the mix and every stem into `staging`; nothing is published here.
@@ -958,6 +955,7 @@ pub(crate) fn render_stems_snapshot(
     staging: &Path,
 ) -> Result<StemsSummary, String> {
     render_stems_snapshot_with(snapshot, staging, None, &ExportOverrides::default())
+        .map_err(String::from)
 }
 
 /// The same render with the dialog's stem name and export choices.
@@ -966,7 +964,7 @@ pub(crate) fn render_stems_snapshot_with(
     staging: &Path,
     stem_name: Option<&str>,
     overrides: &ExportOverrides,
-) -> Result<StemsSummary, String> {
+) -> Result<StemsSummary, ExportError> {
     let song = stem_name
         .map(str::to_string)
         .or_else(|| snapshot.project.name.clone())
@@ -989,10 +987,7 @@ pub(crate) fn render_stems_snapshot_with(
         Default::default(),
         snapshot.stem_groups.as_ref(),
     )
-    .map_err(|error| match error {
-        oc_engine::render_cancel::RenderError::Cancelled => cancelled_message("rendering"),
-        oc_engine::render_cancel::RenderError::Message(message) => message,
-    })?;
+    .map_err(ExportError::from)?;
     let report = oc_engine::encode::measure(&export.mix, spec.depth());
     oc_engine::render::write_stems_export(&snapshot.project, staging, &song, &export, spec)?;
     let mut files = staged_file_names(staging)?;
@@ -1034,7 +1029,14 @@ fn stage_stems_export<F>(
 where
     F: FnOnce(OfflineRenderSnapshot, &Path) -> Result<StemsSummary, String>,
 {
-    stage_stems_export_with(snapshot, directory, &|_, _| {}, &|_| Ok(()), render)
+    stage_stems_export_with(
+        snapshot,
+        directory,
+        &|_, _| {},
+        &|_| Ok(()),
+        |snapshot, path| render(snapshot, path).map_err(ExportError::from),
+    )
+    .map_err(String::from)
 }
 
 /// The same staging with the dialog's progress and cancel checkpoints.
@@ -1042,67 +1044,25 @@ fn stage_stems_export_with<F>(
     snapshot: OfflineRenderSnapshot,
     directory: &Path,
     progress: &dyn Fn(ExportPhase, f32),
-    checkpoint: &dyn Fn(&str) -> Result<(), String>,
+    checkpoint: &dyn Fn(&str) -> Result<(), ExportError>,
     render: F,
-) -> Result<(StagedStems, StemsSummary), String>
+) -> Result<(StagedStems, StemsSummary), ExportError>
 where
-    F: FnOnce(OfflineRenderSnapshot, &Path) -> Result<StemsSummary, String>,
+    F: FnOnce(OfflineRenderSnapshot, &Path) -> Result<StemsSummary, ExportError>,
 {
     checkpoint("start")?;
     checkpoint("preparation")?;
-    let content_epoch = snapshot.content_epoch;
-    let generation = snapshot.generation;
-    let staging = staging_stems_dir(directory, generation);
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)
-        .map_err(|error| format!("failed to create '{}': {error}", staging.display()))?;
-    progress(ExportPhase::Rendering, 0.0);
-    let summary = match render(snapshot, &staging) {
-        Ok(summary) => summary,
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
-        }
+    let staged = StagedStems {
+        output: oc_engine::render::StagedStemExport::new(directory)?,
+        content_epoch: snapshot.content_epoch,
+        generation: snapshot.generation,
+        cancel: snapshot.cancel.clone(),
     };
+    progress(ExportPhase::Rendering, 0.0);
+    let summary = render(snapshot, staged.output.path())?;
     progress(ExportPhase::Encoding, 0.0);
     checkpoint("encoding")?;
-    let staged = StagedStems {
-        directory: directory.to_path_buf(),
-        staging,
-        content_epoch,
-        generation,
-        published: false,
-    };
     Ok((staged, summary))
-}
-
-/// Move the staged set in, manifest last; a failure removes what already moved.
-fn move_staged_stems(staging: &Path, directory: &Path) -> Result<(), String> {
-    let entries = std::fs::read_dir(staging)
-        .map_err(|error| format!("failed to read '{}': {error}", staging.display()))?;
-    let mut files = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|error| format!("failed to read '{}': {error}", staging.display()))?;
-        files.push(entry.path());
-    }
-    // The manifest goes last, so a published set is complete when it appears.
-    files.sort_by_key(|path| path.ends_with("stems.json"));
-    let mut moved = Vec::new();
-    for staged in &files {
-        let name = staged
-            .file_name()
-            .ok_or_else(|| format!("staged path '{}' has no file name", staged.display()))?;
-        let target = directory.join(name);
-        if let Err(error) = move_into_place(staged, &target) {
-            for path in &moved {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(error);
-        }
-        moved.push(target);
-    }
-    Ok(())
 }
 
 /// Export every track and bus stem off the command thread. The invoke resolves
@@ -1138,10 +1098,10 @@ where
         move |snapshot| stage_stems_export(snapshot, Path::new(&target), render),
     )
     .await?;
-    let manifest = staged.publish(state)?;
+    staged.publish(state)?;
     Ok(serde_json::json!({
         "directory": directory,
-        "manifest": manifest,
+        "manifest": Path::new(&directory).join("stems.json"),
         "stems": summary.stems,
         "frames": summary.frames,
         "loudness": summary.loudness,
@@ -1157,7 +1117,7 @@ pub async fn render_audio(
     app: tauri::AppHandle,
     request: RenderAudioRequest,
     state: State<'_, AppState>,
-) -> Result<RenderAudioResult, String> {
+) -> Result<RenderAudioResult, ExportError> {
     let _timer = oc_diag::perf_counter("cmd.render_audio.ms").map(oc_diag::Timer::start);
     oc_diag::diag_info!(
         "cmd: render_audio scope={:?} output={:?} dir={:?} options={:?}",
@@ -1177,7 +1137,7 @@ pub(crate) async fn render_mix_off_thread(
     state: &AppState,
     request: RenderAudioRequest,
     app: Option<tauri::AppHandle>,
-) -> Result<RenderAudioResult, String> {
+) -> Result<RenderAudioResult, ExportError> {
     let output_path = request.output_path.clone().ok_or_else(|| {
         "the mix scope needs an output path; choose where the file goes".to_string()
     })?;
@@ -1191,7 +1151,6 @@ pub(crate) async fn render_mix_off_thread(
     let staged = {
         let app = app.clone();
         let target = output_path.clone();
-        let cancel = cancel.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let progress = progress_reporter(app, generation);
             snapshot.progress = Some(engine_progress(Arc::clone(&progress)));
@@ -1204,9 +1163,7 @@ pub(crate) async fn render_mix_off_thread(
                 &checkpoint,
                 render_offline_snapshot,
             );
-            if let Err(error) = &result
-                && is_cancelled(error)
-            {
+            if matches!(&result, Err(ExportError::Cancelled(_))) {
                 progress(ExportPhase::Cancelled, 0.0);
             }
             result
@@ -1215,16 +1172,15 @@ pub(crate) async fn render_mix_off_thread(
         .map_err(|error| format!("Render task failed: {error}"))??
     };
     let progress = progress_reporter(app, generation);
-    let checkpoint = cancel_checkpoint(cancel);
     let report = staged.report;
     let frames = staged.frames;
     let spec = staged.spec;
     progress(ExportPhase::Publishing, 0.0);
-    if let Err(error) = checkpoint("publishing") {
+    let result = staged.publish(state);
+    if matches!(&result, Err(ExportError::Cancelled(_))) {
         progress(ExportPhase::Cancelled, 0.0);
-        return Err(error);
     }
-    staged.publish(state)?;
+    result?;
     progress(ExportPhase::Done, 1.0);
     Ok(mix_result(
         &PathBuf::from(&output_path),
@@ -1239,7 +1195,7 @@ pub(crate) async fn render_stem_set_off_thread(
     state: &AppState,
     request: RenderAudioRequest,
     app: Option<tauri::AppHandle>,
-) -> Result<RenderAudioResult, String> {
+) -> Result<RenderAudioResult, ExportError> {
     let directory = request
         .directory
         .clone()
@@ -1256,7 +1212,6 @@ pub(crate) async fn render_stem_set_off_thread(
     let (staged, summary) = {
         let app = app.clone();
         let target = directory.clone();
-        let cancel = cancel.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let progress = progress_reporter(app, generation);
             snapshot.progress = Some(engine_progress(Arc::clone(&progress)));
@@ -1271,9 +1226,7 @@ pub(crate) async fn render_stem_set_off_thread(
                     render_stems_snapshot_with(snapshot, staging, name.as_deref(), &overrides)
                 },
             );
-            if let Err(error) = &result
-                && is_cancelled(error)
-            {
+            if matches!(&result, Err(ExportError::Cancelled(_))) {
                 progress(ExportPhase::Cancelled, 0.0);
             }
             result
@@ -1282,13 +1235,12 @@ pub(crate) async fn render_stem_set_off_thread(
         .map_err(|error| format!("Render task failed: {error}"))??
     };
     let progress = progress_reporter(app, generation);
-    let checkpoint = cancel_checkpoint(cancel);
     progress(ExportPhase::Publishing, 0.0);
-    if let Err(error) = checkpoint("publishing") {
+    let result = staged.publish(state);
+    if matches!(&result, Err(ExportError::Cancelled(_))) {
         progress(ExportPhase::Cancelled, 0.0);
-        return Err(error);
     }
-    staged.publish(state)?;
+    result?;
     progress(ExportPhase::Done, 1.0);
 
     let directory_path = Path::new(&directory);
