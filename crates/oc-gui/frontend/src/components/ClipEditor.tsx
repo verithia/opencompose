@@ -205,12 +205,12 @@ export function ClipEditor() {
           <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
             <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
           </Show>
-          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
-            <div><strong>{detail.label}</strong> {detail.value}</div>
-          }</For>
           <Show when={sampleTarget()} keyed>{target =>
             <ClipSampleSettings placement={target.placement} revision={target.revision} scope={scope()} />
           }</Show>
+          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
+            <div><strong>{detail.label}</strong> {detail.value}</div>
+          }</For>
         </div>
       }>
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
