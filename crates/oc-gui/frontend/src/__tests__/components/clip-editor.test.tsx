@@ -313,6 +313,28 @@ it("shows the selected shared occurrence on first open and separates identical o
   expect(new Set(labels).size).toBe(2);
 });
 
+it("keeps the shared placement picker on the selected occurrence after a snapshot rebuilds its options", () => {
+  render(() => <ClipEditor />);
+  store.setSelectedPlacementId(4);
+  const placement = () => screen.getByLabelText("Placement");
+  expect(placement()).toHaveValue("4");
+  expect(screen.getByLabelText("Edit scope")).toHaveDisplayValue("All 2 placements");
+
+  const revised = { ...fixture(2), dsl_source: "edited" };
+  const second = revised.authored.project.tracks[0].placements.find(item => item.id === 4);
+  if (!second || !("name" in second)) throw new Error("Missing named second placement");
+  second.name = "Second pass";
+  store.applyPreviewSnapshot(revised);
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(placement()).toHaveValue("4");
+  expect(placement()).toHaveDisplayValue(/Second pass/);
+
+  store.applyPreviewSnapshot({ ...fixture(3), dsl_source: "undone" });
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(placement()).toHaveValue("4");
+  expect(placement()).toHaveDisplayValue(/Repeat/);
+});
+
 it("keeps routing accessible and preserves only surviving picks after a source edit", () => {
   const snap = fixture(2);
   snap.authored.project.clips[0].content.Instrument.outputs.splice(0, 1);

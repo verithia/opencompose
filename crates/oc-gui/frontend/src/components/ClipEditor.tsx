@@ -151,7 +151,13 @@ export function ClipEditor() {
         <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
           : t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length })}</span>
         <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
-          <select aria-label={t("dsl.placement")} value={p().id} onChange={e => show(Number(e.currentTarget.value))}>
+          <select aria-label={t("dsl.placement")}
+            ref={select => createEffect(() => {
+              // An authored snapshot rebuilds these options even when the selected ID stays the same.
+              uses();
+              select.value = String(p().id);
+            })}
+            onChange={e => show(Number(e.currentTarget.value))}>
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>

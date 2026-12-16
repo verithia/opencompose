@@ -247,8 +247,8 @@ export function ClipThumbnail(props: Props) {
   const ink = () => <For each={strokes()}>{stroke =>
     <path d={stroke.d} fill={props.kind === "sample" ? "currentColor" : "none"}
       stroke={props.kind === "sample" ? "none" : stroke.color}
-      stroke-opacity={layered() ? 0.72 : undefined}
-      stroke-width={layered() ? 1.25 : props.kind === "notes" ? 1.65 : 1.35}
+      stroke-opacity={layered() ? 0.88 : undefined}
+      stroke-width={props.kind === "notes" ? 1.65 : 1.35}
       stroke-linecap={props.kind === "notes" ? "butt" : "round"} stroke-linejoin="round"
       vector-effect="non-scaling-stroke" />}</For>;
   return (
