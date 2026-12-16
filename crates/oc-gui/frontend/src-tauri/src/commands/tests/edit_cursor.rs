@@ -728,10 +728,6 @@ fn pending_restart_ignores_the_ready_buffer_of_the_previous_document() {
 
 #[test]
 fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
-    use crate::commands::DocumentBase;
-    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
-    use crate::state::clip_document::Candidate;
-
     let source = r#"@project
   tempo: 120
 @preset tone | source: builtin, plugin: "builtin.test_tone"
@@ -744,6 +740,19 @@ fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
     - lead | preset: tone
       C4 q
 "#;
+    for controls in [
+        "",
+        "@control_link volume | from: cc(74)\n  -> target: clip(earlier).lead.mix.vol, formula: linear\n",
+    ] {
+        check_preview_stream(&format!("{source}{controls}"), !controls.is_empty());
+    }
+}
+
+fn check_preview_stream(source: &str, controls_earlier: bool) {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let (base, track, later) = {
@@ -759,6 +768,13 @@ fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
         let row = &inner.authored.as_ref().unwrap().project.tracks[0];
         (DocumentBase::capture(&inner), row.id, row.placements[1].id)
     };
+    if controls_earlier {
+        // The whole track contains the controlled clip. The second placement
+        // can still stream, even after the track request was refused.
+        let error = preview_authored_inner(AuthoredPreview::Track(track), base, true, &state)
+            .expect_err("a control link affects the first placement");
+        assert!(error.contains("affected by control links"), "{error}");
+    }
     // The first load can finish after the user has chosen the next clip
     // without an intervening document edit.
     let (old, token) = state

@@ -681,3 +681,109 @@ fn preview_lowering_requires_positive_placement_membership_even_on_implicit_mast
     assert_eq!(score.tracks[0].phrases[0].events.len(), 1);
     assert!(oc_dsl::media::declarations(&score).is_empty());
 }
+
+#[test]
+fn preview_omits_unrelated_controls_without_changing_pcm_or_the_document() {
+    let source = format!(
+        "{SYNTH}@bus unrelated
+@track wanted
+  @clip melody [0 - 1]
+    - lead | preset: p
+      A4 q
+@track omitted
+  @clip other [0 - 1]
+    - bass | preset: p, routes: [unrelated]
+      C3 q
+"
+    );
+    let reference = parse(&source).unwrap();
+    let expected = render(&reference, &[reference.tracks[0].id], &[], window())
+        .unwrap()
+        .unwrap();
+    assert!(energy(&expected.audio) > 0.01);
+    let project = parse(&format!(
+        "{source}@control_source envelope | from: clip(melody).lead.out(main)
+@control_link volume | from: envelope
+  -> target: bus(unrelated).vol, formula: linear"
+    ))
+    .unwrap();
+    let original = project.clone();
+    let actual = render(&project, &[project.tracks[0].id], &[], window())
+        .unwrap()
+        .unwrap();
+    assert!(actual.audio == expected.audio);
+    assert_eq!(project, original);
+    assert!(project.lower().is_err());
+    assert!(project.lower_with_contributions().is_err());
+}
+
+#[test]
+fn preview_refuses_controls_on_selected_master_detector_and_shared_preset_receivers() {
+    let source = format!(
+        "{SYNTH}@bus sum
+  effects:
+    - duck | compression: ratio=4:1
+@track selected
+  @clip melody [0 - 1]
+    - lead | preset: p, routes: [sum]
+      A4 q
+@track detector
+  @clip key [0 - 1]
+    - kick | preset: p, routes: [bus(sum).fx(duck).sidechain1]
+      D3 q
+@track other
+  @clip unused [0 - 1]
+    - bass | preset: p
+      C3 q
+"
+    );
+    let reference = parse(&source).unwrap();
+    assert!(prepare(&reference, &[reference.tracks[0].id], &[], None, None).is_ok());
+    for target in [
+        "clip(melody).lead.mix.vol",
+        "bus(sum).vol",
+        "master.vol",
+        "clip(key).kick.mix.vol",
+        "preset(p).filter.cutoff",
+    ] {
+        let project = parse(&format!(
+            "{source}@control_link volume | from: cc(74)
+  -> target: {target}, formula: linear"
+        ))
+        .unwrap();
+        assert!(
+            matches!(
+                prepare(&project, &[project.tracks[0].id], &[], None, None),
+                Err(Error::Selection(PreviewError::Control))
+            ),
+            "{target}"
+        );
+    }
+    let unknown = parse(&format!(
+        "{source}@control_link volume | from: cc(74)
+  -> target: bus(missing).vol, formula: linear"
+    ))
+    .unwrap();
+    assert!(matches!(
+        prepare(&unknown, &[unknown.tracks[0].id], &[], None, None),
+        Err(Error::Selection(PreviewError::Invalid))
+    ));
+}
+
+#[test]
+fn preview_refuses_a_preset_control_without_a_resolved_receiver() {
+    let project = parse(&format!(
+        r#"{SYNTH}@preset dormant | source: builtin, plugin: "builtin.open_synth"
+@track row
+  @clip melody [0 - 1]
+    - lead | preset: p
+      A4 q
+@control_link volume | from: cc(74)
+  -> target: preset(dormant).filter.cutoff, formula: linear"#
+    ))
+    .unwrap();
+    assert!(matches!(
+        prepare(&project, &[project.tracks[0].id], &[], None, None),
+        Err(Error::Selection(PreviewError::Control))
+    ));
+}

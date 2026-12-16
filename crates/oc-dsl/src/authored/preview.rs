@@ -27,7 +27,9 @@ pub enum PreviewError {
     Placement(PlacementId),
     #[error("invalid authored routing snapshot")]
     Invalid,
-    #[error("preview requires control receiver expansion")]
+    #[error(
+        "cannot preview a selection affected by control links or with unresolved control receivers"
+    )]
     Control,
 }
 
@@ -376,15 +378,17 @@ pub fn resolve_with(
     if tracks.len().saturating_add(placements.len()) > MAX_PREVIEW_ITEMS {
         return Err(PreviewError::Limit);
     }
-    if project.check_session().is_err()
-        || project
-            .validate_with(capabilities)
-            .iter()
-            .any(|f| f.severity() == validation::Severity::Error)
+    if project.check_session().is_err() {
+        return Err(PreviewError::Invalid);
+    }
+    let (findings, controls) = validation::preview_receivers(project, capabilities);
+    if findings
+        .iter()
+        .any(|f| f.severity() == validation::Severity::Error)
     {
         return Err(PreviewError::Invalid);
     }
-    if !project.controls.links.is_empty() || !project.controls.sources.is_empty() {
+    if controls.unresolved {
         return Err(PreviewError::Control);
     }
     let tracks = tracks.iter().copied().collect::<BTreeSet<_>>();
@@ -392,14 +396,21 @@ pub fn resolve_with(
     let mut unknown_tracks = tracks.clone();
     let mut unknown_placements = placements.clone();
     let mut roots = BTreeSet::new();
+    let mut controlled = Vec::new();
     let catalog = PortCatalog::new(project, capabilities);
     let receivers = Receivers::new(project, &catalog, capabilities);
     let mut graph = Graph::default();
     graph.add(Node::Master, false, &[])?;
+    if controls.master {
+        controlled.push(Node::Master);
+    }
     for bus in &project.buses {
         let mut routes = Vec::new();
         receivers.mix(&mut routes, None, None, Some(&bus.mix))?;
         graph.add(Node::Bus(bus.id), bus.muted, &routes)?;
+        if controls.buses.contains(&bus.id) {
+            controlled.push(Node::Bus(bus.id));
+        }
     }
     let clips = project
         .definitions()
@@ -432,7 +443,11 @@ pub fn resolve_with(
                     entry.insert(receivers.clip(clip)?)
                 }
             };
-            graph.add(Node::Placement(p.id), muted, routes)?;
+            let node = Node::Placement(p.id);
+            graph.add(node, muted, routes)?;
+            if controls.clips.contains(&clip.id) {
+                controlled.push(node);
+            }
         }
     }
     if let Some(id) = unknown_tracks.first() {
@@ -442,6 +457,12 @@ pub fn resolve_with(
         return Err(PreviewError::Placement(*id));
     }
     graph.mark(&roots);
+    if controlled.into_iter().any(|node| {
+        let role = graph.roles[&node].role;
+        role.main || role.key
+    }) {
+        return Err(PreviewError::Control);
+    }
     Ok(Some(Plan {
         tracks,
         placements,

@@ -180,6 +180,8 @@ impl<'a> ResolvedPreview<'a> {
         }
 
         let mut project = self.project.clone();
+        // Resolution proves these declarations cannot drive a retained receiver.
+        project.controls = ControlDefinitions::default();
         let mut disconnected = BTreeSet::new();
         for bus in &mut project.buses {
             match masks.get(&Node::Bus(bus.id)) {
