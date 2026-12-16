@@ -655,7 +655,7 @@
 
 .daw-toolbar .tempo-unit,
 .daw-toolbar .toolbar-btn-label {
-  font-size: calc(10px / var(--chrome-scale));
+  font-size: calc(var(--toolbar-label-size, 10px) / var(--chrome-scale));
   margin-left: calc(5px / var(--chrome-scale));
 }
 
@@ -691,4 +691,25 @@
 .toolbar-lcd .time-sig-display[aria-disabled="true"] {
   cursor: help;
   color: var(--text-muted);
+}
+
+/* A single row of controls leaves the position display as the recessed
+   surface. Keep active, hover and keyboard focus feedback distinct. */
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .daw-toolbar {
+  .toolbar-group,
+  .toolbar-btn:not(.active):not(:hover),
+  .transport-btn:not(.active):not(:hover) {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .transport-btn.stop:not(.active):not(:hover) { color: var(--text-secondary); }
+  .toolbar-lcd { border-radius: 4px; box-shadow: none; }
+  .toolbar-separator { opacity: 1; }
+  .toolbar-btn-label {
+    --toolbar-label-size: 11px;
+    font-family: var(--font-ui);
+    font-weight: 500;
+    letter-spacing: 0;
+  }
 }

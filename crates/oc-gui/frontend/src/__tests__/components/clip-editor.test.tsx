@@ -1155,9 +1155,10 @@ it("keeps a short roll zoomable after shrinking a long definition", async () => 
   function layout() {
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
     const board = grid.parentElement!;
-    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - 96);
+    const gutter = parseFloat(board.style.getPropertyValue("--ce-gutter"));
+    const width = () => Math.round(parseFloat(board.style.width || board.style.minWidth) - gutter);
     Object.defineProperty(grid, "offsetWidth", { configurable: true, get: width });
-    grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+    grid.getBoundingClientRect = () => new DOMRect(gutter, 0, width(), 2560);
     return width;
   }
   const long = layout();
@@ -1178,11 +1179,12 @@ it("accumulates subpixel pinch changes on a narrow roll", () => {
   const { container } = render(() => <ClipEditor />);
   const grid = container.querySelector<HTMLElement>(".ce-grid")!;
   const board = grid.parentElement!;
-  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - 96) : 200;
+  const gutter = parseFloat(board.style.getPropertyValue("--ce-gutter"));
+  const width = () => board.style.width ? Math.round(parseFloat(board.style.width) - gutter) : 200;
   Object.defineProperty(grid, "offsetWidth", { get: width });
-  grid.getBoundingClientRect = () => new DOMRect(96, 0, width(), 2560);
+  grid.getBoundingClientRect = () => new DOMRect(gutter, 0, width(), 2560);
   const gesture = (type: string, scale: number) =>
-    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: 196, clientY: 40, scale }));
+    fireEvent(grid, Object.assign(new Event(type, { bubbles: true, cancelable: true }), { clientX: gutter + 100, clientY: 40, scale }));
   gesture("gesturestart", 1);
   for (let i = 1; i <= 100; i++) gesture("gesturechange", 1 + i / 500);
   gesture("gestureend", 1.2);
@@ -1214,17 +1216,18 @@ it("zooms only the local roll, holding time and pitch under the pointer", () => 
   const labels = roll.querySelector<HTMLElement>(".ce-lanes")!;
   const board = grid.parentElement!;
   const row = labels.firstElementChild as HTMLElement;
-  const width = () => parseFloat(board.style.width) - 96 || 600;
+  const gutter = parseFloat(board.style.getPropertyValue("--ce-gutter"));
+  const width = () => parseFloat(board.style.width) - gutter || 600;
   const height = () => parseFloat(roll.style.getPropertyValue("--ce-height")) || 20;
   Object.defineProperties(roll, { clientWidth: { value: 496 }, clientHeight: { value: 160 } });
-  Object.defineProperties(grid, { offsetLeft: { value: 96 }, offsetWidth: { get: width } });
+  Object.defineProperties(grid, { offsetLeft: { value: gutter }, offsetWidth: { get: width } });
   roll.getBoundingClientRect = () => new DOMRect(20, 100, 496, 160);
-  grid.getBoundingClientRect = () => new DOMRect(116 - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
-  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, 96, height());
+  grid.getBoundingClientRect = () => new DOMRect(20 + gutter - roll.scrollLeft, 100 - roll.scrollTop, width(), height() * 128);
+  row.getBoundingClientRect = () => new DOMRect(20, 100 - roll.scrollTop, gutter, height());
   roll.scrollLeft = 100;
   roll.scrollTop = 600;
   const wheel = (mod: WheelEventInit) => fireEvent.wheel(grid, {
-    bubbles: true, cancelable: true, deltaY: -100, clientX: 216, clientY: 140, ...mod,
+    bubbles: true, cancelable: true, deltaY: -100, clientX: 20 + gutter + 100, clientY: 140, ...mod,
   });
   expect(wheel({})).toBe(true);
   expect(board.style.width).toBe("");
@@ -1254,13 +1257,15 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     const board = container.querySelector<HTMLElement>(".ce-board")!;
     const roll = container.querySelector<HTMLElement>(".ce-roll")!;
     const grid = container.querySelector<HTMLElement>(".ce-grid")!;
-    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: () => parseFloat(board.style.width) - 96 || 480 });
-    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: 96 });
+    const gutter = parseFloat(board.style.getPropertyValue("--ce-gutter"));
+    expect(gutter).toBe(drums ? 96 : 52);
+    Object.defineProperty(grid, "offsetWidth", { configurable: true, get: () => parseFloat(board.style.width) - gutter || 480 });
+    Object.defineProperty(grid, "offsetLeft", { configurable: true, value: gutter });
     const row = container.querySelector<HTMLElement>(".ce-lanes > div")!;
-    row.getBoundingClientRect = () => new DOMRect(0, 0, 96, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
+    row.getBoundingClientRect = () => new DOMRect(0, 0, gutter, parseFloat(roll.style.getPropertyValue("--ce-height")) || 20);
     zoom("time-out");
     const small = parseFloat(board.style.width);
-    expect(small).toBeLessThan(576);
+    expect(small).toBeLessThan(gutter + 480);
     zoom("time-in");
     expect(parseFloat(board.style.width)).toBeGreaterThan(small);
     zoom("row-in");

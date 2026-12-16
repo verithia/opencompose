@@ -35,7 +35,9 @@ it.each([
 
   await store.initProject();
   render(() => <AuthoredMixerInserts />);
-  fireEvent.change(screen.getByRole("combobox", { name: "Channel" }), { target: { value: channel } });
+  const selector = screen.getByRole("combobox", { name: "Channel" });
+  fireEvent.change(selector, { target: { value: channel } });
+  expect(selector).toHaveValue(channel);
   screen.getByText(channel === "master" ? "Master room · 1" : "Bus ducker · 1").closest("details")!.open = true;
   fireEvent.click(screen.getByRole("button", { name: "List automation parameters" }));
   fireEvent.change(await screen.findByRole("combobox", { name: "Automation parameter" }), { target: { value: "7" } });

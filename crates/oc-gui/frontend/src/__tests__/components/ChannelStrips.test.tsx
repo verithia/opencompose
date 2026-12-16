@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { render, fireEvent } from "@solidjs/testing-library";
 import { invokeMock, makeSnapshot, makeTrack, expectInvoked } from "../setup";
 import { store } from "../../stores/project";
+import { themeStore } from "../../stores/theme";
 import { ChannelStrips } from "../../components/ChannelStrips";
 
 const SEND_AMOUNT = 10 ** (-6 / 20);
@@ -50,6 +51,30 @@ const renderStrips = () =>
   render(() => <ChannelStrips selectedNode="track:0" onSelectNode={() => {}} />);
 
 describe("ChannelStrips", () => {
+  it("updates default swatches on theme changes and preserves authored colors", () => {
+    const previous = themeStore.id();
+    const system = themeStore.followsSystem();
+    const style = document.createElement("style");
+    style.textContent = `
+      :root[data-theme="ivory"] { --track-color-1: #314253; }
+      :root[data-theme="graphite"] { --track-color-1: #97a8b9; }
+    `;
+    document.head.append(style);
+    try {
+      themeStore.setTheme("default/light");
+      const { container } = renderStrips();
+      const [custom, automatic] = container.querySelectorAll<HTMLInputElement>(".channel-color");
+      expect(automatic.value).toBe("#314253");
+      themeStore.setTheme("default/dark");
+      expect(automatic.value).toBe("#97a8b9");
+      expect(custom.value).toBe("#ff8800");
+    } finally {
+      style.remove();
+      if (system) themeStore.useSystemTheme();
+      else themeStore.setTheme(previous);
+    }
+  });
+
   it("renders a send row with level in dB and pre tap state", () => {
     const { getByLabelText } = renderStrips();
     const level = getByLabelText("Send level to reverb_bus") as HTMLInputElement;

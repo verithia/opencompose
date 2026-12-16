@@ -32,11 +32,11 @@ export function AuthoredMixerInserts() {
   const channel = () => channels().find(channel => channel.id === selected()) ?? channels()[0];
 
   return (
-    <section class="preset-detail-section" style={{ height: "100%", "overflow-y": "auto" }}
+    <section class="mixer-inserts"
       aria-label={i18n.t("mixer.effectsChain")}>
       <label>
         {i18n.t("mixer.channel")}
-        <select value={channel()?.id ?? "master"} onChange={event => setSelected(event.currentTarget.value)}>
+        <select class="effect-control-input-select" value={channel()?.id ?? "master"} onChange={event => setSelected(event.currentTarget.value)}>
           <For each={channels()}>{entry => <option value={entry.id}>{entry.name}</option>}</For>
         </select>
       </label>

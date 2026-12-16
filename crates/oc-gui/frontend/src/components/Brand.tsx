@@ -10,7 +10,6 @@ export function Brand() {
     <div class="brand-block" data-tauri-drag-region="deep">
       <span class="brand-lights" aria-hidden="true" />
       <span class="brand-lockup">
-        <span class="brand-name">OpenCompose</span>
         <span
           class="app-logo"
           role="img"
@@ -20,6 +19,7 @@ export function Brand() {
             "-webkit-mask-image": `url(${LOGO_MARK})`,
           }}
         />
+        <span class="brand-name">OpenCompose</span>
       </span>
     </div>
   );

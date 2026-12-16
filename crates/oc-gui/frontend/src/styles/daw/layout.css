@@ -130,6 +130,18 @@
   box-shadow: var(--active-ring);
 }
 
+/* Keep the Space target visible without a bright rule across the grid. */
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .bottom-panel-tabs {
+  .bottom-tab { font-size: 12px; border-radius: 0; color: var(--text-secondary); }
+  .bottom-tab.active { background: transparent; color: var(--text-primary); }
+}
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .split-bottom.region-active > .bottom-panel-tabs {
+  box-shadow: inset 0 1px 0 var(--border-light);
+}
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .split-bottom.region-active .bottom-tab.active {
+  color: var(--text-accent);
+}
+
 /* Shortcut hint: a footnote to the label, not a badge — readable at 10px and
    quiet enough that it never competes with the tab name. */
 .bottom-tab-key {

@@ -7,27 +7,24 @@ mark and the desktop and web icons.
 ## Toolbar mark
 
 - `src/assets/logo/mark.svg` is the source artwork. The toolbar, onboarding,
-  and workspace chooser use it as an alpha mask tinted with `currentColor`,
-  so it follows each surface's text color in every theme.
+  and workspace chooser use it as an alpha mask. The default themes share
+  a copper mark through `--logo-ink`. Other palettes use the foreground or
+  accent of their own surface. The first-run wave animates once, respects
+  reduced motion and does not represent a percentage of startup work.
 - The toolbar draws the mark at 30 px. The vector stays sharp at different UI
   scales and on high-density displays.
-- Window chrome: the window uses an **overlay title bar** (`titleBarStyle:
+- On macOS the window uses an **overlay title bar** (`titleBarStyle:
   "Overlay"`, `hiddenTitle: true`, traffic lights at 16/14), so there is no
   native title strip and no boundary above the toolbar — the bar's own surface
-  runs to the top edge and the traffic lights float over it. The bar reserves
-  an 82 px left gutter on macOS (`:root[data-platform="macos"]`) and drags the
-  window from its background and from the brand block (`data-tauri-drag-region`,
-  `"deep"` on the brand so the mark and title drag too; buttons are excluded by
-  the runtime's clickable-element check).
+  runs to the top edge and the traffic lights float over it. Drag the window
+  from the toolbar background or the brand block. The brand uses
+  `data-tauri-drag-region="deep"` so the mark and title are draggable too.
 - Placement: the wordmark lives in a **top-left block that spans the toolbar
   height plus the timeline ruler** (`--toolbar-height + --ruler-height`, the
   width of the track-header column), so the mark has room under the traffic
-  lights instead of being squeezed into one row. Traffic lights sit inside the
-  block's top 22 px; the mark is 30 px and the wordmark is 17 px. The block is
-  absolutely positioned in `.daw-root` (z above the toolbar and headers) and the
-  toolbar starts after it. The `px/beat` readout floats at the bottom centre of
-  the timeline as a pill in the same language as the `Grid` pill at the bottom
-  right.
+  lights. On macOS the top inset compensates for webview zoom. The mark
+  precedes the name in a single flex row. The block is positioned in
+  `.daw-root` and the toolbar starts at its right edge.
 - Window title: `OpenCompose - <project name>` (`appTitle()` in
   `src/stores/branding.ts`) is drawn centred in the status bar.
 
@@ -36,11 +33,20 @@ mark and the desktop and web icons.
 - Face: **Quicksand** (SIL OFL 1.1), bundled as
   `src/assets/fonts/quicksand-latin.woff2` with its `OFL.txt` next to it and
   declared through `@font-face` / `--font-brand`. The OFL text ships in the
-  app's third-party notices. It is used **only** for the
-  wordmark; the rest of the interface keeps the platform UI grotesk. Bundling
-  means the name survives offline and cannot change under us.
-- Weight 500 at 17 px with 0.012em tracking, muted to `--text-secondary` so the
-  mark and the wordmark read as one lockup.
+  app's third-party notices. The font is available offline.
+- The toolbar wordmark uses weight 600 at 18 px with −0.03em tracking.
+  Below 900 px, the name shrinks to fit the narrower track header.
+  The splash and first-run guide use the same face and weight.
+
+## Default themes
+
+The light and dark defaults retain the `ivory` and `graphite` CSS keys.
+Keep the Preferences swatches in `stores/theme.ts` in sync with the canvas,
+surface, accent and secondary accent in `styles/daw/tokens.css`. The selected
+placement has a reversed title tinted with the clip or track color over a
+neutral thumbnail surface. At narrow widths a short bar replaces the title.
+A dashed frame indicates keyboard focus. A project color overrides the theme
+in both the timeline and mixer.
 
 ## App launcher
 

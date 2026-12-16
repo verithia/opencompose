@@ -110,8 +110,8 @@
   color: var(--text-muted);
 }
 
-/* Dark palette by default; all five light themes override the token palette. */
-:root:is([data-theme="ivory"], [data-theme="linen"], [data-theme="draft"], [data-theme="quartz"], [data-theme="prism"]) .dsl-editor-panel {
+/* The DSL editor and assistant code blocks share the light syntax palette. */
+:root:is([data-theme="ivory"], [data-theme="linen"], [data-theme="draft"], [data-theme="quartz"], [data-theme="prism"], [data-theme="catppuccin-latte"]) :is(.dsl-editor-panel, .ai-tool-code) {
   --syn-comment: #53565a;
   --syn-keyword: #8b246a;
   --syn-property: #006272;
@@ -121,15 +121,15 @@
   --syn-dynamics: #8b430b;
   --syn-articulation: #a52d35;
 }
-.dsl-editor-panel .syn-comment { color: var(--syn-comment, #a6adb5); }
-.dsl-editor-panel .syn-keyword { color: var(--syn-keyword, #ff79c6); }
-.dsl-editor-panel .syn-property, .dsl-editor-panel .syn-drum, .dsl-editor-panel .syn-modifier { color: var(--syn-property, #8be9fd); }
-.dsl-editor-panel .syn-string { color: var(--syn-string, #f1fa8c); }
-.dsl-editor-panel .syn-pitch { color: var(--syn-pitch, #50fa7b); }
-.dsl-editor-panel .syn-duration, .dsl-editor-panel .syn-number-unit { color: var(--syn-duration, #bd93f9); }
-.dsl-editor-panel .syn-dynamics { color: var(--syn-dynamics, #ffb86c); }
-.dsl-editor-panel .syn-articulation { color: var(--syn-articulation, #ff8b8b); }
-.dsl-editor-panel .syn-barline, .dsl-editor-panel .syn-rest { color: var(--syn-comment, #a6adb5); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-comment { color: var(--syn-comment, #a6adb5); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-keyword { color: var(--syn-keyword, #ff79c6); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-property, .syn-drum, .syn-modifier) { color: var(--syn-property, #8be9fd); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-string { color: var(--syn-string, #f1fa8c); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-pitch { color: var(--syn-pitch, #50fa7b); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-duration, .syn-number-unit) { color: var(--syn-duration, #bd93f9); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-dynamics { color: var(--syn-dynamics, #ffb86c); }
+:is(.dsl-editor-panel, .ai-tool-code) .syn-articulation { color: var(--syn-articulation, #ff8b8b); }
+:is(.dsl-editor-panel, .ai-tool-code) :is(.syn-barline, .syn-rest) { color: var(--syn-comment, #a6adb5); }
 /* Keep glyph metrics identical across overlay layers: weight/italics otherwise
    shift the visible tokens away from the textarea caret and selection. */
 .dsl-editor-panel [class^="syn-"] { font-weight: inherit; font-style: normal; }
@@ -251,6 +251,11 @@
 .status-chip.selected {
   color: var(--text-secondary);
   border-color: var(--border-light);
+}
+
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .status-chip:not(.loading) {
+  border-color: transparent;
+  background: transparent;
 }
 
 .status-chip.loading {

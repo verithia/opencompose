@@ -7,7 +7,7 @@
   display: grid;
   place-items: center;
   background:
-    radial-gradient(circle at 50% 38%, var(--accent-dim), transparent 34%),
+    radial-gradient(ellipse 470px 300px at 50% 45%, color-mix(in srgb, var(--logo-ink, var(--accent)) 5%, transparent), transparent),
     var(--bg-primary);
   color: var(--text-primary);
   overflow: hidden;
@@ -17,15 +17,33 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  animation: onboarding-splash-in 520ms ease-out both;
+  gap: 10px;
+  animation: onboarding-fade-in 300ms ease-out both;
+}
+
+.onboarding-splash-symbol {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(600px, 100vw);
+  height: 120px;
+}
+
+.onboarding-splash-wave {
+  position: absolute;
+  width: 100%;
+  fill: none;
+  stroke: var(--logo-ink, var(--text-accent));
+  stroke-width: 0.9;
+  opacity: 0.35;
+  mask-image: linear-gradient(to right, transparent, black 38%, black 62%, transparent);
+  animation: onboarding-wave-in 950ms ease-out both;
 }
 
 .onboarding-splash-mark {
-  width: 92px;
-  height: 92px;
-  background: currentColor;
-  color: var(--text-accent);
+  width: min(116px, 22vw);
+  aspect-ratio: 1;
+  background: var(--logo-ink, var(--text-accent));
   mask-position: center;
   mask-repeat: no-repeat;
   mask-size: contain;
@@ -35,36 +53,22 @@
 }
 
 .onboarding-splash-name {
-  font-size: 25px;
+  font-family: var(--font-brand);
+  font-size: clamp(20px, 6vw, 32px);
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: -0.03em;
 }
 
 .onboarding-splash-hint {
   color: var(--text-secondary);
   font-size: 12px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
 }
 
-.onboarding-splash-ring {
-  position: absolute;
-  width: 260px;
-  height: 260px;
-  border: 1px solid var(--border);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: onboarding-spin 1.6s linear infinite;
-  opacity: 0.55;
-}
-
-@keyframes onboarding-splash-in {
-  from { opacity: 0; transform: translateY(8px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-@keyframes onboarding-spin {
-  to { transform: rotate(360deg); }
+@keyframes onboarding-wave-in {
+  from { opacity: 0; transform: scaleY(0.05); }
+  45% { transform: scaleY(1.18); }
+  to { opacity: 0.35; transform: scaleY(1); }
 }
 
 .onboarding-backdrop {
@@ -112,6 +116,16 @@
   gap: 16px;
 }
 
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .onboarding-backdrop {
+  background: var(--bg-primary);
+}
+
+:root:is([data-theme="graphite"], [data-theme="ivory"]) .onboarding-card {
+  background: var(--bg-secondary);
+  box-shadow: var(--shadow-elevated);
+  border-radius: 9px;
+}
+
 .onboarding-brand {
   display: flex;
   align-items: center;
@@ -123,7 +137,7 @@
   width: 26px;
   height: 26px;
   background: currentColor;
-  color: var(--text-accent);
+  color: var(--logo-ink, var(--text-accent));
   mask-position: center;
   mask-repeat: no-repeat;
   mask-size: contain;
@@ -133,9 +147,10 @@
 }
 
 .onboarding-brand-name {
-  font-size: 13px;
+  font-family: var(--font-brand);
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: -0.03em;
 }
 
 .onboarding-skip {
@@ -396,7 +411,7 @@
 .onboarding-primary {
   border: 1px solid color-mix(in srgb, var(--accent) 70%, var(--border));
   background: var(--accent);
-  color: var(--bg-void);
+  color: var(--accent-contrast, var(--bg-void));
   font-weight: 600;
 }
 
@@ -435,7 +450,7 @@
 @media (prefers-reduced-motion: reduce) {
   .onboarding-splash-lockup,
   .onboarding-backdrop,
-  .onboarding-splash-ring,
+  .onboarding-splash-wave,
   .onboarding-progress-bar.indeterminate,
   .onboarding-progress-bar.busy { animation: none; }
   .onboarding-progress-bar { transition: none; }

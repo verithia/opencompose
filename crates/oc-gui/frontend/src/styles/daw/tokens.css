@@ -132,156 +132,132 @@
   --transition-normal: 240ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-:root[data-theme="graphite"] {
-  color-scheme: dark;
-
-  /* Neutral carbon-slate chassis: track colour stays the only colour. */
-  --bg-void:       #0B0D10;
-  --bg-primary:    #12151A;
-  --bg-secondary:  #181C22;
-  --bg-surface:    #1E232B;
-  --bg-elevated:   #262C36;
-  --bg-float:      #2E3540;
-  --bg-track:      #171B21;
-  --bg-track-selected: #222832;
-  --bg-input:      #0E1115;
-
-  --text-primary:   #EDF2F7;
-  --text-secondary: #A0AEC0;
-  --text-muted:     #64748B;
-  --text-accent:    #38BDF8;
-
-  --accent:       #38BDF8;
-  --accent-hover: #7DD3FC;
-  --accent-dim:   rgba(56, 189, 248, 0.14);
-  --accent-glow:  rgba(56, 189, 248, 0.24);
-  --accent-cool:      #818CF8;
-  --accent-cool-dim:  rgba(129, 140, 248, 0.14);
-
-  --border:       rgba(255, 255, 255, 0.07);
-  --border-light: rgba(255, 255, 255, 0.13);
-
-  --fader-track: #0B0D10;
-  --fader-fill:  #38BDF8;
-  --meter-green:  #34D399;
-  --meter-yellow: #FBBF24;
-  --meter-red:    #FB7185;
-
-  --play-green:  #34D399;
-  --stop-red:    #FB7185;
-  --record-red:  #FB7185;
-
-  --track-color-0: #38BDF8;
-  --track-color-1: #34D399;
-  --track-color-2: #FBBF24;
-  --track-color-3: #A78BFA;
-  --track-color-4: #FB7185;
-  --track-color-5: #A3E635;
-  --track-color-6: #2DD4BF;
-  --track-color-7: #F472B6;
-
-  --note-fill:     #38BDF8;
-  --note-selected: #818CF8;
-  --grid-line: #181C23;
-  --grid-beat: #202630;
-  --grid-bar:  #333C4A;
-
-  --bg-hover:       rgba(255, 255, 255, 0.05);
-  --border-focus:   var(--accent);
-  --shadow-panel:   inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.45);
-  --shadow-elevated: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+/* Both system defaults reserve copper for the brand, focus and transport.
+   Track inks stay independent of selection and the control surfaces. */
+:root[data-theme="graphite"],
+:root[data-theme="ivory"] {
+  --bg-track: var(--bg-secondary);
+  --bg-track-selected: var(--bg-elevated);
+  --text-accent: var(--accent);
+  --accent-contrast: var(--bg-primary);
+  --accent-dim: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 20%, transparent);
+  --accent-cool-dim: color-mix(in srgb, var(--accent-cool) 15%, transparent);
+  --border-focus: var(--accent);
+  --fader-track: var(--bg-void);
+  --fader-fill: var(--accent);
+  --meter-green: var(--play-green);
+  --meter-yellow: var(--track-color-2);
+  --meter-red: var(--stop-red);
+  --record-red: var(--stop-red);
+  --note-fill: var(--track-color-0);
+  --note-selected: var(--accent);
+  /* A transparent layer preserves focus and selection shadows in a list. */
+  --shadow-panel: 0 0 transparent;
+  --shadow-elevated: 0 14px 36px color-mix(in srgb, #100E09 18%, transparent);
   --radius-sm: 3px;
   --radius-md: 4px;
   --radius-lg: 6px;
 
-  --chrome-bg: linear-gradient(180deg, #222730 0%, #191D24 100%);
-  --panel-bg: #12151A;
-  --sidebar-bg: #161A20;
-  --tab-strip-bg: #1A1E25;
-  --timeline-bg: #12151A;
-  --track-header-bg: #181C22;
-  --track-lane-bg: #14181E;
-  --track-lane-alt-bg: #111419;
-  --ruler-bg: #1A1E26;
-  --clip-overlay: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(0, 0, 0, 0.12) 100%);
-  --clip-border: rgba(255, 255, 255, 0.18);
+  --chrome-bg: var(--bg-secondary);
+  --panel-bg: var(--bg-primary);
+  --sidebar-bg: var(--bg-secondary);
+  --tab-strip-bg: var(--bg-secondary);
+  --timeline-bg: var(--bg-primary);
+  --track-header-bg: var(--bg-secondary);
+  --track-lane-bg: var(--bg-primary);
+  --track-lane-alt-bg: color-mix(in srgb, var(--text-primary) 2%, var(--bg-primary));
+  --ruler-bg: var(--bg-surface);
+  --clip-base: var(--bg-primary);
+  --clip-edge-ink: 38%;
+  --clip-selected-edge: 62%;
+  --clip-overlay: none;
+  --clip-border: var(--border-light);
   --active-ring: inset 0 -2px 0 var(--accent);
+}
+
+:root[data-theme="graphite"] {
+  color-scheme: dark;
+  --bg-void: #141413;
+  --bg-primary: #1C1D1C;
+  --bg-secondary: #252624;
+  --bg-surface: #2C2D2A;
+  --bg-elevated: #343533;
+  --bg-float: #393B37;
+  --bg-input: #181917;
+
+  --text-primary: #F0EEE8;
+  --text-secondary: #C0BFB8;
+  --text-muted: #A19F98;
+
+  --accent: #EFAC7A;
+  --accent-hover: #FFCE9E;
+  --accent-cool: #8CC9B5;
+  --play-green: #8DD7A4;
+  --stop-red: #E78472;
+
+  --border: #FFFFFF12;
+  --border-light: #FFFFFF22;
+  --bg-hover: #FFF2DE10;
+
+  --grid-line: #252623;
+  --grid-beat: #31312E;
+  --grid-bar: #444541;
+
+  --track-color-0: #86C2B0;
+  --track-color-1: #9CAED1;
+  --track-color-2: #DDBA78;
+  --track-color-3: #C5A6D5;
+  --track-color-4: #DA9180;
+  --track-color-5: #B6BD82;
+  --track-color-6: #8FBCD3;
+  --track-color-7: #D99CAE;
+
+  --track-wash: 18%;
+  --ink-level: 82%;
+  --logo-ink: #EEB489;
 }
 
 :root[data-theme="ivory"] {
   color-scheme: light;
+  --bg-void: #DFDFDA;
+  --bg-primary: #F6F5F0;
+  --bg-secondary: #EFEEE8;
+  --bg-surface: #E9E8E2;
+  --bg-elevated: #FDFCF8;
+  --bg-float: #FDFCF9;
+  --bg-input: #FAF9F5;
 
-  /* Calibrated daylight chassis: no sepia, no paper texture. */
-  --bg-void:       #DCE2EA;
-  --bg-primary:    #F3F5F8;
-  --bg-secondary:  #EAEFF5;
-  --bg-surface:    #E1E7EF;
-  --bg-elevated:   #FFFFFF;
-  --bg-float:      #FFFFFF;
-  --bg-track:      #EAEFF5;
-  --bg-track-selected: #DBE4F0;
-  --bg-input:      #FFFFFF;
+  --text-primary: #272823;
+  --text-secondary: #50514A;
+  --text-muted: #666760;
 
-  --text-primary:   #0F172A;
-  --text-secondary: #334155;
-  --text-muted:     #64748B;
-  --text-accent:    #0284C7;
+  --accent: #A14821;
+  --accent-hover: #793817;
+  --accent-cool: #32675D;
+  --play-green: #1C744E;
+  --stop-red: #B23F32;
 
-  --accent:       #0284C7;
-  --accent-hover: #0369A1;
-  --accent-dim:   rgba(2, 132, 199, 0.12);
-  --accent-glow:  rgba(2, 132, 199, 0.20);
-  --accent-cool:      #4F46E5;
-  --accent-cool-dim:  rgba(79, 70, 229, 0.12);
+  --border: #28261718;
+  --border-light: #2826172D;
+  --bg-hover: #402D0710;
 
-  --border:       rgba(15, 23, 42, 0.10);
-  --border-light: rgba(15, 23, 42, 0.18);
+  --grid-line: #EEEDE7;
+  --grid-beat: #DFDFD7;
+  --grid-bar: #C3C3BC;
 
-  --fader-track: #DCE2EA;
-  --fader-fill:  #0284C7;
-  --meter-green:  #059669;
-  --meter-yellow: #D97706;
-  --meter-red:    #E11D48;
+  --track-color-0: #277561;
+  --track-color-1: #496DA3;
+  --track-color-2: #99651D;
+  --track-color-3: #865C9E;
+  --track-color-4: #AD5142;
+  --track-color-5: #65722B;
+  --track-color-6: #2C718C;
+  --track-color-7: #A04563;
 
-  --play-green:  #059669;
-  --stop-red:    #E11D48;
-  --record-red:  #E11D48;
-
-  --track-color-0: #0284C7;
-  --track-color-1: #059669;
-  --track-color-2: #D97706;
-  --track-color-3: #7C3AED;
-  --track-color-4: #E11D48;
-  --track-color-5: #65A30D;
-  --track-color-6: #0D9488;
-  --track-color-7: #C026D3;
-
-  --note-fill:     #0284C7;
-  --note-selected: #4F46E5;
-  --grid-line: #E5EAF0;
-  --grid-beat: #D5DCE6;
-  --grid-bar:  #94A3B8;
-
-  --bg-hover:       rgba(15, 23, 42, 0.05);
-  --border-focus:   var(--accent);
-  --shadow-panel:   inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 1px 2px rgba(15, 23, 42, 0.10);
-  --shadow-elevated: 0 14px 34px rgba(15, 23, 42, 0.14), 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --radius-sm: 3px;
-  --radius-md: 4px;
-  --radius-lg: 6px;
-
-  --chrome-bg: linear-gradient(180deg, #F8FAFC 0%, #E8EEF5 100%);
-  --panel-bg: #F3F5F8;
-  --sidebar-bg: #EDF2F7;
-  --tab-strip-bg: #E2E8F0;
-  --timeline-bg: #F3F5F8;
-  --track-header-bg: #EAEFF5;
-  --track-lane-bg: #F8FAFC;
-  --track-lane-alt-bg: #F1F5F9;
-  --ruler-bg: #E8EEF5;
-  --clip-overlay: linear-gradient(180deg, rgba(255, 255, 255, 0.25) 0%, rgba(15, 23, 42, 0.04) 100%);
-  --clip-border: rgba(15, 23, 42, 0.22);
-  --active-ring: inset 0 -2px 0 var(--accent);
+  --track-wash: 16%;
+  --ink-level: 84%;
+  --logo-ink: var(--accent);
 }
 
 :root[data-theme="linen"] {
@@ -863,7 +839,7 @@
 
   --bg-hover:       rgba(255, 255, 255, 0.09);
   --border-focus:   var(--accent);
-  --shadow-panel:   none;
+  --shadow-panel:   0 0 transparent;
   --shadow-elevated: 0 0 0 1px var(--border-light);
   --radius-sm: 3px;
   --radius-md: 5px;

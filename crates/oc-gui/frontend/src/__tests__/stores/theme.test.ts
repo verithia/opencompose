@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 
 const STORAGE_KEY = "opencompose.theme";
@@ -48,6 +49,21 @@ async function loadThemeStore() {
   vi.resetModules();
   const module = await import("../../stores/theme");
   return module.themeStore;
+}
+
+function relativeLuminance(color: string): number {
+  expect(color).toMatch(/^#[\da-f]{6}$/i);
+  const [red, green, blue] = [1, 3, 5].map((offset) => {
+    const channel = parseInt(color.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return red * 0.2126 + green * 0.7152 + blue * 0.0722;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const first = relativeLuminance(foreground);
+  const second = relativeLuminance(background);
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
 }
 
 beforeEach(() => {
@@ -149,6 +165,45 @@ describe("themeStore", () => {
     expect(themeStore.id()).toBe("default/light");
     themeStore.initTheme();
     expect(document.documentElement.dataset.theme).toBe("ivory");
+  });
+
+  it.each([
+    { name: "ivory", dark: false },
+    { name: "graphite", dark: true },
+  ])("matches the $name swatches and keeps text readable", async ({ dark }) => {
+    stubMatchMedia(dark);
+    const themeStore = await loadThemeStore();
+    themeStore.initTheme();
+
+    const style = document.createElement("style");
+    style.textContent = readFileSync(`${process.cwd()}/src/styles/daw/tokens.css`, "utf8");
+    document.head.append(style);
+    try {
+      const css = getComputedStyle(document.documentElement);
+      const token = (name: string) => css.getPropertyValue(name).trim().toLowerCase();
+      const colors = themeStore.variant().colors;
+      for (const [swatch, property] of [
+        ["bg", "--bg-primary"],
+        ["surface", "--bg-surface"],
+        ["accent", "--accent"],
+        ["rail", "--accent-cool"],
+      ] as const) {
+        expect(colors[swatch].toLowerCase()).toBe(token(property));
+      }
+
+      for (const background of ["--bg-primary", "--bg-secondary", "--bg-surface"]) {
+        for (const foreground of ["--text-primary", "--text-secondary", "--text-muted", "--accent"]) {
+          expect(contrastRatio(token(foreground), token(background)), `${foreground} on ${background}`)
+            .toBeGreaterThanOrEqual(4.5);
+        }
+      }
+
+      // jsdom leaves custom-property aliases unresolved in getComputedStyle.
+      const actionText = token("--accent-contrast").replace(/^var\((--[\w-]+)\)$/, (_, alias: string) => token(alias));
+      expect(contrastRatio(actionText, token("--accent")), "text on the primary action").toBeGreaterThanOrEqual(4.5);
+    } finally {
+      style.remove();
+    }
   });
 
   it("falls back to light when matchMedia is unavailable", async () => {

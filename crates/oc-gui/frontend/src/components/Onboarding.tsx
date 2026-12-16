@@ -57,19 +57,26 @@ export function Splash() {
   return (
     <div class="onboarding-splash" role="status" aria-label={i18n.t("onboarding.splash")}>
       <div class="onboarding-splash-lockup">
-        <span
-          class="onboarding-splash-mark"
-          role="img"
-          aria-label="OpenCompose"
-          style={{
-            "mask-image": `url(${LOGO_MARK})`,
-            "-webkit-mask-image": `url(${LOGO_MARK})`,
-          }}
-        />
+        <div class="onboarding-splash-symbol">
+          <svg class="onboarding-splash-wave" viewBox="0 0 600 120" aria-hidden="true">
+            <For each={[-3, -2, -1, 0, 1, 2, 3]}>{i => (
+              <path d={`M0 60 C90 60 94 ${90 + i * 9} 154 60 S213 ${20 + i * 14} 231 60
+                       M369 60 C413 ${118 - i * 15} 443 ${27 + i * 12} 484 60 S555 60 600 60`} />
+            )}</For>
+          </svg>
+          <span
+            class="onboarding-splash-mark"
+            role="img"
+            aria-label="OpenCompose"
+            style={{
+              "mask-image": `url(${LOGO_MARK})`,
+              "-webkit-mask-image": `url(${LOGO_MARK})`,
+            }}
+          />
+        </div>
         <span class="onboarding-splash-name">OpenCompose</span>
         <span class="onboarding-splash-hint">{i18n.t("onboarding.splashHint")}</span>
       </div>
-      <span class="onboarding-splash-ring" aria-hidden="true" />
     </div>
   );
 }

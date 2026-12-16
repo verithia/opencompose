@@ -7,6 +7,28 @@
 .mixer-panel { grid-template-columns: 320px minmax(0, 1fr); }
 .mixer-routing-workspace { background: var(--bg-primary); }
 
+.mixer-inserts {
+  height: 100%;
+  overflow-y: auto;
+  font-size: var(--font-size-sm);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+.mixer-inserts > label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+}
+.mixer-inserts > label select { min-width: 0; height: 24px; font: inherit; }
+.mixer-inserts > p { margin: 12px; color: var(--text-secondary); }
+.mixer-inserts > details { padding: 8px 12px; border-bottom: 1px solid var(--border); }
+.mixer-inserts > details summary { cursor: pointer; overflow-wrap: anywhere; }
+.mixer-inserts > details[open] summary { margin-bottom: 8px; color: var(--text-accent); }
+
 /* Below this width the inspector takes the full width and the graph keeps
    the remaining height, so the toolbar never has to squeeze into a zero-width
    column at a small window or a large UI scale. */
@@ -110,7 +132,7 @@
   overflow: auto; padding: 14px 16px;
   border: 1px solid var(--border); border-radius: 6px;
   background: var(--bg-surface); color: var(--text-primary);
-  box-shadow: 0 12px 32px rgb(0 0 0 / 45%);
+  box-shadow: var(--shadow-elevated);
   font: var(--font-size-xs)/1.45 var(--font-ui);
 }
 .routing-dialog-title { font-size: var(--font-size-md); font-weight: 600; color: var(--text-primary); }
