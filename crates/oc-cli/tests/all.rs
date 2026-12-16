@@ -20,15 +20,24 @@ mod randomize;
 mod render;
 
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The `ocp` under test, with its media and derived caches in a per-process
 /// scratch directory. The child is the normal binary, so `cfg(test)` never
 /// reaches it; the harness supplies the existing overrides instead.
 pub fn ocp() -> Command {
-    let root = oc_audio::private_fs::test_root().join("cli-process");
+    // The profile must have an existing parent and a single initializer.
+    static NEXT_PROFILE: AtomicUsize = AtomicUsize::new(0);
+    let scratch = oc_audio::private_fs::test_root();
+    let profile = scratch.join(format!(
+        "cli-profile-{}",
+        NEXT_PROFILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let root = scratch.join("cli-process");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocp"));
     command
-        .env("OPENCOMPOSE_CONFIG_DIR", root.join("profile"))
+        .env("OPENCOMPOSE_CONFIG_DIR", profile)
+        .env("OCP_PLUGIN_SCAN_HELPER", env!("CARGO_BIN_EXE_ocp"))
         .env(oc_host::TEST_PLUGIN_ROOT, root.join("plugins"))
         .env("OCP_MEDIA_CACHE_DIR", root.join("media"))
         .env("OCP_DERIVED_CACHE_DIR", root.join("derived"))

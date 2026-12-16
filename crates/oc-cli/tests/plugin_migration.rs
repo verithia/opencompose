@@ -65,8 +65,7 @@ fn vst3_parameter_query_and_preset_import_use_the_resolved_class() {
         cli.env("OPENCOMPOSE_CONFIG_DIR", scratch.path().join("profile"))
             .env(oc_host::TEST_PLUGIN_ROOT, &plugins)
             .env("CLAP_PATH", &outside)
-            .env("OCP_PLUGIN_SCAN_RECEIPTS", scratch.path().join("scan.json"))
-            .env("OCP_PLUGIN_SCAN_HELPER", env!("CARGO_BIN_EXE_ocp"));
+            .env("OCP_PLUGIN_SCAN_RECEIPTS", scratch.path().join("scan.json"));
         cli
     };
     let resolved = cli().arg("resolve-plugin").arg(&bundle).output().unwrap();
