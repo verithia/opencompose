@@ -7,6 +7,8 @@ use crate::clip_pcm::ClipCancellation;
 use crate::resample::ResampleQuality;
 
 mod linked;
+mod rate;
+pub use rate::check_transposition_changes;
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
 pub const ALGO_VERSION: u32 = 9;
@@ -393,53 +395,11 @@ pub fn resolve(
     } else {
         clip.stretch
     };
-    let (pitch_rate, pitch_ratio) = pitch_step(sample_rate, clip.pitch);
-    // A varispeed plan's pitch step is not part of its ratio: the ratio is the
-    // tape speed, and the pitch step is applied section by section afterwards.
-    let linked = clip.stretch_mode == StretchMode::Varispeed;
-    let ratio = if linked {
-        stretch
-    } else {
-        stretch * pitch_ratio
-    };
-    if !AUDIO_CLIP_STRETCH_RATIO.contains(&ratio) {
-        return Err(format!(
-            "audio clip '{}': stretch ratio {ratio:.4} is outside {MIN_RATIO}..={MAX_RATIO}",
-            clip.name
-        ));
-    }
-    // A linked plan compensates each section's own tape shift, so only the
-    // clip's stated displacement is bounded here; the sections are checked once
-    // the plan knows its lengths. Any other plan corrects for its pitch step,
-    // which is the same for every frame.
-    let correction = clip.formant
-        - if clip.preserve_formants && !linked {
-            12.0 * pitch_ratio.log2()
-        } else {
-            0.0
-        };
-    let formant_cents = (correction * 100.0) as f32;
-    let formant_limit = oc_dsp::vocal_shift::MAX_FORMANT_CENTS + 0.1;
-    if !formant_cents.is_finite() || formant_cents.abs() > formant_limit {
-        return Err(format!(
-            "audio clip '{}': formant correction must be within ±{} semitones",
-            clip.name,
-            oc_dsl::ast::MAX_FORMANT_SEMITONES
-        ));
-    }
-    let mut plan = StretchPlan {
-        ratio,
-        mode: clip.stretch_mode,
-        pitch_rate,
-        pitch_ratio,
-        formant_cents,
-        preserve_formants: linked && clip.preserve_formants,
-        warp: Vec::new(),
-    };
+    let mut plan = rate::plan(clip, sample_rate, stretch)?;
     if !clip.warp_markers.is_empty() {
         plan.warp = warp_boundaries(clip, &plan, sample_rate, media_frames)?;
     }
-    if linked {
+    if plan.is_linked() {
         plan.validate_formants(media_frames)
             .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
     }
@@ -447,19 +407,6 @@ pub fn resolve(
         return Ok(StretchPlan::bypass());
     }
     Ok(plan)
-}
-
-/// Resample rate and its actual multiplier for a transposition in semitones.
-///
-/// The rate is rounded to a whole number, so the multiplier is the ratio the
-/// resampler really applies; `(0, 1.0)` means no pitch step.
-fn pitch_step(sample_rate: u32, semitones: f64) -> (u32, f64) {
-    if semitones == 0.0 || sample_rate == 0 {
-        return (0, 1.0);
-    }
-    let nominal = 2.0_f64.powf(semitones / 12.0);
-    let rate = (f64::from(sample_rate) / nominal).round().max(1.0) as u32;
-    (rate, f64::from(sample_rate) / f64::from(rate))
 }
 
 /// Check warp anchors against the original file before projecting a crop.

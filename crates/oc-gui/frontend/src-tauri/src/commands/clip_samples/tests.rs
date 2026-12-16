@@ -32,8 +32,12 @@ fn opened(source: &str) -> (tempfile::TempDir, AppState) {
 }
 
 fn request(state: &AppState, scope: &str, changes: Value) -> SampleSettings {
+    request_at(state, scope, changes, 0)
+}
+
+fn request_at(state: &AppState, scope: &str, changes: Value, index: usize) -> SampleSettings {
     let inner = state.lock_inner();
-    let p = &inner.authored.as_ref().unwrap().project.tracks[0].placements[0];
+    let p = &inner.authored.as_ref().unwrap().project.tracks[0].placements[index];
     let clip_id = match &p.content {
         PlacedContent::Inline(c) => c.id,
         PlacedContent::Shared(r) => r.id.unwrap(),
@@ -146,4 +150,45 @@ fn an_invalid_pitch_or_formant_change_cannot_replace_a_playable_take() {
         assert_eq!(state.lock_inner().dsl_source, SONG);
         assert_eq!(state.lock_inner().undo.applied_level(), 0);
     }
+}
+
+#[test]
+fn pitch_compensation_is_checked_before_publishing_a_split_at_the_device_rate() {
+    let (_dir, state) = opened(SONG);
+    state.lock_inner().audio.sample_rate = 48000;
+    let change = |patch| submit(&state, request(&state, "occurrence", patch));
+    let mut settings = json!({"stretch":3, "speed":1, "pitch_st":12, "keep_pitch":true});
+    let error = change(settings.clone()).expect_err("pitch doubles the requested duration ratio");
+    assert_eq!(error.code, "clip.playback");
+    assert!(error.message.contains("stretch ratio 6.0000"), "{error:?}");
+    assert_eq!(state.lock_inner().dsl_source, SONG);
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+
+    settings["keep_pitch"] = json!(false);
+    change(settings.clone()).unwrap();
+    state.lock_inner().undo_step().unwrap();
+    settings["keep_pitch"] = json!(true);
+    settings["bypass_processing"] = json!(true);
+    change(settings).unwrap();
+}
+
+#[test]
+fn separate_unplayable_samples_can_be_repaired_one_at_a_time() {
+    let (_dir, state) = opened(
+        r#"@clip a | sample: "a.wav", stretch: 3, pitch: 12st
+@clip b | sample: "b.wav", stretch: 3, pitch: 12st
+@track takes
+  clip: a [0 - 2]
+  clip: b [2 - 4]
+"#,
+    );
+    for i in 0..2 {
+        let patch = |stretch| request_at(&state, "linked", json!({"stretch":stretch}), i);
+        assert_eq!(
+            submit(&state, patch(3.5)).unwrap_err().code,
+            "clip.playback"
+        );
+        submit(&state, patch(1.0)).unwrap();
+    }
+    assert_eq!(state.lock_inner().undo.applied_level(), 2);
 }

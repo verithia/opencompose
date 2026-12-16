@@ -23,6 +23,8 @@ Double-click the sample and open **Sample playback** in the clip editor. When se
 
 For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
 
+With **Keep Pitch** on, raising pitch by an octave doubles the stretch the engine needs. For example, at normal speed, a stretch of 3 and a pitch shift of +12 semitones require a ratio of 6. The maximum is 4. Lower the stretch or the pitch, then apply again. The editor checks the playback rate and export checks the chosen output rate.
+
 ## Three time origins
 
 | To change | Write | Time origin |

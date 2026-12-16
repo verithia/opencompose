@@ -683,6 +683,12 @@ impl AppStateInner {
         {
             return Err(Issue::refusal("clip.playback", gap.message.clone()));
         }
+        oc_engine::stretch::check_transposition_changes(
+            &self.project,
+            &next.score,
+            self.audio.sample_rate,
+        )
+        .map_err(|message| Issue::refusal("clip.playback", message))?;
         self.commit_clip(next, edit, expected, owner)
             .map_err(|message| Issue::refusal("clip.publication", message))
     }
