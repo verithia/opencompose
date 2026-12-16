@@ -563,6 +563,31 @@ fn fx_param_slot(fx_type: SynthFxType, name: &str) -> Option<usize> {
         .position(|(key, _)| *key == name)
 }
 
+enum LiveFxParameter {
+    Enabled,
+    Scalar(usize),
+}
+
+fn live_fx_parameter(fx_type: SynthFxType, name: &str) -> Option<LiveFxParameter> {
+    if name == "enabled" {
+        return Some(LiveFxParameter::Enabled);
+    }
+    // These controls rebuild a layout, an impulse response or crossover filters.
+
+    if matches!(
+        (fx_type, name),
+        (SynthFxType::Conv, "size")
+            | (
+                SynthFxType::Multiband,
+                "band_count" | "slope" | "phase_mode" | "crossover_1" | "crossover_2"
+            )
+            | (_, "count1" | "count2" | "count3")
+    ) {
+        return None;
+    }
+    fx_param_slot(fx_type, name).map(LiveFxParameter::Scalar)
+}
+
 /// Algorithmic latency of an enabled FX rack, in samples. This is the value the
 /// render graph uses for source delay compensation; it must match
 /// [`SynthFxChain::latency_samples`] for the same modules.
@@ -3419,6 +3444,44 @@ impl SynthFxChain {
         module.values[slot] = value;
     }
 
+    /// Whether a native parameter can change while the rack stays prepared.
+    pub fn supports_live_parameter(fx_type: SynthFxType, name: &str) -> bool {
+        live_fx_parameter(fx_type, name).is_some()
+    }
+
+    /// Copy one scalar from the patch, keeping the prepared state and layout.
+    pub fn sync_live_parameter(&mut self, index: usize, name: &str, module: &SynthFx) {
+        let Some(current) = self.modules[..self.count].get_mut(index) else {
+            return;
+        };
+        if current.fx_type != module.fx_type {
+            return;
+        }
+        match live_fx_parameter(current.fx_type, name) {
+            Some(LiveFxParameter::Enabled) => current.enabled = module.enabled,
+            Some(LiveFxParameter::Scalar(slot)) => {
+                // The load path takes the last finite entry for repeated keys.
+                if let Some((_, value)) = module
+                    .params
+                    .iter()
+                    .rev()
+                    .find(|(key, value)| key == name && value.is_finite())
+                {
+                    current.base_values[slot] = *value;
+                }
+            }
+            None => return,
+        }
+        self.reset_modulation();
+        let module = &self.modules[index];
+        match module.fx_type {
+            SynthFxType::Multiband => self.multibands[index].configure(&module.values),
+            SynthFxType::Compressor => self.compressors[index].configure(&module.values),
+            _ => {}
+        }
+        self.refresh_tail();
+    }
+
     /// Prepare a patch's topology and copy its parameter palette. Call this on
     /// the load/edit path before publishing a rack to the audio callback. Adding
     /// modules can allocate their independent state; removed slots retain their
@@ -3485,8 +3548,7 @@ impl SynthFxChain {
         self.prepare_convolutions();
         self.prepare_multibands();
         self.prepare_compressors();
-        self.prepare_delays();
-        self.prepare_reverbs();
+        self.prepare_time_effects(true);
         if topology_changed {
             self.reset();
         } else {
@@ -3494,26 +3556,18 @@ impl SynthFxChain {
         }
     }
 
-    /// Snap the reverb tank lines to the current rate. Buffers are allocated
-    /// once in [`ReverbState::new`]; this only clears and re-primes lengths.
-    fn prepare_reverbs(&mut self) {
+    /// Live auditions can turn on a bypassed device during a held note.
+    /// Offline racks only need storage for the active time effects.
+    fn prepare_time_effects(&mut self, enabled: bool) {
         let sr = self.sample_rate.max(8_000.0);
-        for index in 0..self.count {
-            let module = self.modules[index];
-            if module.fx_type == SynthFxType::Reverb && module.enabled {
-                self.reverbs[module.time_slot].prepare(sr);
+        for module in &self.modules[..self.count] {
+            if module.enabled != enabled {
+                continue;
             }
-        }
-    }
-
-    /// Size the delay state's reported latency for the current rate. The delay
-    /// line itself is allocated on the first Delay module and never resized.
-    fn prepare_delays(&mut self) {
-        let sr = self.sample_rate.max(8_000.0);
-        for index in 0..self.count {
-            let module = self.modules[index];
-            if module.fx_type == SynthFxType::Delay && module.enabled {
-                self.delays[module.time_slot].prepare(sr);
+            match module.fx_type {
+                SynthFxType::Reverb => self.reverbs[module.time_slot].prepare(sr),
+                SynthFxType::Delay => self.delays[module.time_slot].prepare(sr),
+                _ => {}
             }
         }
     }
@@ -3686,6 +3740,24 @@ impl SynthFxChain {
         }
     }
 
+    /// Prepare the rack for the output rate before publishing a live instrument.
+    pub fn prepare_live(&mut self, sample_rate: f64) {
+        self.prepare_sample_rate(sample_rate);
+        self.prepare_time_effects(false);
+    }
+
+    fn prepare_sample_rate(&mut self, sample_rate: f64) {
+        let sr = sample_rate.max(8_000.0);
+        if (self.sample_rate - sr).abs() > 0.5 {
+            self.sample_rate = sr;
+            self.prepare_convolutions();
+            self.prepare_multibands();
+            self.prepare_compressors();
+            self.prepare_time_effects(true);
+            self.refresh_tail();
+        }
+    }
+
     /// Process one stereo sample. Returns the input untouched when the chain is
     /// empty so a patch without FX is bit-identical to the pre-rack engine.
     pub fn process(&mut self, left: f64, right: f64, sample_rate: f64) -> [f64; 2] {
@@ -3693,15 +3765,7 @@ impl SynthFxChain {
             return [left, right];
         }
         let sr = sample_rate.max(8_000.0);
-        if (self.sample_rate - sr).abs() > 0.5 {
-            self.sample_rate = sr;
-            self.prepare_convolutions();
-            self.prepare_multibands();
-            self.prepare_compressors();
-            self.prepare_delays();
-            self.prepare_reverbs();
-            self.refresh_tail();
-        }
+        self.prepare_sample_rate(sr);
         if left.abs().max(right.abs()) > 1e-6 {
             self.tail_remaining = self.tail_samples;
         } else {

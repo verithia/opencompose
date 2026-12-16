@@ -23,6 +23,11 @@ dropdowns and labels are generated from that list
 every modulation source, destination, filter model, warp id and FX module that
 the engine accepts. The enum ids in this chapter match that catalog.
 
+When you hold a note in a live audition, individual edits such as a cutoff
+change or a switch from saw to sine keep the note sounding. Switching to a
+granular or spectral engine, replacing an effect or loading a batch of settings
+ends the audition. Press the key again to hear the edited preset.
+
 ## Factory patches
 
 The patch field in the workbench header shows the name of the project preset.

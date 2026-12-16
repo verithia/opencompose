@@ -3801,17 +3801,29 @@ impl AudioState {
     }
 
     pub fn update_live_synth(&mut self, preset: &str, key: &str, value: f64) {
+        use crate::live_synth::ParameterUpdateError;
+
         let _ = self.reap_live_synth_failure();
-        let Some(command) = crate::live_synth::Command::parameter(key, value) else {
-            self.invalidate_live_synth(preset);
+        if self.live_synth.as_deref() != Some(preset) {
             return;
-        };
-        if self.live_synth.as_deref() == Some(preset) && self.push_live_command(command).is_err() {
-            if self.reap_live_synth_failure().is_some() {
-                return;
+        }
+        let result = self
+            .live_route
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+            .map_or(Err(ParameterUpdateError::QueueUnavailable), |producer| {
+                producer.push_parameter(key, value)
+            });
+        match result {
+            Ok(()) => {}
+            Err(ParameterUpdateError::NeedsReload) => self.invalidate_live_synth(preset),
+            Err(ParameterUpdateError::QueueUnavailable) => {
+                if self.reap_live_synth_failure().is_none() {
+                    log::warn!("Synth audition queue unavailable during edit; ending audition");
+                    self.end_live_synth();
+                }
             }
-            log::warn!("Synth audition queue full during edit; ending audition");
-            self.end_live_synth();
         }
     }
 

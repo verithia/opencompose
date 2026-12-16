@@ -16,9 +16,38 @@ fn compressor_reports_its_lookahead_latency() {
     let mut bypassed = fx;
     bypassed.set_param("limiter", 0.0);
     assert_eq!(fx_rack_latency(&[bypassed.clone()], 48_000.0), 0);
+    assert!(SynthFxChain::supports_live_parameter(
+        SynthFxType::Compressor,
+        "limiter"
+    ));
+    chain.sync_live_parameter(0, "limiter", &bypassed);
+    assert_eq!(chain.latency_samples(), 0);
     let mut chain = SynthFxChain::new();
     chain.sync_from_patch(&[bypassed]);
     assert_eq!(chain.latency_samples(), 0);
+}
+
+#[test]
+fn live_rack_retains_the_prepared_crossover_and_room() {
+    for (kind, field) in [
+        (SynthFxType::Multiband, "band_count"),
+        (SynthFxType::Multiband, "slope"),
+        (SynthFxType::Multiband, "phase_mode"),
+        (SynthFxType::Multiband, "crossover_1"),
+        (SynthFxType::Multiband, "crossover_2"),
+        (SynthFxType::Conv, "size"),
+        (SynthFxType::Split, "count1"),
+    ] {
+        assert!(!SynthFxChain::supports_live_parameter(kind, field));
+    }
+    assert!(SynthFxChain::supports_live_parameter(
+        SynthFxType::Multiband,
+        "band1_threshold"
+    ));
+    assert!(SynthFxChain::supports_live_parameter(
+        SynthFxType::Conv,
+        "mix"
+    ));
 }
 
 #[test]

@@ -2024,8 +2024,7 @@ impl SynthPatch {
                 }
                 let defaults = fx_type.default_params();
                 module.fx_type = fx_type;
-                // Reuse the existing parameter storage where possible so a live
-                // type change does not allocate in the audio callback.
+                // Reuse entries where possible. A type change can grow or retire storage.
                 for (slot, (name, default)) in defaults.iter().enumerate() {
                     if let Some(entry) = module.params.get_mut(slot) {
                         entry.0.clear();
@@ -2049,6 +2048,15 @@ impl SynthPatch {
         if !value.is_finite() {
             return true;
         }
+        if let Some(index) = oscillator_waveform_slot(name) {
+            let waveforms = [
+                &mut self.oscillator_a_waveform,
+                &mut self.oscillator_b_waveform,
+                &mut self.oscillator_c_waveform,
+            ];
+            *waveforms[index] = waveform_from_value(value);
+            return true;
+        }
         if let Some(index) = lfo_curve_index(name) {
             self.lfo_curve[index] = value.clamp(-1.0, 1.0) as f32;
             self.rebuild_legacy_curve();
@@ -2065,9 +2073,6 @@ impl SynthPatch {
         }
         match name {
             "synth_version" => {}
-            "osc.waveform" | "waveform" | "osc.a.waveform" => {
-                self.oscillator_a_waveform = waveform_from_value(value)
-            }
             "osc.a.level" => self.oscillator_a_level = schema_dsp_clamp(name, value),
             "osc.a.pulse_width" => self.oscillator_a_pulse_width = schema_dsp_clamp(name, value),
             "osc.a.wavetable_position" => {
@@ -2081,7 +2086,6 @@ impl SynthPatch {
             "osc.a.warp2_var" => self.oscillator_a_warp2_var = schema_dsp_clamp(name, value),
             "osc.a.pan" => self.oscillator_a_pan = schema_dsp_clamp(name, value),
             "osc.a.semitones" => self.oscillator_a_semitones = value.clamp(-48.0, 48.0),
-            "osc.b.waveform" => self.oscillator_b_waveform = waveform_from_value(value),
             "osc.b.level" => self.oscillator_b_level = schema_dsp_clamp(name, value),
             "osc.b.semitones" => self.oscillator_b_semitones = schema_dsp_clamp(name, value),
             "osc.b.pulse_width" => self.oscillator_b_pulse_width = schema_dsp_clamp(name, value),
@@ -2101,7 +2105,6 @@ impl SynthPatch {
             "osc.b.detune" => self.oscillator_b_detune_cents = schema_dsp_clamp(name, value),
             "osc.a.width" => self.stereo_width = schema_dsp_clamp(name, value),
             "osc.b.width" => self.oscillator_b_stereo_width = schema_dsp_clamp(name, value),
-            "osc.c.waveform" => self.oscillator_c_waveform = waveform_from_value(value),
             "osc.c.level" => self.oscillator_c_level = schema_dsp_clamp(name, value),
             "osc.c.semitones" => self.oscillator_c_semitones = schema_dsp_clamp(name, value),
             "osc.c.pulse_width" => self.oscillator_c_pulse_width = schema_dsp_clamp(name, value),
@@ -3257,6 +3260,15 @@ impl CustomWavetable {
         };
         let a = interpolate(first_frame);
         a + (interpolate(second_frame) - a) * frame_mix
+    }
+}
+
+fn oscillator_waveform_slot(name: &str) -> Option<usize> {
+    match name {
+        "osc.waveform" | "waveform" | "osc.a.waveform" => Some(0),
+        "osc.b.waveform" => Some(1),
+        "osc.c.waveform" => Some(2),
+        _ => None,
     }
 }
 
@@ -5885,16 +5897,52 @@ impl OpenSynth {
         }
     }
 
+    /// Reserve live modulation storage and prepare the rack at the device rate.
+    pub fn prepare_live_parameters(&mut self, sample_rate: u32) {
+        self.patch
+            .mod_routes
+            .reserve(MAX_MOD_ROUTES.saturating_sub(self.patch.mod_routes.len()));
+        self.patch
+            .fx_mod_routes
+            .reserve(MAX_FX_MOD_ROUTES.saturating_sub(self.patch.fx_mod_routes.len()));
+        self.fx_chain.prepare_live(f64::from(sample_rate));
+    }
+
+    /// Apply an audition parameter without preparing or retiring FX state.
+    pub fn set_live_parameter(&mut self, name: &str, value: f64) {
+        if name.starts_with("fx.") {
+            if let Some((index, field)) = parse_live_fx_parameter(name, |index| {
+                self.patch.fx.get(index).map(|module| module.fx_type)
+            }) {
+                self.patch.set_param(name, value);
+                self.fx_chain
+                    .sync_live_parameter(index, field, &self.patch.fx[index]);
+                self.refresh_fx_mod_routes();
+                self.refresh_parameter_caches(name);
+            }
+        } else if supports_live_voice_parameter(self.patch.waveforms(), name, value)
+            && (!name.starts_with("mod.") || self.patch.mod_routes.capacity() >= MAX_MOD_ROUTES)
+            && (!name.starts_with("fxmod.")
+                || self.patch.fx_mod_routes.capacity() >= MAX_FX_MOD_ROUTES)
+        {
+            self.set_param(name, value);
+        }
+    }
+
     pub fn set_param(&mut self, name: &str, value: f64) {
         self.patch.set_param(name, value);
-        if name.starts_with("mpe") {
-            self.refresh_mpe_config();
-        }
         if name.starts_with("fx.") {
             self.fx_chain.sync_from_patch(&self.patch.fx);
             self.refresh_fx_mod_routes();
         } else if name.starts_with("fxmod.") {
             self.refresh_fx_mod_routes();
+        }
+        self.refresh_parameter_caches(name);
+    }
+
+    fn refresh_parameter_caches(&mut self, name: &str) {
+        if name.starts_with("mpe") {
+            self.refresh_mpe_config();
         }
         if name.starts_with("mod.") {
             self.refresh_active_mod_routes();
@@ -5928,7 +5976,7 @@ impl OpenSynth {
         if name == "sub.semitones" || name == "sub.fine" || name == "sub.fine_cents" {
             self.refresh_sub_ratio();
         }
-        if name == "waveform" || name.ends_with(".waveform") {
+        if oscillator_waveform_slot(name).is_some() {
             self.refresh_source_voices();
         }
         if is_envelope_duration_param(name) {
@@ -6242,8 +6290,7 @@ impl OpenSynth {
         self.refresh_filter_modulation_state();
     }
 
-    /// Recompile the FX modulation routes. Called only from load/edit paths;
-    /// the audio thread never allocates or walks the patch vectors for this.
+    /// Recompile the bounded FX modulation matrix into fixed storage.
     fn refresh_fx_mod_routes(&mut self) {
         self.compiled_fx_mod_route_count = 0;
         self.fx_mod_source_mask = 0;
@@ -9005,6 +9052,56 @@ fn param_as_f64(value: &ParamValue) -> Option<f64> {
         ParamValue::String(text) => text.parse().ok(),
         other => other.as_f64(),
     }
+}
+
+/// Admission snapshot of the source engines and rack prepared for audition.
+/// Admitted edits preserve the prepared source engines and rack types.
+pub struct LiveParameterLayout {
+    waveforms: [Waveform; 3],
+    fx: [Option<SynthFxType>; fx::MAX_SYNTH_FX],
+}
+
+impl LiveParameterLayout {
+    pub fn new(patch: &SynthPatch) -> Self {
+        Self {
+            waveforms: patch.waveforms(),
+            fx: std::array::from_fn(|index| patch.fx.get(index).map(|module| module.fx_type)),
+        }
+    }
+
+    pub fn supports_parameter(&self, name: &str, value: f64) -> bool {
+        if name.starts_with("fx.") {
+            parse_live_fx_parameter(name, |index| self.fx[index]).is_some()
+        } else {
+            supports_live_voice_parameter(self.waveforms, name, value)
+        }
+    }
+}
+
+fn supports_live_voice_parameter(waveforms: [Waveform; 3], name: &str, value: f64) -> bool {
+    if let Some(index) = oscillator_waveform_slot(name) {
+        let current = waveforms[index];
+        let next = waveform_from_value(value);
+        let uses_source_engine =
+            |waveform| matches!(waveform, Waveform::Granular | Waveform::Spectral);
+        return current == next || (!uses_source_engine(current) && !uses_source_engine(next));
+    }
+    // Legacy edits replace the shape. Construction unshares the existing shapes,
+    // so a point-count edit can update its shape in place.
+    name != "lfo.waveform"
+        && lfo_curve_index(name).is_none()
+        && extra_lfo_param(name).is_none_or(|(_, field)| field != "waveform")
+}
+
+fn parse_live_fx_parameter(
+    name: &str,
+    fx_type: impl FnOnce(usize) -> Option<SynthFxType>,
+) -> Option<(usize, &str)> {
+    let (slot, name) = parse_fx_param_name(name)?;
+    let index = slot
+        .checked_sub(1)
+        .filter(|&index| index < fx::MAX_SYNTH_FX)?;
+    fx::SynthFxChain::supports_live_parameter(fx_type(index)?, name).then_some((index, name))
 }
 
 /// Split `fx.<index>.<field>` (the field may itself contain dots).

@@ -149,11 +149,6 @@ pub(super) fn apply_single_parameter(
                 _ => None,
             })
         });
-    if let Some(value) = numeric {
-        inner.audio.update_live_synth(&name, key, value);
-    } else {
-        inner.audio.invalidate_live_synth(&name);
-    }
     super::super::shared::resync_preset_parameter_with_undo(
         inner,
         old_project,
@@ -161,6 +156,11 @@ pub(super) fn apply_single_parameter(
         &name,
         key,
     )?;
+    if let Some(value) = numeric {
+        inner.audio.update_live_synth(&name, key, value);
+    } else {
+        inner.audio.invalidate_live_synth(&name);
+    }
     Ok(snapshot(inner))
 }
 
