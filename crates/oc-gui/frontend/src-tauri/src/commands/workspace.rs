@@ -353,9 +353,8 @@ fn open_directory_handle(path: &Path) -> Option<File> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
         let file = options.open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        return (metadata.is_dir()
-            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            .then_some(file);
+        (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            .then_some(file)
     }
     #[cfg(not(windows))]
     {
