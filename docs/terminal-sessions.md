@@ -369,11 +369,11 @@ preserve the original host and revision and require current access.
   for the old host to release its profile. If it returns `shutdown_pending`,
   check discovery before restarting. If another host has already taken over,
   use its new binding only after checking the project and conversation.
-- If the project was moved or removed, use `discover` to recover the original
-  binding. A standalone host reports `project_available: false`. Pass the
-  original paths and identifiers to `shutdown`. The owner can stop a clean
-  host without recreating the file. If work remains unsaved, restore the
-  original file and contents before retrying.
+- If the project moved or its folder redirects elsewhere, use `discover` to
+  recover the original binding. A standalone host reports
+  `project_available: false`. Pass the original paths and identifiers to
+  `shutdown`. The owner can stop a clean host without recreating the file.
+  If work remains unsaved, restore the original file and folder before retrying.
 
 OpenCompose instances share a project lock. Before saving, the standalone
 host checks that the file still matches the contents it opened or last

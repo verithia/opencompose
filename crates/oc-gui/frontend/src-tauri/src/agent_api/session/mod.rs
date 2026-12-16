@@ -547,20 +547,20 @@ impl Client<'_> {
             }
             Binding::installed(&self.host.id, &inner)?
         };
-        // Only discovery or a clean owner shutdown may use the captured
-        // launch binding after the file has moved.
-        let missing = self.host.standalone()
-            && matches!(action, Action::Discover | Action::Shutdown { .. })
-            && attached.as_deref().is_some_and(|original| {
-                original
-                    .project
-                    .symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            });
-        let current = if missing {
+        if let Action::Shutdown { binding, proof } = &action {
+            return self.shutdown(binding, proof, &selected, attached.as_ref());
+        }
+        // Recovery can describe the installed standalone session without
+        // granting any tool access to a moved or redirected project.
+        let resolved = selected.clone().canonical();
+        let unavailable = self.host.standalone()
+            && matches!(action, Action::Discover)
+            && attached.as_deref() == Some(&selected)
+            && resolved.as_ref().ok() != Some(&selected);
+        let current = if unavailable {
             selected.clone()
         } else {
-            selected.clone().canonical()?
+            resolved?
         };
         let binding = match &action {
             Action::Ready { proof } if Some(proof) != self.host.proof.as_ref() => {
@@ -575,22 +575,28 @@ impl Client<'_> {
             | Action::Invoke { binding, .. }
             | Action::Progress { binding, .. }
             | Action::Cancel { binding, .. }
-            | Action::Artifact { binding, .. }
-            | Action::Shutdown { binding, .. } => binding.clone(),
+            | Action::Artifact { binding, .. } => binding.clone(),
+            Action::Shutdown { .. } => unreachable!(),
         };
-        if missing && attached.as_deref() != Some(&binding) {
-            return Err(Error::Binding);
-        }
-        let meta = binding.verify(current, &self.host.store)?;
+        let meta = if unavailable {
+            let (_, meta) = self
+                .host
+                .store
+                .find(&binding.session)
+                .map_err(|_| Error::Binding)?;
+            if meta.id != binding.session {
+                return Err(Error::Binding);
+            }
+            meta
+        } else {
+            binding.verify(current, &self.host.store)?
+        };
         let mut control = self.recheck_attachment(attached.as_ref())?;
         let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
         self.check_selection(&selected, &inner)?;
         if !matches!(
             action,
-            Action::Discover
-                | Action::Ready { .. }
-                | Action::Attach { .. }
-                | Action::Shutdown { .. }
+            Action::Discover | Action::Ready { .. } | Action::Attach { .. }
         ) && control.attached.as_deref() != Some(&binding)
         {
             return Err(Error::NotAttached);
@@ -599,7 +605,7 @@ impl Client<'_> {
             Action::Discover | Action::Status { .. } | Action::Ready { .. } => {
                 let mut status = self.host.status(&binding, &inner, &meta);
                 status["attached"] = json!(control.attached.as_deref() == Some(&binding));
-                status["project_available"] = json!(!missing);
+                status["project_available"] = json!(!unavailable);
                 Ok(status)
             }
             Action::Attach { .. } => {
@@ -618,33 +624,7 @@ impl Client<'_> {
                 control.attached = None;
                 Ok(json!({"ok":true,"detached":true}))
             }
-            Action::Shutdown { proof, .. } => {
-                if self.host.proof.as_ref() != Some(&proof) {
-                    return Err(Error::NotOwner);
-                }
-                execution::idle(&inner)?;
-                drop(inner);
-                control.stopping = true;
-                drop(control);
-                let stopped = (|| {
-                    let _claim = self.claim(&binding)?;
-                    let _writing = self.state.terminal_edit();
-                    let mut inner = self.state.lock_inner();
-                    self.check_selection(&selected, &inner)?;
-                    execution::idle(&inner)?;
-                    if missing && inner.dirty {
-                        return Err(Error::SaveFailed);
-                    }
-                    inner.try_sync_history().map_err(|_| Error::History)?;
-                    drop(inner);
-                    self.flush_standalone(&binding)
-                })();
-                if stopped.is_err() {
-                    self.host.control.lock().map_err(|_| Error::Busy)?.stopping = false;
-                }
-                stopped?;
-                Ok(json!({"ok":true,"shutdown":true}))
-            }
+            Action::Shutdown { .. } => unreachable!(),
             Action::Tools { .. } | Action::Schema { .. } => {
                 let name = if let Action::Schema { tool, .. } = action {
                     Some(tool.replace('.', "_"))
@@ -722,6 +702,60 @@ impl Client<'_> {
                 self.execute_and_record(&binding, version, clips, meta, calls, receipt)
             }
         }
+    }
+
+    fn shutdown(
+        &self,
+        binding: &Binding,
+        proof: &str,
+        selected: &Binding,
+        attached: Option<&Arc<Binding>>,
+    ) -> Result<Value> {
+        if self.host.proof.as_deref() != Some(proof) {
+            return Err(Error::NotOwner);
+        }
+        // A clean stop owns the launch binding, even when its names now
+        // resolve to another file. The lock generations remain part of it.
+        if binding != selected || attached.map(Arc::as_ref) != Some(binding) {
+            return Err(Error::Binding);
+        }
+        let mut control = self.recheck_attachment(attached)?;
+        let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+        self.check_selection(selected, &inner)?;
+        execution::idle(&inner)?;
+        control.stopping = true;
+        drop(inner);
+        drop(control);
+
+        let stopped = (|| {
+            let _claim = self.claim(binding)?;
+            let _writing = self.state.terminal_edit();
+            let mut inner = self.state.lock_inner();
+            self.check_selection(selected, &inner)?;
+            execution::idle(&inner)?;
+            if inner.dirty {
+                // Inspect the destination without holding the document lock.
+                drop(inner);
+                let current = selected
+                    .clone()
+                    .canonical()
+                    .map_err(|_| Error::SaveFailed)?;
+                binding
+                    .verify(current, &self.host.store)
+                    .map_err(|_| Error::SaveFailed)?;
+                inner = self.state.lock_inner();
+                self.check_selection(selected, &inner)?;
+                execution::idle(&inner)?;
+            }
+            inner.try_sync_history().map_err(|_| Error::History)?;
+            drop(inner);
+            self.flush_standalone(binding)
+        })();
+        if stopped.is_err() {
+            self.host.control.lock().map_err(|_| Error::Busy)?.stopping = false;
+        }
+        stopped?;
+        Ok(json!({"ok":true,"shutdown":true}))
     }
 
     fn recheck_attachment(

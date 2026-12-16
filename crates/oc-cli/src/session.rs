@@ -316,6 +316,42 @@ fn canonical(path: Option<&Path>, action: &Action) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn send_shutdown(
+    workspace: &Path,
+    project: &Path,
+    mut post: impl FnMut(&Path, &Path) -> Result<Value>,
+) -> Result<Value> {
+    let absolute = |path: &Path| -> Result<PathBuf> {
+        let path = std::path::absolute(path).map_err(|_| "path")?;
+        path.to_str().ok_or("path")?;
+        Ok(path)
+    };
+    let original = (absolute(workspace)?, absolute(project)?);
+    let mut refusal = None;
+    if original.1.starts_with(&original.0) {
+        // The launch spelling still identifies the host when the same names
+        // resolve elsewhere. Try aliases only after a definite rejection.
+        let reply = post(&original.0, &original.1)?;
+        if reply["code"] != "binding" {
+            return Ok(reply);
+        }
+        refusal = Some(reply);
+    }
+    let scope = || {
+        let workspace = canonical(Some(workspace), &Action::Shutdown)?;
+        let project = canonical(Some(project), &Action::Shutdown)?;
+        project
+            .starts_with(&workspace)
+            .then_some((workspace, project))
+            .ok_or("path")
+    };
+    match scope() {
+        Ok(scope) if scope != original => post(&scope.0, &scope.1),
+        Ok(_) => refusal.ok_or("path"),
+        Err(error) => refusal.ok_or(error),
+    }
+}
+
 // Keep discovery stdout compatible with clients that expect just ok and code.
 // Only the local, fixed recovery text is suitable for the terminal.
 fn discovery_reply(mut reply: Value, mut diagnostics: impl Write) -> Value {
@@ -340,7 +376,9 @@ impl Session {
             let reply = Endpoint::read()?.post(&json!({"action":"discover"}))?;
             return Ok(discovery_reply(reply, std::io::stderr()));
         }
-        let shutdown = matches!(self.command, Action::Shutdown);
+        if matches!(self.command, Action::Shutdown) {
+            return self.shutdown();
+        }
         let workspace = canonical(self.workspace.as_deref(), &self.command)?;
         let project = canonical(self.project.as_deref(), &self.command)?;
         let metadata = |path: &Path| {
@@ -348,7 +386,8 @@ impl Session {
                 .map_err(|error| self.command.path_error(error))
         };
         if !project.starts_with(&workspace)
-            || (!shutdown && (!metadata(&workspace)?.is_dir() || !metadata(&project)?.is_file()))
+            || !metadata(&workspace)?.is_dir()
+            || !metadata(&project)?.is_file()
         {
             return Err("path");
         }
@@ -381,7 +420,7 @@ impl Session {
             json!({"workspace":workspace,"project":project,"session":session,"host":host});
         let endpoint = Endpoint::read()?;
         let mut request = match self.command {
-            Action::Start { .. } | Action::Discover => unreachable!(),
+            Action::Start { .. } | Action::Discover | Action::Shutdown => unreachable!(),
             Action::Attach => json!({"action":"attach"}),
             Action::Status => json!({"action":"status"}),
             Action::Tools => json!({"action":"tools"}),
@@ -396,14 +435,23 @@ impl Session {
             Action::Cancel { id } => json!({"action":"cancel","id":id}),
             Action::Artifact { id } => json!({"action":"artifact","id":id}),
             Action::Detach => json!({"action":"detach"}),
-            Action::Shutdown => {
-                let proof = owner_proof(&host, endpoint.pid)?;
-                json!({"action":"shutdown","proof":proof})
-            }
         };
         request["binding"] = binding;
-        let result = endpoint.post(&request)?;
-        if request["action"] == "shutdown" && result["ok"] == true {
+        endpoint.post(&request)
+    }
+
+    fn shutdown(self) -> Result<Value> {
+        let workspace = self.workspace.as_deref().ok_or("binding_required")?;
+        let project = self.project.as_deref().ok_or("binding_required")?;
+        let host = self.host.ok_or("binding_required")?;
+        let session = self.session.ok_or("binding_required")?;
+        let endpoint = Endpoint::read()?;
+        let proof = owner_proof(&host, endpoint.pid)?;
+        let result = send_shutdown(workspace, project, |workspace, project| {
+            endpoint.post(&json!({"action":"shutdown","proof":proof,
+                "binding":{"workspace":workspace,"project":project,"host":host,"session":session}}))
+        })?;
+        if result["ok"] == true {
             let until = Instant::now() + Duration::from_secs(10);
             let lock = private_fs::config_dir().join("agent.lock");
             while !endpoint.shutdown_finished(Endpoint::read().ok().as_ref(), &lock)? {
@@ -627,8 +675,63 @@ mod tests {
         let expected = canonical(Some(&path), &Action::Status).unwrap();
         std::fs::rename(&path, root.path().join("moved.ocp")).unwrap();
         assert_eq!(canonical(Some(&path), &Action::Status), Err("path"));
-        assert_eq!(canonical(Some(&path), &Action::Shutdown), Ok(expected));
+        assert_eq!(
+            canonical(Some(&path), &Action::Shutdown),
+            Ok(expected.clone())
+        );
         assert!(!path.exists());
+        let workspace = expected.parent().unwrap();
+        let mut attempts = 0;
+        let reply = send_shutdown(workspace, &expected, |sent_workspace, sent_project| {
+            attempts += 1;
+            assert_eq!(sent_workspace, workspace);
+            assert_eq!(sent_project, expected);
+            Ok(json!({"ok":false,"code":"save_failed"}))
+        })
+        .unwrap();
+        assert_eq!(reply["code"], "save_failed");
+        assert_eq!(attempts, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_tries_the_original_binding_before_resolving_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let original = root.join("original");
+        let replacement = root.join("replacement");
+        std::fs::create_dir(&original).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("Song.ocp"), b"different project").unwrap();
+        std::fs::rename(&original, root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&replacement, &original).unwrap();
+        let project = original.join("Song.ocp");
+        let mut attempts = Vec::new();
+        let reply = send_shutdown(&original, &project, |workspace, project| {
+            attempts.push((workspace.to_owned(), project.to_owned()));
+            Ok(json!({"ok":true,"shutdown":true}))
+        })
+        .unwrap();
+        assert_eq!(reply["shutdown"], true);
+        assert_eq!(attempts, [(original.clone(), project.clone())]);
+
+        attempts.clear();
+        send_shutdown(&original, &project, |workspace, project| {
+            attempts.push((workspace.to_owned(), project.to_owned()));
+            if attempts.len() == 1 {
+                Ok(json!({"ok":false,"code":"binding"}))
+            } else {
+                Ok(json!({"ok":true,"shutdown":true}))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [
+                (original, project),
+                (replacement.clone(), replacement.join("Song.ocp"))
+            ]
+        );
     }
 
     #[test]

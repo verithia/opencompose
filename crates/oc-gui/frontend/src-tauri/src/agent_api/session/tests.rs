@@ -1866,6 +1866,40 @@ fn later_edits_and_clean_shutdown_leave_a_replacement_file_alone() {
     assert_eq!(fs::read(original).unwrap(), b"Another score");
 }
 
+#[cfg(unix)]
+#[test]
+fn owner_shutdown_after_redirecting_the_original_project_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original");
+    let replacement = dir.path().join("replacement");
+    fs::create_dir(&original).unwrap();
+    fs::create_dir(&replacement).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "original/Song.ocp");
+    let other = replacement.join("Song.ocp");
+    fs::write(&other, b"Unrelated project").unwrap();
+    let moved = dir.path().join("moved");
+    fs::rename(&original, &moved).unwrap();
+    std::os::unix::fs::symlink(&replacement, &original).unwrap();
+
+    let discovery = rig.send(json!({"action":"discover"}));
+    assert_eq!(discovery["project_available"], false, "{discovery}");
+    assert_eq!(discovery["project"], json!(rig.binding.project));
+    assert_eq!(discovery["workspace"], json!(rig.binding.workspace));
+    assert_eq!(
+        rig.call("blocked", "project_get", json!({}))["code"],
+        "binding"
+    );
+    let shutdown = || rig.send(json!({"action":"shutdown","proof":rig.host.proof}));
+    rig.state().lock_inner().dirty = true;
+    assert_eq!(shutdown()["code"], "save_failed");
+    assert!(!rig.host.stopping());
+    rig.state().lock_inner().dirty = false;
+    let reply = shutdown();
+    assert_eq!(reply["shutdown"], true, "{reply}");
+    assert_eq!(fs::read(&other).unwrap(), b"Unrelated project");
+    assert_eq!(fs::read_to_string(moved.join("Song.ocp")).unwrap(), CLIPS);
+}
+
 fn selection(rig: &Rig) -> DesktopSelection {
     DesktopSelection {
         project: Some(rig.binding.project.clone()),
