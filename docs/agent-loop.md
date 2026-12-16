@@ -636,10 +636,18 @@ committing a pitch: the lower octave can be a harmonic, not the sung note.
 
 | Argument | Type | Meaning |
 |---|---|---|
-| `reference` / `candidate` | string | WAV paths (required) |
+| `reference` / `candidate` | string | WAV or supported compressed media paths (required) |
+| `duration` | number | Passage length in seconds, greater than zero and at most 30. Omit to request both full files. |
+| `reference_start` / `candidate_start` | number | Independent start times in seconds. Both default to zero and require a duration when supplied. |
+| `listen` | boolean | Request a matched pair of listening copies for a passage of 0.4 to 8 seconds. |
 | `stems` | boolean | Narrow the alignment search to ±300 ms instead of ±1500 ms |
 | `allow_mismatch` | boolean | Resample and trim unequal formats instead of refusing (default false) |
 | `listening_only` | boolean | With `listen: true`, prepare the matched listening pair without alignment or similarity metrics |
+
+For a long mix, compare the same phrase in each file. For example, set
+`reference_start` to 42, `candidate_start` to 36 and `duration` to 8.
+Both passages must fit. If the pair exceeds the [comparison limits](components/oc-engine.md#export-and-wav-analysis),
+reduce `duration`. The tool never shortens an oversized request silently.
 
 Result highlights:
 

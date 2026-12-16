@@ -147,6 +147,10 @@ impl Plugin {
 
 /// Standard LV2 directories, plus `LV2_PATH` entries in front.
 pub fn search_paths() -> Vec<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(root) = crate::fixture_plugin_root() {
+        return vec![root];
+    }
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
         if !path.as_os_str().is_empty() && !paths.contains(&path) {

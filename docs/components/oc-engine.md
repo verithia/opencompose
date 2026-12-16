@@ -197,6 +197,23 @@ range on the same open file. Note analysis folds these samples directly to a
 mono detector buffer. Comparison keeps separate channels and requires a
 complete passage. Each caller chooses its own rounding and end-of-file rules.
 
+For an A/B comparison, the engine checks both WAV headers before reading
+either payload. For compressed media, the first decoded packet supplies the
+actual rate. A passage reserves only its selected frames. A full stream
+charges each packet against the space left by the other input.
+
+The pair can retain up to 192 MiB of decoded samples. A rate conversion can
+add up to 96 MiB. The planner also checks a 512 MiB working estimate for
+PCM, the aligned crop and scratch space, including the whole-overlap FFT.
+Alignment can change the transform length, so the estimate allows for an
+awkward length even when the requested length is a power of two. These are
+per-comparison limits. They do not bound the entire process.
+
+The planner limits loudness resampling, alignment work and the DTW grid
+separately. A refusal leaves the requested files intact. Ask for a shorter
+passage with [audio comparison](../agent-loop.md) to reduce the work.
+Listening alone skips alignment and scoring.
+
 ## Depends on
 
 `oc-audio`, `oc-diag`, `oc-dsl`, `oc-dsp`, `oc-synth` and optionally `oc-host`.

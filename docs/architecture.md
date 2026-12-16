@@ -146,6 +146,13 @@ The device callback consumes queued frames. It cannot wait for a graph job
 or a cache miss. Keep allocation, locks, logging, file access and worker
 creation out of the callback, including during seeks and resets.
 
+For a live OpenSynth audition, the producer checks a parameter against the
+voice and rack layout prepared for that stream. The audio callback applies
+compatible values to existing slots. The host prepares bypassed time effects
+and reserves modulation slots before the first callback. An edit that changes
+the required storage or filter design retires the matching audition after
+the document edit succeeds. The next note prepares the edited instrument.
+
 Trace a playback change through `render_thread/lane_render.rs` for source
 submission, `graph/parallel.rs` for dependency scheduling and the desktop
 `audio.rs` for device consumption. Measure time to the first correct block

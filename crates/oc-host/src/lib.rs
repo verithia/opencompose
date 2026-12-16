@@ -409,10 +409,27 @@ pub struct PluginFolder {
     pub origin: FolderOrigin,
 }
 
+/// A CLI integration test runs outside the test harness. Its process gets
+/// exactly one fixture root, even if the machine has installed plug-ins.
+#[cfg(feature = "test-support")]
+pub const TEST_PLUGIN_ROOT: &str = "OCP_TEST_PLUGIN_ROOT";
+
+#[cfg(feature = "test-support")]
+fn fixture_plugin_root() -> Option<std::path::PathBuf> {
+    std::env::var_os(TEST_PLUGIN_ROOT).map(std::path::PathBuf::from)
+}
+
 /// [`plugin_search_paths`] with each folder's origin. A folder reached more
 /// than one way is listed once, under its first origin: standard, then the
 /// extra locations of [`known_folders`], then the user's own.
 pub fn plugin_search_folders() -> Vec<PluginFolder> {
+    #[cfg(feature = "test-support")]
+    if let Some(root) = fixture_plugin_root() {
+        return vec![PluginFolder {
+            path: display_path(&root),
+            origin: FolderOrigin::Environment,
+        }];
+    }
     let mut folders: Vec<PluginFolder> = standard_plugin_search_paths()
         .into_iter()
         .map(|path| PluginFolder {

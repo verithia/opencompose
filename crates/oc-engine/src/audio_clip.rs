@@ -58,8 +58,17 @@ pub(crate) fn decode_packets(
     path: &Path,
     mut emit: impl FnMut(&[f32]) -> Result<(), ClipPreparationError>,
 ) -> Result<u32, ClipPreparationError> {
-    let progress = decode_until(path, |block, _, _| {
-        emit(block)?;
+    visit_native_packets(path, |block, _| emit(block))
+}
+
+/// Expose the actual packet rate so bounded consumers can account for PCM
+/// even when a container has no trustworthy frame count.
+pub(crate) fn visit_native_packets(
+    path: &Path,
+    mut emit: impl FnMut(&[f32], u32) -> Result<(), ClipPreparationError>,
+) -> Result<u32, ClipPreparationError> {
+    let progress = decode_until(path, |block, rate, _| {
+        emit(block, rate)?;
         Ok(true)
     })?;
     Ok(progress.sample_rate)
@@ -177,6 +186,57 @@ fn decode_selected_passage(
     duration: f64,
     lead_frames: usize,
 ) -> Result<(DecodedPassage, PacketDecode), String> {
+    let mut samples = Vec::new();
+    let (extent, progress) = visit_selected_passage(path, start, duration, lead_frames, |event| {
+        if let PassageEvent::Samples(block) = event {
+            samples.extend_from_slice(block);
+        }
+        Ok(())
+    })?;
+    Ok((
+        DecodedPassage {
+            audio: DecodedAudio {
+                sample_rate: extent.sample_rate,
+                samples: Arc::new(samples),
+            },
+            first_frame: extent.first_frame,
+            requested_frames: extent.requested_frames,
+            source_frames: extent.source_frames,
+        },
+        progress,
+    ))
+}
+
+pub(crate) struct PassageExtent {
+    pub(crate) sample_rate: u32,
+    pub(crate) first_frame: usize,
+    pub(crate) requested_frames: usize,
+    pub(crate) source_frames: Option<usize>,
+}
+
+pub(crate) enum PassageEvent<'a> {
+    Start { rate: u32, frames: usize },
+    Samples(&'a [f32]),
+}
+
+/// Visit a stereo passage without retaining interleaved PCM. The first
+/// event lets consumers check the selection at the actual decoder rate.
+pub(crate) fn visit_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
+) -> Result<PassageExtent, String> {
+    visit_selected_passage(path, start, duration, 0, emit).map(|(extent, _)| extent)
+}
+
+fn visit_selected_passage(
+    path: &Path,
+    start: f64,
+    duration: f64,
+    lead_frames: usize,
+    mut emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
+) -> Result<(PassageExtent, PacketDecode), String> {
     if !((0.0..MAX_CLIP_SECONDS as f64).contains(&start)
         && 0.0 < duration
         && duration <= AUDITION_MAX_SECONDS)
@@ -185,9 +245,10 @@ fn decode_selected_passage(
             "Audio passage needs a start before 30 minutes and a duration greater than 0 and at most {AUDITION_MAX_SECONDS} seconds"
         ));
     }
-    let mut samples = Vec::new();
     let mut selection = None;
+    let mut selected_frames = 0;
     let progress = decode_until(path, |block, rate, offset| {
+        let first_packet = selection.is_none();
         let (first_rate, first, count, lead) = *selection.get_or_insert_with(|| {
             let first = (start * f64::from(rate)).round() as usize;
             let count = ((duration * f64::from(rate)).round() as usize).max(1);
@@ -197,25 +258,38 @@ fn decode_selected_passage(
         if rate != first_rate || count > MAX_PASSAGE_FRAMES {
             return Err("Audio passage changes sample rate or exceeds the sample budget".into());
         }
-        let end = first + lead + count;
-        let packet_end = offset + block.len() / 2;
+        let requested = count
+            .checked_add(lead)
+            .ok_or("Audio passage length overflow")?;
+        if first_packet {
+            emit(PassageEvent::Start {
+                rate,
+                frames: requested,
+            })?;
+        }
+        let end = first
+            .checked_add(requested)
+            .ok_or("Audio passage frame range overflow")?;
+        let packet_end = offset
+            .checked_add(block.len() / 2)
+            .ok_or("Audio passage packet range overflow")?;
         let from = first.max(offset);
         let to = end.min(packet_end);
         if from < to {
-            samples.extend_from_slice(&block[2 * (from - offset)..2 * (to - offset)]);
+            emit(PassageEvent::Samples(
+                &block[2 * (from - offset)..2 * (to - offset)],
+            ))?;
+            selected_frames += to - from;
         }
         Ok(packet_end <= end)
     })?;
     let (_, first_frame, count, lead) = selection.ok_or("No audio frames decoded")?;
-    if samples.is_empty() {
+    if selected_frames == 0 {
         return Err("Audio passage starts at or beyond the end of the file".into());
     }
     Ok((
-        DecodedPassage {
-            audio: DecodedAudio {
-                sample_rate: progress.sample_rate,
-                samples: Arc::new(samples),
-            },
+        PassageExtent {
+            sample_rate: progress.sample_rate,
             first_frame,
             requested_frames: count + lead,
             source_frames: progress.reached_eof.then_some(progress.decoded_frames),

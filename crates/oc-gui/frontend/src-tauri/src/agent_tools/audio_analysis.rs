@@ -123,7 +123,7 @@ typed_arguments! {
         pub reference_start: Option<f64>,
         #[schemars(description = "Candidate passage start in source seconds, default 0. Requires duration.") ]
         pub candidate_start: Option<f64>,
-        #[schemars(description = "Shared passage length in seconds, greater than 0 and at most 30; omit for whole files") ]
+        #[schemars(description = "Passage length in seconds, greater than 0 and at most 30. Omit for whole files. If a comparison exceeds its memory or work budget, retry with a shorter passage.") ]
         pub duration: Option<f64>,
         #[schemars(description = "Deliver a reference and candidate WAV pair with verified playback loudness; requires a duration of 0.4–8 seconds") ]
         pub listen: Option<bool>,

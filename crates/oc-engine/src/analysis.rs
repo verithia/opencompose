@@ -7,7 +7,18 @@
 
 /// Beat-evidence helpers used by analysis.
 pub mod beat_evidence;
+mod body_fft;
+mod comparison_budget;
+mod comparison_inputs;
 mod export;
+use body_fft::BodyFft;
+use comparison_budget::{
+    ComparisonShape, check_comparison_input, check_listening_pair_budget, comparison_plan,
+    dtw_band_seconds, dtw_layout,
+};
+pub use comparison_inputs::{
+    ComparisonInput, ComparisonMode, ComparisonPair, ComparisonWindow, read_comparison_pair,
+};
 pub use export::measure_export;
 
 use std::path::Path;
@@ -54,6 +65,9 @@ const SCORE_WEIGHTS: [f64; 12] = [
 ];
 const PREVIOUS_SCORE_WEIGHTS: [f64; 7] = [0.3575, 0.1625, 0.13, 0.12, 0.10, 0.07, 0.06];
 const LEGACY_SCORE_WEIGHTS: [f64; 3] = [0.55, 0.25, 0.20];
+const ALIGN_FFT: usize = 2048;
+const ALIGN_HOP: usize = 512;
+const ALIGN_BANDS: usize = 40;
 const BODY_LOW_HZ: (f64, f64) = (20.0, 120.0);
 const BODY_MID_HZ: (f64, f64) = (120.0, 2000.0);
 const TILT_LOW_CENTERS: [f64; 4] = [63.0, 125.0, 250.0, 500.0];
@@ -227,9 +241,21 @@ fn read_wav_selection(
         return Err("only mono and stereo files are supported".into());
     }
     let frames = window.unwrap_or(0..reader.duration() as usize);
+    decode_wav_frames(path, &mut reader, frames, 0)
+}
+
+fn decode_wav_frames<R: std::io::Read + std::io::Seek>(
+    path: &Path,
+    reader: &mut hound::WavReader<R>,
+    frames: std::ops::Range<usize>,
+    capacity: usize,
+) -> Result<(AudioBuffer, f64), String> {
+    let spec = reader.spec();
     let start_s = frames.start as f64 / f64::from(spec.sample_rate);
-    let mut deinterleaved = vec![Vec::new(); channels];
-    visit_wav_samples(path, &mut reader, frames, |channel, sample| {
+    let mut deinterleaved: Vec<_> = (0..spec.channels)
+        .map(|_| Vec::with_capacity(capacity))
+        .collect();
+    visit_wav_samples(path, reader, frames, |channel, sample| {
         deinterleaved[channel].push(sample);
     })?;
     Ok((
@@ -239,6 +265,51 @@ fn read_wav_selection(
         },
         start_s,
     ))
+}
+
+struct PreparedComparisonWav<'a, R> {
+    path: &'a Path,
+    reader: hound::WavReader<R>,
+    frames: std::ops::Range<usize>,
+    shape: ComparisonShape,
+}
+
+impl<R: std::io::Read + std::io::Seek> PreparedComparisonWav<'_, R> {
+    fn shape(&self) -> ComparisonShape {
+        self.shape
+    }
+
+    fn decode(mut self) -> Result<(AudioBuffer, f64), String> {
+        decode_wav_frames(self.path, &mut self.reader, self.frames, self.shape.frames)
+    }
+}
+
+fn prepare_comparison_wav(
+    path: &Path,
+    window: Option<(f64, f64)>,
+) -> Result<PreparedComparisonWav<'_, impl std::io::Read + std::io::Seek>, String> {
+    let reader =
+        crate::wav::open_reader(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let spec = reader.spec();
+    let available = reader.duration() as usize;
+    let frames = match window {
+        Some((start, duration)) => {
+            source_window_frames(spec.sample_rate, available, start, duration)?
+        }
+        None => 0..available,
+    };
+    let shape = ComparisonShape {
+        sample_rate: spec.sample_rate,
+        channels: usize::from(spec.channels),
+        frames: frames.len(),
+    };
+    check_comparison_input(shape)?;
+    Ok(PreparedComparisonWav {
+        path,
+        reader,
+        frames,
+        shape,
+    })
 }
 
 /// Visit normalized interleaved samples from one validated frame range.
@@ -304,6 +375,12 @@ pub(crate) fn visit_wav_samples<R: std::io::Read + std::io::Seek>(
 // Spectral primitives
 // ============================================================================
 
+fn complete_frames(samples: usize, window: usize, hop: usize) -> usize {
+    samples
+        .checked_sub(window)
+        .map_or(0, |frames| 1 + frames / hop)
+}
+
 fn hann_window(n_fft: usize) -> Vec<f64> {
     if n_fft <= 1 {
         return vec![1.0];
@@ -342,12 +419,7 @@ impl FramePower {
     }
 
     fn frames(&self, buffer: &AudioBuffer) -> usize {
-        let frames = buffer.frames();
-        if frames < self.n_fft {
-            0
-        } else {
-            1 + (frames - self.n_fft) / self.hop
-        }
+        complete_frames(buffer.frames(), self.n_fft, self.hop)
     }
 
     /// Mean-square-scaled power spectrum of one frame, averaged over channels.
@@ -1184,12 +1256,11 @@ impl Biquad {
 ///
 /// Analysis-only, f64 and uncached: the media/render path uses the quality
 /// ladder in `crate::resample`, which is f32 and would move these metrics.
-fn resample(channel: &[f64], source_rate: u32, target_rate: u32) -> Vec<f64> {
+fn resample(channel: &[f64], source_rate: u32, target_rate: u32, out_len: usize) -> Vec<f64> {
     if source_rate == target_rate || channel.is_empty() {
         return channel.to_vec();
     }
     let ratio = f64::from(target_rate) / f64::from(source_rate);
-    let out_len = ((channel.len() as f64) * ratio).round().max(1.0) as usize;
     (0..out_len)
         .map(|index| {
             interpolated(
@@ -1951,16 +2022,25 @@ fn median(values: &[f64]) -> f64 {
     percentile(values, 0.5)
 }
 
-fn slice_channel(channel: &[f64], lag: i64) -> Vec<f64> {
+fn slice_channel(channel: &[f64], lag: i64) -> &[f64] {
     let len = channel.len() as i64;
     let lag = lag.clamp(-len, len);
     if lag >= 0 {
         let end = (len - lag).max(0) as usize;
-        channel[..end].to_vec()
+        &channel[..end]
     } else {
         let start = (-lag).max(0) as usize;
-        channel[start.min(channel.len())..].to_vec()
+        &channel[start.min(channel.len())..]
     }
+}
+
+fn alignment_max_ms(stems: bool) -> f64 {
+    if stems { 300.0 } else { 1500.0 }
+}
+
+fn alignment_lag_frames(rate: u32, stems: bool) -> usize {
+    let frame_ms = 1000.0 * ALIGN_HOP as f64 / f64::from(rate);
+    ((alignment_max_ms(stems) / frame_ms).round() as usize).max(1)
 }
 
 fn estimate_alignment(
@@ -1968,14 +2048,14 @@ fn estimate_alignment(
     candidate: &AudioBuffer,
     stems: bool,
 ) -> (Alignment, i64) {
-    let hop = 512usize;
-    let n_fft = 2048usize;
-    let ref_mel = log_mel_spectrogram(reference, n_fft, hop, 40, MEL_FMIN, MEL_FMAX);
-    let cand_mel = log_mel_spectrogram(candidate, n_fft, hop, 40, MEL_FMIN, MEL_FMAX);
+    let hop = ALIGN_HOP;
+    let n_fft = ALIGN_FFT;
+    let ref_mel = log_mel_spectrogram(reference, n_fft, hop, ALIGN_BANDS, MEL_FMIN, MEL_FMAX);
+    let cand_mel = log_mel_spectrogram(candidate, n_fft, hop, ALIGN_BANDS, MEL_FMIN, MEL_FMAX);
     let frames = ref_mel.len().min(cand_mel.len());
-    let max_lag_ms = if stems { 300.0 } else { 1500.0 };
+    let max_lag_ms = alignment_max_ms(stems);
     let frame_ms = 1000.0 * hop as f64 / f64::from(reference.sample_rate);
-    let max_frames = ((max_lag_ms / frame_ms).round() as i64).max(1);
+    let max_frames = alignment_lag_frames(reference.sample_rate, stems) as i64;
     let mut best_lag = 0i64;
     let mut best_score = f64::NEG_INFINITY;
     let mut best_corr = 0.0;
@@ -1988,28 +2068,23 @@ fn estimate_alignment(
             }
             let mut correlation = 0.0;
             let mut bands = 0;
-            for band in 0..40 {
-                let a: Vec<f64> = if lag >= 0 {
-                    (0..frames - lag_usize).map(|i| ref_mel[i][band]).collect()
-                } else {
-                    (lag_usize..frames).map(|i| ref_mel[i][band]).collect()
-                };
-                let b: Vec<f64> = if lag >= 0 {
-                    (lag_usize..frames).map(|i| cand_mel[i][band]).collect()
-                } else {
-                    (0..frames - lag_usize).map(|i| cand_mel[i][band]).collect()
-                };
-                if a.len() < 8 {
-                    continue;
-                }
-                let mean_a = a.iter().sum::<f64>() / a.len() as f64;
-                let mean_b = b.iter().sum::<f64>() / b.len() as f64;
+            let (a, b) = if lag >= 0 {
+                (&ref_mel[..frames - lag_usize], &cand_mel[lag_usize..frames])
+            } else {
+                (&ref_mel[lag_usize..frames], &cand_mel[..frames - lag_usize])
+            };
+            if a.len() < 8 {
+                continue;
+            }
+            for band in 0..ALIGN_BANDS {
+                let mean_a = a.iter().map(|row| row[band]).sum::<f64>() / a.len() as f64;
+                let mean_b = b.iter().map(|row| row[band]).sum::<f64>() / b.len() as f64;
                 let mut covariance = 0.0;
                 let mut var_a = 0.0;
                 let mut var_b = 0.0;
-                for (x, y) in a.iter().zip(&b) {
-                    let dx = x - mean_a;
-                    let dy = y - mean_b;
+                for (x, y) in a.iter().zip(b) {
+                    let dx = x[band] - mean_a;
+                    let dy = y[band] - mean_b;
                     covariance += dx * dy;
                     var_a += dx * dx;
                     var_b += dy * dy;
@@ -2232,41 +2307,6 @@ fn log_mel_distance(reference: &AudioBuffer, candidate: &AudioBuffer) -> LogMelD
 // Body level, octave tilt, transients and harmonic profile
 // ============================================================================
 
-/// Peak of a brick-wall FFT band split over all channels.
-fn band_peak(buffer: &AudioBuffer, low_hz: f64, high_hz: f64) -> f64 {
-    let frames = buffer.frames();
-    if frames < 2 {
-        return 0.0;
-    }
-    let mut planner = FftPlanner::<f64>::new();
-    let forward = planner.plan_fft_forward(frames);
-    let inverse = planner.plan_fft_inverse(frames);
-    let bins = frames / 2 + 1;
-    let bin_hz = f64::from(buffer.sample_rate) / frames as f64;
-    let mut spectrum = vec![Complex::new(0.0, 0.0); frames];
-    let mut scratch = vec![Complex::new(0.0, 0.0); frames];
-    let mut peak = 0.0_f64;
-    for channel in &buffer.channels {
-        for (slot, &sample) in spectrum.iter_mut().zip(channel) {
-            *slot = Complex::new(sample, 0.0);
-        }
-        forward.process(&mut spectrum);
-        for (bin, slot) in spectrum.iter_mut().enumerate() {
-            let hz = bin as f64 * bin_hz;
-            if bin >= bins || hz < low_hz || hz >= high_hz {
-                *slot = Complex::new(0.0, 0.0);
-            }
-        }
-        scratch.copy_from_slice(&spectrum);
-        inverse.process(&mut scratch);
-        let scale = 1.0 / frames as f64;
-        for value in &scratch {
-            peak = peak.max((value.re * scale).abs());
-        }
-    }
-    peak
-}
-
 /// Band mean square from the same 16k STFT used by the octave table.
 fn band_power_stft(buffer: &AudioBuffer, low_hz: f64, high_hz: f64) -> f64 {
     let mut analyzer = FramePower::new(16_384, 8_192);
@@ -2304,11 +2344,12 @@ fn body_band(
     candidate: &AudioBuffer,
     range: (f64, f64),
     gate: f64,
+    fft: &mut BodyFft,
 ) -> BodyBand {
     let reference_power = band_power_stft(reference, range.0, range.1);
     let candidate_power = band_power_stft(candidate, range.0, range.1);
-    let reference_peak = band_peak(reference, range.0, range.1);
-    let candidate_peak = band_peak(candidate, range.0, range.1);
+    let reference_peak = fft.band_peak(reference, range.0, range.1);
+    let candidate_peak = fft.band_peak(candidate, range.0, range.1);
     let gated = reference_power.max(candidate_power) < gate;
     BodyBand {
         range_hz: [range.0, range.1],
@@ -2330,13 +2371,14 @@ fn body_band(
     }
 }
 
-fn body_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> BodyMetrics {
+fn body_metrics(reference: &AudioBuffer, candidate: &AudioBuffer) -> Result<BodyMetrics, String> {
     // Bands more than 60 dB below the louder file overall are numerical floor.
     let gate = mean_square(reference).max(mean_square(candidate)) * 1e-6;
-    BodyMetrics {
-        low: body_band(reference, candidate, BODY_LOW_HZ, gate),
-        mid: body_band(reference, candidate, BODY_MID_HZ, gate),
-    }
+    let mut fft = BodyFft::new(reference.frames())?;
+    Ok(BodyMetrics {
+        low: body_band(reference, candidate, BODY_LOW_HZ, gate, &mut fft),
+        mid: body_band(reference, candidate, BODY_MID_HZ, gate, &mut fft),
+    })
 }
 
 fn octave_delta(
@@ -2579,17 +2621,23 @@ fn dtw_features(buffer: &AudioBuffer) -> Vec<Vec<f64>> {
     features
 }
 
+type DtwPath = (Vec<(usize, usize)>, f64);
+
 /// Sakoe-Chiba banded DTW with squared Euclidean frame cost.
-fn banded_dtw(a: &[Vec<f64>], b: &[Vec<f64>], band: usize) -> Option<(Vec<(usize, usize)>, f64)> {
+fn banded_dtw(
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    band: usize,
+) -> Result<Option<DtwPath>, &'static str> {
     let (n, m) = (a.len(), b.len());
     if n < 2 || m < 2 {
-        return None;
+        return Ok(None);
     }
-    let band = band.max(n.abs_diff(m) + 2).max(1);
-    let width = 2 * band + 1;
+    let layout = dtw_layout(n, m, band)?;
+    let (band, width) = (layout.band, layout.width);
     const INFINITY: f64 = 1e18;
     let mut previous = vec![INFINITY; width];
-    let mut back = vec![0u8; n * width];
+    let mut back = vec![0u8; layout.cells];
     for i in 0..n {
         let mut current = vec![INFINITY; width];
         let base = i as isize - band as isize;
@@ -2630,11 +2678,11 @@ fn banded_dtw(a: &[Vec<f64>], b: &[Vec<f64>], band: usize) -> Option<(Vec<(usize
     }
     let end_k = (m as isize - 1) - ((n as isize - 1) - band as isize);
     if end_k < 0 || end_k >= width as isize {
-        return None;
+        return Ok(None);
     }
     let end_k = end_k as usize;
     if previous[end_k] >= INFINITY {
-        return None;
+        return Ok(None);
     }
     let mut path = Vec::new();
     let mut i = n as isize - 1;
@@ -2655,24 +2703,24 @@ fn banded_dtw(a: &[Vec<f64>], b: &[Vec<f64>], band: usize) -> Option<(Vec<(usize
         }
     }
     path.reverse();
-    Some((path, previous[end_k]))
+    Ok(Some((path, previous[end_k])))
 }
 
-fn dtw_metrics(reference: &AudioBuffer, candidate: &AudioBuffer, stems: bool) -> DtwMetrics {
+fn dtw_metrics(
+    reference: &AudioBuffer,
+    candidate: &AudioBuffer,
+    stems: bool,
+) -> Result<DtwMetrics, &'static str> {
     let features_reference = dtw_features(reference);
     let features_candidate = dtw_features(candidate);
     let hop_s = DTW_HOP as f64 / f64::from(reference.sample_rate);
     let duration = reference.duration_s().min(candidate.duration_s());
-    let band_s = if stems {
-        (0.03 * duration).clamp(0.10, 0.40)
-    } else {
-        (0.05 * duration).clamp(0.25, 1.50)
-    };
-    let band_frames = ((band_s / hop_s).round() as usize).max(2);
+    let band_s = dtw_band_seconds(duration, stems);
+    let band_frames = comparison_budget::dtw_band_frames(band_s, reference.sample_rate);
     let note = "Mean warp includes low-energy and silent regions, where the path can drift cheaply. On sparse arrangements it is an upper bound and a path-shape diagnostic, not a precise timing error.";
-    let result = banded_dtw(&features_reference, &features_candidate, band_frames);
+    let result = banded_dtw(&features_reference, &features_candidate, band_frames)?;
     let Some((path, cost)) = result else {
-        return DtwMetrics {
+        return Ok(DtwMetrics {
             mean_abs_warp_ms: None,
             max_abs_warp_ms: None,
             median_signed_warp_ms: None,
@@ -2681,14 +2729,14 @@ fn dtw_metrics(reference: &AudioBuffer, candidate: &AudioBuffer, stems: bool) ->
             hop_ms: hop_s * 1000.0,
             frames: 0,
             note: note.to_string(),
-        };
+        });
     };
     let warps: Vec<f64> = path
         .iter()
         .map(|&(i, j)| (j as f64 - i as f64) * hop_s * 1000.0)
         .collect();
     let absolute: Vec<f64> = warps.iter().map(|warp| warp.abs()).collect();
-    DtwMetrics {
+    Ok(DtwMetrics {
         mean_abs_warp_ms: Some(absolute.iter().sum::<f64>() / absolute.len() as f64),
         max_abs_warp_ms: Some(absolute.iter().copied().fold(0.0, f64::max)),
         median_signed_warp_ms: Some(median(&warps)),
@@ -2697,7 +2745,7 @@ fn dtw_metrics(reference: &AudioBuffer, candidate: &AudioBuffer, stems: bool) ->
         hop_ms: hop_s * 1000.0,
         frames: path.len(),
         note: note.to_string(),
-    }
+    })
 }
 
 /// YIN-style f0 track: FFT autocorrelation, cumulative-mean normalization.
@@ -3258,6 +3306,14 @@ fn score(
     }
 }
 
+fn check_comparison_budget(
+    reference: ComparisonShape,
+    candidate: ComparisonShape,
+    options: CompareOptions,
+) -> Result<(), String> {
+    comparison_plan(reference, candidate, options).map(|_| ())
+}
+
 /// Compare two decoded buffers and report their differences.
 pub fn compare_buffers(
     reference_path: &str,
@@ -3266,27 +3322,17 @@ pub fn compare_buffers(
     candidate: &AudioBuffer,
     options: CompareOptions,
 ) -> Result<CompareReport, String> {
-    if reference.channel_count() > 2 || candidate.channel_count() > 2 {
-        return Err("only mono and stereo files are supported".into());
+    for buffer in [reference, candidate] {
+        if buffer
+            .channels
+            .iter()
+            .any(|channel| channel.len() != buffer.frames())
+        {
+            return Err("comparison channels have unequal frame counts".into());
+        }
     }
+    let plan = comparison_plan(reference.into(), candidate.into(), options)?;
     let stems = options.stems;
-    if !options.allow_mismatch {
-        if reference.sample_rate != candidate.sample_rate {
-            return Err(format!(
-                "sample-rate mismatch: reference {} Hz, candidate {} Hz; resample first or set allow_mismatch",
-                reference.sample_rate, candidate.sample_rate
-            ));
-        }
-        if reference.frames() != candidate.frames() {
-            return Err(format!(
-                "length mismatch: reference {:.6} s ({} frames), candidate {:.6} s ({} frames); trim first or set allow_mismatch",
-                reference.duration_s(),
-                reference.frames(),
-                candidate.duration_s(),
-                candidate.frames()
-            ));
-        }
-    }
     let mut warnings = Vec::new();
     let reference_info = FileInfo {
         path: reference_path.to_string(),
@@ -3306,7 +3352,7 @@ pub fn compare_buffers(
         let channels: Vec<Vec<f64>> = candidate
             .channels
             .iter()
-            .map(|channel| resample(channel, rate, reference.sample_rate))
+            .map(|channel| resample(channel, rate, reference.sample_rate, plan.candidate_frames))
             .collect();
         warnings.push(format!(
             "sample-rate mismatch: candidate {rate} Hz resampled to {} Hz for analysis",
@@ -3353,38 +3399,30 @@ pub fn compare_buffers(
                 .into(),
         );
     }
-    let aligned_reference = AudioBuffer {
-        sample_rate: reference.sample_rate,
-        channels: reference
-            .channels
-            .iter()
-            .map(|channel| slice_channel(channel, lag_samples))
-            .collect(),
-    };
-    let aligned_candidate = AudioBuffer {
-        sample_rate: candidate.sample_rate,
-        channels: candidate
-            .channels
-            .iter()
-            .map(|channel| slice_channel(channel, -lag_samples))
-            .collect(),
-    };
-    let frames = aligned_reference.frames().min(aligned_candidate.frames());
+    let aligned_reference: Vec<_> = reference
+        .channels
+        .iter()
+        .map(|channel| slice_channel(channel, lag_samples))
+        .collect();
+    let aligned_candidate: Vec<_> = candidate
+        .channels
+        .iter()
+        .map(|channel| slice_channel(channel, -lag_samples))
+        .collect();
+    let frames = aligned_reference[0].len().min(aligned_candidate[0].len());
     if frames < 1024 {
         return Err("aligned overlap is shorter than one analysis window".into());
     }
     let aligned_reference = AudioBuffer {
-        sample_rate: aligned_reference.sample_rate,
+        sample_rate: reference.sample_rate,
         channels: aligned_reference
-            .channels
             .iter()
             .map(|channel| channel[..frames].to_vec())
             .collect(),
     };
     let aligned_candidate = AudioBuffer {
-        sample_rate: aligned_candidate.sample_rate,
+        sample_rate: candidate.sample_rate,
         channels: aligned_candidate
-            .channels
             .iter()
             .map(|channel| channel[..frames].to_vec())
             .collect(),
@@ -3393,7 +3431,7 @@ pub fn compare_buffers(
     let sample = sample_metrics(&aligned_reference, &aligned_candidate);
     let log_mel = log_mel_distance(&aligned_reference, &aligned_candidate);
     let envelope = envelope_correlation(&aligned_reference, &aligned_candidate);
-    let body = body_metrics(&aligned_reference, &aligned_candidate);
+    let body = body_metrics(&aligned_reference, &aligned_candidate)?;
     let (octave_reference, octave_candidate, octave_deltas) =
         octave_delta(&aligned_reference, &aligned_candidate);
     let tilt = tilt_metrics(&octave_reference, &octave_candidate, &octave_deltas);
@@ -3407,7 +3445,7 @@ pub fn compare_buffers(
         && candidate_level.rms_dbfs >= SILENCE_DBFS
         && reference_level.peak_dbfs >= SILENCE_DBFS
         && candidate_level.peak_dbfs >= SILENCE_DBFS;
-    let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems);
+    let dtw = dtw_metrics(&aligned_reference, &aligned_candidate, stems)?;
     let pitch = pitch_metrics(&aligned_reference, &aligned_candidate, stems, audible);
     let level = CompareLevel {
         reference: reference_level,
@@ -3475,8 +3513,11 @@ pub fn compare_wavs(
 ) -> Result<CompareReport, String> {
     let reference_path = reference.as_ref();
     let candidate_path = candidate.as_ref();
-    let reference_buffer = read_wav(reference_path)?;
-    let candidate_buffer = read_wav(candidate_path)?;
+    let reference = prepare_comparison_wav(reference_path, None)?;
+    let candidate = prepare_comparison_wav(candidate_path, None)?;
+    check_comparison_budget(reference.shape(), candidate.shape(), options)?;
+    let (reference_buffer, _) = reference.decode()?;
+    let (candidate_buffer, _) = candidate.decode()?;
     compare_buffers(
         &reference_path.display().to_string(),
         &reference_buffer,

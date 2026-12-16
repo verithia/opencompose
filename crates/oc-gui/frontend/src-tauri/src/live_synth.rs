@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use oc_audio::audio_io::{RenderSink, RenderSource, StreamSpec};
 use oc_dsl::ast::PresetDef;
 use oc_engine::midi_io::{LiveEvent, LiveEventTarget};
-use oc_synth::synth::{MpeConfig, OpenSynth, SynthPatch};
+use oc_synth::synth::{LiveParameterLayout, MpeConfig, OpenSynth, SynthPatch};
 
 pub(crate) use oc_synth::synth::load_project_patch as patch;
 
@@ -111,7 +111,7 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    pub(crate) fn parameter(key: &str, value: f64) -> Option<Self> {
+    fn parameter(key: &str, value: f64) -> Option<Self> {
         if key.len() > 64 || key.is_empty() || !value.is_finite() {
             return None;
         }
@@ -145,7 +145,13 @@ struct Activity {
 
 pub(crate) type Route = Arc<Mutex<Option<CommandProducer>>>;
 
+pub(crate) enum ParameterUpdateError {
+    NeedsReload,
+    QueueUnavailable,
+}
+
 pub(crate) struct CommandProducer {
+    parameter_layout: LiveParameterLayout,
     producer: rtrb::Producer<Command>,
     activity: Arc<Activity>,
     midi_notes: [u128; 16],
@@ -154,8 +160,9 @@ pub(crate) struct CommandProducer {
 }
 
 impl CommandProducer {
-    fn new(producer: rtrb::Producer<Command>, activity: Arc<Activity>) -> Self {
+    fn new(producer: rtrb::Producer<Command>, activity: Arc<Activity>, patch: &SynthPatch) -> Self {
         Self {
+            parameter_layout: LiveParameterLayout::new(patch),
             producer,
             activity,
             midi_notes: [0; 16],
@@ -169,6 +176,19 @@ impl CommandProducer {
             return Err(());
         }
         self.enqueue(command)
+    }
+
+    pub(crate) fn push_parameter(
+        &mut self,
+        name: &str,
+        value: f64,
+    ) -> Result<(), ParameterUpdateError> {
+        if !self.parameter_layout.supports_parameter(name, value) {
+            return Err(ParameterUpdateError::NeedsReload);
+        }
+        let command = Command::parameter(name, value).ok_or(ParameterUpdateError::NeedsReload)?;
+        self.push(command)
+            .map_err(|()| ParameterUpdateError::QueueUnavailable)
     }
 
     /// Every admitted external press keeps one slot for its eventual release.
@@ -280,7 +300,11 @@ impl CommandProducer {
 
     #[cfg(test)]
     pub(crate) fn test_producer(producer: rtrb::Producer<Command>) -> Self {
-        Self::new(producer, Arc::new(Activity::default()))
+        Self::new(
+            producer,
+            Arc::new(Activity::default()),
+            &SynthPatch::default(),
+        )
     }
 }
 
@@ -366,7 +390,7 @@ impl Runtime {
                             calibration.store(CALIBRATION_RETIRED, Ordering::Release);
                         }
                         self.calibration_settled = true;
-                        self.synth.set_param(name, value);
+                        self.synth.set_live_parameter(name, value);
                     }
                 }
             }
@@ -433,8 +457,9 @@ impl RenderSource for LiveSource {
     fn create(&self, spec: &StreamSpec) -> std::sync::Arc<dyn RenderSink> {
         let (producer, commands) = rtrb::RingBuffer::new(256);
         let activity = Arc::new(Activity::default());
-        let producer = CommandProducer::new(producer, Arc::clone(&activity));
+        let producer = CommandProducer::new(producer, Arc::clone(&activity), &self.patch.patch);
         let mut runtime = Runtime::new(self.patch.patch.clone(), self.tempo, self.mpe, commands);
+        runtime.synth.prepare_live_parameters(spec.sample_rate);
         runtime.calibration = self.patch.calibration.clone();
         std::sync::Arc::new(CommandSink {
             runtime: std::cell::UnsafeCell::new(runtime),

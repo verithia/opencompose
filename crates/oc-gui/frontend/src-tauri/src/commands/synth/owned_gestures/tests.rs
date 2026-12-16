@@ -733,3 +733,183 @@ fn legacy_synth_begin_and_failed_first_point_do_not_migrate_or_change_patch() {
     inner.undo.end_gesture();
     assert!(!inner.undo.is_in_gesture());
 }
+
+const AUDITION_RATE: u32 = 44_100;
+
+fn audition_backend() -> std::sync::Arc<oc_audio::audio_io::FakeBackend> {
+    use oc_audio::audio_io::{FakeBackend, OutputDevice};
+
+    std::sync::Arc::new(FakeBackend::new(
+        vec![OutputDevice {
+            key: "test:headless".into(),
+            name: "Headless".into(),
+            is_default: true,
+            channels: 2,
+            sample_rates: vec![AUDITION_RATE],
+            default_rate: AUDITION_RATE,
+            buffer_frames: None,
+        }],
+        Some("test:headless".into()),
+    ))
+}
+
+#[test]
+fn live_fx_preset_edits_keep_callback_allocation_free() {
+    use oc_synth::synth::{OpenSynth, SynthFxType};
+
+    let name = "Lead";
+    let mut actual = [0.0; 8192];
+    let mut expected = [0.0; 8192];
+
+    for (fx_type, enabled, changes_type) in [
+        (SynthFxType::Delay, 0, false),
+        (SynthFxType::Compressor, 1, true),
+    ] {
+        let backend = audition_backend();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio = crate::audio::AudioState::with_backend(backend.clone());
+        inner.audio.set_automatic_preload(false);
+        let score = format!(
+            "@project\n@preset {name}\n  source: builtin\n  plugin: \"builtin.open_synth\"\n  params: {{fx.count: 1, fx.1.type: {}, fx.1.enabled: {enabled}}}\n",
+            fx_type.index(),
+        );
+        crate::commands::open_project(&mut inner, &score, None).unwrap();
+        let patch = crate::live_synth::patch(&inner.project.presets[0].params, None).unwrap();
+        let mut reference = OpenSynth::new_with_tempo(patch.clone(), 120.0);
+        reference.note_on(0, 60, 100);
+        inner
+            .audio
+            .live_synth_note_on(name, || Ok(patch.into()), 120.0, 60, 100)
+            .unwrap();
+        assert_eq!(
+            crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+            0
+        );
+        reference.render_interleaved(&mut expected, AUDITION_RATE);
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|sample| sample.abs() > 1e-5));
+
+        if changes_type {
+            let token = inner.undo.begin_owned_gesture(UndoScope::Preset).unwrap();
+            set_preset_param_owned_inner(
+                &mut inner,
+                name.into(),
+                "fx.1.type".into(),
+                Some(SynthFxType::Delay.index().to_string()),
+                &token,
+            )
+            .unwrap();
+            assert!(inner.undo.end_owned_gesture(&token));
+            assert!(!inner.audio.live_synth_active());
+            assert_eq!(
+                crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+                0
+            );
+            assert!(actual.iter().all(|sample| *sample == 0.0));
+
+            let patch = crate::live_synth::patch(&inner.project.presets[0].params, None).unwrap();
+            assert_eq!(patch.fx[0].fx_type, SynthFxType::Delay);
+            assert!(patch.fx[0].enabled);
+            reference = OpenSynth::new_with_tempo(patch.clone(), 120.0);
+            reference.note_on(0, 60, 100);
+            inner
+                .audio
+                .live_synth_note_on(name, || Ok(patch.into()), 120.0, 60, 100)
+                .unwrap();
+        } else {
+            apply_single_parameter(
+                &mut inner,
+                name.into(),
+                "fx.1.enabled".into(),
+                Some("1".into()),
+            )
+            .unwrap();
+            assert!(inner.audio.live_synth_active());
+            reference.set_param("fx.1.enabled", 1.0);
+        }
+        assert_eq!(
+            crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+            0
+        );
+        reference.render_interleaved(&mut expected, AUDITION_RATE);
+        assert_eq!(actual, expected);
+        for (key, value) in [
+            ("fx.1.mix", 0.25),
+            ("fxmod.64.amount", 0.5),
+            ("mod.64.amount", 0.5),
+        ] {
+            apply_single_parameter(&mut inner, name.into(), key.into(), Some(value.to_string()))
+                .unwrap();
+            assert!(inner.audio.live_synth_active());
+            reference.set_param(key, value);
+            assert_eq!(
+                crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+                0,
+                "{key}"
+            );
+            reference.render_interleaved(&mut expected, AUDITION_RATE);
+            assert_eq!(actual, expected, "{key}");
+        }
+    }
+}
+
+#[test]
+fn live_source_and_lfo_edits_keep_callback_allocation_free() {
+    use oc_synth::synth::{OpenSynth, SynthPatch};
+
+    let name = "Lead";
+    let backend = audition_backend();
+    let mut audio = crate::audio::AudioState::with_backend(backend.clone());
+    let mut actual = [0.0; 512];
+    let mut expected = [0.0; 512];
+    for (initial, key, value) in [
+        (0.0, "osc.a.waveform", 5.0),
+        (5.0, "osc.a.waveform", 0.0),
+        (5.0, "osc.a.waveform", 6.0),
+        (0.0, "lfo.waveform", 2.0),
+        (0.0, "lfo2.waveform", 2.0),
+        (0.0, "lfo.curve.0", 0.5),
+    ] {
+        let mut patch = SynthPatch::default();
+        patch.set_param("osc.a.waveform", initial);
+        patch.set_param("osc.b.waveform", 1.0);
+        patch.set_param("osc.b.level", 0.25);
+        let mut reference = OpenSynth::new_with_tempo(patch.clone(), 120.0);
+        reference.note_on(0, 60, 100);
+        audio
+            .live_synth_note_on(name, || Ok(patch.into()), 120.0, 60, 100)
+            .unwrap();
+        assert_eq!(
+            crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+            0
+        );
+        reference.render_interleaved(&mut expected, AUDITION_RATE);
+        assert_eq!(actual, expected);
+
+        for (live_key, live_value) in [
+            ("osc.b.waveform", 0.0),
+            ("lfo.shape.points", 4.0),
+            ("lfo2.shape.points", 4.0),
+        ] {
+            audio.update_live_synth(name, live_key, live_value);
+            assert!(audio.live_synth_active(), "{live_key}");
+            reference.set_param(live_key, live_value);
+        }
+        assert_eq!(
+            crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+            0
+        );
+        reference.render_interleaved(&mut expected, AUDITION_RATE);
+        assert_eq!(actual, expected);
+
+        audio.update_live_synth(name, key, value);
+        assert!(!audio.live_synth_active(), "{key}");
+        assert_eq!(
+            crate::test_alloc::operations(|| backend.fill_output(&mut actual)),
+            0,
+            "{key}"
+        );
+        assert!(actual.iter().all(|sample| *sample == 0.0), "{key}");
+    }
+}

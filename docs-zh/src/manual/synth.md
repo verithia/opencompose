@@ -13,6 +13,8 @@ OpenSynth（`builtin.open_synth`）是内置合成器。轨道通过预设来使
 
 下文每个键的实现都在 `crates/oc-synth-core/src/synth.rs`。声明式列表在 `crates/oc-device-schema/src/synth.rs`，编辑器的下拉菜单和标签由它生成（`crates/oc-gui/frontend/src/data/synthCatalog.gen.ts`），因此引擎接受的每个调制源、调制目标、滤波器模型、扭曲（warp）编号和效果器模块，编辑器里都有。本章的枚举编号与这份目录一致。
 
+实时试听时，按住琴键调整截止频率，或把锯齿波切换成正弦波，音符会继续发声。切换到颗粒或频谱引擎、更换效果器或批量加载参数时，当前试听会结束。再次按键即可听到修改后的预设。
+
 ## 出厂音色补丁 {#factory-patches}
 
 工作台标题栏中的音色补丁字段显示工程预设的名称。名称后面较小的标签记录这些数值的来源：出厂音色补丁名、用户库条目或导入的文件名。
