@@ -173,8 +173,10 @@ pub(super) fn cold_track_width_is_final(
             .track_buffers
             .get(index)
             .and_then(Option::as_deref)
-            // A spill discards PCM. Absence cannot prove silence.
-            .is_some_and(is_silent))
+            .map_or_else(
+                || scratch.spilled_silence.get(index) == Some(&true),
+                is_silent,
+            ))
 }
 
 fn preset_has_inserts<'a>(project: &'a Project, mut name: Option<&'a str>) -> bool {

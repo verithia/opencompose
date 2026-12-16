@@ -378,6 +378,14 @@ pub fn validate_aux_sends(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) type NativeStateStamps = HashMap<PathBuf, (u64, std::time::SystemTime)>;
+
+pub(super) fn native_states_current(stamps: &NativeStateStamps) -> bool {
+    stamps
+        .iter()
+        .all(|(path, stamp)| native_state_stamp(path).as_ref() == Ok(stamp))
+}
+
 pub(super) fn native_state_stamp(path: &Path) -> Result<(u64, std::time::SystemTime), String> {
     let metadata =
         std::fs::metadata(path).map_err(|e| format!("OpenSynth state {}: {e}", path.display()))?;

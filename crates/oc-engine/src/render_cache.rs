@@ -389,7 +389,7 @@ pub struct RenderCache {
     resource_root: Option<PathBuf>,
     /// Wall-clock warm-up per plugin instance before the project starts.
     pre_roll_seconds: f64,
-    native_state_stamps: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    native_state_stamps: NativeStateStamps,
     vst_state_files: VstStateFiles,
     /// Pattern preview buffers are only for the GUI browser, not offline export.
     pattern_previews: bool,
@@ -402,6 +402,8 @@ pub struct RenderCache {
     /// Widths classified by the last full mix; a window reuses them so its pan
     /// law cannot depend on what the window happens to contain.
     full_mix_widths: Vec<SourceWidth>,
+    /// Exact zero spans observed when the offline mixer released track PCM.
+    spilled_silence: Vec<bool>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
@@ -501,6 +503,7 @@ impl RenderCache {
             post_fx_bytes: 0,
             post_fx_clock: 0,
             full_mix_widths: Vec::new(),
+            spilled_silence: Vec::new(),
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
             width_reference: None,
@@ -858,6 +861,7 @@ impl RenderCache {
 
     /// Mark all tracks as dirty (full re-render needed).
     pub fn mark_all_dirty(&mut self) {
+        self.spilled_silence.clear();
         self.direct_widths.clear();
         self.bounded_range = None;
         for d in &mut self.track_dirty {
@@ -879,10 +883,7 @@ impl RenderCache {
     pub fn is_dirty(&self) -> bool {
         self.mix_dirty
             || self.track_dirty.iter().any(|&d| d)
-            || self
-                .native_state_stamps
-                .iter()
-                .any(|(path, stamp)| native_state_stamp(path).as_ref() != Ok(stamp))
+            || !native_states_current(&self.native_state_stamps)
     }
 
     /// Get the cached master buffer (may be stale if dirty).

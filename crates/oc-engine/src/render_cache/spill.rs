@@ -420,15 +420,16 @@ impl RenderCache {
             return Err(render_cancel::cancelled());
         }
         crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
-        if self
-            .native_state_stamps
-            .iter()
-            .any(|(path, stamp)| native_state_stamp(path).as_ref() != Ok(stamp))
-        {
+        if !native_states_current(&self.native_state_stamps) {
             return Err("Render source files changed during the spill pass".into());
         }
         // The scratch mix can prove its pan law even after releasing source
-        // PCM. Publish only the measured widths, never a clean source cache.
+        // PCM. An empty stored span proves every sample was zero. An absent
+        // buffer by itself says nothing about the signal.
+        self.spilled_silence = tracks
+            .iter()
+            .map(|track| track.timeline.is_empty())
+            .collect();
         self.full_mix_widths = widths;
         *capture = None;
         master.copy_within(layout.master_latency * 2.., 0);
@@ -548,8 +549,22 @@ mod tests {
 
     #[test]
     fn spilled_stereo_subset_keeps_its_width_without_replaying_the_song() {
+        check_spilled_subset(false);
+    }
+
+    #[test]
+    fn spilled_silent_prefix_does_not_replay_a_future_stereo_clip() {
+        check_spilled_subset(true);
+    }
+
+    fn check_spilled_subset(starts_later: bool) {
         let dir = tempfile::tempdir().unwrap();
-        let project = fixture(dir.path());
+        let mut project = fixture(dir.path());
+        if starts_later {
+            let clip = project.audio_clips_mut().next().unwrap();
+            clip.time_range.start = oc_dsl::ast::BarBeat::new(3, 2, 0);
+            clip.time_range.end = oc_dsl::ast::BarBeat::new(3, 3, 0);
+        }
         let mut scratch = cache(dir.path(), &project);
         let mut resident = cache(dir.path(), &project);
         scratch.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
@@ -579,7 +594,7 @@ mod tests {
         };
         let expected = range(&mut resident);
         let actual = range(&mut scratch);
-        assert!(actual.iter().any(|sample| *sample != 0.0));
+        assert_eq!(actual.iter().any(|sample| *sample != 0.0), !starts_later);
         assert!(bits(&actual).eq(bits(&expected)));
         assert_eq!(*starts.lock().unwrap(), 1);
     }

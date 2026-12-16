@@ -318,39 +318,33 @@ window after the subsets (which must report a cache hit). It prints the stage
 table, the window path the engine chose and the snapshot bytes; the medians are
 what counts, and the load average is printed beside every run.
 
-Medians at 4 threads:
+Compare the same selection against a fresh render before interpreting the
+timings. For the stock project the harness checks sample bits and requires
+the repeat to hit the cache. A numbered selection identifies rendered
+sources. Several placements on one visible track can occupy separate
+source slots.
 
-| Scenario | Time (ms) |
-|---|---:|
-| cold subset window (one full render + mix) | 791 |
-| warm subset window, first (no snapshot) | 225 |
-| warm subset window, repeat (snapshot) | 211 |
-| warm window at 60–61 s (pass runs from frame 0) | 1255 |
-| warm 4-track window at 20–22 s | 599 |
-| full window after the subsets (cache hit) | 4.1 |
-| full render (control) | 5263 |
+A resident mix can serve a selection from post-insert snapshots or recompute
+the selected chains from cached source audio. Snapshots cost 8 bytes per
+frame, or 384 KB per track-second at 48 kHz. The default limit is 64 MiB.
+The cache evicts the least recently used snapshot first.
 
-A subset window runs only the selected tracks' chains (0 ms on a snapshot,
-8–25 ms when recomputed), then the routing, bus and master graph up to the
-window end plus the master latency. Running every track's chain and the
-whole-song graph instead costs 2.2–2.5 s on a warm cache, and a cold subset
-would add the full source render on top. The snapshot's own saving is
-the selected chains — 8–15 ms per 11 s window for these two tracks — so the
-bounded pass and the selected-only sourcing are the larger terms; a window late
-in a long song still pays the pass from frame 0.
+When the offline mix exceeds its memory budget, the engine writes source
+audio to temporary storage. The full stereo master cannot isolate a track.
+A fresh selection processes the graph from frame zero to preserve effect
+history. The mixer records measured channel widths and whether each stored
+span was empty. A silent span can avoid a second pass under the same insert
+and input checks as resident audio. Missing data alone never proves silence.
+An ambiguous mono source still needs a whole-program width check for panning.
 
-When the offline mix exceeds its memory budget, it writes source audio to
-temporary storage. The stereo master alone cannot answer a track selection.
-A new selection still processes the graph from the start to preserve effect
-history. The pass retains measured channel widths so an already stereo source
-does not force a second pass. Discarded samples cannot prove silence. An
-ambiguous mono source still needs a full pass to determine the pan law.
-
-Snapshots cost 8 bytes per frame, 384 KB per covered track-second at 48 kHz,
-and are capped at 64 MiB (`RenderCache::set_post_fx_snapshot_budget`) with LRU
-eviction. On the reference session a 2-track window at 10–11 s holds 8,455,680
-bytes, at 60–61 s 46,855,680 bytes, and a 4-track window at 20–22 s 63,759,360
-bytes (just under the cap).
+One bounded prefix can hold either a remixable full prefix or a completed
+selection. In an isolated graph, a selection of self-contained instruments
+can reuse its stereo output even when other tracks use a SoundFont or kit.
+A hit requires the same source set, project, sample rate, resource context
+and file stamps. Stems and windows beyond that prefix require fresh work.
+The selection reserves 4 MiB of the 128 MiB audio allowance for the project
+description check. It retains no per-track audio. The full master stays
+available separately.
 
 ## Streaming chunks
 
