@@ -1,7 +1,7 @@
 //! Audio-clip media: symphonia decode, stereo downmix and band-limited resampling.
 //! Runs on the offline/worker render path; the audio callback never calls this.
 
-use crate::clip_pcm::{ClipCancellation, ClipPreparationError, PcmPlacement};
+use crate::clip_pcm::{ClipPreparationError, PcmPlacement};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1556,7 +1556,7 @@ fn check_duration(frames: u64, rate: u32) -> Result<(), ClipPreparationError> {
 #[cfg(any(feature = "plugin-host", test))]
 pub(crate) fn inspect_earlier_audio(
     path: &Path,
-    cancellation: ClipCancellation<'_>,
+    cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<Option<(u32, usize)>, ClipPreparationError> {
     use symphonia::core::codecs::{
         CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24LE,

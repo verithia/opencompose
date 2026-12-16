@@ -96,5 +96,6 @@ mod transfer_shaper;
 #[path = "suite/clip_lowering.rs"]
 mod clip_lowering;
 
+#[cfg(feature = "plugin-host")]
 #[path = "suite/clip_preview.rs"]
 mod clip_preview;
