@@ -140,10 +140,10 @@ export function ClipTimeline() {
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
-    !store.documentLoadPending && (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
+    !store.documentLoadPending && store.canSelectPlacement(id) &&
+    (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
   function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
-    if (!canSelectPlacement(p.id)) return;
-    store.setSelectedPlacementId(p.id);
+    if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
     const x = p.start * scale();
     if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
       viewport.scrollLeft = Math.max(0, x - available() / 4);
@@ -293,8 +293,7 @@ export function ClipTimeline() {
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
     // Selecting a different placement can drop the active editor fields.
-    if (p && blocked()) return;
-    if (p) store.setSelectedPlacementId(p.id);
+    if (p && (blocked() || !store.selectPlacement(p.id))) return;
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const start = at(e.clientX);
@@ -361,7 +360,7 @@ export function ClipTimeline() {
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
     // Opening another menu must not unmount the form before checking its draft.
-    if (p && canSelectPlacement(p.id)) store.setSelectedPlacementId(p.id);
+    if (p && canSelectPlacement(p.id)) store.selectPlacement(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
@@ -565,9 +564,8 @@ export function ClipTimeline() {
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={e => {
-                    if (!canSelectPlacement(p.id)) return;
+                    if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
                     tabOpener = undefined;
-                    store.setSelectedPlacementId(p.id);
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
                     e.currentTarget.focus({ preventScroll: true });
@@ -660,7 +658,7 @@ export function ClipTimeline() {
 }
 
 function showClipEditor(id: number) {
-  store.setSelectedPlacementId(id);
+  if (!store.selectPlacement(id)) return;
   const floating = panelStore.getFloating("clips");
   if (floating) {
     if (floating.minimized) panelStore.toggleMinimize("clips");

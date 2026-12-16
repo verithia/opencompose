@@ -47,7 +47,7 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     const numeric = values(), flags = checks();
     return Object.keys(numeric).length || Object.keys(flags).length ? { numeric, flags } : undefined;
   });
-  const owner = useDocumentDraft(draftState, "clip");
+  const owner = useDocumentDraft(draftState, "sample");
   const blocked = () => pending() || !!store.dslDraft() || store.clipEditBlocked(owner);
 
   const patch = createMemo(() => {
@@ -94,7 +94,13 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     }
   }
 
-  return <form class="ce-sample-settings" onSubmit={apply} onReset={reset}>
+  return <form class="ce-sample-settings" onSubmit={apply} onReset={reset}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || pending() || !owner()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.currentTarget.reset();
+    }}>
     <fieldset disabled={blocked()}>
       <legend>{t("clipEditor.sampleSettings")}</legend>
       <div class="ce-sample-grid">
@@ -142,6 +148,7 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     <div class="ce-sample-actions">
       <button type="submit" disabled={blocked() || !patch()}>{t("clipPlayback.apply")}</button>
       <button type="reset" disabled={pending() || !owner()}>{t("dialog.cancel")}</button>
+      <Show when={owner() && !pending() && !error()}><span role="status">{t("project.finishDraft")}</span></Show>
       <Show when={error()}>{message => <span role="status">{message()}</span>}</Show>
     </div>
   </form>;

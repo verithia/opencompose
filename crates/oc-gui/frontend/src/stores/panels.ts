@@ -24,6 +24,7 @@
 import { createSignal } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { log } from "./log";
+import { hasSampleDraft } from "./documentAdmission";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -158,9 +159,15 @@ export function spaceCommand(
   return { kind: "transport" };
 }
 
+// Changing surfaces unmounts the sample form. Its own Cancel or Escape
+// releases the draft before a surface that owns it can be dismissed.
+function leavesSampleEditor(next: BottomMode | null) {
+  return bottomMode() === "clips" && next !== "clips" && hasSampleDraft();
+}
+
 function openBottom(mode: BottomMode, ratio?: number) {
   const current = bottomMode();
-  if (current === mode) return;
+  if (current === mode || leavesSampleEditor(mode)) return;
   log.info("panels", `Bottom → ${mode}`);
   setBottomMode(mode);
   if (ratio !== undefined) {
@@ -174,7 +181,7 @@ function openBottom(mode: BottomMode, ratio?: number) {
 }
 
 function closeBottom() {
-  if (bottomMode() === null) return;
+  if (bottomMode() === null || leavesSampleEditor(null)) return;
   log.info("panels", "Bottom → closed");
   setBottomMode(null);
 }
@@ -190,6 +197,7 @@ function toggleBottom(mode: BottomMode) {
  * Animates to a 45/55 split (more room for the editor).
  */
 function openDetail() {
+  if (leavesSampleEditor("detail")) return;
   const wasNull = bottomMode() === null;
   log.info("panels", "Bottom → detail");
   setBottomMode("detail");
@@ -244,6 +252,7 @@ function endDividerDrag() {
 // ---------------------------------------------------------------------------
 
 function detachPanel(id: PanelId) {
+  if (id === "clips" && hasSampleDraft()) return;
   if (floatingPanels.find(p => p.id === id)) {
     log.warn("panels", `"${id}" already floating`);
     return;
@@ -272,6 +281,8 @@ function detachPanel(id: PanelId) {
 }
 
 function dockPanel(id: PanelId) {
+  if ((id === "clips" && hasSampleDraft())
+    || (BOTTOM_MODES.includes(id as BottomMode) && leavesSampleEditor(id as BottomMode))) return;
   log.info("panels", `Docking "${id}"`);
   setFloatingPanels(floatingPanels.filter(p => p.id !== id));
 
@@ -287,6 +298,7 @@ function dockPanel(id: PanelId) {
  * window, a docked one closes the surface that hosts it.
  */
 function closePanel(id: PanelId) {
+  if (id === "clips" && hasSampleDraft()) return;
   if (isFloating(id)) {
     log.info("panels", `Closing floating "${id}"`);
     setFloatingPanels(floatingPanels.filter(p => p.id !== id));
@@ -323,6 +335,7 @@ function resizePanel(id: PanelId, width: number, height: number) {
 }
 
 function toggleMinimize(id: PanelId) {
+  if (id === "clips" && hasSampleDraft() && !getFloating(id)?.minimized) return;
   setFloatingPanels((p) => p.id === id, "minimized", (m) => !m);
 }
 

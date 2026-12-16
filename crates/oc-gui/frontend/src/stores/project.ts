@@ -16,7 +16,7 @@ import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
-import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
+import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasSampleDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -1148,6 +1148,18 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
 // survives navigation and belongs to the document that submitted it.
 const clipMenuPending = () => documentWritePending("clip");
 const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasClipDraft(owner);
+
+// A user selection must not unmount a sample form with unapplied input.
+// Snapshot adoption still sets the selection directly.
+function canSelectPlacement(id?: number) {
+  return id === selectedPlacementId() || !hasSampleDraft();
+}
+
+function selectPlacement(id: number) {
+  if (!canSelectPlacement(id)) return false;
+  setSelectedPlacementId(id);
+  return true;
+}
 
 function clipEditRefusal(hasDraft = hasClipDraft): string | null {
   if (clipMenuPending()) return i18n.t("project.waitForEdit");
@@ -2652,6 +2664,8 @@ export const store = {
   restoreFromRecovery,
   setSelectedTrackIndex,
   setSelectedPlacementId,
+  canSelectPlacement,
+  selectPlacement,
   setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,
