@@ -328,9 +328,7 @@ impl RenderCache {
         // is outside the window selection forces the whole program, because the
         // follower's state at the window start depends on the audio before it.
         let exact = bounded_end.is_none()
-            // Spooling discards the raw width evidence. A missing buffer
-            // must not be treated as proof of a silent source.
-            || (!first.is_dirty() && cold_window_matches_full(&first, project, selected, guard, &control_only));
+            || cold_window_matches_full(&first, project, selected, guard, &control_only);
         let (mut scratch, master) = if exact {
             (first, master)
         } else {

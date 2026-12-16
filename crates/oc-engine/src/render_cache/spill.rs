@@ -426,6 +426,9 @@ impl RenderCache {
         {
             return Err("Render source files changed during the spill pass".into());
         }
+        // The scratch mix can prove its pan law even after releasing source
+        // PCM. Publish only the measured widths, never a clean source cache.
+        self.full_mix_widths = widths;
         *capture = None;
         master.copy_within(layout.master_latency * 2.., 0);
         master.truncate(layout.output_total * 2);
@@ -540,6 +543,44 @@ mod tests {
         }
         assert!(spilled.master_buffer().is_none());
         assert!(spilled.is_dirty());
+    }
+
+    #[test]
+    fn spilled_stereo_subset_keeps_its_width_without_replaying_the_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = fixture(dir.path());
+        let mut scratch = cache(dir.path(), &project);
+        let mut resident = cache(dir.path(), &project);
+        scratch.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
+        let starts = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&starts);
+        scratch.set_progress(Box::new(move |event| {
+            if event.stage == RenderStage::Mixing && event.fraction == 0.0 {
+                *counter.lock().unwrap() += 1;
+            }
+        }));
+        let range = |cache: &mut RenderCache| {
+            cache
+                .render_range(
+                    &project,
+                    Path::new("unused.sf2"),
+                    8000,
+                    &mut HashMap::new(),
+                    RangeRenderRequest {
+                        start_sample: 11900,
+                        end_sample: 24000,
+                        tracks: Some(vec![1]),
+                        stems: false,
+                    },
+                )
+                .unwrap()
+                .audio
+        };
+        let expected = range(&mut resident);
+        let actual = range(&mut scratch);
+        assert!(actual.iter().any(|sample| *sample != 0.0));
+        assert!(bits(&actual).eq(bits(&expected)));
+        assert_eq!(*starts.lock().unwrap(), 1);
     }
 
     #[test]

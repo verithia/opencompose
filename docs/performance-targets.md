@@ -333,6 +333,13 @@ the selected chains — 8–15 ms per 11 s window for these two tracks — so th
 bounded pass and the selected-only sourcing are the larger terms; a window late
 in a long song still pays the pass from frame 0.
 
+When the offline mix exceeds its memory budget, it writes source audio to
+temporary storage. The stereo master alone cannot answer a track selection.
+A new selection still processes the graph from the start to preserve effect
+history. The pass retains measured channel widths so an already stereo source
+does not force a second pass. Discarded samples cannot prove silence. An
+ambiguous mono source still needs a full pass to determine the pan law.
+
 Snapshots cost 8 bytes per frame, 384 KB per covered track-second at 48 kHz,
 and are capped at 64 MiB (`RenderCache::set_post_fx_snapshot_budget`) with LRU
 eviction. On the reference session a 2-track window at 10–11 s holds 8,455,680
