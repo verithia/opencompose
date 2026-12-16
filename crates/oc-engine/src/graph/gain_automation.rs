@@ -24,6 +24,7 @@ pub(super) struct GainEnvelope {
     clips: Vec<Clip>,
     cursor: u64,
     touch: Option<TouchHold>,
+    silence_preserving: bool,
 }
 
 impl GainEnvelope {
@@ -67,6 +68,15 @@ impl GainEnvelope {
         };
         Ok(Self {
             cursor: 0,
+            // Plain level anchors interpolate between their endpoints. Mapped
+            // and signed gains can change a zero's sign, and a non-finite
+            // multiplier can turn it into NaN. Keep those on the scalar path.
+            silence_preserving: clips.iter().all(|clip| {
+                clip.value_mapping.is_none()
+                    && clip.points.iter().all(|point| {
+                        matches!(point.value, ParamValue::Number(v) if v > 0.0 && v < f64::from(f32::MAX))
+                    })
+            }),
             touch,
             clips: clips
                 .iter()
@@ -167,6 +177,14 @@ impl AudioEffect for GainEnvelope {
 
     fn process(&mut self, buffer: &mut [f32], sample_rate: u32) {
         if self.touch.is_none() {
+            // Sparse placements may carry an envelope spanning the entire
+            // song. A segment hint is only a lookup cache, so the next audible
+            // block can resume directly at its absolute sample. A touch lane
+            // must still poll and advance its handoff during silence.
+            if self.silence_preserving && buffer.iter().all(|&sample| sample == 0.0) {
+                self.cursor += (buffer.len() / 2) as u64;
+                return;
+            }
             self.apply(buffer, TouchPlan::Lane);
             return;
         }
@@ -431,6 +449,40 @@ mod tests {
         chunked.process(&mut actual, 8);
         assert_eq!(actual, expected);
     }
+    #[test]
+    fn silent_blocks_keep_signed_zero_and_resume_at_the_right_segment() {
+        let project = oc_dsl::parse(
+            "@project\n  tempo: 120\n@bus b\n  gain_automation: segments [1:1 - 3:1] discontinuities {1:1=1, 1:2=0.5, 1:3=0.75, 1:3=0.25, 2:1=1}\n",
+        ).unwrap();
+        let clips = &project.buses[0].gain_automation;
+        let mut sparse = GainEnvelope::new(clips, 120.0, 8);
+        let mut reference = GainEnvelope::new(clips, 120.0, 8);
+        assert!(sparse.silence_preserving);
+        for (start, len, sample) in [(0, 1, 1.0), (1, 11, 0.0), (12, 6, 0.5), (4, 3, 1.0)] {
+            let mut buffer = [sample, -sample].repeat(len);
+            let mut expected = buffer.clone();
+            reference.cursor = start;
+            reference.apply(&mut expected, TouchPlan::Lane);
+            sparse.process_with_transport(
+                &mut buffer,
+                8,
+                Some(PluginTransport::new(start, 8, 120.0)),
+            );
+            assert_eq!(sparse.cursor, reference.cursor);
+            for (left, right) in buffer.iter().zip(expected) {
+                assert_eq!(left.to_bits(), right.to_bits());
+            }
+        }
+        let mut signed = clips.clone();
+        signed[0].interpolation = GainInterpolation::Step;
+        signed[0].preserve_discontinuities = false;
+        signed[0].points[0].value = ParamValue::Number(-0.0);
+        let mut envelope = GainEnvelope::new(&signed, 120.0, 8);
+        let mut frame = [0.0, -0.0];
+        envelope.process(&mut frame, 8);
+        assert_eq!(frame.map(f32::to_bits), [-0.0_f32, 0.0].map(f32::to_bits));
+    }
+
     #[test]
     fn analytic_gain_keeps_partition_seek_and_unity_outside_contracts() {
         let p=oc_dsl::parse("@project\n  tempo: 120\n@bus b\n  gain_automation: segments [1:2 - 1:4] discontinuities mapping(exponential, curvature=2, input_quantization_steps=128) {1:1=0 curve=exponential curvature=-3, 1:3=1, 1:3=0.25, 2:1=0.5}\n").unwrap();

@@ -136,6 +136,18 @@ the command line, and the same seed and length always produce the same bytes.
   An offline render may hold the entire mix. Streaming playback instead
   prepares blocks ahead of the device. When you change a cache key, check
   both reuse and invalidation against the inputs that change the audio.
+- `loudness` identifies a self-contained OpenSynth patch by its content,
+  including effects. Streaming and offline preparation share the trim queue.
+  When several lanes repeat a patch, offline workers can claim independent
+  measurements before rendering those lanes. The worker count and the order
+  in which the mixer receives the results stay fixed. Patches that need
+  external files or hosted effects keep their separate preparation path.
+
+A volume envelope can span long gaps between placements. For plain positive
+gain, a silent block advances the envelope clock without evaluating each
+sample. The next block looks up its segment at the new sample position. Live
+touch still advances its handoff during silence. Effects, delay lines and
+sidechain detectors still process their inputs and tails.
 
 For a full cache render, each instrument's declared release extends from that
 source lane's last event. A later note or audio clip on another lane does not
