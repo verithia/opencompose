@@ -146,7 +146,10 @@ reports the other app folders and the clip PCM cache. See
 
 In a clip project, each row is one track. Click its header to rename, recolour
 or mute the track. Each block places a clip on the timeline. A clip can contain
-several instruments. Double-click a block to open the clip editor.
+several instruments. The preview shows their notes on one pitch scale. Colours
+blend where parts play the same pitch together. Drum hits have separate rows.
+Dense previews sample notes from each part. Double-click the block and select
+an instrument in the clip editor to see all its notes.
 
 Right-click a block or press **Shift+F10** on a focused block or track header.
 When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.
