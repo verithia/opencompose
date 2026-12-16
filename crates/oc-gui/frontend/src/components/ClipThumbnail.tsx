@@ -249,7 +249,7 @@ export function ClipThumbnail(props: Props) {
       stroke={props.kind === "sample" ? "none" : stroke.color}
       stroke-opacity={layered() ? 0.88 : undefined}
       stroke-width={props.kind === "notes" ? 1.65 : 1.35}
-      stroke-linecap={props.kind === "notes" ? "butt" : "round"} stroke-linejoin="round"
+      stroke-linecap="round" stroke-linejoin="round"
       vector-effect="non-scaling-stroke" />}</For>;
   return (
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}

@@ -4,6 +4,7 @@
  */
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
 import { store } from "../stores/project";
+import { themeStore } from "../stores/theme";
 import { i18n } from "../stores/i18n";
 import type { Bus, PluginPortInfo, Track } from "../types/project";
 import { ChannelMeter, MasterMonitor } from "./MeterBars";
@@ -16,6 +17,8 @@ const TRACK_COLORS = ["#e2a842", "#4aa3df", "#8bc34a", "#e06c75", "#b07cd6", "#3
 function themeTrackColor(index: number): string {
   const slot = index % 8;
   if (typeof document !== "undefined") {
+    // The native color input needs a fresh hex value after a live theme switch.
+    themeStore.cssTheme();
     const value = getComputedStyle(document.documentElement).getPropertyValue(`--track-color-${slot}`).trim();
     if (/^#[0-9a-f]{6}$/i.test(value)) return value;
   }

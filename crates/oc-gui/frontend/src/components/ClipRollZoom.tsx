@@ -5,22 +5,25 @@ type Point = { clientX: number; clientY: number };
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const maxWidth = 64000;
 const minGrid = 96;
-const gutter = 96;
 
 // The roll owns its viewport. Neither timeline zoom nor editor scale changes
 // a musical position. Percentage-based notes use the measured grid for hits.
 export function createRollZoom(
   elements: () => { viewport: HTMLElement; grid: HTMLElement; lanes: HTMLElement },
   end: () => number,
+  gutter: () => number,
   cancelDrag: () => void,
 ) {
   const [scale, setScale] = createSignal<number | "fit">();
   const [height, setHeight] = createSignal<number>();
   const board = () => {
     const px = scale();
-    if (px === "fit") return { width: "100%" };
-    const width = clamp(gutter + end() * (px ?? 50), gutter + minGrid, maxWidth) + "px";
-    return px === undefined ? { "min-width": width } : { width };
+    // The lane column and the zoom limits must reserve the same width.
+    const inset = gutter();
+    const lanes = { "--ce-gutter": inset + "px" };
+    if (px === "fit") return { ...lanes, width: "100%" };
+    const width = clamp(inset + end() * (px ?? 50), inset + minGrid, maxWidth) + "px";
+    return px === undefined ? { ...lanes, "min-width": width } : { ...lanes, width };
   };
 
   type Pinch = { width: number; scale: number; position?: number };
@@ -44,7 +47,7 @@ export function createRollZoom(
       const anchor = point ? clamp((point.clientX - rect.left) / unit - grid.offsetLeft, 0, horizontal) : horizontal / 2;
       const position = start?.position ?? (viewport.scrollLeft + anchor) / width;
       if (start) start.position = position;
-      const next = clamp(Math.round((start?.width ?? width) * factor), minGrid, maxWidth - gutter);
+      const next = clamp(Math.round((start?.width ?? width) * factor), minGrid, maxWidth - gutter());
       setScale(next / end());
       viewport.scrollLeft = position * next - anchor;
     }

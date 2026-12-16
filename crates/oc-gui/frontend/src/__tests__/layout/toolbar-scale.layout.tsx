@@ -266,18 +266,67 @@ describe("the toolbar at a large interface scale", () => {
 });
 
 
+function mockStackRow() {
+  return vi.spyOn(store, "authoredRows").mockReturnValue([{
+    id: 1, name: "Row", muted: false, placements: [{
+      id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",
+      start: 0, end: 4, pass: 4, offset: 0, muted: false, data: { instruments: [] },
+    }],
+  }]);
+}
+
+it("distinguishes clip selection from keyboard focus with and without a caption", async () => {
+  const page = await browser.newPage();
+  const rows = mockStackRow();
+  const state = vi.spyOn(store, "authored").mockReturnValue({
+    project: { tracks: [], buses: [] }, playback_gap: null,
+  });
+  try {
+    await page.setContent(fixtureHtml(1, "macos", "clip"));
+    const clip = page.locator(".clip-use").first();
+    for (const theme of ["graphite", "ivory", "signal"]) {
+      const result = await clip.evaluate((button, theme) => {
+        document.documentElement.dataset.theme = theme;
+        button.setAttribute("aria-pressed", "false");
+        const idleEdge = getComputedStyle(button).outlineColor;
+        const idleFill = getComputedStyle(button).backgroundColor;
+        button.setAttribute("aria-pressed", "true");
+        const edge = getComputedStyle(button).outlineColor;
+        const title = button.querySelector("span")!;
+        const surface = getComputedStyle(button).backgroundColor;
+        const tint = getComputedStyle(title).backgroundColor;
+        button.style.setProperty("--clip-ink", "#fc0080");
+        const changed = getComputedStyle(title).backgroundColor;
+        const thumbnail = getComputedStyle(button).backgroundColor;
+        title.remove();
+        const strip = getComputedStyle(button, "::after").backgroundColor;
+        button.prepend(title);
+        button.style.removeProperty("--clip-ink");
+        return { tint, changed, surface, thumbnail, strip, idleEdge, idleFill, edge };
+      }, theme);
+      expect(result.idleEdge).not.toBe(result.idleFill);
+      if (theme !== "signal") expect(result.edge).not.toBe(result.idleEdge);
+      expect(result.tint).not.toBe(result.changed);
+      expect(result.surface).toBe(result.thumbnail);
+      expect(result.strip).toBe(result.changed);
+    }
+    await page.keyboard.press("Tab");
+    await clip.focus();
+    expect(await clip.evaluate(el => getComputedStyle(el).outlineStyle)).toBe("dashed");
+  } finally {
+    rows.mockRestore();
+    state.mockRestore();
+    await page.close();
+  }
+});
+
 describe("the brand corner leaves the actual timeline controls reachable", () => {
   for (const platform of ["macos", "windows", "linux"]) {
     for (const scale of [0.7, 1, 1.5]) {
       it(`${platform} at ${scale}x shares one divider with the authored clip ruler`, async () => {
         const page = await browser.newPage();
         const documentState = vi.spyOn(store, "authored");
-        const rows = vi.spyOn(store, "authoredRows").mockReturnValue([{
-          id: 1, name: "Row", muted: false, placements: [{
-            id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",
-            start: 0, end: 4, pass: 4, offset: 0, muted: false, data: { instruments: [] },
-          }],
-        }]);
+        const rows = mockStackRow();
         try {
           for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
@@ -290,7 +339,17 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               document.documentElement.dataset.theme = theme;
               const brand = document.querySelector(".brand-block")!;
               const axis = document.querySelector(".clip-axis")!;
+              const head = axis.querySelector(".clip-cursor-head")!.getBoundingClientRect();
+              const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
+              const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
               return {
+                headClearance: head.left - brand.getBoundingClientRect().right,
+                originOffsets: [
+                  head.left + head.width / 2, line.left + line.width / 2,
+                  document.querySelector(".clip-use")!.getBoundingClientRect().left,
+                ].map(x => Math.abs(x - beatZero)),
+                headHeight: head.height,
+                headBottom: head.bottom - axis.getBoundingClientRect().bottom,
                 warningTop: document.querySelector(".clip-warning")?.getBoundingClientRect().top,
                 scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
                 rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
@@ -305,6 +364,10 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
+            expect(geometry.headClearance).toBeGreaterThanOrEqual(-0.5);
+            expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
+            expect(geometry.headHeight).toBeGreaterThan(0);
+            expect(geometry.headBottom).toBeLessThanOrEqual(0);
             expect(geometry.corner).toMatch(/^1px solid/);
             expect(geometry.corner).toBe(geometry.ruler);
             expect(Math.abs(geometry.delta)).toBeLessThanOrEqual(0.5);
@@ -398,9 +461,9 @@ describe("custom buttons follow live theme changes without replacing their DOM",
         await page.waitForTimeout(180);
         const metrics = await page.evaluate(() => {
           const selectors = [".preferences-btn", ".track-headers .toolbar-btn", ".ai-quick-btn"];
-          // The later panels.css custom-button rule owns both toolbar and
-          // Add Track fills; AI quick actions retain their own surface token.
-          const backgroundTokens = ["--bg-input", "--bg-input", "--bg-surface"];
+          // The flat toolbar shares its surface with Preferences. The other
+          // two controls have their own opaque fills.
+          const backgroundTokens = ["--bg-secondary", "--bg-input", "--bg-surface"];
           const foregroundTokens = ["--text-primary", "--text-primary", "--text-secondary"];
           const previous = Reflect.get(window, "themeCycleButtons") as Element[];
           const tokenColor = (token: string) => {
@@ -423,11 +486,14 @@ describe("custom buttons follow live theme changes without replacing their DOM",
             const style = getComputedStyle(button);
             const box = button.getBoundingClientRect();
             const foreground = luminance(style.color);
-            const background = luminance(style.backgroundColor);
+            const fill = style.backgroundColor === "rgba(0, 0, 0, 0)"
+              ? getComputedStyle(button.closest(".daw-toolbar") ?? button).backgroundColor
+              : style.backgroundColor;
+            const background = luminance(fill);
             return {
               selector, sameNode: button === previous[index], appearance: style.appearance,
               foreground: style.color, expectedForeground: tokenColor(foregroundTokens[index]),
-              background: style.backgroundColor, expectedBackground: tokenColor(backgroundTokens[index]),
+              background: fill, expectedBackground: tokenColor(backgroundTokens[index]),
               contrast: (Math.max(foreground, background) + 0.05) / (Math.min(foreground, background) + 0.05),
               visible: box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= window.innerWidth,
             };

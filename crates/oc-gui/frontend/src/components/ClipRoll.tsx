@@ -123,7 +123,12 @@ export function ClipRoll(props: Props) {
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   let cancel: (() => void) | undefined;
-  const zoom = createRollZoom(() => ({ viewport, grid, lanes }), () => roll().end, () => cancel?.());
+  const zoom = createRollZoom(
+    () => ({ viewport, grid, lanes }),
+    () => roll().end,
+    () => roll().pads.length ? 96 : 52,
+    () => cancel?.(),
+  );
   const defaultLane = () => roll().pads[0] ?? 60;
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[aria-pressed=true]");
   const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });

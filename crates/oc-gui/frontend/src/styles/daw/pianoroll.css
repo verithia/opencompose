@@ -112,7 +112,7 @@
   background: var(--note-fill);
   border-radius: 3px;
   font-size: 8px;
-  color: rgba(255, 255, 255, 0.92);
+  color: var(--accent-contrast, rgba(255, 255, 255, 0.92));
   display: flex;
   align-items: center;
   padding-left: 3px;
@@ -141,7 +141,7 @@
 .pianoroll-note-label {
   font-weight: 600;
   white-space: nowrap;
-  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.4);
+  text-shadow: none;
   pointer-events: none;
 }
 
@@ -150,7 +150,8 @@
   bottom: 0;
   left: 0;
   height: 2px;
-  background: rgba(255, 255, 255, 0.6);
+  background: currentColor;
+  opacity: 0.6;
   border-radius: 0 0 1px 1px;
   pointer-events: none;
 }
@@ -175,7 +176,7 @@
   font-size: 6px;
   line-height: 7px;
   font-weight: 700;
-  color: var(--text-primary);
+  color: var(--accent-contrast, var(--text-primary));
   opacity: 0.85;
   pointer-events: none;
 }
@@ -191,7 +192,7 @@
   right: 0;
   top: 0;
   z-index: 1;
-  color: var(--text-primary);
+  color: var(--accent-contrast, var(--text-primary));
   opacity: 0.55;
   pointer-events: none;
 }
@@ -214,7 +215,7 @@
   font-size: 7px;
   font-weight: 700;
   letter-spacing: 0.02em;
-  color: rgba(255, 255, 255, 0.72);
+  color: var(--accent-contrast, rgba(255, 255, 255, 0.72));
   text-transform: uppercase;
   pointer-events: none;
 }
@@ -645,7 +646,7 @@
 .pianoroll-marquee {
   position: absolute;
   border: 1px solid var(--accent);
-  background: rgba(100, 160, 255, 0.1);
+  background: var(--accent-dim);
   z-index: 48;
   pointer-events: none;
 }

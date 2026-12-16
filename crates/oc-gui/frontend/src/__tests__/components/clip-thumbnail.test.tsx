@@ -161,7 +161,8 @@ it("blends exact unison on the original pitch and time after transposition and s
   expect(paths[0].getAttribute("stroke")).not.toBe(paths[1].getAttribute("stroke"));
   for (const path of paths) {
     expect(path).not.toHaveAttribute("stroke-dasharray");
-    expect(path).toHaveAttribute("stroke-linecap", "butt");
+    expect(path).toHaveAttribute("stroke-linecap", "round");
+    expect(path).toHaveAttribute("vector-effect", "non-scaling-stroke");
     const opacity = Number(path.getAttribute("stroke-opacity"));
     expect(opacity).toBeGreaterThan(0);
     expect(opacity).toBeLessThan(1);

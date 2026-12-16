@@ -11,8 +11,9 @@
 }
 .clip-sheet {
   --row-height: 54px;
+  --timeline-origin: calc(var(--track-header-width) + var(--cursor-room));
   position: relative;
-  width: calc(var(--track-header-width) + var(--sheet-width));
+  width: calc(var(--timeline-origin) + var(--sheet-width));
   min-height: 100%;
 }
 .clip-row, .clip-axis { display: flex; width: 100%; height: var(--row-height); }
@@ -20,14 +21,14 @@
   position: sticky; top: 0; z-index: 12; height: var(--ruler-height); background: var(--bg-secondary);
 }
 .clip-gutter {
-  display: flex; gap: 6px; align-items: center; padding: 0 6px;
+  display: flex; gap: 10px; align-items: center; padding: 0 10px;
   box-sizing: border-box; position: sticky; left: 0; z-index: 10;
   flex: 0 0 var(--track-header-width); width: var(--track-header-width); height: 100%;
   background: var(--track-header-bg); border-left: 4px solid var(--row-ink, transparent);
   box-shadow: inset 0 -1px var(--border), inset -1px 0 var(--border);
-  font-size: var(--font-size-sm); font-weight: 600;
+  font-size: var(--font-size-sm); font-weight: 500;
 }
-.clip-gutter small { font-variant-numeric: tabular-nums; color: var(--text-secondary); font-size: 10px; }
+.clip-gutter small { color: var(--text-muted); font: 10px var(--font-mono); }
 .clip-gutter span, .clip-use span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .clip-gutter span { flex: 1; min-width: 0; }
 .clip-gutter button {
@@ -35,37 +36,75 @@
   background: transparent; color: var(--text-secondary); border: 1px solid var(--border); border-radius: 3px;
 }
 .clip-gutter button:hover, .clip-gutter button[aria-pressed=true] { color: var(--text-accent); border-color: currentColor; background: var(--bg-surface); }
-.clip-bars, .clip-band { width: var(--sheet-width); height: 100%; position: relative; touch-action: none; cursor: crosshair; }
+.clip-bars, .clip-band {
+  margin-left: var(--cursor-room); width: var(--sheet-width); height: 100%;
+  position: relative; touch-action: none; cursor: crosshair;
+}
+/* Let a press on the left wing of the playhead seek to beat zero. */
+.clip-bars::before {
+  content: ""; position: absolute; right: 100%; height: 100%; width: var(--cursor-room);
+}
+.clip-ticks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .clip-bars span {
   position: absolute; bottom: 0; height: 75%; font-size: 11px; padding-left: 5px;
   border-left: 1px solid var(--border); font-variant-numeric: tabular-nums; color: var(--text-secondary);
 }
-.clip-lines { position: absolute; inset: var(--ruler-height) 0 0 var(--track-header-width); pointer-events: none; }
+.clip-lines { position: absolute; inset: var(--ruler-height) 0 0 var(--timeline-origin); pointer-events: none; }
 .clip-lines i, .clip-lines b { position: absolute; height: 100%; width: 1px; background: var(--border); }
-.clip-lines b { z-index: 8; background: var(--accent); width: 1.5px; }
-.clip-lines b::before { content: ""; position: absolute; left: -4px; border: 5px solid transparent; border-top-color: var(--accent); }
+.clip-lines b {
+  z-index: 8; width: 1.5px; transform: translateX(-50%); background: var(--accent);
+  box-shadow: 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 6px var(--accent-glow);
+}
+.clip-cursor-head {
+  position: absolute; bottom: 0; height: 8px; pointer-events: none;
+  width: calc(2 * var(--cursor-room)); transform: translateX(-50%); background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+@media (forced-colors: active) {
+  .clip-cursor-head, .clip-lines b { forced-color-adjust: none; background: Highlight; }
+}
 .clip-row:nth-child(odd) .clip-band { background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
 .clip-band { box-shadow: inset 0 -1px var(--border); }
 .clip-use, .clip-drop {
   position: absolute; top: 0; height: 100%; border: 0; overflow: hidden; box-sizing: border-box;
-  padding: 0; min-width: 0; border-radius: 2px; margin: 0; display: flex; flex-direction: column;
-  background: color-mix(in srgb, var(--clip-ink) 32%, var(--bg-secondary));
-  color: color-mix(in srgb, var(--clip-ink) 60%, var(--text-primary));
+  padding: 0; min-width: 0; border-radius: 3px; margin: 0; display: flex; flex-direction: column;
+  background: color-mix(in srgb, var(--clip-ink) var(--track-wash, 32%), var(--clip-base, var(--bg-secondary)));
+  color: color-mix(in srgb, var(--clip-ink) var(--ink-level, 60%), var(--text-primary));
   /* An inset outline tracks the exact clip bounds without an expensive
      per-placement shadow repaint during horizontal scrolling. */
-  outline: 1px solid color-mix(in srgb, var(--clip-ink) 80%, var(--bg-primary));
+  outline: 1px solid color-mix(in srgb, currentColor var(--clip-edge-ink, 80%), var(--bg-primary));
   outline-offset: -1px;
   cursor: grab; touch-action: none;
 }
 .clip-use span {
-  flex: 0 0 15px; font-size: 10.5px; line-height: 15px; font-weight: 600; color: var(--text-primary);
-  padding-inline: 4px; text-align: left; max-width: 100%; box-sizing: border-box;
+  flex: 0 0 18px; font-size: 11px; line-height: 18px; font-weight: 550; color: var(--text-primary);
+  padding-inline: 7px; text-align: left; max-width: 100%; box-sizing: border-box;
 }
-.clip-picture { position: relative; min-height: 0; flex: 1; width: 100%; padding: 2px 0 3px; }
+.clip-picture { position: relative; min-height: 0; flex: 1; width: 100%; padding: 1px 0 3px; }
 .clip-use[data-kind=automation] { border-radius: 0; background: color-mix(in srgb, var(--clip-ink) 15%, var(--bg-primary)); }
 .clip-use.inactive { opacity: .48; outline: 1px dashed currentColor; outline-offset: -2px; }
-.clip-use:hover, .clip-use:focus-visible { outline: 1px solid var(--text-primary); outline-offset: -1px; z-index: 2; }
-.clip-use[aria-pressed=true] { z-index: 3; outline: 2px solid var(--accent); outline-offset: -2px; }
+.clip-use:hover:where(:not([aria-pressed=true])) { outline-color: currentColor; z-index: 2; }
+/* Selection strengthens the same edge and reverses the title. Keep the
+   thumbnail surface neutral and reserve the thicker frame for keyboard focus. */
+.clip-use[aria-pressed=true] {
+  --clip-edge-ink: var(--clip-selected-edge, 80%);
+  --title-fill: color-mix(in srgb, var(--clip-ink) 32%, var(--text-primary));
+  z-index: 3;
+  background: color-mix(in srgb, var(--text-primary) 10%, var(--bg-primary));
+}
+.clip-use[aria-pressed=true] span {
+  width: 100%; background: var(--title-fill); color: var(--bg-primary);
+}
+.clip-use[aria-pressed=true] small { background: transparent; color: var(--bg-primary); }
+/* At low zoom the caption is omitted. Keep the selection visible without
+   taking any height away from the thumbnail. */
+.clip-use[aria-pressed=true]:not(:has(> span))::after {
+  content: ""; position: absolute; inset: 0 0 auto; height: 4px; background: var(--title-fill);
+  pointer-events: none;
+}
+@media (forced-colors: active) {
+  .clip-use[aria-pressed=true] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 .clip-drop { z-index: 5; pointer-events: none; background: color-mix(in srgb,var(--accent) 30%,transparent); outline: 1px dashed var(--accent); outline-offset: -1px; }
 .clip-arrangement.timeline-panel { padding-bottom: 0; }
 .clip-arrangement.timeline-panel::after { display: none; }
@@ -83,7 +122,7 @@
   position: absolute; top: 1px; right: 2px; font-size: 10px; line-height: 13px;
   padding-inline: 2px; background: var(--bg-secondary); border-radius: 2px; color: var(--text-secondary);
 }
-.clip-use span:has(+ small) { max-width: calc(100% - 29px); }
+.clip-use span:has(+ small) { padding-right: 36px; }
 .clip-use span { align-self: flex-start; }
 .clip-picture { box-sizing: border-box; }
 .clip-arrangement { container-type: inline-size; }
@@ -101,9 +140,8 @@
 .clip-warning { max-height: 34%; overflow: auto; align-items: flex-start; border-left: 3px solid var(--accent); }
 .clip-warning span { overflow-wrap: anywhere; flex: 1; }
 .clip-empty { position: sticky; left: 0; width: fit-content; }
-.clip-bars { overflow: hidden; }
 .clip-bars:focus-visible, .clip-use:focus-visible { outline: 2px solid var(--text-primary); outline-offset: -2px; }
-.clip-use:focus-visible { z-index: 4; }
+.clip-use:focus-visible { z-index: 4; outline-style: dashed; }
 .clip-row-button {
   cursor: pointer; color: inherit; text-align: left; font-family: inherit;
   border-top: 0; border-bottom: 0; border-right: 0; border-radius: 0;

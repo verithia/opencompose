@@ -27,8 +27,8 @@ export const THEME_CATALOG: readonly ThemeFamily[] = [
     id: "default",
     label: "Default",
     variants: [
-      { id: "light", label: "Light", css: "ivory", colors: { bg: "#F3F5F8", surface: "#E1E7EF", accent: "#0284C7", rail: "#4F46E5" } },
-      { id: "dark", label: "Dark", css: "graphite", colors: { bg: "#12151A", surface: "#1E232B", accent: "#38BDF8", rail: "#818CF8" } },
+      { id: "light", label: "Light", css: "ivory", colors: { bg: "#F6F5F0", surface: "#E9E8E2", accent: "#A14821", rail: "#32675D" } },
+      { id: "dark", label: "Dark", css: "graphite", colors: { bg: "#1C1D1C", surface: "#2C2D2A", accent: "#EFAC7A", rail: "#8CC9B5" } },
     ],
   },
   {

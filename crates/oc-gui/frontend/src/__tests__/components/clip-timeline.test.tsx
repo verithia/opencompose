@@ -91,17 +91,28 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
   const root = render(() => <ClipTimeline />);
   const ruler = root.getByRole("slider");
+  const head = ruler.querySelector<HTMLElement>(".clip-cursor-head")!;
+  const line = root.container.querySelector<HTMLElement>(".clip-lines b")!;
+  const expectPlayhead = (x: number) => {
+    expect(head.style.left).toBe(`${x}px`);
+    expect(line.style.left).toBe(head.style.left);
+  };
   pointer(ruler, "down", 0);
+  expectPlayhead(0);
   pointer(window, "move", 84);
+  expectPlayhead(84);
   fireEvent.keyDown(window, { key: "Escape" });
   pointer(window, "up", 84);
+  expectPlayhead(0);
   expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "transport_seek")).toHaveLength(0);
   pointer(ruler, "down", 0);
   pointer(window, "move", 28);
   pointer(window, "up", 56);
   await waitFor(() => expect(store.transport().position_beats).toBe(2));
+  expectPlayhead(56);
   fireEvent.keyDown(ruler, { key: "ArrowRight" });
   await waitFor(() => expect(store.transport().position_beats).toBe(2 + 1 / gridDivision()));
+  expectPlayhead((2 + 1 / gridDivision()) * 28);
   expect(edits()).toEqual([]);
 });
 

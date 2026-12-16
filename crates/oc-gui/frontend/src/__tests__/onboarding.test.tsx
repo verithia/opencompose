@@ -571,9 +571,11 @@ describe("first-run onboarding", () => {
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("offline"));
   });
 
-  it("shows the splash without any workspace behind it", () => {
+  it("identifies the app on launch without announcing decorative graphics as progress", () => {
     render(() => <Splash />);
-    expect(screen.getByRole("status")).toHaveAttribute("aria-label", "Starting OpenCompose");
+    const splash = screen.getByRole("status", { name: "Starting OpenCompose" });
+    expect(within(splash).getByRole("img")).toHaveAccessibleName("OpenCompose");
+    expect(within(splash).queryByRole("progressbar")).toBeNull();
   });
 
   it("starts a scan on request and reports progress for plugins, then sounds", async () => {
