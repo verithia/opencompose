@@ -151,7 +151,9 @@ jobs:
             client+=.exe
             runner=(python)
           else
-            runner=(xvfb-run -a python3)
+            # GTK still registers the application in a windowless session.
+            # Give both starts the same private desktop bus under Xvfb.
+            runner=(xvfb-run -a dbus-run-session -- python3)
           fi
           "${runner[@]}" -u scripts/package-cli.py --platform "${{ matrix.name }}" \
             --binary "$client" "${host_args[@]}" --output artifacts
