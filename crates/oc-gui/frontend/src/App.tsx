@@ -239,10 +239,9 @@ export default function App() {
       const timer = window.setTimeout(() => setSplashDone(true), 1400);
       onCleanup(() => window.clearTimeout(timer));
     }
-    // The workspace is read after the startup project: a file passed on the
-    // command line already scopes the conversations to its directory.
+    // A launch file and its native workspace enter the UI together.
     let disposed = false;
-    const startupReady = store.initStartupProject().then(async supplied => {
+    const startupReady = store.initStartupProject(workspaceStore.publishScope).then(async supplied => {
       const direct = supplied || !!store.filePath()
         || ((onboardingStore.pending() || !languageChosen()) && await hasQueuedProject());
       if (!disposed) {

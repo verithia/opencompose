@@ -777,13 +777,13 @@ async function saveForUnsavedPrompt(): Promise<void> {
   }
 }
 
-async function initStartupProject(): Promise<boolean> {
+async function initStartupProject(publishWorkspace?: ProjectOpenScope["publishWorkspace"]): Promise<boolean> {
   let supplied = false;
   await initProject();
   try {
     const path = await api.takeStartupProject();
     supplied = !!path;
-    if (path) await openFile(path);
+    if (path) await openFile(path, "clip", undefined, { restoreWorkspace: true, publishWorkspace });
   } catch (e) { setError(String(e)); }
   await recoveryStore.checkOnStartup();
   return supplied;
@@ -868,17 +868,21 @@ async function newProjectAt(path: string, template: ProjectReader | "starter" = 
   return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined, base), owner);
 }
 
-function clipProject(path: string, create: boolean, owner?: DocumentDecision) {
+type ProjectOpenScope = { restoreWorkspace: boolean; publishWorkspace?: (scope: NonNullable<ProjectSnapshot["workspace_scope"]>) => void };
+
+function clipProject(path: string, create: boolean, owner?: DocumentDecision, scope?: ProjectOpenScope) {
   const expected = Math.max(0, appliedRevision);
   const base = replacementBase(expected);
-  return installNewProject(() => api.clipProject(path, create, expected, base), owner);
+  return installNewProject(() => api.clipProject(path, create, expected, base, scope?.restoreWorkspace), owner, scope?.publishWorkspace);
 }
 
 function allowsReplacement(owner: DocumentDecision) {
   return owner.current() && owner.coversDrafts() && (dslDraft() === null || discardOnLoad === dslDraft());
 }
 
-async function installNewProject(create: () => Promise<ProjectSnapshot>, owner?: DocumentDecision): Promise<boolean> {
+async function installNewProject(
+  create: () => Promise<ProjectSnapshot>, owner?: DocumentDecision, publishWorkspace?: ProjectOpenScope["publishWorkspace"],
+): Promise<boolean> {
   const loadEpoch = await prepareProjectReplacement(owner);
   if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
@@ -886,7 +890,12 @@ async function installNewProject(create: () => Promise<ProjectSnapshot>, owner?:
   try {
     const snap = await create();
     if (loadEpoch !== projectLoadEpoch) return false;
-    applySnapshot(snap, loadEpoch);
+    const applied = batch(() => {
+      const accepted = applySnapshot(snap, loadEpoch);
+      if (accepted && snap.workspace_scope) publishWorkspace?.(snap.workspace_scope);
+      return accepted;
+    });
+    if (!applied) return false;
     void restoreLoopForProject(filePath());
     clearUndoHistory();
     setSelectedTrackIndex(null);
@@ -912,8 +921,10 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string, reader: ProjectReader = "clip", owner?: DocumentDecision): Promise<boolean> {
-  if (reader === "clip") return clipProject(path, false, owner);
+async function openFile(
+  path: string, reader: ProjectReader = "clip", owner?: DocumentDecision, scope?: ProjectOpenScope,
+): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false, owner, scope);
   const expected = Math.max(0, appliedRevision);
   const base = replacementBase(expected);
   const loadEpoch = await prepareProjectReplacement(owner);

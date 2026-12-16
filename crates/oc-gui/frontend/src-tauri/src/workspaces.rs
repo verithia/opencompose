@@ -2,8 +2,8 @@
 //! operator has opened, newest first, bounded to [`MAX_RECENTS`].
 //!
 //! A workspace is a directory, not one `.ocp`: every project file in it shares
-//! one set of AI conversations (see `commands::sessions`). The registry only
-//! remembers where those directories are, so the start surface can list them.
+//! one set of AI conversations (see `commands::sessions`). Recency alone cannot
+//! restore a chosen workspace when a nested project is launched.
 //! Writes go through [`private_fs::write_atomic`] like the other stores.
 use crate::private_fs;
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ struct RegistryFile {
     v: u32,
     #[serde(default)]
     workspaces: Vec<WorkspaceEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<String>,
 }
 
 fn version() -> u32 {
@@ -50,6 +52,7 @@ impl Default for RegistryFile {
         Self {
             v: VERSION,
             workspaces: Vec::new(),
+            selected: None,
         }
     }
 }
@@ -92,6 +95,16 @@ impl Registry {
     /// Puts `dir` at the front with the given timestamp, replacing an earlier
     /// entry for the same directory, and drops anything past [`MAX_RECENTS`].
     pub fn remember(&self, dir: &Path, at: &str) -> Result<WorkspaceEntry, String> {
+        self.remember_as(dir, at, false)
+    }
+
+    /// Only a successful, explicit folder selection can establish this scope.
+    pub(crate) fn remember_as(
+        &self,
+        dir: &Path,
+        at: &str,
+        explicit: bool,
+    ) -> Result<WorkspaceEntry, String> {
         let path = canonical_dir(dir)?;
         let entry = WorkspaceEntry {
             name: display_name(&path),
@@ -100,11 +113,29 @@ impl Registry {
         };
         let mut file = self.read();
         file.workspaces.retain(|known| known.path != entry.path);
+        file.selected =
+            (explicit && path == dir && path.to_str().is_some()).then(|| entry.path.clone());
         file.workspaces.insert(0, entry.clone());
         file.workspaces.truncate(MAX_RECENTS);
         file.v = VERSION;
         self.write(&file)?;
         Ok(entry)
+    }
+
+    /// No availability checks on recents, including on older registries.
+    pub(crate) fn selected(&self) -> Option<PathBuf> {
+        let file = self.read();
+        let path = file.selected?;
+        (file.v == VERSION && file.workspaces.iter().any(|item| item.path == path))
+            .then(|| PathBuf::from(path))
+    }
+
+    pub(crate) fn clear_selection(&self) -> Result<(), String> {
+        let mut file = self.read();
+        if file.selected.take().is_some() {
+            self.write(&file)?;
+        }
+        Ok(())
     }
 
     /// Removes one directory from the list. A directory that is already gone can
@@ -118,6 +149,9 @@ impl Registry {
         file.workspaces.retain(|known| known.path != stored);
         if file.workspaces.len() == before {
             return Err(format!("no recent workspace at {stored}"));
+        }
+        if file.selected.as_deref() == Some(stored.as_ref()) {
+            file.selected = None;
         }
         self.write(&file)
     }

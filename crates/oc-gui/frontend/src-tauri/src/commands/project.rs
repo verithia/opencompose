@@ -298,6 +298,7 @@ pub async fn clip_project(
     create: bool,
     expected_revision: u64,
     base: Option<super::shared::DocumentBase>,
+    restore_workspace: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let state = app.state::<AppState>();
@@ -307,7 +308,12 @@ pub async fn clip_project(
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
-    let (candidate, lease) = run_open(move || {
+    let restore_workspace = restore_workspace == Some(true) && !create;
+    let launch = restore_workspace.then(|| {
+        let inner = state.lock_inner();
+        (inner.file_path.clone(), inner.workspace_forget_epoch)
+    });
+    let (candidate, lease, scope) = run_open(move || {
         use crate::state::clip_document::Candidate;
         let mut lease = ProjectLease::acquire(&input).map_err(ProjectError::from_lock)?;
         let candidate = if create {
@@ -324,12 +330,22 @@ pub async fn clip_project(
             let source = read_project_source(&mut lease)?;
             Candidate::parse(source).map_err(|error| ProjectError::other(error.message))?
         };
-        Ok((candidate, lease))
+        let scope = launch.map(|(previous, epoch)| {
+            super::workspace::LaunchScope::prepare(&input, previous, epoch)
+        });
+        Ok((candidate, lease, scope))
     })
     .await?;
     save_before_replacement(&app);
-    let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_clip_leased(inner, path, candidate, create, admitted, lease)?;
+    let result = dispatch_replacement(app.clone(), load_epoch, restore_workspace, move |inner| {
+        let install = |inner: &mut AppStateInner| {
+            install_requested_clip_leased(inner, path, candidate, create, admitted, lease)
+        };
+        if let Some(scope) = scope {
+            scope.install(inner, install)?;
+        } else {
+            install(inner)?;
+        }
         Ok(())
     })
     .await?;
@@ -509,7 +525,7 @@ pub async fn open_file(
     .await?;
     let parsed = started.elapsed();
     save_before_replacement(&app);
-    let snapshot = dispatch_replacement(app.clone(), load_epoch, move |inner| {
+    let snapshot = dispatch_replacement(app.clone(), load_epoch, false, move |inner| {
         install_requested_score_leased(inner, path.into(), project, text, admitted, lease)?;
         Ok(())
     })
@@ -655,7 +671,7 @@ pub(crate) async fn restore_project_on_main_thread(
     admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
     save_before_replacement(&app);
-    dispatch_replacement(app, load_epoch, move |inner| {
+    dispatch_replacement(app, load_epoch, false, move |inner| {
         admitted.check_open(inner)?;
         replace_project_with(inner, project, path, false, None, false)?;
         inner.dirty = true;
@@ -674,7 +690,7 @@ async fn create_project_on_main_thread(
     admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
     save_before_replacement(&app);
-    dispatch_replacement(app, load_epoch, move |inner| {
+    dispatch_replacement(app, load_epoch, false, move |inner| {
         create_requested_project(inner, path, starter, admitted)?;
         Ok(())
     })
@@ -710,6 +726,7 @@ fn save_before_replacement(app: &tauri::AppHandle) {
 async fn dispatch_replacement(
     app: tauri::AppHandle,
     load_epoch: u64,
+    restore_workspace: bool,
     apply: impl FnOnce(&mut AppStateInner) -> Result<(), ProjectError> + std::marker::Send + 'static,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let handle = app.clone();
@@ -719,7 +736,10 @@ async fn dispatch_replacement(
         let result = commit_project_load(&state.project_load_epoch, load_epoch, || {
             let mut inner = state.lock_inner();
             apply(&mut inner)?;
-            let result = snapshot(&inner);
+            let mut result = snapshot(&inner);
+            if restore_workspace {
+                result.workspace_scope = Some(super::workspace::scope_snapshot(&inner));
+            }
             drop(inner);
             state.discard_range_cache_hold();
             state.audition.invalidate();

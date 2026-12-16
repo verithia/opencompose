@@ -72,6 +72,12 @@ the same rule: opening one that another process holds keeps the conversation
 the panel already shows. If the project file changes while OpenCompose is
 opening it, try opening it again to load the current file.
 
+If you open a clip project from your file manager or the command line,
+OpenCompose checks whether the file belongs to the workspace you selected
+earlier. A project in a subfolder can then use the same conversations as the
+workspace. Forgetting that folder removes it from consideration. A recent
+folder alone does not determine where your conversations live.
+
 ## Edit history
 
 Each project keeps its edit history in the app data folder, under

@@ -64,6 +64,8 @@ pub struct ProjectSnapshot {
     pub content_epoch: u64,
     #[serde(default)]
     pub workspace_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_scope: Option<super::workspace::WorkspaceScope>,
     #[serde(default)]
     pub transaction_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +127,7 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         save_epoch: inner.save_epoch,
         content_epoch: inner.content_epoch,
         workspace_epoch: inner.workspace_epoch,
+        workspace_scope: None,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
         track_count: inner.track_count(),
