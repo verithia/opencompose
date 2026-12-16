@@ -13,7 +13,7 @@ mark and the desktop and web icons.
   reduced motion and does not represent a percentage of startup work.
 - The toolbar draws the mark at 30 px. The vector stays sharp at different UI
   scales and on high-density displays.
-- Window chrome: the window uses an **overlay title bar** (`titleBarStyle:
+- On macOS the window uses an **overlay title bar** (`titleBarStyle:
   "Overlay"`, `hiddenTitle: true`, traffic lights at 16/14), so there is no
   native title strip and no boundary above the toolbar — the bar's own surface
   runs to the top edge and the traffic lights float over it. Drag the window

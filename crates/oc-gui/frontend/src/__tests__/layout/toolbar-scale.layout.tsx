@@ -295,15 +295,17 @@ it("distinguishes clip selection from keyboard focus with and without a caption"
         const title = button.querySelector("span")!;
         const surface = getComputedStyle(button).backgroundColor;
         const tint = getComputedStyle(title).backgroundColor;
+        const initialInk = button.style.getPropertyValue("--clip-ink");
         button.style.setProperty("--clip-ink", "#fc0080");
         const changed = getComputedStyle(title).backgroundColor;
         const thumbnail = getComputedStyle(button).backgroundColor;
         title.remove();
         const strip = getComputedStyle(button, "::after").backgroundColor;
         button.setAttribute("aria-pressed", "false");
-        button.style.removeProperty("--clip-ink");
+        button.style.setProperty("--clip-ink", initialInk);
         const compactEdge = getComputedStyle(button).outlineColor;
         button.prepend(title);
+        button.setAttribute("aria-pressed", "true");
         return { tint, changed, surface, thumbnail, strip, idleEdge, idleFill, edge, compactEdge };
       }, theme);
       expect(result.idleEdge).not.toBe(result.idleFill);
