@@ -7,6 +7,7 @@ import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
+import { hasClipDraft } from "../../stores/documentAdmission";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { invokeMock, listenMock, makeSnapshot, saveDialogMock } from "../setup";
 
@@ -39,7 +40,7 @@ function fixture(revision = 1, clone = false) {
   const placement = { id: 3, name: "Intro", pass: { start: at(1), end: at(2) },
     content: { Shared: { name: "Theme", id: 2 } } };
   const copy = { id: 42, name: "Independent", content: { Instrument: score(100) } };
-  const sample = { id: 6, name: "Sweep", content: { Sample: { sample: "audio/sweep.wav", gain: { Db: -6 } } } };
+  const sample = { id: 6, name: "Sweep", content: { Sample: { sample: "audio/sweep.wav", gain: { Db: -6.123456 }, pitch: { semitones: 2, cents: 37.125 }, reverse: true } } };
   const project = {
     tracks: [
       { id: 1, name: "Phrases", placements: [
@@ -56,6 +57,24 @@ function fixture(revision = 1, clone = false) {
     ],
   };
   return { ...makeSnapshot(), document_start: 3, save_epoch: 5, revision, content_epoch: revision, authored: { project, playback_gap: null } };
+}
+
+function repeatedSampleFixture(revision: number) {
+  const snapshot = fixture(revision);
+  const { project } = snapshot.authored;
+  const [phraseTrack, sampleTrack] = project.tracks;
+  const placement = sampleTrack.placements[0];
+  if (!("Inline" in placement.content) || !placement.content.Inline) throw new Error("Expected a sample clip");
+  const clip = placement.content.Inline;
+  const content = { Shared: { name: clip.name, id: clip.id } };
+  return { ...snapshot, authored: { ...snapshot.authored, project: {
+    ...project,
+    clips: [...project.clips, clip],
+    tracks: [phraseTrack, { ...sampleTrack, placements: [
+      { ...placement, content },
+      { id: 7, pass: { start: at(2), end: at(3) }, content },
+    ] }],
+  } } };
 }
 
 beforeEach(async () => {
@@ -77,6 +96,103 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+
+it("applies a sparse sample patch with the chosen occurrence scope and original precision", async () => {
+  store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_sample_settings"
+    ? repeatedSampleFixture(3) : fallback?.(command, args));
+  render(() => <ClipEditor />);
+  const scope = screen.getByRole("combobox", { name: "Edit scope" });
+  expect(scope).toHaveValue("linked");
+  expect(screen.getByRole("spinbutton", { name: "Gain (dB)" })).toHaveValue(-6.123456);
+  expect(screen.getByRole("spinbutton", { name: "Pitch (semitones)" })).toHaveValue(2.37125);
+  expect(screen.getByRole("checkbox", { name: "Keep Pitch" })).toBeChecked();
+  expect(screen.getByText("audio/sweep.wav")).toBeVisible();
+  expect(button(/^Apply$/)).toBeDisabled();
+
+  fireEvent.change(scope, { target: { value: "occurrence" } });
+  fireEvent.input(screen.getByRole("spinbutton", { name: "Speed (×)" }), { target: { value: "1.234567" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "Reverse playback" }));
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_sample_settings")).toHaveLength(0);
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_sample_settings")).toEqual([
+    ["clip_sample_settings", { request: {
+      base: { document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 },
+      placement_id: 8, clip_id: 6, scope: "occurrence", changes: { speed: 1.234567, reverse: false },
+    } }],
+  ]);
+});
+
+it("discards a sample draft when the occurrence or revision changes", () => {
+  store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  store.setSelectedPlacementId(8);
+  render(() => <ClipEditor />);
+  const speed = () => screen.getByRole("spinbutton", { name: "Speed (×)" });
+  fireEvent.input(speed(), { target: { value: "1.75" } });
+  store.setSelectedPlacementId(7);
+  expect(speed()).toHaveValue(1);
+  expect(button(/^Apply$/)).toBeDisabled();
+  fireEvent.input(speed(), { target: { value: "2" } });
+  store.applyPreviewSnapshot(repeatedSampleFixture(3));
+  expect(speed()).toHaveValue(1);
+  expect(button(/^Apply$/)).toBeDisabled();
+  fireEvent.click(button(/^Apply$/));
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+});
+
+it("keeps a rejected sample draft, displays its issue, and releases the edit claim on cancel", async () => {
+  store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_sample_settings") throw { kind: "unsupported", message: "Source tempo is required for tempo following." };
+    return fallback?.(command, args);
+  });
+  render(() => <ClipEditor />);
+  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const follow = screen.getByRole("checkbox", { name: "Follow project tempo" });
+  fireEvent.input(speed, { target: { value: "1.25" } });
+  fireEvent.click(follow);
+  expect(hasClipDraft()).toBe(true);
+  expect(button(/^Apply$/)).toBeEnabled();
+  fireEvent.click(button(/^Apply$/));
+
+  expect(await screen.findByRole("status")).toHaveTextContent("Source tempo is required for tempo following.");
+  expect(speed).toHaveValue(1.25);
+  expect(follow).toBeChecked();
+  expect(hasClipDraft()).toBe(true);
+  fireEvent.click(button(/^Cancel$/));
+  expect(speed).toHaveValue(1);
+  expect(follow).not.toBeChecked();
+  expect(hasClipDraft()).toBe(false);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(button(/^Apply$/)).toBeDisabled();
+});
+
+it("does not submit changes alongside a blank or partial sample number", () => {
+  store.setSelectedPlacementId(8);
+  render(() => <ClipEditor />);
+  const group = screen.getByRole("group", { name: "Sample playback" });
+  const speed = within(group).getByRole("spinbutton", { name: "Speed (×)" });
+  const tempo = within(group).getByRole("spinbutton", { name: "Source tempo (BPM)" }) as HTMLInputElement;
+  fireEvent.click(within(group).getByRole("checkbox", { name: "Keep Pitch" }));
+  fireEvent.input(speed, { target: { value: "" } });
+  expect(speed).toHaveAttribute("aria-invalid", "true");
+  expect(button(/^Apply$/)).toBeDisabled();
+
+  fireEvent.input(speed, { target: { value: "1" } });
+  expect(button(/^Apply$/)).toBeEnabled();
+  // Browsers report a partial number with an empty value and badInput set.
+  const validity = Object.create(tempo.validity, { badInput: { value: true } });
+  Object.defineProperty(tempo, "validity", { configurable: true, value: validity });
+  fireEvent.input(tempo);
+  expect(tempo).toHaveAttribute("aria-invalid", "true");
+  expect(button(/^Apply$/)).toBeDisabled();
+  fireEvent.submit(group.closest("form")!);
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+});
 
 it("captures the selected hosted instrument and parameter on the captured document", async () => {
   const fallback = invokeMock.getMockImplementation();
@@ -268,7 +384,8 @@ it("navigates definitions and individual occurrences without an edit, and retain
   fireEvent.keyDown(button(/^Theme$/), { key: "ArrowDown" });
   expect(button(/^Sweep$/)).toHaveFocus();
   expect(store.selectedPlacementId()).toBe(8);
-  expect(screen.queryByRole("group")).toBeNull();
+  expect(screen.queryByRole("group", { name: "Piano roll" })).toBeNull();
+  expect(screen.getByRole("group", { name: "Sample playback" })).toBeVisible();
   expect(screen.getByText(/audio\/sweep.wav/)).toBeVisible();
   fireEvent.click(button(/^Edit clip source$/));
   expect(panelStore.sidebarTab()).toBe("dsl");

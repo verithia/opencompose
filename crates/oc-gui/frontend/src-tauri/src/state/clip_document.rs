@@ -901,6 +901,7 @@ fn clip_command(name: &str) -> bool {
                 | "poll_insert_automation_editor"
                 | "close_insert_automation_editor"
                 | "create_insert_automation_clip"
+                | "clip_sample_settings"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
                 | "new_project_at"

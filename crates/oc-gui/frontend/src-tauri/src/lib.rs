@@ -359,6 +359,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::clip_clock,
             commands::clip_label,
             commands::clip_notes,
+            commands::clip_sample_settings,
             commands::clip_edit_output,
             commands::clip_route_options,
             commands::clip_instrument_sources,

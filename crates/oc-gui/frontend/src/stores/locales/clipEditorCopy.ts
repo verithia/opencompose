@@ -104,6 +104,13 @@ const rows = {
   "clipEditor.noNotes": ["No notes or hits in this part.", "该声部没有音符或击打。", "此聲部沒有音符或敲擊。", "このパートにノートやヒットはありません。", "Esta parte no contiene notas ni golpes."],
   "clipEditor.disconnected": ["Disconnected", "未连接", "未連接", "未接続", "Sin conexión"],
   "clipEditor.default": ["Default", "默认", "預設", "既定", "Predeterminado"],
+  "clipEditor.sampleSettings": ["Sample playback", "采样播放", "取樣播放", "サンプル再生", "Reproducción de muestra"],
+  "clipEditor.sampleGain": ["Gain (dB)", "增益（dB）", "增益（dB）", "ゲイン（dB）", "Ganancia (dB)"],
+  "clipEditor.sampleStretch": ["Stretch (×)", "拉伸（×）", "拉伸（×）", "伸縮（×）", "Estiramiento (×)"],
+  "clipEditor.sampleTempo": ["Source tempo (BPM)", "源速度（BPM）", "來源速度（BPM）", "素材テンポ（BPM）", "Tempo de origen (BPM)"],
+  "clipEditor.sampleFollowTempo": ["Follow project tempo", "跟随工程速度", "跟隨專案速度", "プロジェクトのテンポに追従", "Seguir el tempo del proyecto"],
+  "clipEditor.sampleInvert": ["Invert polarity", "反转极性", "反轉極性", "極性を反転", "Invertir polaridad"],
+  "clipEditor.sampleEditFailed": ["Could not apply the sample settings.", "无法应用采样设置。", "無法套用取樣設定。", "サンプル設定を適用できませんでした。", "No se pudo aplicar la configuración de la muestra."],
   "clipEditor.source": ["Clip content", "片段内容", "片段內容", "クリップの内容", "Contenido del clip"],
 } as const satisfies Record<string, readonly [string, string, string, string, string]>;
 

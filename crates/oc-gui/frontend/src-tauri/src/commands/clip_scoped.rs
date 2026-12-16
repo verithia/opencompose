@@ -204,15 +204,15 @@ pub(super) fn stage(
         mut ids,
         index,
     } = prepare(project, id, scope)?;
-    let before = body(&mut project, selected)?.clone();
+    let before = definition(&mut project, selected)?.content.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
-    let after = body(&mut project, selected)?;
+    let after = &definition(&mut project, selected)?.content;
     if *after == before && same_presets {
         return Ok(None);
     }
-    let changes = splice::Changes::between(&before, after);
+    let changes = splice::Changes::between(&before, after)?;
     Candidate::from_edit(project, |canonical| {
         changes.merge(source, &canonical, index)
     })

@@ -17,6 +17,12 @@ Use a sample clip to place a recording, an effect or a stem. Keep the media file
 
 Here, both uses share the same gain. Only the first skips the first quarter-second and fades at the edges. Only the second has a quieter trim. The alternate take stays silent until you unmute it.
 
+## Edit a sample in the timeline
+
+Double-click the sample and open **Sample playback** in the clip editor. When several placements share a clip, the default edit affects all of them. Choose **This occurrence** to change a single hit. Set gain, polarity, reverse, speed, pitch or formants, then choose **Apply**. One undo restores the previous settings and any shared link. **Cancel** discards the pending values.
+
+For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
+
 ## Three time origins
 
 | To change | Write | Time origin |

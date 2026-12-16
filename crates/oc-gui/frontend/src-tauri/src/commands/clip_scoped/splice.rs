@@ -4,7 +4,7 @@ use super::{ClipContent, InstrumentClip, Issue, PlacedContent, target};
 use oc_dsl::authored::{Document, Line, parse_document};
 use std::ops::Range;
 
-enum Change {
+pub(super) enum Change {
     Header(usize),
     Output(usize),
     Replace(usize, usize, usize),
@@ -13,10 +13,48 @@ enum Change {
     Instrument(usize),
 }
 
-pub(super) struct Changes(Vec<Change>);
+pub(super) enum Changes {
+    Instruments(Vec<Change>),
+    Sample(Vec<&'static str>),
+}
 
 impl Changes {
-    pub(super) fn between(before: &InstrumentClip, after: &InstrumentClip) -> Self {
+    pub(super) fn between(before: &ClipContent, after: &ClipContent) -> Result<Self, Issue> {
+        match (before, after) {
+            (ClipContent::Instrument(a), ClipContent::Instrument(b)) => Ok(Self::instruments(a, b)),
+            (ClipContent::Sample(a), ClipContent::Sample(b)) => {
+                // Only scalar edits can use this splice. The staged document
+                // round-trip rejects an unrepresented change to any other field.
+                let keys = [
+                    ("gain", a.gain != b.gain),
+                    ("speed", a.speed != b.speed),
+                    ("stretch", a.stretch != b.stretch),
+                    ("pitch", a.pitch != b.pitch),
+                    ("reverse", a.reverse != b.reverse),
+                    ("keep_pitch", a.keep_pitch != b.keep_pitch),
+                    ("invert", a.invert != b.invert),
+                    ("source_tempo", a.source_tempo != b.source_tempo),
+                    ("tempo_follow", a.tempo_follow != b.tempo_follow),
+                    ("formant", a.formant != b.formant),
+                    (
+                        "preserve_formants",
+                        a.preserve_formants != b.preserve_formants,
+                    ),
+                    (
+                        "bypass_processing",
+                        a.bypass_processing != b.bypass_processing,
+                    ),
+                ];
+                Ok(Self::Sample(
+                    keys.into_iter()
+                        .filter_map(|(k, changed)| changed.then_some(k))
+                        .collect(),
+                ))
+            }
+            _ => Err(target()),
+        }
+    }
+    fn instruments(before: &InstrumentClip, after: &InstrumentClip) -> Self {
         let mut changes = vec![];
         for (i, part) in after.instruments.iter().enumerate() {
             let Some(old) = before.instruments.get(i) else {
@@ -41,7 +79,7 @@ impl Changes {
                 changes.push(Change::Output(i));
             }
         }
-        Self(changes)
+        Self::Instruments(changes)
     }
 
     pub(super) fn merge(
@@ -84,8 +122,31 @@ impl Changes {
             crate::agent_tools::clips::isolate(source, canonical, index)?
         } else {
             let (original, before) = selected(&old, index)?;
-            let (_, after) = selected(&new, index)?;
-            for change in self.0 {
+            let (new_line, after) = selected(&new, index)?;
+            if let Self::Sample(keys) = self {
+                let mut additions = Vec::new();
+                for key in keys {
+                    let value = &canonical[new_line.property_range(key).ok_or_else(target)?];
+                    if let Some(range) = original.property_range(key) {
+                        edits.push((range, value.to_owned()));
+                    } else {
+                        additions.push(format!("{key}: {value}"));
+                    }
+                }
+                if !additions.is_empty() {
+                    edits.push(insert_lines(source, original, &additions, newline));
+                }
+                return Ok(patched(source, edits));
+            }
+            let (
+                Self::Instruments(changes),
+                ClipContent::Instrument(before),
+                ClipContent::Instrument(after),
+            ) = (self, before, after)
+            else {
+                return Err(target());
+            };
+            for change in changes {
                 let patch = match change {
                     Change::Instrument(i) => {
                         let child = line(&new, after.instruments[i].id.0)?;
@@ -129,12 +190,7 @@ impl Changes {
                 };
                 edits.push(patch);
             }
-            edits.sort_by_key(|(range, _)| range.start);
-            let mut output = source.to_owned();
-            for (range, text) in edits.into_iter().rev() {
-                output.replace_range(range, &text);
-            }
-            output
+            patched(source, edits)
         };
         if !append.is_empty() {
             if !output.ends_with('\n') {
@@ -146,10 +202,19 @@ impl Changes {
     }
 }
 
+fn patched(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut output = source.to_owned();
+    for (range, text) in edits.into_iter().rev() {
+        output.replace_range(range, &text);
+    }
+    output
+}
+
 fn selected<'a>(
     doc: &'a Document<'_>,
     index: usize,
-) -> Result<(&'a Line<'a>, &'a InstrumentClip), Issue> {
+) -> Result<(&'a Line<'a>, &'a ClipContent), Issue> {
     let placement = doc
         .project
         .tracks
@@ -166,10 +231,7 @@ fn selected<'a>(
             .find(|c| Some(c.id) == r.id)
             .ok_or_else(target)?,
     };
-    let ClipContent::Instrument(body) = &clip.content else {
-        return Err(target());
-    };
-    Ok((line(doc, clip.id.0)?, body))
+    Ok((line(doc, clip.id.0)?, &clip.content))
 }
 
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
@@ -200,6 +262,15 @@ fn block<'a>(source: &'a str, line: &Line<'_>) -> &'a str {
 }
 
 fn insert(source: &str, parent: &Line<'_>, text: &str, newline: &str) -> (Range<usize>, String) {
+    insert_lines(source, parent, &[text], newline)
+}
+
+fn insert_lines(
+    source: &str,
+    parent: &Line<'_>,
+    lines: &[impl AsRef<str>],
+    newline: &str,
+) -> (Range<usize>, String) {
     let margin = |line: &Line<'_>| {
         source[..line.span.start()]
             .rsplit('\n')
@@ -219,5 +290,11 @@ fn insert(source: &str, parent: &Line<'_>, text: &str, newline: &str) -> (Range<
     } else {
         newline
     };
-    (at..at, format!("{prefix}{indent}{text}{newline}"))
+    let mut content = prefix.to_owned();
+    for line in lines {
+        content.push_str(&indent);
+        content.push_str(line.as_ref());
+        content.push_str(newline);
+    }
+    (at..at, content)
 }

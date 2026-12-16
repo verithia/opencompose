@@ -11,6 +11,7 @@ import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipHostedControls } from "./ClipHostedControls";
 import { ClipRoutes } from "./ClipRoutes";
+import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
@@ -66,6 +67,12 @@ export function ClipEditor() {
   const current = createMemo(() => catalogue().placements.get(store.selectedPlacementId()!));
   const item = () => current()?.item;
   const uses = () => catalogue().clips.get(item()?.clipId!) ?? [];
+  const sampleTarget = createMemo(() => {
+    const placement = item();
+    const generation = store.documentIdentity().generation;
+    const revision = store.documentRevision();
+    return placement?.kind === "sample" ? { placement, generation, revision } : undefined;
+  });
   const score = createMemo(() => item()?.kind === "notes" ? item()!.data as Score : undefined);
   const instruments = createMemo(() => (score()?.instruments ?? []).map(part => ({
     part, preset: presets().get(part.preset), ports: outputs(score()!, part),
@@ -161,7 +168,7 @@ export function ClipEditor() {
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>
-        <Show when={uses().length > 1 && selected()}>
+        <Show when={uses().length > 1 && (selected() || sampleTarget())}>
           <select aria-label={t("clipEditor.scope")} value={scope()}
             onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
             <option value="occurrence">{t("clipEditor.single")}</option>
@@ -201,6 +208,9 @@ export function ClipEditor() {
           <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
             <div><strong>{detail.label}</strong> {detail.value}</div>
           }</For>
+          <Show when={sampleTarget()} keyed>{target =>
+            <ClipSampleSettings placement={target.placement} revision={target.revision} scope={scope()} />
+          }</Show>
         </div>
       }>
         <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
