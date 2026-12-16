@@ -35,6 +35,7 @@ const CHECKSUM_BYTES: usize = 8;
 /// changes the playback buffer cannot hit an old analysis.
 #[derive(Debug, Clone)]
 pub struct VocalAnalysisKey {
+    playback_clock: Option<crate::audio_clip::SourceClock>,
     pub stretch: StretchKey,
     /// First frame of the analysed playback window inside the stretched media.
     pub offset_frames: u64,
@@ -52,6 +53,7 @@ impl VocalAnalysisKey {
     pub fn new(stretch: StretchKey, detector: DetectorParams) -> Self {
         Self {
             stretch,
+            playback_clock: None,
             offset_frames: 0,
             length_frames: 0,
             loop_frames: 0,
@@ -70,6 +72,7 @@ impl VocalAnalysisKey {
     ) -> Self {
         Self {
             stretch,
+            playback_clock: None,
             offset_frames,
             length_frames,
             loop_frames: 0,
@@ -112,7 +115,9 @@ impl VocalAnalysisKey {
     /// Timing map from destination clip frames of this window to file seconds.
     pub(crate) fn window_timing(&self, sample_rate: u32) -> crate::audio_clip::WindowTiming {
         crate::audio_clip::WindowTiming {
-            clock: crate::audio_clip::SourceClock::from_stretch_key(&self.stretch, sample_rate),
+            clock: self.playback_clock.clone().unwrap_or_else(|| {
+                crate::audio_clip::SourceClock::from_stretch_key(&self.stretch, sample_rate)
+            }),
             placement: crate::clip_pcm::PcmPlacement {
                 offset: self.offset_frames as usize,
                 loop_frames: self.loop_frames,
@@ -194,7 +199,7 @@ pub fn clip_stereo_playback(
     target_rate: u32,
     root: Option<&Path>,
 ) -> Result<(VocalAnalysisKey, Vec<f32>), String> {
-    let (stretch, playback, _clock) = audio_clip::clip_playback_pcm(
+    let (stretch, playback, clock) = audio_clip::clip_playback_pcm(
         crate::media_cache::shared(),
         crate::derived_cache::shared(),
         project,
@@ -230,6 +235,7 @@ pub fn clip_stereo_playback(
         frames as u64,
         DetectorParams::default(),
     );
+    key.playback_clock = Some(clock);
     key.loop_frames = loop_frames;
     key.stereo_offset = audio_clip::stereo_offset_frames(clip, target_rate)?;
     key.reverse = clip.reverse;

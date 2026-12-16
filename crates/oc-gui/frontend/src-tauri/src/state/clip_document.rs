@@ -661,6 +661,32 @@ impl AppStateInner {
             .is_some_and(|batch| batch.base_epoch != self.content_epoch)
     }
 
+    /// Publish a structured action only when it introduces no playback gap.
+    /// Source edits and recovery can keep unplayable text available for repair.
+    pub(crate) fn commit_playable_clip(
+        &mut self,
+        next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+        same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
+    ) -> Result<(), Issue> {
+        let current = self
+            .authored
+            .as_ref()
+            .ok_or_else(|| Issue::refusal("clip.publication", "Expected a clip document"))?;
+        if let Some(gap) = &next.document.playback_gap
+            && !current
+                .playback_gap
+                .as_ref()
+                .is_some_and(|old| same_gap(old, gap))
+        {
+            return Err(Issue::refusal("clip.playback", gap.message.clone()));
+        }
+        self.commit_clip(next, edit, expected, owner)
+            .map_err(|message| Issue::refusal("clip.publication", message))
+    }
+
     pub(crate) fn commit_clip(
         &mut self,
         mut next: Candidate,
@@ -911,6 +937,7 @@ fn clip_command(name: &str) -> bool {
                 | "set_spectrum"
                 | "audio_clip_peaks"
                 | "audio_file_preview"
+                | "preview_authored"
                 | "preview_saved_audition"
                 | "open_saved_audition_render"
                 | "stop_audition"

@@ -10,6 +10,28 @@ use crate::ast::{AudioClipStartQuantization, BarBeat, ProjectProperties, TimeSig
 use crate::position::ExactMeterMap;
 pub use oc_device_schema::PROJECT_TEMPO_BPM;
 
+/// 50% is straight; the off-beat position of the chosen grid is delayed by
+/// `(swing/100 - 0.5)` quarters on the eighth grid, and half that on the
+/// sixteenth grid. Triplets are never on either grid and stay untouched.
+pub fn swing_offset_quarters(
+    position: f64,
+    swing: Option<f64>,
+    subdivision: crate::ast::SwingSubdivision,
+) -> f64 {
+    let Some(percent) = swing else {
+        return 0.0;
+    };
+    let (step, scale) = match subdivision {
+        crate::ast::SwingSubdivision::Eighth => (0.5, 1.0),
+        crate::ast::SwingSubdivision::Sixteenth => (0.25, 0.5),
+    };
+    let grid = position / step;
+    if (grid - grid.round()).abs() > 1e-9 || grid.round() as i64 % 2 == 0 {
+        return 0.0;
+    }
+    (percent / 100.0 - 0.5) * scale
+}
+
 #[derive(Debug, Clone)]
 struct MeterSegment {
     bar: u32,
@@ -514,9 +536,12 @@ impl ProjectClock {
     /// True when a tempo change falls strictly inside the span, so a caller
     /// cannot treat quarter position as linear in elapsed samples.
     pub fn has_tempo_change_between(&self, start: f64, end: f64) -> bool {
+        let next = self
+            .tempos
+            .partition_point(|segment| segment.quarter <= start);
         self.tempos
-            .iter()
-            .any(|segment| segment.quarter > start && segment.quarter < end)
+            .get(next)
+            .is_some_and(|segment| segment.quarter < end)
     }
 
     /// Actual clip boundaries in project seconds, including fine placement.

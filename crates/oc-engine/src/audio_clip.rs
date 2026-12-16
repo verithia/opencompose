@@ -614,6 +614,7 @@ pub fn content_seconds(
         })?;
     let frames = native_frames(clip, &entry)?;
     let rate = entry.sample_rate();
+    crate::stretch::validate_source_anchors(clip, rate, entry.frames())?;
     let plan = crate::stretch::resolve(project, clip, rate, frames)?;
     let output = if plan.is_bypass() {
         frames
@@ -650,6 +651,7 @@ pub fn validate(project: &Project, root: Option<&Path>) -> Result<(), String> {
             configured
         });
         let configured = configured.as_ref().unwrap_or(clip);
+        crate::stretch::validate_source_anchors(configured, entry.sample_rate(), entry.frames())?;
         crate::stretch::resolve(
             project,
             configured,
@@ -731,7 +733,8 @@ pub(crate) fn project_rate_pcm(
 ) -> Result<(crate::media_cache::MediaKey, crate::clip_pcm::ClipPcm), ClipPreparationError> {
     let path = media_path(clip, root)?;
     cache
-        .playback_with_key(&path, sample_rate, quality, clip.source_slice, cancellation)
+        .clip_playback_source(&path, sample_rate, clip, cancellation)
+        .and_then(|source| cache.convert_source(source, quality, cancellation))
         .map_err(|error| {
             error.context(format!(
                 "audio clip '{}': cannot decode {}",
@@ -788,7 +791,7 @@ pub(crate) fn clip_playback_pcm_with_cancel(
     let quality = crate::resample::render_quality(project);
     let (media, samples) = project_rate_pcm(cache, clip, sample_rate, quality, root, cancellation)?;
     let plan = crate::stretch::resolve(project, clip, sample_rate, samples.frames())?;
-    let clock = SourceClock::from_plan(&plan, sample_rate);
+    let clock = SourceClock::from_plan(&plan, sample_rate, clip, samples.frames());
     let key = crate::derived_cache::StretchKey::for_clip(&media, sample_rate, &plan, quality, clip);
     if plan.is_bypass() {
         return Ok((key, samples, clock));
@@ -904,7 +907,7 @@ pub(crate) fn validate_mix(clip: &AudioClip) -> Result<(), String> {
     Ok(())
 }
 
-fn mix_into_track_at(
+pub(crate) fn mix_into_track_at(
     cache: &crate::media_cache::MediaCache,
     derived: &crate::derived_cache::DerivedCache,
     destination: (u64, &mut [f32]),
@@ -1193,6 +1196,9 @@ pub(crate) fn clip_gain(
 /// [`original_file_seconds`].
 #[derive(Clone, Debug)]
 pub(crate) struct SourceClock {
+    // File position of cropped frame zero and direction of subsequent frames.
+    origin: f64,
+    reversed: bool,
     /// Output frames per stretcher-input frame.
     ratio: f64,
     /// Original-file frames per stretcher-input frame after the pitch step.
@@ -1205,6 +1211,8 @@ pub(crate) struct SourceClock {
 impl SourceClock {
     pub(crate) fn bypass(sample_rate: u32) -> Self {
         Self {
+            origin: 0.0,
+            reversed: false,
             ratio: 1.0,
             pitch_factor: 1.0,
             warp: Vec::new(),
@@ -1212,13 +1220,30 @@ impl SourceClock {
         }
     }
 
-    pub(crate) fn from_plan(plan: &crate::stretch::StretchPlan, sample_rate: u32) -> Self {
+    pub(crate) fn from_plan(
+        plan: &crate::stretch::StretchPlan,
+        sample_rate: u32,
+        clip: &AudioClip,
+        source_frames: usize,
+    ) -> Self {
         let pitch_factor = if plan.is_linked() {
             1.0
         } else {
             plan.pitch_ratio
         };
+        let reversed = clip.source_slice.is_some_and(|s| s.reverse);
+        let start = clip
+            .source_slice
+            .and_then(|s| s.range)
+            .map_or(0.0, |r| r.start.to_f64());
+        let origin = if reversed {
+            start + source_frames.saturating_sub(1) as f64 / f64::from(sample_rate.max(1))
+        } else {
+            start
+        };
         Self {
+            origin,
+            reversed,
             ratio: plan.ratio,
             pitch_factor,
             warp: plan.warp.clone(),
@@ -1237,6 +1262,8 @@ impl SourceClock {
             f64::from(sample_rate) / f64::from(key.pitch_rate)
         };
         Self {
+            origin: 0.0,
+            reversed: false,
             ratio: f64::from_bits(key.ratio_bits),
             pitch_factor,
             warp: key.warp.clone(),
@@ -1274,8 +1301,13 @@ impl SourceClock {
         if self.sample_rate == 0 {
             return 0.0;
         }
-        self.stretcher_input_frame(processed_frame) * self.pitch_factor
-            / f64::from(self.sample_rate)
+        let elapsed = self.stretcher_input_frame(processed_frame) * self.pitch_factor
+            / f64::from(self.sample_rate);
+        if self.reversed {
+            self.origin - elapsed
+        } else {
+            self.origin + elapsed
+        }
     }
 }
 
@@ -1293,6 +1325,8 @@ impl WindowTiming {
     pub(crate) fn source_time_matches_baked_file(&self) -> bool {
         self.placement.offset == 0
             && !self.placement.reverse
+            && self.clock.origin == 0.0
+            && !self.clock.reversed
             && self.clock.ratio == 1.0
             && self.clock.pitch_factor == 1.0
             && self.clock.warp.is_empty()
@@ -1362,23 +1396,17 @@ impl ClipGainEnvelope {
         let Some(first) = self.points.first() else {
             return 1.0;
         };
-        let value = if source_seconds <= first.0 {
+        let value = if !source_seconds.is_finite() || source_seconds <= first.0 {
             first.1
         } else {
             let last = self.points.last().unwrap_or(first);
-            self.points
-                .windows(2)
-                .find(|pair| source_seconds <= pair[1].0)
-                .map_or(last.1, |pair| {
-                    let (left, right) = (pair[0], pair[1]);
-                    let span = right.0 - left.0;
-                    let blend = if span > 0.0 {
-                        (source_seconds - left.0) / span
-                    } else {
-                        1.0
-                    };
-                    left.1 + (right.1 - left.1) * blend
-                })
+            let index = self.points.partition_point(|p| p.0 < source_seconds);
+            if let Some(&(right, end)) = self.points.get(index) {
+                let (left, start) = self.points[index - 1];
+                start + (end - start) * ((source_seconds - left) / (right - left))
+            } else {
+                last.1
+            }
         };
         match self.interpolation {
             oc_dsl::ast::ClipGainInterpolation::Decibels => 10.0_f32.powf(value as f32 / 20.0),
@@ -1595,7 +1623,7 @@ pub(crate) fn validate_earlier_media(
     validate_mix(clip)?;
     let path = media_path(clip, root)?;
     let frames = crate::media_cache::shared()
-        .earlier_frames(&path, rate, clip.source_slice, cancellation)
+        .earlier_clip_frames(&path, rate, clip, cancellation)
         .map_err(|error| {
             error.context(format!(
                 "audio clip '{}': cannot decode {}",
@@ -2381,14 +2409,14 @@ mod tests {
             hound::WavSpec {
                 channels: 2,
                 sample_rate: rate,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
             },
         )
         .unwrap();
         for _ in 0..frames {
-            writer.write_sample(0.5_f32).unwrap();
-            writer.write_sample(0.5_f32).unwrap();
+            writer.write_sample(16_384_i16).unwrap();
+            writer.write_sample(16_384_i16).unwrap();
         }
         writer.finalize().unwrap();
     }
@@ -2411,6 +2439,120 @@ mod tests {
     fn sample_at_seconds(buffer: &[f32], seconds: f64) -> f32 {
         let frame = (seconds * f64::from(RATE)).round() as usize;
         buffer[frame * 2]
+    }
+
+    #[test]
+    fn authored_warp_checks_original_extent_even_when_anchors_are_outside_the_crop() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join("clip.wav");
+        write_constant_clip_wav(&path, 3.0, RATE);
+        let load = |reverse: bool, anchor: &str| {
+            oc_dsl::authored::parse(&format!(
+                r#"@project
+  tempo: 120
+@clip a | sample: "clip.wav", source_range: [1s - 2s], reverse: {reverse}, keep_pitch: false
+  warp: {anchor}
+@track row
+  clip: a [0q - 3q]"#
+            ))
+            .unwrap()
+            .lower()
+            .unwrap()
+        };
+        let refused = |error: &str| {
+            assert!(
+                error.contains("warp marker exceeds the source length"),
+                "{error}"
+            )
+        };
+        for reverse in [false, true] {
+            let valid = load(reverse, "2.5s -> 3.75s");
+            let duration =
+                content_seconds(&valid, valid.audio_clip(0).unwrap(), Some(root)).unwrap();
+            assert!((duration - 1.5).abs() < 1.0 / f64::from(RATE));
+
+            let invalid = load(reverse, "4s -> 6s");
+            let clip = invalid.audio_clip(0).unwrap();
+            refused(&validate(&invalid, Some(root)).unwrap_err());
+            refused(&content_seconds(&invalid, clip, Some(root)).unwrap_err());
+            let mut mixed = vec![0.0; 2_048];
+            refused(&mix_into_track(&mut mixed, &invalid, clip, RATE, Some(root)).unwrap_err());
+            assert!(mixed.iter().all(|sample| *sample == 0.0));
+            refused(
+                &crate::clip_lane::ClipLanes::load(&invalid, RATE, Some(root))
+                    .err()
+                    .unwrap(),
+            );
+            #[cfg(feature = "plugin-host")]
+            refused(
+                &validate_earlier_media(&invalid, clip, RATE, Some(root), Default::default())
+                    .unwrap_err(),
+            );
+
+            // An uncached ranged WAV sees the original extent without materializing PCM.
+            let cache = crate::media_cache::MediaCache::new(None, 32 * 1024 * 1024, 0);
+            let error = cache
+                .direct_source(&path, RATE, clip, Default::default())
+                .err()
+                .unwrap();
+            refused(&String::from(error));
+        }
+    }
+
+    #[test]
+    fn authored_envelope_stays_on_the_same_source_when_warped_reversed_and_synced() {
+        let directory = tempfile::tempdir().unwrap();
+        write_constant_clip_wav(&directory.path().join("clip.wav"), 4.0, RATE);
+        for reverse in [false, true] {
+            let text = format!(
+                r#"@project
+  tempo: 120
+@clip a | sample: "clip.wav", source_range: [1s - 3s], reverse: {reverse}, tempo_follow: true, source_tempo: 180, speed: 1.5, keep_pitch: false
+  warp: 2s -> 3s
+  gain_envelope:
+    @0s 0dB
+    @1.9s 0dB
+    @2s -60dB
+    @2.1s 0dB
+@track row
+  clip: a [0 - 5]"#
+            );
+            let project = oc_dsl::authored::parse(&text).unwrap().lower().unwrap();
+            let clip = project.audio_clip(0).unwrap();
+            // F(1)=1.5, F(2)=3, F(3)=4. Reverse the selected interval only.
+            let dip = if reverse { 1.0 } else { 1.5 };
+            let live = render_clip_lane(&project, directory.path());
+            let mut offline = vec![0.; live.len()];
+            mix_into_track(&mut offline, &project, clip, RATE, Some(directory.path())).unwrap();
+            assert_eq!(live, offline);
+            assert!(sample_at_seconds(&live, dip).abs() < 0.002);
+            assert!(sample_at_seconds(&live, 2.5 - dip).abs() > 0.4);
+            assert!(sample_at_seconds(&live, 2.45).abs() > 0.4);
+            assert_eq!(sample_at_seconds(&live, 2.51), 0.);
+        }
+    }
+
+    #[test]
+    fn authored_tempo_follow_uses_source_tempo_even_on_a_short_repeated_tail() {
+        let doc = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@clip loop | sample: "hit.wav", tempo_follow: true, source_tempo: 90, speed: 1.5
+  warp: 0s -> 0s
+  warp: 2s -> 1.5s
+@track row
+  clip: loop [0 - 2], offset: 100ms, loop: 2.5q"#,
+        )
+        .unwrap();
+        let project = doc.lower().unwrap();
+        assert_eq!(project.audio_clips().len(), 2);
+        for clip in project.audio_clips() {
+            assert_eq!(clip.stretch, 0.5);
+            assert_eq!(clip.warp_markers.len(), 1);
+            assert_eq!(clip.warp_markers[0].target_seconds, 0.75);
+            assert!((clip.offset_seconds - 0.1).abs() < 1e-8);
+        }
     }
 
     #[test]

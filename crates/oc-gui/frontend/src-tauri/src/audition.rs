@@ -46,6 +46,7 @@ pub struct AuditionSnapshot {
 
 #[derive(Default)]
 struct Status {
+    cancel: Option<oc_engine::render_cancel::CancelToken>,
     preset: Option<String>,
     status: String,
     ready_ms: Option<f64>,
@@ -83,11 +84,31 @@ impl AuditionController {
 
     /// Mark a new request current and return its generation.
     pub fn begin(&self, preset: &str) -> u64 {
+        self.begin_with_token(preset, None)
+    }
+
+    pub(crate) fn begin_cancellable(
+        &self,
+        preset: &str,
+    ) -> (u64, oc_engine::render_cancel::CancelToken) {
+        let token = oc_engine::render_cancel::CancelToken::new();
+        (self.begin_with_token(preset, Some(token.clone())), token)
+    }
+
+    fn begin_with_token(
+        &self,
+        preset: &str,
+        cancel: Option<oc_engine::render_cancel::CancelToken>,
+    ) -> u64 {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         self.requested_ns
             .store(crate::first_block::now_ns(), Ordering::SeqCst);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(previous) = status.cancel.take() {
+            previous.cancel();
+        }
         *status = Status {
+            cancel,
             preset: Some(preset.to_owned()),
             status: LOADING.into(),
             ready_ms: None,
@@ -110,10 +131,17 @@ impl AuditionController {
     pub fn cancel_all(&self) {
         let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(token) = status.cancel.take() {
+            token.cancel();
+        }
         *status = Status {
             status: IDLE.into(),
             ..Status::default()
         };
+    }
+
+    pub(crate) fn advance_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Current audition epoch.
@@ -153,7 +181,16 @@ impl AuditionController {
 
     /// Invalidate prepared projects and prevent a prior project audition committing.
     pub fn invalidate(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.advance_epoch();
+        if let Some(token) = self
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel
+            .take()
+        {
+            token.cancel();
+        }
         *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -163,6 +200,7 @@ impl AuditionController {
             return;
         }
         if status.status == LOADING {
+            status.cancel = None;
             status.status = READY.into();
             status.ready_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -173,6 +211,7 @@ impl AuditionController {
         if !self.is_current(generation) {
             return;
         }
+        status.cancel = None;
         status.status = ERROR.into();
         status.error = Some(error);
         status.ready_ms = Some(0.0);

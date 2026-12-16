@@ -113,11 +113,11 @@ pub fn render(
     diagnostics::require_valid(&authored::validation::validate_with(&document, &caps))?;
     let (score, stem_groups) = match purpose {
         RenderPurpose::Score(purpose) => (
-            crate::samples::render(&document.project, purpose, &caps)?,
+            document.project.lower_with_capabilities(purpose, &caps)?,
             None,
         ),
         RenderPurpose::Stems => {
-            let (score, groups) = crate::samples::render_stems(&document.project, &caps)?;
+            let (score, groups) = oc_engine::render::StemGroups::lower(&document.project, &caps)?;
             (score, Some(groups))
         }
     };
@@ -310,7 +310,7 @@ pub fn validate_playback(document: &Project, input: &Path) -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     preflight(
         document,
-        &crate::samples::render(document, ScorePurpose::Playback, &caps)?,
+        &document.lower_with_capabilities(ScorePurpose::Playback, &caps)?,
         input,
     )
 }

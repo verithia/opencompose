@@ -701,6 +701,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::preview_track,
             commands::resume_track_preview,
             commands::preview_block,
+            commands::preview_authored,
             commands::render_offline,
             commands::audio_file_preview,
             commands::preview_audio_clip_source,

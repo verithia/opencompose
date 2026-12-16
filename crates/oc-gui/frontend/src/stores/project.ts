@@ -187,6 +187,7 @@ const {
   toggleTrackPreview,
   previewTrack,
   previewBlock,
+  previewAuthored: startAuthoredPreview,
   endPlaybackForProjectReplacement,
   resetExternalPlayback,
   resetPosition,
@@ -1211,6 +1212,12 @@ function documentBase(expected: number): api.ClipBase | undefined {
   if (documentStart === undefined || contentEpoch === undefined) return undefined;
   return { document_start: documentStart, revision: expected,
     content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
+}
+
+function previewAuthored(selection: api.AuthoredPreviewSelection, origin: number, label: string) {
+  const base = documentBase(documentRevision());
+  if (!base || !authored() || documentLoadPending !== null || documentDecisionActive()) return;
+  return startAuthoredPreview(selection, base, origin, label);
 }
 
 function replacementBase(expected: number): api.ClipBase | undefined {
@@ -2603,6 +2610,7 @@ export const store = {
   auditionArrangementBeats,
   auditionAction,
   previewBlock,
+  previewAuthored,
   play,
   pause,
   stop,

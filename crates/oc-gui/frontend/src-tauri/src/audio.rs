@@ -155,6 +155,7 @@ pub struct AudioState {
     pub(crate) transport_pause_intent: Arc<AtomicBool>,
     audition_end_frame: Option<u64>,
     audition_start_frame: u64,
+    authored_audition: bool,
     audition_sample_rate: u32,
     #[cfg(test)]
     audition_render_simulated: Option<SimulatedOutput>,
@@ -510,6 +511,7 @@ impl AudioState {
             transport_pause_intent: Arc::new(AtomicBool::new(false)),
             audition_end_frame: None,
             audition_start_frame: 0,
+            authored_audition: false,
             audition_sample_rate: 0,
             #[cfg(test)]
             audition_render_simulated: None,
@@ -2134,8 +2136,51 @@ impl AudioState {
         Ok(())
     }
 
+    pub(crate) fn replace_authored_audition(&mut self, start_paused: bool) -> Result<(), String> {
+        self.replace_private_audition(start_paused)?;
+        self.authored_audition = true;
+        Ok(())
+    }
+
+    pub(crate) fn install_authored_audition(
+        &mut self,
+        stream: PreparedAuditionStream,
+    ) -> Result<(), String> {
+        self.install_audition_render(stream)?;
+        self.authored_audition = true;
+        Ok(())
+    }
+
+    pub(crate) fn has_authored_audition(&self) -> bool {
+        self.authored_audition
+    }
+
+    pub(crate) fn authored_preview_output(&self) -> (StreamSpec, Option<String>) {
+        let spec = self.audio_io.spec();
+        let default = spec
+            .key
+            .is_none()
+            .then(|| self.audio_io.status().default_output)
+            .flatten();
+        (spec, default)
+    }
+
+    pub(crate) fn clear_authored_audition(&mut self) {
+        self.stop_audition();
+        self.audition_pause_intent.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn retire_authored_audition(&mut self) -> bool {
+        if !self.authored_audition {
+            return false;
+        }
+        self.clear_authored_audition();
+        true
+    }
+
     /// Silence a preset audition; the transport cursor and state stay untouched.
     pub fn stop_audition(&mut self) {
+        self.authored_audition = false;
         self.audition_output_error = None;
         self.audition_paused = false;
         self.audition_end_frame = None;

@@ -3,7 +3,7 @@
 
 use super::{MediaCache, MediaKey, media_key, source_window};
 use crate::clip_pcm::{ClipCancellation, ClipPcm, ClipPreparationError, RangedWav};
-use oc_dsl::ast::AudioSourceSlice;
+use oc_dsl::ast::AudioClip;
 use std::{path::Path, sync::Arc};
 
 pub(crate) enum DirectSource {
@@ -36,7 +36,7 @@ impl MediaCache {
         &self,
         path: &Path,
         rate: u32,
-        slice: Option<AudioSourceSlice>,
+        clip: &AudioClip,
         cancellation: ClipCancellation<'_>,
     ) -> Result<DirectSource, ClipPreparationError> {
         cancellation.check()?;
@@ -56,7 +56,9 @@ impl MediaCache {
             return Ok(DirectSource::WholeSource);
         };
         let native_rate = wav.rate();
-        let (window, project_frames) = source_window(native_rate, wav.frames(), slice, rate)?;
+        crate::stretch::validate_source_anchors(clip, native_rate, wav.frames())?;
+        let (window, project_frames) =
+            source_window(native_rate, wav.frames(), clip.source_slice, rate)?;
         let native = ClipPcm::RangedWav(Arc::new(wav));
         let native = if let Some(window) = window {
             ClipPcm::Selected(Arc::new(native), window)

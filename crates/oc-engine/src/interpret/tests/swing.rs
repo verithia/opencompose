@@ -204,3 +204,47 @@ fn a_sixteenth_subdivision_swings_every_second_sixteenth() {
     // at 12000 is an even 16th and stays.
     assert_eq!(onsets(&project), [0, 6600, 12000, 18600]);
 }
+
+#[test]
+fn authored_swing_is_interpreted_once_and_releases_at_the_pass_end() {
+    let project = oc_dsl::authored::parse(
+        r#"@project
+  tempo: 120
+  swing: 66%
+@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - x | preset: p
+    @0.5q C4 0.5q
+@track row
+  clip: a [0q - 1q], x2
+"#,
+    )
+    .unwrap()
+    .lower()
+    .unwrap();
+    let events = try_interpret(
+        &project,
+        &InterpretSettings {
+            sample_rate: 48_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let timings: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event.event {
+            MidiMessage::NoteOn { .. } => Some((true, event.time_samples)),
+            MidiMessage::NoteOff { .. } => Some((false, event.time_samples)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        timings,
+        [
+            (true, 15_840),
+            (false, 24_000),
+            (true, 39_840),
+            (false, 48_000)
+        ]
+    );
+}

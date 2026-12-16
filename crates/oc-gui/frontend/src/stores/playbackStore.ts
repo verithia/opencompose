@@ -1200,6 +1200,14 @@ export function createPlaybackStore(
     return startPrivatePreview("clip", target, label, () => api.previewBlock(trackIndex, start, end, true, audioClipName));
   }
 
+  function previewAuthored(
+    selection: api.AuthoredPreviewSelection, base: api.ClipBase, origin: number, label: string,
+  ) {
+    const target = JSON.stringify(["authored", selection.kind, selection.id, base]);
+    setAuditionOriginBeats(origin);
+    return startPrivatePreview("clip", target, label, () => api.previewAuthored(selection, base, true));
+  }
+
   async function startPrivatePreview(
     kind: "preset" | "pattern" | "clip",
     target: string,
@@ -1386,6 +1394,7 @@ export function createPlaybackStore(
     toggleTrackPreview,
     previewTrack,
     previewBlock,
+    previewAuthored,
     endPlaybackForProjectReplacement,
     resetExternalPlayback,
     resetPosition,

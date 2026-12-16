@@ -443,11 +443,26 @@ pub(super) fn fingerprint_with_clips(
         );
     }
     let quality = crate::resample::render_quality(project);
+    let mut hashed_vocal_clock = false;
     for clip in clips {
         hash_audio_clip(&mut hash, clip, root);
         // A different rung is different audio for this clip.
         hash_u64(&mut hash, u64::from(quality.step()));
-        if let Some(tune) = crate::vocal_tune::tune_for_clip(project, clip) {
+        let tune = crate::vocal_tune::tune_for_clip(project, clip);
+        let harmony = crate::vocal_harmony::harmony_for_clip(project, clip);
+        if !hashed_vocal_clock && (tune.is_some() || harmony.is_some()) {
+            // A clock or key edit can change a note's resolved scale without
+            // changing the source window or its authored tune and voice.
+            let properties = &project.properties;
+            hash_source_value(&mut hash, &properties.key);
+            hash_source_value(&mut hash, &properties.key_map);
+            hash_source_value(&mut hash, &properties.tempo);
+            hash_source_value(&mut hash, &properties.tempo_map);
+            hash_source_value(&mut hash, &properties.time_signature);
+            hash_source_value(&mut hash, &properties.time_sig_map);
+            hashed_vocal_clock = true;
+        }
+        if let Some(tune) = tune {
             hash_bytes(
                 &mut hash,
                 crate::vocal_tune::decision_stamp(tune).as_bytes(),
@@ -459,7 +474,7 @@ pub(super) fn fingerprint_with_clips(
             }
         }
         // A harmony voice is part of this clip's audio, not a separate lane.
-        if let Some(harmony) = crate::vocal_harmony::harmony_for_clip(project, clip) {
+        if let Some(harmony) = harmony {
             hash_bytes(
                 &mut hash,
                 crate::vocal_harmony::voice_stamp(harmony).as_bytes(),
@@ -786,6 +801,25 @@ mod tests {
             track_clip_fingerprint(&second, &second.tracks[0], 48_000, None),
             "a different reference take did not invalidate the take"
         );
+    }
+
+    #[test]
+    fn inherited_harmony_key_edits_invalidate_the_clip_fingerprint() {
+        let original = project("@vocal_harmony voice | clip: lead\n  interval: 2\n");
+        let minor = oc_dsl::ast::KeySignature {
+            root: oc_dsl::ast::NoteName::C,
+            accidental: oc_dsl::ast::Accidental::Natural,
+            mode: oc_dsl::ast::KeyMode::Minor,
+        };
+        let mut changed = original.clone();
+        changed.properties.key = Some(minor);
+        assert_ne!(fingerprint(&original, None), fingerprint(&changed, None));
+        let mut mapped = original.clone();
+        mapped.properties.key_map.push(oc_dsl::ast::KeyPoint {
+            position: oc_dsl::position::Position::from_quarters(oc_dsl::units::Rational::zero()),
+            key: minor,
+        });
+        assert_ne!(fingerprint(&original, None), fingerprint(&mapped, None));
     }
 
     #[test]

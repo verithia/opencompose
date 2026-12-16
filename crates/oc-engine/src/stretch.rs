@@ -462,6 +462,75 @@ fn pitch_step(sample_rate: u32, semitones: f64) -> (u32, f64) {
     (rate, f64::from(sample_rate) / f64::from(rate))
 }
 
+/// Check warp anchors against the original file before projecting a crop.
+pub(crate) fn validate_source_anchors(
+    clip: &AudioClip,
+    native_rate: u32,
+    native_frames: usize,
+) -> Result<(), String> {
+    let exceeds_source = |marker: &oc_dsl::ast::AudioWarpMarker| {
+        marker.source_seconds > (native_frames as f64 + 0.5) / f64::from(native_rate)
+    };
+    if !clip.bypass_processing && clip.warp_markers.iter().any(exceeds_source) {
+        return Err(format!(
+            "audio clip '{}': warp marker exceeds the source length",
+            clip.name
+        ));
+    }
+    Ok(())
+}
+
+/// Read the authored forward grid at each crop boundary before mirroring.
+/// Retain anchors outside the crop for interpolation. The final segment has
+/// the ordinary speed/tempo slope when there is no anchor to its right.
+fn cropped_grid(
+    clip: &AudioClip,
+    duration: f64,
+) -> std::borrow::Cow<'_, [oc_dsl::ast::AudioWarpMarker]> {
+    use oc_dsl::ast::AudioWarpMarker;
+    let points = &clip.warp_markers;
+    let Some(slice) = clip.source_slice else {
+        return points.as_slice().into();
+    };
+    let (a, b) = slice
+        .range
+        .map_or((0.0, duration), |r| (r.start.to_f64(), r.end.to_f64()));
+    let at = |t: f64| {
+        let i = points.partition_point(|p| p.source_seconds < t);
+        let (x, y) = i.checked_sub(1).map_or((0., 0.), |j| {
+            (points[j].source_seconds, points[j].target_seconds)
+        });
+        let slope = points.get(i).map_or(clip.stretch, |p| {
+            (p.target_seconds - y) / (p.source_seconds - x)
+        });
+        y + (t - x) * slope
+    };
+    let (start, end) = (at(a), at(b));
+    let mut grid = Vec::with_capacity(points.len() + 1);
+    for p in points
+        .iter()
+        .filter(|p| a < p.source_seconds && p.source_seconds < b)
+    {
+        let (source_seconds, target_seconds) = if slice.reverse {
+            (b - p.source_seconds, end - p.target_seconds)
+        } else {
+            (p.source_seconds - a, p.target_seconds - start)
+        };
+        grid.push(AudioWarpMarker {
+            source_seconds,
+            target_seconds,
+        });
+    }
+    if slice.reverse {
+        grid.reverse();
+    }
+    grid.push(AudioWarpMarker {
+        source_seconds: duration,
+        target_seconds: end - start,
+    });
+    grid.into()
+}
+
 fn warp_boundaries(
     clip: &AudioClip,
     plan: &StretchPlan,
@@ -478,9 +547,13 @@ fn warp_boundaries(
     } else {
         plan.pitch_ratio
     };
-    let mut boundaries = Vec::with_capacity(clip.warp_markers.len() + 1);
+    if clip.source_slice.is_some_and(|slice| slice.range.is_none()) {
+        validate_source_anchors(clip, sample_rate, media_frames)?;
+    }
+    let grid = cropped_grid(clip, media_frames as f64 / rate);
+    let mut boundaries = Vec::with_capacity(grid.len() + 1);
     let (mut from, mut out_from) = (0, 0);
-    for marker in &clip.warp_markers {
+    for marker in grid.iter() {
         if marker.source_seconds > media_frames as f64 / rate + 0.5 / rate {
             return Err(error("warp marker exceeds the source length"));
         }

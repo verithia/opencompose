@@ -70,24 +70,14 @@ impl Base {
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
     ) -> Result<ProjectSnapshot, Issue> {
         self.check(inner)?;
-        let previous = inner.authored.as_ref().ok_or_else(target)?;
         if let Some(next) = next {
-            if let Some(gap) = &next.document.playback_gap
-                && !previous
-                    .playback_gap
-                    .as_ref()
-                    .is_some_and(|old| same_gap(old, gap))
-            {
-                return Err(Issue::refusal("clip.playback", gap.message.clone()));
-            }
-            inner
-                .commit_clip(
-                    next,
-                    UndoEdit::new(label, UndoScope::Project),
-                    self.revision,
-                    None,
-                )
-                .map_err(publication)?;
+            inner.commit_playable_clip(
+                next,
+                UndoEdit::new(label, UndoScope::Project),
+                self.revision,
+                None,
+                same_gap,
+            )?;
         }
         Ok(snapshot(inner))
     }

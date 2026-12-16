@@ -317,10 +317,11 @@ fn placement_edits_preserve_pass_and_repetition_spelling() {
 
 #[test]
 fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
-    const TUNED: &str = r#"@clip vox | sample: "a.wav"
+    const GAPPED: &str = r#"@clip vox | sample: "a.wav"
   tune: | scale: G major, snap: scale, retune: 12ms
 @track vox
-  clip: vox [0 - 4]"#;
+  clip: vox [0 - 4]
+  clip: vox [4 - 8]"#;
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let mut inner = state.lock_inner();
@@ -334,7 +335,7 @@ fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
         }))
         .unwrap()
     };
-    for (index, source) in [SONG, TUNED].into_iter().enumerate() {
+    for (index, source) in [SONG, GAPPED].into_iter().enumerate() {
         commands::install_clip_project(
             &mut inner,
             dir.path().join(format!("test{index}.ocp")),
@@ -343,7 +344,7 @@ fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
         )
         .unwrap();
         let base = stamp(&inner);
-        let input = Candidate::parse(TUNED.into()).unwrap();
+        let input = Candidate::parse(GAPPED.into()).unwrap();
         let rename = LabelEdit::ClipName {
             id: input.document.project.clips[0].id,
             name: "lead".into(),
@@ -388,7 +389,7 @@ fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
                 .code,
             "clip.playback"
         );
-        assert_eq!(inner.dsl_source, TUNED);
+        assert_eq!(inner.dsl_source, GAPPED);
         rename.publish(base, &mut inner, candidate()).unwrap();
         let gap = inner
             .authored
@@ -401,6 +402,6 @@ fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
         assert_eq!(gap.form, old.form);
         assert!(inner.dsl_source.contains("clip: lead [0 - 4]"));
         inner.undo_step().unwrap();
-        assert_eq!(inner.dsl_source, TUNED);
+        assert_eq!(inner.dsl_source, GAPPED);
     }
 }

@@ -76,7 +76,7 @@ impl Reader<'_> {
             shared: self.shared,
             cancel: self.cancel,
         };
-        let clock = SourceClock::from_plan(&plan, self.rate);
+        let clock = SourceClock::from_plan(&plan, self.rate, clip, source.frames);
         PlacementMix::new(self.project, clip, self.rate, media, clock)?.mix_into(start, buffer)?;
         self.cancel.check()?;
         Ok(true)
@@ -137,7 +137,7 @@ impl Reader<'_> {
             derived: self.derived,
             cancel: self.cancel,
         };
-        let clock = SourceClock::from_plan(&plan, self.rate);
+        let clock = SourceClock::from_plan(&plan, self.rate, clip, samples.frames());
         PlacementMix::new(self.project, clip, self.rate, media, clock)?.mix_into(start, buffer)?;
         self.cancel.check()?;
         Ok(true)

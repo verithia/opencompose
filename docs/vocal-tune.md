@@ -17,11 +17,11 @@ Write pitch decisions under `tune:` on a sample clip. Anchor each decision to th
   clip: lead [5:1 - 9:1], offset: 500ms
 ```
 
-This example stores editable decisions. Its repeated placement and harmony are outside the CLI's tuning playback support. Use `ocp check` for the document and `ocp validate` for playback readiness.
+This example stores editable decisions. The repeated placement prevents direct tuning playback. A single untrimmed take supports one harmony voice. Use `ocp check` for the document and `ocp validate` for playback readiness.
 
 ## Preview and print a tuned take
 
-In a copy, remove the harmony and the second placement above. Keep one untrimmed take. Omit loops, offsets, reverse, stretch, pitch and formant shifts, and warp markers. Place a reference just once as well. Analysis includes muted takes, so avoid loops and repeated sample clips throughout the project.
+In a copy, remove the second placement above. Keep one untrimmed take. Omit loops, offsets, reverse, stretch, pitch and formant shifts, and warp markers. Place a reference just once as well. Analysis includes muted takes, so avoid loops and repeated sample clips throughout the project.
 
 ```sh
 ocp vocal analyze take.ocp lead --json

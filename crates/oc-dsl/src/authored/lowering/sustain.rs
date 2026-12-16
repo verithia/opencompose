@@ -29,6 +29,34 @@ impl Instance<'_> {
     }
 }
 
+pub(super) fn check_automation(track: &score::Track, instance: &Instance) -> Result<()> {
+    use crate::automation::{decode_plugin_automation_param, is_pitch_bend_lane};
+
+    if track.phrases[0].controllers.is_empty() {
+        return Ok(());
+    }
+    for lane in track.automation().filter(|lane| !lane.muted) {
+        // Independent graph controls and the pitch wheel cannot emit pedal
+        // edges. A continuous native synth write does not replace its receiver.
+        if lane.effect_lane().is_some() || is_pitch_bend_lane(&lane.param) {
+            continue;
+        }
+        if decode_plugin_automation_param(&lane.param)
+            .as_deref()
+            .and_then(|name| {
+                super::patch::PatchControl::new(name)
+                    .ok()
+                    .map(|control| !control.discrete())
+            })
+            == Some(true)
+        {
+            continue;
+        }
+        return Err(gap(instance.label(), PlaybackGap::SustainAutomation));
+    }
+    Ok(())
+}
+
 pub(super) fn project(
     instance: &Instance,
     passes: &[&Occurrence],

@@ -118,7 +118,7 @@ impl<'a> Reader<'a> {
         let path = audio_clip::media_path(clip, self.root)?;
         let source = self
             .media
-            .direct_source(&path, self.rate, clip.source_slice, self.cancel)
+            .direct_source(&path, self.rate, clip, self.cancel)
             .map_err(|error| {
                 error.context(format!(
                     "audio clip '{}': cannot decode {}",
@@ -190,7 +190,7 @@ impl<'a> Reader<'a> {
         let generation = self.derived.tape_generation();
         let source = self
             .media
-            .playback_source(&path, self.rate, clip.source_slice, self.cancel)
+            .clip_playback_source(&path, self.rate, clip, self.cancel)
             .map_err(|error| {
                 error.context(format!(
                     "audio clip '{}': cannot decode {}",
@@ -283,7 +283,7 @@ impl<'a> Reader<'a> {
             shared: self.shared,
             cancel: self.cancel,
         };
-        let clock = SourceClock::from_plan(plan, self.rate);
+        let clock = SourceClock::from_plan(plan, self.rate, clip, source.project_frames);
         PlacementMix::new(self.project, clip, self.rate, tape, clock)?.mix_into(start, buffer)?;
         self.cancel.check()?;
         Ok(true)

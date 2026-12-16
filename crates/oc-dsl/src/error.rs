@@ -420,6 +420,9 @@ pub enum PlaybackGap {
     ClipSource,
     ClipExpression,
     ControllerEvent,
+    SustainAutomation,
+    SwingWindow,
+    SwingPerformance,
     SidechainSend,
     SendPreFxTap,
     SendRouteLayout,
@@ -443,6 +446,13 @@ impl std::fmt::Display for PlaybackGap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::ControllerEvent => "ordered instrument controller event",
+            Self::SustainAutomation => {
+                "sustain combined with discrete or unqualified instrument automation"
+            }
+            Self::SwingWindow => "swing across a slipped clip or its playback boundary",
+            Self::SwingPerformance => {
+                "swing that displaces a note with articulation or ordered controllers"
+            }
             Self::ClipExpression => "instrument expression",
             Self::ClipSource => "clip source",
             Self::PlacementProcessing => "placement processing",

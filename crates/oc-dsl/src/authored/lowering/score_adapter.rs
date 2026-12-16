@@ -40,7 +40,7 @@ impl Project {
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
     ) -> Result<score::Project> {
-        self.project_score(purpose, capabilities, None, None)
+        self.project_score(purpose, capabilities, None, None, None)
     }
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
@@ -177,6 +177,7 @@ impl Project {
             capabilities,
             None,
             Some(&mut contributions),
+            None,
         )?;
         Ok(ExportScore {
             score,
@@ -190,20 +191,24 @@ impl Project {
             &validation::Capabilities::default(),
             mpe,
             None,
+            None,
         )
     }
-    fn project_score(
+    pub(super) fn project_score(
         &self,
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
         mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
+        preview: Option<&projection::Scope<'_>>,
     ) -> Result<score::Project> {
-        let mut plan = self.schedule_for(contributions.as_deref_mut())?;
+        let properties = self.properties();
+        let swing = swing::Grid::from_properties(&properties);
+        let mut plan = self.schedule_for(contributions.as_deref_mut(), preview, swing)?;
         let mut output = score::Project {
             name: self.name.clone(),
             ocp_version: self.version.clone(),
-            properties: self.properties(),
+            properties,
             presets: vec![],
             tracks: vec![],
             patterns: vec![],
@@ -214,8 +219,9 @@ impl Project {
             groups: vec![],
         };
         output.properties.mpe = mpe;
-        if !plan.instances.is_empty() && self.clock.swing.is_some_and(|s| s != 50.0) {
-            return Err(gap("swing", PlaybackGap::PlacementProcessing));
+        // Authored instrument phrases already carry swung timing.
+        if swing.is_some() && !plan.instances.is_empty() {
+            output.properties.swing = None;
         }
         if purpose != ScorePurpose::Midi {
             if let Some(s) = self.controls.sources.first() {
@@ -294,7 +300,7 @@ impl Project {
         let nodes = if purpose == ScorePurpose::Midi {
             mixer::Nodes::default()
         } else {
-            let samples = media::samples(&plan, &mut output, contributions.as_deref_mut())?;
+            let samples = media::samples(&mut plan, &mut output, contributions.as_deref_mut())?;
             mixer::project(
                 self,
                 &mut plan,
@@ -314,19 +320,12 @@ impl Project {
                 lookup: &lookup,
                 capabilities,
                 purpose,
+                preview,
             },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
-            if track.automation().next().is_some()
-                && instance
-                    .instrument
-                    .events
-                    .iter()
-                    .any(|e| matches!(e.kind, EventKind::Controller(_)))
-            {
-                return Err(gap(instance.label(), PlaybackGap::ControllerEvent));
-            }
+            sustain::check_automation(track, instance)?;
             ownership::check(track, &output.presets[i], instance, mpe)?;
         }
         crate::validate(&output).map_err(LowerError::Score)?;

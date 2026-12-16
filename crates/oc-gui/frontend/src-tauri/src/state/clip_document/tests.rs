@@ -682,6 +682,107 @@ fn clip_tool(state: &AppState, tool: &str, args: serde_json::Value) -> serde_jso
 }
 
 #[test]
+fn structured_sample_unmute_refuses_a_new_playback_gap_for_gui_and_agent() {
+    use crate::agent_tools::clips::ClipOperation;
+    use serde_json::json;
+
+    let (_dir, state) = opened();
+    let muted = format!(
+        "{SONG}@clip unsupported | sample: \"a.wav\", tempo_follow: true
+@track samples
+  clip: unsupported [0 - 1], mute
+"
+    );
+    let (args, before) = {
+        let mut inner = state.lock_inner();
+        let baseline =
+            Candidate::parse_edit(muted.clone(), &inner.authored.as_ref().unwrap().project)
+                .unwrap();
+        let revision = inner.revision;
+        inner.commit_clip(baseline, edit(), revision, None).unwrap();
+        assert!(inner.require_playback().is_ok());
+        let placement = inner.authored.as_ref().unwrap().project.tracks[1].placements[0].id;
+        (
+            json!({
+                "action": "unmute",
+                "expected_revision": inner.revision,
+                "expected_content_epoch": inner.content_epoch,
+                "placement_id": placement.0,
+            }),
+            (
+                inner.revision,
+                inner.content_epoch,
+                inner.undo.applied_level(),
+                inner.dirty,
+            ),
+        )
+    };
+
+    let request: ClipOperation = serde_json::from_value(args.clone()).unwrap();
+    let (project, source) = request.capture(&state.lock_inner()).unwrap();
+    let replacement = request.stage(project, &source).unwrap();
+    let gap = replacement.document.playback_gap.as_ref().unwrap();
+    assert_eq!(gap.form.as_deref(), Some("ClipSource"));
+    let expected_message = gap.message.clone();
+    let refused =
+        commands::publish_clip_operation(&mut state.lock_inner(), replacement, before.0, before.1);
+    assert!(matches!(refused, Err(message) if message == expected_message));
+
+    let refusal = clip_tool(&state, "clip_operation", args.clone());
+    assert_eq!(refusal["code"], "clip.playback");
+    assert_eq!(refusal["error"], expected_message);
+    {
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, muted);
+        assert_eq!(
+            (
+                inner.revision,
+                inner.content_epoch,
+                inner.undo.applied_level(),
+                inner.dirty
+            ),
+            before
+        );
+        assert!(inner.require_playback().is_ok());
+        assert!(inner.authored.as_ref().unwrap().project.tracks[1].placements[0].muted);
+    }
+
+    // Raw source tools may keep unsupported text in an undoable document.
+    let unmuted = muted.replace(", mute", "");
+    let published = clip_tool(
+        &state,
+        "project_edit",
+        json!({
+            "path": "project",
+            "expected_revision": before.0,
+            "expected_dsl": muted,
+            "dsl": unmuted,
+        }),
+    );
+    assert_eq!(published["ok"], true);
+    let repair = {
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, unmuted);
+        assert!(inner.require_playback().is_err());
+        json!({
+            "action": "mute",
+            "placement_id": args["placement_id"],
+            "expected_revision": inner.revision,
+            "expected_content_epoch": inner.content_epoch,
+        })
+    };
+    assert_eq!(clip_tool(&state, "clip_operation", repair)["ok"], true);
+    let mut inner = state.lock_inner();
+    assert!(inner.require_playback().is_ok());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, unmuted);
+    assert!(inner.require_playback().is_err());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, muted);
+    assert!(inner.require_playback().is_ok());
+}
+
+#[test]
 fn stale_revision_cannot_edit_a_matching_source_after_undo() {
     use serde_json::json;
     let (_dir, state) = opened();
@@ -886,7 +987,14 @@ fn a_staged_agent_edit_refuses_a_reopened_batch_or_intervening_provisional_chang
         }
         assert_eq!(inner.revision, revision);
         assert_eq!(inner.dsl_source, SONG);
-        let refusal = input.commit(&mut inner, next, "agent").unwrap_err();
+        let refusal = input
+            .commit(
+                &mut inner,
+                next,
+                "agent",
+                crate::agent_tools::clips::CommitMode::Source,
+            )
+            .unwrap_err();
         assert_eq!(refusal.code, "clip.stale");
         assert_eq!(inner.dsl_source, SONG);
         assert_eq!(inner.undo.applied_level(), 0);
@@ -1283,6 +1391,7 @@ fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_o
         "poll_plugin_host_events",
         "poll_plugin_gui_closed",
         "clip_edit_output",
+        "preview_authored",
     ] {
         assert!(clip_command(name), "desktop blocked {name}");
     }
@@ -1292,6 +1401,8 @@ fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_o
         "set_effect_sidechain",
         "apply_plugin_state",
         "add_automation_point",
+        "preview_track",
+        "preview_block",
     ] {
         assert!(!clip_command(name), "score operation admitted: {name}");
     }

@@ -852,3 +852,56 @@ fn vocal_cache_tracks_resolved_scale_and_project_key_changes() {
     assert_eq!(status, "miss");
     assert!(changed == a);
 }
+
+#[test]
+fn authored_harmony_renders_an_audible_voice_and_bypass_restores_the_lead() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    write_take(&root.join("take.wav"));
+    let harmony = "  harmony: | interval: 5, vol: -6dB, pan: 1\n";
+    let base = project_text("", "take.wav");
+    let voiced = project_text(harmony, "take.wav");
+    let bypassed = voiced.replace("vol: 0dB", "vol: 0dB, bypass_processing: true");
+    let render = |name: &str, source: &str| {
+        let project = format!("{name}.ocp");
+        let wav = format!("{name}.wav");
+        std::fs::write(root.join(&project), source).unwrap();
+        run_ok(
+            root,
+            &[
+                "render",
+                &project,
+                "--output",
+                &wav,
+                "--sample-rate",
+                "48000",
+            ],
+        );
+        oc_engine::audio_clip::decode(&root.join(wav))
+            .unwrap()
+            .samples
+    };
+    let original = render("lead", &base);
+    let voiced = render("harmony", &voiced);
+    assert_eq!(render("bypassed", &bypassed), original);
+
+    let samples = |frame: usize| voiced[frame * 2 + 1] - voiced[frame * 2];
+    let start = (0.45 * f64::from(RATE)) as usize;
+    let end = (0.85 * f64::from(RATE)) as usize;
+    let ratio = 2.0_f64.powf(5.0 / 12.0);
+    let component = |frequency: f64| {
+        let (mut sine, mut cosine) = (0.0, 0.0);
+        for frame in start..end {
+            let phase = std::f64::consts::TAU * frequency * frame as f64 / f64::from(RATE);
+            let value = f64::from(samples(frame));
+            sine += value * phase.sin();
+            cosine += value * phase.cos();
+        }
+        sine.hypot(cosine) * 2.0 / (end - start) as f64
+    };
+    let shifted = component(220.0 * ratio);
+    assert!(
+        shifted > 0.03 && shifted > component(220.0) * 3.0,
+        "shifted amplitude {shifted}"
+    );
+}

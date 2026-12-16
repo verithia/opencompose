@@ -92,13 +92,14 @@ impl ClipClockRequest {
             ClockEdit::Meter { .. } => "time signature",
         };
         inner
-            .commit_clip(
+            .commit_playable_clip(
                 next,
                 UndoEdit::new(label, UndoScope::Transport),
                 self.revision,
                 None,
+                PartialEq::eq,
             )
-            .map_err(ClipClockError::Invalid)?;
+            .map_err(|issue| ClipClockError::Invalid(issue.message))?;
         Ok(snapshot(inner))
     }
 }

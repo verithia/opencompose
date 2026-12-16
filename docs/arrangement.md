@@ -84,3 +84,7 @@ The values passed to a plugin follow one convention:
 The same snapshots feed CLAP transport events, the VST3 process context and
 AUv2 host callbacks. A tempo-synced delay, LFO or arpeggiator therefore computes
 the same time in every hosted format, offline and in streaming playback.
+
+## Listen to a selection
+
+Right-click a track to solo it or a clip to preview just that placement. The preview keeps the selected bus paths and their sidechain detectors. A detector alone adds no dry sound to the master. Editing ends the preview and leaves the arrangement cursor parked. Use project playback for selections that require external devices, control links or separate processing histories.

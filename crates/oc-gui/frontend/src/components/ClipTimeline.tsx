@@ -374,7 +374,13 @@ export function ClipTimeline() {
     });
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
     if (!p) {
-      openContextMenu({ ...menu, items: [{ type: "heading", label: row.name }, ...labels] });
+      const origin = row.placements.reduce((start, placement) =>
+        placement.muted || placement.kind === "automation" ? start : Math.min(start, placement.start), Infinity);
+      openContextMenu({ ...menu, items: [
+        { type: "heading", label: row.name }, ...labels,
+        { label: t("menu.track.solo"), disabled: row.muted || !Number.isFinite(origin),
+          onSelect: () => { if (current()) void store.previewAuthored({ kind: "track", id: row.id }, origin, row.name); } },
+      ] });
       return;
     }
     const sameTime = row.placements.filter(v => keyboard ? v.start < p.end && v.end > p.start
@@ -383,6 +389,8 @@ export function ClipTimeline() {
       { type: "heading", label: p.label }, ...labels, { type: "separator" },
       { label: t("clipEditor.open"), disabled: !canSelectPlacement(p.id),
         onSelect: () => { if (current() && canSelectPlacement(p.id)) showClipEditor(p.id); } },
+      { label: t("menu.clip.preview"), disabled: row.muted || p.muted || p.kind === "automation",
+        onSelect: () => { if (current()) void store.previewAuthored({ kind: "placement", id: p.id }, p.start, p.label); } },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });

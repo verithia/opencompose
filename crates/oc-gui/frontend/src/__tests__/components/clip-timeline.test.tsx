@@ -88,6 +88,32 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(edits()).toEqual([]);
 });
 
+it("auditions stable authored placement and row IDs through the same paused handoff", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "preview_authored" || cmd === "stop_audition") return;
+    if (cmd === "resume_audition" || cmd === "get_transport_state" || cmd === "transport_stop") {
+      return TRANSPORT_STOPPED();
+    }
+    return regular(cmd, args);
+  });
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  try {
+    fireEvent.contextMenu(placement(6));
+    fireEvent.click(screen.getByText("Preview clip"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
+      selection: { kind: "placement", id: 6 }, base, startPaused: true,
+    }));
+    fireEvent.contextMenu(root.getByRole("button", { name: /Opening$/ }));
+    fireEvent.click(screen.getByText("Solo"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
+      selection: { kind: "track", id: 5 }, base, startPaused: true,
+    }));
+  } finally {
+    await store.stop();
+  }
+});
+
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
   const root = render(() => <ClipTimeline />);
   const ruler = root.getByRole("slider");

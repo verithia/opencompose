@@ -5,6 +5,7 @@
  * `api.ts` re-exports this module for existing callers.
  */
 import { invoke } from "@tauri-apps/api/core";
+import type { ClipBase } from "./projectApi";
 import { pauseWebAudio, startNativeAudio, type NativeAudioBlocker } from "./webAudioFocus";
 import type { BuildSnapshot, AbSnapshot, LoopState, PunchState, Quantise, TransportSnapshot } from "../types/transport";
 import type {
@@ -101,6 +102,9 @@ export const previewBlock = (
 ) => startNativeAudio(() => invoke<string[]>("preview_block", {
   trackIndex, start, end, startPaused, audioClipName,
 }));
+export type AuthoredPreviewSelection = { kind: "track" | "placement"; id: number };
+export const previewAuthored = (selection: AuthoredPreviewSelection, base: ClipBase, startPaused: boolean) =>
+  startNativeAudio(() => invoke<void>("preview_authored", { selection, base, startPaused }));
 export class RenderAudioError extends Error {
   readonly code: "cancelled" | "failed";
 

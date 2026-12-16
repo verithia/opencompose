@@ -49,7 +49,13 @@ Playback reads the original file from the start of `source_range:` up to, but ex
 
 For example, `source_range: [1s - 6s]`, `reverse: true` and `speed: 2` give 2.5 seconds of playback. A placement with `offset: 250ms` skips the first quarter-second of this result on every pass. A shortened final pass plays from the same point. With `bypass_processing: true`, the crop and placement still apply, while source gain, polarity, reversal, speed, stretch and pitch processing are bypassed.
 
-**Playback limits.** The second example shows editable source data. The CLI supports [vocal tuning](vocal-tune.md) for a single untrimmed, unwarped take. Playback preparation rejects gain envelopes, warp anchors, tempo following, source tempo and harmony. Render unsupported processing into a separate media file before adding it to the arrangement.
+## Align beats and transients
+
+Set `tempo_follow: true, source_tempo: 90` on the sample definition. At 120 BPM the take plays in 75% of its original time. A source tempo alone is informational. If the tempo changes within a playback window, use separate constant-tempo sections or print the processed take first.
+
+Write `warp: 2s -> 3s` to move a transient at file second 2 to second 3. Both sets of times must increase. The engine interpolates on the forward grid, rebases or mirrors it at the crop boundaries and then applies speed and tempo following. Gain points follow the original sound. Placement offsets always address the processed result. Bypass also skips warp, envelope and tempo processing.
+
+[Vocal tuning and harmony](vocal-tune.md) require one untrimmed take at its original speed. Print the result into a new media file before repeating or stretching it.
 
 ## Import aligned stems
 
