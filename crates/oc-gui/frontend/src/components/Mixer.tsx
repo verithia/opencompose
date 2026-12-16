@@ -18,7 +18,15 @@ export function Mixer() {
     : store.project.tracks.length > 0 ? "track:0" : "master";
   const [selectedNode, setSelectedNode] = createSignal<string | null>(initialNode);
   /** The connection the inspector edits; independent of the node detail. */
-  const [selectedEdge, setSelectedEdge] = createSignal<RoutingEdge | null>(null);
+  const [selection, setSelection] = createSignal<{
+    edge: RoutingEdge; generation: number; revision: number;
+  } | null>(null);
+  const selectedEdge = createMemo(() => {
+    const current = selection();
+    if (current?.edge.sidechain && (current.generation !== store.documentIdentity().generation
+      || current.revision !== store.documentRevision())) return null;
+    return current?.edge ?? null;
+  });
 
   const selectedBus = createMemo(() => selectedNode()?.startsWith("bus:")
     ? store.project.buses.find((bus) => `bus:${bus.name}` === selectedNode()) ?? null
@@ -26,7 +34,7 @@ export function Mixer() {
 
   const selectNode = (id: string | null) => {
     setSelectedNode(id);
-    setSelectedEdge(null);
+    setSelection(null);
   };
 
   createEffect(() => {
@@ -35,7 +43,9 @@ export function Mixer() {
   });
 
   const selectEdge = (edge: RoutingEdge | null) => {
-    setSelectedEdge(edge);
+    setSelection(edge && {
+      edge, generation: store.documentIdentity().generation, revision: store.documentRevision(),
+    });
     if (edge) setSelectedNode(edgeSourceNode(edge));
   };
 
@@ -52,7 +62,7 @@ export function Mixer() {
   };
 
   const closeEdge = (edge: RoutingEdge) => {
-    setSelectedEdge(null);
+    setSelection(null);
     focusNode(edgeSourceNode(edge));
   };
 
@@ -76,8 +86,9 @@ export function Mixer() {
       if (typing) return;
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
+        const owner = selection();
         void removeConnection(edge).then((removed) => {
-          if (removed) closeEdge(edge);
+          if (removed && selection() === owner) closeEdge(edge);
         });
       }
     };
@@ -143,8 +154,13 @@ export function Mixer() {
             <ConnectionDetail
               edge={edge()}
               onSelectEdge={selectEdge}
+              onSidechainEdit={(previous, revision) => {
+                const owner = selection();
+                if (owner?.edge === previous && owner.generation === store.documentIdentity().generation
+                  && revision === store.documentRevision()) setSelection({ ...owner, revision });
+              }}
               onClose={(nodeId) => {
-                setSelectedEdge(null);
+                setSelection(null);
                 focusNode(nodeId);
               }}
             />

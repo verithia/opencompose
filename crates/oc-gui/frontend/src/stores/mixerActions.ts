@@ -301,12 +301,12 @@ export function createMixerActions(
     const owns = requestOwner();
     try {
       const snapshot = await api.setEffectSidechain(target, effectIndex, source, expectedRevision, inputPort, expectedPorts);
-      if (!owns()) return false;
+      if (!owns()) return null;
       applyWithUndo(snapshot);
-      return true;
+      return snapshot;
     } catch (e) {
       if (owns()) setError(String(e));
-      return false;
+      return null;
     }
   }
 

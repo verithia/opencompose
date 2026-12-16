@@ -30,7 +30,7 @@ export function sidechainPort(effect: Effect | undefined): number {
   return value && "Number" in value ? value.Number : 0;
 }
 
-export function SidechainInput(props: { owner: string; index: number }) {
+export function SidechainInput(props: { owner: string; index: number; onEdit?: (revision: number) => void }) {
   const target = () => sidechainOwner(props.owner);
   const effect = () => target()?.effects[props.index];
   const hosted = () => typeof effect()?.effect_type === "object";
@@ -74,6 +74,13 @@ export function SidechainInput(props: { owner: string; index: number }) {
       : [...store.project.tracks, ...store.project.buses];
     return allowed.filter(candidate => candidate !== channel);
   };
+  async function edit(source: string | null, port?: number) {
+    const onEdit = props.onEdit;
+    const result = await store.setEffectSidechain(
+      props.owner, props.index, source, store.projectRevision, port, inventory() ?? undefined,
+    );
+    if (result && source) onEdit?.(result.revision);
+  }
   return <>
     <Show when={hosted() && ports() === null}>
       <button type="button" class="effect-control-input-select" disabled={loading()} onClick={() => void readPorts()}>
@@ -97,7 +104,7 @@ export function SidechainInput(props: { owner: string; index: number }) {
           const source = select.value;
           select.value = activeSource();
           const port = hosted() && source && inventory() ? sidechainPort(effect()) : undefined;
-          void store.setEffectSidechain(props.owner, props.index, source || null, store.projectRevision, port, inventory() ?? undefined);
+          void edit(source || null, port);
         }}>
         <option value="">{i18n.t("device.peq.sidechainOff")}</option>
         <For each={choices()}>{channel => <option value={channel.name}>{channel.name}</option>}</For>
@@ -116,7 +123,7 @@ export function SidechainInput(props: { owner: string; index: number }) {
             const select = event.currentTarget;
             const port = Number(select.value);
             select.value = String(sidechainPort(effect()));
-            void store.setEffectSidechain(props.owner, props.index, activeSource() || null, store.projectRevision, port, inventory() ?? undefined);
+            void edit(activeSource() || null, port);
           }}>
           <For each={ports()}>{(name, index) =>
             <option value={index()}>{name || i18n.t("routing.sidechainPortNumber", { index: index() + 1 })}</option>

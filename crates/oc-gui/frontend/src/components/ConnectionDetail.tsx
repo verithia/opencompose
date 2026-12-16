@@ -68,8 +68,8 @@ function resolveEdge(ref: RoutingEdge): RoutingEdge | null {
 /** Remove one connection through the store. True when it no longer exists. */
 export async function removeConnection(edge: RoutingEdge): Promise<boolean> {
   if (edge.sidechain) {
-    await store.setEffectSidechain(edge.sidechain.owner, edge.sidechain.index, null, store.projectRevision);
-    return resolveEdge(edge) === null;
+    const result = await store.setEffectSidechain(edge.sidechain.owner, edge.sidechain.index, null, store.projectRevision);
+    return result !== null;
   }
   if (edge.kind === "send") {
     await store.removeSend(edge.trackIndex!, edge.target, edge.source);
@@ -92,6 +92,8 @@ export function ConnectionDetail(props: {
   edge: RoutingEdge;
   /** Re-pointing changes the edge identity; the parent stores the new one. */
   onSelectEdge: (edge: RoutingEdge) => void;
+  /** An edit initiated here can carry this selection to the published revision. */
+  onSidechainEdit?: (edge: RoutingEdge, revision: number) => void;
   /** Called after a delete with the node that should get keyboard focus. */
   onClose: (focusNodeId: string) => void;
 }) {
@@ -100,6 +102,7 @@ export function ConnectionDetail(props: {
   onMount(() => card?.focus());
 
   const current = createMemo(() => resolveEdge(props.edge));
+  const sidechainEdit = (edge: RoutingEdge) => (revision: number) => props.onSidechainEdit?.(edge, revision);
 
   const send = createMemo<Send | null>(() => {
     const edge = current();
@@ -250,7 +253,8 @@ export function ConnectionDetail(props: {
 
           <Show when={edge().sidechain}>
             {(key) => <>
-              <SidechainInput owner={key().owner} index={key().index} />
+              <SidechainInput owner={key().owner} index={key().index}
+                onEdit={sidechainEdit(props.edge)} />
               <span class="connection-detail-hint">{i18n.t("routing.sidechainTap")}</span>
               <button class="routing-btn routing-danger"
                 aria-label={i18n.t("routing.removeConnection")}
