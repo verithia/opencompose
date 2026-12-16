@@ -661,6 +661,22 @@ impl ApplicationMainExecutor {
         services.push(service);
     }
 
+    /// Relinquish a native owner under a document lock. Never run vendor
+    /// destruction inline, even if the caller already owns the application loop.
+    /// A failed executor cannot prove thread-safe teardown. Keep that owner
+    /// alive until process exit, as for a failed CLAP instance retirement.
+    pub fn retire_deferred<T: Send + 'static>(owner: T) {
+        let task: ApplicationMainTask = Box::new(move || drop(owner));
+        let failure = match Self::registered() {
+            Ok(executor) => executor.defer_retirement(task).err(),
+            Err(error) => Some((error, task)),
+        };
+        if let Some((error, task)) = failure {
+            log::error!("Native retirement retained: {error}");
+            std::mem::forget(task);
+        }
+    }
+
     /// Queue retirement without running inline, even on main. Adapters may
     /// call this while removing an owner under their document mutex; poll runs
     /// its foreign teardown only after that mutation has released the mutex.

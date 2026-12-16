@@ -543,6 +543,23 @@ fn fixture_exposes_a_panel_surface() {
     assert!((listed[1].normalized).abs() < 1e-9);
 }
 
+#[test]
+fn panel_disables_titles_that_resolve_to_another_parameter() {
+    let bundle = crate::vst2::test_support::fixture_path("OpenCompose Gain Fixture")
+        .expect("controlled VST2 fixture must be built");
+    let mut instance = Vst2Instance::load(&bundle, 48_000, 512).expect("load fixture");
+    instance.param_names[1] = "#0".into();
+    instance.param_can_automate.fill(true);
+
+    let lookups = instance.parameter_name_lookups.get();
+    let surface = instance.parameter_surface();
+    assert_eq!(instance.parameter_name_lookups.get(), lookups);
+    let listed = surface.parameters();
+    assert!(listed[0].automatable);
+    assert_eq!(listed[1].name, "#0");
+    assert!(!listed[1].automatable);
+}
+
 #[cfg(unix)]
 struct CopiedModule {
     directory: PathBuf,

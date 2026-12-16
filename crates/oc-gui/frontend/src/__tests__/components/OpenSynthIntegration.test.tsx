@@ -31,7 +31,7 @@ describe("OpenSynth integration", () => {
       cmd = ownedUndo.mutation(cmd, args);
       if (cmd === "scan_plugins" || cmd === "load_plugin_for_preset") return [];
       if (cmd === "plugin_has_gui") return true;
-      if (cmd === "open_plugin_gui") return [800,600];
+      if (cmd === "open_plugin_gui") return [800,600,17];
       return makeSnapshot({presets:[{name:"Test Strings",source:"vst3",plugin:"fixture.vst3",
         program:null,patch:null,file:null,root_note:null,extends:null,params:[],effects:[]}],tracks:[makeTrack("Strings",0)]});
     });

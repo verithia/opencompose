@@ -79,6 +79,7 @@ export function ClipTimeline() {
   const visibility = createTimelineViewport(() => viewport);
   const clock = createMemo(() => projectClock(store.project.properties));
   const rows = store.authoredRows;
+  const dormant = createMemo(() => new Set(store.authored()?.dormant_hosted_automation));
   const total = createMemo(() => rows().reduce((end, row) =>
     row.placements.reduce((v, p) => Math.max(v, p.end), end), 16));
   const [available, setAvailable] = createSignal(1024);
@@ -451,12 +452,6 @@ export function ClipTimeline() {
   });
   return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <Show when={store.authored()?.playback_gap}>{gap =>
-      <div class="clip-warning" role="status">
-        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
-        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
-      </div>
-    }</Show>
     <div class="clip-scroll" ref={viewport} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
@@ -535,9 +530,10 @@ export function ClipTimeline() {
                 const count = instrumentCount(p);
                 const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
                 const missing = () => !!p.file && peaksMissing(p.file);
-                return <button class="clip-use" classList={{ inactive: row.muted || p.muted }}
+                return <button class="clip-use" classList={{ inactive: row.muted || p.muted || dormant().has(p.clipId) }}
                   data-placement={p.id} data-kind={p.kind} aria-haspopup="menu"
                   aria-label={title() + (p.muted || row.muted ? " · " + t("tooltip.muted") : "")}
+                  aria-description={dormant().has(p.clipId) ? t("clipEditor.hostedReceiverChanged") : undefined}
                   aria-pressed={store.selectedPlacementId() === p.id}
                   style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
                   onFocus={() => setFocused(p)}
@@ -599,6 +595,13 @@ export function ClipTimeline() {
         </Show>
       </div>
     </div>
+    {/* Keep the ruler adjacent to the toolbar even when playback is unavailable. */}
+    <Show when={store.authored()?.playback_gap}>{gap =>
+      <div class="clip-warning" role="status">
+        <span class="selectable">{t("dsl.unavailable")} {gap().message}</span>
+        <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      </div>
+    }</Show>
     <div class="clip-footer">
       <div class="timeline-zoom-center">
         <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>

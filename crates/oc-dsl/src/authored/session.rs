@@ -226,6 +226,11 @@ impl Project {
                 }
                 ClipContent::Automation(a) => {
                     check_address(&a.target)?;
+                    if !a.has_valid_receiver_target() {
+                        return Err(
+                            "receiver requires a hosted clip instrument or labelled main insert",
+                        );
+                    }
                     a.mapped_bounds()
                         .map_err(|_| "invalid automation mapping")?;
                     if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {

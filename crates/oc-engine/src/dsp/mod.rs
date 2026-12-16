@@ -1779,6 +1779,117 @@ pub fn try_create_effect_at(
     )
 }
 
+/// A restored insert whose native control or routing surface can be inspected.
+pub enum HostedInsert {
+    #[cfg(feature = "plugin-host")]
+    Vst3(Box<oc_host::vst3_instance::PreparedVst3Instance>),
+    #[cfg(feature = "plugin-host")]
+    Clap(Box<oc_host::clap_instance::ClapInstance>),
+    #[cfg(feature = "plugin-host")]
+    Vst2(Box<oc_host::vst2::Vst2Instance>),
+    #[cfg(all(feature = "plugin-host", target_os = "macos"))]
+    Au(Box<oc_host::au_instance::AuInstance>),
+    #[cfg(feature = "plugin-host")]
+    Lv2(Box<oc_host::lv2::Lv2Instance>),
+    Other(Box<dyn AudioEffect>),
+}
+
+impl HostedInsert {
+    fn into_effect(self) -> Box<dyn AudioEffect> {
+        match self {
+            #[cfg(feature = "plugin-host")]
+            Self::Vst3(instance) => instance,
+            #[cfg(feature = "plugin-host")]
+            Self::Clap(instance) => instance,
+            #[cfg(feature = "plugin-host")]
+            Self::Vst2(instance) => instance,
+            #[cfg(all(feature = "plugin-host", target_os = "macos"))]
+            Self::Au(instance) => instance,
+            #[cfg(feature = "plugin-host")]
+            Self::Lv2(instance) => instance,
+            Self::Other(instance) => instance,
+        }
+    }
+
+    #[cfg(feature = "plugin-host")]
+    pub fn named_parameter_surface(&self) -> Result<oc_host::params::ParamSurface, String> {
+        match self {
+            Self::Vst2(instance) => Ok(instance.parameter_surface()),
+            #[cfg(target_os = "macos")]
+            Self::Au(instance) => instance
+                .try_parameter_surface()
+                .map_err(|error| error.to_string()),
+            Self::Lv2(instance) => Ok(instance.parameter_surface()),
+            _ => Err("This hosted insert does not expose a named parameter list.".into()),
+        }
+    }
+}
+
+/// Restore a hosted insert for inspection on its native control owner.
+pub fn inspect_hosted_insert(
+    effect: &oc_dsl::ast::Effect,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+) -> Result<HostedInsert, String> {
+    let oc_dsl::ast::EffectType::Plugin(id) = &effect.effect_type else {
+        return Err("The selected device is not a hosted insert.".into());
+    };
+    validate_effect_parameters(&effect.params)?;
+    restore_hosted_insert(
+        id,
+        &effect.params,
+        sample_rate,
+        "",
+        EffectResources {
+            root: resource_root,
+            transport: None,
+        },
+        true,
+    )
+    .map_err(|error| effect_load_message(id, error))
+}
+
+/// Restore an insert to inspect its routable inputs.
+pub fn inspect_insert(
+    effect: &oc_dsl::ast::Effect,
+    sample_rate: u32,
+    resource_root: Option<&Path>,
+) -> Result<Box<dyn AudioEffect>, String> {
+    if matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)) {
+        return inspect_hosted_insert(effect, sample_rate, resource_root)
+            .map(HostedInsert::into_effect);
+    }
+    try_create_effect_with_resources(
+        &effect.effect_type,
+        &effect.params,
+        sample_rate,
+        "",
+        EffectResources {
+            root: resource_root,
+            transport: None,
+        },
+    )
+}
+
+fn effect_load_message(id: &str, error: PluginEffectError) -> String {
+    match error {
+        PluginEffectError::Unavailable => {
+            format!("external effect '{id}' could not be loaded; refusing bypassed render")
+        }
+        PluginEffectError::Refused(reason) => reason,
+    }
+}
+
+fn validate_effect_parameters(params: &[(String, oc_dsl::ast::ParamValue)]) -> Result<(), String> {
+    if params.iter().any(|(name, _)| name == "bypass") {
+        return Err(
+            "'bypass' is an effect field, not a device parameter; write bypass=true on the effect"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn try_create_effect_with_resources(
     effect_type: &oc_dsl::ast::EffectType,
     params: &[(String, oc_dsl::ast::ParamValue)],
@@ -1786,22 +1897,10 @@ pub(crate) fn try_create_effect_with_resources(
     place: &str,
     resources: EffectResources<'_>,
 ) -> Result<Box<dyn AudioEffect>, String> {
-    // `bypass` is the effect's own field; a parameter of that name would be a
-    // second meaning, so it is refused instead of reaching any device.
-    if params.iter().any(|(name, _)| name == "bypass") {
-        return Err(
-            "'bypass' is an effect field, not a device parameter; write bypass=true on the effect"
-                .into(),
-        );
-    }
+    validate_effect_parameters(params)?;
     if let oc_dsl::ast::EffectType::Plugin(id) = effect_type {
-        create_plugin_effect(id, params, sample_rate, place, resources).map_err(|error| match error
-        {
-            PluginEffectError::Unavailable => {
-                format!("external effect '{id}' could not be loaded; refusing bypassed render")
-            }
-            PluginEffectError::Refused(reason) => reason,
-        })
+        create_plugin_effect(id, params, sample_rate, place, resources)
+            .map_err(|error| effect_load_message(id, error))
     } else {
         use oc_dsl::ast::EffectType;
         // The idle-gate switch is a playback property, not a device parameter.
@@ -2440,14 +2539,26 @@ fn count_noun(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-#[cfg(feature = "plugin-host")]
 fn create_plugin_effect(
+    plugin_id: &str,
+    params: &[(String, oc_dsl::ast::ParamValue)],
+    sample_rate: u32,
+    place: &str,
+    resources: EffectResources<'_>,
+) -> Result<Box<dyn AudioEffect>, PluginEffectError> {
+    restore_hosted_insert(plugin_id, params, sample_rate, place, resources, false)
+        .map(HostedInsert::into_effect)
+}
+
+#[cfg(feature = "plugin-host")]
+fn restore_hosted_insert(
     plugin_id: &str,
     authored_params: &[(String, oc_dsl::ast::ParamValue)],
     sample_rate: u32,
     place: &str,
     resources: EffectResources<'_>,
-) -> Result<Box<dyn AudioEffect>, PluginEffectError> {
+    inspection: bool,
+) -> Result<HostedInsert, PluginEffectError> {
     let resource_root = resources.root;
     let (required_format, plugin_id) = oc_host::effect_plugin_selector(plugin_id);
     // In-process fake components are never installed as bundles.
@@ -2483,10 +2594,14 @@ fn create_plugin_effect(
         for (name, value) in params {
             instance.set_param(name, *value);
         }
-        instance
-            .prepare_restored_insert(resources.transport)
-            .map_err(PluginEffectError::Refused)?;
-        return Ok(Box::new(instance));
+        if !inspection {
+            instance
+                .prepare_restored_insert(resources.transport)
+                .map_err(PluginEffectError::Refused)?;
+        }
+        return Ok(HostedInsert::Vst3(Box::new(
+            oc_host::vst3_instance::PreparedVst3Instance::from_fixture(instance),
+        )));
     }
     if required_format == Some(oc_audio::PluginFormat::Au) {
         #[cfg(target_os = "macos")]
@@ -2526,7 +2641,7 @@ fn create_plugin_effect(
             for (name, value) in params {
                 instance.set_param_by_name(name, *value);
             }
-            return Ok(Box::new(instance));
+            return Ok(HostedInsert::Au(Box::new(instance)));
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2546,7 +2661,8 @@ fn create_plugin_effect(
             sample_rate,
             place,
             resources,
-        );
+        )
+        .map(HostedInsert::Other);
     }
     let info = oc_host::find_effect_plugin(required_format, plugin_id)
         .ok_or(PluginEffectError::Unavailable)?;
@@ -2562,7 +2678,8 @@ fn create_plugin_effect(
             sample_rate,
             place,
             resources,
-        );
+        )
+        .map(HostedInsert::Other);
     }
     let inputs = plugin_state::prepare_for_plugin(&info, place, authored_params, resource_root)
         .map_err(PluginEffectError::Refused)?;
@@ -2607,7 +2724,7 @@ fn create_plugin_effect(
                 place,
             )?;
 
-            Ok(Box::new(instance))
+            Ok(HostedInsert::Clap(Box::new(instance)))
         }
         oc_audio::PluginFormat::Vst3 => {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2632,7 +2749,7 @@ fn create_plugin_effect(
                 .map_err(|error| {
                     PluginEffectError::Refused(format!("VST3 effect '{}': {error}", info.name))
                 })?;
-                return Ok(Box::new(instance));
+                return Ok(HostedInsert::Other(Box::new(instance)));
             }
 
             let controls: Vec<(String, f64)> = params
@@ -2641,12 +2758,19 @@ fn create_plugin_effect(
                 .collect();
             let name = info.name.clone();
             let place = place.to_owned();
-            let mut instance = oc_host::vst3_instance::PreparedVst3Instance::load(
+            use oc_host::vst3_instance::PreparedVst3Instance;
+
+            let load = if inspection {
+                PreparedVst3Instance::load_for_inspection
+            } else {
+                PreparedVst3Instance::load
+            };
+            let mut instance = load(
                 std::path::Path::new(&info.path),
                 oc_host::vst3_load_selector(&info),
                 sample_rate,
                 512,
-                move |instance| {
+                move |instance: &mut oc_host::vst3_instance::Vst3Instance| {
                     plugin_state::apply(&state, |bytes| instance.set_state_bytes(bytes))?;
                     let topology = oc_host::ports::BusTopology::new(
                         instance.input_ports(),
@@ -2675,12 +2799,14 @@ fn create_plugin_effect(
                 PluginEffectError::Refused(format!("VST3 effect '{}': {error}", info.name))
             })?;
             // This stopped-frame probe invokes DSP. Keep it on the worker.
-            instance
-                .prepare_restored_insert(resources.transport)
-                .map_err(|error| {
-                    PluginEffectError::Refused(format!("VST3 effect '{}': {error}", info.name))
-                })?;
-            Ok(Box::new(instance))
+            if !inspection {
+                instance
+                    .prepare_restored_insert(resources.transport)
+                    .map_err(|error| {
+                        PluginEffectError::Refused(format!("VST3 effect '{}': {error}", info.name))
+                    })?;
+            }
+            Ok(HostedInsert::Vst3(Box::new(instance)))
         }
         oc_audio::PluginFormat::Lv2 => {
             let mut instance = oc_host::lv2::Lv2Instance::load(
@@ -2703,7 +2829,7 @@ fn create_plugin_effect(
                 instance.set_param(name, *value);
             }
 
-            Ok(Box::new(instance))
+            Ok(HostedInsert::Lv2(Box::new(instance)))
         }
         oc_audio::PluginFormat::Vst2 => {
             let transport = resources.transport.cloned();
@@ -2720,7 +2846,7 @@ fn create_plugin_effect(
                     for (name, value) in &params {
                         instance.set_param(name, *value);
                     }
-                    if state.is_some() || !params.is_empty() {
+                    if !inspection && (state.is_some() || !params.is_empty()) {
                         instance.prepare_restored_insert(transport.as_ref())
                     } else {
                         instance
@@ -2738,7 +2864,7 @@ fn create_plugin_effect(
                 place,
             )?;
 
-            Ok(Box::new(instance))
+            Ok(HostedInsert::Vst2(Box::new(instance)))
         }
         _ => Err(PluginEffectError::Unavailable),
     }
@@ -2795,6 +2921,37 @@ mod plugin_resolution_tests {
             "{error}"
         );
         assert!(error.contains("no registered AudioUnit matches"), "{error}");
+    }
+
+    #[test]
+    fn native_insert_inspection_restores_the_effect_parameter_surface() {
+        use oc_dsl::ast::{Effect, EffectType, ParamValue};
+        #[cfg(target_os = "macos")]
+        let _owner = oc_host::application_main::ApplicationMainExecutor::ensure_test_executor()
+            .expect("headless native test executor");
+        let effect = Effect {
+            label: None,
+            effect_type: EffectType::Plugin("vst2.test.fixture.vst2.gain".into()),
+            params: vec![("Gain".into(), ParamValue::Number(0.375))],
+            bypass: false,
+            sidechain_source: None,
+        };
+        let hosted = inspect_hosted_insert(&effect, 48_000, None).unwrap();
+        assert!(matches!(hosted, HostedInsert::Vst2(_)));
+        let surface = hosted.named_parameter_surface().unwrap();
+        let gain = surface
+            .parameters()
+            .iter()
+            .find(|parameter| parameter.name == "Gain")
+            .unwrap();
+        assert!(gain.automatable);
+        assert_eq!(gain.current, 0.375);
+        assert!(
+            inspect_insert(&effect, 48_000, None)
+                .unwrap()
+                .sidechain_input_labels()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2855,13 +3012,14 @@ mod plugin_resolution_tests {
     }
 }
 #[cfg(not(feature = "plugin-host"))]
-fn create_plugin_effect(
+fn restore_hosted_insert(
     _plugin_id: &str,
     _params: &[(String, oc_dsl::ast::ParamValue)],
     _sample_rate: u32,
     _place: &str,
     _resources: EffectResources<'_>,
-) -> Result<Box<dyn AudioEffect>, PluginEffectError> {
+    _inspection: bool,
+) -> Result<HostedInsert, PluginEffectError> {
     Err(PluginEffectError::Unavailable)
 }
 

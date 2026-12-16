@@ -190,7 +190,10 @@ mod report;
 use report::{Check, Report, Site};
 mod check;
 mod routes;
-pub use routes::{BusRouteEditError, BusRouteOption, BusRouteTarget, RouteRefusal};
+pub use routes::{
+    BusRouteEditError, BusRouteOption, BusRouteTarget, DetectorRouteOption, DetectorRouteReceiver,
+    OutputRouteOptions, RouteRefusal,
+};
 mod targets;
 mod timing;
 mod values;
@@ -291,6 +294,8 @@ pub enum FindingKind {
     },
     #[error("unresolved control or automation target '{target}'")]
     UnknownTarget { target: Address },
+    #[error("automation for '{target}' is inactive because its plug-in receiver changed")]
+    HostedReceiverChanged { target: Address },
     #[error("output {} needs the loaded device's port names", selector.canonical_text())]
     OutputFacts { selector: OutputSelector },
     #[error("inactive Dynamic EQ automation target '{target}': {kind}")]
@@ -439,6 +444,11 @@ impl Finding {
                 Automation,
                 "Select one existing parameter, output or send.",
             ),
+            HostedReceiverChanged { .. } => (
+                "authored.hosted_receiver_changed",
+                Automation,
+                "Restore the original plug-in or capture a control from the current one.",
+            ),
             InactiveDynamicEq { .. } => (
                 "authored.inactive_dynamic_eq",
                 Automation,
@@ -504,7 +514,11 @@ impl Finding {
         let mut rule = Rule::error(code, category, hint);
         if matches!(
             self.kind,
-            ShortLength | PresetUnused { .. } | HoldSuperseded { .. } | OutputFacts { .. }
+            ShortLength
+                | PresetUnused { .. }
+                | HoldSuperseded { .. }
+                | HostedReceiverChanged { .. }
+                | OutputFacts { .. }
         ) {
             rule.severity = Severity::Warning;
         }

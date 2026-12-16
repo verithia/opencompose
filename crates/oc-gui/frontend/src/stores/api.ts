@@ -13,6 +13,7 @@ export * from "./trackApi";
 export * from "./noteApi";
 
 export * from "./clipApi";
+export * from "./clipHostedAutomationApi";
 
 export * from "./sampleMarket";
 

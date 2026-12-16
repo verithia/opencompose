@@ -1,3 +1,4 @@
+import { namedInsertAutomationLabel } from "./automationTarget";
 import type { BarBeat, ProjectSnapshot } from "../types/project";
 import type { ProjectClock } from "./projectClock";
 
@@ -120,8 +121,12 @@ function automationAddress(target: Address): string {
   if (effect) parts.push("Position" in effect ? `fx${effect.Position}` : `fx(${addressName(effect.Label)})`);
   if (kind === "ClipMix") parts.push("mix");
   if (control) parts.push(typeof control === "string" ? control.toLowerCase() : `to(${addressName(control.To.destination)})`);
-  if (parameter) parts.push("SchemaPath" in parameter ? parameter.SchemaPath.join(".")
-    : `${JSON.stringify(parameter.Hosted.label)}#${parameter.Hosted.id}`);
+  if (parameter && "SchemaPath" in parameter) {
+    const key = parameter.SchemaPath.join(".");
+    parts.push(namedInsertAutomationLabel(key) ?? key);
+  } else if (parameter) {
+    parts.push(`${JSON.stringify(parameter.Hosted.label)}#${parameter.Hosted.id}`);
+  }
   return parts.join(".");
 }
 

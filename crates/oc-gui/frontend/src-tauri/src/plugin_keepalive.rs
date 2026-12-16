@@ -237,9 +237,14 @@ impl EditorKeepAlive {
     /// A keep-alive whose window already reported itself closed.
     #[cfg(test)]
     pub(crate) fn closed_for_test() -> Self {
+        Self::for_test(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(window_closed: bool) -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(true)),
-            window_closed: Arc::new(AtomicBool::new(true)),
+            window_closed: Arc::new(AtomicBool::new(window_closed)),
             notes: Mutex::new(rtrb::RingBuffer::new(8).0),
         }
     }

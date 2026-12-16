@@ -383,6 +383,17 @@ mod score_adapter;
 mod sustain;
 
 mod mixer;
+/// Project an authored insert with the same attributes as the playback graph.
+pub fn insert_for_inspection(effect: &Effect) -> Result<score::Effect> {
+    let limits = crate::source_map::SourceLimits::default();
+    let mut budget = Budget {
+        work: limits.max_index_entries,
+        payload: limits.document.max_decoded_bytes,
+    };
+    mixer::effects(std::slice::from_ref(effect), &mut budget)?
+        .pop()
+        .ok_or(LowerError::InvalidProject)
+}
 
 mod lanes;
 

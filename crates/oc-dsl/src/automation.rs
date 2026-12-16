@@ -83,7 +83,11 @@ pub fn encode_plugin_automation_param(param: &str) -> String {
 /// Decode a `pluginparam_<hex>` lane back to its parameter name.
 pub fn decode_plugin_automation_param(lane: &str) -> Option<String> {
     let encoded = lane.strip_prefix("pluginparam_")?;
-    if encoded.is_empty() || encoded.len() % 2 != 0 {
+    decode_hex_text(encoded)
+}
+
+fn decode_hex_text(encoded: &str) -> Option<String> {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(2) {
         return None;
     }
     let nibble = |byte: u8| match byte {
@@ -100,6 +104,154 @@ pub fn decode_plugin_automation_param(lane: &str) -> Option<String> {
         .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect::<Option<Vec<_>>>()?;
     String::from_utf8(bytes).ok()
+}
+
+/// Native parameter keys carry the VST3 class ID and its controller's ParamID.
+/// The hexadecimal title is a display label and never participates in lookup.
+pub const VST3_AUTOMATION_PREFIX: &str = "native_vst3_";
+pub const CLAP_AUTOMATION_PREFIX: &str = "native_clap_";
+
+pub fn vst3_automation_key(class: [i8; 16], parameter: u32, label: &str) -> String {
+    native_automation_key(
+        VST3_AUTOMATION_PREFIX,
+        class.map(|byte| byte as u8),
+        parameter,
+        label,
+    )
+}
+
+pub fn clap_automation_key(plugin: &str, parameter: u32, label: &str) -> String {
+    native_automation_key(CLAP_AUTOMATION_PREFIX, plugin.bytes(), parameter, label)
+}
+
+fn native_automation_key(
+    prefix: &str,
+    identity: impl IntoIterator<Item = u8>,
+    parameter: u32,
+    label: &str,
+) -> String {
+    use std::fmt::Write;
+    let mut key = String::from(prefix);
+    for byte in identity {
+        let _ = write!(key, "{byte:02x}");
+    }
+    let _ = write!(key, "_{parameter}_");
+    for byte in label.bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+pub fn vst3_automation_id(key: &str, class: [i8; 16]) -> Option<u32> {
+    native_automation_id(key, VST3_AUTOMATION_PREFIX, &class.map(|byte| byte as u8))
+}
+
+pub fn clap_automation_id(key: &str, plugin: &str) -> Option<u32> {
+    native_automation_id(key, CLAP_AUTOMATION_PREFIX, plugin.as_bytes())
+}
+
+fn native_automation_id(key: &str, prefix: &str, identity: &[u8]) -> Option<u32> {
+    let (encoded, parsed) = native_target(key.strip_prefix(prefix)?)?;
+    if encoded.len() / 2 != identity.len() {
+        return None;
+    }
+    for (index, byte) in identity.iter().enumerate() {
+        if u8::from_str_radix(&encoded[index * 2..index * 2 + 2], 16).ok()? != *byte {
+            return None;
+        }
+    }
+    Some(parsed)
+}
+
+// Only keys emitted by the canonical writer participate in label-free identity.
+fn native_target(tail: &str) -> Option<(&str, u32)> {
+    let (encoded, tail) = tail.split_once('_')?;
+    let (id, label) = tail.split_once('_')?;
+    let hex = |text: &str| {
+        text.len().is_multiple_of(2)
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    };
+    if !hex(encoded)
+        || !hex(label)
+        || !id.bytes().all(|b| b.is_ascii_digit())
+        || (id.len() > 1 && id.starts_with('0'))
+    {
+        return None;
+    }
+    Some((encoded, id.parse().ok()?))
+}
+
+fn native_identity(key: &str) -> Option<&str> {
+    let tail = key
+        .strip_prefix(VST3_AUTOMATION_PREFIX)
+        .or_else(|| key.strip_prefix(CLAP_AUTOMATION_PREFIX))?;
+    native_target(tail)?;
+    Some(key.rsplit_once('_')?.0)
+}
+
+pub fn is_native_automation_key(key: &str) -> bool {
+    key.starts_with(VST3_AUTOMATION_PREFIX) || key.starts_with(CLAP_AUTOMATION_PREFIX)
+}
+
+/// A format whose host reads parameters by name uses the exact insert selector
+/// and an encoded display name. A replacement cannot inherit this binding.
+pub const NAMED_INSERT_AUTOMATION_PREFIX: &str = "named_plugin_";
+
+pub fn named_insert_automation_key(plugin: &str, parameter: &str) -> String {
+    use std::fmt::Write;
+    let mut key = String::from(NAMED_INSERT_AUTOMATION_PREFIX);
+    for byte in plugin.bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key.push('_');
+    for byte in parameter.bytes() {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+pub fn named_insert_automation_parameter(key: &str, plugin: &str) -> Option<String> {
+    let (identity, parameter) = key
+        .strip_prefix(NAMED_INSERT_AUTOMATION_PREFIX)?
+        .split_once('_')?;
+    (decode_hex_text(identity)?.as_str() == plugin).then_some(())?;
+    decode_hex_text(parameter)
+}
+
+/// A listed parameter continues to belong to the exact insert selector.
+pub(crate) fn named_insert_automation_matches(effect: &crate::ast::EffectType, key: &str) -> bool {
+    match effect {
+        crate::ast::EffectType::Plugin(selector) => {
+            named_insert_automation_parameter(key, selector)
+                .is_some_and(|parameter| !parameter.trim().is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// An insert lane whose recipient has been removed from its chain.
+pub fn is_detached_effect_lane(lane: &str) -> bool {
+    effect_lane(lane).is_some_and(|(owner, _)| {
+        owner
+            .strip_prefix("detached_fx")
+            .is_some_and(|slot| !slot.is_empty() && slot.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// Compare automation targets independently of a native control's saved label.
+pub(crate) fn automation_target_identity(lane: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(decoded) = decode_plugin_automation_param(lane) {
+        if let Some(target) = native_identity(&decoded) {
+            return std::borrow::Cow::Owned(encode_plugin_automation_param(target));
+        }
+    } else if let Some((effect, parameter)) = effect_lane(lane)
+        && let Some(parameter) = native_identity(parameter)
+    {
+        return std::borrow::Cow::Owned(format!("{effect}.{parameter}"));
+    }
+    std::borrow::Cow::Borrowed(lane)
 }
 
 /// Check the cycle controls of a lane: ranges only, so the DSL validator and
@@ -1158,6 +1310,30 @@ pub fn smooth_step(previous: f64, target: f64, alpha: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_control_identity_excludes_the_title_and_preserves_the_receiver() {
+        let class = [-1; 16];
+        let one = vst3_automation_key(class, u32::MAX, "Cutoff");
+        let two = vst3_automation_key(class, u32::MAX, "Tone");
+        assert_eq!(vst3_automation_id(&one, class), Some(u32::MAX));
+        assert_eq!(vst3_automation_id(&one, [0; 16]), None);
+        assert_eq!(vst3_automation_id(&format!("{one}_"), class), None);
+        let instrument = encode_plugin_automation_param;
+        assert_eq!(
+            automation_target_identity(&instrument(&one)),
+            automation_target_identity(&instrument(&two))
+        );
+        let knob = clap_automation_key("org.test.filter", 5, "Gain");
+        assert_eq!(clap_automation_id(&knob, "org.test.filter"), Some(5));
+        assert_eq!(clap_automation_id(&knob, "org.test.other"), None);
+        let named = named_insert_automation_key("unit", "Mix [L/R]");
+        assert_eq!(
+            named_insert_automation_parameter(&named, "unit").as_deref(),
+            Some("Mix [L/R]")
+        );
+        assert!(named_insert_automation_parameter(&named, "other").is_none());
+    }
 
     #[test]
     fn encoded_parameter_names_reject_malformed_bytes_without_utf8_slicing() {

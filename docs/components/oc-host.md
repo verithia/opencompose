@@ -86,6 +86,48 @@ The offline VST3 group services application callbacks after its final block
 while the group still owns the processor and controller. This service is
 enabled only inside the CLI's offline main-thread scope.
 
+## Native editor parameter selection
+
+VST3 saves an automation target using the factory class ID and controller
+parameter ID. CLAP uses the plug-in ID and its parameter ID. Both preserve the
+label for display, so a controller rename leaves the binding intact. The host
+accepts normalized automation values and maps CLAP values to the declared range.
+
+For listed VST2, Audio Unit and LV2 controls, the host panel advertises only
+names that can address the selected parameter. VST2 checks index syntax and
+name precedence. LV2 checks port names and symbols, including read-only ports.
+Both build the lookup once per list. The capture command checks the current
+name and the document revision again when a user confirms a selection.
+
+The authored name key includes the device selector. A source change leaves
+the placement dormant. Instrument lanes carry normalized values. The LV2
+adapter maps those values to the port range and applies changes at block
+boundaries split at the event frame. Insert lanes carry native values.
+
+VST3 advances the touch generation when the controller performs an edit,
+including edits forwarded by the helper process. Controller value snapshots
+and gesture boundaries leave the generation alone. The editor receipt keeps
+its own parameter ID and value. A later host write cannot replace them.
+Polling, capture and close check the window token. Reopening a preview
+establishes a fresh generation baseline. Each helper connection records
+touches separately while forwarding parameter changes to the processing
+bus. Insert editors collect those edits in a private bus.
+
+CLAP captures recordable global parameter
+events from plug-in-requested flushes and live global value events from
+processing while an editor is open. Per-note values, non-recordable events
+and host writes to the same parameter are excluded. The processing callback
+uses the prepared parameter inventory and fixed stack storage. It keeps at
+most one receipt per call and discards capture when a block exceeds 4,096
+input events, 64 host parameter writes or 128 output events. The receipt
+contains the captured value and belongs to that editor session. A close
+or parameter-inventory rescan retires the receipt.
+
+CLAP and VST3 cache native input labels alongside their layout. The label
+order matches the routable sidechain indices and omits zero-channel inputs.
+A native VST3 insert editor opened for inspection closes on the registered
+application owner before its component retires.
+
 ## AudioUnit process teardown
 
 An AudioUnit construction attempt can register global destructors even when

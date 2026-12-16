@@ -5,7 +5,10 @@ use super::*;
 use crate::{
     address::{EffectSelector, MixControl},
     ast::{AutomationLane, ParamValue, TimeRange},
-    automation::{encode_plugin_automation_param, is_pitch_bend_lane, resolve_effect_selector},
+    automation::{
+        NAMED_INSERT_AUTOMATION_PREFIX, encode_plugin_automation_param, is_native_automation_key,
+        is_pitch_bend_lane, named_insert_automation_matches, resolve_effect_selector,
+    },
 };
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -18,6 +21,7 @@ enum Owner {
 struct Binding {
     owner: Owner,
     parameter: String,
+    hosted: bool,
 }
 
 struct Targets<'a> {
@@ -27,7 +31,7 @@ struct Targets<'a> {
     lookup: &'a routing::OutputLookup<'a>,
     catalog: &'a routing::PortCatalog,
     presets: BTreeMap<&'a str, PresetId>,
-    preset_ids: Vec<PresetId>,
+    track_presets: Vec<&'a PresetDefinition>,
     inherited: BTreeMap<&'a str, Vec<usize>>,
 }
 impl Targets<'_> {
@@ -67,23 +71,83 @@ impl Targets<'_> {
             _ => Err(bad()),
         };
         let instrument = |index: usize| {
-            let mut name = parameter()?;
-            let parameter = if is_pitch_bend_lane(&name) {
-                "pitch_bend".to_owned()
-            } else {
-                if !synth_control::bind(&mut name)
-                    || output.presets[index].plugin.as_deref()
-                        != Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
-                {
-                    return Err(bad());
+            let preset = &output.presets[index];
+            let (parameter, hosted) = match a.parameter_identity() {
+                Some(ParameterIdentity::Hosted { id, .. }) => {
+                    let receiver = preset
+                        .source
+                        .as_deref()
+                        .zip(preset.plugin.as_deref())
+                        .and_then(|(format, plugin)| HostedReceiver::for_device(format, plugin))
+                        .ok_or_else(bad)?;
+                    (
+                        encode_plugin_automation_param(&receiver.score_key(*id, "")),
+                        true,
+                    )
                 }
-                encode_plugin_automation_param(&name)
+                _ => {
+                    let mut name = parameter()?;
+                    if name.starts_with(NAMED_INSERT_AUTOMATION_PREFIX) {
+                        let selector = preset
+                            .source
+                            .as_deref()
+                            .zip(preset.plugin.as_deref())
+                            .and_then(|(format, id)| {
+                                crate::authored::hosted_receiver::listed_selector(format, id)
+                            })
+                            .ok_or_else(bad)?;
+                        let key =
+                            crate::automation::named_insert_automation_parameter(&name, &selector)
+                                .filter(|key| !key.trim().is_empty())
+                                .ok_or_else(bad)?;
+                        (encode_plugin_automation_param(&key), true)
+                    } else if is_pitch_bend_lane(&name) {
+                        ("pitch_bend".to_owned(), false)
+                    } else {
+                        if !synth_control::bind(&mut name)
+                            || preset.plugin.as_deref()
+                                != Some(oc_device_schema::synth::SYNTH_PLUGIN_ID)
+                        {
+                            return Err(bad());
+                        }
+                        (encode_plugin_automation_param(&name), false)
+                    }
+                }
             };
             Ok(Binding {
                 owner: Owner::Track(index),
                 parameter,
+                hosted,
             })
         };
+        let at_effect_slot =
+            |owner, chain: &[score::Effect], slot: usize| -> Result<Option<Binding>> {
+                let device = &chain.get(slot).ok_or_else(bad)?.effect_type;
+                let parameter = match a.parameter_identity() {
+                    Some(ParameterIdentity::Hosted { id, .. }) => {
+                        let score::EffectType::Plugin(selector) = device else {
+                            return Err(bad());
+                        };
+                        HostedReceiver::parse(selector)
+                            .ok_or_else(bad)?
+                            .score_key(*id, "")
+                    }
+                    _ => parameter()?,
+                };
+                if parameter.starts_with(NAMED_INSERT_AUTOMATION_PREFIX)
+                    && !named_insert_automation_matches(device, &parameter)
+                {
+                    return Ok(None);
+                }
+                if let Some(bounds) = mapped {
+                    mapping::check_receiver(device, &parameter, bounds).map_err(|_| bad())?;
+                }
+                Ok(Some(Binding {
+                    owner,
+                    hosted: is_native_automation_key(&parameter),
+                    parameter: format!("fx{}.{}", slot + 1, parameter),
+                }))
+            };
         let effect = |key: Option<NodeOwner>, selector: &EffectSelector| {
             let (owner, chain) = if let Some(key) = key {
                 let i = *self.nodes.inserts.get(&key).ok_or_else(bad)?;
@@ -95,30 +159,12 @@ impl Targets<'_> {
                 )
             };
             let slot = resolve_effect_selector(chain, selector).map_err(|_| bad())?;
-            let parameter = parameter()?;
-            if let Some(bounds) = mapped {
-                mapping::check_receiver(&chain[slot].effect_type, &parameter, bounds)
-                    .map_err(|_| bad())?;
-            }
-            Ok(Binding {
-                owner,
-                parameter: format!("fx{}.{}", slot + 1, parameter),
-            })
-        };
-        let resolved_effect = |index: usize, slot: usize| {
-            let parameter = parameter()?;
-            if let Some(bounds) = mapped {
-                let device = &output.buses[index].effects[slot].effect_type;
-                mapping::check_receiver(device, &parameter, bounds).map_err(|_| bad())?;
-            }
-            Ok(Binding {
-                owner: Owner::Bus(index),
-                parameter: format!("fx{}.{}", slot + 1, parameter),
-            })
+            at_effect_slot(owner, chain, slot)
         };
         let gain = |owner| Binding {
             owner,
             parameter: String::new(),
+            hosted: false,
         };
         // A definition-level address reaches every performance of the
         // definition. Each performance owns its own fader, inserts and tail.
@@ -131,8 +177,10 @@ impl Targets<'_> {
         Ok(match a {
             Address::BusEffect {
                 bus, effect: fx, ..
-            } => vec![effect(Some(NodeOwner::Bus(bus.clone())), fx)?],
-            Address::MasterEffect { effect: fx, .. } => vec![effect(None, fx)?],
+            } => effect(Some(NodeOwner::Bus(bus.clone())), fx)?
+                .into_iter()
+                .collect(),
+            Address::MasterEffect { effect: fx, .. } => effect(None, fx)?.into_iter().collect(),
             Address::ClipOutputEffect { .. } => self
                 .lookup
                 .clip_output_effect_receivers(a, routing::ReceiverExpansion::Uses)
@@ -170,8 +218,9 @@ impl Targets<'_> {
                         .inserts
                         .get(&NodeOwner::Output(performance, port))
                         .ok_or_else(bad)?;
-                    resolved_effect(index, slot)
+                    at_effect_slot(Owner::Bus(index), &output.buses[index].effects, slot)
                 })
+                .filter_map(Result::transpose)
                 .collect::<Result<_>>()?,
             Address::ClipParameter {
                 clip,
@@ -209,6 +258,7 @@ impl Targets<'_> {
                     .map(|&i| NodeOwner::Output(self.ids[i], port.id.clone()))
                     .filter(|key| self.nodes.inserts.contains_key(key))
                     .map(|key| effect(Some(key), fx))
+                    .filter_map(Result::transpose)
                     .collect::<Result<_>>()?
             }
             Address::BusMix {
@@ -235,7 +285,7 @@ impl Targets<'_> {
                 for &i in tracks(clip, name)? {
                     let port = self
                         .catalog
-                        .resolve(self.preset_ids[i], selector)
+                        .resolve(self.track_presets[i].id, selector)
                         .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
                     if port.support == routing::PortSupport::NeedsFacts {
                         return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
@@ -281,6 +331,7 @@ fn prepare(
     c: &AutomationClip,
     pass: &Occurrence,
     patch: Option<&patch::PatchControl<'_>>,
+    hosted: bool,
 ) -> Result<AutomationLane> {
     let discrete = patch.is_some_and(patch::PatchControl::discrete);
     let bad = || gap(c.target.canonical_text(), PlaybackGap::AutomationWindow);
@@ -302,6 +353,17 @@ fn prepare(
                 position: Position::from_quarters(if discrete { q.max(w.start) } else { q }),
                 value: match patch {
                     Some(control) => control.point(control.native(&p.value)?)?,
+                    None if hosted => {
+                        let normalized = match p.value {
+                            Value::Number(value) => value,
+                            Value::Level(Level::Percent(percent)) => percent / 100.0,
+                            _ => return Err(bad()),
+                        };
+                        if !(0.0..=1.0).contains(&normalized) {
+                            return Err(bad());
+                        }
+                        ParamValue::Number(normalized)
+                    }
                     None => score_adapter::value(&p.value)?,
                 },
                 curve: p.curve.unwrap_or_default(),
@@ -401,18 +463,6 @@ pub(super) fn project(
         capabilities,
         purpose,
     } = options;
-    let local = input
-        .definitions()
-        .filter_map(|c| match &c.content {
-            ClipContent::Automation(a) => match &a.target {
-                Address::ClipParameter {
-                    clip, instrument, ..
-                } => Some((clip.as_str(), instrument.as_str())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
     let mut targets = Targets {
         tracks: BTreeMap::new(),
         nodes,
@@ -423,26 +473,42 @@ pub(super) fn project(
             .iter()
             .map(|preset| (preset.name.as_str(), preset.id))
             .collect(),
-        preset_ids: plan
+        track_presets: plan
             .instances
             .values()
-            .map(|instance| instance.preset.id)
+            .map(|instance| instance.preset)
             .collect(),
         ids: plan.instances.keys().copied().collect(),
         inherited: BTreeMap::new(),
     };
     for (i, instance) in plan.instances.values().enumerate() {
+        targets
+            .tracks
+            .entry(instance.clip.name.as_str())
+            .or_default()
+            .entry(instance.instrument.name.as_str())
+            .or_default()
+            .push(i);
+    }
+    let local = input
+        .definitions()
+        .filter_map(|c| match &c.content {
+            ClipContent::Automation(a) if lookup.accepts_automation_receiver(a) => {
+                match &a.target {
+                    Address::ClipParameter {
+                        clip, instrument, ..
+                    } => Some((clip.as_str(), instrument.as_str())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    for (i, instance) in plan.instances.values().enumerate() {
         let key = (
             instance.clip.name.as_str(),
             instance.instrument.name.as_str(),
         );
-        targets
-            .tracks
-            .entry(key.0)
-            .or_default()
-            .entry(key.1)
-            .or_default()
-            .push(i);
         let ids = targets.inherited.entry(&instance.preset.name).or_default();
         if !local.contains(&key) {
             ids.push(i)
@@ -465,10 +531,18 @@ pub(super) fn project(
         let ClipContent::Automation(c) = &pass.clip.content else {
             continue;
         };
-        if purpose == ScorePurpose::Midi && !c.target.parameter_identity().is_some_and(|parameter| {
-            matches!(parameter, ParameterIdentity::SchemaPath(path) if is_pitch_bend_lane(&path.joined()))
-                && matches!(c.target, Address::ClipParameter { .. } | Address::PresetParameter { .. })
-        }) {
+        if !c.has_valid_receiver_target() {
+            return Err(LowerError::InvalidProject);
+        }
+        if !lookup.accepts_automation_receiver(c) {
+            continue;
+        }
+        if purpose == ScorePurpose::Midi
+            && !c.target.parameter_identity().is_some_and(|parameter| {
+                matches!(parameter, ParameterIdentity::SchemaPath(path) if is_pitch_bend_lane(&path.joined()))
+                    && matches!(c.target, Address::ClipParameter { .. } | Address::PresetParameter { .. })
+            })
+        {
             continue;
         }
         if c.lfo.is_some() && pass.index != 0 {
@@ -519,9 +593,17 @@ pub(super) fn project(
                     plan.budget.payload(text.len())?;
                 }
             }
-            let name = crate::automation::decode_plugin_automation_param(&binding.parameter);
+            if binding.hosted && (!c.hold || c.lfo.is_some() || c.value_mapping.is_some()) {
+                return Err(gap(
+                    c.target.canonical_text(),
+                    PlaybackGap::AutomationWindow,
+                ));
+            }
+            let name = (!binding.hosted)
+                .then(|| crate::automation::decode_plugin_automation_param(&binding.parameter))
+                .flatten();
             let patch = name.as_deref().map(patch::PatchControl::new).transpose()?;
-            let mut lane = prepare(&clock, c, pass, patch.as_ref())?;
+            let mut lane = prepare(&clock, c, pass, patch.as_ref(), binding.hosted)?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,
@@ -758,4 +840,121 @@ fn gain(output: &mut score::Project, owner: Owner, lane: AutomationLane) -> Resu
         preserve_discontinuities: false,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    const SOURCE: &str = r##"
+@preset Keys | source: clap, plugin: "org.opencompose.fixture"
+@clip music
+  - voice | preset: Keys
+    C4 q
+@clip early | automation: clip(music).voice."Original title"#7, receiver: "clap:org.opencompose.fixture", hold, length: q
+  @0 25%
+@clip later | automation: clip(music).voice."New title"#7, receiver: "clap:org.opencompose.fixture", hold, length: q
+  @0 0.75
+@track Score
+  clip: music [0 - 4]
+@track Automation
+  clip: early [0 - 1]
+  clip: later [2 - 3]
+"##;
+
+    #[test]
+    fn hosted_controls_lower_by_native_id_and_remain_held_through_the_gap() {
+        let project = crate::authored::parse(SOURCE).unwrap();
+        let (_, reopened) =
+            crate::authored::serialize_and_reopen(&project, Default::default()).unwrap();
+        assert_eq!(reopened, project);
+        let score = project.lower().unwrap();
+        let lanes: Vec<_> = score.tracks[0].automation().collect();
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].param, lanes[1].param);
+        let native = crate::automation::decode_plugin_automation_param(&lanes[0].param).unwrap();
+        assert_eq!(
+            crate::automation::clap_automation_id(&native, "org.opencompose.fixture"),
+            Some(7)
+        );
+        assert_eq!(
+            lanes[0].time_range,
+            Some(range(Rational::zero(), Rational::from_i128(2)))
+        );
+        assert_eq!(lanes[0].points[0].value, ParamValue::Number(0.25));
+        assert_eq!(
+            lanes[1].time_range,
+            Some(range(Rational::from_i128(2), Rational::from_i128(4)))
+        );
+    }
+
+    #[test]
+    fn hosted_capture_receiver_change_keeps_source_and_disables_writes() {
+        let source = SOURCE.replacen(
+            "plugin: \"org.opencompose.fixture\"",
+            "plugin: \"org.opencompose.another\"",
+            1,
+        );
+        let project = crate::authored::parse(&source).unwrap();
+        let findings = project.validate();
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| {
+                    finding.code() == "authored.hosted_receiver_changed"
+                        && finding.severity() == validation::Severity::Warning
+                })
+                .count(),
+            2
+        );
+        assert!(
+            project.lower().unwrap().tracks[0]
+                .automation()
+                .next()
+                .is_none()
+        );
+        assert!(
+            crate::authored::serialize(&project)
+                .contains("receiver: \"clap:org.opencompose.fixture\"")
+        );
+        assert!(
+            crate::authored::parse(&SOURCE.replace(".\"Original title\"#7", ".filter.cutoff"))
+                .is_err()
+        );
+        assert!(
+            crate::authored::parse(
+                &SOURCE.replace("clap:org.opencompose.fixture", "Friendly Name")
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn hosted_vst3_capture_keeps_the_class_and_installation_pin() {
+        let class = "vst3:cid:00112233445566778899AABBCCDDEEFF";
+        let bound = format!("{class}#{}", "a".repeat(64));
+        let source = SOURCE
+            .replace(
+                "clap, plugin: \"org.opencompose.fixture\"",
+                &format!("vst3, plugin: \"{bound}\""),
+            )
+            .replace("clap:org.opencompose.fixture", &bound);
+        let project = crate::authored::parse(&source).unwrap();
+        let score = project.lower().unwrap();
+        let lane = score.tracks[0].automation().next().unwrap();
+        let key = crate::automation::decode_plugin_automation_param(&lane.param).unwrap();
+        let expected = if cfg!(windows) {
+            "native_vst3_33221100554477668899aabbccddeeff_7_"
+        } else {
+            "native_vst3_00112233445566778899aabbccddeeff_7_"
+        };
+        assert_eq!(key, expected);
+        let moved = source.replacen(&bound, &format!("{class}#{}", "b".repeat(64)), 1);
+        let moved = crate::authored::parse(&moved).unwrap();
+        assert!(
+            moved.lower().unwrap().tracks[0]
+                .automation()
+                .next()
+                .is_none()
+        );
+    }
 }

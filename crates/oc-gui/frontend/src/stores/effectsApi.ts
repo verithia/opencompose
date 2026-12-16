@@ -80,11 +80,27 @@ export const applyDevicePreset = (
 ) => invoke<ProjectSnapshot>("apply_device_preset", { id, target, effectIndex, device });
 
 
+export interface DetectorInventory {
+  labels: string[];
+  revision: number;
+  proof: { sample_rate: number; inventory: number | null };
+}
+
 export const setEffectSidechain = (
   target: string,
   effectIndex: number,
   source: string | null,
-) => invoke<ProjectSnapshot>("set_effect_sidechain", { target, effectIndex, source });
+  expectedRevision?: number,
+  inputPort?: number,
+  expectedPorts?: DetectorInventory,
+) => invoke<ProjectSnapshot>("set_effect_sidechain", {
+  target, effectIndex, source, ...(expectedRevision === undefined ? {} : { expectedRevision }),
+  ...(inputPort === undefined ? {} : { inputPort }),
+  ...(expectedPorts ? { expectedPorts } : {}),
+});
+
+export const effectSidechainPorts = (target: string, effectIndex: number) =>
+  invoke<DetectorInventory>("effect_sidechain_ports", { target, effectIndex });
 
 /**
  * Open one effect-parameter automation write. `param` is the device's own

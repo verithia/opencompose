@@ -1207,6 +1207,30 @@ mod tests {
     use oc_dsl::ast::{InstrumentPath, MixState, PresetDef, Project, ProjectProperties, Track};
 
     #[test]
+    fn hosted_lanes_split_at_identical_map_boundaries_after_seek() {
+        let root = super::mapped_transport_fixture();
+        let lanes = [root.clone(), root.clone(), root];
+        // Revisit the tempo change after crossing the meter boundary.
+        for (start, blocks) in [
+            (48_000 - 19, &[19, 128, 128, 92][..]),
+            (288_000 - 43, &[43, 128, 128, 100]),
+            (48_000 - 7, &[7, 34]),
+            (288_000, &[110]),
+        ] {
+            let mut offset = 0;
+            let total = blocks.iter().sum::<usize>();
+            for &expected in blocks {
+                for lane in &lanes {
+                    let at = lane.at_sample(start + offset as u64);
+                    assert_eq!(at.block_frames((total - offset).min(128)), expected);
+                }
+                offset += expected;
+            }
+            assert_eq!(offset, total);
+        }
+    }
+
+    #[test]
     fn mapped_transport_splits_boundaries_and_seeks_with_musical_bar_origin() {
         let root = super::mapped_transport_fixture();
         let before = root.at_sample(47993);

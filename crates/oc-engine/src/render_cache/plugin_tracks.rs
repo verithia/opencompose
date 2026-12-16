@@ -424,7 +424,18 @@ pub(super) fn render_tracks_via_lv2(
         let block_transport = transport.at_sample(transport.sample_pos + sample_pos);
         let frames =
             block_transport.block_frames((block_size as u64).min(remaining) as usize) as u32;
-        let block_end = sample_pos + frames as u64;
+        // An LV2 scalar control is fixed for one run. MIDI still keeps
+        // its offsets inside each block before the next control change.
+        let limit = sample_pos + u64::from(frames);
+        let block_end = events[event_idx..]
+            .iter()
+            .take_while(|event| event.time_samples < limit)
+            .find(|event| {
+                event.time_samples > sample_pos
+                    && matches!(event.event, MidiMessage::PluginParam { .. })
+            })
+            .map_or(limit, |event| event.time_samples);
+        let frames = (block_end - sample_pos) as u32;
         while event_idx < events.len() && events[event_idx].time_samples < block_end {
             let sample_offset = events[event_idx].time_samples.saturating_sub(sample_pos) as i32;
             queue_plugin_midi_event(instance, &events[event_idx].event, sample_offset)?;
@@ -433,11 +444,9 @@ pub(super) fn render_tracks_via_lv2(
         if frames == 0 {
             break;
         }
-        let output = instance
-            .process_block_with_transport(frames, Some(block_transport))
-            .to_vec();
+        let output = instance.process_block_with_transport(frames, Some(block_transport));
         for buffer in &mut buffers {
-            buffer.extend_from_slice(&output);
+            buffer.extend_from_slice(output);
         }
         crate::processing_failure::effect(instance, None).map_err(|error| error.to_string())?;
         sample_pos += frames as u64;

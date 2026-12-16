@@ -1266,3 +1266,33 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
         crate::project_data::content_sha256(&path).unwrap()
     );
 }
+
+#[test]
+fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_own_edit_paths() {
+    for name in [
+        "clip_route_options",
+        "clip_detector_ports",
+        "clip_hosted_automation_controls",
+        "create_clip_hosted_automation",
+        "open_plugin_gui",
+        "close_plugin_gui",
+        "open_insert_automation_controls",
+        "poll_insert_automation_editor",
+        "close_insert_automation_editor",
+        "create_insert_automation_clip",
+        "poll_plugin_host_events",
+        "poll_plugin_gui_closed",
+        "clip_edit_output",
+    ] {
+        assert!(clip_command(name), "desktop blocked {name}");
+    }
+    for name in [
+        "create_native_plugin_automation_clip",
+        "create_listed_plugin_automation_clip",
+        "set_effect_sidechain",
+        "apply_plugin_state",
+        "add_automation_point",
+    ] {
+        assert!(!clip_command(name), "score operation admitted: {name}");
+    }
+}

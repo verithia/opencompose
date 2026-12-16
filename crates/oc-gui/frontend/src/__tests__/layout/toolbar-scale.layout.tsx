@@ -10,7 +10,7 @@
  *
  * Run with `npm run layout-check`.
  */
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { render, waitFor } from "@solidjs/testing-library";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -19,6 +19,7 @@ import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { Toolbar } from "../../components/Toolbar";
+import { ClipTimeline } from "../../components/ClipTimeline";
 import { Timeline } from "../../components/Timeline";
 import { Brand } from "../../components/Brand";
 import { AiPanel } from "../../components/AiPanel";
@@ -33,17 +34,18 @@ function stylesheet(): string {
   const imports = [...manifest.matchAll(/@import\s+"([^"]+)";/g)]
     .map((match) => path.resolve(STYLE_ROOT, match[1]));
   expect(imports.length).toBeGreaterThan(10);
+  imports.push(path.resolve(STYLE_ROOT, "../components/ClipTimeline.css"));
   return imports
     .map((file) => `/* ${path.basename(file)} */\n${readFileSync(file, "utf8")}`)
     .join("\n");
 }
 
-function mountFixture(includeTimeline: boolean, includeAi = false) {
+function mountFixture(includeTimeline: boolean | "clip", includeAi = false) {
   return render(() => <>
     <Brand />
     <Toolbar />
     {includeTimeline && <div class="daw-body"><div class="daw-main">
-      <div class="split-top" style={{ height: "100%" }}><Timeline /></div>
+      <div class="split-top" style={{ height: "100%" }}>{includeTimeline === "clip" ? <ClipTimeline /> : <Timeline />}</div>
     </div>{includeAi && <aside class="right-sidebar" style={{ width: "360px" }}><AiPanel /></aside>}</div>}
   </>);
 }
@@ -75,7 +77,7 @@ html, body { margin: 0; height: 100%; }
 </html>`;
 }
 
-function fixtureHtml(scale: number, platform = "macos", includeTimeline = false): string {
+function fixtureHtml(scale: number, platform = "macos", includeTimeline: boolean | "clip" = false): string {
   const mounted = mountFixture(includeTimeline);
   try { return frozenFixtureHtml(mounted.container, scale, platform); }
   finally { mounted.unmount(); }
@@ -267,6 +269,53 @@ describe("the toolbar at a large interface scale", () => {
 describe("the brand corner leaves the actual timeline controls reachable", () => {
   for (const platform of ["macos", "windows", "linux"]) {
     for (const scale of [0.7, 1, 1.5]) {
+      it(`${platform} at ${scale}x shares one divider with the authored clip ruler`, async () => {
+        const page = await browser.newPage();
+        const documentState = vi.spyOn(store, "authored");
+        const rows = vi.spyOn(store, "authoredRows").mockReturnValue([{
+          id: 1, name: "Row", muted: false, placements: [{
+            id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",
+            start: 0, end: 4, pass: 4, offset: 0, muted: false, data: { instruments: [] },
+          }],
+        }]);
+        try {
+          for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
+            await page.setViewportSize({ width, height: Math.round(900 / scale) });
+            documentState.mockReturnValue({
+              project: { tracks: [], buses: [] },
+              playback_gap: width === 640 ? { code: "missing", message: "Playback unavailable" } : null,
+            });
+            await page.setContent(fixtureHtml(scale, platform, "clip"));
+            const geometry = await page.evaluate(theme => {
+              document.documentElement.dataset.theme = theme;
+              const brand = document.querySelector(".brand-block")!;
+              const axis = document.querySelector(".clip-axis")!;
+              return {
+                warningTop: document.querySelector(".clip-warning")?.getBoundingClientRect().top,
+                scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
+                rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
+                  document.querySelector(selector)!.getBoundingClientRect().height),
+                noteHeight: document.querySelector(".clip-picture svg")!.getBoundingClientRect().height,
+                delta: brand.getBoundingClientRect().bottom - axis.getBoundingClientRect().bottom,
+                corner: getComputedStyle(brand).borderBottom,
+                ruler: getComputedStyle(axis).borderBottom,
+              };
+            }, width === 640 ? "signal" : "ivory");
+            if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
+            else expect(geometry.warningTop).toBeUndefined();
+            expect(geometry.rowHeights).toEqual([54, 54, 54]);
+            expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
+            expect(geometry.corner).toMatch(/^1px solid/);
+            expect(geometry.corner).toBe(geometry.ruler);
+            expect(Math.abs(geometry.delta)).toBeLessThanOrEqual(0.5);
+          }
+        } finally {
+          rows.mockRestore();
+          documentState.mockRestore();
+          await page.close();
+        }
+      });
+
       it(`${platform} at ${scale}x keeps Add Track below the brand at ordinary and narrow widths`, async () => {
         expect(store.project.tracks).toHaveLength(0);
         const page = await browser.newPage();
@@ -274,8 +323,12 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
           for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
             await page.setContent(fixtureHtml(scale, platform, true));
-            const geometry = await page.evaluate(() => {
-              const brand = document.querySelector(".brand-block")!.getBoundingClientRect();
+            const geometry = await page.evaluate(theme => {
+              document.documentElement.dataset.theme = theme;
+              const brand = document.querySelector(".brand-block")!;
+              const ruler = document.querySelector(".timeline-ruler")!;
+              const brandStyle = getComputedStyle(brand);
+              const rulerStyle = getComputedStyle(ruler);
               const toolbar = document.querySelector(".daw-toolbar")!.getBoundingClientRect();
               const body = document.querySelector(".daw-body")!.getBoundingClientRect();
               const spacer = document.querySelector(".timeline-ruler-spacer")!.getBoundingClientRect();
@@ -287,11 +340,16 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 return hit === add || (hit !== null && add.contains(hit));
               });
               return {
-                brandBottom: brand.bottom, rowTop: row.top, spacerBottom: spacer.bottom,
+                brandBottom: brand.getBoundingClientRect().bottom,
+                rulerBottom: ruler.getBoundingClientRect().bottom,
+                brandBorder: brandStyle.borderBottom, rulerBorder: rulerStyle.borderBottom,
+                rowTop: row.top, spacerBottom: spacer.bottom,
                 toolbarBottom: toolbar.bottom, bodyTop: body.top,
                 addWidth: addBox.width, addHeight: addBox.height, reachable,
               };
-            });
+            }, width === 640 ? "signal" : "ivory");
+            expect(geometry.brandBorder).toBe(geometry.rulerBorder);
+            expect(Math.abs(geometry.brandBottom - geometry.rulerBottom)).toBeLessThanOrEqual(0.5);
             expect(geometry.brandBottom, `${width}px: brand paints into the add-track row`).toBeLessThanOrEqual(geometry.rowTop + 0.5);
             expect(geometry.brandBottom).toBeLessThanOrEqual(geometry.spacerBottom + 0.5);
             expect(geometry.bodyTop).toBeGreaterThanOrEqual(geometry.toolbarBottom - 0.5);

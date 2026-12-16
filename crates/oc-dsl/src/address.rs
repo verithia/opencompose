@@ -830,6 +830,7 @@ pub enum MixCanonical {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub enum SidechainOwner {
+    Master,
     Bus(String),
     Clip {
         clip: String,
@@ -870,6 +871,7 @@ impl RouteDestination {
                 input,
             } => {
                 let head = match owner {
+                    SidechainOwner::Master => "master".into(),
                     SidechainOwner::Bus(name) => {
                         format!("bus({})", format_address_name(name))
                     }
@@ -900,6 +902,7 @@ impl RouteDestination {
                 input,
             } => {
                 let owner = match owner {
+                    SidechainOwner::Master => "master".into(),
                     SidechainOwner::Bus(name) => format!("bus:{name}"),
                     SidechainOwner::Clip {
                         clip,
@@ -931,6 +934,7 @@ pub enum CanonicalRouteDestination {
 /// Canonical owner of a sidechain receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalSidechainOwner {
+    Master,
     Bus(String),
     Clip {
         clip: String,
@@ -951,6 +955,7 @@ impl RouteDestination {
                 input,
             } => {
                 let owner = match owner {
+                    SidechainOwner::Master => CanonicalSidechainOwner::Master,
                     SidechainOwner::Bus(name) => CanonicalSidechainOwner::Bus(name.clone()),
                     SidechainOwner::Clip {
                         clip,
@@ -2234,16 +2239,8 @@ pub fn parse_route_destination(input: &str) -> Result<RouteDestination, AddressP
         );
     }
     match root {
-        DestRoot::Master => {
-            if let Some(first) = segments.first() {
-                return Err(AddressParseError::new(
-                    AddressParseErrorKind::RouteDestinationShape,
-                    first.start,
-                    "master route destination takes no trailing segments",
-                ));
-            }
-            Ok(RouteDestination::Master)
-        }
+        DestRoot::Master if segments.is_empty() => Ok(RouteDestination::Master),
+        DestRoot::Master => parse_channel_sidechain(SidechainOwner::Master, &segments, root_end),
         DestRoot::Preset(preset) => Err(AddressParseError::new(
             AddressParseErrorKind::PresetNotRouteDestination,
             root_end.saturating_sub(preset.len()),
@@ -2270,6 +2267,14 @@ fn parse_bus_sidechain(
     if segments.is_empty() {
         return Ok(RouteDestination::Bus(bus));
     }
+    parse_channel_sidechain(SidechainOwner::Bus(bus), segments, root_end)
+}
+
+fn parse_channel_sidechain(
+    owner: SidechainOwner,
+    segments: &[Segment],
+    root_end: usize,
+) -> Result<RouteDestination, AddressParseError> {
     match segments {
         [
             Segment {
@@ -2289,7 +2294,7 @@ fn parse_bus_sidechain(
                 }
             }?;
             Ok(RouteDestination::Sidechain {
-                owner: SidechainOwner::Bus(bus),
+                owner,
                 effect: effect.clone(),
                 input,
             })
@@ -2297,7 +2302,7 @@ fn parse_bus_sidechain(
         [first, ..] => Err(AddressParseError::new(
             AddressParseErrorKind::RouteDestinationShape,
             first.start,
-            "a sidechain route destination is `<bus>.fxN.sidechainN` or `<bus>.fx(<label>).sidechainN`",
+            "address a sidechain as `<channel>.fxN.sidechainN` or `<channel>.fx(<label>).sidechainN`",
         )),
         [] => Err(AddressParseError::new(
             AddressParseErrorKind::RouteDestinationShape,

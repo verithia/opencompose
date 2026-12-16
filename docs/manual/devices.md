@@ -25,6 +25,27 @@ controls as they are; see [Effects](dsl.md#effects).
 
 Route an external key to `drums.fx1.sidechain1` in the sending output's `routes:` list. The detector receives that signal without adding it to the mix. See [Mixer routing](../mixer-routing.md).
 
+### Connect a detector and automate a plug-in
+
+In the clip editor, add a route from the sending output and choose **Connect
+sidechain**. Choose an insert on a bus, the master or an instrument
+output, then select its key input. Look for instrument inserts under their
+output name or port number. Keep the normal send to hear the source as well. Several sends can feed the same
+detector. A hosted insert can listen to one selected key port at a time.
+Inspect the inputs again after changing the device or its audio configuration.
+
+For a hosted instrument or main-output insert, select a parameter from the
+list in the clip editor. For a bus or master insert, open **Mixer**, select
+the channel and expand the insert. In a supported CLAP or VST3 editor you can also choose **Pick parameter**
+and move the control. Choose **Create automation clip** to hold the captured
+value over the loop selection or current bar. CLAP and VST3 bind by plug-in and control ID.
+For VST2, Audio Units and LV2, pick a uniquely named control from the list.
+Instrument automation uses a 0–1 range, as do CLAP and VST3 inserts.
+VST2, Audio Unit and LV2 inserts use the plug-in's own units.
+A shared clip applies its instrument automation to all its placements. Make
+a placement independent first to change only that performance. Replacing the plug-in leaves the curve inactive until the
+original target returns. Undo removes the placement and its definition together.
+
 ### Fractions and percentages
 
 Fraction-valued controls take bare physical numbers. `compression: mix=0.4` and

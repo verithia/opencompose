@@ -119,6 +119,7 @@ struct Tone {
     out_l: *mut f32,
     out_r: *mut f32,
     atom_in: *const u8,
+    output_level: *const f32,
     sample_rate: f64,
     phase: f64,
     frequency: f64,
@@ -133,6 +134,7 @@ impl Default for Tone {
             out_l: std::ptr::null_mut(),
             out_r: std::ptr::null_mut(),
             atom_in: std::ptr::null(),
+            output_level: std::ptr::null(),
             sample_rate: 48_000.0,
             phase: 0.0,
             frequency: 440.0,
@@ -354,6 +356,7 @@ unsafe extern "C" fn tone_connect_port(handle: Lv2Handle, port: u32, data: *mut 
         0 => tone.out_l = data as *mut f32,
         1 => tone.out_r = data as *mut f32,
         2 => tone.atom_in = data as *const u8,
+        3 => tone.output_level = data as *const f32,
         _ => {}
     }
 }
@@ -384,6 +387,12 @@ fn midi(message: &[u8], tone: &mut Tone) {
 
 unsafe extern "C" fn tone_run(handle: Lv2Handle, frames: u32) {
     let tone = unsafe { &mut *(handle as *mut Tone) };
+    let output_level = if tone.output_level.is_null() {
+        1.0
+    } else {
+        // SAFETY: the host connects this control to a scalar that lives through run.
+        unsafe { *tone.output_level }
+    };
     let mut events: Vec<(usize, [u8; 3])> = Vec::new();
     if !tone.atom_in.is_null() {
         let atom_size = unsafe { *(tone.atom_in as *const u32) } as usize;
@@ -418,7 +427,7 @@ unsafe extern "C" fn tone_run(handle: Lv2Handle, frames: u32) {
             if tone.phase >= std::f64::consts::TAU {
                 tone.phase -= std::f64::consts::TAU;
             }
-            sample as f32
+            sample as f32 * output_level
         } else {
             0.0
         };

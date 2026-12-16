@@ -13,8 +13,8 @@ import {
   makeTrack,
 } from "../setup";
 import { store } from "../../stores/project";
-import { ConnectionDetail } from "../../components/ConnectionDetail";
-import type { RoutingEdge } from "../../components/BusGraph";
+import { ConnectionDetail, removeConnection } from "../../components/ConnectionDetail";
+import { edgeSourceNode, type RoutingEdge } from "../../components/BusGraph";
 import type { Project } from "../../types/project";
 
 const UNDO_NONE = {
@@ -69,7 +69,12 @@ function renderDetail(initial: RoutingEdge) {
           <ConnectionDetail
             edge={current}
             onSelectEdge={(next) => setEdge(next)}
-            onClose={(focus) => { closed.push(focus); setEdge(null); }}
+            onRemove={async (selected) => {
+              if (await removeConnection(selected)) {
+                closed.push(edgeSourceNode(selected));
+                setEdge(null);
+              }
+            }}
           />
         )
         : <div class="connection-detail closed" />;

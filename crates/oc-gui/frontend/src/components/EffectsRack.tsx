@@ -18,6 +18,8 @@ import { EffectIcon } from "./effectIcons";
 import { GainAutomationEditor } from "./GainAutomationEditor";
 import { EffectAutomation } from "./EffectAutomation";
 import { effectDeviceId, type DeviceId } from "../devices/effectIds";
+import { SidechainInput, sidechainOwner, sidechainSource } from "./SidechainInput";
+import { InsertAutomationControls } from "./InsertAutomationControls";
 
 // Compile error when a device id above has no colour.
 const DEVICE_COLORS: Record<DeviceId, string> = {
@@ -251,8 +253,18 @@ export function EffectsRack(props: {
                       />
                     )}
                   </Show>
+                  <Show when={typeof effect().effect_type === "object" && !props.target.startsWith("preset:")
+                    ? (effect().effect_type as { Plugin: string }).Plugin : null}>
+                    {plugin => <InsertAutomationControls owner={props.target} index={index} plugin={plugin()} />}
+                  </Show>
                   <Show when={device()?.ports?.some((port) => port.kind === "control")}>
                     <ControlInputRow target={props.target} index={index} />
+                  </Show>
+                  <Show when={effectDeviceId(effect().effect_type) !== "dynamic-eq"
+                    && (device()?.ports?.some(port => port.kind === "audio" && !port.sums)
+                      || typeof effect().effect_type === "object"
+                      || sidechainSource(props.effects, sidechainOwner(props.target)?.input_routes, index))}>
+                    <SidechainInput owner={props.target} index={index} />
                   </Show>
                 </Show>
               </div>

@@ -28,6 +28,7 @@ import { BuildProgressChip } from "./components/BuildProgressChip";
 import { Toolbar } from "./components/Toolbar";
 import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
 import { ClipEditor } from "./components/ClipEditor";
+import { AuthoredMixerInserts } from "./components/AuthoredMixerInserts";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
 import { DslEditor } from "./components/DslEditor";
@@ -563,7 +564,7 @@ export default function App() {
               {/* Tab strip header */}
               <div class="bottom-panel-tabs">
                 <For each={store.authored() ? BOTTOM_MODES.filter(id => id === "history" ||
-                  (id === "clips" && !panelStore.getFloating(id)) || id === panelStore.bottomMode()) : BOTTOM_MODES}>
+                  ((id === "clips" || id === "mixer") && !panelStore.getFloating(id)) || id === panelStore.bottomMode()) : BOTTOM_MODES}>
                   {(mode) => {
                     // Don't show "detail" in the tab strip — it's opened by interaction only
                     if (mode === "detail") return null;
@@ -879,6 +880,7 @@ function BottomPanelContent(props: { mode: BottomMode }) {
   return (
     <Switch>
       <Match when={store.authored() && props.mode === "clips"}><ClipEditor /></Match>
+      <Match when={store.authored() && props.mode === "mixer"}><AuthoredMixerInserts /></Match>
       <Match when={store.authored() && props.mode !== "history"}>
         <div class="clip-empty">
           {i18n.t("arrangement.scoreOnly")}

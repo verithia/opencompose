@@ -16,6 +16,7 @@ use std::ffi::{CString, c_void};
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use clap_sys::audio_buffer::clap_audio_buffer;
@@ -56,6 +57,8 @@ pub use control::{
 };
 mod lifetime;
 use lifetime::ClapCore;
+mod native_touch;
+use native_touch::{NativeParamOutput, NativeTouches};
 
 /// Opaque editor lease retaining native ownership across queued main-thread work.
 pub struct GuiPtrs {
@@ -513,6 +516,17 @@ impl GuiPtrs {
         if result.is_err() {
             // SAFETY: this GUI lease retains the native core throughout close.
             unsafe { Self::close_session(self.plugin, self.gui, &mut session) };
+        } else {
+            match &self.owner {
+                GuiOwner::Instance(core) => {
+                    core.host.native_touches.open_editor();
+                    if core.host.gui_close_pending.load(Ordering::Acquire) {
+                        core.host.native_touches.close_editor();
+                    }
+                }
+                #[cfg(test)]
+                GuiOwner::Fixture => {}
+            }
         }
         result
     }
@@ -592,6 +606,11 @@ impl GuiPtrs {
             .session
             .try_lock()
             .map_err(|_| "The CLAP editor is busy; retry after its current operation finishes")?;
+        match &self.owner {
+            GuiOwner::Instance(core) => core.host.native_touches.close_editor(),
+            #[cfg(test)]
+            GuiOwner::Fixture => {}
+        }
         // SAFETY: this GUI lease retains the native core throughout close.
         unsafe { Self::close_session(self.plugin, self.gui, &mut session) };
         if let Some(fault) = session.failure.first_fault() {
@@ -657,7 +676,7 @@ pub struct PluginParam {
 /// array it was given.
 #[derive(Debug, Clone, Default)]
 struct AudioPortInfo {
-    name: Option<std::sync::Arc<str>>,
+    name: Option<Arc<str>>,
     channels: u32,
     flags: u32,
 }
@@ -689,6 +708,7 @@ struct CachedParam {
 #[derive(Default)]
 struct ParamCache {
     by_name: HashMap<String, CachedParam>,
+    by_id: HashMap<u32, CachedParam>,
     valid: bool,
 }
 
@@ -700,6 +720,17 @@ impl From<&PluginParam> for CachedParam {
             max: param.max,
             flags: param.flags,
         }
+    }
+}
+
+impl PluginParam {
+    pub fn automatable(&self) -> bool {
+        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_AUTOMATABLE != 0
+            && self.flags & clap_sys::ext::params::CLAP_PARAM_IS_READONLY == 0
+    }
+
+    pub fn stepped(&self) -> bool {
+        self.flags & clap_sys::ext::params::CLAP_PARAM_IS_STEPPED != 0
     }
 }
 
@@ -741,7 +772,11 @@ pub struct ClapInstance {
     prepared_gui: usize,
     prepared_midi1: bool,
     prepared_parameters: Vec<PluginParam>,
+    prepared_parameter_revision: u64,
 }
+
+type ClapParamFlush =
+    unsafe extern "C" fn(*const clap_plugin, *const clap_input_events, *const clap_output_events);
 
 enum ClapPendingEvent {
     Note(NoteEvent),
@@ -856,6 +891,7 @@ struct ClapHostData {
     audio_busy: std::sync::atomic::AtomicBool,
     main_callback_pending: std::sync::atomic::AtomicBool,
     gui_close_pending: std::sync::atomic::AtomicBool,
+    native_touches: NativeTouches,
     /// Flag set by plugin when it wants a param flush (via request_flush callback)
     flush_requested: std::sync::atomic::AtomicBool,
     /// Flag set when plugin's GUI is closed (by the plugin or native window close)
@@ -1000,6 +1036,7 @@ impl ClapInstance {
         self.prepared_gui = self.read_gui_ext().map_or(0, |gui| gui as usize);
         self.prepared_midi1 = self.read_supports_midi1_input();
         self.prepared_parameters = self.core.refresh_parameters()?;
+        self.prepared_parameter_revision = self.core.parameter_revision.load(Ordering::Acquire);
         self.core
             .host
             .params_changed
@@ -1179,17 +1216,9 @@ impl ClapInstance {
                         })
                         .unwrap_or(false))
                     .then(|| {
-                        let name: Vec<_> = info
-                            .name
-                            .iter()
-                            .copied()
-                            .take_while(|byte| *byte != 0)
-                            .map(|byte| byte as u8)
-                            .collect();
+                        let name = control::bounded_parameter_text(&info.name);
                         AudioPortInfo {
-                            name: (!name.is_empty()).then(|| {
-                                std::sync::Arc::from(String::from_utf8_lossy(&name).as_ref())
-                            }),
+                            name: (!name.is_empty()).then(|| Arc::from(name)),
                             channels: info.channel_count,
                             flags: info.flags,
                         }
@@ -1250,24 +1279,23 @@ impl ClapInstance {
         }
     }
 
-    /// Sidechain input ports: declared inputs after the main one.
-    pub fn sidechain_input_count(&self) -> usize {
-        self.audio_ports
-            .inputs
-            .iter()
-            .skip(1)
-            .filter(|port| port.channels > 0 && port.flags & CLAP_AUDIO_PORT_IS_MAIN == 0)
-            .count()
-    }
-
-    /// Absolute input port index of the `index`-th sidechain port.
-    pub fn sidechain_input_port(&self, index: usize) -> Option<usize> {
+    fn sidechain_inputs(&self) -> impl Iterator<Item = (usize, &AudioPortInfo)> {
         self.audio_ports
             .inputs
             .iter()
             .enumerate()
             .skip(1)
             .filter(|(_, port)| port.channels > 0 && port.flags & CLAP_AUDIO_PORT_IS_MAIN == 0)
+    }
+
+    /// Sidechain input ports: declared inputs after the main one.
+    pub fn sidechain_input_count(&self) -> usize {
+        self.sidechain_inputs().count()
+    }
+
+    /// Absolute input port index of the `index`-th sidechain port.
+    pub fn sidechain_input_port(&self, index: usize) -> Option<usize> {
+        self.sidechain_inputs()
             .nth(index)
             .map(|(port_index, _)| port_index)
     }
@@ -1316,6 +1344,7 @@ impl ClapInstance {
             audio_busy: std::sync::atomic::AtomicBool::new(false),
             main_callback_pending: std::sync::atomic::AtomicBool::new(false),
             gui_close_pending: std::sync::atomic::AtomicBool::new(false),
+            native_touches: NativeTouches::default(),
             flush_requested: std::sync::atomic::AtomicBool::new(false),
             gui_closed: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
@@ -1376,6 +1405,7 @@ impl ClapInstance {
             prepared_gui: 0,
             prepared_midi1: false,
             prepared_parameters: Vec::new(),
+            prepared_parameter_revision: 0,
         };
 
         // SAFETY: The owning Core retains this plugin descriptor and its module until native finalization, so copying this callback does not outlive its code.
@@ -1614,13 +1644,18 @@ impl ClapInstance {
     /// Rebuild the name lookup after the plugin's parameter list changed.
     fn rebuild_param_cache(&mut self) {
         let mut by_name = HashMap::new();
+        let mut by_id = HashMap::new();
         for param in &self.prepared_parameters {
             let cached = CachedParam::from(param);
+            if param.automatable() {
+                by_id.insert(param.id, cached);
+            }
             for key in param_keys(&param.name, &param.module) {
                 by_name.entry(key).or_insert(cached);
             }
         }
         self.param_cache.by_name = by_name;
+        self.param_cache.by_id = by_id;
         self.param_cache.valid = true;
     }
 
@@ -1658,6 +1693,13 @@ impl ClapInstance {
     /// Resolve one name through the cache, falling back to a full enumeration
     /// only when the cache does not know it.
     fn resolved_param(&mut self, name: &str) -> Option<CachedParam> {
+        if oc_dsl::automation::is_native_automation_key(name) {
+            let id = oc_dsl::automation::clap_automation_id(name, &self.plugin_id)?;
+            if !self.ensure_param_cache() {
+                return None;
+            }
+            return self.param_cache.by_id.get(&id).copied();
+        }
         match self.cached_param(name) {
             Some(param) => Some(param),
             None => self
@@ -1735,10 +1777,30 @@ impl ClapInstance {
         let Some(param) = self.resolved_param(name) else {
             return false;
         };
+        let value = if oc_dsl::automation::is_native_automation_key(name) {
+            if !(0.0..=1.0).contains(&value) {
+                return false;
+            }
+            crate::params::denormalize(value, param.min, param.max)
+        } else {
+            value
+        };
         self.set_cached_param(param, value)
     }
 
     pub fn get_param_by_name(&self, name: &str) -> Option<f64> {
+        if oc_dsl::automation::is_native_automation_key(name) {
+            let id = oc_dsl::automation::clap_automation_id(name, &self.plugin_id)?;
+            let parameter = self
+                .prepared_parameters
+                .iter()
+                .find(|parameter| parameter.id == id && parameter.automatable())?;
+            return Some(crate::params::normalize(
+                parameter.current,
+                parameter.min,
+                parameter.max,
+            ));
+        }
         let target = normalize_param_name(name);
         self.prepared_parameters
             .iter()
@@ -1754,6 +1816,9 @@ impl ClapInstance {
     /// Unlike `set_param_by_name`, this preserves automation timing within the
     /// block and rejects read-only/non-automatable parameters.
     pub fn queue_param_by_name(&mut self, name: &str, value: f64, sample_offset: u32) -> bool {
+        if oc_dsl::automation::is_native_automation_key(name) {
+            return self.queue_param_normalized_by_name(name, value, sample_offset);
+        }
         if sample_offset >= self.max_frames {
             return false;
         }
@@ -1779,7 +1844,14 @@ impl ClapInstance {
         let Some(param) = self.resolved_param(name) else {
             return false;
         };
-        let actual = param.min + value.clamp(0.0, 1.0) * (param.max - param.min);
+        let actual = if oc_dsl::automation::is_native_automation_key(name) {
+            if !(0.0..=1.0).contains(&value) {
+                return false;
+            }
+            crate::params::denormalize(value, param.min, param.max)
+        } else {
+            param.min + value.clamp(0.0, 1.0) * (param.max - param.min)
+        };
         self.queue_cached_param(param, actual, sample_offset)
     }
 
@@ -1831,37 +1903,61 @@ impl ClapInstance {
     /// input events to let it process any pending GUI-initiated param changes,
     /// then clear the flush flag.
     pub fn flush_params(&mut self) {
-        self.core
-            .host
-            .flush_requested
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-
-        let Some(params_ext) = self.params_ext() else {
+        if self.core.control_is_current() && !self.processing && self.needs_flush() {
+            if let Err(error) = self.core.apply_control_changes() {
+                log::error!("CLAP native parameter flush failed: {error}");
+            }
+            return;
+        }
+        let requested = self.core.host.flush_requested.swap(false, Ordering::AcqRel);
+        let Some(flush) = self.core.cached_parameter_flush() else {
             return;
         };
+        let event_list = EventList {
+            failure: &self.failure,
+            events: &[],
+        };
+        let input_events = clap_input_events {
+            ctx: (&event_list as *const EventList<'_>).cast_mut().cast(),
+            size: Some(input_events_size),
+            get: Some(input_events_get),
+        };
+        let mut edits = NativeParamOutput::for_active_flush(
+            &self.core.host,
+            &self.param_cache.by_id,
+            self.prepared_parameter_revision,
+            requested,
+        );
+        let output_events = edits.events();
+        let _ = self.foreign(ClapOperation::ParameterFlush, || {
+            // SAFETY: the admitted owner retains the cached callback and lends both stack lists to this synchronous flush.
+            unsafe { clap_guard::flush(flush, self.plugin, &input_events, &output_events) }?;
+            edits.commit();
+            Ok(())
+        });
+    }
 
-        // SAFETY: The strong Core retains the initialized plugin and its params extension while main-thread metadata preparation reads this immutable callback table.
-        if let Some(flush) = unsafe { (*params_ext).flush } {
-            // Empty input events
-            let empty_events: Vec<*const clap_event_header> = vec![];
-            let event_list = EventList {
-                failure: &self.failure,
-                events: &empty_events,
-            };
-            let input_events = clap_input_events {
-                ctx: &event_list as *const EventList as *mut _,
-                size: Some(input_events_size),
-                get: Some(input_events_get),
-            };
-            let output_events = clap_output_events {
-                ctx: ptr::null_mut(),
-                try_push: Some(output_events_push),
-            };
-            // SAFETY: The strong Core/module lease retains the initialized descriptor; control/audio admission surrounds this exact-signature shim and its borrowed arguments remain live until return.
-            let _ = self.foreign(ClapOperation::ParameterFlush, || unsafe {
-                clap_guard::flush(flush, self.plugin, &input_events, &output_events)
-            });
+    /// Latest recorded parameter edit within the current editor session.
+    pub fn native_touch(&self) -> Option<(u32, u32)> {
+        self.native_touch_receipt().map(|(receipt, _)| receipt)
+    }
+
+    /// Value recorded with this receipt, while it is still the current edit.
+    pub fn native_touch_value(&self, receipt: (u32, u32)) -> Option<f64> {
+        let (latest, value) = self.native_touch_receipt()?;
+        (latest == receipt).then_some(value)
+    }
+
+    fn native_touch_receipt(&self) -> Option<((u32, u32), f64)> {
+        if self.failure.failed() || self.core.host.params_changed.load(Ordering::Acquire) {
+            return None;
         }
+        self.core.host.native_touches.latest()
+    }
+
+    /// The persisted parameter address uses the plug-in and parameter IDs.
+    pub fn automation_key(&self, parameter: u32, label: &str) -> String {
+        oc_dsl::automation::clap_automation_key(&self.plugin_id, parameter, label)
     }
 
     /// Check if the plugin's GUI was closed externally (via native X button or plugin).
@@ -2274,11 +2370,13 @@ impl ClapInstance {
             get: Some(input_events_get),
         };
 
-        // Output events (we don't handle output events yet)
-        let output_events = clap_output_events {
-            ctx: ptr::null_mut(),
-            try_push: Some(output_events_push),
-        };
+        let mut edits = NativeParamOutput::for_process(
+            &self.core.host,
+            &self.param_cache.by_id,
+            self.prepared_parameter_revision,
+            &self.event_scratch,
+        );
+        let output_events = edits.events();
 
         // Preserve the plugin's declared port topology. Multi-output plugins
         // usually expose several stereo ports, not one oversized port, and the
@@ -2377,9 +2475,13 @@ impl ClapInstance {
         // SAFETY: The owning Core retains this plugin descriptor and its module until native finalization, so copying this callback does not outlive its code.
         if let Some(process_fn) = unsafe { (*self.plugin).process } {
             let status = self
-                // SAFETY: healthy-instance admission retains callback storage; borrowed arguments live through this exact-signature call.
-                .foreign(ClapOperation::Process, || unsafe {
-                    clap_guard::process(process_fn, self.plugin, &process)
+                .foreign(ClapOperation::Process, || {
+                    // SAFETY: admitted native owner and process list storage remain live during the call.
+                    let status = unsafe { clap_guard::process(process_fn, self.plugin, &process) }?;
+                    if status != clap_sys::process::CLAP_PROCESS_ERROR {
+                        edits.commit();
+                    }
+                    Ok(status)
                 })
                 .map_err(|fault| fault.describe_for("CLAP"))?;
             if status == clap_sys::process::CLAP_PROCESS_ERROR {
@@ -2532,10 +2634,13 @@ impl ClapInstance {
             size: Some(input_events_size),
             get: Some(input_events_get),
         };
-        let output_events = clap_output_events {
-            ctx: ptr::null_mut(),
-            try_push: Some(output_events_push),
-        };
+        let mut edits = NativeParamOutput::for_process(
+            &self.core.host,
+            &self.param_cache.by_id,
+            self.prepared_parameter_revision,
+            &clap_events,
+        );
+        let output_events = edits.events();
 
         // One buffer per declared port, in declaration order. CLAP indexes
         // process->audio_inputs and audio_outputs by that order, so omitting an
@@ -2648,9 +2753,13 @@ impl ClapInstance {
 
         // SAFETY: The owning Core retains this plugin descriptor and its module until native finalization, so copying this callback does not outlive its code.
         if let Some(process_fn) = unsafe { (*self.plugin).process } {
-            // SAFETY: healthy-instance admission retains callback storage; borrowed arguments live through this exact-signature call.
-            match self.foreign(ClapOperation::Process, || unsafe {
-                clap_guard::process(process_fn, self.plugin, &process)
+            match self.foreign(ClapOperation::Process, || {
+                // SAFETY: admitted native owner and process list storage remain live during the call.
+                let status = unsafe { clap_guard::process(process_fn, self.plugin, &process) }?;
+                if status != clap_sys::process::CLAP_PROCESS_ERROR {
+                    edits.commit();
+                }
+                Ok(status)
             }) {
                 Ok(clap_sys::process::CLAP_PROCESS_ERROR) => {
                     self.note_fault(ClapOperation::Process, Fault::process_error());
@@ -2791,6 +2900,12 @@ impl AudioEffect for ClapInstance {
     }
     fn supports_sidechain(&self) -> bool {
         self.has_sidechain_input()
+    }
+
+    fn sidechain_input_labels(&self) -> Vec<String> {
+        self.sidechain_inputs()
+            .map(|(_, port)| port.name.as_deref().unwrap_or_default().to_owned())
+            .collect()
     }
 
     fn set_param(&mut self, name: &str, value: f64) {
@@ -3051,10 +3166,10 @@ unsafe extern "C" fn host_params_rescan(
         // SAFETY: The non-null host descriptor belongs to the live Core, which retains its boxed callback context until plugin destruction completes.
         let host_data = unsafe { (*host).host_data } as *const ClapHostData;
         if !host_data.is_null() {
-            // SAFETY: The callback checks this context for null; the Core keeps its boxed host data at a stable address for the entire native callback lifetime.
-            unsafe { &*host_data }
-                .params_changed
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: The live Core retains this nonnull host callback context.
+            let host_data = unsafe { &*host_data };
+            host_data.params_changed.store(true, Ordering::Release);
+            host_data.native_touches.invalidate();
         }
     })
 }
@@ -3117,11 +3232,12 @@ unsafe extern "C" fn host_gui_closed(host: *const clap_host, _was_destroyed: boo
         let host_data = unsafe { (*host).host_data } as *const ClapHostData;
         if !host_data.is_null() {
             // SAFETY: this callback retains the host data until it returns.
-            unsafe { &*host_data }
+            let host_data = unsafe { &*host_data };
+            host_data.native_touches.close_editor();
+            host_data
                 .gui_close_pending
                 .store(true, std::sync::atomic::Ordering::Release);
-            // SAFETY: The callback checks this context for null; the Core keeps its boxed host data at a stable address for the entire native callback lifetime.
-            unsafe { &*host_data }
+            host_data
                 .gui_closed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3388,6 +3504,8 @@ mod audio_port_contract_tests {
         no_flush: Cell<bool>,
         gain_audio: Cell<bool>,
         reject_info: Cell<bool>,
+        native_edits: RefCell<Vec<clap_event_param_value>>,
+        process_edits: RefCell<Vec<clap_event_param_value>>,
     }
 
     #[link(name = "oc_clap_guard_fixture", kind = "static")]
@@ -3449,7 +3567,7 @@ mod audio_port_contract_tests {
     unsafe extern "C" fn fake_param_flush(
         plugin: *const clap_plugin,
         input: *const clap_input_events,
-        _: *const clap_output_events,
+        output: *const clap_output_events,
     ) {
         // SAFETY: The fixture retains this plugin allocation throughout flush.
         let effect = unsafe { fake(plugin) };
@@ -3493,6 +3611,15 @@ mod audio_port_contract_tests {
                 if event.param_id == 7 {
                     effect.value.set(event.value);
                 }
+            }
+        }
+        // SAFETY: the guarded caller lends the output list and callback for this flush.
+        if let Some(output) = unsafe { output.as_ref() }
+            && let Some(push) = output.try_push
+        {
+            for event in effect.native_edits.borrow_mut().drain(..) {
+                // SAFETY: the event and borrowed output are live until push returns.
+                unsafe { push(output, &event.header) };
             }
         }
     }
@@ -3578,7 +3705,7 @@ mod audio_port_contract_tests {
         // SAFETY: The host supplies exclusive writable storage for one CLAP metadata record for this synchronous get_info/get_port call.
         let info = unsafe { &mut *info };
         info.id = index;
-        info.name[0] = 0;
+        write_c_name(&mut info.name, &format!("Port {index}"));
         info.flags = if index == 0 {
             CLAP_AUDIO_PORT_IS_MAIN
         } else {
@@ -3621,6 +3748,15 @@ mod audio_port_contract_tests {
         let effect = unsafe { fake(plugin) };
         // SAFETY: The host lends this process descriptor and its counted channel arrays only for the synchronous fixture process callback.
         let process = unsafe { &*process };
+        // SAFETY: the process call retains its output list and one event until push returns.
+        if let Some(output) = unsafe { process.out_events.as_ref() }
+            && let Some(push) = output.try_push
+        {
+            for event in effect.process_edits.borrow_mut().drain(..) {
+                // SAFETY: the SDK output callback borrows the live event only for this call.
+                unsafe { push(output, &event.header) };
+            }
+        }
         *effect.seen_inputs.borrow_mut() = (0..process.audio_inputs_count)
             // SAFETY: The fixture indexes only below the process descriptor's supplied input/output count; the host retains these audio-port arrays throughout process.
             .map(|index| unsafe { (*process.audio_inputs.add(index as usize)).channel_count })
@@ -3750,6 +3886,8 @@ mod audio_port_contract_tests {
             no_flush: Cell::new(false),
             gain_audio: Cell::new(false),
             reject_info: Cell::new(false),
+            native_edits: RefCell::new(Vec::new()),
+            process_edits: RefCell::new(Vec::new()),
         });
         let effect_ptr = &mut *effect as *mut FakeEffect;
         effect.plugin.plugin_data = effect_ptr as *mut _;
@@ -3775,6 +3913,7 @@ mod audio_port_contract_tests {
             audio_busy: std::sync::atomic::AtomicBool::new(false),
             main_callback_pending: std::sync::atomic::AtomicBool::new(false),
             gui_close_pending: std::sync::atomic::AtomicBool::new(false),
+            native_touches: NativeTouches::default(),
             flush_requested: AtomicBool::new(false),
             gui_closed: AtomicBool::new(false),
             restart_requested: AtomicBool::new(false),
@@ -3814,6 +3953,7 @@ mod audio_port_contract_tests {
             prepared_gui: 0,
             prepared_midi1: false,
             prepared_parameters: Vec::new(),
+            prepared_parameter_revision: 0,
         };
         // SAFETY: The retained Core's boxed host keeps a stable address until
         // plugin destruction; the fixture uses it only during native flush.
@@ -3822,12 +3962,14 @@ mod audio_port_contract_tests {
             .set(&instance.core.host.host);
         instance.audio_ports = instance.read_audio_port_layout();
         instance.prepared_parameters = instance.core.refresh_parameters().unwrap();
+        instance.rebuild_param_cache();
         instance.activate().unwrap();
         instance
     }
 
     #[path = "authored_parameter_tests.rs"]
     mod authored_parameter_tests;
+    mod native_touch_tests;
 
     fn recorded(instance: &ClapInstance) -> (Vec<u32>, Vec<u32>, usize) {
         // SAFETY: This test plugin descriptor points to its owning FakeEffect allocation; the test keeps that allocation live and invokes the fixture on its owning thread.
@@ -3944,6 +4086,84 @@ mod audio_port_contract_tests {
         assert!(instance.queue_param_by_name("Gain", 0.5, 0));
         assert_eq!(calls(&instance), built + 1, "a rescan rebuilds the cache");
     }
+    #[test]
+    fn native_automation_flushing_ignores_host_writes_and_ineligible_events() {
+        let instance = fake_instance(vec![2], vec![2]);
+        let make_event = |id, value| {
+            param_event_to_clap(ParamEvent {
+                id,
+                value,
+                sample_offset: 0,
+            })
+        };
+        // SAFETY: the fixture remains live and all calls execute on its owner.
+        let fake = unsafe { fake(instance.plugin) };
+        let run_native_flush = || {
+            // SAFETY: the fixture's host descriptor is live throughout this request.
+            unsafe { host_params_request_flush(fake.host.get()) };
+            instance.core.apply_control_changes().unwrap();
+        };
+        fake.native_edits.borrow_mut().push(make_event(7, 0.99));
+        run_native_flush();
+        assert_eq!(instance.native_touch(), None, "startup flush");
+        instance.core.host.native_touches.open_editor();
+
+        fake.native_edits.borrow_mut().push(make_event(7, 0.8));
+        instance.queue_control_parameter("Gain", 0.8).unwrap();
+        run_native_flush();
+        assert_eq!(instance.native_touch(), None);
+
+        let mut suppressed = make_event(7, 0.2);
+        suppressed.header.flags = clap_sys::events::CLAP_EVENT_DONT_RECORD;
+        let mut per_note = make_event(7, 0.1);
+        per_note.note_id = 3;
+        let emit_native = |events| {
+            *fake.native_edits.borrow_mut() = events;
+            run_native_flush();
+        };
+        emit_native(vec![
+            suppressed,
+            per_note,
+            make_event(100, 0.9),
+            make_event(7, f64::NAN),
+        ]);
+        assert_eq!(instance.native_touch(), None);
+        emit_native(vec![make_event(7, 0.65), make_event(100, 0.9)]);
+        assert_eq!(instance.native_touch(), Some((1, 7)));
+        assert_eq!(instance.get_params()[0].current, 0.65);
+        emit_native(vec![make_event(7, 0.42)]);
+        assert_eq!(instance.native_touch(), Some((2, 7)));
+        assert_eq!(instance.get_params()[0].current, 0.42);
+    }
+
+    #[test]
+    fn native_automation_queues_clap_normalized_values_for_exact_plugin_id() {
+        let mut instance = fake_instance(vec![2, 0, 1], vec![2]);
+        assert_eq!(
+            instance.output_port_names().collect::<Vec<_>>(),
+            [Some("Port 0")]
+        );
+        assert_eq!(instance.sidechain_input_labels(), ["Port 2"]);
+        assert_eq!(instance.sidechain_input_port(0), Some(2));
+
+        instance.prepared_parameters[0].min = 10.0;
+        instance.prepared_parameters[0].max = 30.0;
+        instance.rebuild_param_cache();
+        let renamed = instance.automation_key(7, "Former title");
+        let foreign = oc_dsl::automation::clap_automation_key("another.plugin", 7, "Gain");
+        assert!(instance.queue_param_by_name(&renamed, 0.25, 9));
+        assert!(!instance.queue_param_by_name(&foreign, 0.25, 9));
+        assert!(!instance.queue_param_by_name(&renamed, f64::NAN, 9));
+        assert!(matches!(
+            instance.pending_events.as_slice(),
+            [ClapPendingEvent::Param(ParamEvent {
+                id: 7,
+                value: 15.0,
+                sample_offset: 9
+            })]
+        ));
+    }
+
     #[test]
     fn editor_controls_are_validated_queued_and_applied_on_main_before_readback() {
         let instance = fake_instance(vec![2], vec![2]);

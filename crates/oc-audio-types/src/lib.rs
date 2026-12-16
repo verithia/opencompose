@@ -393,6 +393,15 @@ pub trait AudioEffect: Send {
         false
     }
 
+    /// Labels in the same order as routable sidechain input indices.
+    fn sidechain_input_labels(&self) -> Vec<String> {
+        if self.supports_sidechain() {
+            vec![String::new()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn sidechain_source(&self) -> Option<&str> {
         None
     }

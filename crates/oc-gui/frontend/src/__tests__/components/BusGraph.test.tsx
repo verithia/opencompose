@@ -3,7 +3,8 @@
  * Tests node rendering, click selection, hover, and edge drawing.
  */
 import { describe, it, expect, beforeEach } from "vitest";
-import { render, fireEvent } from "@solidjs/testing-library";
+import { render, fireEvent, screen, waitFor } from "@solidjs/testing-library";
+import { sidechainSource } from "../../components/SidechainInput";
 import { createSignal } from "solid-js";
 import { readFileSync } from "node:fs";
 import { invokeMock, makeSnapshot, makeTrack, makePattern } from "../setup";
@@ -33,6 +34,20 @@ beforeEach(async () => {
 });
 
 describe("BusGraph", () => {
+  it("resolves a padded effect address against the same slot as the mixer", () => {
+    const effects = [{ effect_type: "Compression" as const, params: [] }];
+    const routes = [{ kind: "audio" as const, source: "Kick", target: "fx01" }];
+    expect(sidechainSource(effects, routes, 0)).toBe("Kick");
+    expect(sidechainSource(effects, [{ ...routes[0], target: "fx01x" }], 0)).toBeUndefined();
+  });
+
+  it("uses the plugin shorthand only for a unique hosted slot", () => {
+    const insert = { effect_type: { Plugin: "clap:fixture" }, params: [] };
+    const route = { kind: "audio" as const, source: "Kick", target: "plugin" };
+    expect(sidechainSource([insert], [route], 0)).toBe("Kick");
+    expect(sidechainSource([insert, insert], [route], 0)).toBeUndefined();
+  });
+
   function renderGraph() {
     const [selected, setSelected] = createSignal<string | null>(null);
     const result = render(() => (
@@ -40,6 +55,53 @@ describe("BusGraph", () => {
     ));
     return { ...result, selected, setSelected };
   }
+
+  it("shows the compressor key as a separate cable while keeping the kick audible", async () => {
+    invokeMock.mockImplementation(async () => makeSnapshot({
+      tracks: [
+        makeTrack("Kick", 0),
+        { ...makeTrack("Bass", 1), mix: { ...makeTrack("Bass", 1).mix, output: "Duck" } },
+      ],
+      buses: [{
+        name: "Duck", routes: ["master"],
+        effects: [{ effect_type: "Compression", params: [], sidechain_source: "Kick" }],
+      }],
+    }));
+    await store.initProject();
+    const { container } = renderGraph();
+    const key = container.querySelector('[data-edge="sidechain:bus%3ADuck:0"]');
+    expect(key?.querySelector('path[stroke-dasharray="7,3"]')).toBeInTheDocument();
+    expect(screen.getByText("SC · fx1")).toBeInTheDocument();
+    expect(container.querySelector('[data-edge="main:0"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-edge="main:1"]')).toBeInTheDocument();
+  });
+
+  it("routes a dragged key to the selected insert and preserves the normal output", async () => {
+    const snapshot = makeSnapshot({
+      tracks: [makeTrack("Kick", 0), makeTrack("Snare", 1)],
+      buses: [{ name: "Duck", routes: ["master"], effects: [
+        { effect_type: "Compression", params: [] }, { effect_type: "Compression", params: [] },
+      ] }],
+    });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "set_effect_sidechain") {
+        expect(args).toMatchObject({ target: "bus:Duck", effectIndex: 1, source: "Kick" });
+        const next = structuredClone(snapshot);
+        next.project.buses[0].effects[1].sidechain_source = "Kick";
+        next.revision += 1;
+        return next;
+      }
+      return snapshot;
+    });
+    await store.initProject();
+    const { container } = renderGraph();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Sidechain output of Kick" }), { button: 0, pointerId: 2 });
+    const destination = screen.getByRole("button", { name: /Duck, sidechain input for slot 2/ });
+    fireEvent.pointerUp(destination, { pointerId: 2 });
+    await waitFor(() => expect(container.querySelector('[data-edge="sidechain:bus%3ADuck:1"]')).toBeInTheDocument());
+    expect(container.querySelector('[data-edge="main:0"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-edge="sidechain:bus%3ADuck:0"]')).toBeNull();
+  });
 
   it("renders an SVG element", () => {
     const { container } = renderGraph();

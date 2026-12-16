@@ -11,7 +11,7 @@ enum Target {
     Effect(EffectId),
     Output(OutputConfigurationId),
     Detector(EffectId, UseId),
-    BusDetector(EffectId),
+    ChannelDetector(EffectId),
 }
 
 struct Index<'a> {
@@ -134,7 +134,9 @@ impl<'a> Index<'a> {
             })
             .ok()?;
         match resolved.first()? {
-            DetectorReceiver::Bus { effect, .. } => Some(Target::BusDetector(*effect)),
+            DetectorReceiver::Bus { effect, .. } | DetectorReceiver::Master { effect, .. } => {
+                Some(Target::ChannelDetector(*effect))
+            }
             DetectorReceiver::Clip { effect, use_id, .. } => {
                 Some(Target::Detector(*effect, *use_id))
             }

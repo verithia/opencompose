@@ -2,7 +2,7 @@ use super::*;
 use crate::{commands, state::clip_document::Candidate};
 use oc_dsl::{
     address::RouteTap,
-    authored::{ClipContent, Level},
+    authored::{ClipContent, Level, validation::BusRouteOption},
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,199 @@ fn sends(project: &Project) -> &[Route] {
         panic!()
     };
     r
+}
+
+#[test]
+fn authored_detector_targets_the_verified_insert_and_preserves_the_main_send() {
+    let (_dir, state) = opened(SONG);
+    let (bus, effect, unsupported) = {
+        let inner = state.lock_inner();
+        let room = &inner.authored.as_ref().unwrap().project.buses[0];
+        (room.id, room.effects[1].id, room.effects[0].id)
+    };
+    let connect = |effect, input| {
+        request(
+            &state,
+            json!({ "kind":"add", "to": {
+                "kind":"detector", "receiver": { "kind":"bus","bus_id":bus,"effect_id":effect }, "input":input,
+            }}),
+        )
+    };
+    assert_eq!(
+        submit(&state, connect(unsupported, 1)).unwrap_err().code,
+        "clip.detector_input"
+    );
+    assert_eq!(
+        submit(&state, connect(effect, 2)).unwrap_err().code,
+        "clip.detector_input"
+    );
+    let linked = submit(&state, connect(effect, 1)).unwrap();
+    assert_eq!(sends(&linked)[0].destination, RouteDestination::Master);
+    assert_eq!(
+        sends(&linked)[1].destination.canonical_text(),
+        "bus(room).fx(duck).sidechain1"
+    );
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
+fn authored_master_detector_keeps_the_main_send_and_reopens() {
+    let source = format!("{SONG}@master\n  effects:\n    - duck | compression: ratio=4:1\n");
+    let (_dir, state) = opened(&source);
+    let effect_id = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .master
+        .as_ref()
+        .unwrap()
+        .effects[0]
+        .id;
+    let add = |input| {
+        request(
+            &state,
+            json!({"kind":"add","to":{
+                "kind":"detector","receiver":{"kind":"master","effect_id":effect_id},"input":input,
+            }}),
+        )
+    };
+    assert_eq!(
+        submit(&state, add(2)).unwrap_err().code,
+        "clip.detector_input"
+    );
+    let changed = submit(&state, add(1)).unwrap();
+    assert_eq!(sends(&changed)[0].destination, RouteDestination::Master);
+    assert_eq!(
+        sends(&changed)[1].destination.canonical_text(),
+        "master.fx(duck).sidechain1"
+    );
+    let mut inner = state.lock_inner();
+    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    assert_eq!(sends(&reopened.document.project), sends(&changed));
+    let key = reopened.score.master.unwrap().effects[0]
+        .sidechain_source
+        .clone()
+        .unwrap();
+    // A performance feeds its insert and fader before sending to the key bus.
+    assert_eq!(reopened.score.tracks.len(), 2);
+    for track in &reopened.score.tracks {
+        let mut seen = std::collections::HashSet::new();
+        let mut pending: Vec<_> = track.mix.sends.iter().map(|s| s.target.as_str()).collect();
+        pending.push(track.mix.output.as_deref().unwrap_or("master"));
+        while let Some(bus) = pending.pop() {
+            if seen.insert(bus)
+                && bus != key
+                && let Some(stage) = reopened
+                    .score
+                    .buses
+                    .iter()
+                    .find(|b| b.name == bus && !b.mute)
+            {
+                pending.extend(stage.route_target_names());
+            }
+        }
+        assert!(seen.contains(key.as_str()) && seen.contains("master"));
+    }
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
+fn authored_detector_targets_the_selected_numbered_or_named_output() {
+    for (port, selection, address, prepared) in [
+        ("2", "out2", "out2", false),
+        ("\"Snare\"", "Snare", "Snare", true),
+        ("\"Snare\"", "out2", "out2", true),
+    ] {
+        let source = format!(
+            "{SONG}@preset aux | source: clap, plugin: \"instrument\"\n  effects:\n    out({port}):\n      - duck | compression: ratio=4:1\n@clip returns\n  - aux | preset: aux\n    A4 q\n  - aux.{selection}\n@track return_row\n  clip: returns [0 - 1]\n"
+        );
+        let (_dir, state) = opened(&source);
+        let (clip, instrument, output, preset, effect, other_effect) = {
+            let inner = state.lock_inner();
+            let project = &inner.authored.as_ref().unwrap().project;
+            let preset = &project.presets[1];
+            let receiver = score(project, 1);
+            (
+                project.clips[1].id,
+                receiver.instruments[0].id,
+                receiver.outputs[0].id,
+                preset.id,
+                preset.effects[0].chain[0].id,
+                project.presets[0].effects[0].chain[0].id,
+            )
+        };
+        if prepared {
+            let mut caps = Capabilities::default();
+            caps.native_outputs.insert(
+                preset,
+                vec![
+                    oc_dsl::authored::routing::NativeOutputPort::declared(1, None),
+                    oc_dsl::authored::routing::NativeOutputPort::declared(2, Some("Snare".into())),
+                ],
+            );
+            let mut inner = state.lock_inner();
+            let rate = inner.audio.sample_rate;
+            crate::state::clip_document::RouteFactsStamp::capture(&inner).publish(
+                &mut inner,
+                rate,
+                &std::sync::Arc::new(caps),
+            );
+        }
+        let connect = |effect| {
+            request(
+                &state,
+                json!({"kind":"add","to":{
+                    "kind":"detector", "receiver":{
+                        "kind":"clip", "clip_id":clip, "instrument_id":instrument,
+                        "output_id":output, "preset_id":preset, "effect_id":effect,
+                    }, "input":1,
+                }}),
+            )
+        };
+        let options = output_options(&state, connect(effect), Scope::Linked, None).unwrap();
+        assert!(
+            options
+                .routes
+                .detectors
+                .iter()
+                .any(|choice| choice.refusal.is_none()
+                    && choice.receiver
+                        == DetectorRouteReceiver::Clip {
+                            clip_id: clip,
+                            instrument_id: instrument,
+                            output_id: Some(output),
+                            preset_id: preset,
+                            effect_id: effect,
+                        })
+        );
+        assert_eq!(
+            tauri::async_runtime::block_on(apply(&state, connect(other_effect)))
+                .err()
+                .unwrap()
+                .code,
+            "clip.target"
+        );
+        let changed = tauri::async_runtime::block_on(apply(&state, connect(effect))).unwrap();
+        let changed = changed.authored.unwrap().project;
+        assert_eq!(sends(&changed)[0].destination, RouteDestination::Master);
+        assert_eq!(
+            sends(&changed)[1].destination.canonical_text(),
+            format!("clip(returns).aux.out({address}).fx(duck).sidechain1")
+        );
+        let mut inner = state.lock_inner();
+        let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+        assert_eq!(sends(&reopened.document.project), sends(&changed));
+        assert_eq!(inner.undo.applied_level(), 1);
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+    }
 }
 
 #[test]
@@ -500,7 +693,10 @@ fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
     };
     let choices = |scope| {
         let edit = request_for_port(json!({"kind":"remove","index":0}));
-        output_options(&state, edit, scope, None).unwrap().choices
+        output_options(&state, edit, scope, None)
+            .unwrap()
+            .routes
+            .choices
     };
     let unverified = choices(Scope::Linked);
     assert_eq!(unverified.len(), 3);
@@ -602,7 +798,7 @@ fn route_options_classify_control_feedback_and_agree_with_submitted_routes() {
         (buses[0].id, buses[1].id)
     };
     assert_eq!(
-        choices.choices,
+        choices.routes.choices,
         [
             BusRouteOption {
                 to: BusRouteTarget::Master,
@@ -644,14 +840,14 @@ fn route_options_keep_the_retargeted_destination_and_reject_a_stale_base() {
     let before = request(&state, json!({"kind":"remove","index":0}));
     let retarget = bus_options(&state, Scope::Occurrence, Some(0)).unwrap();
     assert_eq!(
-        retarget.choices[0],
+        retarget.routes.choices[0],
         BusRouteOption {
             to: BusRouteTarget::Master,
             refusal: None
         }
     );
     assert_eq!(
-        retarget.choices.last().unwrap().refusal,
+        retarget.routes.choices.last().unwrap().refusal,
         Some(RouteRefusal::Feedback)
     );
     assert_eq!(state.lock_inner().dsl_source, SONG);

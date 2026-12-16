@@ -34,6 +34,7 @@ pub struct FakeControl {
     pub state_bus_count: AtomicUsize,
     /// Declared stereo input buses; instruments declare none.
     pub input_bus_count: AtomicUsize,
+    pub empty_input_bus: Mutex<Option<usize>>,
     pub last_note_channel: AtomicI32,
     pub last_process_output_buses: AtomicI32,
     pub bus_queries: AtomicUsize,
@@ -108,6 +109,7 @@ impl Default for FakeControl {
             bus_count: AtomicUsize::new(1),
             state_bus_count: AtomicUsize::new(1),
             input_bus_count: AtomicUsize::new(0),
+            empty_input_bus: Mutex::new(None),
             last_note_channel: AtomicI32::new(-1),
             last_process_output_buses: AtomicI32::new(0),
             bus_queries: AtomicUsize::new(0),
@@ -379,17 +381,21 @@ impl IComponentTrait for FakePlugin {
         info.mediaType = media_type;
         info.direction = direction;
         info.channelCount = self.channels;
+        let name = if direction == BusDirections_::kInput as int32 {
+            if *self.control.empty_input_bus.lock().unwrap() == Some(index as usize) {
+                info.channelCount = 0;
+            }
+            format!("Input {index}")
+        } else {
+            format!("Bus {}", index + 1)
+        };
         info.busType = if index == 0 {
             BusTypes_::kMain as int32
         } else {
             BusTypes_::kAux as int32
         };
-        for (target, character) in info
-            .name
-            .iter_mut()
-            .zip(format!("Bus {}", index + 1).encode_utf16())
-        {
-            *target = character as _;
+        for (slot, unit) in info.name.iter_mut().zip(name.encode_utf16()) {
+            *slot = unit as _;
         }
         let flags = BusFlags_::kDefaultActive;
         // The Windows bindings represent this enum as signed.

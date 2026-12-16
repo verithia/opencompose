@@ -2,7 +2,7 @@
 use super::*;
 use crate::clap_main::{ClapMainExecutor, MainService, MainThreadToken};
 use crate::clap_module::NativeModuleLease;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 pub(super) struct ClapCore {
     pub(super) plugin: *const clap_plugin,
@@ -16,6 +16,8 @@ pub(super) struct ClapCore {
     module: ManuallyDrop<Option<NativeModuleLease>>,
     main_busy: AtomicBool,
     pub(super) parameters: Mutex<Vec<PluginParam>>,
+    pub(super) parameter_revision: AtomicU64,
+    pub(super) parameter_extension: AtomicPtr<clap_sys::ext::params::clap_plugin_params>,
     pub(super) controls: Mutex<Vec<(u32, f64)>>,
     pub(super) control_pending: AtomicBool,
     pub(super) can_flush: AtomicBool,
@@ -97,6 +99,8 @@ impl ClapCore {
             module: ManuallyDrop::new(module),
             main_busy: AtomicBool::new(false),
             parameters: Mutex::new(Vec::new()),
+            parameter_revision: AtomicU64::new(0),
+            parameter_extension: AtomicPtr::new(ptr::null_mut()),
             controls: Mutex::new(Vec::new()),
             control_pending: AtomicBool::new(false),
             can_flush: AtomicBool::new(false),
@@ -137,6 +141,7 @@ impl MainService for ClapCore {
                 && self.host.gui_close_pending.swap(false, Ordering::AcqRel)
                 && session.gui != 0
             {
+                self.host.native_touches.close_editor();
                 // SAFETY: main admission and the strong core retain the cached GUI extension.
                 unsafe {
                     GuiPtrs::close_session(self.plugin, session.gui as *const _, &mut session)

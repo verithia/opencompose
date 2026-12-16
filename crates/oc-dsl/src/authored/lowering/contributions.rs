@@ -119,6 +119,7 @@ pub enum MixOwner {
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Receiver {
+    Master,
     Inserts(usize),
     Dormant { use_id: routing::UseId, port: u32 },
 }
@@ -158,7 +159,7 @@ pub enum EdgeId {
     Sidechain { detector: usize },
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
 pub enum Target {
     Master,
     Bus(usize),

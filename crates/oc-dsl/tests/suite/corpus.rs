@@ -588,11 +588,25 @@ fn brightness_and_pan_preserve_their_independent_clocks() {
 #[test]
 fn hosted_controls_require_a_playable_parameter_binding() {
     // This test device owns the synthetic ID. It does not describe an installed plugin.
-    unsupported_lane(
-        "clap, plugin: \"test.device\"",
-        "\"Cutoff\"#41",
-        "  @0 30%\n  @4 65%\n  @8 45%\n  @12 80%",
+    let lane = r##"@clip movement | automation: clip(part).voice."Cutoff"#41
+  @0 30%
+  @4 65%
+  @8 45%
+  @12 80%"##;
+    block(lane, lane);
+    let source = format!(
+        r#"@preset keys | source: clap, plugin: "test.device"
+@clip part
+  - voice | preset: keys, vol: 0dB
+    E4 4q mf
+{lane}
+@track Keys
+  clip: part [0 - 128]
+  clip: movement [0 - 128]"#
     );
+    playback_gap(&source, oc_dsl::error::PlaybackGap::AutomationWindow);
+    let held = source.replace("#41\n", "#41, hold\n");
+    parse(&held).unwrap().lower().unwrap();
     let preset =
         "@preset keys | source: clap, plugin: \"test.device\"\n  params: {\"Cutoff\"#41: 0.42}";
     block(preset, preset);

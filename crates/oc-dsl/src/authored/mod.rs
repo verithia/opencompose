@@ -501,6 +501,9 @@ pub struct Harmony {
 #[serde(deny_unknown_fields)]
 pub struct AutomationClip {
     pub target: Address,
+    /// A captured hosted control stays bound to its original native class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<HostedReceiver>,
     /// Convert interpolated numeric input to the effect parameter's native unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_mapping: Option<crate::ast::AutomationValueMapping>,
@@ -769,6 +772,11 @@ impl DeviceKind {
         }
     }
 }
+mod hosted_receiver;
+pub use hosted_receiver::{
+    HostedReceiver, Vst3ClassSelector, listed_instrument_selector, main_effects,
+    parse_vst3_class_selector,
+};
 mod synth_control;
 mod window;
 pub use window::WindowError;

@@ -141,6 +141,7 @@ struct CachedParam {
 #[derive(Default)]
 struct ParamCache {
     by_name: HashMap<String, CachedParam>,
+    by_id: HashMap<ParamID, CachedParam>,
     valid: bool,
 }
 
@@ -1599,6 +1600,7 @@ pub struct Vst3Instance {
     /// passing a bus in `ProcessData` that the component never declared is out
     /// of contract.
     input_bus_channels: Vec<i32>,
+    sidechain_input_labels: Vec<String>,
     /// Sidechain input the project routes into; 0 is the first declared one.
     sidechain_input_index: usize,
     active: bool,
@@ -1639,15 +1641,15 @@ pub struct Vst3Instance {
     pub(super) fixture_handler_guard: Option<test_support::editor_handler::Scope>,
 }
 
-/// Negotiated output buses with reusable planar render buffers.
-///
-/// The bus descriptors and pointer arrays point into `channels`, which never
-/// moves after construction; rebuild the layout instead of resizing in place.
 struct Vst3OutputBusMetadata {
     channels: Vec<i32>,
     names: Vec<Option<String>>,
 }
 
+/// Negotiated output buses with reusable planar render buffers.
+///
+/// The bus descriptors and pointer arrays point into `channels`, which never
+/// moves after construction; rebuild the layout instead of resizing in place.
 struct Vst3OutputLayout {
     bus_channel_counts: Vec<i32>,
     channels: Vec<Vec<f32>>,
@@ -2529,45 +2531,35 @@ impl Vst3Instance {
         clippy::result_large_err,
         reason = "bounded native causes remain inline for allocation-free failure publication"
     )]
-    fn query_input_bus_channels(
+    fn query_input_bus_layout(
         component: &Vst3ForeignRef<IComponent>,
-    ) -> Result<Vec<i32>, Vst3ProcessError> {
-        Self::query_bus_channels(component, BusDirections_::kInput as int32)
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "bounded native causes remain inline for allocation-free failure publication"
-    )]
-    fn query_bus_channels(
-        component: &Vst3ForeignRef<IComponent>,
-        direction: int32,
-    ) -> Result<Vec<i32>, Vst3ProcessError> {
-        Self::query_audio_buses(component, direction, |info| {
-            if direction == BusDirections_::kInput as int32 {
-                info.channelCount.max(0)
-            } else {
-                info.channelCount
+    ) -> Result<(Vec<i32>, Vec<String>), Vst3ProcessError> {
+        let mut channels = Vec::new();
+        let mut labels = Vec::new();
+        Self::visit_audio_buses(component, BusDirections_::kInput as int32, |bus| {
+            if !channels.is_empty() && bus.channelCount > 0 {
+                labels.push(char16_to_string(&bus.name));
             }
-        })
+            channels.push(bus.channelCount.max(0));
+        })?;
+        Ok((channels, labels))
     }
 
     #[expect(
         clippy::result_large_err,
         reason = "bounded native causes remain inline for allocation-free failure publication"
     )]
-    fn query_audio_buses<T>(
+    fn visit_audio_buses(
         component: &Vst3ForeignRef<IComponent>,
         direction: int32,
-        read: impl Fn(&BusInfo) -> T,
-    ) -> Result<Vec<T>, Vst3ProcessError> {
+        mut visit: impl FnMut(BusInfo),
+    ) -> Result<(), Vst3ProcessError> {
         // SAFETY: retained component and primitive query arguments are valid.
         let count = unsafe {
             vst3_guard::bus_count(component.as_ptr(), MediaTypes_::kAudio as int32, direction)
         }
         .map_err(|fault| Vst3ProcessError::native(Operation::BusCount, fault))?
         .max(0);
-        let mut buses = Vec::new();
         for index in 0..count {
             // SAFETY: BusInfo consists only of primitive fields and fixed character arrays.
             let mut info = unsafe { std::mem::zeroed::<BusInfo>() };
@@ -2584,10 +2576,10 @@ impl Vst3Instance {
             .map_err(|fault| Vst3ProcessError::native(Operation::BusInfo, fault))?
                 == kResultOk
             {
-                buses.push(read(&info));
+                visit(info);
             }
         }
-        Ok(buses)
+        Ok(())
     }
 
     /// Input bus shape the effect path renders into.
@@ -2654,15 +2646,17 @@ impl Vst3Instance {
     fn query_output_bus_metadata(
         component: &Vst3ForeignRef<IComponent>,
     ) -> Result<Vst3OutputBusMetadata, Vst3ProcessError> {
-        let mut layout =
-            Self::query_audio_buses(component, BusDirections_::kOutput as int32, |bus| {
-                let name = char16_to_string(&bus.name);
-                (bus.channelCount, (!name.is_empty()).then_some(name))
-            })?;
-        if layout.is_empty() {
-            layout.push((2, None));
+        let mut channels = Vec::new();
+        let mut names = Vec::new();
+        Self::visit_audio_buses(component, BusDirections_::kOutput as int32, |bus| {
+            channels.push(bus.channelCount);
+            let name = char16_to_string(&bus.name);
+            names.push((!name.is_empty()).then_some(name));
+        })?;
+        if channels.is_empty() {
+            channels.push(2);
+            names.push(None);
         }
-        let (channels, names) = layout.into_iter().unzip();
         Ok(Vst3OutputBusMetadata { channels, names })
     }
 
@@ -2677,11 +2671,12 @@ impl Vst3Instance {
         else {
             return;
         };
-        let Some(input_channels) =
-            self.native_result(Self::query_input_bus_channels(&self.component))
+        let Some((input_channels, sidechain_input_labels)) =
+            self.native_result(Self::query_input_bus_layout(&self.component))
         else {
             return;
         };
+        self.sidechain_input_labels = sidechain_input_labels;
         if input_channels != self.input_bus_channels {
             self.input_layout.ensure(
                 Self::input_bus_shape(&input_channels),
@@ -3384,9 +3379,9 @@ impl Vst3Instance {
             @typed, Self::query_output_bus_metadata(&component)
         );
         let output_layout = Vst3OutputLayout::new(output_channels, max_frames as usize);
-        let input_bus_channels = native_load!(
+        let (input_bus_channels, sidechain_input_labels) = native_load!(
             @typed,
-            Self::query_input_bus_channels(&component)
+            Self::query_input_bus_layout(&component)
         );
         let input_layout = Vst3InputLayout::new(
             Self::input_bus_shape(&input_bus_channels).to_vec(),
@@ -3431,6 +3426,7 @@ impl Vst3Instance {
             sample_rate: sample_rate as f64,
             max_frames: max_frames as int32,
             input_bus_channels,
+            sidechain_input_labels,
             sidechain_input_index: 0,
             active: activate_on_load,
             processing: activate_on_load,
@@ -3477,8 +3473,8 @@ impl Vst3Instance {
         } = Self::query_output_bus_metadata(&component)
             .expect("healthy test component bus metadata");
         let output_layout = Vst3OutputLayout::new(output_channels, max_frames as usize);
-        let input_bus_channels =
-            Self::query_input_bus_channels(&component).expect("healthy test input bus metadata");
+        let (input_bus_channels, sidechain_input_labels) =
+            Self::query_input_bus_layout(&component).expect("healthy test input bus metadata");
         let input_layout = Vst3InputLayout::new(
             Self::input_bus_shape(&input_bus_channels).to_vec(),
             max_frames as usize,
@@ -3502,6 +3498,7 @@ impl Vst3Instance {
             sample_rate: sample_rate as f64,
             max_frames: max_frames as int32,
             input_bus_channels,
+            sidechain_input_labels,
             sidechain_input_index: 0,
             active: true,
             processing: true,
@@ -3928,7 +3925,15 @@ impl Vst3Instance {
             return None;
         }
         let ctrl = self.controller.as_ref()?;
-        let target = normalize_param_name(name);
+        let native_id = if oc_dsl::automation::is_native_automation_key(name) {
+            Some(oc_dsl::automation::vst3_automation_id(
+                name,
+                self.class_info.cid,
+            )?)
+        } else {
+            None
+        };
+        let target = native_id.is_none().then(|| normalize_param_name(name));
         // SAFETY: The controller borrow retains the native object during this query; legacy caller owns UI affinity.
         let count = unsafe { ctrl.getParameterCount() };
         for i in 0..count {
@@ -3938,13 +3943,24 @@ impl Vst3Instance {
             if unsafe { ctrl.getParameterInfo(i, &mut info) } != kResultOk {
                 continue;
             }
-            if normalize_param_name(&char16_to_string(&info.title)) == target {
+            let matches = match native_id {
+                Some(id) => info.id == id && parameter_can_automate(info.flags),
+                None => target.as_ref().is_some_and(|target| {
+                    *target == normalize_param_name(&char16_to_string(&info.title))
+                }),
+            };
+            if matches {
                 // SAFETY: The matched ID was reported by this retained controller; the synchronous result is a scalar.
                 return crate::ffi_guard::guard(|| unsafe { ctrl.getParamNormalized(info.id) })
                     .ok();
             }
         }
         None
+    }
+
+    /// The persisted parameter address uses the factory class and parameter ID.
+    pub fn automation_key(&self, parameter: u32, label: &str) -> String {
+        oc_dsl::automation::vst3_automation_key(self.class_info.cid, parameter, label)
     }
 
     /// Parameter ids this instance's controller exposes, in controller order.
@@ -4002,6 +4018,24 @@ impl Vst3Instance {
         }
         let bus = crate::param_edit::bus_for_preset(preset, ids.iter().copied());
         self.pending_events.reserve(ids.len());
+        self.bind_edit_bus(bus);
+    }
+
+    /// Collect edits only from this insert editor.
+    pub fn bind_local_edits(&mut self) -> Arc<crate::param_edit::ParamEditBus> {
+        let ids = self
+            .get_param_details()
+            .into_iter()
+            .filter(|detail| detail.can_automate && !detail.hidden)
+            .map(|detail| detail.id)
+            .collect();
+        let bus = crate::param_edit::ParamEditBus::new(ids);
+        self.bind_edit_bus(Arc::clone(&bus));
+        self.publish_controller_values();
+        bus
+    }
+
+    fn bind_edit_bus(&mut self, bus: Arc<crate::param_edit::ParamEditBus>) {
         if let Some(host) = &*self._host {
             host.edit_sink().bind_bus(Arc::clone(&bus));
         }
@@ -4779,6 +4813,7 @@ impl Vst3Instance {
 
     fn rebuild_param_cache(&mut self) {
         let mut by_name = HashMap::new();
+        let mut by_id = HashMap::new();
         if let Some(ctrl) = self.controller.as_ref() {
             // SAFETY: The instance retains ctrl throughout this metadata query; the legacy cache caller owns UI affinity.
             let count = unsafe { ctrl.getParameterCount() }.max(0);
@@ -4790,13 +4825,16 @@ impl Vst3Instance {
                     continue;
                 }
                 let key = normalize_param_name(&char16_to_string(&info.title));
-                by_name.entry(key).or_insert(CachedParam {
+                let parameter = CachedParam {
                     id: info.id,
                     flags: info.flags,
-                });
+                };
+                by_name.entry(key).or_insert(parameter);
+                by_id.insert(info.id, parameter);
             }
         }
         self.param_cache.by_name = by_name;
+        self.param_cache.by_id = by_id;
         self.param_cache.valid = true;
     }
 
@@ -4839,6 +4877,13 @@ impl Vst3Instance {
         value: f64,
         require_automatable: bool,
     ) -> Option<(ParamID, ParamValue)> {
+        if oc_dsl::automation::is_native_automation_key(name) {
+            let id = oc_dsl::automation::vst3_automation_id(name, self.class_info.cid)?;
+            self.ensure_param_cache();
+            let parameter = self.param_cache.by_id.get(&id)?;
+            return (parameter_can_automate(parameter.flags) && (0.0..=1.0).contains(&value))
+                .then_some((id, value));
+        }
         let Some(param) = self.cached_param(name) else {
             return self.param_id_and_normalized_value_uncached(name, value, require_automatable);
         };
@@ -5505,6 +5550,10 @@ impl AudioEffect for Vst3Instance {
     }
     fn supports_sidechain(&self) -> bool {
         self.has_sidechain_input()
+    }
+
+    fn sidechain_input_labels(&self) -> Vec<String> {
+        self.sidechain_input_labels.clone()
     }
     fn set_param(&mut self, name: &str, value: f64) {
         self.set_param_by_name(name, value);

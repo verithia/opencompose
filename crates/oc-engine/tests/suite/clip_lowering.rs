@@ -238,19 +238,24 @@ fn source_and_bus_routes_tap_the_right_processing_stage() {
 #[cfg(feature = "plugin-host")]
 #[test]
 fn external_key_controls_only_the_detector() {
-    let run = |note: &str, level: &str| {
+    let run = |owner: &str, send: &str, target: &str, note: &str, level: &str| {
         let score = lower(&format!(
-            "@bus sum\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [bus(sum).fx(duck).sidechain1: {level}]\n    D3 q\n  - program | preset: p, routes: [sum]\n    {note} q\n@track row\n  clip: a [0 - 1]"
+            "{owner}\n  effects:\n    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%\n@clip a\n  - key | preset: p, routes: [{target}.fx(duck).sidechain1: {level}]\n    D3 q\n  - program | preset: p, routes: [{send}]\n    {note} q\n@track row\n  clip: a [0 - 1]"
         ));
         energy(&render(&score), 0)
     };
-    assert_eq!(run("rest", "100%"), 0.0);
-    let dry = run("A4", "0%");
-    let ducked = run("A4", "100%");
-    assert!(
-        dry > 0.001 && ducked > 0.0 && ducked < dry * 0.5,
-        "{dry} {ducked}"
-    );
+    for (owner, send, target) in [
+        ("@bus sum", "sum", "bus(sum)"),
+        ("@master", "master", "master"),
+    ] {
+        assert_eq!(run(owner, send, target, "rest", "100%"), 0.0, "{owner}");
+        let dry = run(owner, send, target, "A4", "0%");
+        let ducked = run(owner, send, target, "A4", "100%");
+        assert!(
+            dry > 0.001 && ducked > 0.0 && ducked < dry * 0.5,
+            "{owner}: {dry} {ducked}"
+        );
+    }
 }
 #[test]
 fn crossing_legato_releases_before_reentry_without_shortening_interior_legato() {

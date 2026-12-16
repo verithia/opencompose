@@ -3,7 +3,7 @@
  * Runs in jsdom — no browser required.
  */
 import { afterEach, describe, it, expect, beforeEach, vi } from "vitest";
-import { render, fireEvent } from "@solidjs/testing-library";
+import { render, fireEvent, waitFor } from "@solidjs/testing-library";
 import { readFileSync } from "node:fs";
 import { chooseDropdown, invokeMock, makeSnapshot, makeTrack, makePattern, expectInvoked, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
@@ -41,6 +41,96 @@ describe("Mixer (split view)", () => {
     chooseDropdown(getByLabelText("Channel"), "Bus: reverb_bus");
     expect(getByLabelText('Bus route target')).toBeTruthy();
   });
+  it("keeps an edited sidechain selected but releases it when a reorder changes its slot", async () => {
+    const fixture = () => makeSnapshot({
+      tracks: [makeTrack("Kick", 0), makeTrack("Snare", 1), makeTrack("Clap", 2)],
+      buses: [{ name: "duck", routes: ["master"], effects: [
+        { effect_type: "Compression", params: [], sidechain_source: "Kick" },
+        { effect_type: "Compression", params: [], sidechain_source: "Snare" },
+      ] }],
+    });
+    const initial = fixture();
+    const adjusted = fixture();
+    adjusted.project.buses[0].effects[0].sidechain_source = "Clap";
+    adjusted.revision = initial.revision + 1;
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "set_effect_sidechain") return adjusted;
+      if (command === "scan_plugins") return [];
+      if (command === "get_transport_state") return TRANSPORT_STOPPED();
+      if (command === "get_undo_state") return { can_undo: false, can_redo: false };
+      return initial;
+    });
+    await store.initProject();
+    const { container } = render(() => <Mixer />);
+    const detail = () => container.querySelector(".connection-detail");
+    fireEvent.click(container.querySelector('[data-edge-hit="sidechain:bus%3Aduck:0"]')!);
+    const source = detail()?.querySelector("select") as HTMLSelectElement;
+    expect(source.value).toBe("Kick");
+    fireEvent.change(source, { target: { value: "Clap" } });
+    await waitFor(() => expect(detail()?.querySelector("select")).toHaveValue("Clap"));
+    expectInvoked("set_effect_sidechain", { target: "bus:duck", effectIndex: 0, source: "Clap" });
+
+    const reordered = fixture();
+    reordered.project.buses[0].effects[0].sidechain_source = "Clap";
+    reordered.project.buses[0].effects.reverse();
+    reordered.revision = adjusted.revision + 1;
+    store.applyAiSnapshot(reordered);
+    expect(detail()).toBeNull();
+    invokeMock.mockClear();
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(invokeMock.mock.calls.some(([command]) => command === "set_effect_sidechain")).toBe(false);
+  });
+
+  it("keeps a newer connection selected when inspector removal finishes", async () => {
+    const fixture = () => makeSnapshot({
+      tracks: [makeTrack("Kick", 0), makeTrack("Keys", 1)],
+      buses: [{ name: "duck", routes: ["master"], effects: [
+        { effect_type: "Compression", params: [], sidechain_source: "Kick" },
+      ] }],
+    });
+    const initial = fixture();
+    const removed = fixture();
+    removed.project.buses[0].effects[0].sidechain_source = null;
+    removed.revision = initial.revision + 1;
+    let finishRemoval!: (snapshot: typeof removed) => void;
+    const reply = new Promise<typeof removed>(resolve => { finishRemoval = resolve; });
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "set_effect_sidechain") return reply;
+      if (command === "scan_plugins") return [];
+      if (command === "get_transport_state") return TRANSPORT_STOPPED();
+      if (command === "get_undo_state") return { can_undo: false, can_redo: false };
+      return initial;
+    });
+    await store.initProject();
+    const { container, getByLabelText } = render(() => <Mixer />);
+    fireEvent.click(container.querySelector('[data-edge-hit="sidechain:bus%3Aduck:0"]')!);
+    fireEvent.click(getByLabelText("Remove connection"));
+    expectInvoked("set_effect_sidechain", { target: "bus:duck", effectIndex: 0, source: null });
+    fireEvent.click(container.querySelector('[data-edge-hit="main:1"]')!);
+    expect(getByLabelText("Connection target")).toBeTruthy();
+
+    finishRemoval(removed);
+    await waitFor(() => expect(store.documentRevision()).toBe(removed.revision));
+    expect(getByLabelText("Connection target")).toBeTruthy();
+  });
+
+  it("does not acknowledge a sidechain snapshot that the store rejects", async () => {
+    const current = makeSnapshot();
+    current.revision = 2;
+    const late = { ...current, revision: 1 };
+    invokeMock.mockImplementation(async (command) => {
+      if (command === "set_effect_sidechain") return late;
+      if (command === "scan_plugins") return [];
+      if (command === "get_transport_state") return TRANSPORT_STOPPED();
+      if (command === "get_undo_state") return { can_undo: false, can_redo: false };
+      return current;
+    });
+    await store.initProject();
+    expect(await store.setEffectSidechain("master", 0, "Kick", current.revision)).toBeNull();
+    expectInvoked("set_effect_sidechain", { target: "master", effectIndex: 0, source: "Kick" });
+    expect(store.documentRevision()).toBe(current.revision);
+  });
+
   it("renders the NodeMixer detail panel", () => {
     const { container } = render(() => <Mixer />);
     expect(container.querySelector(".mixer-panel")).toBeTruthy();

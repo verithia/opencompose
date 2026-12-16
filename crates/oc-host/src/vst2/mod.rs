@@ -32,6 +32,7 @@ pub use authored_parameters::{Vst2AuthoredParameterKey, Vst2AuthoredParameterOwn
 pub mod abi;
 pub mod scan;
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1314,10 +1315,37 @@ impl Vst2Instance {
     /// VST2 reports no factory default, so `default` stays `None`; the panel
     /// falls back to the value the instance had when it opened.
     pub fn parameter_surface(&self) -> crate::params::ParamSurface {
+        let mut exact_names = HashMap::new();
+        let mut normalized_names = HashMap::new();
+        for (index, name) in self.param_names.iter().enumerate() {
+            exact_names
+                .entry(name.to_ascii_lowercase())
+                .or_insert(index as i32);
+            normalized_names
+                .entry(normalized_param_chars(name).collect::<String>())
+                .or_insert(index as i32);
+        }
         let descriptors = self
             .get_params()
             .iter()
-            .map(|param| descriptor(param, self.param_steps(param.index)))
+            .map(|param| {
+                let mut row = descriptor(param, self.param_steps(param.index));
+                let name = param.name.trim();
+                let resolved = if let Some(index) = literal_parameter_index(name) {
+                    (0..self.num_params).contains(&index).then_some(index)
+                } else {
+                    exact_names
+                        .get(&name.to_ascii_lowercase())
+                        .copied()
+                        .or_else(|| {
+                            normalized_names
+                                .get(&normalized_param_chars(name).collect::<String>())
+                                .copied()
+                        })
+                };
+                row.automatable &= resolved == Some(param.index);
+                row
+            })
             .collect();
         crate::params::surface(descriptors)
     }
@@ -2456,10 +2484,7 @@ impl Vst2Instance {
         self.parameter_name_lookups
             .set(self.parameter_name_lookups.get() + 1);
         let name = name.trim();
-        if let Some(index) = name
-            .strip_prefix('#')
-            .and_then(|rest| rest.parse::<i32>().ok())
-        {
+        if let Some(index) = literal_parameter_index(name) {
             return (0..self.num_params).contains(&index).then_some(index);
         }
         self.param_names
@@ -2728,6 +2753,10 @@ fn trim_c_string(buffer: &[u8]) -> String {
         .position(|byte| *byte == 0)
         .unwrap_or(buffer.len());
     String::from_utf8_lossy(&buffer[..end]).trim().to_string()
+}
+
+fn literal_parameter_index(name: &str) -> Option<i32> {
+    name.strip_prefix('#')?.parse().ok()
 }
 
 fn normalized_param_chars(name: &str) -> impl Iterator<Item = char> + '_ {

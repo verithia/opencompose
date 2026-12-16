@@ -24,15 +24,24 @@ struct Slot {
     generation: AtomicU64,
 }
 
+#[derive(Clone, Copy)]
+struct NativeTouch {
+    receipt: (u32, ParamID),
+    value: f64,
+}
+
 /// Latest editor values for every parameter of one preset.
 pub struct ParamEditBus {
     slots: Vec<Slot>,
     gesture_depth: AtomicU32,
     gesture_epoch: AtomicU64,
+    // Editor callbacks and the helper listener publish receipts. The audio
+    // processor drains only the independent atomic value slots.
+    native_touch: Mutex<Option<NativeTouch>>,
 }
 
 impl ParamEditBus {
-    fn new(ids: Vec<ParamID>) -> Arc<Self> {
+    pub(crate) fn new(ids: Vec<ParamID>) -> Arc<Self> {
         Arc::new(Self {
             slots: ids
                 .into_iter()
@@ -44,6 +53,7 @@ impl ParamEditBus {
                 .collect(),
             gesture_depth: AtomicU32::new(0),
             gesture_epoch: AtomicU64::new(0),
+            native_touch: Mutex::new(None),
         })
     }
 
@@ -53,13 +63,55 @@ impl ParamEditBus {
 
     /// Store one normalized value; the next block of every subscriber sees it.
     pub fn publish(&self, id: ParamID, value: f64) -> bool {
-        let Some(slot) = self.slot(id) else {
+        let Some(slot) = self.slot(id).filter(|_| value.is_finite()) else {
             return false;
         };
         slot.value
             .store(value.clamp(0.0, 1.0).to_bits(), Ordering::Release);
         slot.generation.fetch_add(1, Ordering::Release);
         true
+    }
+
+    /// Publish a controller's performed edit and advance the selection receipt.
+    pub(crate) fn perform_native_edit(&self, id: ParamID, value: f64) {
+        let mut touch = self
+            .native_touch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.publish(id, value) {
+            return;
+        }
+        let generation = touch.map_or(1, |previous| previous.receipt.0.wrapping_add(1).max(1));
+        *touch = Some(NativeTouch {
+            receipt: (generation, id),
+            value: value.clamp(0.0, 1.0),
+        });
+    }
+
+    fn touch(&self) -> Option<NativeTouch> {
+        *self
+            .native_touch
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The latest performed controller edit and its per-bus generation.
+    pub fn native_touch(&self) -> Option<(u32, ParamID)> {
+        self.touch().map(|touch| touch.receipt)
+    }
+
+    /// Value from this performed edit, while its receipt remains current.
+    pub fn native_touch_value(&self, receipt: (u32, ParamID)) -> Option<f64> {
+        self.touch()
+            .filter(|touch| touch.receipt == receipt)
+            .map(|touch| touch.value)
+    }
+
+    /// The most recently published value of this parameter, when available.
+    pub fn value_for(&self, id: ParamID) -> Option<f64> {
+        let slot = self.slot(id)?;
+        (slot.generation.load(Ordering::Acquire) != 0)
+            .then(|| f64::from_bits(slot.value.load(Ordering::Acquire)))
     }
 
     /// Mark the start of a drag. Nesting follows `startGroupEdit`.
@@ -170,21 +222,26 @@ pub fn clear_param_edit_buses() {
         .clear();
 }
 
+/// The private touch receipt bus announced by one editor helper.
+pub type HelperTouchBus = Arc<OnceLock<Arc<ParamEditBus>>>;
+
 /// One message of the out-of-process editor protocol.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EditLine {
     Edit(ParamID, f64),
+    Value(ParamID, f64),
     Begin,
     End,
 }
 
-/// Parse `e <id> <value>`, `b <id>` or `x <id>`.
+/// Parse a performed edit (`e`), snapshot value (`v`), or gesture boundary (`b`/`x`).
 pub fn parse_edit_line(line: &str) -> Option<EditLine> {
     let mut fields = line.split_whitespace();
     let tag = fields.next()?;
     let id: ParamID = fields.next()?.parse().ok()?;
     match tag {
         "e" => Some(EditLine::Edit(id, fields.next()?.parse().ok()?)),
+        "v" => Some(EditLine::Value(id, fields.next()?.parse().ok()?)),
         "b" => Some(EditLine::Begin),
         "x" => Some(EditLine::End),
         _ => None,
@@ -215,7 +272,7 @@ mod unix_socket {
     /// How long the parent waits for the helper to connect.
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// Helper-process side of the edit protocol: one line per edit.
+    /// Helper-process side of the edit protocol.
     pub struct EditSocket {
         writer: Mutex<BufWriter<UnixStream>>,
     }
@@ -251,6 +308,10 @@ mod unix_socket {
 
         /// Publish a normalized value to subscribers.
         pub fn publish(&self, id: ParamID, value: f64) {
+            self.send(format!("v {id} {value:.9}\n"));
+        }
+
+        pub(crate) fn perform(&self, id: ParamID, value: f64) {
             self.send(format!("e {id} {value:.9}\n"));
         }
 
@@ -265,8 +326,25 @@ mod unix_socket {
         }
     }
 
-    /// Parent side: accept the helper, then publish its edits into the preset bus.
+    /// Accept the helper and publish its edits into the preset bus.
     pub fn listen(path: &Path, preset: &str) -> Result<(), String> {
+        listen_inner(path, preset, None)
+    }
+
+    /// Accept the helper with a private receipt bus for this editor connection.
+    pub fn listen_for_session(
+        path: &Path,
+        preset: &str,
+        touches: HelperTouchBus,
+    ) -> Result<(), String> {
+        listen_inner(path, preset, Some(touches))
+    }
+
+    fn listen_inner(
+        path: &Path,
+        preset: &str,
+        helper_touches: Option<HelperTouchBus>,
+    ) -> Result<(), String> {
         let listener = UnixListener::bind(path)
             .map_err(|error| format!("could not listen on '{}': {error}", path.display()))?;
         listener
@@ -302,10 +380,23 @@ mod unix_socket {
                 if ids.is_empty() {
                     return;
                 }
-                let bus = bus_for_preset(&preset, ids);
+                let bus = bus_for_preset(&preset, ids.iter().copied());
+                let touches = helper_touches.map(|source| {
+                    let touches = ParamEditBus::new(ids);
+                    let _ = source.set(Arc::clone(&touches));
+                    touches
+                });
                 for line in lines.map_while(Result::ok) {
                     match parse_edit_line(&line) {
                         Some(EditLine::Edit(id, value)) => {
+                            if let Some(touches) = &touches {
+                                touches.perform_native_edit(id, value);
+                                bus.publish(id, value);
+                            } else {
+                                bus.perform_native_edit(id, value);
+                            }
+                        }
+                        Some(EditLine::Value(id, value)) => {
                             bus.publish(id, value);
                         }
                         Some(EditLine::Begin) => bus.begin_gesture(),
@@ -320,11 +411,32 @@ mod unix_socket {
 }
 
 #[cfg(unix)]
-pub use unix_socket::{EditSocket, listen as listen_for_edits};
+pub use unix_socket::{EditSocket, listen as listen_for_edits, listen_for_session};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_native_touch_keeps_its_value_across_ordinary_writes() {
+        let bus = ParamEditBus::new(vec![7, 9]);
+        let mut processor = bus.receiver();
+        bus.perform_native_edit(7, 0.3);
+        let receipt = bus.native_touch().unwrap();
+        assert!(bus.publish(7, 0.7));
+        let mut values = Vec::new();
+        processor.drain(|id, value| values.push((id, value)));
+        assert_eq!(values, vec![(7, 0.7)]);
+        assert_eq!(bus.native_touch_value(receipt), Some(0.3));
+        assert_eq!(bus.native_touch_value((receipt.0, 9)), None);
+
+        bus.perform_native_edit(7, 0.5);
+        assert_eq!(bus.native_touch_value(receipt), None);
+        assert_eq!(
+            bus.native_touch_value(bus.native_touch().unwrap()),
+            Some(0.5)
+        );
+    }
 
     #[test]
     fn a_bus_coalesces_a_drag_to_the_latest_value_per_parameter() {
@@ -383,6 +495,7 @@ mod tests {
     #[test]
     fn edit_lines_round_trip() {
         assert_eq!(parse_edit_line("e 42 0.75"), Some(EditLine::Edit(42, 0.75)));
+        assert_eq!(parse_edit_line("v 42 0.5"), Some(EditLine::Value(42, 0.5)));
         assert_eq!(parse_edit_line("b 42"), Some(EditLine::Begin));
         assert_eq!(parse_edit_line("x 42"), Some(EditLine::End));
         assert_eq!(parse_edit_line("params 1 42"), None);
@@ -404,16 +517,16 @@ mod tests {
         }
 
         #[test]
-        fn a_helper_socket_forwards_edits_and_gestures() {
+        fn a_helper_socket_forwards_values_and_attributes_only_performed_edits() {
             let path = socket_path("forward");
             let preset = format!("socket-test-{}", path.display());
-            listen_for_edits(&path, &preset).expect("listener starts");
+            let touches = HelperTouchBus::default();
+            listen_for_session(&path, &preset, Arc::clone(&touches)).expect("listener starts");
             let socket = EditSocket::connect(&path, &[5, 6]).expect("socket connects");
             socket.begin(5);
             socket.publish(5, 0.4);
             socket.publish(5, 0.9);
             socket.end(5);
-            drop(socket);
 
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut bus = None;
@@ -423,15 +536,49 @@ mod tests {
             }
             let bus = bus.expect("the listener created the preset bus");
             assert_eq!(bus.parameter_ids().collect::<Vec<_>>(), vec![5, 6]);
-            let mut receiver = bus.receiver();
-            let mut values = Vec::new();
-            while Instant::now() < deadline && values.is_empty() {
-                receiver.drain(|_, value| values.push(value));
+            while Instant::now() < deadline && bus.gesture_epoch() < 1 {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(values, vec![0.9]);
+            assert_eq!(bus.gesture_epoch(), 1);
             assert!(!bus.gesture_active());
-            assert!(bus.gesture_epoch() >= 1);
+            assert_eq!(bus.value_for(5), Some(0.9));
+            assert_eq!(touches.get().unwrap().native_touch(), None);
+
+            socket.begin(6);
+            socket.perform(6, 0.25);
+            socket.publish(6, 0.75);
+            socket.publish(5, 0.6);
+            socket.end(6);
+            drop(socket);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && bus.gesture_epoch() < 2 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(bus.gesture_epoch(), 2);
+            assert_eq!(bus.native_touch(), None);
+            let touches = touches.get().unwrap();
+            assert_eq!(touches.native_touch(), Some((1, 6)));
+            assert_eq!(touches.native_touch_value((1, 6)), Some(0.25));
+            assert_eq!(bus.value_for(6), Some(0.75));
+            assert_eq!(bus.value_for(5), Some(0.6));
+
+            let next_path = socket_path("reopen");
+            let next_touches = HelperTouchBus::default();
+            listen_for_session(&next_path, &preset, Arc::clone(&next_touches)).unwrap();
+            let next = EditSocket::connect(&next_path, &[5, 6]).unwrap();
+            next.perform(6, 0.875);
+            drop(next);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && bus.value_for(6) != Some(0.875) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(bus.value_for(6), Some(0.875));
+            assert_eq!(touches.native_touch_value((1, 6)), Some(0.25));
+            assert_eq!(
+                next_touches.get().unwrap().native_touch_value((1, 6)),
+                Some(0.875)
+            );
+            let _ = std::fs::remove_file(&next_path);
             let _ = std::fs::remove_file(&path);
         }
     }

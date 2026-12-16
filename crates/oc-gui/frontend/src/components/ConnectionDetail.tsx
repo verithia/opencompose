@@ -10,7 +10,8 @@ import { For, Show, createMemo, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import type { Send } from "../types/project";
-import { edgeSourceNode, type RoutingEdge } from "./BusGraph";
+import type { RoutingEdge } from "./BusGraph";
+import { SidechainInput, sidechainOwner, sidechainSource } from "./SidechainInput";
 import {
   amountToDb,
   dbToAmount,
@@ -27,6 +28,13 @@ function sameSource(
 
 /** The edge as the project currently holds it, or null when it is gone. */
 function resolveEdge(ref: RoutingEdge): RoutingEdge | null {
+  if (ref.sidechain) {
+    const channel = sidechainOwner(ref.sidechain.owner);
+    const source = channel && sidechainSource(channel.effects, channel.input_routes, ref.sidechain.index);
+    if (!source) return null;
+    const index = store.project.tracks.findIndex(track => track.name === source);
+    return { ...ref, sidechain: { ...ref.sidechain, source, sourceNode: index >= 0 ? "track:" + index : "bus:" + source } };
+  }
   if (ref.kind === "main") {
     const track = store.project.tracks[ref.trackIndex ?? -1];
     return track ? { ...ref, target: track.mix.output ?? "master" } : null;
@@ -59,6 +67,10 @@ function resolveEdge(ref: RoutingEdge): RoutingEdge | null {
 
 /** Remove one connection through the store. True when it no longer exists. */
 export async function removeConnection(edge: RoutingEdge): Promise<boolean> {
+  if (edge.sidechain) {
+    const result = await store.setEffectSidechain(edge.sidechain.owner, edge.sidechain.index, null, store.projectRevision);
+    return result !== null;
+  }
   if (edge.kind === "send") {
     await store.removeSend(edge.trackIndex!, edge.target, edge.source);
     return resolveEdge(edge) === null;
@@ -80,14 +92,17 @@ export function ConnectionDetail(props: {
   edge: RoutingEdge;
   /** Re-pointing changes the edge identity; the parent stores the new one. */
   onSelectEdge: (edge: RoutingEdge) => void;
-  /** Called after a delete with the node that should get keyboard focus. */
-  onClose: (focusNodeId: string) => void;
+  /** An edit initiated here can carry this selection to the published revision. */
+  onSidechainEdit?: (edge: RoutingEdge, revision: number) => void;
+  /** Remove the active edge while retaining the parent’s selection owner. */
+  onRemove: (edge: RoutingEdge) => void;
 }) {
   let card: HTMLDivElement | undefined;
 
   onMount(() => card?.focus());
 
   const current = createMemo(() => resolveEdge(props.edge));
+  const sidechainEdit = (edge: RoutingEdge) => (revision: number) => props.onSidechainEdit?.(edge, revision);
 
   const send = createMemo<Send | null>(() => {
     const edge = current();
@@ -100,6 +115,7 @@ export function ConnectionDetail(props: {
   });
 
   const sourceLabel = (edge: RoutingEdge): string => {
+    if (edge.sidechain) return edge.sidechain.source;
     if (edge.kind === "control") {
       return i18n.t("routing.controlSourceLabel", { name: edge.controlSource ?? "" });
     }
@@ -114,6 +130,7 @@ export function ConnectionDetail(props: {
       ? "routing.kindMain"
       : edge.kind === "send"
         ? "routing.kindSend"
+        : edge.kind === "sidechain" ? "routing.kindSidechain"
         : edge.kind === "control"
           ? "routing.kindControl"
           : "routing.kindRoute",
@@ -121,7 +138,7 @@ export function ConnectionDetail(props: {
 
   const targets = (): string[] => {
     const edge = current();
-    if (!edge || edge.kind === "control") return [];
+    if (!edge || edge.kind === "control" || edge.kind === "sidechain") return [];
     const buses = store.project.buses.map((bus) => bus.name);
     if (edge.kind === "main") return ["master", ...buses];
     if (edge.kind === "send") {
@@ -183,10 +200,9 @@ export function ConnectionDetail(props: {
     );
   }
 
-  async function remove() {
+  function remove() {
     const edge = current();
-    if (!edge) return;
-    if (await removeConnection(edge)) props.onClose(edgeSourceNode(edge));
+    if (edge) props.onRemove(edge);
   }
 
   /** A send is always removable. A bus route is removable unless removing it
@@ -194,7 +210,7 @@ export function ConnectionDetail(props: {
   const canRemove = (): boolean => {
     const edge = current();
     if (!edge || edge.kind === "main") return false;
-    if (edge.kind === "send" || edge.kind === "control") return true;
+    if (edge.kind === "send" || edge.kind === "control" || edge.kind === "sidechain") return true;
     const bus = store.project.buses.find((candidate) => candidate.name === edge.bus);
     const routes = bus ? effectiveBusRoutes(bus) : [];
     return !(routes.length === 1 && routes[0] === "master");
@@ -213,13 +229,15 @@ export function ConnectionDetail(props: {
           <div class="connection-detail-header">
             <span class="routing-edge-kind">{kindLabel(edge())}</span>
             <span class="connection-detail-route">
-              {sourceLabel(edge())} → {edge().kind === "control"
+              {sourceLabel(edge())} → {edge().sidechain
+                ? edge().sidechain!.owner.replace(/^(track|bus):/, "") + " · " + edge().sidechain!.device + " · " + edge().target
+                : edge().kind === "control"
                 ? (edge().controlDevice ?? edge().target)
                 : edge().target}
             </span>
           </div>
 
-          <Show when={edge().kind !== "control"}>
+          <Show when={edge().kind !== "control" && edge().kind !== "sidechain"}>
           <label class="connection-detail-field">
             <span>{i18n.t("routing.target")}</span>
             <select
@@ -230,6 +248,17 @@ export function ConnectionDetail(props: {
               <For each={targets()}>{(target) => <option value={target}>{target}</option>}</For>
             </select>
           </label>
+          </Show>
+
+          <Show when={edge().sidechain}>
+            {(key) => <>
+              <SidechainInput owner={key().owner} index={key().index}
+                onEdit={sidechainEdit(props.edge)} />
+              <span class="connection-detail-hint">{i18n.t("routing.sidechainTap")}</span>
+              <button class="routing-btn routing-danger"
+                aria-label={i18n.t("routing.removeConnection")}
+                onClick={() => void remove()}>{i18n.t("routing.remove")}</button>
+            </>}
           </Show>
 
           <Show when={send()}>

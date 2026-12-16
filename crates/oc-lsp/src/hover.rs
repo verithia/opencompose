@@ -76,6 +76,9 @@ fn describe(cursor: &Cursor, word: &str, project: Option<&Project>) -> Option<St
         }) = address::parse_route_destination(word)
         {
             let (owner, chain) = match owner {
+                address::SidechainOwner::Master => {
+                    ("Master".into(), p.master.as_ref()?.effects.as_slice())
+                }
                 address::SidechainOwner::Bus(name) => {
                     let bus = p.buses.iter().find(|bus| bus.name == name)?;
                     (

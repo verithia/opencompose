@@ -862,6 +862,7 @@ export interface ProjectSnapshot {
       buses: unknown[];
     };
     playback_gap: { code: string; message: string } | null;
+    dormant_hosted_automation?: number[];
   };
   content_epoch?: number;
   transaction_id?: number | null;

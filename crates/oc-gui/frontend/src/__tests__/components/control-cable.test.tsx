@@ -16,7 +16,7 @@ import {
   NODE_W,
   type RoutingEdge,
 } from "../../components/BusGraph";
-import { ConnectionDetail } from "../../components/ConnectionDetail";
+import { ConnectionDetail, removeConnection } from "../../components/ConnectionDetail";
 import { EffectsRack } from "../../components/EffectsRack";
 import { i18n, LOCALES } from "../../stores/i18n";
 import type { Project, ProjectProperties } from "../../types/project";
@@ -241,7 +241,7 @@ describe("control cables", () => {
       controlDevice: "Compressor",
     };
     const { container } = render(() => (
-      <ConnectionDetail edge={edge} onSelectEdge={() => {}} onClose={() => {}} />
+      <ConnectionDetail edge={edge} onSelectEdge={() => {}} onRemove={removeConnection} />
     ));
     const getByLabelText = (label: string) => {
       const element = container.querySelector<HTMLElement>(`[aria-label="${label}"]`);

@@ -90,6 +90,28 @@ its clip output is configured by number. A change to the device rate or the
 prepared facts invalidates an in-flight read or edit. The query leaves the
 document and undo history intact.
 
+Detector options retain the graph node, declared output and insert ID from
+that same traversal. The picker indexes preset insert groups by canonical
+port once per request and charges repeated receiver expansion to the report
+budget. Validation without the picker skips this index. The UI requests
+input labels only for the selected detector and confirms them against the
+current proof on submission. An ordinary send stays connected when adding
+a detector path.
+
+The authored instrument picker reads the selected placement's live instance.
+It publishes a definition-scoped automation clip with the lane and placement
+in one undo operation. Bus, master and instrument inserts share a capture
+session. Revision, owner and editor-session checks reject stale touches.
+The UI labels dormant bindings without deleting their automation points.
+
+The desktop command filter admits detector inspection and the complete
+instrument and insert capture lifecycle for clip documents. Opening an
+instrument editor requires the current document base. Shared insert
+commands reject positional score requests in clip documents. In the mixer,
+a selected detector cable expires on an unrelated revision so that moving
+an insert cannot redirect Delete. Editing its own input keeps the selection
+only for the revision that acknowledged the edit.
+
 ## Conversation selection
 
 The session store remembers a successful New conversation for its workspace

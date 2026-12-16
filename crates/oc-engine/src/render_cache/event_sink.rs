@@ -285,7 +285,9 @@ impl PluginMidiEventSink for oc_host::lv2::Lv2Instance {
     }
 
     fn plugin_param(&mut self, name: &str, value: f64, sample_offset: i32) {
-        self.queue_param_by_name(name, value, sample_offset.max(0) as u32);
+        if sample_offset == 0 {
+            self.set_normalized_instrument_param(name, value);
+        }
     }
 }
 

@@ -104,6 +104,8 @@ function installBackend(
         return TRANSPORT;
       case "plugin_parameter_panel":
         return { preset: String(args?.presetName), format, surface };
+      case "create_listed_plugin_automation_clip":
+        return makeSnapshot(structuredClone(project));
       case "automation_value_at":
         return readoutAnswer;
       case "begin_guarded_plugin_param_gesture":
@@ -367,6 +369,37 @@ describe("generated plugin parameter panel", () => {
     const stored = project.tracks[0].automation[0].points[0].value;
     expect("Number" in stored ? stored.Number : NaN).toBeCloseTo(3 / 20, 6);
     expect(history).toHaveLength(1);
+  });
+
+  it("sends the parameter index and raw label from the open clip menu after an inventory refresh", async () => {
+    const original = { ...twentyParams()[3], name: "Filter Cutoff", group: "Tone" };
+    installBackend({ kind: "parameters", parameters: [original] });
+    await store.initProject();
+    renderPanel();
+    await waitFor(() => expect(rows()[0]?.dataset.param).toBe("Filter Cutoff"));
+
+    fireEvent.contextMenu(rows()[0]);
+    await waitFor(() => expect(document.querySelector(".context-menu-heading")?.textContent).toBe("Tone Filter Cutoff"));
+    surface = {
+      kind: "parameters",
+      parameters: [
+        { ...original, name: "Resonance" },
+        { ...original, index: original.index + 1 },
+      ],
+    };
+    await loadPluginPanel("Panel");
+    await waitFor(() => expect(rows()[0]?.dataset.param).toBe("Resonance"));
+    fireEvent.click(menuButton("Create automation clip"));
+
+    expect(gestureCalls("create_listed_plugin_automation_clip")).toEqual([{
+      cmd: "create_listed_plugin_automation_clip",
+      request: expect.objectContaining({
+        preset: "Panel",
+        track: 0,
+        parameter_index: original.index,
+        expected_label: "Filter Cutoff",
+      }),
+    }]);
   });
 
   it("disables automation for a parameter the plugin will not automate", async () => {

@@ -1050,3 +1050,33 @@ fn patch_dimensions_and_unreachable_automation_values_fail_before_render() {
         Some(0.005)
     );
 }
+
+#[test]
+fn hosted_detector_feeds_sum_only_within_one_selected_native_port() {
+    let source = r#"@bus duck
+  effects:
+    - plugin("clap:org.opencompose.test"): mix=100%
+@bus kick | routes: [duck.fx1.sidechain2]
+@bus snare | routes: [duck.fx1.sidechain2]
+"#;
+    let score = parse(source).unwrap().lower().unwrap();
+    let effect = score
+        .buses
+        .iter()
+        .flat_map(|b| &b.effects)
+        .find(|e| matches!(e.effect_type, oc_dsl::ast::EffectType::Plugin(_)))
+        .unwrap();
+    assert!(effect.sidechain_source.is_some());
+    assert_eq!(
+        effect.params,
+        [
+            ("mix".into(), oc_dsl::ast::ParamValue::Percentage(100.0)),
+            (
+                "sidechain_input".into(),
+                oc_dsl::ast::ParamValue::Number(1.0)
+            )
+        ]
+    );
+    let split = source.replacen("sidechain2", "sidechain1", 1);
+    assert!(parse(&split).unwrap().lower().is_err());
+}
