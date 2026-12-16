@@ -705,6 +705,44 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_audio_unit_reports_an_audition_error_without_moving_the_cursor() {
+        let mut project = oc_dsl::parse(TRANSPORT_PROJECT).unwrap();
+        let preset = project
+            .presets
+            .iter_mut()
+            .find(|p| p.name == "tone")
+            .unwrap();
+        preset.source = Some("au".into());
+        preset.plugin = Some("aumu:OcX0:Otst".into());
+        let (state, clock) = simulated_state(&project);
+        let generation = state.audition.begin("tone");
+        run(&state, "tone", generation, Instant::now());
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let mut snapshot = state.audition.snapshot();
+            state
+                .lock_inner()
+                .audio
+                .fill_audition_snapshot(&mut snapshot);
+            if snapshot.status == ERROR {
+                assert!(snapshot.error.as_ref().is_some_and(|s| !s.is_empty()));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing unit left the preview in {}",
+                snapshot.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut inner = state.lock_inner();
+        let transport = inner.audio.transport_snapshot(&clock).unwrap();
+        assert!(!transport.playing);
+        assert_eq!(transport.position_beats, 0.0);
+        inner.audio.stop_audition();
+    }
+
+    #[test]
     fn private_stream_pause_resume_retains_cursor_and_pending_pause() {
         let project = oc_dsl::parse(TRANSPORT_PROJECT).unwrap();
         let (state, clock) = simulated_state(&project);
