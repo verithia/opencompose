@@ -1,10 +1,11 @@
 //! Bind authored names with facts from the playback source's native layout.
 use crate::block_source::BlockSource;
 use oc_dsl::{
-    ast::Project as Score,
+    ast::{PresetDef, Project as Score},
     authored::{
-        Project,
-        lowering::ScorePurpose,
+        PresetId, Project, TrackId,
+        lowering::{ResolvedPreview, ScorePurpose},
+        preview::PreviewError,
         routing::{NativeOutputPort, NativePortRef, PortSupport},
         validation::{Capabilities, Severity},
     },
@@ -20,10 +21,54 @@ pub fn capabilities(
     sample_rate: u32,
     root: Option<&Path>,
 ) -> Result<Capabilities, String> {
-    let mut capabilities = Capabilities::default();
     let probes = project
         .native_output_probes()
         .map_err(|error| error.to_string())?;
+    probe_outputs(project, probes, sample_rate, root)
+}
+
+/// Keep partial inventories local to the preview. Publishing them as project
+/// facts would make other outputs disappear from the editor.
+pub fn row_preview<'a>(
+    project: &'a Project,
+    tracks: &[TrackId],
+    sample_rate: u32,
+    root: Option<&Path>,
+) -> Result<ResolvedPreview<'a>, String> {
+    let facts = match ResolvedPreview::resolve(project, tracks, &[]) {
+        Ok(Some(selection)) => {
+            let probes = selection
+                .native_output_probes()
+                .map_err(|error| error.to_string())?;
+            if probes.is_empty() {
+                return Ok(selection);
+            }
+            probe_outputs(project, probes, sample_rate, root)?
+        }
+        // A symbolic alias can leave a receiver ambiguous. In that case
+        // establish its identity before pruning any possible detector feed.
+        Err(error @ PreviewError::NeedsOutputFacts) => {
+            let facts = capabilities(project, sample_rate, root)?;
+            if facts.native_outputs.is_empty() {
+                return Err(error.to_string());
+            }
+            facts
+        }
+        Err(error) => return Err(error.to_string()),
+        Ok(None) => return Err("empty row selection".into()),
+    };
+    ResolvedPreview::resolve_with(project, tracks, &[], &facts)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "empty row selection".into())
+}
+
+fn probe_outputs(
+    project: &Project,
+    probes: Vec<(PresetId, PresetDef)>,
+    sample_rate: u32,
+    root: Option<&Path>,
+) -> Result<Capabilities, String> {
+    let mut capabilities = Capabilities::default();
     if !probes.is_empty() {
         crate::encode::validate_sample_rate(sample_rate)?;
     }

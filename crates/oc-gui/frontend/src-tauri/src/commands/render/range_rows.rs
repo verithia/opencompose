@@ -6,14 +6,14 @@ use oc_dsl::{
     authored::{
         Project,
         lowering::{
-            ResolvedPreview, ScorePurpose,
+            ScorePurpose,
             contributions::{ContributionMap, Performance},
         },
         validation::Capabilities,
     },
 };
 use oc_engine::render_cache::RangeRenderOutput;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(super) struct RangeRows {
     indices: Vec<usize>,
@@ -26,8 +26,10 @@ pub(super) struct RangeRows {
 impl RangeRows {
     pub(super) fn lower(
         project: &Project,
-        caps: &Capabilities,
         request: &RangeRequest,
+        sample_rate: u32,
+        root: Option<&Path>,
+        full_facts: impl FnOnce() -> Result<Arc<Capabilities>, String>,
     ) -> Result<(Score, Self), String> {
         let mut indices = match &request.tracks {
             Some(rows) if rows.is_empty() => return Err("track subset must not be empty".into()),
@@ -47,9 +49,8 @@ impl RangeRows {
         };
         let score = if rows.projected {
             let ids: Vec<_> = rows.indices.iter().map(|&i| project.tracks[i].id).collect();
-            let selection = ResolvedPreview::resolve_with(project, &ids, &[], caps)
-                .map_err(|error| error.to_string())?
-                .ok_or("empty row selection")?;
+            let selection =
+                oc_engine::authored_routes::row_preview(project, &ids, sample_rate, root)?;
             let score = if request.stems {
                 let (_, export) = selection
                     .lower_with_contributions()
@@ -70,13 +71,13 @@ impl RangeRows {
             })
         } else if request.stems {
             let export = project
-                .lower_with_contributions_and_capabilities(caps)
+                .lower_with_contributions_and_capabilities(full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?;
             rows.index_sources(project, &export.contributions)?;
             export.score
         } else {
             project
-                .lower_with_capabilities(ScorePurpose::Playback, caps)
+                .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?
         };
         Ok((score, rows))

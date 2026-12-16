@@ -25,6 +25,8 @@ pub enum PreviewError {
     Track(TrackId),
     #[error("unknown preview placement {0:?}")]
     Placement(PlacementId),
+    #[error("the detector receiver needs native output names")]
+    NeedsOutputFacts,
     #[error("invalid authored routing snapshot")]
     Invalid,
     #[error(
@@ -180,7 +182,10 @@ impl<'a> Receivers<'a> {
                             layout: route.layout.as_deref(),
                             expansion: ReceiverExpansion::Uses,
                         })
-                        .map_err(|_| PreviewError::Invalid)?;
+                        .map_err(|issue| match issue {
+                            routing::RouteIssue::NeedsOutputFacts => PreviewError::NeedsOutputFacts,
+                            _ => PreviewError::Invalid,
+                        })?;
                     if receivers.len() > MAX_PREVIEW_ITEMS - paths.len() {
                         return Err(PreviewError::Limit);
                     }

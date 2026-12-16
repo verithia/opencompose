@@ -145,6 +145,19 @@ impl<'a> ResolvedPreview<'a> {
         )
     }
 
+    /// Probe only instrument outputs retained by the same main and detector
+    /// edges used to mask the score. A detector can itself target an instrument.
+    pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
+        let mut retained = BTreeSet::new();
+        for edge in &self.plan.edges {
+            if edge.role.main || edge.role.key {
+                retained.extend(edge.route.instrument);
+                retained.extend(edge.route.receiver.map(|receiver| receiver.instrument));
+            }
+        }
+        self.project.output_probes_for(Some(&retained))
+    }
+
     /// Written time bounds of the requested sources. Detector-only
     /// dependencies can have earlier or later material without extending it.
     pub fn window_seconds(&self) -> Result<Option<(f64, f64)>> {

@@ -45,6 +45,13 @@ impl Project {
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
     pub fn native_output_probes(&self) -> Result<Vec<(PresetId, score::PresetDef)>> {
+        self.output_probes_for(None)
+    }
+
+    pub(super) fn output_probes_for(
+        &self,
+        instruments: Option<&BTreeSet<InstrumentId>>,
+    ) -> Result<Vec<(PresetId, score::PresetDef)>> {
         let mut active = BTreeSet::new();
         for row in self.tracks.iter().filter(|row| !row.muted) {
             for placement in row.placements.iter().filter(|placement| !placement.muted) {
@@ -127,6 +134,9 @@ impl Project {
                 })
                 .collect();
             for part in &content.instruments {
+                if instruments.is_some_and(|ids| !ids.contains(&part.id)) {
+                    continue;
+                }
                 let Some(&def) = presets.get(part.preset.as_str()) else {
                     continue;
                 };

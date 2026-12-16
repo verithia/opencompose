@@ -382,25 +382,22 @@ fn fork_offline_plugin_instances_with_cancel(
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
     if let Some((project, stamp)) = authored {
-        let caps = prepare_authored_route_facts(
-            state,
-            stamp,
-            &project,
-            snapshot.sample_rate,
-            snapshot.file_path.as_deref().and_then(Path::parent),
-        )?;
+        let root = snapshot.file_path.as_deref().and_then(Path::parent);
+        let full_facts =
+            || prepare_authored_route_facts(state, stamp, &project, snapshot.sample_rate, root);
         snapshot.project = Some(match purpose {
             OfflinePurpose::Window(request) => {
-                let (score, rows) = RangeRows::lower(&project, &caps, request)?;
+                let (score, rows) =
+                    RangeRows::lower(&project, request, snapshot.sample_rate, root, full_facts)?;
                 snapshot.rows = Some(rows);
                 score
             }
             OfflinePurpose::Export(ExportScope::Mix) => project
-                .lower_with_capabilities(ScorePurpose::Playback, &caps)
+                .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?,
             OfflinePurpose::Export(ExportScope::Stems) => {
-                let (score, groups) =
-                    StemGroups::lower(&project, &caps).map_err(|error| error.to_string())?;
+                let (score, groups) = StemGroups::lower(&project, full_facts()?.as_ref())
+                    .map_err(|error| error.to_string())?;
                 snapshot.stem_groups = Some(groups);
                 score
             }

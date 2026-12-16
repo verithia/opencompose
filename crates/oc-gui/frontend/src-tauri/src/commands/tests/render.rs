@@ -1532,6 +1532,103 @@ fn authored_range_keeps_the_detector_without_rendering_its_dry_signal_or_stem() 
 }
 
 #[test]
+fn authored_ranges_probe_named_hosted_outputs_only_when_they_can_affect_the_selection() {
+    use crate::commands::{AUDITION_SAMPLE_RATE, AuditionChannel, RangeRequest};
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, route: &str, controls: &str| {
+        let source = format!(
+            r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {{frequency: 440, amplitude: 0.25}}
+@preset hosted | source: clap, plugin: "test.unavailable"
+  create_from: native("Room")
+@bus sum
+  effects:
+    - duck | compression: ratio=4:1
+@track melody
+  @clip melody_clip [0 - 1]
+    - lead | preset: tone, routes: [sum]
+      A4 q
+@track hosted_row
+  @clip hosted_clip [0 - 1]
+    - key | preset: hosted
+      D3 q
+    - key.room | routes: [{route}]
+{controls}"#
+        );
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join(format!("{name}.ocp")),
+                Candidate::parse(source).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        state
+    };
+    let disconnected = open("unrelated", "master", "");
+    let detector = open("required-detector", "bus(sum).fx(duck).sidechain1", "");
+    let request = |tracks| RangeRequest {
+        start_s: Some(0.0),
+        end_s: Some(1.0),
+        tracks,
+        float_wav: true,
+        ..Default::default()
+    };
+
+    let heard = dir.path().join("built-in.wav");
+    let result = crate::commands::audition_range(
+        Some(heard.display().to_string()),
+        request(Some(vec![0])),
+        AuditionChannel::Mono,
+        AUDITION_SAMPLE_RATE,
+        &disconnected,
+    )
+    .unwrap();
+    assert_eq!(result.tracks, [0]);
+    assert_audible_seconds(&heard, &[true]);
+
+    for (case, state, tracks) in [
+        ("hosted-row", &disconnected, Some(vec![1])),
+        ("full", &disconnected, None),
+        ("detector", &detector, Some(vec![0])),
+    ] {
+        let output = dir.path().join(format!("{case}.wav"));
+        // The native-state selector must be refused before the host opens or
+        // scans a plug-in, making a required-device failure deterministic.
+        let error =
+            crate::commands::render_range(output.display().to_string(), request(tracks), state)
+                .unwrap_err();
+        assert!(error.contains("native state selector"), "{case}: {error}");
+        assert!(!output.exists(), "{case}");
+    }
+    let controlled = open(
+        "master-control",
+        "master",
+        "@control_link volume | from: cc(74)\n  -> target: master.vol, formula: midi_unit",
+    );
+    let output = dir.path().join("controlled.wav");
+    let error = crate::commands::render_range(
+        output.display().to_string(),
+        request(Some(vec![0])),
+        &controlled,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        oc_dsl::authored::preview::PreviewError::Control.to_string()
+    );
+    assert!(!output.exists());
+}
+
+#[test]
 fn render_range_reports_actual_wav_stems_with_a_flac_master() {
     let state = render_state();
     state.lock_inner().project.properties.export = Some(oc_dsl::ast::ExportSettings {

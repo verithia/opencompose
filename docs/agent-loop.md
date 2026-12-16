@@ -350,7 +350,11 @@ keeps its existing integer format and may be shorter than the saved window.
 * **Track selection.** In clip projects, `tracks` refers to the visible rows
   in the order of `project_get`’s `authored.project.tracks` array. Each selected
   row includes all its placements and instruments. Other rows stay out of the
-  audible mix while needed detector feeds remain active. For score projects,
+  audible mix while needed detector feeds remain active. A resolved
+  selection probes named plug-in outputs only on these paths. When a
+  receiver is ambiguous without native output names, the host checks the
+  full inventory before it can safely exclude any detector. A selection's
+  device facts are local to that render. For score projects,
   use the zero-based score track positions as before. The response’s `tracks`
   lists effective track positions. Notes, effects and automation that started
   before the window are included in the selection’s render history.
