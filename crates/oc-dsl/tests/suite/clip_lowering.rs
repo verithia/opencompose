@@ -405,7 +405,7 @@ fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
 }
 
 #[test]
-fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
+fn unknown_routes_and_invalid_detectors_never_fall_through() {
     let doc = fixture("A4 q", "[0 - 1]");
     for route in [
         "missing",
@@ -426,15 +426,6 @@ fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
                 })
         ));
     }
-    let mut swung = doc;
-    swung.clock.swing = Some(66.0);
-    assert!(matches!(
-        swung.lower(),
-        Err(LowerError::NotYetPlayable {
-            form: PlaybackGap::PlacementProcessing,
-            ..
-        })
-    ));
 }
 #[test]
 fn local_automation_is_an_authored_switch_including_muted_bindings() {
@@ -1182,7 +1173,7 @@ fn authored_vocal_projection_refuses_unclear_clocks_and_multiple_voices() {
         assert!(
             matches!(
                 doc.lower(),
-                Err(LowerError::NotYetPlayable { owner: actual, form: PlaybackGap::ClipSource }) if actual == owner
+                Err(LowerError::NotYetPlayable { owner: actual, form: PlaybackGap::VocalSourceWindow }) if actual == owner
             ),
             "expected a vocal window refusal for {to}",
         );

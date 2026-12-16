@@ -282,14 +282,20 @@ impl ClipInput {
                 "The source changed. Read the current document and retry.",
             ));
         }
-        match mode {
-            CommitMode::Source => inner
-                .commit_clip(next, edit(), self.revision, Some(owner))
-                .map_err(|message| Issue::refusal("clip.refused", message)),
-            CommitMode::Structured => {
-                inner.commit_playable_clip(next, edit(), self.revision, Some(owner), PartialEq::eq)
-            }
+        if matches!(mode, CommitMode::Structured) {
+            // current() above verified the live revision and content epoch
+            // under the same lock. Keep source replacement available for repair.
+            return inner.commit_playable_clip(
+                next,
+                edit(),
+                inner.revision,
+                Some(owner),
+                PartialEq::eq,
+            );
         }
+        inner
+            .commit_clip(next, edit(), self.revision, Some(owner))
+            .map_err(|message| Issue::refusal("clip.refused", message))
     }
 }
 

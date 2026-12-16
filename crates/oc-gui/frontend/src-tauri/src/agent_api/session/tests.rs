@@ -2398,17 +2398,30 @@ fn placement_mute_persists_once_per_change_without_rewriting_the_shared_definiti
 }
 
 #[test]
-fn placement_mute_receipt_reports_only_the_final_playback_gap() {
+fn structured_unmute_refuses_new_gaps_but_source_repair_reports_the_final_gap() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"@track row
   @clip a [0 - 2], mute | sample: "a.wav", tempo_follow: true"#;
     fs::write(dir.path().join("Two voices Ω.ocp"), source).unwrap();
     let rig = Rig::new(dir.path(), true, None);
-    let both = rig.send(json!({"action":"invoke","id":"both","calls":[placement_toggle(&rig, "unmute"),placement_toggle(&rig, "mute")]}));
-    assert_eq!(both["ok"], true, "{both}");
-    assert!(both.get("playback_gap_code").is_none());
+    let revision = rig.revision();
+    let single = placement_toggle(&rig, "unmute");
+    for (id, calls) in [
+        ("both", vec![single.clone(), placement_toggle(&rig, "mute")]),
+        ("enable", vec![single]),
+    ] {
+        let request = json!({"action":"invoke","id":id,"calls":calls});
+        let reply = rig.send(request.clone());
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["tool_code"], "clip.playback");
+        assert_eq!(rig.send(request), reply);
+        assert_eq!(rig.source(), source);
+        assert_eq!(rig.revision(), revision);
+    }
+    // An explicit source replacement may open a valid but unplayable file.
+    let audible = source.replace(", mute", "");
     let request =
-        json!({"action":"invoke","id":"enable","calls":[placement_toggle(&rig, "unmute")]});
+        json!({"action":"invoke","id":"source","calls":[edit(source, &audible, revision)]});
     let reply = rig.send(request.clone());
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["playback_gap_code"], "not_yet_playable");

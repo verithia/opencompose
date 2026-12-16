@@ -83,7 +83,7 @@ fn has_vocals(sample: &SampleClip) -> bool {
 }
 
 fn unsupported(name: &str) -> LowerError {
-    gap(name, PlaybackGap::ClipSource)
+    gap(name, PlaybackGap::VocalSourceWindow)
 }
 
 impl<'a> Windows<'a> {
