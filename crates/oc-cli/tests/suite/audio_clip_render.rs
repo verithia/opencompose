@@ -245,8 +245,28 @@ fn cli_validate_refuses_an_out_of_range_stretch_ratio() {
     let media = dir.join("hit.wav");
     write_constant_wav(&media, 48_000, 48_000, 0.25);
     let project = dir.join("project.ocp");
-    std::fs::write(&project, stretch_project_text("hit.wav", 5.0)).unwrap();
+    // The authored ratio is invalid before opening media. Report the name
+    // the user sees, even when the recording is unavailable.
+    std::fs::write(&project, stretch_project_text("missing.wav", 5.0)).unwrap();
+    let validated = run(&["validate", path(&project)]);
+    assert!(!validated.status.success());
+    let stderr = String::from_utf8_lossy(&validated.stderr);
+    assert!(
+        stderr.contains("project.preflight: cannot play hit"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("stretch ratio 5.0000 is outside 0.25..=4"),
+        "{stderr}"
+    );
 
+    // With pitch compensation the final ratio depends on the render rate.
+    // Keep the original runtime validation covered with real media.
+    let pitched = format!(
+        "{}, pitch: 12st\n",
+        stretch_project_text("hit.wav", 3.0).trim_end()
+    );
+    std::fs::write(&project, pitched).unwrap();
     let validated = run(&["validate", path(&project)]);
     assert!(!validated.status.success());
     let stderr = String::from_utf8_lossy(&validated.stderr);
