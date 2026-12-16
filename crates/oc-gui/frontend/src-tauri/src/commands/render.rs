@@ -17,12 +17,14 @@ use oc_engine::render::StemGroups;
 use oc_engine::render_cache::RenderCache;
 use oc_host::clap_instance::ClapInstance;
 
-use crate::state::AppState;
+use crate::state::{AppState, clip_document::RouteFactsStamp};
 
 mod range_files;
 
 use super::audition_scratch::ScratchRender;
-use super::plugin_host::{collect_plugin_render_warnings, ensure_clap_instances_ready};
+use super::plugin_host::{
+    collect_plugin_render_warnings, ensure_clap_instances_ready, prepare_authored_route_facts,
+};
 use range_files::RangeFiles;
 
 // ============================================================================
@@ -334,7 +336,10 @@ fn fork_offline_plugin_instances_with_cancel(
     }
     let (mut snapshot, plans, authored) = {
         let inner = state.lock_inner();
-        let authored = inner.authored.as_ref().map(|doc| doc.project.clone());
+        let authored = inner
+            .authored
+            .as_ref()
+            .map(|doc| (doc.project.clone(), RouteFactsStamp::capture(&inner)));
         let mut plans = Vec::new();
         if authored.is_none() {
             let warnings = collect_plugin_render_warnings(&inner.project);
@@ -374,19 +379,19 @@ fn fork_offline_plugin_instances_with_cancel(
         )
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
-    if let Some(project) = authored {
-        let root = snapshot.file_path.as_deref().and_then(Path::parent);
+    if let Some((project, stamp)) = authored {
+        let caps = prepare_authored_route_facts(
+            state,
+            stamp,
+            &project,
+            snapshot.sample_rate,
+            snapshot.file_path.as_deref().and_then(Path::parent),
+        )?;
         snapshot.project = Some(match scope {
-            ExportScope::Mix => oc_engine::authored_routes::lower(
-                &project,
-                ScorePurpose::Playback,
-                snapshot.sample_rate,
-                root,
-            )?,
+            ExportScope::Mix => project
+                .lower_with_capabilities(ScorePurpose::Playback, &caps)
+                .map_err(|error| error.to_string())?,
             ExportScope::Stems => {
-                let caps =
-                    oc_engine::authored_routes::capabilities(&project, snapshot.sample_rate, root)?;
-                oc_engine::authored_routes::validate_captured(&project, &caps)?;
                 let (score, groups) =
                     StemGroups::lower(&project, &caps).map_err(|error| error.to_string())?;
                 snapshot.stem_groups = Some(groups);

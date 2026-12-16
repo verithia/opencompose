@@ -62,6 +62,42 @@ refuses the edit, you can correct the retained text or cancel. Timeline
 selection preserves unpublished clip fields. Escape during text composition
 leaves the field or picker open for the input method.
 
+## Timeline and picker reads
+
+Each arrangement row keeps a shell and an index of the placement spans in
+its current snapshot. Nearby rows query the index over a staggered time
+window. A focused button, held gesture, open dialog or pending reveal keeps
+its placement mounted beyond that window. The roll tests pointer hits
+against the rendered grid, viewport and sticky label bounds. Note thumbnails
+count eligible marks before emitting their shared drawing budget.
+
+Score Playlist items prepare inside a symmetric scroll margin. On-screen
+controls and waveform paint take priority over pending prefetch work. An
+item stays mounted while scrolling reverses within the margin, or while it
+owns focus or a pointer gesture. Passive audio blocks use a flat fill and
+tinted header to reduce paint work. Moving a score audio clip at constant
+tempo shifts its block and reuses its waveform canvas. With a tempo map,
+the waveform updates to follow the clip's position during the drag.
+
+The clip route picker binds its choices to the document base, placement,
+instrument output, edit scope and send being replaced. Native validation
+resolves the existing buses and Master against the same audio, sidechain and
+control dependencies as publication. Occurrence choices use the staged
+isolation. The picker and submitted route edits use native output facts from
+explicit playback or export preparation for the current document base and
+device rate. A sidechain receiver named in a route needs those facts even if
+its clip output is configured by number. A change to the device rate or the
+prepared facts invalidates an in-flight read or edit. The query leaves the
+document and undo history intact.
+
+## Conversation selection
+
+The session store remembers a successful New conversation for its workspace
+and project, including when the panel closes before the native reply. An
+active panel adopts that selection. Automatic restoration waits for pending
+New because opening the cached conversation also changes the native lock.
+A later explicit selection or document change supersedes the pending reply.
+
 ## Attached terminal writes
 
 The desktop answers each edit request once. The backend holds the permit
@@ -77,6 +113,22 @@ seconds. This timer only exposes the action. It never releases the writer.
 Retry joins the original vote or repeats a read after a confirmed release.
 A publication can supersede a recovery read. In that case the old request
 must leave the new status and editor alone. See [terminal sessions](../terminal-sessions.md).
+
+## Track preview and playback preparation
+
+A track preview submits one transport position for the new mix. It retains
+pre-mute detector sources and their delay compensation. A prepared mix at
+the origin can switch to an audition without reopening its instruments.
+Dormant sources and clips keep their prepared state. The clip worker
+prioritizes contributing tracks, and muted media failures surface when a
+mix needs those clips again.
+
+An arrangement rebuild reuses lanes with matching resolved source inputs.
+When playback changed native state, an instrument that cannot safely restart
+gets a fresh owner. Failed preparation returns borrowed lanes to the previous
+mix. At an untouched origin, a clip-gain edit refreshes clip media while
+keeping the mixer and instruments. An instrument's declared release extends
+playback from that lane's last event.
 
 ## Key types
 

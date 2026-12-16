@@ -5,10 +5,9 @@ import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
 import { hasNoteDraft, useDocumentDraft } from "../stores/documentAdmission";
-import type { BusTarget, ClipScope, OutputAction } from "../stores/projectApi";
-import { destination, level, port } from "../utils/clipInfo";
-import { outputEffects, portKey, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
-import { routeChoices, sends, type RouteProject } from "../utils/clipRouteGraph";
+import type { BusRouteOption, BusTarget, ClipScope, OutputAction } from "../stores/projectApi";
+import { destination, level, port, routes } from "../utils/clipInfo";
+import { outputEffects, portKey, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
 import type { ClipRowPlacement } from "../utils/clipRows";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
@@ -23,6 +22,9 @@ function sendText(send: Send) {
     level(send.level), send.pan != null ? pan(send.pan) : "", tap].filter(Boolean).join(" · ");
 }
 
+type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
+type BusChoice = { name: string; bus?: string; context: string; to: BusTarget };
+
 type Props = { placement: ClipRowPlacement; part: Part; output: Output; preset?: Preset; scope: ClipScope; uses: number };
 const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
 type Intent = ReturnType<typeof stamp> & { index?: number; scope: ClipScope };
@@ -33,7 +35,8 @@ export function ClipRoutes(props: Props) {
   const placement = props.placement;
   const output = props.output;
   const part = props.part.name;
-  const current = sends(output.mix);
+  const current: Send[] = !output.mix.routes || output.mix.routes === "Omitted"
+    ? [{ destination: "Master" }] : output.mix.routes.Explicit;
   const label = () => [placement.clipName, part, port(output.selector)].join(" / ");
   const [intent, setIntent] = createSignal<Intent>();
   const [error, setError] = createSignal("");
@@ -97,7 +100,9 @@ export function ClipRoutes(props: Props) {
       if (!same() || store.filePath() !== path || store.documentIdentity().generation !== generation) return;
       const issue = cause as { code?: string; message?: string };
       const message = issue?.code === "clip.duplicate" ? t("clipEditor.duplicateBus")
-        : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError") : issue?.message ?? String(cause);
+        : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError")
+        : issue?.code === "authored.output_facts" ? t("clipEditor.routeOutputFacts")
+        : issue?.code === "clip.route_facts_stale" ? t("clipEditor.routeOptionsError") : issue?.message ?? String(cause);
       if (live) setError(message);
       else store.setError(sourceLabel + " · " + message);
     }
@@ -159,8 +164,40 @@ function RoutePicker(props: PickerProps) {
   }
   const active = useTopmostEscape(() => creating() ? cancelCreate() : props.close(), () => !pending());
   useDialogFocus(() => root, active);
-  const choices = createMemo(() => routeChoices(props.project, store.authoredRows(), props.active,
-    { clip: props.placement.clipName, instrument: props.part.name, port: props.output.selector }));
+  const [options, setOptions] = createSignal<BusRouteOption[]>();
+  const [optionsError, setOptionsError] = createSignal(false);
+  const needsOutputFacts = () => options()?.some(option => option.refusal === "needs_output_facts");
+  onMount(() => {
+    let live = true;
+    onCleanup(() => { live = false; });
+    const { output, placement, intent } = props;
+    void store.routeOptions(intent.revision, {
+      placement_id: placement.id, clip_id: placement.clipId, instrument_id: output.instrument, output_id: output.id,
+      scope: intent.scope, replace: intent.index,
+    }).then(result => {
+      if (!live) return;
+      if (result) setOptions(result);
+      else setOptionsError(true);
+    }).catch(() => {
+      if (live) setOptionsError(true);
+    });
+  });
+  const choices = createMemo(() => {
+    const buses = new Map(props.project.buses.map(bus => [bus.id, bus]));
+    const result: BusChoice[] = [];
+    for (const { to, refusal } of options() ?? []) {
+      if (refusal) continue;
+      if (to.kind === "master") {
+        result.push({ name: destination("Master"), context: t("routing.kindMain"), to });
+      } else {
+        const bus = buses.get(to.bus_id);
+        if (bus) result.push({
+          name: destination({ Bus: bus.name }), bus: bus.name, context: "→ " + routes(bus.mix), to,
+        });
+      }
+    }
+    return result;
+  });
   const matches = createMemo(() => {
     const search = query().trim().toLocaleLowerCase();
     if (!search) return choices();
@@ -223,9 +260,14 @@ function RoutePicker(props: PickerProps) {
               {(send, at) => <div classList={{ "cr-current": props.intent.index === at() }}>→ {sendText(send)}</div>}
             </For>
           </div>
-          <Show when={props.project.controls?.links.length}><p>{t("clipEditor.controlRoutes")}</p></Show>
+          <Show when={options()?.some(option => option.refusal === "duplicate")}><p>{t("clipEditor.duplicateRoute")}</p></Show>
+          <Show when={options()?.some(option => option.refusal === "feedback")}><p>{t("clipEditor.feedbackRoute")}</p></Show>
+          <Show when={needsOutputFacts()}><p role="status">{t("clipEditor.routeOutputFacts")}</p></Show>
+          <Show when={optionsError()}><p role="alert">{t("clipEditor.routeOptionsError")}</p></Show>
           <div class="ce-results" id={id} role="listbox" aria-label={t("routing.targetLabel")}>
-            <For each={matches()} fallback={<p>{t("sample.noResults")}</p>}>{(choice, at) =>
+            <For each={matches()} fallback={<Show when={!optionsError() && !needsOutputFacts()}><p role="status">
+              {options() ? t("sample.noResults") : t("synth.ui.loading")}
+            </p></Show>}>{(choice, at) =>
               <button type="button" role="option" tabIndex={-1} id={id + "-" + at()} aria-selected={at() === index()}
                 aria-label={choice.name + " · " + choice.context} disabled={pending()} title={choice.name + "\n" + choice.context}
                 onPointerMove={() => setIndex(at())} onClick={() => choose(at())}>

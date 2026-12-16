@@ -135,7 +135,7 @@ pub(super) fn instrument_tails_by_lane(
     Ok(tails)
 }
 
-pub(super) struct SourceHorizon<'a> {
+pub struct SourceHorizon<'a> {
     pub ends: &'a [u64],
     pub tails: &'a [u64],
     pub audio_end: u64,
@@ -145,7 +145,7 @@ pub(super) struct SourceHorizon<'a> {
 
 /// A release belongs to its own source's last command, independently of later
 /// notes or audio on another lane. Mixing adds graph tails to this horizon.
-pub(super) fn render_horizon(request: SourceHorizon<'_>) -> Result<u64, String> {
+pub fn render_horizon(request: SourceHorizon<'_>) -> Result<u64, String> {
     if request.ends.len() != request.tails.len() {
         return Err("instrument horizon lane count mismatch".into());
     }

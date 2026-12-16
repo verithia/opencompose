@@ -60,29 +60,32 @@ function unisonPath(edges: Map<number, Edge[]>, mark: (note: Mark) => string) {
 
 function notePaths(data: Score, props: Props, span: number): Stroke[] {
   let low = Infinity, high = -Infinity, padCount = 0;
-  const parts = (data.instruments ?? []).map((instrument, index) => {
-    const notes: Mark[] = [];
+  type Counted = { index: number; part: Score["instruments"][number]; count: number; pads: Map<string, number> };
+  const parts: Counted[] = [];
+  // Count first so the sampler never materializes every note in a dense part.
+  (data.instruments ?? []).forEach((part, index) => {
     const pads = new Map<string, number>();
-    for (const { sound, start, duration } of timedSounds(instrument, data.step, props.clock, props.start - props.offset)) {
+    let count = 0;
+    for (const { sound, start, duration } of timedSounds(part, data.step, props.clock, props.start - props.offset)) {
       const x = Math.max(0, start - props.offset);
       const end = Math.min(span, start + duration - props.offset);
       if (end <= x) continue;
       if ("pitches" in sound) {
         for (const p of sound.pitches) {
-          const pitch = pitchToMidi(p) + (instrument.transpose?.semitones ?? 0);
+          const pitch = pitchToMidi(p) + (part.transpose?.semitones ?? 0);
           low = Math.min(low, pitch);
           high = Math.max(high, pitch);
-          notes.push({ x, end, pitch });
         }
+        count += sound.pitches.length;
       } else {
         for (const name of sound.pads) {
           if (!pads.has(name)) pads.set(name, padCount++);
-          notes.push({ x, end, pad: pads.get(name) });
+          count += 1;
         }
       }
     }
-    return { index, notes };
-  }).filter(part => part.notes.length);
+    if (count) parts.push({ index, part, count, pads });
+  });
 
   // Give the pads their own rows instead of treating their indices as MIDI 0, 1, ...
   const drums = low === Infinity ? height : Math.min(height * .4, padCount * 5);
@@ -99,23 +102,43 @@ function notePaths(data: Score, props: Props, span: number): Stroke[] {
   // Only compare marks that survive sampling. Keep the existing one-mark
   // minimum for oversized ensembles without growing the overlay's work.
   const edges = parts.length > 1 && parts.length <= remaining ? new Map<number, Edge[]>() : undefined;
-  parts.sort((a, b) => a.notes.length - b.notes.length);
-  const strokes: Stroke[] = parts.map(({ notes, index }, i) => {
-    const count = Math.min(notes.length, Math.max(1, Math.floor(remaining / (parts.length - i))));
-    remaining -= count;
-    const paths = Array.from({ length: count }, (_, j) => {
-      const note = notes[Math.round(j * (notes.length - 1) / Math.max(1, count - 1))];
-      if (edges && note.pitch !== undefined) {
-        let line = edges.get(note.pitch);
-        if (!line) edges.set(note.pitch, line = []);
-        line.push({ at: note.x, part: index, delta: 1 }, { at: note.end, part: index, delta: -1 });
+  parts.sort((a, b) => a.count - b.count);
+  const strokes: Stroke[] = parts.map(({ part, index, count, pads }, i) => {
+    const budget = Math.min(count, Math.max(1, Math.floor(remaining / (parts.length - i))));
+    remaining -= budget;
+    const chosen = new Set<number>();
+    for (let j = 0; j < budget; j++)
+      chosen.add(Math.round(j * (count - 1) / Math.max(1, budget - 1)));
+    let at = 0;
+    let d = "";
+    for (const { sound, start, duration } of timedSounds(part, data.step, props.clock, props.start - props.offset)) {
+      const x = Math.max(0, start - props.offset);
+      const end = Math.min(span, start + duration - props.offset);
+      if (end <= x) continue;
+      if ("pitches" in sound) {
+        for (const p of sound.pitches) {
+          const pitch = pitchToMidi(p) + (part.transpose?.semitones ?? 0);
+          if (chosen.has(at)) {
+            d += mark({ x, end, pitch });
+            if (edges) {
+              let line = edges.get(pitch);
+              if (!line) edges.set(pitch, line = []);
+              line.push({ at: x, part: index, delta: 1 }, { at: end, part: index, delta: -1 });
+            }
+          }
+          at += 1;
+        }
+      } else {
+        for (const name of sound.pads) {
+          if (chosen.has(at)) d += mark({ x, end, pad: pads.get(name)! });
+          at += 1;
+        }
       }
-      return mark(note);
-    });
+    }
     const hue = (index * 137 + 196) % 360;
     const color = data.instruments!.length === 1 ? "currentColor"
       : `color-mix(in srgb, currentColor 61%, hsl(${hue} 80% 60%))`;
-    return { d: paths.join(""), color };
+    return { d, color };
   }).reverse();
   const shared = edges && unisonPath(edges, mark);
   if (shared) strokes.push({ d: shared, color: "var(--bg-primary, currentColor)", unison: true });

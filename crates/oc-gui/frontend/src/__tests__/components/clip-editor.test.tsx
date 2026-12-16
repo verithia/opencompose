@@ -1250,3 +1250,45 @@ it("protects an incomplete optional velocity even when the input still reports a
   fireEvent.keyDown(velocity, { key: "Escape" });
   expect(button(/^Add send target/)).toBeEnabled();
 });
+
+it.each([0.8, 1.25].flatMap(scale => [false, true].map(drums => ({ scale, drums }))))(
+  "uses the rendered gutter for scrolled roll hits at scale $scale (drums=$drums)", async ({ scale, drums }) => {
+    const { container } = render(() => <ClipEditor />);
+    if (drums) fireEvent.click(button(/^Groove/));
+    const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+    const grid = viewport.querySelector<HTMLElement>(".ce-grid")!;
+    const labels = viewport.querySelector<HTMLElement>(".ce-lanes")!;
+    const row = labels.firstElementChild as HTMLElement;
+    const gutter = 96 * scale;
+    const rowHeight = 20 * scale;
+    Object.defineProperty(grid, "offsetLeft", { value: 96 });
+    viewport.scrollLeft = 100;
+    viewport.getBoundingClientRect = () => new DOMRect(20, 100, 450, 160);
+    labels.getBoundingClientRect = () => new DOMRect(20, 100, gutter, rowHeight);
+    row.getBoundingClientRect = () => new DOMRect(20, 100, gutter, rowHeight);
+    grid.getBoundingClientRect = () => new DOMRect(20 + gutter - 100 * scale, 100, 400 * scale, rowHeight * (drums ? 2 : 128));
+    const y = 100 + rowHeight * (drums ? 0.5 : 1.5);
+    const edge = 20 + gutter;
+    const note = button(drums ? /^Rim ·/ : /^C4 ·/);
+
+    fireEvent.dblClick(grid, { clientX: edge - 1, clientY: y });
+    expect(button(/^Insert note$/)).toBeVisible();
+    fireEvent.dblClick(grid, { clientX: edge + 1, clientY: y });
+    expect(screen.getByLabelText("Clip position")).toHaveValue("1q");
+    expect(screen.getByLabelText(drums ? "Pad" : "MIDI pitch")).toHaveValue(drums ? "Rim" : 126);
+
+    fireEvent.click(button(/^Cancel$/));
+    grid.getBoundingClientRect = () => new DOMRect(20 + gutter - 100 * scale,
+      100 - (drums ? 0 : 66) * rowHeight, 400 * scale, rowHeight * (drums ? 2 : 128));
+    const drag = (release: number) => {
+      fireEvent.pointerDown(note, { button: 0, pointerId: 7, clientX: edge + 1, clientY: y });
+      fireEvent.pointerMove(window, { pointerId: 7, clientX: edge + 30 * scale, clientY: y });
+      fireEvent.pointerUp(window, { pointerId: 7, clientX: release, clientY: y });
+    };
+    drag(edge - 1);
+    expect(edits()).toEqual([]);
+    drag(edge + 30 * scale);
+    await waitFor(() => expect(edits()).toHaveLength(1));
+    expect(edits()[0].request.change).toMatchObject({ action: "update", start: "1/4q" });
+  },
+);

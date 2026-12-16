@@ -1,6 +1,11 @@
 """Keep the packaged bundles within their distribution and size policy."""
 
 import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -71,6 +76,70 @@ class WindowsPackagingTests(unittest.TestCase):
         self.assertNotIn("\\", command)
 
 
+@unittest.skipUnless(sys.platform == "darwin", "macOS bundle validation uses plutil")
+class MacOSSmokeExecutableTests(unittest.TestCase):
+    def test_rejects_missing_or_invalid_declared_binary_without_running_the_sidecar(self):
+        script = TAURI.parent / "scripts/smoke-macos.sh"
+        cases = [
+            ({}, "no valid CFBundleExecutable"),
+            ({"CFBundleExecutable": 42}, "no valid CFBundleExecutable"),
+            ({"CFBundleExecutable": "oc-gui"}, "declared bundle executable is missing"),
+            ({"CFBundleExecutable": "./bridge"}, "invalid CFBundleExecutable name"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder) / "OpenCompose.app"
+            macos = bundle / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            sidecar = macos / "bridge"
+            sidecar.write_text('#!/bin/sh\nprintf "sidecar launched\\n"\n')
+            sidecar.chmod(0o755)
+            for info, error in cases:
+                with self.subTest(info=info):
+                    (bundle / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+                    run = subprocess.run(
+                        ["bash", str(script), str(bundle)],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                    self.assertIn(error, run.stderr)
+                    self.assertNotIn("smoke: launching", run.stdout)
+                    self.assertNotIn("sidecar launched", run.stdout)
+
+    def test_removes_its_logs_when_the_declared_executable_exits(self):
+        script = TAURI.parent / "scripts/smoke-macos.sh"
+        version = json.loads((TAURI.parent / "package.json").read_text())["version"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            bundle = root / "release/bundle/macos/OpenCompose.app"
+            macos = bundle / "Contents/MacOS"
+            macos.mkdir(parents=True)
+            (bundle / "Contents/Info.plist").write_bytes(
+                plistlib.dumps(
+                    {
+                        "CFBundleExecutable": "oc-gui",
+                        "CFBundleShortVersionString": version,
+                        "CFBundleVersion": version,
+                    }
+                )
+            )
+            executable = macos / "oc-gui"
+            executable.write_text('#!/bin/sh\nprintf "test launch failure\\n"\nexit 3\n')
+            executable.chmod(0o755)
+            run = subprocess.run(
+                ["bash", str(script)],
+                env=os.environ | {"TMPDIR": folder, "CARGO_TARGET_DIR": folder},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn("test launch failure", run.stderr)
+            self.assertIn("app exited during startup", run.stderr)
+            self.assertEqual(list(root.iterdir()), [root / "release"])
+
+
 class BundleBudgetTests(unittest.TestCase):
     def budget_step(self):
         workflow = (ROOT / ".github/workflows/package.yml").read_text()
@@ -91,9 +160,6 @@ class BundleBudgetTests(unittest.TestCase):
         self.assertIn('check-bundle-size.sh --limit-mib 150 "${self_contained[@]}"', step)
 
     def run_check(self, *args):
-        import subprocess
-        import tempfile
-
         script = ROOT / "scripts/check-bundle-size.sh"
         with tempfile.TemporaryDirectory() as folder:
             artifact = Path(folder) / "artifact.bin"

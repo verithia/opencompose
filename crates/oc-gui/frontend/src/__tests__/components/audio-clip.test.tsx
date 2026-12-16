@@ -12,7 +12,7 @@ import {
   TRANSPORT_STOPPED,
 } from "../setup";
 import { store } from "../../stores/project";
-import { resetPeaks } from "../../stores/audioPeaks";
+import { peaksFor, resetPeaks } from "../../stores/audioPeaks";
 import { resetGridDivision } from "../../stores/grid";
 import { Timeline } from "../../components/Timeline";
 import { ContextMenuLayer } from "../../components/ContextMenu";
@@ -402,6 +402,35 @@ describe("audio clip block", () => {
       startBar: 1, startBeat: 3, startSub: 0,
       track: "tape",
     });
+  });
+
+  it.each([false, true])("only repaints a moving waveform when its tempo mapping changes (mapped=%s)", async mapped => {
+    const snapshot = audioSnapshot();
+    if (mapped) {
+      snapshot.project.properties.tempo_map = [{ position: { bar: 1, beat: 2, subdivision: 0 }, bpm: 60 }];
+    }
+    const { block } = await mountClip(0, snapshot);
+    await waitFor(() => expect(peaksFor(snapshot.project.properties.audio_clips![0].file)).toBeDefined());
+    const canvas = block.querySelector("canvas")!;
+    const paints = vi.mocked(canvas.getContext("2d")!.clearRect);
+
+    fireEvent.pointerDown(block, { button: 0, pointerId: 88, clientX: 20, clientY: 40 });
+    const layout = vi.spyOn(block, "getBoundingClientRect");
+    const before = paints.mock.calls.length;
+    const start = block.style.left;
+    fireEvent.pointerMove(document, { pointerId: 88, clientX: 90, clientY: 40 });
+    fireEvent.pointerMove(document, { pointerId: 88, clientX: 140, clientY: 40 });
+    expect(block.style.left).not.toBe(start);
+    expect(block.querySelector("canvas")).toBe(canvas);
+    if (mapped) expect(paints.mock.calls.length).toBeGreaterThan(before);
+    else expect(paints).toHaveBeenCalledTimes(before);
+    expect(layout).not.toHaveBeenCalled();
+    expect(block.querySelector(".clip-envelope-readout")).toBeNull();
+
+    fireEvent.pointerCancel(window, { pointerId: 88 });
+    expect(block.style.left).toBe(start);
+    if (!mapped) expect(paints).toHaveBeenCalledTimes(before);
+    expect(clipCalls("move_audio_clip")).toHaveLength(0);
   });
 
   it("writes nothing when the pointer is cancelled mid-drag", async () => {

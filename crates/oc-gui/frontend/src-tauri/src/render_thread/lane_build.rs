@@ -13,7 +13,7 @@ use oc_engine::interpret::MidiMessage;
 use oc_engine::render_parallel::RenderWorkerOptions;
 use oc_synth::performance::ScheduledCommand;
 
-use super::{LaneSpec, clip_only_lane};
+use super::LaneSpec;
 
 /// What one lane is built from.
 pub(crate) struct LaneInput<'a> {
@@ -28,8 +28,8 @@ pub(crate) struct LaneInput<'a> {
     pub root: Option<&'a Path>,
     /// The lane's score, in time order.
     pub events: &'a [&'a MidiMessage],
-    /// The lane carries notes or a performance, so it needs an instrument.
-    pub has_musical: bool,
+    /// The lane has audio clips or MIDI output and needs no instrument.
+    pub silent: bool,
     /// Scheduled commands when the lane is a live performance.
     pub performance: Option<&'a [ScheduledCommand]>,
     pub workers: RenderWorkerOptions,
@@ -54,7 +54,7 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
         sample_rate,
         root,
         events,
-        has_musical,
+        silent,
         performance,
         workers,
         instantiations,
@@ -65,7 +65,7 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     // Lane effects run on the streaming path, so their hosted plugins
     // participate in the idle gate.
     chain.set_streaming_idle_gate(true);
-    let mut source = if clip_only_lane(project, track, has_musical) {
+    let mut source = if silent {
         BlockSource::Silent
     } else {
         instantiations.fetch_add(1, Ordering::Relaxed);

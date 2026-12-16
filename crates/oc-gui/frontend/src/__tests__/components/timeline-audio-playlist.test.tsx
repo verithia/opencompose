@@ -6,6 +6,7 @@ import { gainAutomationUi } from "../../stores/gainAutomationUi";
 import { Timeline } from "../../components/Timeline";
 import { i18n } from "../../stores/i18n";
 import { automationHandleSubset } from "../../utils/automationRow";
+import { scheduleFrameWork } from "../../utils/frameWorkQueue";
 import { store } from "../../stores/project";
 import type { AutomationLane } from "../../types/project";
 import { getLastCallArgs, invokeMock, makeAudioClip, makeNote, makeSnapshot, makeTrack, TRANSPORT_STOPPED } from "../setup";
@@ -324,32 +325,52 @@ it("uses one compact strip for consecutive samples, notes and automation", async
 });
 
 
-it("virtualizes offscreen clips horizontally and keeps a dragged clip mounted until release", async () => {
-  let observerCallback: IntersectionObserverCallback | undefined;
-  const observed = new Set<Element>();
-  const observer = {
-    observe: (element: Element) => observed.add(element),
-    unobserve: (element: Element) => observed.delete(element),
-    disconnect: () => observed.clear(),
-  } as unknown as IntersectionObserver;
-  const intersect = (target: Element, isIntersecting: boolean) => {
+it("paints on-screen clips before prefetch and promotes queued work once", async () => {
+  const order: string[] = [];
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const offscreen = scheduleFrameWork(() => order.push("prefetch"));
+  const promoted = scheduleFrameWork(() => order.push("visible"));
+  const cancelled = scheduleFrameWork(() => order.push("cancelled"), true);
+  cancelled.cancel();
+  promoted.setOnScreen(true);
+  try {
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    promoted.setOnScreen(false);
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(order).toEqual(["visible", "prefetch"]);
+  } finally {
+    offscreen.cancel();
+    promoted.cancel();
+    clock.mockRestore();
+  }
+});
+
+it("preloads during fast scrolling and retains the same clip across a buffered reversal", async () => {
+  type Zone = "nearby" | "ahead" | "screen";
+  const observers = new Map<Zone, { callback: IntersectionObserverCallback; observed: Set<Element>; observer: IntersectionObserver }>();
+  const intersect = (zone: Zone, target: Element, isIntersecting: boolean) => {
+    const { callback, observed, observer } = observers.get(zone)!;
     expect(observed.has(target)).toBe(true);
-    observerCallback!([{ target, isIntersecting } as IntersectionObserverEntry], observer);
+    callback([{ target, isIntersecting } as IntersectionObserverEntry], observer);
   };
-  vi.stubGlobal("IntersectionObserver", function (
-    callback: IntersectionObserverCallback,
-    options: IntersectionObserverInit,
-  ) {
-    expect(options.rootMargin).toBe("256px 384px");
-    observerCallback = callback;
+  vi.stubGlobal("IntersectionObserver", function (callback: IntersectionObserverCallback, options: IntersectionObserverInit) {
+    const zone = options.rootMargin === "256px 384px" ? "nearby" : options.rootMargin ? "ahead" : "screen";
+    if (zone === "ahead") expect(options.rootMargin).toBe("256px 1152px");
+    const observed = new Set<Element>();
+    const observer = {
+      observe: (element: Element) => observed.add(element),
+      unobserve: (element: Element) => observed.delete(element),
+      disconnect: () => observed.clear(),
+    } as unknown as IntersectionObserver;
+    observers.set(zone, { callback, observed, observer });
     return observer;
   });
 
   const track = makeTrack("Sampler", 0);
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
   const snapshot = makeSnapshot({ tracks: [track] });
-  snapshot.project.properties.audio_clips = [1, 50].map((bar) =>
-    makeAudioClip({ name: `Sample at ${bar}`, track: track.name, playlist_lane: 1,
+  snapshot.project.properties.audio_clips = [1, 50].map(bar =>
+    makeAudioClip({ name: `Sample at ${bar}`, file: `media/scroll-${bar}.wav`, track: track.name, playlist_lane: 1,
       time_range: { start: at(bar), end: at(bar + 1) } }),
   );
   const fallback = invokeMock.getMockImplementation();
@@ -363,46 +384,55 @@ it("virtualizes offscreen clips horizontally and keeps a dragged clip mounted un
     await store.initProject();
     const view = render(() => <Timeline />);
     const row = view.container.querySelector("[data-playlist-lane='1']")!;
-    intersect(row, true);
+    intersect("nearby", row, true);
     const [first, far] = row.querySelectorAll(".playlist-item");
     expect(first.getAttribute("data-playlist-label")).toBe("Sample at 1");
     expect(far.getAttribute("data-playlist-label")).toBe("Sample at 50");
-    expect(row.querySelectorAll(".audio-clip-block")).toHaveLength(0);
-    intersect(first, true);
-    const clip = first.querySelector(".audio-clip-block")!;
-    expect(clip).toBeTruthy();
-    expect(far.querySelector(".audio-clip-block")).toBeNull();
-    fireEvent.pointerDown(clip, { pointerId: 12, button: 0, clientX: 10, clientY: 10 });
-    intersect(first, false);
-    intersect(far, true);
-    expect(first.querySelector(".audio-clip-block")).toBe(clip);
-    expect(far.querySelector(".audio-clip-block")).toBeTruthy();
-    fireEvent.pointerUp(document, { pointerId: 12, clientX: 10, clientY: 10 });
-    expect(first.querySelector(".audio-clip-block")).toBe(clip);
-    (clip as HTMLElement).blur();
-    expect(first.querySelector(".audio-clip-block")).toBeNull();
-    expect(store.project.properties.audio_clips).toHaveLength(2);
     const scroller = view.container.querySelector<HTMLElement>(".timeline-lanes")!;
+    expect(row.querySelectorAll(".audio-clip-block")).toHaveLength(0);
+
+    intersect("ahead", far, true);
+    intersect("ahead", first, true);
+    intersect("screen", first, true);
+    await waitFor(() => expect(row.querySelectorAll(".audio-clip-block")).toHaveLength(2));
+    expect(invokeMock.mock.calls
+      .filter(([command]) => command === "audio_clip_peaks")
+      .map(([, args]) => args?.file)
+      .filter(file => file?.startsWith("media/scroll-")))
+      .toEqual(["media/scroll-1.wav", "media/scroll-50.wav"]);
+    intersect("ahead", far, false);
+    const clip = first.querySelector<HTMLElement>(".audio-clip-block")!;
+    const canvas = clip.querySelector("canvas");
+    expect(canvas).toBeInstanceOf(HTMLCanvasElement);
+    fireEvent.pointerDown(clip, { pointerId: 12, button: 0, clientX: 10, clientY: 10 });
+    intersect("screen", first, false);
+    intersect("ahead", first, false);
+    expect(first.querySelector(".audio-clip-block")).toBe(clip);
+    fireEvent.pointerUp(document, { pointerId: 12, clientX: 10, clientY: 10 });
+    expect(clip).toHaveFocus();
+
+    intersect("ahead", first, true);
+    clip.blur();
     scroller.scrollLeft = 200;
     fireEvent.scroll(scroller);
-    intersect(first, true);
-    intersect(far, false);
-    expect(first.querySelector(".audio-clip-block")).toBeNull();
-    expect(far.querySelector(".audio-clip-block")).toBeTruthy();
-    await waitFor(() => expect(first.querySelector(".audio-clip-block")).toBeTruthy());
-    await waitFor(() => expect(far.querySelector(".audio-clip-block")).toBeNull());
-    scroller.scrollLeft = 224;
-    fireEvent.scroll(scroller);
-    intersect(far, true);
+    intersect("ahead", far, true);
     expect(far.querySelector(".audio-clip-block")).toBeNull();
-    for (let step = 1; step <= 3; step += 1) {
-      await new Promise<void>((resolve) => requestAnimationFrame(() => {
-        scroller.scrollLeft = 224 + step * 24;
-        fireEvent.scroll(scroller);
-        resolve();
-      }));
-    }
+    await new Promise<void>(resolve => requestAnimationFrame(() => {
+      scroller.scrollLeft = 400;
+      fireEvent.scroll(scroller);
+      resolve();
+    }));
     expect(far.querySelector(".audio-clip-block")).toBeTruthy();
+
+    scroller.scrollLeft = 0;
+    fireEvent.scroll(scroller);
+    intersect("screen", first, true);
+    expect(first.querySelector(".audio-clip-block")).toBe(clip);
+    expect(clip.querySelector("canvas")).toBe(canvas);
+    intersect("screen", first, false);
+    intersect("ahead", first, false);
+    expect(first.querySelector(".audio-clip-block")).toBeNull();
+    expect(store.project.properties.audio_clips).toHaveLength(2);
     view.unmount();
   } finally {
     vi.unstubAllGlobals();

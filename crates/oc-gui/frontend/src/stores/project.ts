@@ -1180,6 +1180,18 @@ function editOutput(expected: number, request: api.OutputEdit) {
   });
 }
 
+async function routeOptions(expected: number, request: api.RouteOptionsRequest) {
+  const base = documentBase(expected);
+  if (!base || expected !== documentRevision()) return;
+  const generation = documentIdentity().generation;
+  const options = await api.clipRouteOptions(base, request);
+  const current = documentBase(documentRevision());
+  if (!current || !options || generation !== documentIdentity().generation ||
+    options.base.document_start !== current.document_start || options.base.revision !== current.revision ||
+    options.base.content_epoch !== current.content_epoch || options.base.save_epoch !== current.save_epoch) return;
+  return options.choices;
+}
+
 /** Keep menu actions on the captured publication and inline names on the captured content. */
 function captureLabelEdit() {
   const current = documentRequestOwner();
@@ -2442,6 +2454,7 @@ export const store = {
   clipEditBlocked,
   outputOccurrence,
   editOutput,
+  routeOptions,
   captureLabelEdit,
   moveProject,
   moveBase,

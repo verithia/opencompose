@@ -999,3 +999,172 @@ it("prevents Shift+B and send changes while a submitted rename can replace the b
   fireEvent.keyDown(part, { key: "B", shiftKey: true });
   expect(await screen.findByRole("dialog")).toBeVisible();
 });
+
+function rowsObserver() {
+  let callback: IntersectionObserverCallback | undefined;
+  vi.stubGlobal("IntersectionObserver", function (next: IntersectionObserverCallback) {
+    callback = next;
+    return { observe() {}, unobserve() {}, disconnect() {}, takeRecords: () => [] };
+  });
+  return (element: Element, visible: boolean) => callback?.([
+    { target: element, isIntersecting: visible } as IntersectionObserverEntry,
+  ], {} as IntersectionObserver);
+}
+
+it("mounts placement controls only near the viewport and keeps row ownership through gestures", async () => {
+  snapshot = fixture();
+  const show = rowsObserver();
+  await store.initProject();
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  const row = viewport.querySelector<HTMLElement>('[data-clip-row="5"]')!;
+  expect(root.container.querySelectorAll(".clip-use")).toHaveLength(0);
+  show(row, true);
+  await waitFor(() => expect(placement(4)).toBeVisible());
+
+  const first = placement(4);
+  first.focus();
+  show(row, false);
+  expect(placement(4)).toBe(first);
+  first.blur();
+  show(row, true);
+  await waitFor(() => expect(placement(4)).toBeVisible());
+
+  const held = placement(4);
+  pointer(held, "down", 50);
+  show(row, false);
+  expect(placement(4)).toBe(held);
+  pointer(window, "up", 50);
+
+  show(row, true);
+  await waitFor(() => expect(placement(4)).toBeVisible());
+  fireEvent.keyDown(placement(4), { key: "F10", shiftKey: true });
+  await screen.findByRole("menu");
+  show(row, false);
+  expect(placement(4)).toBeVisible();
+  closeContextMenu();
+  await waitFor(() => expect(placement(4)).toHaveFocus());
+  placement(4).blur();
+  await waitFor(() => expect(placement(4)).toBeNull());
+});
+
+it("retains the exact focused placement when the viewport reports its row remote", async () => {
+  const show = rowsObserver();
+  const { container } = render(() => <ClipTimeline />);
+  const viewport = container.querySelector<HTMLElement>(".clip-scroll")!;
+  const row = viewport.querySelector<HTMLElement>('[data-clip-row="5"]')!;
+  show(row, true);
+  const focused = placement(4);
+  // Deliver local focus even if the viewport listener hasn't observed focusin.
+  focused.addEventListener("focusin", event => event.stopPropagation(), { once: true });
+  focused.focus();
+  expect(focused).toHaveFocus();
+  viewport.scrollTop = 500;
+  show(row, false);
+  expect(placement(4)).toBe(focused);
+  expect(focused).toHaveFocus();
+
+  focused.blur();
+  expect(placement(4)).toBeNull();
+});
+
+it("selects the exact occurrence of a shared definition on another authored row", async () => {
+  const show = rowsObserver();
+  snapshot = fixture(2);
+  const [opening, refrain] = snapshot.authored.project.tracks;
+  refrain.name = "Refrain";
+  refrain.placements.push({ ...opening.placements[0], id: 9 });
+  await store.initProject();
+  const { container } = render(() => <ClipTimeline />);
+  const firstRow = container.querySelector('[data-clip-row="5"]')!;
+  const secondRow = container.querySelector('[data-clip-row="7"]')!;
+  show(firstRow, true);
+  show(secondRow, true);
+
+  await waitFor(() => expect(placement(9)).toBeVisible());
+  const occurrence = placement(9);
+  expect(secondRow).toContainElement(occurrence);
+  fireEvent.click(occurrence);
+  expect(occurrence).toHaveFocus();
+  show(secondRow, false);
+  expect(placement(9)).toBe(occurrence);
+  expect(occurrence).toHaveFocus();
+  expect(placement(4)).toHaveAttribute("aria-pressed", "false");
+  expect(occurrence).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(occurrence, { key: "Enter" });
+  expect(store.selectedPlacementId()).toBe(9);
+  expect(panelStore.bottomMode()).toBe("clips");
+});
+
+it("pins a revealed row before the observer reports it", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  row.placements.push({ ...row.placements[0], id: 11, pass: { start: at(101), end: at(105) } });
+  rowsObserver();
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  expect(root.container.querySelector('[data-placement="11"]')).toBeNull();
+  store.setSelectedPlacementId(11);
+  window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id: 11 } }));
+  await waitFor(() => expect(placement(11)).toBeVisible());
+});
+
+it("does not read a remote placement's span while scrolling the row window", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  row.placements.push({ ...row.placements[0], id: 11, pass: { start: at(801), end: at(805) } });
+  await store.initProject();
+  const far = store.authoredRows()[0].placements.find(p => p.id === 11)!;
+  let reads = 0;
+  const start = far.start, end = far.end;
+  Object.defineProperty(far, "start", { configurable: true, get() { reads++; return start; } });
+  Object.defineProperty(far, "end", { configurable: true, get() { reads++; return end; } });
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  for (let i = 0; i < 6; i++) fireEvent.click(root.getByLabelText("Zoom in"));
+  viewport.scrollLeft = 0;
+  fireEvent.scroll(viewport);
+  await Promise.resolve();
+  reads = 0;
+  viewport.scrollLeft = 100;
+  fireEvent.scroll(viewport);
+  expect(reads).toBe(0);
+});
+
+it("keeps dense remote rows unmounted across a scroll jump and fit", async () => {
+  snapshot = fixture();
+  const show = rowsObserver();
+  const { tracks } = snapshot.authored.project;
+  const source = tracks[0].placements[0];
+  tracks.splice(0, tracks.length, ...Array.from({ length: 12 }, (_, row) => ({
+    id: 100 + row, name: "Track " + row,
+    placements: Array.from({ length: 100 }, (_, clip) => {
+      const bar = 4 * clip + 1;
+      return { ...source, id: 200 + row * 100 + clip,
+        pass: { start: { ...source.pass.start, bar }, end: { ...source.pass.end, bar: bar + 1 } } };
+    }),
+  })));
+  await store.initProject();
+  const { container, getByRole } = render(() => <ClipTimeline />);
+  const viewport = container.querySelector<HTMLElement>(".clip-scroll")!;
+  const row = (id: number) => container.querySelector<HTMLElement>('[data-clip-row="' + id + '"]')!;
+  const mounted = () => Array.from(container.querySelectorAll(".clip-row"))
+    .filter(row => row.querySelector(".clip-use")).map(row => row.getAttribute("data-clip-row"));
+  show(row(100), true);
+  await waitFor(() => expect(mounted()).toEqual(["100"]));
+  expect(placement(200)).toBeVisible();
+
+  viewport.scrollTop = 500;
+  viewport.scrollLeft = 850;
+  fireEvent.scroll(viewport);
+  show(row(100), false);
+  show(row(111), true);
+  await waitFor(() => expect(mounted()).toEqual(["111"]));
+  expect(placement(200)).toBeNull();
+
+  fireEvent.click(getByRole("button", { name: i18n.t("command.view.zoomToFit") }));
+  await waitFor(() => expect(mounted()).toEqual(["111"]));
+  expect(container.querySelectorAll(".clip-row")).toHaveLength(12);
+});

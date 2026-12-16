@@ -29,12 +29,15 @@ use oc_engine::graph::{
     AudioGraph, GraphLiveInputs, PreparedGraphBlock, PresetMacroInput, StereoDelayCompensator,
 };
 
+mod clip_gain_reload;
 mod deferred_lanes;
 mod device_progress;
 mod lane_build;
 mod loop_chase;
 mod rack_macro;
 mod seek_history;
+mod source_reuse;
+mod track_preview;
 use oc_engine::interpret::{self, InterpretSettings, MidiEvent, MidiMessage};
 use oc_engine::media_cache::MediaKey;
 use oc_host::PluginTransport;
@@ -245,6 +248,13 @@ pub enum RenderCommand {
         /// Pre-render the opening lookahead while stopped (warm-up on load).
         warm: bool,
     },
+    /// Prepare a legacy track preview at its first requested frame.
+    TrackPreviewChanged {
+        project: Box<Project>,
+        soundfont_path: PathBuf,
+        root: Option<PathBuf>,
+        start_frame: u64,
+    },
     SavedRackMacro {
         project: Box<Project>,
         soundfont_path: PathBuf,
@@ -323,6 +333,7 @@ enum MixerOutcome {
 
 /// How one lane's instrument was built, kept so a lane that cannot rewind can
 /// be rebuilt without resolving the project graph again.
+#[derive(Clone)]
 pub(crate) struct LaneSpec {
     pub preset: Option<oc_dsl::ast::PresetDef>,
     pub params: Vec<(String, oc_dsl::ast::ParamValue)>,
@@ -363,7 +374,7 @@ struct LaneLoadRequest {
     preset_definitions: Arc<Vec<oc_dsl::ast::PresetDef>>,
     tracks: Arc<Vec<oc_dsl::ast::Track>>,
     events: Vec<MidiMessage>,
-    has_musical: bool,
+    silent: bool,
     soundfont_path: PathBuf,
     sample_rate: u32,
     root: Option<PathBuf>,
@@ -392,7 +403,7 @@ impl LaneLoadRequest {
             sample_rate: self.sample_rate,
             root: self.root.as_deref(),
             events: &events,
-            has_musical: self.has_musical,
+            silent: self.silent,
             performance: None,
             workers: self.workers,
             instantiations: &self.instantiations,
@@ -1129,7 +1140,9 @@ impl RenderThreadHandle {
         }
         if matches!(
             &cmd,
-            RenderCommand::ProjectChanged { .. } | RenderCommand::SavedRackMacro { .. }
+            RenderCommand::ProjectChanged { .. }
+                | RenderCommand::TrackPreviewChanged { .. }
+                | RenderCommand::SavedRackMacro { .. }
         ) {
             let mut report = self.playback.worker_report.lock().unwrap();
             report.queued += 1;
@@ -1290,82 +1303,13 @@ fn is_musical_event(event: &MidiMessage) -> bool {
 }
 
 /// True when a lane's audio comes only from clip lanes on its track.
-fn clip_only_lane(project: &Project, lane: &oc_dsl::ast::Track, has_musical_events: bool) -> bool {
-    if lane.instrument.is_midi_only() {
-        return true;
-    }
-    !has_musical_events
-        && lane.preset.is_none()
-        && project
-            .audio_clips()
-            .iter()
-            .any(|clip| clip.track == lane.name)
-}
-
-/// Everything that decides how a lane's instrument and FX chain are built.
-///
-/// Notes, clip placement and automation are deliberately absent: those are
-/// re-interpreted on every load, and rebuilding a plugin instance for them is
-/// what made a note edit wait on every instrument in the project.
-#[derive(serde::Serialize)]
-struct SourceSignature<'a> {
-    presets: &'a [PresetDef],
-    soundfont: &'a Path,
-    resource_root: Option<&'a Path>,
-    /// Tempo and meter decide the sample position of every scheduled
-    /// performance command, which a lane captures when it is built.
-    properties: &'a oc_dsl::ast::ProjectProperties,
-    tracks: Vec<TrackSignature<'a>>,
-}
-
-#[derive(serde::Serialize)]
-struct TrackSignature<'a> {
-    instrument: &'a InstrumentPath,
-    preset: &'a Option<String>,
-    engine: &'a Option<String>,
-    engine_params: &'a Option<Vec<(String, ParamValue)>>,
-    effects: &'a [Effect],
-    performance: Option<&'a oc_dsl::performance::PerformanceTimeline>,
-    smart_disable: bool,
-    /// Whether the track carries any authored note material. A lane with none
-    /// and an audio clip is built silent, so gaining notes must rebuild it.
-    has_notes: bool,
-    /// Hairpin ramps are installed on the source when it is built.
-    gain_automation: &'a [oc_dsl::ast::GainAutomation],
-}
-
-fn source_signature(project: &Project, soundfont_path: &Path, resource_root: Option<&Path>) -> u64 {
-    let signature = SourceSignature {
-        presets: &project.presets,
-        soundfont: soundfont_path,
-        resource_root,
-        properties: &project.properties,
-        tracks: project
-            .tracks
-            .iter()
-            .map(|track| TrackSignature {
-                instrument: &track.instrument,
-                preset: &track.preset,
-                engine: &track.engine,
-                engine_params: &track.engine_params,
-                effects: &track.effects,
-                performance: track.performance.as_ref(),
-                smart_disable: track.mix.smart_disable,
-                has_notes: !track.phrases.is_empty()
-                    || !track.patterns.is_empty()
-                    || !track.inline_patterns.is_empty()
-                    || track.pattern_clip_count() > 0,
-                gain_automation: &track.gain_automation,
-            })
-            .collect(),
-    };
-    let bytes = serde_json::to_vec(&signature).unwrap_or_default();
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+fn clip_only_lane(
+    owner: &oc_dsl::ast::Track,
+    lane: &oc_dsl::ast::Track,
+    has_musical_events: bool,
+) -> bool {
+    lane.instrument.is_midi_only()
+        || (!has_musical_events && lane.preset.is_none() && owner.audio_clips().next().is_some())
 }
 
 enum SeekTarget {
@@ -1436,7 +1380,9 @@ struct RenderState {
     /// Signature of everything an instrument or lane is built from. A project
     /// change that leaves it alone reuses the built sources instead of
     /// instantiating every plugin again.
-    source_signature: u64,
+    source_signature: Option<Vec<u8>>,
+    preview_timing: Option<track_preview::PreviewTiming>,
+    dsp_pristine: bool,
     source_chains: Vec<oc_engine::graph::EffectChain>,
     source_delays: Vec<StereoDelayCompensator>,
     /// All MIDI events sorted by time
@@ -1584,7 +1530,9 @@ impl RenderState {
             aux_delays: Vec::new(),
             warned_aux: HashSet::new(),
             warned_ports: HashSet::new(),
-            source_signature: 0,
+            source_signature: None,
+            preview_timing: None,
+            dsp_pristine: true,
             source_chains: Vec::new(),
             source_delays: Vec::new(),
             events: Vec::new(),
@@ -1682,6 +1630,34 @@ impl RenderState {
             + effect_tail;
     }
 
+    fn extend_instrument_horizon(&mut self) -> Result<(), String> {
+        use oc_engine::render_cache::{SourceHorizon, bounded_tail_samples, render_horizon};
+        let (ends, tails): (Vec<_>, Vec<_>) = self
+            .renderers
+            .iter()
+            .enumerate()
+            .filter(|(lane, _)| self.preview_keeps_lane(*lane))
+            .map(|(lane, source)| {
+                let score_end = self.events_by_track[lane]
+                    .last()
+                    .map_or(0, |&index| self.events[index].time_samples);
+                let performance_end = self.performance_events[lane]
+                    .last()
+                    .map_or(0, |event| event.sample);
+                let tail = bounded_tail_samples(source.declared_tail_samples(), self.sample_rate);
+                (score_end.max(performance_end), tail)
+            })
+            .unzip();
+        self.total_frames = render_horizon(SourceHorizon {
+            ends: &ends,
+            tails: &tails,
+            audio_end: 0,
+            fallback_tail: 0,
+            minimum_end: self.total_frames,
+        })?;
+        Ok(())
+    }
+
     fn publish_ends(&self, playback: &StreamingPlayback) {
         playback
             .output_end_frames
@@ -1715,8 +1691,12 @@ impl RenderState {
         root: Option<PathBuf>,
         cursor: u64,
     ) -> Result<(), String> {
+        if self.try_restore_prepared_arrangement(project, &soundfont_path, root.as_deref(), cursor)
+        {
+            return Ok(());
+        }
         let previous_root = std::mem::replace(&mut self.root, root);
-        let result = self.replace_project(project, soundfont_path, Some(cursor));
+        let result = self.replace_project(project, soundfont_path, Some(cursor), None);
         if result.is_err() {
             self.root = previous_root;
         }
@@ -1724,7 +1704,7 @@ impl RenderState {
     }
 
     fn load_project(&mut self, project: &Project, soundfont_path: PathBuf) -> Result<(), String> {
-        self.replace_project(project, soundfont_path, None)
+        self.replace_project(project, soundfont_path, None, None)
     }
 
     /// Rebuild internal state from a new project.
@@ -1733,26 +1713,14 @@ impl RenderState {
         project: &Project,
         soundfont_path: PathBuf,
         progressive_cursor: Option<u64>,
+        preview_timing: Option<track_preview::PreviewTiming>,
     ) -> Result<(), String> {
         // Build a replacement completely before publishing it. No partial track
         // set or bypassed effect chain may be reported as a loaded project.
         let clock = ProjectClock::new(&project.properties)?;
         let mut replacement = Self::new(self.sample_rate);
-        // A change that leaves every instrument, preset and lane chain alone
-        // (a note edit, a clip move, automation) reuses the built sources: the
-        // project is re-interpreted, but no plugin is instantiated again.
-        let signature = source_signature(project, &soundfont_path, self.root.as_deref());
-        let reuse_sources = signature == self.source_signature
-            && self.renderers.len() == project.tracks.len()
-            && !self.renderers.is_empty();
-        if reuse_sources {
-            replacement.renderers = std::mem::take(&mut self.renderers);
-            replacement.source_chains = std::mem::take(&mut self.source_chains);
-            replacement.source_specs = std::mem::take(&mut self.source_specs);
-            replacement.source_signature = self.source_signature;
-            // Lanes still loading keep loading for the edited project.
-            replacement.deferred = self.deferred.take();
-        }
+        replacement.preview_timing = preview_timing;
+        let mut reuse = source_reuse::SourceReuse::Fresh;
         replacement.source_epoch = self.source_epoch.wrapping_add(1);
         replacement.worker_report.clone_from(&self.worker_report);
         replacement.lane_generation = self.lane_generation.wrapping_add(1);
@@ -1778,18 +1746,23 @@ impl RenderState {
         replacement
             .spectrum_target
             .clone_from(&self.spectrum_target);
-        if let Err(error) = replacement.build_project(project, soundfont_path, progressive_cursor) {
+        let chain_latency = self.chain_latency_frames.load(Ordering::Acquire);
+        if let Err(error) = replacement.build_project(
+            project,
+            soundfont_path,
+            progressive_cursor,
+            self,
+            &mut reuse,
+        ) {
             self.meter_hub = replacement.meter_hub.take();
             self.block_workers = replacement.block_workers.take();
             self.meter_input_peaks = std::mem::take(&mut replacement.meter_input_peaks);
-            if reuse_sources {
-                self.renderers = std::mem::take(&mut replacement.renderers);
-                self.source_chains = std::mem::take(&mut replacement.source_chains);
-                self.source_specs = std::mem::take(&mut replacement.source_specs);
-                self.deferred = replacement.deferred.take();
-            }
+            reuse.rollback(&mut replacement, self);
+            self.chain_latency_frames
+                .store(chain_latency, Ordering::Release);
             return Err(error);
         }
+        reuse.restart(&mut replacement);
         replacement.project = Some(project.clone());
         // Streamed clips stay pinned to the decode they were loaded with; this
         // line is the only place a changed source file becomes visible.
@@ -1813,6 +1786,8 @@ impl RenderState {
         project: &Project,
         soundfont_path: PathBuf,
         progressive_cursor: Option<u64>,
+        previous: &mut Self,
+        reuse: &mut source_reuse::SourceReuse,
     ) -> Result<(), String> {
         // A full rebuild instantiates every instrument, so name the work as it
         // runs: the panel has nothing else to show for a multi-second load.
@@ -1821,8 +1796,6 @@ impl RenderState {
         if let Some(report) = &self.worker_report {
             report.lock().unwrap().begin_build(progress.generation());
         }
-        // A reused lane set is still the signature this build describes.
-        self.source_signature = source_signature(project, &soundfont_path, self.root.as_deref());
         #[cfg(test)]
         let phase = std::time::Instant::now();
         let worker_options = crate::gui_settings::load().worker_options();
@@ -1890,29 +1863,13 @@ impl RenderState {
             .map(|event| event.sample)
             .max()
             .unwrap_or(0);
-        let keys: std::collections::HashSet<&str> = project
-            .tracks
-            .iter()
-            .flat_map(|track| track.effects.iter())
-            .chain(project.buses.iter().flat_map(|bus| bus.effects.iter()))
-            .chain(
-                project
-                    .master
-                    .iter()
-                    .flat_map(|master| master.effects.iter()),
-            )
-            .filter_map(|effect| effect.sidechain_source.as_deref())
-            .collect();
-        // Bus sidechains can depend on arbitrary upstream tracks: retain the
-        // complete graph in that case rather than guess its dependency closure.
-        let has_bus_key = keys
-            .iter()
-            .any(|key| !project.tracks.iter().any(|track| track.name == *key));
-        let keep_source = |target: usize| {
-            !project.tracks[target].mix.mute || keys.contains(project.tracks[target].name.as_str())
-        };
+        let keep = self.preview_timing.as_ref().map_or_else(
+            || track_preview::source_selection_for(project),
+            track_preview::PreviewTiming::track_mask,
+        );
+        let keep_source = |target: usize| keep[target];
         let mut pruned_score_end = 0;
-        if !has_bus_key && source_tracks.iter().any(|&target| !keep_source(target)) {
+        if source_tracks.iter().any(|&target| !keep_source(target)) {
             // Only a pruned project needs a second score to preserve the end
             // of muted lanes. Interpret the complete score before reindexing.
             let mut score_project = source_project.clone();
@@ -1936,6 +1893,7 @@ impl RenderState {
             track.mix.volume_db = 0.0;
             track.mix.pan = 0.0;
             track.mix.mute = false;
+            track.mix.solo = false;
         }
         self.source_tracks = source_tracks;
         let mut score_project = source_project.clone();
@@ -1989,11 +1947,14 @@ impl RenderState {
             .max(section_frames);
 
         if let Some(cursor) = progressive_cursor {
-            self.clip_lanes = ClipLanes::load_progressively(
+            self.clip_lanes = ClipLanes::load_progressively_for_tracks(
                 project,
                 self.sample_rate,
                 self.root.as_deref(),
                 cursor,
+                self.preview_timing
+                    .as_ref()
+                    .map(track_preview::PreviewTiming::track_mask),
             )?;
             self.clip_media = self.clip_lanes.identities();
         }
@@ -2017,12 +1978,23 @@ impl RenderState {
             .collect();
         let lane_project = Arc::new(project.clone());
         let lane_tracks = Arc::new(source_project.tracks.clone());
-        if let Some(deferred) = self.deferred.as_mut() {
-            // Reused lanes keep loading; the edited score decides their order.
-            deferred.spans = spans.clone();
-            deferred.project = Arc::clone(&lane_project);
-            deferred.tracks = Arc::clone(&lane_tracks);
-        }
+        let silent_lanes: Vec<_> = source_project
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(lane, track)| {
+                let has_musical = track.performance.is_some()
+                    || self.events_by_track[lane]
+                        .iter()
+                        .any(|&index| is_musical_event(&self.events[index].event));
+                clip_only_lane(
+                    &project.tracks[self.source_tracks[lane]],
+                    track,
+                    has_musical,
+                )
+            })
+            .collect();
+        *reuse = self.plan_source_reuse(project, &source_project, &silent_lanes, previous);
         // A progressive load builds the instruments the cursor needs now and
         // leaves the rest to the background loader.
         let defer_from = progressive_cursor.filter(|_| self.defer_lanes);
@@ -2042,7 +2014,7 @@ impl RenderState {
 
         // Recreate for each project version: changed SoundFonts and residual
         // voices/controllers must not leak across edits with equal track counts.
-        if self.renderers.len() != source_project.tracks.len() {
+        if !matches!(reuse, source_reuse::SourceReuse::All) {
             // A reused lane set that no longer matches the pruned track list is
             // rebuilt from scratch: its chains and specs must go with it.
             self.renderers.clear();
@@ -2053,7 +2025,7 @@ impl RenderState {
                 Arc::clone(&lane_project),
                 Arc::new(preset_definitions.clone()),
                 Arc::clone(&lane_tracks),
-                spans,
+                spans.clone(),
             );
             let lane_presets: Vec<_> = source_project
                 .tracks
@@ -2085,7 +2057,8 @@ impl RenderState {
                 .enumerate()
                 .map(|(lane_index, (track, preset))| {
                     defer_from.is_some_and(|cursor| {
-                        track.performance.is_none()
+                        !silent_lanes[lane_index]
+                            && track.performance.is_none()
                             && oc_engine::block_source::hosts_plugin(*preset)
                             && deferred.spans[lane_index]
                                 .distance(cursor, None)
@@ -2113,6 +2086,18 @@ impl RenderState {
                     source_project.tracks.iter().zip(lane_presets).enumerate()
                 {
                     progress.lane(lane_index, &track.name);
+                    if reuse.keeps_dormant(lane_index) {
+                        self.renderers.push(SmartSource::new(
+                            BlockSource::Silent,
+                            self.sample_rate,
+                            track.mix.smart_disable,
+                        ));
+                        self.source_chains
+                            .push(oc_engine::graph::EffectChain::new());
+                        self.source_specs
+                            .push(previous.source_specs[lane_index].clone());
+                        continue;
+                    }
                     if later[lane_index] {
                         // A silent stand-in holds the lane's place; rendering
                         // waits for the real instrument before its first note.
@@ -2139,10 +2124,6 @@ impl RenderState {
                     }
                     #[cfg(test)]
                     let source_start = std::time::Instant::now();
-                    let has_musical = track.performance.is_some()
-                        || self.events_by_track[lane_index]
-                            .iter()
-                            .any(|&index| is_musical_event(&self.events[index].event));
                     let events = self.events_by_track[lane_index]
                         .iter()
                         .map(|&index| &self.events[index].event)
@@ -2156,7 +2137,7 @@ impl RenderState {
                         sample_rate: self.sample_rate,
                         root: self.root.as_deref(),
                         events: &events,
-                        has_musical,
+                        silent: silent_lanes[lane_index],
                         performance: track
                             .performance
                             .is_some()
@@ -2191,6 +2172,8 @@ impl RenderState {
             );
         }
 
+        reuse.swap_dormant(self, previous);
+        self.extend_instrument_horizon()?;
         progress.stage(crate::build_progress::Stage::Effects);
         // Auxiliary pairs are planned once per load; blocks only reuse buffers.
         self.source_outputs
@@ -2237,6 +2220,9 @@ impl RenderState {
         self.dsp_cursor = 0;
         self.rendered_ahead.clear();
         if let Some(deferred) = &mut self.deferred {
+            deferred.spans = spans;
+            deferred.project = lane_project;
+            deferred.tracks = lane_tracks;
             deferred.attach_progress(progress);
             self.publish_lane_progress();
         }
@@ -2251,7 +2237,11 @@ impl RenderState {
         project: &Project,
         build_report: Option<oc_engine::graph::GraphBuildReport>,
     ) -> Result<(), String> {
-        let mut track_latencies = vec![0; self.num_tracks];
+        let mut track_latencies = self
+            .preview_timing
+            .as_ref()
+            .map(track_preview::PreviewTiming::omitted_source_latencies)
+            .unwrap_or_else(|| vec![0; self.num_tracks]);
         let source_latencies = (0..self.renderers.len())
             .map(|lane| self.lane_latency(lane))
             .collect::<Vec<_>>();
@@ -2712,6 +2702,7 @@ impl RenderState {
                 .push(self.seek_controls_for_lane(lane_index));
             self.history_gaps.push(self.dsp_cursor != 0);
         }
+        self.extend_instrument_horizon()?;
         self.num_tracks = project.tracks.len();
         self.sync_aux_plan(&project);
         self.rebuild_compensation_and_graph(&project, None)?;
@@ -2751,6 +2742,12 @@ impl RenderState {
             .min(self.playback_end())
             .saturating_sub(self.render_cursor))
         .min(CHUNK_FRAMES as u64) as usize;
+        if frames != 0 && self.rendered_ahead.is_empty() && self.dsp_cursor == self.render_cursor {
+            self.render_dsp_chunk_into(frames, seek_history, output);
+            self.render_cursor = self.dsp_cursor;
+            return;
+        }
+
         while self.rendered_ahead.len() < frames * 2 {
             let dsp_frames = if seek_history {
                 frames.min(limit.saturating_sub(self.dsp_cursor) as usize)
@@ -2826,6 +2823,7 @@ impl RenderState {
         } else {
             chunk_end.min(self.total_frames)
         };
+        self.dsp_pristine = false;
         // Per-track render: interleave events with synthesis
         let mut track_chunks = std::mem::take(&mut self.track_chunks);
         for buffer in &mut track_chunks {
@@ -3317,7 +3315,8 @@ impl RenderState {
             .as_ref()
             .map(|transport| transport.at_sample(self.dsp_cursor));
         for lane in 0..self.renderers.len() {
-            if self.renderers[lane].rewind_from(transport.clone()) {
+            if !self.preview_keeps_lane(lane) || self.renderers[lane].rewind_from(transport.clone())
+            {
                 continue;
             }
             if self
@@ -3329,8 +3328,10 @@ impl RenderState {
             }
             self.rebuild_source(lane)?;
         }
-        for chain in &mut self.source_chains {
-            chain.reset();
+        for lane in 0..self.source_chains.len() {
+            if self.preview_keeps_lane(lane) {
+                self.source_chains[lane].reset();
+            }
         }
         if let (Some(graph), Some(project)) = (self.graph.as_mut(), self.project.as_ref())
             && graph.rewind_mixer_for_seek(project, self.touch.as_ref(), CHUNK_FRAMES)?
@@ -3460,7 +3461,9 @@ impl RenderState {
         self.history_graph_gap = true;
 
         for lane in 0..self.renderers.len() {
-            self.restore_skipped_seek_lane(lane, target)?;
+            if self.preview_keeps_lane(lane) {
+                self.restore_skipped_seek_lane(lane, target)?;
+            }
         }
         Ok(())
     }
@@ -3564,6 +3567,7 @@ fn build_lanes(
         lane.mix.volume_db = 0.0;
         lane.mix.pan = 0.0;
         lane.mix.mute = false;
+        lane.mix.solo = false;
         let mut single = lane_project.clone();
         single.tracks = vec![lane.clone()];
         let events = interpret::try_interpret(&single, &settings)?;
@@ -3582,7 +3586,7 @@ fn build_lanes(
             sample_rate,
             root,
             events: &messages,
-            has_musical,
+            silent: clip_only_lane(&project.tracks[target], &lane, has_musical),
             performance: None,
             workers: worker_options,
             instantiations: instrument_instantiations,
@@ -3869,6 +3873,9 @@ fn render_loop(
     let mut warm_first: Option<std::time::Instant> = None;
     // No consumer to acknowledge: stage in the DSP queue and publish on Play.
     let mut warm_stage = false;
+    // A refused preview keeps the prior graph available for a new load. Its
+    // queued Play must report the refusal instead of starting that graph.
+    let mut preview_refused = false;
 
     loop {
         if shutdown.load(Ordering::Acquire) {
@@ -4021,7 +4028,7 @@ fn render_loop(
                         .position_applied
                         .load(Ordering::Relaxed)
                         .wrapping_add(1);
-                    if state.project.is_none() {
+                    if state.project.is_none() || preview_refused {
                         // A queued repair cannot start this rejected request.
                         // Retain the cause even if the repair wins the next poll.
                         let mut report = playback.worker_report.lock().unwrap();
@@ -4160,7 +4167,7 @@ fn render_loop(
                     };
                     // Reject the position without replacing the original
                     // failure with a second error for the discarded project.
-                    if state.project.is_none()
+                    if (state.project.is_none() || preview_refused)
                         && playback.worker_report.lock().unwrap().error.is_some()
                     {
                         continue;
@@ -4214,6 +4221,44 @@ fn render_loop(
                     state.correlation.reset();
                     playback.meters.clear();
                 }
+                RenderCommand::TrackPreviewChanged {
+                    project,
+                    soundfont_path,
+                    root,
+                    start_frame,
+                } => {
+                    {
+                        let mut report = playback.worker_report.lock().unwrap();
+                        report.queued = report.queued.saturating_sub(1);
+                        report.error = None;
+                    }
+                    playback.project_loaded.store(false, Ordering::Release);
+                    playback.project_loads.fetch_add(1, Ordering::Relaxed);
+                    warm_stage = false;
+                    state.clear_seek_history(&playback.first_block);
+                    match state.load_track_preview(&project, soundfont_path, root, start_frame) {
+                        Ok(()) => {
+                            preview_refused = false;
+                            state.playing = false;
+                            state.paused = false;
+                            state.clear_pending_meters();
+                            state.publish_ends(&playback);
+                            playback
+                                .active_sources
+                                .store(state.renderers.len() as u64, Ordering::Release);
+                            playback.mark_project_loaded();
+                        }
+                        Err(error) => {
+                            preview_refused = true;
+                            state.playing = false;
+                            state.warm_fill = false;
+                            state.ring_prefilled = false;
+                            playback.active.store(false, Ordering::Release);
+                            playback.worker_report.lock().unwrap().fail(error, None);
+                        }
+                    }
+                    invalidate_playback_buffer(&playback);
+                }
                 RenderCommand::ProjectChanged {
                     mut project,
                     soundfont_path,
@@ -4227,6 +4272,7 @@ fn render_loop(
                     warm,
                     ..
                 } => {
+                    preview_refused = false;
                     {
                         let mut report = playback.worker_report.lock().unwrap();
                         report.queued = report.queued.saturating_sub(1);
@@ -4242,8 +4288,7 @@ fn render_loop(
                             )
                         })
                     {
-                        state.source_signature =
-                            source_signature(&project, &soundfont_path, root.as_deref());
+                        state.source_signature = None;
                         state.project = Some(*project);
                         playback.mark_project_loaded();
                         continue;
@@ -4254,8 +4299,20 @@ fn render_loop(
                     playback.project_loads.fetch_add(1, Ordering::Relaxed);
                     let prepare_from = if was_playing { current_frame } else { 0 };
                     state.clear_seek_history(&playback.first_block);
-                    let loaded =
-                        state.load_project_from(&project, soundfont_path, root, prepare_from);
+                    let loaded = state
+                        .refresh_clip_gains(&mut project, &soundfont_path, root.as_deref())
+                        .and_then(|refreshed| {
+                            if refreshed {
+                                Ok(())
+                            } else {
+                                state.load_project_from(
+                                    &project,
+                                    soundfont_path,
+                                    root,
+                                    prepare_from,
+                                )
+                            }
+                        });
                     if let Err(error) = loaded {
                         log::error!("[render_thread] Project load failed: {error}");
                         // A subsequent reload may succeed before the next poll.

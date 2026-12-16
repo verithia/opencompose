@@ -51,7 +51,7 @@ fn request(state: &AppState, action: Value) -> OutputEdit {
     let project = &inner.authored.as_ref().unwrap().project;
     let part = &score(project, 0).instruments[0];
     serde_json::from_value(json!({
-        "base":{"document_start":inner.document_start,"revision":inner.revision,"content_epoch":inner.content_epoch,"save_epoch":inner.save_epoch},
+        "base":Base::capture(&inner),
         "placement_id":project.tracks[0].placements[0].id,"clip_id":project.clips[0].id,"instrument_id":part.id,
         "scope":"linked","action":action
     })).unwrap()
@@ -418,6 +418,13 @@ fn sibling_key_edits_use_the_original_send_ordinal_and_preserve_other_keys() {
 #[test]
 fn sibling_key_rejects_an_index_created_only_during_isolation() {
     let (_dir, state) = opened(SIBLING_KEY);
+    assert!(bus_options(&state, Scope::Occurrence, Some(0)).is_ok());
+    assert_eq!(
+        bus_options(&state, Scope::Occurrence, Some(1))
+            .unwrap_err()
+            .code,
+        "clip.target",
+    );
     let mut edit = request(
         &state,
         json!({"kind":"retarget","index":1,"to":{"kind":"new_bus","name":"Hall"}}),
@@ -428,4 +435,241 @@ fn sibling_key_rejects_an_index_created_only_during_isolation() {
     assert_eq!(inner.dsl_source, SIBLING_KEY);
     assert_eq!(inner.undo.applied_level(), 0);
     assert!(inner.authored.as_ref().unwrap().project.buses.is_empty());
+}
+
+fn bus_options(state: &AppState, scope: Scope, replace: Option<usize>) -> Result<Options, Issue> {
+    let target = request(state, json!({"kind":"remove","index":0}));
+    output_options(state, target, scope, replace)
+}
+
+fn output_options(
+    state: &AppState,
+    target: OutputEdit,
+    scope: Scope,
+    replace: Option<usize>,
+) -> Result<Options, Issue> {
+    tauri::async_runtime::block_on(options(state, options_request(target, scope, replace)))
+}
+
+fn options_request(target: OutputEdit, scope: Scope, replace: Option<usize>) -> OptionsRequest {
+    OptionsRequest {
+        base: target.base,
+        scope,
+        placement_id: target.placement_id,
+        clip_id: target.clip_id,
+        instrument_id: target.instrument_id,
+        output_id: target.output_id,
+        replace,
+    }
+}
+
+fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
+    use oc_dsl::authored::validation::{BusRouteTarget, RouteRefusal};
+
+    let source = r#"@preset p | source: vst3, plugin: "test.fake.two_bus_unity"
+  effects:
+    out("Bus 2"):
+      - receive | compression: ratio=4:1
+@bus room
+@bus back | routes: [clip(song).x.out("Bus 2").fx(receive).sidechain1]
+@clip song
+  - x | preset: p
+    C4 q
+  - x.OUTPUT | routes: []
+@track row
+  clip: song [0 - 1]
+  clip: song [1 - 2]
+"#
+    .replace("OUTPUT", output);
+    let (_dir, state) = opened(&source);
+    let (port, room, back) = {
+        let inner = state.lock_inner();
+        let document = inner.authored.as_ref().unwrap();
+        assert!(document.playback_gap.is_some());
+        let project = &document.project;
+        (
+            score(project, 0).outputs[0].id,
+            project.buses[0].id,
+            project.buses[1].id,
+        )
+    };
+    let request_for_port = |action| {
+        let mut request = request(&state, action);
+        request.output_id = Some(port);
+        request
+    };
+    let choices = |scope| {
+        let edit = request_for_port(json!({"kind":"remove","index":0}));
+        output_options(&state, edit, scope, None).unwrap().choices
+    };
+    let unverified = choices(Scope::Linked);
+    assert_eq!(unverified.len(), 3);
+    assert!(
+        unverified
+            .iter()
+            .all(|choice| choice.refusal == Some(RouteRefusal::NeedsOutputFacts))
+    );
+    assert!(state.lock_inner().route_facts.is_none());
+    let to_back = || request_for_port(json!({"kind":"add","to":{"kind":"bus","bus_id":back}}));
+    let error = tauri::async_runtime::block_on(apply(&state, to_back())).unwrap_err();
+    assert_eq!(error.code, unprepared_edit_error);
+
+    let capture = || {
+        let inner = state.lock_inner();
+        (
+            inner.authored.as_ref().unwrap().project.clone(),
+            RouteFactsRead::capture(&inner),
+        )
+    };
+    let (project, unprepared) = capture();
+
+    commands::plugin_host::prepare_clap_playback(&state).unwrap();
+    let add_room = || request_for_port(json!({"kind":"add","to":{"kind":"bus","bus_id":room}}));
+    let read = || options_request(add_room(), Scope::Linked, None);
+    let stale = tauri::async_runtime::block_on(options_with(&state, read(), project, unprepared));
+    assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
+    for scope in [Scope::Linked, Scope::Occurrence] {
+        assert_eq!(
+            choices(scope),
+            [
+                BusRouteOption {
+                    to: BusRouteTarget::Master,
+                    refusal: None,
+                },
+                BusRouteOption {
+                    to: BusRouteTarget::Bus { bus_id: room },
+                    refusal: None,
+                },
+                BusRouteOption {
+                    to: BusRouteTarget::Bus { bus_id: back },
+                    refusal: Some(RouteRefusal::Feedback),
+                },
+            ]
+        );
+    }
+
+    let error = tauri::async_runtime::block_on(apply(&state, to_back())).unwrap_err();
+    assert_eq!(error.code, "authored.routing_cycle");
+    let (project, prepared) = capture();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.sample_rate += 1;
+    }
+    let stale =
+        tauri::async_runtime::block_on(options_with(&state, read(), project, prepared.clone()));
+    assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
+    let stale = tauri::async_runtime::block_on(apply_with(&state, add_room(), prepared));
+    assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
+    {
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, source);
+        assert_eq!(inner.undo.applied_level(), 0);
+    }
+    assert_eq!(choices(Scope::Linked), unverified);
+}
+
+#[test]
+fn named_route_options_use_only_current_prepared_output_facts() {
+    verify_native_route_options(r#""Bus 2""#, "authored.routing_cycle");
+}
+
+#[test]
+fn numeric_route_options_need_facts_for_a_named_sidechain_receiver() {
+    verify_native_route_options("out2", "authored.output_facts");
+}
+
+#[test]
+fn route_options_classify_control_feedback_and_agree_with_submitted_routes() {
+    use oc_dsl::authored::validation::{BusRouteTarget, RouteRefusal};
+
+    let source = SONG.replace(
+        "clip(song).x.out(main).fx(receive)",
+        "clip(relay).r.out(main).fx(receive)",
+    ) + "@clip relay
+  - r | preset: p
+    C4 q
+" + "@control_source signal | from: clip(relay).r.out(main)
+" + "@control_link drives | from: signal
+  -> target: clip(song).x.mix.vol, formula: linear
+";
+    let (_dir, state) = opened(&source);
+    let choices = bus_options(&state, Scope::Linked, None).unwrap();
+    let (room, back) = {
+        let inner = state.lock_inner();
+        assert_eq!(choices.base, Base::capture(&inner));
+        assert_eq!(inner.dsl_source, source);
+        let buses = &inner.authored.as_ref().unwrap().project.buses;
+        (buses[0].id, buses[1].id)
+    };
+    assert_eq!(
+        choices.choices,
+        [
+            BusRouteOption {
+                to: BusRouteTarget::Master,
+                refusal: Some(RouteRefusal::Duplicate)
+            },
+            BusRouteOption {
+                to: BusRouteTarget::Bus { bus_id: room },
+                refusal: None
+            },
+            BusRouteOption {
+                to: BusRouteTarget::Bus { bus_id: back },
+                refusal: Some(RouteRefusal::Feedback)
+            },
+        ]
+    );
+    let refused = request(
+        &state,
+        json!({"kind":"add","to":{"kind":"bus","bus_id":back}}),
+    );
+    let error = tauri::async_runtime::block_on(apply(&state, refused)).unwrap_err();
+    assert_eq!(error.code, "authored.routing_cycle");
+    assert_eq!(state.lock_inner().dsl_source, source);
+    let allowed = request(
+        &state,
+        json!({"kind":"retarget","index":0,"to":{"kind":"bus","bus_id":room}}),
+    );
+    let next = tauri::async_runtime::block_on(apply(&state, allowed)).unwrap();
+    assert_eq!(
+        sends(&next.authored.unwrap().project),
+        [route(RouteDestination::Bus("room".into()))]
+    );
+}
+
+#[test]
+fn route_options_keep_the_retargeted_destination_and_reject_a_stale_base() {
+    use oc_dsl::authored::validation::{BusRouteTarget, RouteRefusal};
+
+    let (_dir, state) = opened(SONG);
+    let before = request(&state, json!({"kind":"remove","index":0}));
+    let retarget = bus_options(&state, Scope::Occurrence, Some(0)).unwrap();
+    assert_eq!(
+        retarget.choices[0],
+        BusRouteOption {
+            to: BusRouteTarget::Master,
+            refusal: None
+        }
+    );
+    assert_eq!(
+        retarget.choices.last().unwrap().refusal,
+        Some(RouteRefusal::Feedback)
+    );
+    assert_eq!(state.lock_inner().dsl_source, SONG);
+    let remove = request(&state, json!({"kind":"remove","index":0}));
+    submit(&state, remove).unwrap();
+    let stale = OptionsRequest {
+        base: before.base,
+        scope: before.scope,
+        placement_id: before.placement_id,
+        clip_id: before.clip_id,
+        instrument_id: before.instrument_id,
+        output_id: before.output_id,
+        replace: None,
+    };
+    assert_eq!(
+        tauri::async_runtime::block_on(options(&state, stale))
+            .unwrap_err()
+            .code,
+        "clip.stale"
+    );
 }

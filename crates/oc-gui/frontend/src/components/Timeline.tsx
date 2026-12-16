@@ -2822,11 +2822,12 @@ export function Timeline() {
     track: Track,
     clipIndex: () => number,
     ownerIndex: () => number,
-    playlist?: { start: number; containsY: (clientY: number) => boolean },
+    playlist?: { start: number; containsY: (clientY: number) => boolean; onScreen: () => boolean },
   ) => (
     <AudioClipBlock
       viewport={playlist ? undefined : viewport}
       originQuarter={playlist?.start}
+      onScreen={playlist?.onScreen()}
       clip={clip}
       index={clipIndex()}
       color={trackColor(ownerIndex())}
@@ -2880,6 +2881,7 @@ export function Timeline() {
 
   const renderPlaylistItem = (item: PlaylistItem, layer: number, containsY: (clientY: number) => boolean) => {
     const [visible, setVisible] = createSignal(!viewport.supported);
+    const [onScreen, setOnScreen] = createSignal(!viewport.supported);
     const [hovered, setHovered] = createSignal(false);
     const width = () => Math.max(2, (item.end - item.start) * pxPerBeat());
     const renderContent = () => {
@@ -2897,7 +2899,7 @@ export function Timeline() {
                 onContextMenu={(event) => openPoolClipMenu(event, audioClipKey(clipIndex))}
               />
             }>
-              {renderAudioBlock(clip, track, () => clipIndex, () => index, { start: item.start, containsY })}
+              {renderAudioBlock(clip, track, () => clipIndex, () => index, { start: item.start, containsY, onScreen })}
             </Show>
           );
         }
@@ -2925,7 +2927,7 @@ export function Timeline() {
       }}
         data-playlist-label={item.kind === "audio" ? item.entry.clip.name
           : item.kind === "notes" ? item.group.name : undefined}
-        data-playlist-layer={layer} ref={(element) => viewport.observe(element, setVisible, { deferHorizontal: true })}
+        data-playlist-layer={layer} ref={(element) => viewport.observe(element, setVisible, { onScreen: setOnScreen })}
         onMouseEnter={() => { if (item.kind === "audio" && width() < 8) setHovered(true); }}
         onMouseLeave={() => setHovered(false)}
         style={{

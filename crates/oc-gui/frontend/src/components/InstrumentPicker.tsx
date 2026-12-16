@@ -55,7 +55,7 @@ export function createInstrumentPicker(added: (placement: number) => void) {
       <Picker placement={entry.id} scope={entry.scope} close={() => setTarget(undefined)} added={added} />
     }</Show>;
   }
-  return { open, View, blocked };
+  return { open, View, blocked, target };
 }
 
 type Choice = { key: string; name: string; detail: string; source: InstrumentSource };

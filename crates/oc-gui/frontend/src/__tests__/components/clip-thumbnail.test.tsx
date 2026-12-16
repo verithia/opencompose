@@ -103,6 +103,16 @@ it("distinguishes simultaneous pads from pitches and advances the cursor over co
   expect(keys).toBe("M0.00 21.0H96.00");
 });
 
+it("draws same-name hits from simultaneous drum parts on separate rows", () => {
+  const events = [{ kind: { Hits: { pads: ["kick"], performance: {} } } }];
+  const data = { instruments: [{ events }, { events }] };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  const paths = [...container.querySelectorAll("path")];
+  expect(paths.map(path => path.getAttribute("d")).sort())
+    .toEqual(["M0.00 24.0H96.00", "M0.00 8.0H96.00"]);
+  expect(new Set(paths.map(path => path.getAttribute("stroke"))).size).toBe(2);
+});
+
 it("crops raw frames before reverse, slip and stretch and keeps only the crop during bypass", () => {
   const max = Float32Array.from([1, 1, .125, .25, .5, .75, 1, 1]);
   vi.spyOn(peaks, "peaksFor").mockReturnValue({
@@ -194,4 +204,13 @@ it("does not stripe a self-overlap, a touching boundary, or a different octave",
   const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
   expect(container.querySelectorAll("path")).toHaveLength(2);
   expect(container.querySelector("path[stroke-dasharray]")).toBeNull();
+});
+
+it("keeps one shared mark budget across many dense parts", () => {
+  const dense = Array.from({ length: 4096 }, (_, i) => note(i, 4096, 3));
+  const data = { instruments: Array.from({ length: 8 }, () => ({ events: dense })) };
+  const { container } = render(() => <ClipThumbnail {...placement} kind="notes" data={data} />);
+  const paths = [...container.querySelectorAll("path:not([stroke-dasharray])")];
+  expect(paths).toHaveLength(8);
+  expect(paths.map(path => path.getAttribute("d")!).join("").match(/M/g)).toHaveLength(512);
 });

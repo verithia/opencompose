@@ -52,6 +52,10 @@ Checklist:
       stale version cannot produce a bundle.
 - [ ] `npm run smoke:macos` re-runs the same gate against the built
       `Info.plist` (`CFBundleShortVersionString` and `CFBundleVersion`).
+      The smoke test uses the workspace target directory unless you set
+      `CARGO_TARGET_DIR` or pass a bundle path. It launches only the file
+      named by `CFBundleExecutable`. On a failed launch it prints diagnostics
+      and removes its temporary log and crash marker.
 
 Recorded: the gate reports 24 manifests at `0.1.0` without a bundle, 26 with
 the built bundle. Temporarily setting only `package.json` to `0.1.1` made it

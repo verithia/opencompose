@@ -2,12 +2,13 @@
 //! playback projection reaches the engine. History stores the typed document
 //! alongside the exact source because parsing fresh text assigns fresh IDs.
 use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
+use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
     authored::{
         self,
         lowering::LowerError,
-        validation::{Finding, Severity},
+        validation::{Capabilities, Finding, Severity},
     },
     source_map::{ByteSpan, SourceLimits},
 };
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
     time::SystemTime,
 };
 
@@ -27,6 +29,96 @@ pub struct ClipDocument {
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RouteFactsStamp {
+    base: DocumentBase,
+    sample_rate: u32,
+}
+
+impl RouteFactsStamp {
+    pub(crate) fn capture(inner: &AppStateInner) -> Self {
+        Self {
+            base: DocumentBase::capture(inner),
+            sample_rate: inner.audio.sample_rate,
+        }
+    }
+
+    pub(crate) fn publish(
+        self,
+        inner: &mut AppStateInner,
+        sample_rate: u32,
+        capabilities: &Arc<Capabilities>,
+    ) {
+        if self.sample_rate == sample_rate
+            && self == Self::capture(inner)
+            && !capabilities.native_outputs.is_empty()
+        {
+            inner.route_facts = Some(PreparedRouteFacts {
+                stamp: self,
+                capabilities: Arc::clone(capabilities),
+            });
+        }
+    }
+}
+
+/// Host facts live outside the document and history. Keep one receipt from
+/// explicit native preparation for the current document and device rate.
+pub(crate) struct PreparedRouteFacts {
+    stamp: RouteFactsStamp,
+    capabilities: Arc<Capabilities>,
+}
+
+impl PreparedRouteFacts {
+    fn for_current(inner: &AppStateInner, stamp: RouteFactsStamp) -> Option<&Arc<Capabilities>> {
+        inner
+            .route_facts
+            .as_ref()
+            .filter(|facts| facts.stamp == stamp)
+            .map(|facts| &facts.capabilities)
+    }
+}
+
+/// Capture the routing authority even when preparation has yet to supply facts.
+#[derive(Clone)]
+pub(crate) struct RouteFactsRead {
+    stamp: RouteFactsStamp,
+    capabilities: Option<Arc<Capabilities>>,
+}
+
+impl RouteFactsRead {
+    pub(crate) fn capture(inner: &AppStateInner) -> Self {
+        let stamp = RouteFactsStamp::capture(inner);
+        Self {
+            stamp,
+            capabilities: PreparedRouteFacts::for_current(inner, stamp).cloned(),
+        }
+    }
+
+    pub(crate) fn capabilities(&self) -> &Capabilities {
+        static UNKNOWN: LazyLock<Capabilities> = LazyLock::new(Capabilities::default);
+        self.capabilities.as_deref().unwrap_or(&UNKNOWN)
+    }
+
+    pub(crate) fn check(&self, inner: &AppStateInner) -> Result<(), Issue> {
+        let stamp = RouteFactsStamp::capture(inner);
+        let same_facts = match (
+            &self.capabilities,
+            PreparedRouteFacts::for_current(inner, stamp),
+        ) {
+            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.stamp != stamp || !same_facts {
+            return Err(Issue::refusal(
+                "clip.route_facts_stale",
+                "The routing information changed. Open the route picker again.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// File fingerprint from the current installation or a successful publication.

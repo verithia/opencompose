@@ -253,19 +253,23 @@ pub struct ClipLanes {
     lanes: Vec<PlaybackLane>,
     windows: playback::PlaybackWindows,
     loading: Option<PendingClips>,
+    track_mask: Option<Arc<[bool]>>,
 }
 
 struct PendingClips {
     ranges: Vec<Option<(u64, u64)>>,
-    failures: Vec<(u64, u64, String)>,
+    failures: Vec<(usize, u64, u64, String)>,
     receiver: mpsc::Receiver<(usize, Result<ClipLane, String>)>,
     cursor: Arc<AtomicU64>,
     demanded_clip: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
+    track_admission: Arc<[AtomicBool]>,
+    worker: std::thread::Thread,
 }
 
 struct ClipJob {
     index: usize,
+    track: usize,
     start: u64,
     end: u64,
     clip: AudioClip,
@@ -282,6 +286,7 @@ fn clip_priority(cursor: u64, start: u64, end: u64, index: usize) -> (bool, u64,
 impl Drop for PendingClips {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self.worker.unpark();
     }
 }
 
@@ -315,7 +320,7 @@ impl ClipLanes {
             &project.audio_clips(),
             ClipCancellation::default(),
         )?;
-        Ok(Self::with_lanes(lanes, None))
+        Ok(Self::with_lanes(lanes, None, None))
     }
 
     /// Prepare media independently of the render worker. Chunks must pass
@@ -326,11 +331,23 @@ impl ClipLanes {
         root: Option<&Path>,
         cursor: u64,
     ) -> Result<Self, String> {
+        Self::load_progressively_for_tracks(project, sample_rate, root, cursor, None)
+    }
+
+    /// Begin media preparation with an audition's contributing tracks.
+    pub fn load_progressively_for_tracks(
+        project: &Project,
+        sample_rate: u32,
+        root: Option<&Path>,
+        cursor: u64,
+        track_mask: Option<Arc<[bool]>>,
+    ) -> Result<Self, String> {
         let root = root.map(Path::to_path_buf);
         Self::load_progressively_using(
             project,
             sample_rate,
             cursor,
+            track_mask,
             move |project, clip, cancellation| {
                 Self::load_selection(
                     crate::media_cache::shared(),
@@ -350,6 +367,7 @@ impl ClipLanes {
         project: &Project,
         sample_rate: u32,
         cursor: u64,
+        track_mask: Option<Arc<[bool]>>,
         mut prepare: impl FnMut(
             &Project,
             &AudioClip,
@@ -374,6 +392,7 @@ impl ClipLanes {
                 let end = start.saturating_add(len);
                 jobs.push(ClipJob {
                     index,
+                    track,
                     start,
                     end,
                     clip: clip.clone(),
@@ -385,25 +404,27 @@ impl ClipLanes {
             ranges.push(range);
         }
         if jobs.is_empty() {
-            return Ok(Self::with_lanes(lanes, None));
+            return Ok(Self::with_lanes(lanes, None, track_mask));
         }
 
         let (sender, receiver) = mpsc::channel();
         let cursor = Arc::new(AtomicU64::new(cursor));
         let demanded_clip = Arc::new(AtomicUsize::new(NO_CLIP_DEMAND));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let loading = PendingClips {
-            ranges,
-            failures: Vec::new(),
-            receiver,
-            cursor: Arc::clone(&cursor),
-            demanded_clip: Arc::clone(&demanded_clip),
-            cancelled: Arc::clone(&cancelled),
-        };
+        let track_admission: Arc<[AtomicBool]> = (0..project.tracks.len())
+            .map(|track| AtomicBool::new(track_is_included(track_mask.as_deref(), track)))
+            .collect();
+        let worker_state = (
+            Arc::clone(&cursor),
+            Arc::clone(&demanded_clip),
+            Arc::clone(&cancelled),
+            Arc::clone(&track_admission),
+        );
         let project = project.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("clip-media".into())
             .spawn(move || {
+                let (cursor, demanded_clip, cancelled, track_admission) = worker_state;
                 while !jobs.is_empty() && !cancelled.load(Ordering::Relaxed) {
                     let demand = demanded_clip.load(Ordering::Relaxed);
                     let cursor = cursor.load(Ordering::Relaxed);
@@ -411,7 +432,10 @@ impl ClipLanes {
                     let next = jobs
                         .iter()
                         .enumerate()
-                        .filter(|(_, job)| job.retry_at <= now)
+                        .filter(|(_, job)| {
+                            job.retry_at <= now
+                                && track_admission[job.track].load(Ordering::Acquire)
+                        })
                         .min_by_key(|(_, job)| {
                             (
                                 job.index != demand,
@@ -420,7 +444,14 @@ impl ClipLanes {
                         })
                         .map(|(position, _)| position);
                     let Some(next) = next else {
-                        std::thread::sleep(Duration::from_millis(20));
+                        if jobs
+                            .iter()
+                            .any(|job| track_admission[job.track].load(Ordering::Acquire))
+                        {
+                            std::thread::park_timeout(Duration::from_millis(20));
+                        } else {
+                            std::thread::park();
+                        }
                         continue;
                     };
                     let mut job = jobs.swap_remove(next);
@@ -432,12 +463,13 @@ impl ClipLanes {
                         let next_demand = demanded_clip.load(Ordering::Relaxed);
                         // A scratch retry that is cooling down can still yield to work
                         // on another clip. An unchanged demand cannot interrupt it.
-                        let should_yield = next_demand != demand
-                            && next_demand != NO_CLIP_DEMAND
-                            && next_demand != job.index
-                            && jobs.iter().any(|queued| {
-                                queued.index == next_demand && queued.retry_at <= Instant::now()
-                            });
+                        let should_yield = !track_admission[job.track].load(Ordering::Acquire)
+                            || (next_demand != demand
+                                && next_demand != NO_CLIP_DEMAND
+                                && next_demand != job.index
+                                && jobs.iter().any(|queued| {
+                                    queued.index == next_demand && queued.retry_at <= Instant::now()
+                                }));
                         interrupted.set(should_yield);
                         should_yield
                     };
@@ -471,7 +503,40 @@ impl ClipLanes {
                 }
             })
             .map_err(|error| format!("Could not start audio clip preparation: {error}"))?;
-        Ok(Self::with_lanes(lanes, Some(loading)))
+        let loading = PendingClips {
+            ranges,
+            failures: Vec::new(),
+            receiver,
+            cursor,
+            demanded_clip,
+            cancelled,
+            track_admission,
+            worker: worker.thread().clone(),
+        };
+        Ok(Self::with_lanes(lanes, Some(loading), track_mask))
+    }
+
+    /// Change the playback mask without discarding reusable clip media.
+    pub fn set_track_mask(&mut self, mask: Option<Arc<[bool]>>, cursor: u64) {
+        if self.track_mask != mask {
+            self.windows.supersede();
+        }
+        self.track_mask = mask;
+        if let Some(loading) = &self.loading {
+            loading.cursor.store(cursor, Ordering::Relaxed);
+            loading
+                .demanded_clip
+                .store(NO_CLIP_DEMAND, Ordering::Relaxed);
+            for (track, admitted) in loading.track_admission.iter().enumerate() {
+                admitted.store(self.track_included(track), Ordering::Release);
+            }
+            loading.worker.unpark();
+        }
+    }
+
+    /// Whether a track may contribute clip PCM to the scheduled block.
+    pub fn track_included(&self, track: usize) -> bool {
+        track_is_included(self.track_mask.as_deref(), track)
     }
 
     /// Install completed lanes and check whether this half-open DSP range
@@ -490,7 +555,8 @@ impl ClipLanes {
         if !self.install_ready(start, end, seek_history)? {
             return Ok(false);
         }
-        self.windows.ready(&mut self.lanes, start..end)
+        self.windows
+            .ready(&mut self.lanes, start..end, self.track_mask.as_deref())
     }
 
     fn install_ready(&mut self, start: u64, end: u64, seek_history: bool) -> Result<bool, String> {
@@ -508,7 +574,7 @@ impl ClipLanes {
                             self.windows.register(index, &lane);
                             self.lanes[index] = lane.into();
                         }
-                        Err(error) => loading.failures.push((start, end, error)),
+                        Err(error) => loading.failures.push((index, start, end, error)),
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -517,6 +583,7 @@ impl ClipLanes {
                         if let Some((start, end)) = range.take() {
                             let name = &self.lanes[index].lane.audio.name;
                             loading.failures.push((
+                                index,
                                 start,
                                 end,
                                 format!(
@@ -534,11 +601,14 @@ impl ClipLanes {
             }
         }
         let intersects = |(from, to)| start < to && from < end;
+        let included = |index: usize| {
+            track_is_included(self.track_mask.as_deref(), self.lanes[index].lane.track)
+        };
         if !seek_history
-            && let Some((_, _, error)) = loading
+            && let Some((_, _, _, error)) = loading
                 .failures
                 .iter()
-                .find(|(from, to, _)| intersects((*from, *to)))
+                .find(|(index, from, to, _)| included(*index) && intersects((*from, *to)))
         {
             return Err(error.clone());
         }
@@ -547,11 +617,13 @@ impl ClipLanes {
             .iter()
             .enumerate()
             .filter_map(|(index, range)| range.map(|(from, to)| (index, from, to)))
-            .filter(|&(_, from, to)| intersects((from, to)))
+            .filter(|&(index, from, to)| included(index) && intersects((from, to)))
             .min_by_key(|&(index, from, to)| clip_priority(start, from, to, index))
             .map_or(NO_CLIP_DEMAND, |(index, _, _)| index);
         loading.cursor.store(start, Ordering::Relaxed);
-        loading.demanded_clip.store(demand, Ordering::Relaxed);
+        if loading.demanded_clip.swap(demand, Ordering::Relaxed) != demand {
+            loading.worker.unpark();
+        }
         Ok(demand == NO_CLIP_DEMAND)
     }
 
@@ -763,6 +835,19 @@ impl ClipLanes {
         self.lanes.get(index).map(|slot| slot.lane.as_ref())
     }
 
+    /// Whether loaded clip evidence still identifies the requested media files.
+    pub fn prepared_media_is_current(&self, project: &Project, root: Option<&Path>) -> bool {
+        let clips = project.audio_clips();
+        clips.len() == self.lanes.len()
+            && clips.iter().zip(&self.lanes).all(|(clip, lane)| {
+                lane.lane.media.as_ref().is_none_or(|prepared| {
+                    crate::audio_clip::media_path(clip, root)
+                        .and_then(|path| crate::media_cache::media_key(&path))
+                        .is_ok_and(|current| current == *prepared)
+                })
+            })
+    }
+
     /// `(clip name, media version)` for diagnostics and reload logging.
     pub fn identities(&self) -> Vec<(String, MediaKey)> {
         self.lanes
@@ -780,12 +865,18 @@ impl ClipLanes {
     pub fn mix_into(&self, chunk_start: u64, track_buffers: &mut [Vec<f32>]) -> Result<(), String> {
         for slot in &self.lanes {
             let lane = &slot.lane;
-            if let Some(buffer) = track_buffers.get_mut(lane.track) {
+            if self.track_included(lane.track)
+                && let Some(buffer) = track_buffers.get_mut(lane.track)
+            {
                 lane.mix_into(chunk_start, buffer)?;
             }
         }
         Ok(())
     }
+}
+
+fn track_is_included(mask: Option<&[bool]>, track: usize) -> bool {
+    mask.is_none_or(|included| included.get(track).copied().unwrap_or(false))
 }
 
 #[cfg(test)]
@@ -867,6 +958,64 @@ mod tests {
     }
 
     #[test]
+    fn track_mask_prioritizes_audible_media_and_retains_masked_failures() {
+        let project = oc_dsl::parse(
+            r#"@project
+@track masked | instrument: audio/clip
+@track active | instrument: audio/clip
+@audio_clip masked [1:1 - 2:1] | track: masked
+  file: "missing.wav"
+@audio_clip active [1:1 - 2:1] | track: active
+  file: "kept.wav"
+"#,
+        )
+        .unwrap();
+        let (sent, attempts) = mpsc::channel();
+        let mask = Arc::from([false, true]);
+        let mut lanes = ClipLanes::load_progressively_using(
+            &project,
+            8_000,
+            0,
+            Some(Arc::clone(&mask)),
+            move |project, clip, _| {
+                sent.send(clip.name.clone()).unwrap();
+                if clip.name == "masked" {
+                    Err("masked media failed".into())
+                } else {
+                    Ok(ClipLane::muted(
+                        clip,
+                        ClipLanes::destination(project, clip).unwrap(),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(5);
+        assert_eq!(attempts.recv_timeout(timeout).unwrap(), "active");
+        let settle = |lanes: &mut ClipLanes| {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match lanes.ready_for(0, 128) {
+                    Ok(false) => {
+                        assert!(Instant::now() < deadline, "clip media did not settle");
+                        std::thread::yield_now();
+                    }
+                    result => return result,
+                }
+            }
+        };
+        assert!(settle(&mut lanes).unwrap());
+        assert!(attempts.try_recv().is_err());
+        lanes.set_track_mask(None, 0);
+        assert_eq!(attempts.recv_timeout(timeout).unwrap(), "masked");
+        assert_eq!(settle(&mut lanes).unwrap_err(), "masked media failed");
+        lanes.set_track_mask(Some(mask), 0);
+        assert!(lanes.ready_for(0, 128).unwrap());
+        lanes.set_track_mask(None, 0);
+        assert_eq!(lanes.ready_for(0, 128).unwrap_err(), "masked media failed");
+    }
+
+    #[test]
     fn dropping_graph_cancels_in_flight_preparation_and_skips_queued_clips() {
         let project = oc_dsl::parse(
             r#"@project "Cancellation"
@@ -885,15 +1034,20 @@ mod tests {
         let _held = owner.lock().unwrap();
         let (finished, outcome) = mpsc::channel();
         let timeout = Duration::from_secs(5);
-        let graph =
-            ClipLanes::load_progressively_using(&project, 8000, 0, move |_, clip, cancellation| {
+        let graph = ClipLanes::load_progressively_using(
+            &project,
+            8000,
+            0,
+            None,
+            move |_, clip, cancellation| {
                 started.send(clip.name.clone()).unwrap();
                 let result = cancellation.lock(&gate);
                 finished.send(result.is_err()).unwrap();
                 drop(result?);
                 Err("Unexpected preparation after cancellation".into())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(attempts.recv_timeout(timeout).unwrap(), "first");
         drop(graph);
         assert!(outcome.recv_timeout(timeout).unwrap());
@@ -923,15 +1077,20 @@ mod tests {
         let owner = Arc::clone(&gate);
         let held = owner.lock().unwrap();
         let timeout = Duration::from_secs(5);
-        let mut lanes =
-            ClipLanes::load_progressively_using(&project, 8000, 0, move |_, clip, cancellation| {
+        let mut lanes = ClipLanes::load_progressively_using(
+            &project,
+            8000,
+            0,
+            None,
+            move |_, clip, cancellation| {
                 started.send(clip.name.clone()).unwrap();
                 let _held = (clip.name == "first")
                     .then(|| cancellation.lock(&gate))
                     .transpose()?;
                 Ok(ClipLane::muted(clip, 0))
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(attempts.recv_timeout(timeout).unwrap(), "first");
         assert!(!lanes.ready_for(0, 1).unwrap());
 
@@ -1008,6 +1167,7 @@ mod tests {
             &project,
             8000,
             0,
+            None,
             move |project, clip, cancellation| {
                 sender.send(clip.name.clone()).unwrap();
                 let _lease = if clip.name == "first" {

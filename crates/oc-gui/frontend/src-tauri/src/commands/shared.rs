@@ -9,7 +9,7 @@ use oc_dsl::ast::{self, *};
 /// One complete edit base for scoped edits and project replacement.
 /// An inverse edit can restore the revision without restoring the content
 /// epoch. A save can change the file base without changing the revision.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentBase {
     document_start: u64,

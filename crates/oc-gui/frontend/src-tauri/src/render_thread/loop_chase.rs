@@ -443,6 +443,7 @@ impl RenderState {
             let lane = cursor.lane;
             let pending = self.deferred.as_ref().is_some_and(|d| d.is_pending(lane));
             if !pending
+                && self.preview_keeps_lane(lane)
                 && let Some(next) = self.dispatch_lane_chase(lane, frame, events, cursor.offset)?
             {
                 cursor.offset = next;

@@ -1,4 +1,5 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
+import { createStore } from "solid-js/store";
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
@@ -12,6 +13,7 @@ import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
+import { ClipSpanIndex } from "../utils/clipSpanIndex";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { createInstrumentPicker } from "./InstrumentPicker";
@@ -84,19 +86,41 @@ export function ClipTimeline() {
   const scale = () => customZoom() ?? Math.min(28, Math.max(1, available() - 6) / total());
   const width = () => Math.max(available(), Math.ceil(total() * scale()) + 4);
   const [scrollLeft, setScrollLeft] = createSignal(0);
-  const [dragging, setDragging] = createSignal<ClipRowPlacement>();
+  const [dragging, setDragging] = createSignal(false);
+  const [heldByRow, setHeldByRow] = createStore<Record<number, number | undefined>>({});
   const [bounds, setBounds] = createSignal({ left: 0, right: 0 });
   const [follow, setFollow] = createSignal(true);
   const [prompt, setPrompt] = createSignal<{ placement: ClipRowPlacement; unique: boolean; track: number }>();
   const [rename, setRename] = createSignal<RenameTarget>();
-  const [menuOpener, setMenuOpener] = createSignal<ClipRowPlacement>();
+  const [menuRow, setMenuRow] = createSignal<number>();
+  const [openByRow, setOpenByRow] = createStore<Record<number, number | undefined>>({});
+  const [revealedByRow, setRevealedByRow] = createStore<Record<number, number | undefined>>({});
+  let revealRow: number | undefined;
+  function retainOpener(row: number, placement: number) {
+    batch(() => {
+      const previous = menuRow();
+      if (previous !== undefined && previous !== row) setOpenByRow(previous, undefined);
+      setOpenByRow(row, placement);
+      setMenuRow(row);
+    });
+  }
+  function clearReveal() {
+    if (revealRow !== undefined) setRevealedByRow(revealRow, undefined);
+    revealRow = undefined;
+  }
   useDocumentDraft(() => prompt() ?? rename(), "terminal");
   // Menus and their inputs move focus away from the button. On close they clear their
   // state before restoring focus, so keep the opener through that handoff.
   createEffect(() => {
-    if (!menuOpener() || isContextMenuOpen() || prompt() || rename()) return;
+    const row = menuRow();
+    const hasDialog = () => isContextMenuOpen() || prompt() || rename() || picker.target();
+    if (row === undefined || hasDialog()) return;
     queueMicrotask(() => {
-      if (!isContextMenuOpen() && !prompt() && !rename()) setMenuOpener(undefined);
+      if (row !== menuRow() || hasDialog()) return;
+      batch(() => {
+        setOpenByRow(row, undefined);
+        setMenuRow(undefined);
+      });
     });
   });
   const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
@@ -123,8 +147,19 @@ export function ClipTimeline() {
       if (top < viewport.scrollTop || band.offsetTop + band.offsetHeight > viewport.scrollTop + viewport.clientHeight)
         viewport.scrollTop = Math.max(0, top - band.offsetHeight);
     }
-    measure();
-    if (takeFocus) focus(p.id);
+    batch(() => {
+      if (revealRow !== row.id) clearReveal();
+      revealRow = row.id;
+      setRevealedByRow(row.id, p.id);
+      measure();
+    });
+    if (takeFocus) {
+      const target = button(p.id);
+      if (target) target.focus({ preventScroll: true });
+      else queueMicrotask(() => {
+        if (viewport.isConnected && store.selectedPlacementId() === p.id) focus(p.id);
+      });
+    }
   }
   // The bottom editor animates open. A result visible before the split
   // can slide underneath it. Only follow a row that was already visible,
@@ -244,6 +279,7 @@ export function ClipTimeline() {
   let cancel: (() => void) | undefined;
   createEffect(on(rows, () => {
     cancel?.();
+    clearReveal();
     setRename(undefined);
     setPrompt(undefined);
   }, { defer: true }));
@@ -271,7 +307,10 @@ export function ClipTimeline() {
     let owner: number | undefined;
     cancel?.();
     if (!p) setSeeking(start);
-    else setDragging(p);
+    else if (row) batch(() => {
+      setHeldByRow(row.id, p.id);
+      setDragging(true);
+    });
     const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
     cancel = beginPointerDrag({
       element: e.currentTarget, pointerId: e.pointerId,
@@ -285,7 +324,10 @@ export function ClipTimeline() {
       onEnd(committed, release) {
         cancel = undefined;
         if (owner !== undefined) endBlockGesture(owner);
-        setDragging(undefined);
+        batch(() => {
+          if (row) setHeldByRow(row.id, undefined);
+          setDragging(false);
+        });
         setGhost(undefined);
         setSeeking(undefined);
         try {
@@ -368,7 +410,7 @@ export function ClipTimeline() {
     }
     items.push({ type: "separator" }, { type: "info", rows: details(row, p) });
     openContextMenu({ ...menu, items });
-    setMenuOpener(p);
+    retainOpener(row.id, p.id);
   }
 
   const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().get(p.clipId)!);
@@ -448,18 +490,31 @@ export function ClipTimeline() {
           const [nearby, setNearby] = createSignal(false);
           const [focused, setFocused] = createSignal<ClipRowPlacement>();
           const ordered = [...row.placements].sort((a, b) => rank(a) - rank(b) || (b.end - b.start) - (a.end - a.start));
+          const spanIndex = new ClipSpanIndex(ordered);
+          const positions = new Map(ordered.map((p, i) => [p.id, i]));
+          const shown = () => nearby() || !!focused() || revealedByRow[row.id] !== undefined ||
+            openByRow[row.id] !== undefined || heldByRow[row.id] !== undefined;
+          createEffect(() => {
+            if (nearby() && revealedByRow[row.id] !== undefined && revealRow === row.id) clearReveal();
+          });
           // Stagger the rows so aligned clip boundaries don't mount every row at
           // once. Even a scrollbar jump gets half a screen of overscan immediately.
           const origin = createMemo(() => {
+            if (!shown()) return 0;
             const step = available() / 2;
             const phase = (index() * 3 % 8) / 8;
             return (Math.floor(scrollLeft() / step + phase) - phase) * step;
           });
           const visible = createMemo(() => {
+            if (!shown()) return [];
             const left = (origin() - available() / 2) / scale();
             const right = (origin() + 2 * available()) / scale();
-            const active = focused(), held = dragging(), opener = menuOpener();
-            return ordered.filter(p => p === active || p === held || p === opener || (p.end >= left && p.start <= right));
+            const keep = new Set(spanIndex.query(left, right));
+            for (const id of [focused()?.id, heldByRow[row.id], openByRow[row.id], revealedByRow[row.id]]) {
+              const at = id === undefined ? undefined : positions.get(id);
+              if (at !== undefined) keep.add(at);
+            }
+            return [...keep].sort((a, b) => a - b).map(at => ordered[at]);
           }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
             style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
@@ -472,7 +527,9 @@ export function ClipTimeline() {
               <span title={row.name}>{row.name}</span>
               <Show when={row.muted}><small>{t("tooltip.muted")}</small></Show>
             </button>
-            <div class="clip-band" inert={terminalEditing()} onFocusOut={() => setFocused(undefined)} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
+            <div class="clip-band" inert={terminalEditing()} onFocusOut={e => {
+              if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
+            }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
               <PlacementButtons placements={visible()}>{p => {
                 const w = () => (p.end - p.start) * scale();
                 const count = instrumentCount(p);
@@ -501,6 +558,7 @@ export function ClipTimeline() {
                       && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {
                       if (tabOpener === e.currentTarget) tabOpener = undefined;
                       else if (picker.open(p.id)) {
+                        retainOpener(row.id, p.id);
                         tabOpener = e.currentTarget;
                         e.preventDefault();
                         e.stopPropagation();
