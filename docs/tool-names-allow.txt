@@ -21,6 +21,7 @@ audition_figure                          Rust module, not an agent tool
 audition_render                          Audio or model result field, not an agent tool
 clip_evidence                            Working document evidence in an audition or render result
 clip_sample_rate                         Audition request field
+clip_sample_settings                     Desktop command for editing sample playback
 clip_start_seconds                       Vocal-analysis timing field
 content_epoch                            Working document counter within a transaction
 content_library                          Rust module, not an agent tool
