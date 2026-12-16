@@ -759,7 +759,16 @@ fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
         let row = &inner.authored.as_ref().unwrap().project.tracks[0];
         (DocumentBase::capture(&inner), row.id, row.placements[1].id)
     };
+    // The first load can finish after the user has chosen the next clip
+    // without an intervening document edit.
+    let (old, token) = state
+        .lock_inner()
+        .begin_authored_audition("earlier", true)
+        .unwrap();
     preview_authored_inner(AuthoredPreview::Placement(later), base, true, &state).unwrap();
+    assert!(token.is_cancelled());
+    crate::commands::transport::fail_authored_preview(&state, old, "Late failure".into());
+    assert_eq!(state.audition.snapshot().preset.as_deref(), Some("later"));
     let starting = transport_state_inner(&state).unwrap();
     assert!(!starting.playing);
     assert_eq!(starting.position_seconds, 0.0);
