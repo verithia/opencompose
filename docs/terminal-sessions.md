@@ -27,11 +27,52 @@ give it the path to the native desktop executable.
 - **Windows.** Use the installed desktop app's native `.exe`.
 
 The host uses the desktop runtime without creating a webview. On Linux it
-still needs a graphical session. To follow the examples from a checkout,
-build both binaries with `cargo build -p oc-cli -p oc-gui` and put the build
-directory on `PATH`. By default `ocp` looks for `oc-gui` beside itself.
+still needs a graphical session.
+
+## Try the installed app and CLI on macOS
+
+Save a clip project and quit OpenCompose to release the project lock.
+In Terminal, run this example in Bash.
+Set `project` to the saved `.ocp` file and `cli` to the extracted
+executable. The example assumes you installed the app in `/Applications`.
+It starts a read-only session with a separate profile and an automatically
+assigned loopback port. The subshell shuts the host down on exit. Your
+session data stays in the demo profile under Application Support. Let
+OpenCompose create the profile folder. It refuses to use an existing
+folder without its private profile marker.
+
+```sh
+(
+    set -e
+    project="$HOME/Documents/OpenCompose/Sketch.ocp"
+    cli="$HOME/Downloads/OpenCompose-CLI/ocp"
+    app="/Applications/OpenCompose.app"
+
+    executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+    export OPENCOMPOSE_CONFIG_DIR="$HOME/Library/Application Support/OpenCompose-CLI-Demo"
+    mkdir -p "$HOME/Library/Application Support"
+    export OPENCOMPOSE_AGENT_PORT=0
+
+    scope=(--workspace "$(dirname "$project")" --project "$project")
+    ready=$("$cli" session "${scope[@]}" start \
+        --host-bin "$app/Contents/MacOS/$executable" --title Sketch) || {
+        plutil -extract code raw - <<<"$ready" >&2
+        exit 1
+    }
+    host=$(plutil -extract host raw - <<<"$ready")
+    conversation=$(plutil -extract session raw - <<<"$ready")
+    session() {
+        "$cli" session "${scope[@]}" --host "$host" --session "$conversation" "$@"
+    }
+    trap 'session shutdown' EXIT
+    session status
+)
+```
 
 ## Start and inspect a clip project
+
+Build both binaries with `cargo build -p oc-cli -p oc-gui` and put the build
+directory on `PATH`. By default `ocp` looks for `oc-gui` beside itself.
 
 Run this example from a checkout with Bash, Python 3 and jq. Use a new
 profile directory so your regular settings and conversations stay separate.
