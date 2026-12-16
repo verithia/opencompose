@@ -49,6 +49,30 @@ fn control_process_fixture_entry() {
     };
     let root = PathBuf::from(fixture_arg("fixture-root=").unwrap());
     match mode.as_str() {
+        #[cfg(windows)]
+        "private-stdio" => {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+            let flags = || {
+                [
+                    io::stdin().as_raw_handle(),
+                    io::stdout().as_raw_handle(),
+                    io::stderr().as_raw_handle(),
+                ]
+                .map(|handle| {
+                    let mut value = 0;
+                    // SAFETY: the isolated fixture owns live redirected streams,
+                    // and value is writable for the duration of this query.
+                    assert_ne!(unsafe { GetHandleInformation(handle, &mut value) }, 0);
+                    value & HANDLE_FLAG_INHERIT
+                })
+            };
+            assert_eq!(flags(), [HANDLE_FLAG_INHERIT; 3]);
+            prevent_stdio_inheritance().unwrap();
+            assert_eq!(flags(), [0; 3]);
+            println!("reply-after-detach");
+        }
         "flood" => {
             let out = vec![0xa3; FLOOD];
             let err = vec![0xb7; FLOOD];
@@ -117,6 +141,21 @@ fn control_process_fixture_entry() {
         }
         _ => panic!("unknown fixture mode"),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn standalone_launcher_keeps_caller_pipes_out_of_the_host() {
+    let dir = Directory::new();
+    let output = run(
+        fixture("private-stdio", &dir.0),
+        StdioMode::Capture,
+        RunOptions::new(Duration::from_secs(10)),
+        None,
+    )
+    .unwrap();
+    assert!(output.status.success(), "{:?}", output.captured.stderr);
+    assert!(String::from_utf8_lossy(&output.captured.stdout).contains("reply-after-detach"));
 }
 
 #[test]

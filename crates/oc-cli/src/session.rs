@@ -461,6 +461,11 @@ fn start(host_bin: Option<PathBuf>, mut launch: Value) -> Result<Value> {
     if launch.to_string().len() > 32768 {
         return Err("too_large");
     }
+    // A caller capturing the reply must see EOF as soon as this CLI exits.
+    // Redirecting the child's stdio alone leaves the original inheritable
+    // pipe writers open in a long-lived Windows host.
+    #[cfg(windows)]
+    oc_host::child_process::prevent_stdio_inheritance().map_err(|_| "start_failed")?;
     let mut child = Command::new(bin)
         .arg("--session-host")
         .env("OPENCOMPOSE_HEADLESS", "1")
