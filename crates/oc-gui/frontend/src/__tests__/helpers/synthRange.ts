@@ -26,7 +26,9 @@ export function openSynthRange(root: HTMLElement): HTMLInputElement {
 
 /** jsdom has no native PointerEvent constructor; retain real mouse fields and pointer identity. */
 export function synthPointer(target: Element | Window | Document, type: string, pointerId: number, clientY: number, extra: MouseEventInit = {}) {
-  const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientY, ...extra });
+  const button = type === "pointerdown" || type === "pointerup" ? (extra.button ?? 0) : -1;
+  const buttons = type === "pointerdown" ? (button === 2 ? 2 : 1) : type === "pointermove" ? 1 : 0;
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, button, buttons, clientY, ...extra });
   Object.defineProperties(event, { pointerId: { value: pointerId }, isPrimary: { value: true } });
   fireEvent(target, event);
   return event;
