@@ -312,8 +312,11 @@ export function ClipTimeline() {
     };
     let owner: number | undefined;
     cancel?.();
-    if (!p) setSeeking(start);
-    else if (row) batch(() => {
+    if (!p) {
+      e.preventDefault();
+      viewport.focus({ preventScroll: true });
+      setSeeking(start);
+    } else if (row) batch(() => {
       setHeldByRow(row.id, p.id);
       setDragging(true);
     });
@@ -372,6 +375,13 @@ export function ClipTimeline() {
       current: owner => current() && !blocked(owner), disabled: blocked(), rename: setRename,
       edit: (submit, owner) => edit(p?.id ?? { track: row.id }, submit, owner),
     });
+    // Normal menu dismissal returns focus to the opener. For a preview,
+    // let Space operate the transport instead of clicking that button again.
+    const preview = (selection: Parameters<typeof store.previewAuthored>[0], origin: number, label: string) => {
+      if (!current()) return;
+      viewport.focus({ preventScroll: true });
+      void store.previewAuthored(selection, origin, label);
+    };
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
     if (!p) {
       const origin = row.placements.reduce((start, placement) =>
@@ -379,7 +389,7 @@ export function ClipTimeline() {
       openContextMenu({ ...menu, items: [
         { type: "heading", label: row.name }, ...labels,
         { label: t("menu.track.solo"), disabled: row.muted || !Number.isFinite(origin),
-          onSelect: () => { if (current()) void store.previewAuthored({ kind: "track", id: row.id }, origin, row.name); } },
+          onSelect: () => preview({ kind: "track", id: row.id }, origin, row.name) },
       ] });
       return;
     }
@@ -390,7 +400,7 @@ export function ClipTimeline() {
       { label: t("clipEditor.open"), disabled: !canSelectPlacement(p.id),
         onSelect: () => { if (current() && canSelectPlacement(p.id)) showClipEditor(p.id); } },
       { label: t("menu.clip.preview"), disabled: row.muted || p.muted || p.kind === "automation",
-        onSelect: () => { if (current()) void store.previewAuthored({ kind: "placement", id: p.id }, p.start, p.label); } },
+        onSelect: () => preview({ kind: "placement", id: p.id }, p.start, p.label) },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
@@ -465,7 +475,7 @@ export function ClipTimeline() {
   });
   return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <div class="clip-scroll" ref={viewport} onWheel={e => {
+    <div class="clip-scroll" ref={viewport} tabIndex={-1} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
