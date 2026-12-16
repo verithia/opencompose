@@ -68,6 +68,10 @@ pub(super) fn samples<'a>(
         let fade_out = fade(fades.fade_out, false)?;
         let bypass = s.bypass_processing.unwrap_or_default();
         let reverse = !bypass && s.reverse.unwrap_or_default();
+        let pitch = s
+            .pitch
+            .map_or(0.0, |t| t.semitones + t.cents.unwrap_or_default() / 100.0);
+        let linked = s.keep_pitch == Some(false);
         // The rate belongs to the entire source, never to the visible or
         // final partial pass. Tempo following needs an explicit source clock.
         let mut stretch = s.stretch.unwrap_or(1.0) / s.speed.unwrap_or(1.0);
@@ -95,6 +99,16 @@ pub(super) fn samples<'a>(
                     .tempo_at_quarter(w.start.to_f64())
                     .map_err(WindowError::Clock)?;
                 stretch *= source / bpm;
+            }
+            // Musical pitch compensation uses the rounded resampler rate,
+            // which is only known when the engine prepares the clip.
+            let bounds = score::AUDIO_CLIP_STRETCH_RATIO;
+            if (linked || pitch == 0.0) && !bounds.contains(&stretch) {
+                return Err(source_gap(&format!(
+                    "stretch ratio {stretch:.4} is outside {}..={}",
+                    bounds.start(),
+                    bounds.end()
+                )));
             }
             plan.budget.charge(s.gain_envelope.len() + s.warp.len())?;
             for anchor in &s.warp {
@@ -151,16 +165,14 @@ pub(super) fn samples<'a>(
             reverse: false,
             crossfade_seconds: 0.0,
             stretch,
-            stretch_mode: if s.keep_pitch == Some(false) {
+            stretch_mode: if linked {
                 score::StretchMode::Varispeed
             } else {
                 Default::default()
             },
             bypass_processing: bypass,
             tempo_follow: false,
-            pitch: s
-                .pitch
-                .map_or(0.0, |t| t.semitones + t.cents.unwrap_or_default() / 100.0),
+            pitch,
             formant: s.formant.unwrap_or_default(),
             preserve_formants: s.preserve_formants.unwrap_or_default(),
             warp_markers,

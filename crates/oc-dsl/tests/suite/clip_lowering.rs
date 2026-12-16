@@ -517,6 +517,43 @@ fn pad_maps_use_the_preset_and_reject_missing_hits() {
 }
 
 #[test]
+fn sample_lowering_refuses_out_of_range_effective_stretch() {
+    let lower = |settings: &str| {
+        parse(&format!(
+            "@project\n  tempo: 120\n@track row\n  @clip beat [0 - 2] | sample: \"beat.wav\", {settings}"
+        ))
+        .unwrap()
+        .lower()
+    };
+    for settings in [
+        "stretch: 0.5, speed: 4",
+        "stretch: 0.5, speed: 4, keep_pitch: false, pitch: 12st",
+        "speed: 4, tempo_follow: true, source_tempo: 60",
+    ] {
+        let err = lower(settings).unwrap_err();
+        assert!(matches!(
+            err,
+            LowerError::NotYetPlayable {
+                form: PlaybackGap::ClipSource,
+                ..
+            }
+        ));
+        assert!(
+            err.to_string()
+                .contains("stretch ratio 0.1250 is outside 0.25..=4")
+        );
+    }
+    for settings in [
+        "stretch: 0.5, speed: 2",
+        "stretch: 0.5, speed: 4, bypass_processing: true",
+        // Musical pitch compensation at normal render rates restores 0.25.
+        "stretch: 0.5, speed: 4, pitch: 12st",
+    ] {
+        assert!(lower(settings).is_ok(), "{settings}");
+    }
+}
+
+#[test]
 fn repeated_audio_uses_the_integrated_media_offset_and_only_outer_fades() {
     let doc=parse("@project\n  tempo: 120\n    @2 60\n@clip a | sample: \"media.wav\", gain: -1dB\n@track row\n  clip: a [2 - 4], x2, offset: q, trim: -2dB, fade_in: q, fade_out: q").unwrap();
     let score = doc.lower().unwrap();

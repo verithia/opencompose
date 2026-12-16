@@ -681,6 +681,8 @@ pub struct Clip {
     pub id: Option<String>,
 }
 
+pub use oc_device_schema::AUDIO_CLIP_STRETCH_RATIO;
+
 /// Time-stretch algorithm selected for an audio clip.
 ///
 /// `Musical` is the default and renders through the phase vocoder. `Off`

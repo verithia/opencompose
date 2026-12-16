@@ -683,12 +683,17 @@ fn clip_tool(state: &AppState, tool: &str, args: serde_json::Value) -> serde_jso
 
 #[test]
 fn structured_sample_unmute_refuses_a_new_playback_gap_for_gui_and_agent() {
+    assert_structured_sample_unmute_refuses("tempo_follow: true", "requires source_tempo");
+    assert_structured_sample_unmute_refuses("stretch: 0.5, speed: 4", "stretch ratio 0.1250");
+}
+
+fn assert_structured_sample_unmute_refuses(settings: &str, reason: &str) {
     use crate::agent_tools::clips::ClipOperation;
     use serde_json::json;
 
     let (_dir, state) = opened();
     let muted = format!(
-        "{SONG}@clip unsupported | sample: \"a.wav\", tempo_follow: true
+        "{SONG}@clip unsupported | sample: \"a.wav\", {settings}
 @track samples
   clip: unsupported [0 - 1], mute
 "
@@ -724,6 +729,7 @@ fn structured_sample_unmute_refuses_a_new_playback_gap_for_gui_and_agent() {
     let gap = replacement.document.playback_gap.as_ref().unwrap();
     assert_eq!(gap.form.as_deref(), Some("ClipSource"));
     let expected_message = gap.message.clone();
+    assert!(expected_message.contains(reason));
     let refused =
         commands::publish_clip_operation(&mut state.lock_inner(), replacement, before.0, before.1);
     assert!(matches!(refused, Err(message) if message == expected_message));

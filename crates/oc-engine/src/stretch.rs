@@ -1,7 +1,7 @@
 //! Stretch planning for audio clips.
 //! Runs at load or offline render time, outside the audio callback.
 
-use oc_dsl::ast::{AudioClip, MAX_PITCH_SEMITONES, Project, StretchMode};
+use oc_dsl::ast::{AUDIO_CLIP_STRETCH_RATIO, AudioClip, MAX_PITCH_SEMITONES, Project, StretchMode};
 
 use crate::clip_pcm::ClipCancellation;
 use crate::resample::ResampleQuality;
@@ -11,9 +11,9 @@ mod linked;
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
 pub const ALGO_VERSION: u32 = 9;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
-pub const MIN_RATIO: f64 = 0.25;
+pub const MIN_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.start();
 /// Largest accepted stretch ratio.
-pub const MAX_RATIO: f64 = 4.0;
+pub const MAX_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.end();
 /// Slowest accepted playback speed: the reciprocal of [`MAX_RATIO`].
 ///
 /// Speed is how fast the media plays and the ratio is how long the output lasts,
@@ -402,7 +402,7 @@ pub fn resolve(
     } else {
         stretch * pitch_ratio
     };
-    if !ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
+    if !AUDIO_CLIP_STRETCH_RATIO.contains(&ratio) {
         return Err(format!(
             "audio clip '{}': stretch ratio {ratio:.4} is outside {MIN_RATIO}..={MAX_RATIO}",
             clip.name
