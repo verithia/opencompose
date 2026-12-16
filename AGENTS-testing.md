@@ -19,6 +19,13 @@ rules in [AGENTS.md](AGENTS.md) still apply.
 - For audio, check the sound itself: pitch, timing, loop points, transients,
   routing and tails. Buffer sizes and peak levels alone prove nothing.
 
+For CLI integration cases, launch the child with the shared `ocp()` helper.
+A child process runs outside the test harness. Its configuration, scan
+receipts and plug-in discovery root must all point into test storage.
+For class lookup, put the fixture in its own directory and set
+`oc_host::TEST_PLUGIN_ROOT` on that child. Check the scan receipts as well
+as the result. A successful lookup can hide an unrelated scanner failure.
+
 ## Rust test layout
 
 Linking dominates build time, so each crate has a single integration-test

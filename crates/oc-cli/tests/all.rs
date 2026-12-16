@@ -28,6 +28,8 @@ pub fn ocp() -> Command {
     let root = oc_audio::private_fs::test_root().join("cli-process");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ocp"));
     command
+        .env("OPENCOMPOSE_CONFIG_DIR", root.join("profile"))
+        .env(oc_host::TEST_PLUGIN_ROOT, root.join("plugins"))
         .env("OCP_MEDIA_CACHE_DIR", root.join("media"))
         .env("OCP_DERIVED_CACHE_DIR", root.join("derived"))
         .env(

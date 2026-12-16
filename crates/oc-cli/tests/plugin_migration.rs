@@ -29,7 +29,15 @@ fn vst3_parameter_query_and_preset_import_use_the_resolved_class() {
     use std::{fs, path::Path, process::Command};
 
     let scratch = tempfile::tempdir().unwrap();
-    let bundle = scratch.path().join("ClassSelection.vst3");
+    let plugins = scratch.path().join("plugins");
+    let bundle = plugins.join("ClassSelection.vst3");
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(
+        outside.join("Unrelated.clap"),
+        b"outside the fixture inventory",
+    )
+    .unwrap();
     let directory = if cfg!(target_os = "macos") {
         bundle.join("Contents/MacOS")
     } else {
@@ -55,6 +63,8 @@ fn vst3_parameter_query_and_preset_import_use_the_resolved_class() {
     let cli = || {
         let mut cli = super::ocp();
         cli.env("OPENCOMPOSE_CONFIG_DIR", scratch.path().join("profile"))
+            .env(oc_host::TEST_PLUGIN_ROOT, &plugins)
+            .env("CLAP_PATH", &outside)
             .env("OCP_PLUGIN_SCAN_RECEIPTS", scratch.path().join("scan.json"))
             .env("OCP_PLUGIN_SCAN_HELPER", env!("CARGO_BIN_EXE_ocp"));
         cli
@@ -112,6 +122,15 @@ fn vst3_parameter_query_and_preset_import_use_the_resolved_class() {
     assert_eq!(report["mapped"], 1);
     assert_eq!(report["applied"], 1);
     assert_eq!(report["mismatched"], serde_json::json!([]));
+
+    // A class lookup must check for collisions, but only inside this test's inventory.
+    let receipts: Vec<oc_host::scanner::PluginScanReceipt> =
+        serde_json::from_slice(&fs::read(scratch.path().join("scan.json")).unwrap()).unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        fs::canonicalize(&receipts[0].path).unwrap(),
+        fs::canonicalize(bundle).unwrap()
+    );
 }
 
 #[test]
