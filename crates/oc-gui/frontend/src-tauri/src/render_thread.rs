@@ -395,6 +395,7 @@ impl LaneLoadRequest {
             .find(|preset| Some(&preset.name) == track.preset.as_ref());
         let events = self.events.iter().collect::<Vec<_>>();
         lane_build::build_lane(lane_build::LaneInput {
+            samples: &mut Default::default(),
             project: &self.project,
             preset_definitions: &self.preset_definitions,
             track,
@@ -2082,6 +2083,7 @@ impl RenderState {
                         worker_options,
                     )
                 });
+                let mut samples = oc_synth::sampler::SamplePool::default();
                 for (lane_index, (track, preset)) in
                     source_project.tracks.iter().zip(lane_presets).enumerate()
                 {
@@ -2129,6 +2131,7 @@ impl RenderState {
                         .map(|&index| &self.events[index].event)
                         .collect::<Vec<_>>();
                     let lane = lane_build::build_lane(lane_build::LaneInput {
+                        samples: &mut samples,
                         project,
                         preset_definitions,
                         track,
@@ -2535,6 +2538,7 @@ impl RenderState {
                 .resize_with(self.renderers.len(), || SourceOutput::new(0, &[]));
         }
         let requested = oc_engine::render_cache::aux_pairs_by_track(project);
+        let mut plans = HashMap::new();
         let mut warned = std::mem::take(&mut self.warned_aux);
         let mut warned_ports = std::mem::take(&mut self.warned_ports);
         let mut changed = false;
@@ -2545,7 +2549,10 @@ impl RenderState {
                 .tracks
                 .get(track)
                 .map_or("", |track| track.name.as_str());
-            let main_pair = self.lane_main_pair(project, lane, track, name, &mut warned_ports);
+            let plan = plans.entry(track).or_insert_with(|| {
+                oc_engine::render_cache::TrackOutputPlan::new(project, track, self.sample_rate)
+            });
+            let main_pair = self.lane_main_pair(plan, lane, track, name, &mut warned_ports);
             let wanted =
                 supported_aux_pairs(&self.renderers[lane], pairs, track, name, &mut warned);
             if wanted != self.source_outputs[lane].aux_pairs()
@@ -2571,22 +2578,22 @@ impl RenderState {
     /// track.
     fn lane_main_pair(
         &self,
-        project: &Project,
+        plan: &oc_engine::render_cache::TrackOutputPlan<'_>,
         lane: usize,
         track: usize,
         track_name: &str,
         warned: &mut HashSet<usize>,
     ) -> usize {
         let ports = self.renderers[lane].output_ports();
-        match oc_engine::render_cache::track_output_pair(project, track, &ports, self.sample_rate) {
+        // Native sources supply their stereo mix directly without a hosted
+        // port list. Only an explicit non-main request can lose a signal here.
+        if ports.is_empty() && !plan.requests_non_main() {
+            return 0;
+        }
+        match plan.pair(&ports) {
             Ok(pair) => pair,
             Err(error) => {
-                let lost_output = oc_engine::render_cache::track_requests_non_main_output(
-                    project,
-                    track,
-                    self.sample_rate,
-                );
-                if lost_output {
+                if plan.requests_non_main() {
                     if warned.insert(track) {
                         log::warn!(
                             "[render_thread] {error}; track '{track_name}' plays its main pair"
@@ -3406,6 +3413,7 @@ impl RenderState {
                 tempo,
                 self.root.as_deref(),
                 oc_engine::block_source::StreamingSourcePreparation {
+                    samples: &mut Default::default(),
                     events: &events,
                     workers: self.worker_options,
                 },
@@ -3559,6 +3567,7 @@ fn build_lanes(
     };
     let (lane_project, lane_targets) = split_source_lanes(project)?;
     let mut lanes = Vec::new();
+    let mut samples = oc_synth::sampler::SamplePool::default();
     for (lane, &target) in lane_project.tracks.iter().zip(&lane_targets) {
         if !tracks.contains(&target) {
             continue;
@@ -3578,6 +3587,7 @@ fn build_lanes(
             .find(|p| Some(&p.name) == lane.preset.as_ref());
         let messages = events.iter().map(|event| &event.event).collect::<Vec<_>>();
         let built = lane_build::build_lane(lane_build::LaneInput {
+            samples: &mut samples,
             project,
             preset_definitions,
             track: &lane,

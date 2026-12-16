@@ -97,7 +97,8 @@ use self::builtin::*;
 use self::event_sink::*;
 use self::helpers::*;
 pub use self::helpers::{
-    aux_pairs_by_track, track_output_pair, track_requests_non_main_output, validate_aux_sends,
+    TrackOutputPlan, aux_pairs_by_track, track_output_pair, track_requests_non_main_output,
+    validate_aux_sends,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use self::plugin_tracks::queue_au_performance_command;

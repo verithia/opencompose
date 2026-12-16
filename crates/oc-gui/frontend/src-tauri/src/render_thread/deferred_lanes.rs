@@ -443,7 +443,8 @@ impl super::RenderState {
             .map_or("", |track| track.name.as_str());
         let mut warned = std::mem::take(&mut self.warned_aux);
         let mut warned_ports = std::mem::take(&mut self.warned_ports);
-        let main_pair = self.lane_main_pair(project, lane, track, name, &mut warned_ports);
+        let plan = oc_engine::render_cache::TrackOutputPlan::new(project, track, self.sample_rate);
+        let main_pair = self.lane_main_pair(&plan, lane, track, name, &mut warned_ports);
         let wanted =
             super::supported_aux_pairs(&self.renderers[lane], pairs, track, name, &mut warned);
         self.warned_aux = warned;

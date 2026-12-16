@@ -233,6 +233,26 @@ impl DecodedSample {
         self.rate
     }
 
+    // Prove identical stereo once per distinct decode, even when a drum
+    // layer loads the file before a sampler zone in the same graph.
+    fn check_stereo(&mut self, stopped: &dyn Fn() -> bool) -> bool {
+        if self.channels == 2 {
+            for block in self.frames.chunks(8192) {
+                if stopped() {
+                    return false;
+                }
+                if !block
+                    .chunks_exact(2)
+                    .all(|pair| pair[0].is_finite() && pair[0] == pair[1])
+                {
+                    return true;
+                }
+            }
+            self.identical_stereo = true;
+        }
+        true
+    }
+
     /// Reverse frame order in place. Used by kit pads with `reverse: true`.
     pub fn reverse_in_place(&mut self) {
         let channels = self.channels.max(1);
@@ -1426,18 +1446,42 @@ pub struct Sampler {
     age: u64,
 }
 
-/// Decoded samples for one immutable offline render. Discard the pool if
+/// Decoded samples for one immutable render or streaming graph build. Discard the pool if
 /// any referenced media changes. Voices and controllers remain per sampler.
 #[derive(Default)]
 pub struct SamplePool {
     decoded: HashMap<PathBuf, Arc<DecodedSample>>,
+    reversed: HashMap<PathBuf, Arc<DecodedSample>>,
 }
 
 impl SamplePool {
+    /// Kit layers share immutable audio only. A reversed pad must never
+    /// mutate PCM referenced by another pad or a sampler region.
+    pub fn kit_layer(&mut self, path: &Path, reverse: bool) -> Result<Arc<DecodedSample>, String> {
+        let map = if reverse {
+            &mut self.reversed
+        } else {
+            &mut self.decoded
+        };
+        if let Some(sample) = map.get(path) {
+            return Ok(Arc::clone(sample));
+        }
+        let mut sample = decode_sample(path)?;
+        if reverse {
+            sample.reverse_in_place();
+        } else {
+            sample.check_stereo(&|| false);
+        }
+        let sample = Arc::new(sample);
+        map.insert(path.to_owned(), Arc::clone(&sample));
+        Ok(sample)
+    }
+
     /// Decoded storage retained across all patches sharing the pool.
     pub fn resident_bytes(&self) -> usize {
         self.decoded
             .values()
+            .chain(self.reversed.values())
             .map(|sample| sample.frames.capacity() * size_of::<f32>() + size_of::<DecodedSample>())
             .sum()
     }
@@ -1514,22 +1558,8 @@ impl Sampler {
                                 return Ok(None);
                             };
                             remaining = left;
-                            // The same PCM may be used by thousands of zones.
-                            // Prove identical stereo once per distinct decode.
-                            if sample.channels == 2 {
-                                sample.identical_stereo = true;
-                                for block in sample.frames.chunks(8192) {
-                                    if stopped() {
-                                        return Ok(None);
-                                    }
-                                    if !block
-                                        .chunks_exact(2)
-                                        .all(|pair| pair[0].is_finite() && pair[0] == pair[1])
-                                    {
-                                        sample.identical_stereo = false;
-                                        break;
-                                    }
-                                }
+                            if !sample.check_stereo(stopped) {
+                                return Ok(None);
                             }
                             let sample = Arc::new(sample);
                             decoded.insert(spec.sample.clone(), Arc::clone(&sample));
@@ -2395,6 +2425,22 @@ mod tests {
         first.note_on(0, 60, 100);
         assert!(first.is_active());
         assert!(!second.is_active());
+    }
+
+    #[test]
+    fn kit_loaded_first_preserves_the_sampler_stereo_proof() {
+        let dir = TempDir::new("kit-before-sampler");
+        let path = dir.join("tone.wav");
+        write_stereo_dc(&path, 8192, 0.2);
+        let mut pool = SamplePool::default();
+        let layer = pool.kit_layer(&path, false).unwrap();
+        let patch = patch_with_regions(vec![region(path, 60, 60)]);
+        let sampler = Sampler::from_patch_in(&patch, &mut pool).unwrap();
+        assert!(Arc::ptr_eq(&layer, &sampler.regions[0].sample));
+        assert_eq!(
+            sampler.channel_symmetry(),
+            oc_audio::ChannelSymmetry::DualMono
+        );
     }
 
     #[test]

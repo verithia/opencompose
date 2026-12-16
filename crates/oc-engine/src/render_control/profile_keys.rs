@@ -340,6 +340,11 @@ impl<'a> ProfileKeys<'a> {
             Some(KeyMatch { rule, selector })
         })
     }
+    /// Most synth and plug-in parameters have no profile meaning. Reject them
+    /// with a single scan, retaining rule order for ambiguous control names.
+    pub(super) fn is_recognized(self) -> bool {
+        self.matches().next().is_some()
+    }
     pub(super) fn contains(self, kind: ProfileKeyKind) -> bool {
         self.target(kind).is_some()
     }

@@ -218,33 +218,69 @@ pub(super) fn require_main_pair_only(
     .map(|_| ())
 }
 
-/// Stereo pair a track reads from its instrument's declared output ports.
-///
-/// Streaming playback plans lanes from this; offline rendering resolves the
-/// same way per shared group.
+/// One track's routing inputs for a playback graph build. Its lanes may
+/// have different port layouts, so only the profile is shared across lanes.
+pub struct TrackOutputPlan<'a> {
+    project: &'a Project,
+    index: usize,
+    sample_rate: u32,
+    vst2: bool,
+    profile: std::cell::OnceCell<Box<InstrumentProfile>>,
+}
+
+impl<'a> TrackOutputPlan<'a> {
+    /// Rebuild the plan after an edit. A plain VST2 selection need not load
+    /// the control profile or its external resources at all.
+    pub fn new(project: &'a Project, index: usize, sample_rate: u32) -> Self {
+        let preset = project.tracks[index].preset.as_deref().unwrap_or("");
+        let vst2 = project
+            .presets
+            .iter()
+            .any(|p| p.name == preset && p.source.as_deref() == Some("vst2"));
+        Self {
+            project,
+            index,
+            sample_rate,
+            vst2,
+            profile: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn profile(&self) -> &InstrumentProfile {
+        self.profile.get_or_init(|| {
+            Box::new(instrument_profile_for_track(
+                self.project,
+                self.index,
+                self.sample_rate,
+            ))
+        })
+    }
+
+    /// Only losing a later pair merits a warning on fallback to the main mix.
+    pub fn requests_non_main(&self) -> bool {
+        self.profile().requests_non_main_output()
+    }
+
+    /// Resolve against the particular lane's ports. As in offline rendering,
+    /// a VST2 parameter name never overrides first-class output selection.
+    pub fn pair(&self, ports: &[AudioPort]) -> Result<usize, String> {
+        let track = &self.project.tracks[self.index];
+        let preset = track.preset.as_deref().unwrap_or("");
+        if self.vst2 {
+            return resolve_vst2_output_pair(ports, preset, track);
+        }
+        resolve_output_pair(ports, self.profile(), "Plugin", preset, &track.name)
+    }
+}
+
+/// Resolve a single track without retaining a plan across calls.
 pub fn track_output_pair(
     project: &Project,
     track_index: usize,
     ports: &[AudioPort],
     sample_rate: u32,
 ) -> Result<usize, String> {
-    let track = &project.tracks[track_index];
-    let preset = track.preset.as_deref().unwrap_or("");
-    if project
-        .presets
-        .iter()
-        .any(|definition| definition.name == preset && definition.source.as_deref() == Some("vst2"))
-    {
-        return resolve_vst2_output_pair(ports, preset, track);
-    }
-    let profile = instrument_profile_for_track(project, track_index, sample_rate);
-    resolve_output_pair(
-        ports,
-        &profile,
-        "Plugin",
-        preset,
-        &project.tracks[track_index].name,
-    )
+    TrackOutputPlan::new(project, track_index, sample_rate).pair(ports)
 }
 
 pub(super) fn resolve_vst2_output_pair(

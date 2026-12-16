@@ -114,3 +114,24 @@ fn first_class_pair_without_port_overrides_legacy_absolute_selection_across_form
         );
     }
 }
+
+#[test]
+fn shared_track_plan_resolves_each_lane_and_does_not_outlive_edits() {
+    let mut project = oc_dsl::parse(
+        "@project\n@track out | instrument: keys/piano, port: 0, pair: 1\n  @phrase body [1:1 - 2:1]\n    C4 q mf\n",
+    ).unwrap();
+    let stereo = [AudioPort::STEREO];
+    let wide = [AudioPort {
+        channels: 4,
+        ..AudioPort::STEREO
+    }];
+    let plan = TrackOutputPlan::new(&project, 0, 48_000);
+    assert!(plan.requests_non_main());
+    assert!(plan.pair(&stereo).is_err());
+    assert_eq!(plan.pair(&wide).unwrap(), 1);
+    assert!(plan.pair(&stereo).is_err());
+    project.tracks[0].output_pair = Some(0);
+    let edited = TrackOutputPlan::new(&project, 0, 48_000);
+    assert!(!edited.requests_non_main());
+    assert_eq!(edited.pair(&stereo).unwrap(), 0);
+}
