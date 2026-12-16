@@ -49,7 +49,7 @@ impl ToolArguments for RenderOfflineArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Optional track subset (a slice with the other tracks muted) and WAV stems. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. To hear the window, use `audition_range`.
+/// Render a time window in seconds or bars as an exact slice of the full render, served by the render cache. Use tracks to select zero-based positions in project order. In a clip project each position selects a visible row, including all its placements and instruments. Other rows are isolated from the mix while detector feeds are retained. WAV stems combine each visible track's source taps. Ambiguous shared sample stems across rows are refused. Returns the master path and each stem path with frame count, sample rate and channels, at the app's current output sample rate (Preferences → Audio) and pre-normalisation (a project loudness target applies to render_offline, not here). The result includes pre_encode peak and clipping evidence for the mix and each stem. To hear the window, use `audition_range`.
 pub struct RenderRangeArgs {
     #[schemars(description = "Output master WAV path")]
     pub path: String,
@@ -61,13 +61,17 @@ pub struct RenderRangeArgs {
     pub start_bar: Option<u32>,
     #[schemars(description = "Exclusive end bar; at most 600 s after start_bar")]
     pub end_bar: Option<u32>,
-    #[schemars(description = "Optional track indices; omit for the full mix")]
+    #[schemars(
+        description = "Optional zero-based track positions in project order. In clip projects these are the visible rows. Omit for the full mix"
+    )]
     pub tracks: Option<Vec<usize>>,
     #[schemars(
         description = "Save 32-bit float WAV without changing project settings. Use a .wav path"
     )]
     pub float_wav: Option<bool>,
-    #[schemars(description = "Write one WAV per selected track (default false)")]
+    #[schemars(
+        description = "Write one WAV per selected visible track, combining its source taps. Ambiguous shared sample stems across rows are refused. Default false"
+    )]
     pub stems: Option<bool>,
     #[serde(rename = "preRoll")]
     #[schemars(
@@ -100,7 +104,7 @@ impl ToolArguments for RenderRangeArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-/// Render a time window exactly like render_range and return a WAV of it inline, so you can listen to the part you are working on. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Windows follow render_range's rules; longer than 30 s returns the first 30 s with truncated=true. The full render is written to the requested path or temporary scratch. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.
+/// Render a time window exactly like render_range and return a WAV of it inline, so you can listen to the part you are working on. The clip is shaped for the model's audio input: mono at 16 kHz by default (the rate and channel count the provider keeps), and `channel` selects which side you hear — mono is the equal-weight downmix, left or right isolates one side, stereo keeps both when the model accepts two channels. `clip_sample_rate` overrides the inline rate (8000..48000). Use tracks to select zero-based positions in project order. In a clip project you hear all placements and instruments on each selected visible row, with other rows isolated from the mix while detector feeds are retained. A window longer than 30 s returns the first 30 s with truncated=true. The full render is written to the requested path or temporary scratch. The pre_encode measurements describe that full-rate window and its saved format, even when the inline clip is truncated. A saved panel session may keep an operator copy subject to its archive format and storage limits.
 pub struct AuditionRangeArgs {
     #[schemars(
         description = "Output master WAV path; omit for a bounded scratch path the app may reclaim"
@@ -114,7 +118,9 @@ pub struct AuditionRangeArgs {
     pub start_bar: Option<u32>,
     #[schemars(description = "Exclusive end bar; at most 600 s after start_bar")]
     pub end_bar: Option<u32>,
-    #[schemars(description = "Optional track indices; omit for the full mix")]
+    #[schemars(
+        description = "Optional zero-based track positions in project order. In clip projects these are the visible rows. Omit for the full mix"
+    )]
     pub tracks: Option<Vec<usize>>,
     #[schemars(
         description = "Save the full-rate output as 32-bit float WAV. The inline listening format stays the same"

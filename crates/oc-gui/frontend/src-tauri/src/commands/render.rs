@@ -20,6 +20,8 @@ use oc_host::clap_instance::ClapInstance;
 use crate::state::{AppState, clip_document::RouteFactsStamp};
 
 mod range_files;
+mod range_rows;
+use range_rows::RangeRows;
 
 use super::audition_scratch::ScratchRender;
 use super::plugin_host::{
@@ -280,6 +282,7 @@ pub struct RenderAudioResult {
 /// effects, so it owns its own instances and never touches the editor's.
 pub(crate) struct OfflinePluginSnapshot {
     project: Option<Project>,
+    rows: Option<RangeRows>,
     stem_groups: Option<StemGroups>,
     sample_rate: u32,
     device_rate: u32,
@@ -312,15 +315,20 @@ pub(crate) fn fork_offline_plugin_instances(
         state,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         None,
-        ExportScope::Mix,
+        OfflinePurpose::Export(ExportScope::Mix),
     )
+}
+
+enum OfflinePurpose<'a> {
+    Export(ExportScope),
+    Window(&'a RangeRequest),
 }
 
 fn fork_offline_plugin_instances_with_cancel(
     state: &AppState,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     sample_rate: Option<u32>,
-    scope: ExportScope,
+    purpose: OfflinePurpose<'_>,
 ) -> Result<OfflinePluginSnapshot, String> {
     let native_job = state.native_jobs.register(cancel)?;
     let warnings = ensure_clap_instances_ready(state);
@@ -358,6 +366,7 @@ fn fork_offline_plugin_instances_with_cancel(
         (
             OfflinePluginSnapshot {
                 project: None,
+                rows: None,
                 stem_groups: None,
                 sample_rate: sample_rate.unwrap_or(inner.audio.sample_rate),
                 device_rate: inner.audio.sample_rate,
@@ -380,11 +389,16 @@ fn fork_offline_plugin_instances_with_cancel(
             snapshot.sample_rate,
             snapshot.file_path.as_deref().and_then(Path::parent),
         )?;
-        snapshot.project = Some(match scope {
-            ExportScope::Mix => project
+        snapshot.project = Some(match purpose {
+            OfflinePurpose::Window(request) => {
+                let (score, rows) = RangeRows::lower(&project, &caps, request)?;
+                snapshot.rows = Some(rows);
+                score
+            }
+            OfflinePurpose::Export(ExportScope::Mix) => project
                 .lower_with_capabilities(ScorePurpose::Playback, &caps)
                 .map_err(|error| error.to_string())?,
-            ExportScope::Stems => {
+            OfflinePurpose::Export(ExportScope::Stems) => {
                 let (score, groups) =
                     StemGroups::lower(&project, &caps).map_err(|error| error.to_string())?;
                 snapshot.stem_groups = Some(groups);
@@ -420,7 +434,7 @@ fn capture_export_snapshot(
         state,
         state.begin_export_cancel(),
         overrides.sample_rate,
-        scope,
+        OfflinePurpose::Export(scope),
     )?;
     let mut inner = state.lock_inner();
     plugins.validate(&inner)?;
@@ -612,7 +626,12 @@ impl StagedRender {
         check_publish_guard(&inner, self.content_epoch, self.generation)?;
         self.pending.publish(&self.output)?;
         if !self.cache.is_dirty() {
-            state.store_range_cache_locked(self.content_epoch, self.spec.sample_rate, self.cache);
+            state.store_range_cache_locked(
+                self.content_epoch,
+                self.spec.sample_rate,
+                None,
+                self.cache,
+            );
         }
         Ok(())
     }
@@ -1466,6 +1485,7 @@ struct StagedWindow<'a> {
     revision: u64,
     epoch: u64,
     cache: RenderCache,
+    row_key: Option<Vec<usize>>,
     _render_guard: std::sync::MutexGuard<'a, ()>,
     native_job: crate::native_jobs::NativeJobGuard,
 }
@@ -1507,8 +1527,12 @@ impl StagedWindow<'_> {
         };
         drop(inner);
         if !self.cache.is_dirty() || self.cache.has_bounded_range() {
-            self.state
-                .store_range_cache(self.epoch, self.rendered.sample_rate, self.cache);
+            self.state.store_range_cache(
+                self.epoch,
+                self.rendered.sample_rate,
+                self.row_key,
+                self.cache,
+            );
         }
         let (source_render, source_render_unavailable) = match retained {
             Ok(path) => (path.map(|path| path.display().to_string()), false),
@@ -1559,12 +1583,12 @@ fn stage_window<'a>(
         ));
     }
 
-    let plugins = match cancellation {
-        Some(cancel) => {
-            fork_offline_plugin_instances_with_cancel(state, cancel, None, ExportScope::Mix)?
-        }
-        None => fork_offline_plugin_instances(state)?,
-    };
+    let plugins = fork_offline_plugin_instances_with_cancel(
+        state,
+        cancellation.unwrap_or_default(),
+        None,
+        OfflinePurpose::Window(&request),
+    )?;
     let cancel = plugins.native_job.cancel_token();
     let (
         project,
@@ -1580,7 +1604,9 @@ fn stage_window<'a>(
         let inner = state.lock_inner();
         plugins.validate(&inner)?;
         let project = plugins.project.unwrap_or_else(|| inner.project.clone());
-        if let Some(tracks) = &request.tracks {
+        if plugins.rows.is_none()
+            && let Some(tracks) = &request.tracks
+        {
             if tracks.is_empty() {
                 return Err("track subset must not be empty".into());
             }
@@ -1628,7 +1654,13 @@ fn stage_window<'a>(
     if end_sample <= start_sample {
         return Err("range is shorter than one sample at this sample rate".into());
     }
-    let tracks = request.tracks.clone();
+    // The authored projection has already selected placements and their
+    // detector feeds. Only a score document uses physical track indices.
+    let tracks = if plugins.rows.is_none() {
+        request.tracks.clone()
+    } else {
+        None
+    };
 
     let render_guard = state.lock_range_render();
     let mut export_spec = EncodeSpec::for_project(&project, sample_rate);
@@ -1661,7 +1693,12 @@ fn stage_window<'a>(
     {
         return Err(format!("no bus named '{bus}' in this project"));
     }
-    let mut cache = state.take_range_cache(epoch, sample_rate);
+    let row_key = plugins
+        .rows
+        .as_ref()
+        .and_then(RangeRows::cache_key)
+        .map(<[_]>::to_vec);
+    let mut cache = state.take_range_cache(epoch, sample_rate, row_key.as_deref());
     if tapped_bus.is_some() {
         cache.capture_export_stems();
     }
@@ -1671,7 +1708,7 @@ fn stage_window<'a>(
     if let Some(pre_roll) = request.pre_roll {
         cache.set_pre_roll_seconds(pre_roll)?;
     }
-    let rendered = cache.render_range(
+    let mut rendered = cache.render_range(
         &project,
         &soundfont_path,
         sample_rate,
@@ -1679,12 +1716,15 @@ fn stage_window<'a>(
         oc_engine::render_cache::RangeRenderRequest {
             start_sample,
             end_sample,
-            tracks: tracks.clone(),
+            tracks,
             stems: request.stems,
         },
     )?;
     if cancel.is_cancelled() {
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
+    }
+    if let Some(rows) = plugins.rows {
+        rows.publish(&mut rendered)?;
     }
     let tapped = match tapped_bus {
         Some(bus) => Some(cache.captured_bus_range(bus, start_sample, rendered.frames)?),
@@ -1776,6 +1816,7 @@ fn stage_window<'a>(
         revision: plugins.revision,
         epoch,
         cache,
+        row_key,
         _render_guard: render_guard,
         native_job: plugins.native_job,
     })

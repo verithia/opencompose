@@ -1,6 +1,7 @@
 //! A preview can omit audio and disconnect sends. Its automation still
 //! belongs to the original authored receivers and arrangement clock.
 use super::*;
+use contributions::ExportScore;
 use preview::Node;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,6 +99,7 @@ pub(super) struct Scope<'a> {
 /// substitute a partial mask or reuse placement IDs from another document.
 pub struct ResolvedPreview<'a> {
     project: &'a Project,
+    capabilities: validation::Capabilities,
     plan: preview::Plan,
 }
 
@@ -119,7 +121,28 @@ impl<'a> ResolvedPreview<'a> {
         tracks: &[TrackId],
         placements: &[PlacementId],
     ) -> std::result::Result<Option<Self>, preview::PreviewError> {
-        Ok(preview::resolve(project, tracks, placements)?.map(|plan| Self { project, plan }))
+        Self::resolve_with(
+            project,
+            tracks,
+            placements,
+            &validation::Capabilities::default(),
+        )
+    }
+
+    /// Capture the same native receiver facts for resolving and lowering.
+    pub fn resolve_with(
+        project: &'a Project,
+        tracks: &[TrackId],
+        placements: &[PlacementId],
+        caps: &validation::Capabilities,
+    ) -> std::result::Result<Option<Self>, preview::PreviewError> {
+        Ok(
+            preview::resolve_with(project, tracks, placements, caps)?.map(|plan| Self {
+                project,
+                capabilities: caps.clone(),
+                plan,
+            }),
+        )
     }
 
     /// Written time bounds of the requested sources. Detector-only
@@ -150,16 +173,41 @@ impl<'a> ResolvedPreview<'a> {
     pub fn lower(
         self,
     ) -> std::result::Result<(preview::Plan, Option<score::Project>), PreviewLowerError> {
-        let audible = self
-            .plan
-            .nodes
-            .iter()
-            .any(|p| p.node == Node::Master && p.role.main);
-        let score = audible.then(|| self.score()).transpose()?;
+        let score = self.lower_score(None)?;
         Ok((self.plan, score))
     }
 
-    fn score(&self) -> std::result::Result<score::Project, PreviewLowerError> {
+    /// Lower the selection and retain provenance indexed by its score.
+    pub fn lower_with_contributions(
+        self,
+    ) -> std::result::Result<(preview::Plan, Option<ExportScore>), PreviewLowerError> {
+        let mut contributions = ContributionMap::default();
+        let score = self.lower_score(Some(&mut contributions))?;
+        Ok((
+            self.plan,
+            score.map(|score| ExportScore {
+                score,
+                contributions,
+            }),
+        ))
+    }
+
+    fn lower_score(
+        &self,
+        contributions: Option<&mut ContributionMap>,
+    ) -> std::result::Result<Option<score::Project>, PreviewLowerError> {
+        self.plan
+            .nodes
+            .iter()
+            .any(|p| p.node == Node::Master && p.role.main)
+            .then(|| self.score(contributions))
+            .transpose()
+    }
+
+    fn score(
+        &self,
+        contributions: Option<&mut ContributionMap>,
+    ) -> std::result::Result<score::Project, PreviewLowerError> {
         let plan = &self.plan;
         let roles: BTreeMap<_, _> = plan.nodes.iter().map(|p| (p.node, p.role)).collect();
         let mut masks = BTreeMap::<Node, PreviewMask>::new();
@@ -260,9 +308,9 @@ impl<'a> ResolvedPreview<'a> {
         }
         Ok(project.project_score(
             ScorePurpose::Playback,
-            &validation::Capabilities::default(),
+            &self.capabilities,
             None,
-            None,
+            contributions,
             Some(&scope),
         )?)
     }

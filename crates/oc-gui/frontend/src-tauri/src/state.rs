@@ -1174,11 +1174,13 @@ impl AppStateInner {
     }
 }
 
+/// The master and at most one row selection travel together across rollback.
+/// They share a revision and rate but have different source and bus graphs.
 pub struct RangeCacheEntry {
-    /// Content epoch of the project state this render was made from.
-    pub epoch: u64,
-    pub sample_rate: u32,
-    pub cache: RenderCache,
+    epoch: u64,
+    sample_rate: u32,
+    master: Option<Box<RenderCache>>,
+    selection: Option<(Vec<usize>, Box<RenderCache>)>,
 }
 
 /// Facts captured under the same lock as the transaction transition.
@@ -1315,29 +1317,77 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remove the cached full render when it matches the requested state.
-    pub fn take_range_cache(&self, epoch: u64, sample_rate: u32) -> RenderCache {
-        match self.lock_range_cache().take() {
-            Some(entry) if entry.epoch == epoch && entry.sample_rate == sample_rate => entry.cache,
-            _ => RenderCache::new(),
+    /// Check out one graph without evicting the other during an A/B comparison.
+    pub fn take_range_cache(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<&[usize]>,
+    ) -> RenderCache {
+        let mut slot = self.lock_range_cache();
+        let Some(entry) = slot.as_mut() else {
+            return RenderCache::new();
+        };
+        if entry.epoch != epoch || entry.sample_rate != sample_rate {
+            *slot = None;
+            return RenderCache::new();
         }
+        let cached = match rows {
+            None => entry.master.take(),
+            Some(rows) => entry
+                .selection
+                .take()
+                .filter(|(key, _)| key == rows)
+                .map(|(_, cache)| cache),
+        };
+        if entry.master.is_none() && entry.selection.is_none() {
+            *slot = None;
+        }
+        cached.map(|cache| *cache).unwrap_or_default()
     }
 
     /// Keep a render for later windows only while the project is unchanged.
-    pub fn store_range_cache(&self, epoch: u64, sample_rate: u32, cache: RenderCache) {
+    pub fn store_range_cache(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<Vec<usize>>,
+        cache: RenderCache,
+    ) {
         if self.lock_inner().content_epoch != epoch {
             return;
         }
-        self.store_range_cache_locked(epoch, sample_rate, cache);
+        self.store_range_cache_locked(epoch, sample_rate, rows, cache);
     }
 
     /// Store under a publish decision the caller already made with `inner` held.
-    pub fn store_range_cache_locked(&self, epoch: u64, sample_rate: u32, cache: RenderCache) {
-        *self.lock_range_cache() = Some(RangeCacheEntry {
+    pub fn store_range_cache_locked(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<Vec<usize>>,
+        cache: RenderCache,
+    ) {
+        if rows.is_some() && !cache.fits_selection_cache() {
+            return;
+        }
+        let mut slot = self.lock_range_cache();
+        if slot
+            .as_ref()
+            .is_some_and(|entry| entry.epoch != epoch || entry.sample_rate != sample_rate)
+        {
+            *slot = None;
+        }
+        let entry = slot.get_or_insert(RangeCacheEntry {
             epoch,
             sample_rate,
-            cache,
+            master: None,
+            selection: None,
         });
+        match rows {
+            None => entry.master = Some(Box::new(cache)),
+            Some(rows) => entry.selection = Some((rows, Box::new(cache))),
+        }
     }
 
     /// Open a batch and keep its pre-transaction render aside for a rollback.
@@ -2134,7 +2184,7 @@ impl AppStateInner {
     }
 }
 
-fn default_project() -> Project {
+pub(crate) fn default_project() -> Project {
     Project {
         name: Some("Untitled".to_string()),
         ocp_version: Some(oc_dsl::DSL_VERSION.to_string()),

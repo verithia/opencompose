@@ -192,6 +192,20 @@ fn audio_bytes(source: &RenderCache) -> Option<usize> {
 }
 
 impl RenderCache {
+    /// The UI can retain one alternate projection alongside a master. Do not
+    /// keep another whole-song allocation beyond the window PCM budget.
+    pub fn fits_selection_cache(&self) -> bool {
+        self.stem_capture.is_none()
+            && audio_bytes(self).is_some_and(|bytes| {
+                if self.bounded_range.is_some() {
+                    // The nested range already owns its own allowance.
+                    bytes == 0
+                } else {
+                    bytes <= AUDIO_BUDGET
+                }
+            })
+    }
+
     /// A bounded result can survive an application cache handoff while the
     /// complete project remains dirty. It cannot answer a full-render request.
     pub fn has_bounded_range(&self) -> bool {
@@ -665,11 +679,13 @@ mod tests {
         let mut source = RenderCache::new();
         source.mix_dirty = false;
         source.master_buffer = Some(Vec::with_capacity(AUDIO_BUDGET / 4 + 1));
+        assert!(!source.fits_selection_cache());
         owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
         assert!(!owner.has_bounded_range());
         let mut source = RenderCache::new();
         source.mix_dirty = false;
         source.master_buffer = Some(vec![0.0; 2]);
+        assert!(source.fits_selection_cache());
         let mut huge = project.clone();
         huge.name = Some("x".repeat(PROJECT_TEXT_BUDGET + 1));
         owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 3000, None, source);

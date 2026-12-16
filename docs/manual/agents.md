@@ -116,11 +116,15 @@ To pick files from another folder yourself, use
   tails that started before the window. Give either `start`/`end` in seconds or
   `start_bar`/`end_bar` (counted from one), never both. The window is at most
   600 s. Bars resolve through the written tempo and meter maps.
-- With `tracks`, it renders a solo window from a reset at the window start. The
-  result is not a slice of the full mix. Use it to audition a group of stems, and
-  do not compare it against the full render. To get stems that line up with the
-  master, pass `stems: true` without `tracks`; the stems then come from the same
-  full-mix render.
+- With `tracks`, use zero-based track positions in project order. In a clip
+  project these are visible rows, with every placement and instrument on each
+  selected row. Other rows are isolated from the mix, while their sidechain
+  detector feeds still work where needed. Use the order of
+  `authored.project.tracks` from `project_get`; `tracks_list` is unavailable
+  for clip projects. `audition_range` uses the same selection.
+- `stems: true` combines the source taps for each visible track. If a sample
+  shared by several rows cannot be attributed to a single row, the stem
+  request is refused. Omit `tracks` to capture stems from the full mix.
 
 `audio_analyze` returns sample peak, RMS, crest, integrated LUFS (null when it is
 undefined), true peak, ten octave bands, spectral peaks, stereo correlation and

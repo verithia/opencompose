@@ -1235,6 +1235,303 @@ fn render_range_keeps_its_shape_and_gains_no_audio() {
 }
 
 #[test]
+fn authored_ranges_select_and_report_visible_track_rows() {
+    use crate::commands::{AUDITION_SAMPLE_RATE, AuditionChannel, RangeRequest};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project "Rows"
+  tempo: 120
+@preset lead | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 440, amplitude: 0.25}
+@preset bass | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 110, amplitude: 0.25}
+@clip melody
+  - lead | preset: lead
+    A4 q
+@track melody_row
+  clip: melody [0q - 1q]
+  clip: melody [2q - 3q]
+@track bass_row
+  @clip bassline [4q - 5q]
+    - bass | preset: bass
+      A2 q
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Rows.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    for audition in [false, true] {
+        for (selection, reported, audible) in [
+            (Some(vec![0]), vec![0], [true, true, false]),
+            (Some(vec![1]), vec![1], [false, false, true]),
+            (None, vec![0, 1], [true, true, true]),
+            (Some(vec![2]), vec![], [false; 3]),
+        ] {
+            let invalid = selection.as_deref() == Some(&[2]);
+            let path = dir
+                .path()
+                .join(format!("range-{audition}-{selection:?}.wav"));
+            let request = RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(3.0),
+                tracks: selection,
+                float_wav: true,
+                ..Default::default()
+            };
+            let output = path.display().to_string();
+            let tracks = if audition {
+                crate::commands::audition_range(
+                    Some(output),
+                    request,
+                    AuditionChannel::Mono,
+                    AUDITION_SAMPLE_RATE,
+                    &state,
+                )
+                .map(|result| result.tracks)
+            } else {
+                crate::commands::render_range(output, request, &state).map(|result| result.tracks)
+            };
+            if invalid {
+                assert!(tracks.is_err(), "visible row 2 does not exist");
+                assert!(!path.exists());
+                continue;
+            }
+            assert_eq!(tracks.unwrap(), reported);
+            assert_audible_seconds(&path, &audible);
+        }
+    }
+    // Switching to one row must not displace the reusable master.
+    for (i, tracks) in [None, Some(vec![0]), None].into_iter().enumerate() {
+        let rendered = crate::commands::render_range(
+            dir.path()
+                .join(format!("compare-{i}.wav"))
+                .display()
+                .to_string(),
+            RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.4),
+                tracks,
+                ..Default::default()
+            },
+            &state,
+        )
+        .unwrap();
+        if i == 2 {
+            assert!(rendered.cache_hit, "repeated master was cold");
+        }
+    }
+    let path = dir.path().join("visible-stems.wav");
+    let result = crate::commands::render_range(
+        path.display().to_string(),
+        RangeRequest {
+            start_s: Some(0.0),
+            end_s: Some(3.0),
+            stems: true,
+            float_wav: true,
+            ..Default::default()
+        },
+        &state,
+    )
+    .unwrap();
+    assert_eq!(result.tracks, [0, 1]);
+    let [melody, bass] = result.stems.as_slice() else {
+        panic!("expected one stem per visible row: {:?}", result.stems);
+    };
+    assert_eq!(
+        (melody.track_index, melody.name.as_str()),
+        (0, "melody_row")
+    );
+    assert_eq!((bass.track_index, bass.name.as_str()), (1, "bass_row"));
+    assert_audible_seconds(std::path::Path::new(&melody.path), &[true, true, false]);
+    assert_audible_seconds(std::path::Path::new(&bass.path), &[false, false, true]);
+}
+
+fn assert_audible_seconds(path: &std::path::Path, audible: &[bool]) {
+    let mut wav = hound::WavReader::open(path).unwrap();
+    let spec = wav.spec();
+    let stride = spec.sample_rate as usize * spec.channels as usize;
+    let pcm = wav.samples::<f32>().map(Result::unwrap).collect::<Vec<_>>();
+    for (second, expected) in audible.iter().copied().enumerate() {
+        let start = second * stride + stride / 8;
+        let end = second * stride + stride / 4;
+        let heard = pcm[start..end].iter().any(|sample| sample.abs() > 0.01);
+        assert_eq!(heard, expected, "{path:?} at second {second}");
+    }
+}
+
+#[test]
+fn authored_range_keeps_shared_sample_uses_in_their_own_rows() {
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project "Shared sample"
+  tempo: 120
+@clip hit | sample: "hit.wav"
+@track first
+  clip: hit [0q - 1q]
+@track second
+  clip: hit [2q - 3q]
+@track muted | mute
+  clip: hit [0q - 1q]
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut sample = hound::WavWriter::create(
+        dir.path().join("hit.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for frame in 0..24_000 {
+        let value = if frame % 240 < 120 {
+            8000_i16
+        } else {
+            -8000_i16
+        };
+        sample.write_sample(value).unwrap();
+    }
+    sample.finalize().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Shared.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let refused = dir.path().join("ambiguous");
+    std::fs::create_dir(&refused).unwrap();
+    let request = |tracks| crate::commands::RangeRequest {
+        start_s: Some(0.0),
+        end_s: Some(2.0),
+        tracks,
+        stems: true,
+        float_wav: true,
+        ..Default::default()
+    };
+    let error = crate::commands::render_range(
+        refused.join("full.wav").display().to_string(),
+        request(None),
+        &state,
+    )
+    .unwrap_err();
+    assert!(error.contains("shared across rows"), "{error}");
+    assert_eq!(std::fs::read_dir(refused).unwrap().count(), 0);
+
+    for (row, name, audible) in [(0, "first", [true, false]), (1, "second", [false, true])] {
+        let path = dir.path().join(format!("row-{row}.wav"));
+        let result = crate::commands::render_range(
+            path.display().to_string(),
+            request(Some(vec![row])),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(result.tracks, vec![row]);
+        assert_audible_seconds(&path, &audible);
+        let [stem] = result.stems.as_slice() else {
+            panic!("expected one stem for row {row}: {:?}", result.stems);
+        };
+        assert_eq!((stem.track_index, stem.name.as_str()), (row, name));
+        assert_audible_seconds(std::path::Path::new(&stem.path), &audible);
+    }
+
+    let path = dir.path().join("muted-row.wav");
+    let result =
+        crate::commands::render_range(path.display().to_string(), request(Some(vec![2])), &state)
+            .unwrap();
+    assert_eq!(result.tracks, [2]);
+    assert!(result.stems.is_empty());
+    assert_audible_seconds(&path, &[false, false]);
+}
+
+#[test]
+fn authored_range_keeps_the_detector_without_rendering_its_dry_signal_or_stem() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let render = |case: &str, lead: &str, amount: &str| {
+        let source = format!(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}}
+@bus sum
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@track selected
+  @clip lead [0 - 1]
+    - x | preset: p, routes: [sum]
+      {lead} q
+@track detector
+  @clip key [0 - 1]
+    - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
+      D3 q"#
+        );
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join(format!("{case}.ocp")),
+                Candidate::parse(source).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let path = dir.path().join(format!("{case}.wav"));
+        let result = crate::commands::render_range(
+            path.display().to_string(),
+            crate::commands::RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.5),
+                tracks: Some(vec![0]),
+                stems: true,
+                float_wav: true,
+                ..Default::default()
+            },
+            &state,
+        )
+        .unwrap();
+        assert_eq!(result.tracks, [0]);
+        assert!(result.stems.iter().all(|stem| stem.track_index == 0));
+        if lead != "rest" {
+            let [stem] = result.stems.as_slice() else {
+                panic!("expected one selected-row stem: {:?}", result.stems);
+            };
+            assert_eq!(stem.name, "selected");
+        }
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .map(|sample| f64::from(sample.unwrap()).powi(2))
+            .sum::<f64>()
+    };
+    assert_eq!(render("detector-only", "rest", "100%"), 0.0);
+    let dry = render("no-detector-feed", "A4", "0%");
+    let ducked = render("with-detector-feed", "A4", "100%");
+    assert!(
+        dry > 0.01 && ducked > 0.0 && ducked < dry * 0.5,
+        "{dry} {ducked}"
+    );
+}
+
+#[test]
 fn render_range_reports_actual_wav_stems_with_a_flac_master() {
     let state = render_state();
     state.lock_inner().project.properties.export = Some(oc_dsl::ast::ExportSettings {

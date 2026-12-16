@@ -258,8 +258,8 @@ measure it, compare two mixes, edit atomically, and export a full song.
 | `path` | string | Output master WAV (required) |
 | `start` / `end` | number | Window in seconds, `[start, end)` |
 | `start_bar` / `end_bar` | integer | Window in notated bars, `[start_bar, end_bar)` |
-| `tracks` | integer[] | Optional track subset; omit for the full mix |
-| `stems` | boolean | Also write one WAV per selected track |
+| `tracks` | integer[] | Zero-based track positions in project order. Omit for the full mix |
+| `stems` | boolean | Write each visible track’s combined source taps as one WAV |
 | `bus` | string | Write one bus's processed return instead of the master mix |
 | `float_wav` | boolean | Write 32-bit float WAV to a `.wav` path |
 | `preRoll` | number | Wall-clock plugin warm-up (0–600 s, default 0) |
@@ -347,13 +347,17 @@ keeps its existing integer format and may be shorter than the saved window.
   released before any audio work. A second mutex serialises range renders so
   they cannot interleave cache updates. A render that overlaps an edit is not
   stored (the content key changed).
-* **True slice.** A `tracks` request slices the same timeline with every other
-  track muted. Notes that started before the window, bus/master effect tails
-  and automation therefore match a full render of that selection, so subset and
-  full windows are directly comparable. The cached full mix stays valid: a
-  subset request does not invalidate it, and the next full window is still a
-  cache hit. The response's `tracks` lists the effective selection.
-* **A subset window stops at its end.** On a clean cache the engine keeps the
+* **Track selection.** In clip projects, `tracks` refers to the visible rows
+  in the order of `project_get`’s `authored.project.tracks` array. Each selected
+  row includes all its placements and instruments. Other rows stay out of the
+  audible mix while needed detector feeds remain active. For score projects,
+  use the zero-based score track positions as before. The response’s `tracks`
+  lists effective track positions. Notes, effects and automation that started
+  before the window are included in the selection’s render history.
+  The master and the latest row selection have separate cache slots. A new
+  selection replaces the previous selection. Its retained PCM must fit the
+  128 MiB window allowance. A rollback restores both slots together.
+* **Score subset windows.** On a clean cache the engine keeps the
   selected tracks' post-track-FX buffers as snapshots and runs only the
   routing, bus and master chains, from frame 0 up to the window end plus the
   master chain's latency. The first window for a track re-runs that track's
@@ -362,14 +366,16 @@ keeps its existing integer format and may be shorter than the saved window.
   renders only the selected tracks, not the whole project. The response's
   `window` field says which path ran: `snapshot`, `recomputed`, `cold` or
   `silent` (a window past the rendered timeline).
-* **Shared outputs are one unit.** Tracks that read different output pairs of
+* **Shared outputs in score projects.** Tracks that read different output pairs of
   one hosted instrument (`plugin_output_pair`, e.g. a multi-output sampler) are
   a group. Selecting any member expands the selection to the whole group,
   because one process call produces every pair; without that, the slice would
   silently miss the group's other outputs.
 * **Stems.** `stems` without `tracks` is captured from the full mix, so stems
-  and master are slices of the same render. With `tracks`, each stem is a slice
-  of the selected-tracks timeline and unselected tracks are silent.
+  and master are slices of the same render. With `tracks`, the stems come from
+  the selected timeline. The result names each visible track and combines its
+  source taps. The request is refused if a shared sample cannot be attributed
+  to one row for a stem.
 
 ### Limits
 

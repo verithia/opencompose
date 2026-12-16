@@ -164,6 +164,13 @@ superseded the pending commit, its remaining work is reported as
 `superseded`. Both outcomes use `retry: "inspect"` and leave the live
 document unchanged.
 
+Both `render_range` and `audition_range` accept zero-based `tracks` positions
+in project order. In clip projects, count the visible rows in
+`project_get`’s `authored.project.tracks` array. A selected row includes all
+its placements and instruments. Other rows stay out of the mix while needed
+sidechain detector feeds remain active. `render_range` combines source taps
+into one stem per visible track and refuses ambiguous shared-sample stems.
+
 Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
 under its audio settings and archive budget. `artifact ID` returns the
