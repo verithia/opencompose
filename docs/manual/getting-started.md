@@ -39,6 +39,10 @@ npm ci
 npm run tauri dev -- --release
 ```
 
+With a project open, choose **File → Switch workspace…** to return to the folder
+and project lists from startup. Closing the chooser leaves your project open.
+**File → Create starter sketch (score)** also works from the editor.
+
 In the workspace chooser, click **Create starter sketch (score)** and choose a new
 file name. The sketch uses built-in instruments. Press **Space** to play.
 The chooser refuses to overwrite an existing file.
