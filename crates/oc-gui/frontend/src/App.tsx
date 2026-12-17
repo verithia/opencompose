@@ -527,7 +527,7 @@ export default function App() {
       <Toolbar />
 
       <div class="daw-body">
-        <ResourcesDock />
+        <Show when={!workspaceStore.startSurface()}><ResourcesDock /></Show>
         {/* ── Main content: split top/bottom ── */}
         <div
           class="daw-main"

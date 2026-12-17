@@ -96,16 +96,23 @@ function ProviderResources(props: { query: string }) {
   </Show>;
 }
 
+export function ResourcesToggle() {
+  return <button type="button" class="toolbar-btn text-btn" aria-expanded={panelStore.resourcesOpen()}
+    aria-controls="resources-panel" aria-keyshortcuts="R" aria-label={t("resources.title")}
+    title={t("resources.title") + " (R)"} classList={{ active: panelStore.resourcesOpen() }}
+    onClick={panelStore.toggleResources}>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
+      stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+      <rect x="1.5" y="2" width="13" height="12" rx="1.5" />
+      <path d="M6 2v12M3.5 5h.5m-.5 3h.5m-.5 3h.5" />
+    </svg>
+    <span class="toolbar-btn-label">{t("resources.title")}</span>
+  </button>;
+}
+
 export function ResourcesDock() {
   return <>
-    <div class="resource-rail">
-      <button type="button" aria-expanded={panelStore.resourcesOpen()} aria-controls="resources-panel"
-        aria-keyshortcuts={store.authored() ? "R" : undefined}
-        classList={{ active: panelStore.resourcesOpen() }} onClick={panelStore.toggleResources}>
-        {t("resources.title")}
-      </button>
-    </div>
-    <Show when={panelStore.resourcesOpen()}><ResourcesPanel /></Show>
+    <Show when={panelStore.resourcesOpen() && store.authored()}><ResourcesPanel /></Show>
     <Show when={newClipRequest()} keyed>{request => <NewClipDialog request={request} />}</Show>
   </>;
 }

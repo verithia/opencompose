@@ -19,6 +19,7 @@ import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { Toolbar } from "../../components/Toolbar";
+import { ResourcesDock } from "../../components/ResourcesPanel";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { Timeline } from "../../components/Timeline";
 import { Brand } from "../../components/Brand";
@@ -35,6 +36,7 @@ function stylesheet(): string {
     .map((match) => path.resolve(STYLE_ROOT, match[1]));
   expect(imports.length).toBeGreaterThan(10);
   imports.push(path.resolve(STYLE_ROOT, "../components/ClipTimeline.css"));
+  imports.push(path.resolve(STYLE_ROOT, "../components/ResourcesPanel.css"));
   return imports
     .map((file) => `/* ${path.basename(file)} */\n${readFileSync(file, "utf8")}`)
     .join("\n");
@@ -46,7 +48,7 @@ function mountFixture(includeTimeline: boolean | "clip", includeAi = false) {
     <Brand />
     <div class="clip-cursor-layer" ref={cursorLayer} />
     <Toolbar />
-    {includeTimeline && <div class="daw-body"><div class="daw-main">
+    {includeTimeline && <div class="daw-body">{includeTimeline === "clip" && <ResourcesDock />}<div class="daw-main">
       <div class="split-top" style={{ height: "100%" }}>{includeTimeline === "clip" ? <ClipTimeline cursorLayer={cursorLayer} /> : <Timeline />}</div>
     </div>{includeAi && <aside class="right-sidebar" style={{ width: "360px" }}><AiPanel /></aside>}</div>}
   </>);
@@ -396,7 +398,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               const hit = (button: HTMLButtonElement) => {
                 const { left, right, top, bottom, width, height } = button.getBoundingClientRect();
                 return right <= divider && top >= brand.getBoundingClientRect().bottom - .5 &&
-                  bottom <= trackHeader.getBoundingClientRect().bottom && width >= 20 && height >= 18 &&
+                  bottom <= document.querySelector(".clip-footer")!.getBoundingClientRect().bottom + .5 && width >= 20 && height >= 18 &&
                   button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
               };
               return {
@@ -413,6 +415,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
                 rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
                   document.querySelector(selector)!.getBoundingClientRect().height),
+                noSpacer: Math.abs(trackHeader.getBoundingClientRect().top - axis.getBoundingClientRect().bottom) <= .5,
                 axisActions: axisButtons.length === 2 && axisButtons.every(hit) &&
                   axisButtons[0].getBoundingClientRect().right < axisButtons[1].getBoundingClientRect().left,
                 rowActions: rowControls.length === 3 && rowControls.every(hit) &&
@@ -426,6 +429,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
+            expect(geometry.noSpacer).toBe(true);
             expect(geometry.axisActions).toBe(true);
             expect(geometry.rowActions).toBe(true);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);

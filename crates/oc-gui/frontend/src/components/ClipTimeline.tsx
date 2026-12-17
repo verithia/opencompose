@@ -83,8 +83,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
   let gutter!: HTMLDivElement;
-  let trackTools!: HTMLDivElement;
-  const headerHeight = () => gutter.offsetHeight + trackTools.offsetHeight;
+  const headerHeight = () => gutter.offsetHeight;
   let ruler!: HTMLDivElement;
   const visibility = createTimelineViewport(() => viewport);
   const clock = createMemo(() => projectClock(store.project.properties));
@@ -153,7 +152,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const cursorOffset = () => playheadX() - scrollLeft();
   // Only the handle straddling the divider needs to escape the isolated
   // document layer. Keep normal scrolling and dragging local to the ruler.
-  const overDivider = () => props.cursorLayer && cursorOffset() >= 0 && cursorOffset() < cursorWing;
+  const overDivider = () => props.cursorLayer && !panelStore.resourcesOpen() && cursorOffset() >= 0 && cursorOffset() < cursorWing;
   const uses = createMemo(() => {
     const counts = new Map<number, number>();
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
@@ -606,16 +605,6 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
             </Show>
           </div>
         </div>
-        <div ref={trackTools} class="clip-track-tools">
-          <div class="clip-gutter"><span>{t("panel.clips")}</span>
-            <button type="button" disabled={blocked()} onClick={e => {
-              e.currentTarget.focus({ preventScroll: true });
-              void addTrack({ kind: "end" }, e.currentTarget);
-            }}>{t("timeline.addTrack")}</button>
-            <button type="button" aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
-              title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>⤳</button>
-          </div>
-        </div>
         <div class="clip-lines">
           <div class="clip-grid-span" style={{ width: px(spanWidth()) }}>
             {beatTicks()}
@@ -787,6 +776,19 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       </div>
     }</Show>
     <div class="clip-footer">
+      <div class="clip-track-tools">
+        <button type="button" disabled={blocked()} onClick={e => {
+          e.currentTarget.focus({ preventScroll: true });
+          void addTrack({ kind: "end" }, e.currentTarget);
+        }}>{t("timeline.addTrack")}</button>
+        <button type="button" aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
+          title={t("command.view.followPlayhead")} onClick={() => setFollow(v => !v)}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"
+            stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 8h9m-4-4 4 4-4 4M14 2v12" />
+          </svg>
+        </button>
+      </div>
       <div class="timeline-zoom-center" onClick={e => focusAfterZoom(e, viewport)}>
         <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>
         <span class="zoom-label">{t("arrangement.scale", { px: Number(scale().toPrecision(2)) })}</span>

@@ -1,3 +1,4 @@
+import { ResourcesToggle } from "./ResourcesPanel";
 /**
  * Main application toolbar — transport, file ops, tempo, panels.
  *
@@ -348,6 +349,7 @@ export function Toolbar() {
             </div>
           </Show>
         </div>
+        <Show when={store.authored() && !workspaceStore.startSurface()}><ResourcesToggle /></Show>
       </div>
 
       <div class="toolbar-separator" />

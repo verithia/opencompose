@@ -25,7 +25,7 @@ Drag the split between the timeline and the bottom panel to resize them. The
 sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
 
-Use **Resources** on the left of a clip project, or press **R** outside a text
+Choose **Resources** in the toolbar to open the left panel, or press **R** outside a text
 field. Search the reusable clips, samples in your sound folders or available
 sample providers. Drag a clip or local sample onto a track to preview its snapped
 position, then drop it to place it. Selecting a result places it at the playhead
@@ -173,7 +173,7 @@ blend where parts play the same pitch together. Drum hits have separate rows.
 Dense previews sample notes from each part. Double-click the block and select
 an instrument in the clip editor to see all its notes.
 
-Choose **Add Track** by the timeline ruler to append a track. Right-click a
+Choose **Add Track** in the lower left of the timeline to append a track. Right-click a
 track name and choose **Insert track before** or **Insert track after** to
 place one next to it. The track header also has **Preview**, **M** for mute
 and **S** for solo. Preview plays the selected track while the arrangement

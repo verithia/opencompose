@@ -1,33 +1,8 @@
-.resource-rail {
-  flex: 0 0 30px;
-  border-inline-end: 1px solid var(--border);
-  background: var(--panel-bg);
-}
-
-.resource-rail button {
-  width: 100%;
-  padding: 12px 0;
-  writing-mode: vertical-rl;
-  border: 0;
-  border-inline-end: 2px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  font-size: var(--font-size-sm);
-  cursor: pointer;
-}
-
-.resource-rail button:hover,
-.resource-rail button.active {
-  color: var(--text-primary);
-  background: var(--bg-surface);
-}
-
-.resource-rail button.active { border-inline-end-color: var(--accent); }
-
 .clip-resources {
   display: flex;
-  flex: 0 0 clamp(210px, 24vw, 280px);
+  flex: 0 0 var(--track-header-width);
+  box-sizing: border-box;
+  margin-top: var(--ruler-height);
   flex-direction: column;
   min-height: 0;
   min-width: 0;

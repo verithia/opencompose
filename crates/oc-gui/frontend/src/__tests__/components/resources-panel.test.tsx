@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ResourcesDock } from "../../components/ResourcesPanel";
+import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
 import { closeNewClip, openNewClip, resourceDrag } from "../../stores/clipResources";
 import { i18n } from "../../stores/i18n";
 import { dispatchKeydown } from "../../stores/keymap";
@@ -56,7 +56,7 @@ afterEach(() => {
 
 it("opens with R outside fields, lists top-level clips and searches in recent order", () => {
   store.selectPlacement(11);
-  render(() => <ResourcesDock />);
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
   window.addEventListener("keydown", dispatchKeydown);
   try {
     fireEvent.keyDown(document.body, { key: "r" });
@@ -82,7 +82,7 @@ it("opens with R outside fields, lists top-level clips and searches in recent or
 it("places the first instrument clip and opens its editor with one command", async () => {
   opened = snapshot(1, [], []);
   await store.initProject();
-  render(() => <ResourcesDock />);
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   fireEvent.click(screen.getByRole("button", { name: "New clip" }));
   const dialog = within(screen.getByRole("dialog", { name: "New clip" }));
@@ -98,7 +98,7 @@ it("places the first instrument clip and opens its editor with one command", asy
 });
 
 it("shows the local and provider categories and imports a positioned sample through its receipt", async () => {
-  render(() => <ResourcesDock />);
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   fireEvent.click(screen.getByRole("button", { name: "Providers" }));
   expect(await screen.findByText("Open Library")).toBeDefined();
@@ -121,7 +121,7 @@ it("shows the local and provider categories and imports a positioned sample thro
 it("starts a bus automation clip at the selected fader's current level", async () => {
   opened = snapshot(1, [row()], undefined, [{ name: "Room", mix: { gain: { Db: -6 } } }]);
   await store.initProject();
-  render(() => <ResourcesDock />);
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
   openNewClip({ trackId: 9, start: "2q" });
   const dialog = within(await screen.findByRole("dialog", { name: "New clip" }));
   fireEvent.click(dialog.getByRole("button", { name: "Automation" }));
