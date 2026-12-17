@@ -3534,7 +3534,10 @@ impl AudioGraph {
                 }
             }
         } else {
-            for plan in &prepared.buses {
+            for (index, plan) in prepared.buses.iter().enumerate() {
+                if prepared.silent_spill_buses.get(index) == Some(&true) {
+                    continue;
+                }
                 let Some(source) = self.bus_chains.get_mut(&plan.name) else {
                     continue;
                 };

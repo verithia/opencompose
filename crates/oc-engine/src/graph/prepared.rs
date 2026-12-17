@@ -207,6 +207,8 @@ pub(super) struct PreparedGraph {
     pub(super) controls: PreparedSignals,
     pub(super) tracks: Vec<PreparedTrack>,
     pub(super) buses: Vec<PreparedBus>,
+    /// Structurally unfed, zero-preserving buses in a complete scratch replay.
+    pub(super) silent_spill_buses: Vec<bool>,
     master_inputs: Vec<(Option<String>, Option<String>)>,
     master_latency: u32,
     latency_invalidated: bool,
@@ -341,6 +343,7 @@ impl PreparedGraph {
                     })
                 })
                 .collect(),
+            silent_spill_buses: Vec::new(),
             master_inputs: inputs(&graph.master_chain),
             master_latency: graph.master_chain.latency_samples(),
             latency_invalidated: graph.latency_signature.is_empty(),
@@ -637,6 +640,46 @@ impl AudioGraph {
         self.refresh_latency_compensation();
         self.prepared = Some(PreparedGraph::new(self, max_samples)?);
         Ok(())
+    }
+
+    /// Exclude unfed buses in a fresh scratch mix of the entire source spool.
+    /// The caller admits only zero-preserving inserts with no key/control
+    /// inputs, and supplies full source spans rather than block activity.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn skip_unfed_spill_buses(&mut self, has_pcm: impl Fn(usize) -> bool) {
+        let Some(prepared) = self.prepared.as_mut() else {
+            return;
+        };
+        let indices: HashMap<_, _> = prepared
+            .buses
+            .iter()
+            .enumerate()
+            .map(|(index, bus)| (bus.name.as_str(), index))
+            .collect();
+        let mut pending = Vec::new();
+        let mut silent = vec![true; prepared.buses.len()];
+        let visit = |name: &str, silent: &mut [bool], pending: &mut Vec<usize>| {
+            if let Some(&index) = indices.get(name)
+                && std::mem::replace(&mut silent[index], false)
+            {
+                pending.push(index);
+            }
+        };
+        for (index, track) in prepared.tracks.iter().enumerate() {
+            if has_pcm(index) {
+                for bus in &track.send_names {
+                    visit(bus, &mut silent, &mut pending);
+                }
+            }
+        }
+        // Follow prepared routes transitively, including a retained bus
+        // that receives only a return from an upstream bus.
+        while let Some(index) = pending.pop() {
+            for route in &prepared.buses[index].routes {
+                visit(&route.target, &mut silent, &mut pending);
+            }
+        }
+        prepared.silent_spill_buses = silent;
     }
 
     /// Process one bounded stereo block into caller-owned output. A preparation

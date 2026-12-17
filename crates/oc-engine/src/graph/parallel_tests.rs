@@ -748,3 +748,76 @@ fn offline_track_jobs_mix_sparse_blocks_and_bus_tails_bit_for_bit() {
     }
     assert!(tail);
 }
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Count(Arc<AtomicUsize>);
+    impl AudioEffect for Count {
+        fn process(&mut self, _: &mut [f32], _: u32) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn set_param(&mut self, _: &str, _: f64) {}
+        fn get_param(&self, _: &str) -> Option<f64> {
+            None
+        }
+        fn reset(&mut self) {}
+        fn name(&self) -> &str {
+            "Count"
+        }
+    }
+
+    let project = oc_dsl::parse(
+        "@project\n@track t | instrument: audio/clip\n  mix: | output: head\n@bus head\n  routes: [tail]\n@bus unused\n  routes: [tail]\n@bus tail\n  routes: [master]\n",
+    )
+    .unwrap();
+    let mut workers = BlockWorkers::offline(4, "spill-reachability-test").unwrap();
+    for parallel in [false, true] {
+        let mut graph = AudioGraph::from_project(&project, RATE);
+        let unused = Arc::new(AtomicUsize::new(0));
+        let tail = Arc::new(AtomicUsize::new(0));
+        for (bus, count) in [("unused", &unused), ("tail", &tail)] {
+            graph
+                .bus_chains
+                .get_mut(bus)
+                .unwrap()
+                .chain
+                .effects
+                .push(Box::new(Count(Arc::clone(count))));
+        }
+        graph.prepare(MAX_FRAMES).unwrap();
+        graph.skip_unfed_spill_buses(|index| index == 0);
+        let mut reference = AudioGraph::from_project(&project, RATE);
+        reference.prepare(MAX_FRAMES).unwrap();
+        for amplitude in [0.0, 0.25, 0.0] {
+            let expected = reference.mix_processed_in_pool(
+                &mut [vec![amplitude; 512]],
+                None,
+                None,
+                &HashMap::new(),
+                1,
+                None,
+            );
+            let output = graph.mix_processed_in_pool(
+                &mut [vec![amplitude; 512]],
+                None,
+                None,
+                &HashMap::new(),
+                1,
+                parallel.then_some(&mut workers),
+            );
+            assert!(
+                output
+                    .iter()
+                    .map(|s| s.to_bits())
+                    .eq(expected.iter().map(|s| s.to_bits()))
+            );
+            assert_eq!(output.iter().any(|&sample| sample != 0.0), amplitude != 0.0);
+        }
+        assert_eq!(unused.load(Ordering::Relaxed), 0);
+        assert!(tail.load(Ordering::Relaxed) >= 3);
+    }
+}

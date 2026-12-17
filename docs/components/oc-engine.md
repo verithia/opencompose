@@ -112,6 +112,12 @@ taps from the same block pass.
 The publisher reads one stem at a time and stages the complete set before
 replacing any export files.
 
+For a fresh full mix without stem capture, the prepared graph follows sends
+from every track with PCM anywhere in the complete spool. It skips only
+unreachable buses whose inserts preserve silence. A quiet block never removes
+a reachable return, so delays and releases can ring out through downstream
+buses. Master processing and delay compensation stay in place.
+
 Temporary PCM shares a 16 GiB process budget and is removed when the render
 ends, including on error or cancellation. Renders that require a whole-span
 pass return an error if its PCM exceeds the budget.

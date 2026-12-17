@@ -24,8 +24,8 @@ pub(super) struct Plan<'a> {
 }
 
 /// Static, zero-preserving mixer inserts with partition-invariant processing.
-/// A fresh origin mix can skip silent bus inputs. Block replay still processes
-/// every block to drain tails. Track gain runs before the width measurement.
+/// A fresh origin mix can skip permanently unfed buses. Reached buses
+/// process every block to drain tails. Track gain precedes width measurement.
 pub(super) fn eligible(project: &Project) -> bool {
     let fixed_tempo = project.properties.tempo_map.is_empty();
     let spill_effect = |effect: &Effect| {
@@ -359,6 +359,9 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
+        if capture.is_none() {
+            graph.skip_unfed_spill_buses(|index| !tracks[index].timeline.is_empty());
+        }
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
@@ -443,7 +446,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn fixture(root: &Path) -> Project {
+    fn write_stereo_fixture(root: &Path) {
         let mut wav = hound::WavWriter::create(
             root.join("stereo.wav"),
             hound::WavSpec {
@@ -460,6 +463,10 @@ mod tests {
             wav.write_sample(2000_i16).unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    fn fixture(root: &Path) -> Project {
+        write_stereo_fixture(root);
         let mut score = oc_dsl::authored::parse(
             r#"@project
   tempo: 120
@@ -711,6 +718,76 @@ mod tests {
         assert_eq!(capture_frames(8192..16384, 9000), Some(8192..9000));
         assert_eq!(capture_frames(9000..9110, 9000), None);
         assert_eq!(capture_frames(16384..16500, 9000), None);
+    }
+
+    #[test]
+    fn offline_spill_keeps_a_downstream_echo_after_a_silent_block() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stereo_fixture(dir.path());
+        let score = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@bus source
+  routes: [echo]
+@bus unused
+  routes: [echo, master]
+  effects:
+    - eq: mid_freq=650Hz, mid_gain=3dB, q=1.2
+@bus echo
+  routes: [master]
+  effects:
+    - delay: time_l=1950ms, time_r=1950ms, feedback=0%, mix=100%
+@clip stereo | sample: "stereo.wav", routes: [source]
+@track recorded
+  clip: stereo [3q - 4q]
+"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        assert!(eligible(&score));
+        let frames = BLOCK_FRAMES * 4;
+        let block_samples = BLOCK_FRAMES * 2;
+        let soundfont = Path::new("unused.sf2");
+        let mut resident = cache(dir.path(), &score);
+        resident
+            .set_minimum_duration(frames as f64 / 8000.0)
+            .unwrap();
+        let expected = resident
+            .render_full(&score, soundfont, 8000, &mut HashMap::new())
+            .unwrap();
+        // The clip starts at 1.5 s. Its first echo lands in the fourth
+        // block, after a whole block with neither input nor echo.
+        assert!(
+            expected[2 * block_samples..3 * block_samples]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+        assert!(
+            expected[3 * block_samples..4 * block_samples]
+                .iter()
+                .any(|sample| sample.abs() > 0.01)
+        );
+
+        let costs = vec![frames; score.tracks.len()];
+        for workers in [
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::new(4).unwrap(),
+        ] {
+            let actual = cache(dir.path(), &score)
+                .render_spilled_mix(
+                    &score,
+                    &score,
+                    soundfont,
+                    Plan {
+                        frames: frames as u64,
+                        track_frames: &costs,
+                        workers: RenderWorkerOptions::new(workers),
+                    },
+                )
+                .unwrap();
+            assert!(bits(&actual).eq(bits(&expected)), "{workers} workers");
+        }
     }
 
     #[test]
