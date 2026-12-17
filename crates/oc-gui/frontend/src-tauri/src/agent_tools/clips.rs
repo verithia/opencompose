@@ -190,15 +190,9 @@ impl ClipOperation {
                 ));
             }
         };
-        let fail = |error: authored::ops::EditError| match error {
-            authored::ops::EditError::Validation(f) => Issue::from(*f),
-            authored::ops::EditError::Source(d) => Issue::from(*d),
-            other => Issue::refusal("clip.operation", other.to_string()),
-        };
-        let editor = Editor::new(project, 1).map_err(fail)?;
+        let editor = Editor::new(project, 1).map_err(Issue::from)?;
         let mut gesture = editor.begin();
-        gesture.push(op).map_err(fail)?;
-        let next = editor.preview_with_source(&gesture).map_err(fail)?;
+        gesture.push(op).map_err(Issue::from)?;
         let index = |doc: &authored::Project| {
             doc.tracks
                 .iter()
@@ -207,19 +201,10 @@ impl ClipOperation {
                 .ok_or_else(splice::missing)
         };
         let before = index(editor.project())?;
-        let after = if matches!(self.action, Action::Move) {
-            index(next.project())?
-        } else {
-            before
-        };
-        Candidate::from_preview(next, |canonical| match self.action {
-            Action::Move => splice::move_placement(source, canonical, before, after),
-            Action::Trim => splice::trim_placement(source, canonical, before),
-            Action::MakeUnique => isolate(
-                &authored::parse_document(source)?,
-                &authored::parse_document(canonical)?,
-                before,
-            ),
+        Candidate::from_preview(&editor, &gesture, |next, canonical| match self.action {
+            Action::Move => splice::move_placement(source, canonical, before, index(next)?),
+            Action::Trim => splice::trim_placement(source, editor.project(), canonical, before),
+            Action::MakeUnique => isolate(&authored::parse_document(source)?, canonical, before),
             Action::Mute | Action::Unmute => Err(splice::missing()),
         })
     }

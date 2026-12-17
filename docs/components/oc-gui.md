@@ -116,6 +116,13 @@ units and retain unchanged text, including comments. Project audio follows its
 own document order when a track moves. Eligible large replies use bounded gzip
 with the publication metadata outside the compressed body.
 
+Placement moves and trims locate the original header by its track and placement
+order. They reuse the checked preview for the replacement ranges and validate
+the final text against the typed edit. When the writer has already produced
+canonical text, the document retains its digest locally. Different digests
+rule out a formatting-only change. Matching or missing digests require an
+exact comparison before reusing identities.
+
 The store expands a reply against the exact base and retains the identities of
 unchanged rows and placements. The timeline reuses those rows and updates the
 affected projections. For a stale or unusable reply, recovery reads the current

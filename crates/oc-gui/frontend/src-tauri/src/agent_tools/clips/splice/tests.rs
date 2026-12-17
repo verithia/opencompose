@@ -237,3 +237,35 @@ fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
             .is_err()
     );
 }
+
+#[test]
+fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
+    use oc_dsl::authored::PlacementId;
+
+    let source = "@track A\n  @pattern first [0 - 1] | length: q\n  @phrase second [1 - 3] | length: h // take\n@track B\n";
+    let mut doc = Candidate::parse(source.to_owned()).unwrap();
+    let id = PlacementId(doc.document.project.checked_last_id().unwrap() + 10);
+    doc.document.project.tracks[0].placements[1].id = id;
+    let mut request = operation(&doc, Action::Move, 0);
+    request.placement_id = id.0;
+    request.track_id = Some(doc.document.project.tracks[1].id.0);
+    request.start = Some("4q".into());
+    let moved = request.stage(doc.document.project, source).unwrap();
+    assert!(
+        moved
+            .source
+            .contains("@pattern first [0 - 1] | length: q\n@track B\n  @phrase second")
+    );
+    assert_eq!(moved.document.project.tracks[1].placements[0].id, id);
+    let mut trim = operation(&moved, Action::Trim, 1);
+    trim.edge = Some(Edge::End);
+    trim.position = Some("5q".into());
+    let next = trim.stage(moved.document.project, &moved.source).unwrap();
+    let item = &next.document.project.tracks[1].placements[0];
+    assert_eq!(item.id, id);
+    assert_eq!(
+        item.pass.end,
+        Position::from_quarters(Rational::from_i128(5))
+    );
+    assert!(next.source.ends_with("| length: h // take\n"));
+}

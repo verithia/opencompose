@@ -6,6 +6,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
 
 - **Documents.** `authored::parse_document` reads the source with diagnostics. Use `authored::parse` for the project alone and `authored::serialize` for canonical text.
 - **Editing.** Keep the authored project for placements, instrument definitions, source settings, names and undo history. Reconcile source edits against session identities before publication. Unchanged selectors must keep their receivers when inserts or outputs move.
+  `Editor::with_preview_document` gives a source editor the staged project and
+  the checked syntax of its canonical text. Take identities from the staged
+  project. A syntax range applies only to the text that produced it.
 - **Playback.** `authored::Project::schedule` computes occurrence windows and identifies each instrument performance by placement and instrument IDs. Output resolution uses a shared port catalog for named and numbered selectors, selected outputs, insert chains, and detector receivers. Native inventory can bind names while the authored document remains independent of local plugin availability. `lower` produces the score or an explicit error if a feature cannot be represented. Never serialize that projection to save the authored document.
 - **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the engine representation. Score fixtures exercise that representation independently of the project reader.
 - **Timing and automation** (`timing`, `automation`, `formula`, `performance`):

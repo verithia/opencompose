@@ -247,6 +247,14 @@ impl Editor {
             .ok_or(EditError::Limit)
     }
     fn stage(&self, g: &Gesture) -> Result<(Candidate, String)> {
+        let candidate = self.stage_typed(g)?;
+        // Enforce size and spelling constraints before publication.
+        let source = serialize_checked(&candidate.snapshot.project)
+            .map_err(|e| EditError::Source(Box::new(e)))?;
+        Ok((candidate, source))
+    }
+
+    fn stage_typed(&self, g: &Gesture) -> Result<Candidate> {
         self.stage_with_limit(
             g,
             crate::source_map::SourceLimits::default()
@@ -254,7 +262,7 @@ impl Editor {
                 .max_decoded_bytes,
         )
     }
-    fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<(Candidate, String)> {
+    fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -289,10 +297,22 @@ impl Editor {
         {
             return Err(EditError::Validation(Box::new(issue)));
         }
-        // The strict reader enforces text-only size and spelling constraints
-        // before a newly generated name or position enters history.
-        let source = serialize_checked(p).map_err(|e| EditError::Source(Box::new(e)))?;
-        Ok((candidate, source))
+        Ok(candidate)
+    }
+
+    /// Give a source-preserving editor the exact checked syntax tree. Use
+    /// session IDs from the first argument and byte ranges from the second.
+    pub fn with_preview_document<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, Document<'_>) -> T,
+    ) -> Result<(Project, T)> {
+        let project = self.stage_typed(gesture)?.snapshot.project;
+        let result = with_serialized_document(&project, Default::default(), |document| {
+            read(&project, document)
+        })
+        .map_err(|e| EditError::Source(Box::new(e)))?;
+        Ok((project, result))
     }
     pub fn preview(&self, g: &Gesture) -> Result<Project> {
         Ok(self.preview_with_source(g)?.project)

@@ -34,6 +34,7 @@ impl Patch {
             })
             .collect();
         let mut result = ClipDocument {
+            canonical_digest: None,
             project: authored::Project {
                 revision: project.revision,
                 version: project.version.clone(),

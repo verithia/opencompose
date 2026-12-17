@@ -363,6 +363,7 @@ impl From<ProjectSnapshot> for EditReply {
         let patch = snapshot.edit_patch.take();
         if let Some(p) = &patch {
             if let (Some(columns), Some(document)) = (&p.authored, &mut snapshot.authored) {
+                document.canonical_digest = None;
                 if p.reuse_dormant {
                     document.dormant_hosted_automation.clear();
                 }

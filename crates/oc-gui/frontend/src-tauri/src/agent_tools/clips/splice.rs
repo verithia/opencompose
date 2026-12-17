@@ -55,8 +55,8 @@ fn track_block<'a>(tree: &'a SourceTree<'a>, index: usize) -> Option<&'a Line<'a
     track_blocks(tree).nth(index)
 }
 
-fn placed<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Placement), Issue> {
-    for (row, track) in doc.project.tracks.iter().enumerate() {
+fn placed(project: &Project, mut index: usize) -> Result<(usize, &Placement), Issue> {
+    for (row, track) in project.tracks.iter().enumerate() {
         if let Some(placement) = track.placements.get(index) {
             return Ok((row, placement));
         }
@@ -66,18 +66,32 @@ fn placed<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Pla
 }
 
 fn selected<'a>(doc: &'a Document<'_>, index: usize) -> Result<(usize, &'a Line<'a>), Issue> {
-    let (row, placement) = placed(doc, index)?;
+    let (row, placement) = placed(&doc.project, index)?;
     Ok((row, line(doc, placement.id.0)?))
+}
+
+// The authored reader collects placements only from direct track children.
+// Header-only edits can locate them without parsing every event in the file.
+fn placement_line<'a>(
+    tree: &'a SourceTree<'a>,
+    index: usize,
+) -> Result<(usize, &'a Line<'a>), Issue> {
+    track_blocks(tree)
+        .enumerate()
+        .flat_map(|(i, track)| {
+            track
+                .children
+                .iter()
+                .filter(|row| row.is_track_placement())
+                .map(move |row| (i, row))
+        })
+        .nth(index)
+        .ok_or_else(missing)
 }
 
 pub(crate) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
     let tree = scan_source(source)?;
-    // The authored reader only collects placements from direct track children.
-    let row = track_blocks(&tree)
-        .flat_map(|row| &row.children)
-        .filter(|row| row.is_track_placement())
-        .nth(index)
-        .ok_or_else(missing)?;
+    let (_, row) = placement_line(&tree, index)?;
     let (span, text) = row.placement_mute_edit(muted).ok_or_else(missing)?;
     apply(source, vec![(span, text.into())])
 }
@@ -264,14 +278,14 @@ fn splice_track(
 
 pub(super) fn move_placement(
     source: &str,
-    canonical: &str,
+    new: &Document<'_>,
     before: usize,
     after: usize,
 ) -> Result<String, Issue> {
-    let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
-    let (from, original) = selected(&old, before)?;
-    let (to, updated) = selected(&new, after)?;
+    let old = scan_source(source)?;
+    let canonical = new.source.text;
+    let (from, original) = placement_line(&old, before)?;
+    let (to, updated) = selected(new, after)?;
     let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
     let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
     let replacement = &canonical[next_pass];
@@ -284,18 +298,23 @@ pub(super) fn move_placement(
         pass.start - bytes.start..pass.end - bytes.start,
         replacement,
     );
-    let destination = line(&old, old.project.tracks.get(to).ok_or_else(missing)?.id.0)?;
+    let destination = track_block(&old, to).ok_or_else(missing)?;
     let append = insert(source, destination, &block, margin(source, original).len())?;
     apply(source, vec![(bytes, String::new()), append])
 }
 
-pub(super) fn trim_placement(source: &str, canonical: &str, index: usize) -> Result<String, Issue> {
-    let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
-    let (_, before) = placed(&old, index)?;
-    let (_, after) = placed(&new, index)?;
-    let original = line(&old, before.id.0)?;
-    let updated = line(&new, after.id.0)?;
+pub(super) fn trim_placement(
+    source: &str,
+    project: &Project,
+    new: &Document<'_>,
+    index: usize,
+) -> Result<String, Issue> {
+    let old = scan_source(source)?;
+    let canonical = new.source.text;
+    let (_, before) = placed(project, index)?;
+    let (_, after) = placed(&new.project, index)?;
+    let (_, original) = placement_line(&old, index)?;
+    let updated = line(new, after.id.0)?;
     let mut patches = Vec::new();
     if before.pass != after.pass {
         let (_, pass) = original.placement_tokens().ok_or_else(missing)?;

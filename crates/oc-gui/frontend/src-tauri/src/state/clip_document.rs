@@ -13,6 +13,7 @@ use oc_dsl::{
     source_map::{ByteSpan, SourceLimits},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
@@ -32,6 +33,10 @@ pub(crate) const SCORE_ONLY: &str =
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClipDocument {
     pub project: authored::Project,
+    /// Available when the typed editor already wrote the complete canonical text.
+    /// A wire projection or a plain source read has no such receipt.
+    #[serde(skip)]
+    pub(crate) canonical_digest: Option<[u8; 32]>,
     #[serde(skip)]
     pub(crate) inspection_targets: crate::agent_tools::clips::TargetIndex,
     /// None means the engine can attempt preparation. Resource loading and
@@ -192,6 +197,17 @@ impl SavedClip {
 }
 
 impl ClipDocument {
+    // A mismatch rules out a formatting-only edit without writing both
+    // documents under the workspace lock. A match never establishes equality.
+    fn same_content(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest)
+            && a != b
+        {
+            return false;
+        }
+        authored::serialize(&self.project) == authored::serialize(&other.project)
+    }
+
     /// Resolve the UI's media reference against the authored score, even when
     /// a different feature has prevented this document from being lowered.
     pub(crate) fn references_sample(&self, file: &str) -> bool {
@@ -258,6 +274,16 @@ impl From<authored::Diagnostic> for Issue {
         }
     }
 }
+impl From<authored::ops::EditError> for Issue {
+    fn from(error: authored::ops::EditError) -> Self {
+        match error {
+            authored::ops::EditError::Validation(f) => Self::from(*f),
+            authored::ops::EditError::Source(d) => Self::from(*d),
+            other => Self::refusal("clip.operation", other.to_string()),
+        }
+    }
+}
+
 impl From<Finding> for Issue {
     fn from(value: Finding) -> Self {
         Self {
@@ -277,6 +303,20 @@ pub(crate) struct Candidate {
     pub score: ast::Project,
     pub source: String,
     pub warnings: Vec<Issue>,
+}
+
+struct VerifiedSource {
+    source: String,
+    warnings: Vec<Issue>,
+    canonical_digest: [u8; 32],
+}
+
+impl VerifiedSource {
+    fn prepare(self, project: authored::Project) -> Candidate {
+        let mut candidate = Candidate::prepare(project, self.source, self.warnings);
+        candidate.document.canonical_digest = Some(self.canonical_digest);
+        candidate
+    }
 }
 
 impl Candidate {
@@ -351,21 +391,11 @@ impl Candidate {
         project: authored::Project,
         edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
-        let (source, warnings) =
+        let verified =
             authored::with_serialized_document(&project, Default::default(), |document| {
-                let source = edit(&document)?;
-                let canonical = document.source.text;
-                let (parsed, warnings) = if source == canonical {
-                    Self::validate(document)?
-                } else {
-                    // Only the canonical text is needed for comparison.
-                    drop(document);
-                    Self::read(&source)?
-                };
-                Self::check_roundtrip(&parsed, canonical)?;
-                Ok::<_, Issue>((source, warnings))
+                Self::verify_edit(document, edit)
             })??;
-        Ok(Self::prepare(project, source, warnings))
+        Ok(verified.prepare(project))
     }
 
     /// A source splice has already used the bounded writer for its owner.
@@ -373,29 +403,57 @@ impl Candidate {
     /// before preserving identities from the edited tree.
     pub(crate) fn from_splice(project: authored::Project, source: String) -> Result<Self, Issue> {
         let (parsed, warnings) = Self::read(&source)?;
-        Self::check_roundtrip(&parsed, &authored::serialize(&project))?;
-        Ok(Self::prepare(project, source, warnings))
+        let verified =
+            Self::check_roundtrip(source, warnings, &parsed, &authored::serialize(&project))?;
+        Ok(verified.prepare(project))
     }
 
     pub(crate) fn from_preview(
-        preview: authored::ops::CheckedPreview,
-        edit: impl FnOnce(&str) -> Result<String, Issue>,
+        editor: &authored::ops::Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
-        let (project, canonical) = preview.into_parts();
-        let source = edit(&canonical)?;
-        let (parsed, warnings) = Self::read(&source)?;
-        Self::check_roundtrip(&parsed, &canonical)?;
-        Ok(Self::prepare(project, source, warnings))
+        let (project, result) = editor
+            .with_preview_document(gesture, |project, document| {
+                Self::verify_edit(document, |doc| edit(project, doc))
+            })
+            .map_err(Issue::from)?;
+        Ok(result?.prepare(project))
     }
 
-    fn check_roundtrip(parsed: &authored::Project, canonical: &str) -> Result<(), Issue> {
+    fn verify_edit(
+        document: authored::Document<'_>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<VerifiedSource, Issue> {
+        let source = edit(&document)?;
+        let canonical = document.source.text;
+        let (parsed, warnings) = if source == canonical {
+            Self::validate(document)?
+        } else {
+            // Only the canonical text is needed for comparison.
+            drop(document);
+            Self::read(&source)?
+        };
+        Self::check_roundtrip(source, warnings, &parsed, canonical)
+    }
+
+    fn check_roundtrip(
+        source: String,
+        warnings: Vec<Issue>,
+        parsed: &authored::Project,
+        canonical: &str,
+    ) -> Result<VerifiedSource, Issue> {
         if authored::serialize(parsed) != canonical {
             return Err(Issue::refusal(
                 "authored.roundtrip",
                 "Cannot reopen this edit without changing the document",
             ));
         }
-        Ok(())
+        Ok(VerifiedSource {
+            source,
+            warnings,
+            canonical_digest: Sha256::digest(canonical).into(),
+        })
     }
 
     fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
@@ -439,6 +497,7 @@ impl Candidate {
         };
         Self {
             document: ClipDocument {
+                canonical_digest: None,
                 inspection_targets: crate::agent_tools::clips::TargetIndex::new(&project),
                 project,
                 playback_gap,
@@ -609,9 +668,7 @@ impl AppStateInner {
         {
             next.document = batch.authored.as_ref().ok_or("Workspace changed")?.clone();
             next.score = batch.project.clone();
-        } else if authored::serialize(&current.project)
-            == authored::serialize(&next.document.project)
-        {
+        } else if current.same_content(&next.document) {
             // Comments and formatting never replace the established identities.
             next.document = current.clone();
             next.score = self.project.clone();

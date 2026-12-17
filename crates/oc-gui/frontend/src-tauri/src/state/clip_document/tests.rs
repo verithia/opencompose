@@ -37,12 +37,14 @@ fn checked_editor_preview_still_validates_and_compares_its_final_source() {
     let project = authored::parse(SONG).unwrap();
     let editor = Editor::new(project.clone(), 1).unwrap();
     let gesture = editor.begin();
-    let preview = || editor.preview_with_source(&gesture).unwrap();
-    let invalid = Candidate::from_preview(preview(), |_| Ok("@track".into()));
+    let invalid = Candidate::from_preview(&editor, &gesture, |_, _| Ok("@track".into()));
     assert!(invalid.is_err());
-    let changed = Candidate::from_preview(preview(), |text| Ok(text.replace("C4", "D4")));
+    let changed = Candidate::from_preview(&editor, &gesture, |_, doc| {
+        Ok(doc.source.text.replace("C4", "D4"))
+    });
     assert_eq!(changed.unwrap_err().code, "authored.roundtrip");
-    let preserved = Candidate::from_preview(preview(), |text| {
+    let preserved = Candidate::from_preview(&editor, &gesture, |_, doc| {
+        let text = doc.source.text;
         Ok(format!("// Preserved comment\n{text}"))
     })
     .unwrap();
@@ -1752,4 +1754,32 @@ fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_o
     ] {
         assert!(!clip_command(name), "score operation admitted: {name}");
     }
+}
+
+#[test]
+fn canonical_receipts_only_reject_differences_and_never_authorize_identity_reuse() {
+    let typed = Candidate::from_project(authored::parse(SONG).unwrap())
+        .unwrap()
+        .document;
+    assert!(typed.canonical_digest.is_some());
+    let parsed = Candidate::parse(SONG.to_owned()).unwrap().document;
+    assert!(parsed.canonical_digest.is_none());
+    assert!(typed.same_content(&parsed));
+
+    let mut project = parsed.project.clone();
+    project.tracks[0].placements[0].muted = true;
+    let muted = SONG.replace("name: first", "name: first, mute");
+    let mut changed = Candidate::from_splice(project, muted).unwrap().document;
+    assert_ne!(typed.canonical_digest, changed.canonical_digest);
+    assert!(!typed.same_content(&changed));
+    assert!(!parsed.same_content(&changed));
+    changed.canonical_digest = typed.canonical_digest;
+    assert!(!typed.same_content(&changed));
+    assert!(
+        !serde_json::to_value(&typed)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("canonical_digest")
+    );
 }
