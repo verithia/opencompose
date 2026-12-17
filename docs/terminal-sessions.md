@@ -226,6 +226,11 @@ call `project_get` explicitly. If the full inspection exceeds the result
 limit, use `project_search` to find a target and `project_extract` to read
 its declaration.
 
+When the edit result includes `next_warning_offset`, request more diagnostics
+with `project_validate` on that replacement. Pass the offset as
+`warning_offset`. This read never repeats the edit. See
+[warning pages](agent-surface.md) for the bounds.
+
 For placement edits pass the current `expected_content_epoch` and IDs from `project_get`.
 For one undo boundary use `batch --id ID` with up to 16 edit objects in a
 JSON array, each shaped like `{"tool":"project_set_name","args":{"name":"Sketch","expected_revision":1}}`.

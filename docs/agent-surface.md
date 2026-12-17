@@ -106,6 +106,17 @@ open document.
    Save the returned paths and `clip_evidence`. Check levels with
    `audio_analyze` and use `audition_range` for a listening excerpt.
 
+Edit acknowledgements and validation return at most eight warnings within
+a 3 KiB array. For more, pass `next_warning_offset` as `warning_offset`
+to `project_validate` with the same path and replacement. Compare revisions
+between pages and restart after any change. The total is `warning_count`
+when paged. A single oversized clip warning keeps its code and source span
+with `oversized: true`. Use the span to inspect the source. Errors still
+refuse the edit. Score warnings count only issues introduced by a
+proposal. Page them during validation, before committing a score edit.
+A committed score receipt omits the continuation because the comparison
+baseline has changed.
+
 For hosted instrument automation, keep the native parameter ID and
 `receiver:` class selector when editing a captured clip. Changing the label
 keeps the same target. If the receiver changes, `project_validate` reports

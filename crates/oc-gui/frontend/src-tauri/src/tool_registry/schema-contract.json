@@ -1305,6 +1305,11 @@
         "path": {
           "description": "Clip workspace: project or clip:<id>, track:<id>, placement:<id>, instrument:<id>, preset:<id>, bus:<id>, effect:<id> from project_get. Score workspace: project, track:<name>, track:<n>, track:<name>.phrase:<name>, bus:<name>, preset:<name>, pattern:<name>, project.properties.\nNot replaceable in the score workspace: the whole project, pattern:<name>, sections; a replacement may target a track (or its .phrase/.mix/.effects), project.properties, bus:<name>, preset:<name> or master.",
           "type": "string"
+        },
+        "warning_offset": {
+          "description": "Read another warning page for this exact replacement using next_warning_offset.",
+          "minimum": 0.0,
+          "type": "integer"
         }
       },
       "required": [

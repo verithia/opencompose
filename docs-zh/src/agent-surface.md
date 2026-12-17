@@ -61,6 +61,8 @@ AI 助手排除以下工具：
 
 使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
 
+编辑回执和校验结果每页最多提供 8 条警告，警告数组上限为 3 KiB。若还有下一页，请将 `next_warning_offset` 作为 `warning_offset`，用相同的路径和替换内容再次调用 `project_validate`。分页时 `warning_count` 表示总数。若修订号变化，请从头读取。单条片段警告过大时会标记 `oversized: true`，并保留诊断代码和源码位置，供定位原文。校验错误仍会阻止编辑。乐谱模式只报告本次修改新增的警告，请在提交前通过校验逐页查看。提交后比较基准已变化，回执不再提供后续页码。
+
 编辑已获取的托管乐器自动化片段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的片段编号。仍可编辑源码，未生效的片段会暂停参数写入。
 
 ## 工具集 {#toolsets}

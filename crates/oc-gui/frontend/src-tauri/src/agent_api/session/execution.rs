@@ -427,7 +427,14 @@ impl Client<'_> {
             if edit {
                 // Mutation snapshots belong to the GUI event. The caller
                 // receives the final revision, never a provisional snapshot.
-                result = json!({"tool":call.id.name(),"warnings":result["warnings"]});
+                let mut receipt =
+                    json!({"tool":call.id.name(),"warnings":result["warnings"].take()});
+                for key in ["warning_count", "next_warning_offset"] {
+                    if let Some(value) = result.get_mut(key) {
+                        receipt[key] = value.take();
+                    }
+                }
+                result = receipt;
             }
             size = size.saturating_add(result.to_string().len());
             if size > receipt::MAX_RESULT - 4096 {

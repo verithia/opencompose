@@ -135,6 +135,28 @@ fn open(path: &Path, create: bool) -> AppState {
 }
 
 #[test]
+fn panel_warning_cursor_counts_the_candidate_once() {
+    let fake = Fake::clip_fixture();
+    let mut next = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    for i in 0..50 {
+        next.push_str(&format!(
+            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n  - i.Snare\n"
+        ));
+    }
+    next.push_str("@track t\n  clip: c0 [0 - 1]\n");
+    fake.edit_clip("edit", &next);
+    block_on(fake.run(SessionPermission::Write));
+    let reply = &fake.results()[0].1;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert!(reply["warning_count"].as_u64().unwrap() >= 50);
+    assert_eq!(
+        reply["next_warning_offset"],
+        reply["warnings"].as_array().unwrap().len()
+    );
+    assert!(reply["playback_gap"].is_object(), "{reply}");
+}
+
+#[test]
 fn explicit_transaction_begin_admits_the_next_clip_proposal() {
     let fake = Fake::clip_fixture();
     let next = SOURCE.replace("C4 q", "D4 q");

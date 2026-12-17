@@ -142,7 +142,8 @@ impl Document {
 pub struct Edited {
     pub document: Document,
     pub changes: Option<oc_dsl::change::ChangeSet>,
-    pub warnings: Vec<String>,
+    pub(crate) warnings: crate::agent_tools::warnings::WarningPage,
+    pub(crate) playback_gap: Option<crate::state::clip_document::PlaybackGap>,
 }
 
 /// One dispatched tool call: the payload the model reads, and the typed edit
@@ -1307,7 +1308,6 @@ impl<H: Host> Turn<'_, H> {
                 false,
             ));
         }
-        let before = self.host.subtree(path).await;
         match need {
             Need::Approval => {
                 let request = ApprovalRequest {
@@ -1315,7 +1315,7 @@ impl<H: Host> Turn<'_, H> {
                     tool: call.name.clone(),
                     args: args.clone(),
                     path: Some(path.to_owned()),
-                    before: Some(before),
+                    before: Some(self.host.subtree(path).await),
                     after: Some(dsl.to_owned()),
                 };
                 if let Some(decision) = self.ask(request).await?
@@ -1337,7 +1337,7 @@ impl<H: Host> Turn<'_, H> {
                 call_id: call.id.clone(),
                 tool: call.name.clone(),
                 path: Some(path.to_owned()),
-                before,
+                before: self.host.subtree(path).await,
                 after: dsl.to_owned(),
             }),
             Need::None => {}
@@ -1352,6 +1352,7 @@ impl<H: Host> Turn<'_, H> {
                 document,
                 changes,
                 warnings,
+                playback_gap,
             }) => {
                 self.expected = document.clone();
                 let mut result = json!({
@@ -1359,8 +1360,9 @@ impl<H: Host> Turn<'_, H> {
                     "revision": document.revision, "track_count": document.track_count,
                     "content_epoch":document.epoch,"provisional":document.transaction_id.is_some(),
                 });
-                if !warnings.is_empty() {
-                    result["warnings"] = json!(warnings);
+                warnings.attach(&mut result);
+                if let Some(gap) = playback_gap {
+                    result["playback_gap"] = json!(gap);
                 }
                 Ok((result, changes, false, false))
             }

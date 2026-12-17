@@ -731,7 +731,8 @@ impl Host for AppHost {
         Ok(Edited {
             document,
             changes,
-            warnings,
+            warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
+            playback_gap: None,
         })
     }
 

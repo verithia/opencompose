@@ -508,6 +508,61 @@ fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() 
 }
 
 #[test]
+fn a_small_agent_edit_does_not_republish_unrelated_project_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    for i in 0..50 {
+        source.push_str(&format!(
+            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n"
+        ));
+    }
+    source.push_str("@track t\n  clip: c0 [0 - 1]\n");
+    fs::write(dir.path().join("Warnings.ocp"), &source).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "Warnings.ocp");
+    let id = rig
+        .state()
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clips[0]
+        .id
+        .0;
+    let path = format!("clip:{id}");
+    let read = rig.call("inspect", "project_extract", json!({"path":path}));
+    let dsl = read["result"]["dsl_text"]
+        .as_str()
+        .unwrap()
+        .replace("C4 q", "D4 q");
+    let reply = rig.call(
+        "edit", "project_edit",
+        json!({"path":path,"dsl":dsl,"base":read["result"]["base"],"expected_revision":rig.revision()}),
+    );
+    assert_eq!(reply["changed"], true, "{reply}");
+    let result = &reply["result"];
+    assert!(reply.to_string().len() < 4096);
+    assert_eq!(result["warning_count"], 50, "{result}");
+    let offset = result["next_warning_offset"].as_u64().unwrap();
+    assert_eq!(
+        offset as usize,
+        result["warnings"].as_array().unwrap().len()
+    );
+    let page = rig.call(
+        "more",
+        "project_validate",
+        json!({"path":path,"dsl":dsl,"warning_offset":offset}),
+    );
+    assert_eq!(page["result"]["warning_count"], result["warning_count"]);
+    assert!(page["result"]["next_warning_offset"].as_u64().unwrap() > offset);
+    assert_ne!(
+        page["result"]["warnings"][0]["span"],
+        result["warnings"][0]["span"]
+    );
+    assert_eq!(rig.source(), source.replacen("C4 q", "D4 q", 1));
+}
+
+#[test]
 fn standalone_owns_history_and_persisted_audio_across_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);

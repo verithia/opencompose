@@ -128,6 +128,8 @@ typed_arguments! {
         pub path: String,
         /// Replacement DSL
         pub dsl: String,
+        /// Read another warning page for this exact replacement using next_warning_offset.
+        pub warning_offset: Option<u32>,
     }
     /// Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.
     pub struct ExtractArgs => ProjectExtract {
@@ -214,11 +216,19 @@ pub fn execute(state: &AppState, request: Request) -> Result<Value, String> {
             serde_json::to_value(context).map_err(|error| error.to_string())
         }
         Request::Validate(args) => {
-            let result = {
+            let (result, revision, epoch) = {
                 let inner = state.lock_inner();
-                commands::validate_edit_in_project(&inner, args.dsl, args.path)
+                (
+                    commands::validate_edit_in_project(&inner, args.dsl, args.path),
+                    inner.revision,
+                    inner.content_epoch,
+                )
             };
-            Ok(validation_value(result))
+            let mut reply =
+                validation_page(result, args.warning_offset.unwrap_or_default() as usize);
+            reply["revision"] = json!(revision);
+            reply["content_epoch"] = json!(epoch);
+            Ok(reply)
         }
         Request::Extract(args) => {
             let extracted = {
@@ -238,6 +248,9 @@ pub fn execute(state: &AppState, request: Request) -> Result<Value, String> {
 /// when one explains it, the `skill` id with the prose `hint` that reads it, so a
 /// caller that reads `error` sees the failure and its remedy.
 pub(crate) fn validation_value(result: oc_dsl::ai::ValidationResult) -> Value {
+    validation_page(result, 0)
+}
+fn validation_page(result: oc_dsl::ai::ValidationResult, offset: usize) -> Value {
     let mut payload = json!({
         "ok": result.valid,
         "valid": result.valid,
@@ -252,9 +265,7 @@ pub(crate) fn validation_value(result: oc_dsl::ai::ValidationResult) -> Value {
             payload["hint"] = json!(crate::ai::skill_hints::hint_text(skill));
         }
     }
-    if !result.warnings.is_empty() {
-        payload["warnings"] = json!(result.warnings);
-    }
+    super::warnings::WarningPage::messages(&result.warnings, offset).attach(&mut payload);
     payload
 }
 #[cfg(test)]
@@ -310,6 +321,8 @@ mod tests {
         );
         assert_eq!(valid["ok"], true);
         assert_eq!(valid["valid"], true);
+        assert_eq!(valid["revision"], before["revision"]);
+        assert_eq!(valid["content_epoch"], epoch);
         let invalid = query(
             &state,
             ToolId::ProjectValidate,

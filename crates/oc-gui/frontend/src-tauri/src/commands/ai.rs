@@ -43,7 +43,10 @@ pub fn ai_validate_edit(
     target_path: String,
     state: State<AppState>,
 ) -> Result<oc_dsl::ai::ValidationResult, String> {
-    Ok(validate_agent_edit(&state, new_dsl, target_path))
+    let mut validation = validate_agent_edit(&state, new_dsl, target_path);
+    // The editor already has the source and consumes only errors and validity.
+    validation.parsed_dsl = None;
+    Ok(validation)
 }
 
 pub(crate) fn validate_agent_edit(
@@ -75,7 +78,7 @@ fn validate_clip(
             valid: true,
             errors: vec![],
             parsed_dsl: Some(candidate.source),
-            warnings: candidate.warnings.into_iter().map(|w| w.message).collect(),
+            warnings: crate::agent_tools::warnings::WarningPage::preview(&candidate.warnings),
         },
         Err(error) => oc_dsl::ai::ValidationResult {
             valid: false,

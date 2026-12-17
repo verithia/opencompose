@@ -437,7 +437,7 @@ impl Host for Fake {
             (Ok(before), Ok(after)) => crate::agent_api::describe_edit(&before, &after),
             _ => None,
         };
-        let warnings = world.warning_once.take().into_iter().collect();
+        let warnings: Vec<_> = world.warning_once.take().into_iter().collect();
         Ok(Edited {
             document: Document {
                 epoch: None,
@@ -447,7 +447,8 @@ impl Host for Fake {
                 track_count: 1,
             },
             changes,
-            warnings,
+            warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
+            playback_gap: None,
         })
     }
 

@@ -228,9 +228,7 @@ fn execute_edit(
         let diff = commands::diff_dsl(before, snapshot.dsl_source.clone());
         json!({"snapshot":snapshot, "diff":diff})
     };
-    if !check.warnings.is_empty() {
-        payload["warnings"] = json!(check.warnings);
-    }
+    super::warnings::WarningPage::score_edit(&check.warnings).attach(&mut payload);
     Ok(payload)
 }
 

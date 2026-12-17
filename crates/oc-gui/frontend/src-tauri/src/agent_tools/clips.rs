@@ -1,5 +1,6 @@
 //! Clip workspace tools delegate complete proposals and placement gestures
 //! to the same staged publication as the desktop editor.
+use super::warnings::WarningPage;
 use crate::{
     state::{
         AppState, AppStateInner, UndoEdit, UndoScope,
@@ -582,9 +583,15 @@ fn execute(
                 &args.path,
                 &args.dsl,
             )?;
-            return Ok(
-                json!({"ok":true,"valid":true,"content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"warnings":next.warnings,"playback_gap":next.document.playback_gap}),
-            );
+            let mut reply = json!({"ok":true,"valid":true,"content_epoch":input.stamp.epoch,
+                "revision":input.stamp.revision,"warnings":[],"playback_gap":next.document.playback_gap});
+            WarningPage::issues(
+                &next.warnings,
+                args.warning_offset.unwrap_or_default() as usize,
+            )
+            .attach(&mut reply);
+            input.current(&state.lock_inner())?;
+            return Ok(reply);
         }
         ToolId::ProjectEdit => {
             let args = EditArgs::decode(args).map_err(invalid)?;
@@ -618,9 +625,9 @@ fn execute(
         }
         _ => unreachable!(),
     };
+    let warnings = WarningPage::issues(&next.warnings, 0);
     let mut inner = state.lock_inner();
     let changed = inner.dsl_source != next.source;
-    let warnings = next.warnings.clone();
     let mode = if id == ToolId::ClipOperation {
         CommitMode::Structured
     } else {
@@ -646,7 +653,8 @@ struct MutationReceipt<'a> {
     track_count: usize,
     playback_gap: &'a Option<PlaybackGap>,
     publish: bool,
-    warnings: Vec<Issue>,
+    #[serde(flatten)]
+    warnings: WarningPage,
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -664,7 +672,7 @@ impl<'a> MutationReceipt<'a> {
             track_count: document.project.tracks.len(),
             playback_gap: &document.playback_gap,
             publish: inner.transaction.is_none(),
-            warnings: Vec::new(),
+            warnings: WarningPage::default(),
             placement_id: None,
             path: None,
         }
@@ -695,10 +703,8 @@ pub(crate) fn apply_proposal(
     };
     let next =
         replacement(&input.document.project, &input.source, path, dsl).map_err(|e| e.message)?;
-    let mut warnings: Vec<_> = next.warnings.iter().map(|w| w.message.clone()).collect();
-    if let Some(gap) = &next.document.playback_gap {
-        warnings.push(gap.message.clone());
-    }
+    let warnings = WarningPage::clip_edit(&next.warnings);
+    let playback_gap = next.document.playback_gap.clone();
     let changes =
         crate::state::clip_document::changes(&input.document.project, &next.document.project);
     let mut inner = state.lock_inner();
@@ -708,6 +714,7 @@ pub(crate) fn apply_proposal(
     Ok(Edited {
         document: Document::capture(&inner),
         warnings,
+        playback_gap,
         changes: (!changes.is_empty()).then_some(changes),
     })
 }
