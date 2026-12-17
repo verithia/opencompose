@@ -3211,21 +3211,50 @@ fn filter_wet_zero_bypasses_the_filter_and_one_applies_it() {
 fn unison_coefficient_cache_tracks_physical_and_normalized_updates() {
     let mut synth = OpenSynth::new(SynthPatch::default());
     assert_eq!(synth.unison_voice_count, 2);
-    assert_eq!(synth.unison_positions[0], -1.0);
-    assert_eq!(synth.unison_positions[1], 1.0);
+    assert_eq!(synth.unison_pan_sides[0], 1.0);
+    assert_eq!(synth.unison_pan_sides[1], -1.0);
     assert!((synth.unison_ratios[0] - 2f64.powf(-7.0 / 1200.0)).abs() < f64::EPSILON);
     assert!((synth.unison_ratios[1] - 2f64.powf(7.0 / 1200.0)).abs() < f64::EPSILON);
 
     synth.set_param("unison.voices", 7.0);
     synth.set_param("detune", 24.0);
     assert_eq!(synth.unison_voice_count, 7);
-    assert_eq!(synth.unison_positions[3], 0.0);
+    assert_eq!(synth.unison_pan_sides[3], 0.0);
     assert_eq!(synth.unison_ratios[3], 1.0);
     assert!((synth.unison_ratios[6] - 2f64.powf(24.0 / 1200.0)).abs() < f64::EPSILON);
 
     synth.set_normalized_param("unison.detune", 0.5);
     assert!((synth.patch.detune_cents - 50.0).abs() < f64::EPSILON);
     assert!((synth.unison_ratios[0] - 2f64.powf(-50.0 / 1200.0)).abs() < f64::EPSILON);
+}
+
+#[test]
+fn cached_unison_pan_sides_match_the_direct_law_for_live_widths() {
+    let mut synth = OpenSynth::new(SynthPatch::default());
+    for count in 1..=MAX_UNISON_VOICES {
+        synth.set_param("unison.voices", count as f64);
+        synth.set_param("osc.b.unison", count as f64);
+        synth.set_param("osc.c.unison", count as f64);
+        let (positions, _, _) = unison_layout(count, 7.0);
+        for sides in [
+            synth.unison_pan_sides,
+            synth.unison_b_pan_sides,
+            synth.unison_c_pan_sides,
+        ] {
+            for width in [-0.0, 0.0, 0.1, 0.5, 0.72, 1.0] {
+                let spread = unison_pan_spread(width);
+                for (index, &position) in positions[..count].iter().enumerate() {
+                    let expected = unison_pan(position, count, width);
+                    let actual = sides[index] * spread;
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                    let (left, right) = unison_pan_gains(actual, width);
+                    let (expected_left, expected_right) = unison_pan_gains(expected, width);
+                    assert_eq!(left.to_bits(), expected_left.to_bits());
+                    assert_eq!(right.to_bits(), expected_right.to_bits());
+                }
+            }
+        }
+    }
 }
 
 #[test]
