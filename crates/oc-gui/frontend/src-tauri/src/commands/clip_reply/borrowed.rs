@@ -39,7 +39,7 @@ impl Patch {
                 version: project.version.clone(),
                 name: project.name.clone(),
                 clock: project.clock.clone(),
-                export: project.export.clone(),
+                export: project.export,
                 sections: project.sections.clone(),
                 markers: project.markers.clone(),
                 placement_groups: project.placement_groups.clone(),

@@ -396,6 +396,25 @@ mod tests {
     }
 
     #[test]
+    fn displaced_rows_reuse_the_wire_value_even_if_their_private_pool_moves() {
+        #[derive(PartialEq, Serialize)]
+        struct Row {
+            id: u32,
+            #[serde(skip)]
+            pool: usize,
+        }
+        let old = [
+            Row { id: 1, pool: 0 },
+            Row { id: 2, pool: 1 },
+            Row { id: 3, pool: 2 },
+        ];
+        let new = [Row { id: 2, pool: 0 }, Row { id: 3, pool: 1 }];
+        let slots = Slots::nested(&old, &new, |row| row.id, |_, _| true);
+        assert_eq!(slots.shifted, [(1, 0, 2)]);
+        assert!(slots.changed.is_empty() && slots.edits.is_empty());
+    }
+
+    #[test]
     fn a_key_match_alone_never_substitutes_for_a_wire_comparison() {
         let old = [(0, 0), (1, 2), (1, 3), (3, 3)];
         let new = [(1, 2), (3, 3)];
