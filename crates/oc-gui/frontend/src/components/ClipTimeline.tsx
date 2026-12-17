@@ -1,4 +1,5 @@
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
+import { Portal } from "solid-js/web";
 import { createStore } from "solid-js/store";
 import { peaksMissing } from "../stores/audioPeaks";
 import { store } from "../stores/project";
@@ -73,7 +74,7 @@ function PlacementButtons(props: {
 
 /** The editable timeline only takes identities and grouping from the authored
  * document. A change in synth allocation must never add a UI row. */
-export function ClipTimeline() {
+export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const picker = createInstrumentPicker(showClipEditor);
   let tabOpener: HTMLElement | undefined;
   let viewport!: HTMLDivElement;
@@ -137,6 +138,9 @@ export function ClipTimeline() {
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
   const playheadX = () => (seeking() ?? cursor()) * scale();
   const cursorOffset = () => playheadX() - scrollLeft();
+  // Only the handle straddling the divider needs to escape the isolated
+  // document layer. Keep normal scrolling and dragging local to the ruler.
+  const overDivider = () => props.cursorLayer && cursorOffset() >= 0 && cursorOffset() < cursorWing;
   const uses = createMemo(() => {
     const counts = new Map<number, number>();
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
@@ -334,7 +338,8 @@ export function ClipTimeline() {
     });
     const releaseDrag = p ? holdDocumentWrite(() => generation === store.documentIdentity().generation) : undefined;
     cancel = beginPointerDrag({
-      element: e.currentTarget, pointerId: e.pointerId,
+      // The handle changes layers when a drag crosses the divider.
+      element: row ? e.currentTarget : ruler, pointerId: e.pointerId,
       onMove(x, y) {
         if (!current()) { cancel?.(); return; }
         if (!p) { setSeeking(at(x)); return; }
@@ -512,9 +517,15 @@ export function ClipTimeline() {
             <div class="clip-ticks">
               <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
             </div>
-            <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
-              data-divider={cursorOffset() >= 0 && cursorOffset() < cursorWing ? "" : undefined}
-              style={{ left: px(playheadX()) }} />
+            <Show when={overDivider()} fallback={
+              <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
+                style={{ left: px(playheadX()) }} />
+            }>
+              <Portal mount={props.cursorLayer}>
+                <i class="clip-cursor-head" aria-hidden="true"
+                  style={{ left: px(cursorOffset()), "--clip-cursor-wing": px(cursorWing) }} />
+              </Portal>
+            </Show>
           </div>
         </div>
         <div class="clip-lines">

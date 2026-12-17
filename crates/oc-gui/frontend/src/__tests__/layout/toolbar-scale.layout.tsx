@@ -41,11 +41,13 @@ function stylesheet(): string {
 }
 
 function mountFixture(includeTimeline: boolean | "clip", includeAi = false) {
+  let cursorLayer!: HTMLDivElement;
   return render(() => <>
     <Brand />
+    <div class="clip-cursor-layer" ref={cursorLayer} />
     <Toolbar />
     {includeTimeline && <div class="daw-body"><div class="daw-main">
-      <div class="split-top" style={{ height: "100%" }}>{includeTimeline === "clip" ? <ClipTimeline /> : <Timeline />}</div>
+      <div class="split-top" style={{ height: "100%" }}>{includeTimeline === "clip" ? <ClipTimeline cursorLayer={cursorLayer} /> : <Timeline />}</div>
     </div>{includeAi && <aside class="right-sidebar" style={{ width: "360px" }}><AiPanel /></aside>}</div>}
   </>);
 }
@@ -378,7 +380,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               document.documentElement.dataset.theme = theme;
               const brand = document.querySelector(".brand-block")!;
               const axis = document.querySelector(".clip-axis")!;
-              const handle = axis.querySelector(".clip-cursor-head")!;
+              const handle = document.querySelector(".clip-cursor-layer .clip-cursor-head")!;
               const head = handle.getBoundingClientRect();
               const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
               const divider = brand.getBoundingClientRect().right;
@@ -390,8 +392,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                   axis.querySelector(".clip-ticks span")!.getBoundingClientRect().left,
                   document.querySelector(".clip-use")!.getBoundingClientRect().left,
                 ].map(x => Math.abs(x - divider)),
-                wingHits: [-1, 1].map(direction =>
-                  document.elementFromPoint(center + direction * head.width / 4, head.top + head.height / 4) === handle),
+                wingHits: [-1.5, -1, 1, 1.5].map(direction =>
+                  document.elementFromPoint(center + direction * head.width / 4, head.top + head.height / 8) === handle),
                 headHeight: head.height,
                 headBottom: head.bottom - axis.getBoundingClientRect().bottom,
                 warningTop: document.querySelector(".clip-warning")?.getBoundingClientRect().top,
@@ -409,7 +411,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
-            expect(geometry.wingHits).toEqual([true, true]);
+            expect(geometry.wingHits).toEqual([true, true, true, true]);
             expect(geometry.headHeight).toBeGreaterThan(0);
             expect(geometry.headBottom).toBeLessThanOrEqual(0);
             expect(geometry.corner).toMatch(/^1px solid/);

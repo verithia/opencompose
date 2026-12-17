@@ -23,13 +23,6 @@
   user-select: none;
 }
 
-/* The ruler's seek handle straddles the divider. Expose its leading wing
-   without changing the lockup or its hit area in the rest of the corner. */
-.daw-root:has(.clip-cursor-head[data-divider]) .brand-block {
-  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 9px),
-    calc(100% - 6px) calc(100% - 9px), 100% calc(100% - 1px), 100% 100%, 0 100%);
-}
-
 .brand-lights {
   display: none;
 }

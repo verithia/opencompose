@@ -116,6 +116,7 @@ export default function App() {
   const [renameProject, setRenameProject] = createSignal<string | null>(null);
   let buildPollFastUntil = 0;
   let dividerRef: HTMLDivElement | undefined;
+  let clipCursorLayer!: HTMLDivElement;
   let splitContainerRef: HTMLDivElement | undefined;
 
   const statusProject = () => store.authored()?.project ?? store.project;
@@ -517,6 +518,7 @@ export default function App() {
     )}>
     <div class="daw-root">
       <Brand />
+      <div class="clip-cursor-layer" ref={clipCursorLayer} />
       <ProxySuggestion />
       <WindowResizeEdges />
 
@@ -540,7 +542,7 @@ export default function App() {
               fallback={<div class="workspace-start"><WorkspaceChooser /></div>}
             >
               <Show when={store.authored()} fallback={<Timeline />}>
-                <ClipTimeline />
+                <ClipTimeline cursorLayer={clipCursorLayer} />
               </Show>
             </Show>
           </div>

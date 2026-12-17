@@ -49,6 +49,14 @@
   z-index: 11; width: 1.5px; transform: translateX(-50%); background: var(--accent);
   box-shadow: 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 6px var(--accent-glow);
 }
+/* The body isolates its panels below the toolbar. Put just the leading
+   handle above the brand (100), without widening or cutting the corner. */
+.clip-cursor-layer {
+  position: absolute; grid-row: 2 / 3; top: 0; left: var(--track-header-width);
+  z-index: 101; width: 0; height: calc(var(--ruler-height) - 1px);
+  pointer-events: none;
+}
+.clip-cursor-layer .clip-cursor-head { pointer-events: auto; }
 .clip-cursor-head {
   position: absolute; bottom: 0; z-index: 11; height: 8px; cursor: ew-resize;
   width: calc(2 * var(--clip-cursor-wing)); transform: translateX(-50%); background: var(--accent);
