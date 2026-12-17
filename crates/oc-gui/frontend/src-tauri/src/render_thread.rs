@@ -967,6 +967,7 @@ pub struct RenderThreadHandle {
     pub cmd_tx: Sender<RenderCommand>,
     pub playback: Arc<StreamingPlayback>,
     thread: Option<JoinHandle<()>>,
+    source_builder: Option<JoinHandle<()>>,
     /// Test-only delay priced into every source-worker build of this handle.
     #[cfg(test)]
     pub test_build_delay_ms: Arc<AtomicU64>,
@@ -1090,7 +1091,7 @@ impl RenderThreadHandle {
             #[cfg(test)]
             delay_ms: Arc::clone(&test_build_delay_ms),
         };
-        std::thread::Builder::new()
+        let source_builder = std::thread::Builder::new()
             .name("ocp-source-build".into())
             .spawn(move || builder.run())
             .expect("Failed to spawn source build thread");
@@ -1105,6 +1106,7 @@ impl RenderThreadHandle {
                     worker_shutdown,
                     render_build_tx,
                 );
+                log::info!("[render_thread] Render worker stopped");
             })
             .expect("Failed to spawn render thread");
 
@@ -1112,6 +1114,7 @@ impl RenderThreadHandle {
             cmd_tx,
             playback,
             thread: Some(thread),
+            source_builder: Some(source_builder),
             #[cfg(test)]
             test_build_delay_ms,
             shutdown,
@@ -1257,47 +1260,70 @@ impl RenderThreadHandle {
 }
 
 impl RenderThreadHandle {
-    /// Exit owns the main loop and can drain pending native control requests
-    /// while waiting. Project replacement keeps the nonblocking Drop behavior.
-    pub(crate) fn shutdown_for_exit(
-        mut self,
-        executor: &oc_host::clap_main::ClapMainExecutor,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
+    fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.playback.active.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(RenderCommand::Shutdown);
-        let Some(worker) = self.thread.take() else {
-            return Ok(());
-        };
-        let started = std::time::Instant::now();
-        while !worker.is_finished() {
-            executor.poll()?;
-            if started.elapsed() >= timeout {
-                // A stuck foreign call cannot be interrupted safely in-process.
-                // Keep its ownership on the worker until process termination.
-                drop(worker);
-                return Err("A plugin did not finish during shutdown; its native ownership remains retained".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        worker
-            .join()
-            .map_err(|_| "The render worker failed during shutdown".to_owned())?;
-        executor.poll()
     }
+
+    /// Signal every graph before waiting. A builder can still own a native
+    /// lane after its render loop exits, so wait for both thread handles.
+    pub(crate) fn shutdown_for_exit(
+        mut renderers: Vec<Self>,
+        deadline: std::time::Instant,
+        mut poll: impl FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut workers = Vec::with_capacity(renderers.len() * 2);
+        for renderer in &mut renderers {
+            renderer.request_shutdown();
+            workers.extend(renderer.thread.take());
+            workers.extend(renderer.source_builder.take());
+        }
+
+        wait_for_exit(
+            deadline,
+            || workers.iter().all(JoinHandle::is_finished),
+            &mut poll,
+        )?;
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| "An audio worker failed during shutdown".to_owned())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn wait_for_exit(
+    deadline: std::time::Instant,
+    finished: impl Fn() -> bool,
+    mut poll: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    while !finished() {
+        poll()?;
+        if finished() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            // A stuck foreign call retains ownership until process termination.
+            return Err(
+                "Native work did not finish during shutdown; its ownership remains retained".into(),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 impl Drop for RenderThreadHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        self.playback.active.store(false, Ordering::Release);
-        let _ = self.cmd_tx.send(RenderCommand::Shutdown);
+        self.request_shutdown();
         // Project replacement runs on the UI thread. The worker owns its source
         // instances and ring producer, so let it finish any in-flight plugin call
         // and destroy them itself. Joining here freezes the UI during slow loads.
         // A stuck third-party call cannot be forcibly cancelled safely in-process.
         drop(self.thread.take());
+        drop(self.source_builder.take());
     }
 }
 
@@ -4844,8 +4870,6 @@ fn render_loop(
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-
-    log::info!("[render_thread] Shutdown complete");
 }
 
 #[cfg(test)]

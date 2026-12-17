@@ -823,13 +823,13 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             // The endpoint file names a port that stops listening with this
             // process, so a later client must not find it.
             agent_api::shutdown();
-            clap_runtime::ClapRuntime::shutdown(handle);
-            project_persist::flush_on_exit(handle);
-            // Nothing an editor helper opened may outlive the app: quitting is
-            // the last chance to stop a child that owns its own plugin window.
+            // Editor cleanup can enqueue native retirement. Give the executor
+            // ownership before its final drain and stop editor helper children.
             if let Some(state) = handle.try_state::<AppState>() {
                 state.lock_inner().close_editor_helpers();
             }
+            clap_runtime::ClapRuntime::shutdown(handle);
+            project_persist::flush_on_exit(handle);
         }
         _ => {}
     });
