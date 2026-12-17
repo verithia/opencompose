@@ -421,6 +421,72 @@ it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on f
   expect(viewport.scrollLeft).toBe(0);
 });
 
+it("rescales the ruler and grid without rewriting retained bar positions", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  row.placements.push({ ...row.placements[0], id: 11, pass: {
+    start: { ...row.placements[0].pass.start, bar: 901, authored: "901:1" },
+    end: { ...row.placements[0].pass.end, bar: 1001, authored: "1001:1" },
+  } });
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  const selectors = [".clip-ticks span", ".clip-lines i"];
+  const grid = selectors.map(selector => Array.from(viewport.querySelectorAll<HTMLElement>(selector)).slice(1, 700));
+  expect(grid.map(marks => marks.length)).toEqual([699, 699]);
+  const styles = grid.map(marks => marks.map(mark => mark.style.left));
+  const layers = grid.map(marks => marks[0].parentElement!);
+  const width = parseFloat(layers[0].style.width);
+  fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
+  for (const [i, marks] of grid.entries()) {
+    const afterZoom = viewport.querySelectorAll(selectors[i]);
+    expect(parseFloat(layers[i].style.width)).toBeCloseTo(width * 1.2);
+    expect(marks.every((mark, index) => afterZoom[index + 1] === mark)).toBe(true);
+    expect(marks.map(mark => mark.style.left)).toEqual(styles[i]);
+  }
+  expect(styles[0]).toEqual(styles[1]);
+  expect(parseFloat(styles[0][0]) / 100 * width).toBeCloseTo(4 * width / 4000);
+});
+
+it("shows decoration at each zoom threshold while retaining equal-length placement controls", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  row.placements.push({ ...row.placements[0], id: 11, pass: {
+    start: { ...row.placements[0].pass.start, bar: 901, authored: "901:1" },
+    end: { ...row.placements[0].pass.end, bar: 1001, authored: "1001:1" },
+  } });
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  const controls = [placement(4), placement(6)];
+  const width = () => parseFloat(controls[0].parentElement!.style.width) * parseFloat(controls[0].style.width) / 100;
+  const zoomPast = (threshold: number) => {
+    for (let step = 0; step < 30 && width() <= threshold; step++)
+      fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
+    expect(width()).toBeGreaterThan(threshold);
+  };
+  const present = (selector: string, expected: boolean) => {
+    expect(controls.map(control => !!control.querySelector(selector))).toEqual([expected, expected]);
+  };
+  controls[1].focus();
+  expect(width()).toBeLessThan(8);
+  present("svg", false);
+  zoomPast(8);
+  present("svg", true);
+  present("span", false);
+  zoomPast(24);
+  present("span", true);
+  present("small", false);
+  zoomPast(105);
+  present("small", true);
+  fireEvent.click(root.getByLabelText(i18n.t("command.view.zoomToFit")));
+  present("svg", false);
+  present("span", false);
+  expect(placement(4)).toBe(controls[0]);
+  expect(placement(6)).toBe(controls[1]);
+  expect(controls[1]).toHaveFocus();
+});
+
 async function scrollAwayFromFocus() {
   snapshot = fixture();
   const row = snapshot.authored.project.tracks[0];
@@ -515,7 +581,7 @@ it("spreads aligned entries across scroll steps and preserves overlapping ruler 
   readEvents.mockClear();
   for (let i = 0; i < 9; i++) fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
   const tick = root.getByRole("slider").querySelectorAll("span")[32];
-  const x = parseFloat(tick.style.left) * 40 / 32;
+  const x = parseFloat(tick.parentElement!.style.width) * parseFloat(tick.style.left) / 100 * 40 / 32;
   const widthRead = vi.fn(() => 1024);
   Object.defineProperty(viewport, "clientWidth", { get: widthRead });
   let mounted = 0;
