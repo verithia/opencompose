@@ -2,7 +2,7 @@
  * MIDI import adapter — progress polling and the typed cancellation outcome.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { invokeMock } from "../setup";
+import { invokeMock, makeSnapshot } from "../setup";
 import {
   DEFAULT_IMPORT_OPTIONS,
   isMidiImportCancelled,
@@ -44,8 +44,9 @@ describe("startMidiImport", () => {
     await vi.advanceTimersByTimeAsync(120);
     expect(progress).toHaveBeenCalledWith({ stage: "notes", fraction: 0.4 });
 
-    apply.resolve({ summary: { tracks: [] }, snapshot: {} });
-    await expect(job.result).resolves.toEqual({ summary: { tracks: [] }, snapshot: {} });
+    const publication = { summary: { tracks: [] }, snapshot: makeSnapshot() };
+    apply.resolve(publication);
+    await expect(job.result).resolves.toEqual(publication);
     await vi.advanceTimersByTimeAsync(500);
     expect(progress).toHaveBeenCalledTimes(1);
   });
