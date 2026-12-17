@@ -1483,6 +1483,24 @@ mod tests {
         state
     }
 
+    fn check_volumes(desktop: &serde_json::Value, expected: &[f64]) {
+        let slots = &desktop["edit_patch"]["score"]["tracks"];
+        assert_eq!(slots["changed"], serde_json::json!([]));
+        assert_eq!(desktop["project"]["tracks"], serde_json::json!([]));
+        let edits = slots["edits"].as_array().unwrap();
+        assert_eq!(edits.len(), expected.len());
+        for (i, volume) in expected.iter().enumerate() {
+            assert_eq!(
+                edits[i],
+                serde_json::json!([i, {"Fields":{
+                    "remove": [], "put": [["mix", {"Fields":{
+                        "remove": [], "put": [["volume_db", {"Set":volume}]]
+                    }}]]
+                }}])
+            );
+        }
+    }
+
     #[test]
     fn mixer_publication_keeps_the_native_snapshot_and_thins_the_desktop_reply() {
         use crate::commands::score_ipc::DesktopScoreReply;
@@ -1508,11 +1526,7 @@ mod tests {
         assert!(native.get("edit_patch").is_none());
         let desktop = serde_json::to_value(published.desktop_reply()).unwrap();
         assert_eq!(desktop["edit_patch"]["base"]["revision"], revision);
-        assert_eq!(
-            desktop["edit_patch"]["score"]["tracks"]["changed"],
-            serde_json::json!([0])
-        );
-        assert_eq!(desktop["project"]["tracks"].as_array().unwrap().len(), 1);
+        check_volumes(&desktop, &[-8.0]);
         assert!(desktop["dsl_source"].as_str().unwrap().contains("-8"));
         assert!(snapshot(&inner).edit_patch.is_none());
     }
@@ -1534,10 +1548,7 @@ mod tests {
 
         update_track_mix_inner(&mut inner, 1, Some(-12.0), None).unwrap();
         let desktop = serde_json::to_value(snapshot(&inner).desktop_reply()).unwrap();
-        assert_eq!(
-            desktop["edit_patch"]["score"]["tracks"]["changed"],
-            serde_json::json!([0, 1])
-        );
+        check_volumes(&desktop, &[-8.0, -12.0]);
         assert_eq!(snapshot(&inner).project.tracks[0].mix.volume_db, -8.0);
         assert!(inner.mixer_touch.is_none());
     }

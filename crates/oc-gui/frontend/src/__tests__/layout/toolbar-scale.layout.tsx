@@ -431,7 +431,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 noSpacer: Math.abs(trackHeader.getBoundingClientRect().top - axis.getBoundingClientRect().bottom) <= .5,
                 axisActions: axisButtons.length === 2 && axisButtons.every(hit) &&
                   axisButtons[0].getBoundingClientRect().right < axisButtons[1].getBoundingClientRect().left,
-                rowActions: rowControls.length === 3 && rowControls.every(hit) &&
+                rowActions: rowControls.length === 2 && rowControls.every(hit) &&
+                  rowControls[1].matches('[data-track-action="mute"][aria-haspopup="menu"]') &&
                   rowName.scrollWidth > rowName.clientWidth && getComputedStyle(rowName).textOverflow === "ellipsis",
                 noteHeight: document.querySelector(".clip-picture svg")!.getBoundingClientRect().height,
                 delta: brand.getBoundingClientRect().bottom - axis.getBoundingClientRect().bottom,

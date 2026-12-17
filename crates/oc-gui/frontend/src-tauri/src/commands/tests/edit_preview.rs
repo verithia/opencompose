@@ -229,10 +229,16 @@ fn accepting_from_base_transmits_the_proposal_against_the_visible_score() {
     let source = accepted.dsl_source.clone();
     let wire = serde_json::to_value(accepted.desktop_reply()).unwrap();
     assert_eq!(wire["edit_patch"]["base"]["revision"], revision);
-    assert_eq!(
-        wire["edit_patch"]["score"]["definitions"]["changed"],
-        serde_json::json!([0])
-    );
+    let definitions = &wire["edit_patch"]["score"]["definitions"];
+    assert_eq!(definitions["changed"], serde_json::json!([]));
+    assert_eq!(wire["project"]["patterns"], serde_json::json!([]));
+    let edit = &definitions["edits"][0];
+    assert_eq!(edit[0], 0);
+    let events = &edit[1]["Fields"]["put"][0];
+    assert_eq!(events[0], "events");
+    let changes = &events[1]["Items"]["put"];
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0][0], 3);
     let prefix = wire["edit_patch"]["prefix"].as_u64().unwrap() as usize;
     let suffix = wire["edit_patch"]["suffix"].as_u64().unwrap() as usize;
     assert_eq!(
