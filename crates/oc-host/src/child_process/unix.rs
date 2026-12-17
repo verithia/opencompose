@@ -119,7 +119,7 @@ impl Process {
         }
     }
 
-    /// Closes the stdin lifetime token and signals the group before leader reap.
+    /// Signals the owned group and child before closing the stdin lifetime token.
     pub fn terminate(&mut self) -> io::Result<()> {
         self.owner_mut().terminate()
     }
@@ -191,8 +191,26 @@ impl OwnedChild {
     }
 
     fn terminate(&mut self) -> io::Result<()> {
+        self.terminate_with(Self::stop_original_group, Self::stop_direct_child)
+    }
+
+    fn terminate_with(
+        &mut self,
+        stop_group: impl FnOnce(&mut Self) -> io::Result<()>,
+        stop_direct: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.termination_attempted = true;
+        // EOF can wake the child and race group signaling with its own exit.
+        let result = self.signal_owned_child(stop_group, stop_direct);
         self.child.stdin.take();
+        result
+    }
+
+    fn signal_owned_child(
+        &mut self,
+        stop_group: impl FnOnce(&mut Self) -> io::Result<()>,
+        stop_direct: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.identity_lost {
             return Err(Self::identity_error());
         }
@@ -205,7 +223,7 @@ impl OwnedChild {
         let group_result = if self.group_terminated {
             Ok(())
         } else {
-            self.stop_original_group()
+            stop_group(self)
         };
         // A child can join another process group without creating a new session.
         // Always stop its owned PID too; never signal its potentially new group.
@@ -213,7 +231,7 @@ impl OwnedChild {
         let direct_result = if self.direct_stopped {
             Ok(())
         } else {
-            self.stop_direct_child()
+            stop_direct(self)
         };
         group_result.and(direct_result)
     }
@@ -468,4 +486,35 @@ fn darwin_group_is_zombie_only(pgid: libc::pid_t) -> bool {
     // cooperative children, not containment against external session members
     // deliberately joining the group after the snapshot or escaped descendants.
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn termination_holds_the_stdin_token_through_both_signals() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = super::super::tests::fixture("token", dir.path());
+        let mut process = Process::spawn(spec, StdioMode::Capture).unwrap();
+        let owner = process.owner_mut();
+        let group_seen = std::cell::Cell::new(false);
+
+        owner
+            .terminate_with(
+                |owner| {
+                    assert!(owner.child.stdin.is_some());
+                    group_seen.set(true);
+                    owner.stop_original_group()
+                },
+                |owner| {
+                    assert!(group_seen.get());
+                    assert!(owner.child.stdin.is_some());
+                    owner.stop_direct_child()
+                },
+            )
+            .unwrap();
+
+        assert!(owner.child.stdin.is_none());
+    }
 }
