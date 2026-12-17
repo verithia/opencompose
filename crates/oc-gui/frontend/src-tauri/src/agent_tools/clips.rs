@@ -200,12 +200,18 @@ impl ClipOperation {
                 .position(|placement| placement.id == id)
                 .ok_or_else(splice::missing)
         };
-        let before = index(editor.project())?;
-        Candidate::from_preview(&editor, &gesture, |next, canonical| match self.action {
-            Action::Move => splice::move_placement(source, canonical, before, index(next)?),
-            Action::Trim => splice::trim_placement(source, editor.project(), canonical, before),
-            Action::MakeUnique => isolate(&authored::parse_document(source)?, canonical, before),
-            Action::Mute | Action::Unmute => Err(splice::missing()),
+        Candidate::from_preview(&editor, &gesture, |next, canonical| {
+            // Resolve source ordinals only after the typed operation has
+            // accepted the target. Invalid IDs are operation errors.
+            let before = index(editor.project())?;
+            match self.action {
+                Action::Move => splice::move_placement(source, canonical, before, index(next)?),
+                Action::Trim => splice::trim_placement(source, editor.project(), canonical, before),
+                Action::MakeUnique => {
+                    isolate(&authored::parse_document(source)?, canonical, before)
+                }
+                Action::Mute | Action::Unmute => Err(splice::missing()),
+            }
         })
     }
 }
