@@ -206,6 +206,9 @@ pub struct TurnStart {
     /// refuses when the open project is another one.
     #[serde(skip)]
     pub project: Option<std::path::PathBuf>,
+    /// The source a desktop window read for a fresh prompt.
+    #[serde(skip)]
+    pub document_base: Option<crate::commands::DocumentBase>,
     /// Whether the system prompt asks for tool calls written as text. The
     /// window that built the prompt says so, so the prompt and the parser
     /// never disagree; absent, the provider's saved capability decides.
@@ -973,6 +976,7 @@ async fn run_claimed(
             request_id: Some(&start.request_id),
             incarnation: &incarnation,
             project: start.project.as_deref(),
+            document_base: start.document_base,
             tool_tokens,
             surface: Some(surface),
             cancel: Some(&control.cancel),

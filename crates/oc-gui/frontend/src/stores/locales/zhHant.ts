@@ -2549,6 +2549,8 @@ export const zhHant = {
   "ai.recall.confirm": "這還會復原 {edits}。要繼續嗎？",
   "ai.recall.otherEdit": "1 項編輯來自 {author}",
   "ai.recall.otherEdits": "{count} 項編輯來自 {author}",
+  "ai.recall.oneMoreEdit": "另 1 項編輯",
+  "ai.recall.moreEdits": "另 {count} 項編輯",
   "ai.recall.refused.batchOpen": "仍有一個編輯批次處於開啟狀態，先完成它再召回。",
   "ai.recall.refused.otherProject": "這則訊息是針對另一個工程檔案傳送的；請開啟那個檔案再復原它的編輯。",
   "ai.recall.refused.noRecordedPosition": "這則訊息沒有記錄歷史位置，因此無法復原它的編輯。",

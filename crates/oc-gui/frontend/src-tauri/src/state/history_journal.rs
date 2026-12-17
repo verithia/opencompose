@@ -304,26 +304,37 @@ impl UndoStack {
             .find(|&level| self.id_at_level(level - 1) == Some(id))
     }
 
-    /// The applied entries in `from_level..to_level`, oldest first, as the
-    /// author, cause and typed changes each one describes.
-    pub fn entries_between(
+    /// Visit applied authors oldest first without decoding their edit patches.
+    pub(crate) fn for_each_applied_author(
         &self,
         from_level: usize,
         to_level: usize,
-        properties: &ProjectProperties,
-    ) -> Result<Vec<(Author, EditCause, oc_dsl::change::ChangeSet)>, String> {
+        mut visit: impl FnMut(&Author),
+    ) -> Result<(), String> {
         let applied = self.applied_level();
         if from_level > to_level || to_level > applied {
             return Err("The requested history levels are not applied".into());
         }
-        (from_level..to_level)
-            .map(|position| {
-                let (author, cause, forward, inverse) = self
-                    .applied_entry_at(position)
-                    .ok_or_else(|| "An applied history entry could not be read".to_string())?;
-                Ok((author, cause, entry_changes(&forward, &inverse, properties)))
-            })
-            .collect()
+        let disk_end = to_level.min(self.below);
+        if from_level < disk_end {
+            let journal = self
+                .journal
+                .as_ref()
+                .ok_or("The history journal is missing")?;
+            for start in (from_level..disk_end).step_by(HISTORY_PAGE) {
+                let end = (start + HISTORY_PAGE).min(disk_end);
+                let range = journal
+                    .capture_range(start..end)
+                    .map_err(|err| err.to_string())?;
+                for author in range.authors() {
+                    visit(&author.map_err(|err| err.to_string())?);
+                }
+            }
+        }
+        for position in from_level.max(self.below)..to_level {
+            visit(&self.undo[position - self.below].author);
+        }
+        Ok(())
     }
 
     /// Where a zero-based position in the whole history lives.

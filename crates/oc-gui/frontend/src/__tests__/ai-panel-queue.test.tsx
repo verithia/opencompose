@@ -57,7 +57,9 @@ function session(overrides: Partial<SessionMeta> = {}): SessionMeta {
 
 const ATTACHMENT: MediaAttachment = { kind: "audio", name: "take.wav", path: "/tmp/take.wav", mime: "audio/wav", bytes: 320000, duration_secs: 10, sha256: "a".repeat(64) };
 
-type ChatCall = { messages: { role: string; content?: unknown; media?: MediaAttachment[] }[]; [key: string]: unknown };
+type ChatCall = { messages: { role: string; content?: unknown; media?: MediaAttachment[]; dsl_sha?: string }[]; [key: string]: unknown };
+
+const SNAPSHOT_BASE = { document_start: 11, revision: 2, content_epoch: 7, save_epoch: 3, workspace_epoch: 9 };
 
 /** Everything a test can steer; the mock below only reads it. */
 const backend = {
@@ -71,6 +73,7 @@ const backend = {
   sessions: [] as SessionMeta[],
   /** Held to keep a flush between taking its row and starting its turn. */
   snapshot: null as Promise<unknown> | null,
+  projectBase: null as typeof SNAPSHOT_BASE | null,
   /** What `ai_active_turn` reports; a test sets it to the turn it keeps running. */
   active: null as { request_id: string; session_id: string } | null,
   /** Every `ai_turn_start`, including one the backend refuses. */
@@ -132,6 +135,8 @@ function installBackend() {
         if (backend.snapshot) return backend.snapshot;
         return { sha: "a".repeat(64) };
       }
+      case "get_project": return { ...makeSnapshot(), ...backend.projectBase };
+      case "workspace_current": return { path: null, detached: true, projects: [], selection_epoch: backend.projectBase?.workspace_epoch };
       case "ai_attach_media": return ATTACHMENT;
       case "workspace_open": return { path: String(typed.path ?? ""), name: "other", detached: false, projects: [] };
       case "workspaces_list": return [];
@@ -190,6 +195,7 @@ beforeEach(() => {
   backend.calls = [];
   backend.sessions = [];
   backend.snapshot = null;
+  backend.projectBase = null;
   backend.active = null;
   backend.starts = 0;
   backend.refuseStart = null;
@@ -260,6 +266,7 @@ describe("a message composed while a turn runs", () => {
   });
 
   it("starts one turn when two flushes race for the queue", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
     await mount();
     await startTurn("first");
     backend.hold = false;
@@ -288,6 +295,7 @@ describe("a message composed while a turn runs", () => {
   });
 
   it("keeps the message queued when its turn is superseded before it starts", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
     await mount();
     await startTurn("first");
     backend.hold = false;
@@ -310,6 +318,26 @@ describe("a message composed while a turn runs", () => {
 
     await waitFor(() => expect(queueTexts()).toEqual(["one"]));
     expect(backend.chatCalls).toHaveLength(1);
+  });
+
+  it("captures the queued message against the project left by the preceding turn", async () => {
+    backend.projectBase = SNAPSHOT_BASE;
+    await mount();
+    await startTurn();
+    await typeAndSend("next");
+    await waitFor(() => expect(queueTexts()).toEqual(["next"]));
+    expect(invokeMock).not.toHaveBeenCalledWith("sessions_snapshot", expect.anything());
+
+    const base = { ...SNAPSHOT_BASE, revision: 3, content_epoch: 8 };
+    store.applyPreviewSnapshot({ ...makeSnapshot(), ...base });
+    backend.hold = false;
+    backend.held.shift()!.resolve({ role: "assistant", content: "First answer." });
+
+    await waitFor(() => expect(backend.chatCalls).toHaveLength(2));
+    expect(invokeMock).toHaveBeenCalledWith("sessions_snapshot", { id: "s1", base });
+    expect(backend.chatCalls[1].messages.at(-1)).toMatchObject({
+      content: "next", dsl_sha: "a".repeat(64),
+    });
   });
 
   it("edits the queued text in place and sends the edit", async () => {

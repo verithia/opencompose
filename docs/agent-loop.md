@@ -1129,6 +1129,20 @@ the panel's provider layer decides that and the error carries `retryable`.
   started has saved the message: Retry and Continue resend it, and **Recall
   message** puts it back in the composer.
 
+### Project context and rewind points
+
+When the panel offers a project reader, a fresh turn includes the selected
+path and inspection instructions. The agent reads the relevant subtree.
+Without a reader the panel includes up to 8,000 UTF-16 code units of source
+and identifies a partial excerpt. A resumed turn keeps its saved prompt.
+
+For an existing conversation the panel requests a rewind point by session ID
+and document stamp. The host checks the session and captures committed text
+under the same lock. An outdated reference leaves the draft or queue entry
+intact. Only the digest and byte count return to the panel. A fresh turn
+uses one tool selection for discovery and dispatch. The host checks the
+same document stamp again when it captures the saved history position.
+
 ### Recalling a message
 
 Recall is offered only from a right-click on a person's own message, as
@@ -1150,16 +1164,18 @@ Then it cuts the conversation. When the cursor is already at or behind the
 recorded level there is nothing to undo, so the action behaves like a plain
 recall. If the cut fails after the cursor moved, the cursor, the document, its
 text, the dirty flag and both history stacks are put back exactly, and the
-window is sent the document under its new revision.
+window receives the recovery delta under its new revision. The successful
+undo and failed-cut recovery both use the editor’s checked subtree reply.
+A missed base requires a fresh read without repeating the cut.
 
 Undoing edits by anyone other than this conversation's own agent asks first.
-That call answers `needs_confirmation` with the grouped authors and counts plus
+That call answers `needs_confirmation` with up to eight author groups, a count of additional edits and
 a token naming the applied level and newest entry it described, and changes
 nothing. A call with `confirmed: true` echoes that token and proceeds only while
 the history still matches it; otherwise it is refused with `edits_changed`, so
 edits made while the dialog was open are never undone unlisted. The answer is a tagged
 result: `{status: "recalled", kept, message: {content, media?}, snapshot?,
-unsaved?}`, `{status: "needs_confirmation", others: [{author, count}]}` or
+unsaved?}`, `{status: "needs_confirmation", others: [{author, count}], more_edits?, token}` or
 `{status: "refused", reason}`. The reasons are `turn_running`, `batch_open`,
 `other_project`, `no_recorded_position`, `position_cleared`,
 `not_a_person_message`, `conversation_changed`, `edits_changed` and

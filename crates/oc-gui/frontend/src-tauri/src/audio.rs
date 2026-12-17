@@ -2802,7 +2802,7 @@ impl AudioState {
     /// the user wrote, so an export never hears the audition.
     fn project_for_playback(&self, project: &Project) -> Project {
         if let Some(selection) = &self.clip_track_solo {
-            return selection.score.clone();
+            return selection.score.as_ref().clone();
         }
         let Some((track, take)) = self.take_solo.as_ref() else {
             return project.clone();

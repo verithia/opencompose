@@ -11,7 +11,7 @@ use crate::ai::sessions::{
     Store,
 };
 use crate::ai_service::{AiError, AiErrorDetail};
-use crate::commands::AiProviderEntry;
+use crate::commands::{AiProviderEntry, DocumentBase};
 use crate::edit_history::HistoryMark;
 use crate::process_lock::{LockError, ProcessLock};
 use crate::state::OpenSessionLock;
@@ -411,12 +411,49 @@ pub(crate) fn refuse_while_running(
     Ok(())
 }
 
-/// Save the project DSL as it stands before a message is sent, so that message
-/// can be rolled back to later.
-#[tauri::command]
-pub fn sessions_snapshot(id: String, dsl: String) -> Result<Value, String> {
-    let sha = store().snapshot_dsl(&id, &dsl)?;
-    Ok(json!({ "sha": sha, "bytes": dsl.len() }))
+#[derive(serde::Serialize)]
+pub struct SessionSnapshot {
+    pub sha: String,
+    pub bytes: usize,
+}
+
+/// Save the document the panel saw when it sent the message.
+#[tauri::command(async)]
+pub fn sessions_snapshot(
+    id: String,
+    base: DocumentBase,
+    state: State<AppState>,
+) -> Result<Option<SessionSnapshot>, String> {
+    snapshot_for(&state, &id, base)
+}
+
+pub(crate) fn snapshot_for(
+    state: &AppState,
+    id: &str,
+    base: DocumentBase,
+) -> Result<Option<SessionSnapshot>, String> {
+    let dsl = {
+        let inner = state.lock_inner();
+        if !panel_turn_current(&inner, id, base) {
+            return Ok(None);
+        }
+        inner.dsl_source.clone()
+    };
+    let sha = store().snapshot_dsl(id, &dsl)?;
+    Ok(Some(SessionSnapshot {
+        sha,
+        bytes: dsl.len(),
+    }))
+}
+
+fn panel_turn_current(inner: &AppStateInner, id: &str, base: DocumentBase) -> bool {
+    base == DocumentBase::capture(inner)
+        && inner
+            .session_lock
+            .as_ref()
+            .is_some_and(|open| open.id == id)
+        && !inner.previewing()
+        && inner.transaction.is_none()
 }
 
 /// Read one saved DSL version back.
@@ -557,6 +594,8 @@ pub struct SavedTurnBinding<'a> {
     pub request_id: Option<&'a str>,
     pub incarnation: &'a str,
     pub project: Option<&'a Path>,
+    /// A fresh desktop prompt was prepared from this exact project and open session.
+    pub document_base: Option<DocumentBase>,
     /// Tokens of the tool list the request carries beside its messages
     /// ([`wire::offered_tool_tokens`]); 0 for a request without tools.
     pub tool_tokens: u64,
@@ -581,6 +620,8 @@ pub enum PrepareTurnError {
     Unreplayable,
     /// The conversation is bound to another project than the open one.
     Binding(BindingMismatch),
+    /// The desktop's source or conversation changed before admission.
+    StaleDocument,
     /// The store refused or failed.
     Store(String),
 }
@@ -592,6 +633,7 @@ impl PrepareTurnError {
             Self::Cancelled => "cancelled",
             Self::ContextOverflow { .. } => "context_overflow",
             Self::Binding(_) => "session_binding",
+            Self::StaleDocument => "stale_document",
             Self::Unreplayable | Self::Store(_) => "session_save",
         }
     }
@@ -609,6 +651,9 @@ impl std::fmt::Display for PrepareTurnError {
             ),
             Self::Unreplayable => formatter.write_str("The saved conversation cannot be replayed"),
             Self::Binding(mismatch) => formatter.write_str(&mismatch.message()),
+            Self::StaleDocument => {
+                formatter.write_str("The project or conversation changed before the turn started")
+            }
             Self::Store(message) => formatter.write_str(message),
         }
     }
@@ -818,6 +863,12 @@ where
         .map_err(background_failure)??;
     let (project, place, facts, source, outside, history) = {
         let inner = state.lock_inner();
+        if binding
+            .document_base
+            .is_some_and(|base| !panel_turn_current(&inner, session_id, base))
+        {
+            return Err(PrepareTurnError::StaleDocument);
+        }
         let project = project_of(None, &inner);
         let place = crate::commands::workspace::scoped_workspace(&inner, None);
         let outside = outside_changes(&meta, project.as_deref(), &inner, session_id);

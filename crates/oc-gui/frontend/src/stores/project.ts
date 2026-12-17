@@ -1008,15 +1008,15 @@ async function initProject() {
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
 }
 
+function captureDocumentBase() {
+  return replacementBase(appliedRevision);
+}
+
 /**
  * Give the open project another file. Its edit history moves with it, so the
  * history the panel shows stays; only the path and the title change.
  */
-function moveBase() {
-  return replacementBase(appliedRevision);
-}
-
-async function moveProject(to: string, base = moveBase()): Promise<boolean> {
+async function moveProject(to: string, base = captureDocumentBase()): Promise<boolean> {
   if (!base || !canChangeProjectPath()) return false;
   const release = holdProjectWrite(authored() ? "clip" : undefined);
   const epoch = projectLoadEpoch;
@@ -2911,7 +2911,8 @@ export const store = {
   routeOptions,
   captureLabelEdit,
   moveProject,
-  moveBase,
+  moveBase: captureDocumentBase,
+  captureDocumentBase,
   setProjectName,
   openFile,
   saveFile,

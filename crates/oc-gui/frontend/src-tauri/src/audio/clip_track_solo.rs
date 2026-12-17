@@ -6,10 +6,13 @@ use oc_dsl::{
     units::Rational,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
+#[derive(Clone)]
 pub(crate) struct ClipTrackSolo {
     pub(crate) tracks: Vec<TrackId>,
-    pub(crate) score: ast::Project,
+    // A tentative history move can retain the original graph for recovery.
+    pub(crate) score: Arc<ast::Project>,
     capabilities: Capabilities,
 }
 
@@ -64,7 +67,7 @@ impl ClipTrackSolo {
         }
         Ok(Some(Self {
             tracks,
-            score,
+            score: Arc::new(score),
             capabilities,
         }))
     }

@@ -1634,7 +1634,7 @@ fn level_of_finds_a_mark_on_either_side_of_the_cursor() {
 }
 
 #[test]
-fn entries_between_reads_only_the_requested_applied_levels() {
+fn applied_authors_cover_only_the_requested_applied_levels() {
     for journaled in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut stack = stack(journaled, dir.path());
@@ -1661,45 +1661,63 @@ fn entries_between_reads_only_the_requested_applied_levels() {
         if journaled {
             stack.sync_journal(&oc_dsl::serialize(&project)).unwrap();
         }
-        let entries = stack.entries_between(1, 3, &project.properties).unwrap();
-        assert_eq!(entries.len(), 2);
+        let mut authors = Vec::new();
+        stack
+            .for_each_applied_author(1, 3, |author| authors.push(author.clone()))
+            .unwrap();
         assert_eq!(
-            entries[0].0,
-            Author::Agent {
-                session: Some("s2".into())
-            }
+            authors,
+            [
+                Author::Agent {
+                    session: Some("s2".into())
+                },
+                Author::Agent {
+                    session: Some("s1".into())
+                },
+            ]
         );
-        assert_eq!(
-            entries[0].2.changes,
-            vec![Change::Tempo {
-                from: 110.0,
-                to: 120.0,
-            }]
-        );
-        assert_eq!(
-            entries[1].0,
-            Author::Agent {
-                session: Some("s1".into())
-            }
-        );
-        assert_eq!(
-            entries[1].2.changes,
-            vec![Change::Tempo {
-                from: 120.0,
-                to: 130.0,
-            }]
-        );
-        assert!(stack.entries_between(2, 1, &project.properties).is_err());
-        assert!(stack.entries_between(0, 4, &project.properties).is_err());
+        assert!(stack.for_each_applied_author(2, 1, |_| {}).is_err());
+        assert!(stack.for_each_applied_author(0, 4, |_| {}).is_err());
         stack.undo(&mut project).unwrap();
         if journaled {
             stack.sync_journal(&oc_dsl::serialize(&project)).unwrap();
         }
         assert!(
-            stack.entries_between(0, 3, &project.properties).is_err(),
+            stack.for_each_applied_author(0, 3, |_| {}).is_err(),
             "redo levels are not applied entries"
         );
     }
+}
+
+#[test]
+fn applied_author_scan_spans_disk_and_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&project_file(dir.path())).unwrap();
+    let entries: Vec<_> = (1..=200)
+        .map(|id| {
+            let mut value = entry(id);
+            value.author = Author::Client {
+                owner: format!("author-{id}"),
+            };
+            value
+        })
+        .collect();
+    journal.append(&entries).unwrap();
+    journal.write_state(130, SOURCE).unwrap();
+    let mut stack = UndoStack::new();
+    stack.attach_journal(journal).unwrap();
+    assert!(stack.undo_entries().len() < 130);
+    let mut authors = Vec::new();
+    stack
+        .for_each_applied_author(0, 4, |author| authors.push(author.clone()))
+        .unwrap();
+    assert_eq!(
+        authors,
+        entries[..4]
+            .iter()
+            .map(|entry| entry.author.clone())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

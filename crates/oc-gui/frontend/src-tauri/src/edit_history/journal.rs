@@ -359,6 +359,12 @@ struct Row {
     len: u64,
 }
 
+#[derive(Deserialize)]
+struct EntryAuthor {
+    id: u64,
+    author: Author,
+}
+
 /// Entries already indexed in an append-only file. Holding the open file
 /// keeps the range readable even if clearing history replaces the directory.
 pub(crate) struct JournalRange {
@@ -384,7 +390,19 @@ impl<W: Write> Write for JournalOutput<W> {
 }
 
 impl JournalRange {
-    pub(crate) fn entries(mut self) -> impl DoubleEndedIterator<Item = io::Result<StoredEntry>> {
+    pub(crate) fn entries(self) -> impl DoubleEndedIterator<Item = io::Result<StoredEntry>> {
+        self.read(|entry: &StoredEntry| entry.id)
+    }
+
+    pub(crate) fn authors(self) -> impl DoubleEndedIterator<Item = io::Result<Author>> {
+        self.read(|entry: &EntryAuthor| entry.id)
+            .map(|entry| entry.map(|entry| entry.author))
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(
+        mut self,
+        id: impl Fn(&T) -> u64,
+    ) -> impl DoubleEndedIterator<Item = io::Result<T>> {
         self.rows.into_iter().map(move |row| {
             let file = self.file.as_mut().expect("a nonempty range opens the file");
             if row.len > max_row_len() {
@@ -392,9 +410,9 @@ impl JournalRange {
             }
             file.seek(SeekFrom::Start(row.offset))?;
             let mut line = BufReader::new(file.take(row.len));
-            let entry: StoredEntry = serde_json::from_reader(&mut line)
+            let entry = serde_json::from_reader(&mut line)
                 .map_err(|error| io::Error::other(format!("history entry: {error}")))?;
-            if line.get_ref().limit() != 0 || entry.id != row.id {
+            if line.get_ref().limit() != 0 || id(&entry) != row.id {
                 return Err(io::Error::other("history index does not match its entries"));
             }
             Ok(entry)

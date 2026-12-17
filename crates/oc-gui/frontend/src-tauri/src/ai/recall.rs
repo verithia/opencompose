@@ -1,9 +1,13 @@
 //! Cuts a saved conversation back to a person's message, optionally moving the
 //! project's history cursor with it.
 
-use crate::ai::agent_loop::host::{PROJECT_EVENT, scopeguard};
+use crate::agent_api::DesktopProjectNotification;
+use crate::ai::agent_loop::host::scopeguard;
 use crate::ai::sessions::Store;
 use crate::ai_service::Requests;
+use crate::commands::clip_reply::EditReply;
+use crate::commands::shared::{DocumentBase, snapshot_for_publication};
+use crate::edit_history::{Author, MAX_OUTSIDE_ENTRIES};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,7 +49,7 @@ impl RecallToken {
 /// One author whose edits a recall would undo, and how many.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecallOther {
-    pub author: crate::edit_history::Author,
+    pub author: Author,
     pub count: usize,
 }
 
@@ -81,17 +85,23 @@ pub enum RecallOutcome {
         kept: usize,
         message: RecallMessage,
         #[serde(skip_serializing_if = "Option::is_none")]
-        snapshot: Option<Box<crate::commands::shared::ProjectSnapshot>>,
+        snapshot: Option<Box<EditReply>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         unsaved: Option<String>,
     },
     NeedsConfirmation {
         others: Vec<RecallOther>,
+        #[serde(skip_serializing_if = "is_zero")]
+        more_edits: usize,
         token: RecallToken,
     },
     Refused {
         reason: RecallRefusal,
     },
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 impl RecallOutcome {
@@ -110,35 +120,29 @@ pub fn recall(
     request: RecallRequest,
 ) -> Result<RecallOutcome, String> {
     let state = app.state::<AppState>();
-    let revision = state.lock_inner().revision;
-    let outcome = recall_in(
+    let mut recovery = None;
+    let outcome = recall_with(
         &app.state::<Requests>(),
         &state,
         &Store::config(),
         session_id,
         request,
+        |store, point| store.cut_before_user(session_id, point),
+        &mut recovery,
     );
     // A cut that failed after moving the cursor puts the document back under a
     // new revision. The window hears it, so its next edit is not refused as
     // stale. A successful recall returns its snapshot to the caller instead.
-    if !matches!(outcome, Ok(RecallOutcome::Recalled { .. }))
-        && let Some(snapshot) = moved_since(&state, revision)
+    if let Some(publication) = recovery
+        && let Err(error) = app.emit("agent_project_changed", &publication)
     {
-        let _ = app.emit(PROJECT_EVENT, snapshot);
+        log::warn!("Recall rollback could not notify the GUI: {error}");
     }
     outcome
 }
 
-/// The document, when its revision moved past `revision`.
-fn moved_since(
-    state: &AppState,
-    revision: u64,
-) -> Option<crate::commands::shared::ProjectSnapshot> {
-    let inner = state.lock_inner();
-    (inner.revision != revision).then(|| crate::commands::shared::snapshot(&inner))
-}
-
 /// [`recall`] over its parts.
+#[cfg(test)]
 pub(crate) fn recall_in(
     requests: &Requests,
     state: &AppState,
@@ -153,6 +157,7 @@ pub(crate) fn recall_in(
         session_id,
         request,
         |store, point| store.cut_before_user(session_id, point),
+        &mut None,
     )
 }
 
@@ -172,6 +177,7 @@ fn recall_with(
         &Store,
         &crate::ai::sessions::turns::RecallPoint,
     ) -> Result<usize, crate::ai::sessions::turns::CutFailure>,
+    recovery: &mut Option<DesktopProjectNotification>,
 ) -> Result<RecallOutcome, String> {
     use crate::ai::sessions::turns::{CutFailure, RecallPointError};
 
@@ -198,7 +204,6 @@ fn recall_with(
     if request.undo_edits && inner.previewing() {
         return Ok(RecallOutcome::refused(RecallRefusal::PreviewOpen));
     }
-    let mut moved = false;
     let mut before = None;
     if request.undo_edits {
         let Some(recorded) = point.history_at.as_ref() else {
@@ -230,42 +235,40 @@ fn recall_with(
         }
         if applied > level {
             if !request.confirmed {
-                let entries =
-                    inner
-                        .undo
-                        .entries_between(level, applied, &inner.project.properties)?;
                 let mut others: Vec<RecallOther> = Vec::new();
-                for (author, _cause, _changes) in entries {
-                    let own = matches!(
-                        &author,
-                        crate::edit_history::Author::Agent { session: Some(session) }
-                            if session == session_id
-                    );
-                    if own {
-                        continue;
+                let mut more_edits = 0;
+                inner.undo.for_each_applied_author(level, applied, |author| {
+                    if matches!(author, Author::Agent { session: Some(session) } if session == session_id) {
+                        return;
                     }
-                    match others.iter_mut().find(|other| other.author == author) {
-                        Some(other) => other.count += 1,
-                        None => others.push(RecallOther { author, count: 1 }),
+                    if let Some(other) = others.iter_mut().find(|other| &other.author == author) {
+                        other.count += 1;
+                    } else if others.len() < MAX_OUTSIDE_ENTRIES {
+                        others.push(RecallOther {
+                            author: author.clone(),
+                            count: 1,
+                        });
+                    } else {
+                        more_edits += 1;
                     }
-                }
+                })?;
                 if !others.is_empty() {
-                    return Ok(RecallOutcome::NeedsConfirmation { others, token });
+                    return Ok(RecallOutcome::NeedsConfirmation {
+                        others,
+                        more_edits,
+                        token,
+                    });
                 }
             }
-            // Everything the move touches, so a failed cut puts it back
-            // exactly: both history stacks, the project, its text and the
-            // dirty flag.
+            // Keep the document, history cursor and live solo selection so a
+            // failed cut can recover a solo whose track is absent at the target.
             before = Some((
-                inner.project.clone(),
-                inner.authored.clone(),
-                inner.dsl_source.clone(),
-                inner.dirty,
+                snapshot_for_publication(&inner),
                 inner.discard_pending,
                 inner.undo.take_copy(),
+                inner.audio.clip_track_solo.clone(),
             ));
             inner.restore_level(level)?;
-            moved = true;
         }
     }
     // The session store never takes the document lock, so holding it here
@@ -285,14 +288,23 @@ fn recall_with(
         cut(store, &point)
     })();
     if let Err(error) = cut_result {
-        if let Some((project, authored, source, dirty, discard_pending, history)) = before {
-            inner.authored = authored;
-            inner.project = project;
+        if let Some((before, discard_pending, history, solo)) = before {
+            inner.authored = before.authored.clone();
+            inner.project = before.project.clone();
             inner.undo.put_back(history);
+            inner.audio.clip_track_solo = solo;
             inner.resync_after_history();
-            inner.dsl_source = source;
-            inner.dirty = dirty;
+            inner.dsl_source.clone_from(&before.dsl_source);
+            inner.dirty = before.dirty;
             inner.discard_pending = discard_pending;
+            *recovery = Some(DesktopProjectNotification {
+                snapshot: EditReply::between(
+                    DocumentBase::from_snapshot(&before),
+                    &before,
+                    snapshot_for_publication(&inner),
+                ),
+                replaces_document: false,
+            });
         }
         return match error {
             CutFailure::ConversationChanged => {
@@ -304,12 +316,17 @@ fn recall_with(
             CutFailure::Store(message) => Err(message),
         };
     }
-    let unsaved = if moved {
-        crate::commands::publish_restored(&mut inner).err()
+    let (snapshot, unsaved) = if let Some((before, _, _, _)) = before {
+        let unsaved = crate::commands::publish_restored(&mut inner).err();
+        let reply = EditReply::between(
+            DocumentBase::from_snapshot(&before),
+            &before,
+            snapshot_for_publication(&inner),
+        );
+        (Some(Box::new(reply)), unsaved)
     } else {
-        None
+        (None, None)
     };
-    let snapshot = moved.then(|| Box::new(crate::commands::shared::snapshot(&inner)));
     let message = RecallMessage {
         content: point.message["content"]
             .as_str()
@@ -539,11 +556,18 @@ mod tests {
     fn a_recall_and_undo_moves_the_cursor_back_and_a_redo_restores_the_edits() {
         let (_root, store, id, state, _path) = fixture_edited_as(true);
         let requests = Requests::default();
+        let revision = state.lock_inner().revision;
         let (kept, message, snapshot, unsaved) =
             recalled(recall_in(&requests, &state, &store, &id, with_undo(&state, 0)).unwrap());
         assert_eq!(kept, 0);
         assert_eq!(message.content, "first");
-        assert!(snapshot.is_some(), "the undone document is published");
+        let snapshot = snapshot.expect("the undone document is published");
+        assert_eq!(snapshot["edit_patch"]["base"]["revision"], revision);
+        assert_eq!(
+            snapshot["edit_patch"]["score"]["tracks"]["changed"],
+            json!([])
+        );
+        assert_ne!(snapshot["dsl_source"], state.lock_inner().dsl_source);
         assert!(unsaved.is_none());
         {
             let inner = state.lock_inner();
@@ -614,6 +638,43 @@ mod tests {
         assert_eq!(kept, 0);
         assert!(snapshot.is_some());
         assert_eq!(state.lock_inner().project.properties.tempo, 120.0);
+    }
+
+    #[test]
+    fn confirmation_bounds_the_author_list_and_counts_the_remaining_edits() {
+        let (_root, store, id, state, _path) = fixture();
+        for index in 0..MAX_OUTSIDE_ENTRIES + 1 {
+            let _author = crate::edit_history::act_as(Author::Client {
+                owner: format!("client-{index}"),
+            });
+            apply_edit(&state, &AFTER.replace("150", &(160 + index).to_string()));
+        }
+        let _own = crate::edit_history::act_as(Author::Agent {
+            session: Some(id.clone()),
+        });
+        apply_edit(&state, &AFTER.replace("150", "170"));
+        let outcome = recall_in(
+            &Requests::default(),
+            &state,
+            &store,
+            &id,
+            RecallRequest {
+                index: 0,
+                undo_edits: true,
+                confirmed: false,
+                token: None,
+            },
+        )
+        .unwrap();
+        let RecallOutcome::NeedsConfirmation {
+            others, more_edits, ..
+        } = outcome
+        else {
+            panic!("expected a confirmation");
+        };
+        assert_eq!(others.len(), MAX_OUTSIDE_ENTRIES);
+        assert_eq!(others[0].author, Author::Person);
+        assert_eq!(more_edits, 2, "only undisplayed outside edits are counted");
     }
 
     #[cfg(unix)]
@@ -742,6 +803,7 @@ mod tests {
             )
         };
         let requests = Requests::default();
+        let mut recovery = None;
         let error = recall_with(
             &requests,
             &state,
@@ -753,12 +815,18 @@ mod tests {
                     "the session store is read-only".into(),
                 ))
             },
+            &mut recovery,
         )
         .unwrap_err();
         assert!(error.contains("read-only"), "{error}");
         // The text is back under a new revision, which the window is told.
-        let moved = moved_since(&state, revision).expect("the revision moved");
-        assert_eq!(moved.dsl_source, source);
+        let wire = serde_json::to_value(recovery.expect("the revision moved")).unwrap();
+        assert_eq!(wire["replaces_document"], false);
+        let reply = &wire["snapshot"];
+        assert_eq!(reply["edit_patch"]["base"]["revision"], revision);
+        assert!(reply["revision"].as_u64().unwrap() > revision);
+        assert_eq!(reply["edit_patch"]["score"]["tracks"]["changed"], json!([]));
+        assert_eq!(reply["dsl_source"], "");
         let inner = state.lock_inner();
         assert_eq!(inner.dsl_source, source, "the exact text is back");
         assert_eq!(inner.project.properties.tempo, 150.0);
@@ -782,6 +850,80 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_recall_restores_clip_solo_when_the_rewind_removes_its_track() {
+        use crate::audio::clip_track_solo::ClipTrackSolo;
+        use crate::state::{UndoEdit, UndoScope, clip_document::Candidate};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("sessions"));
+        let id = store.create(None, None, Some("Recall"), None).unwrap().id;
+        let state = AppState::new();
+        let source = "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track original\n  clip: line [0 - 1]\n";
+        let path = root.path().join("Clip.ocp");
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                path.clone(),
+                Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        record_user(&state, &store, &id, "Add another track");
+        let edited = format!("{source}@track added\n  clip: line [1 - 2]\n");
+        let (track, solo_score) = {
+            let mut inner = state.lock_inner();
+            let project = &inner.authored.as_ref().unwrap().project;
+            let candidate = Candidate::parse_edit(edited.clone(), project).unwrap();
+            let revision = inner.revision;
+            inner
+                .commit_clip(
+                    candidate,
+                    UndoEdit::new("Add track", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap();
+            let project = &inner.authored.as_ref().unwrap().project;
+            let track = project.tracks[1].id;
+            let solo =
+                ClipTrackSolo::prepare(project, &inner.project, vec![track], Default::default())
+                    .unwrap()
+                    .unwrap();
+            let score = oc_dsl::serialize(&solo.score);
+            inner.audio.clip_track_solo = Some(solo);
+            (track, score)
+        };
+
+        let mut recovery = None;
+        let error = recall_with(
+            &Requests::default(),
+            &state,
+            &store,
+            &id,
+            with_undo(&state, 0),
+            |_, _| {
+                Err(crate::ai::sessions::turns::CutFailure::Store(
+                    "Cut failed".into(),
+                ))
+            },
+            &mut recovery,
+        )
+        .unwrap_err();
+        assert_eq!(error, "Cut failed");
+        let inner = state.lock_inner();
+        let solo = inner.audio.clip_track_solo.as_ref().unwrap();
+        assert_eq!(solo.tracks, [track]);
+        assert_eq!(oc_dsl::serialize(&solo.score), solo_score);
+        assert_eq!(inner.dsl_source, edited);
+        let wire = serde_json::to_value(recovery.unwrap()).unwrap();
+        assert_eq!(wire["snapshot"]["clip_solo_tracks"], json!([track]));
+        assert_eq!(store.view(&id).unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_changed_conversation_is_a_typed_refusal_and_puts_the_cursor_back() {
         let (_root, store, id, state, _path) = fixture_edited_as(true);
         let source = state.lock_inner().dsl_source.clone();
@@ -793,6 +935,7 @@ mod tests {
             &id,
             with_undo(&state, 0),
             |_, _| Err(crate::ai::sessions::turns::CutFailure::ConversationChanged),
+            &mut None,
         )
         .unwrap();
         assert_eq!(refused(outcome), RecallRefusal::ConversationChanged);
@@ -842,6 +985,7 @@ mod tests {
                     "the session store is read-only".into(),
                 ))
             },
+            &mut None,
         )
         .unwrap_err();
         let mut inner = state.lock_inner();

@@ -864,6 +864,7 @@ fn parse_turn(
         label,
         allowed: Vec::new(),
         project: Some(binding.project().to_path_buf()),
+        document_base: None,
         text_protocol: None,
     };
     Ok((start, binding))
