@@ -2476,9 +2476,32 @@ fn audio_requests_never_adopt_a_replacement_project_directory() {
     };
     oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.2; 48_000], 48_000).unwrap();
     let queued = capture_offline_snapshot(&state, None, &Default::default()).unwrap();
+    let loaded = oc_engine::block_source::prepare_project(&queued.project, Some(&root)).unwrap();
+    let media = crate::commands::shared::ProjectMedia::capture(&state.lock_inner());
+    assert!(
+        loaded
+            .audio_clips()
+            .iter()
+            .any(|clip| std::path::Path::new(&clip.file) == sample)
+    );
     std::fs::rename(&root, &moved).unwrap();
     std::fs::create_dir(&root).unwrap();
     oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.8; 48_000], 48_000).unwrap();
+    // A Play queued before the rename already has absolute sample paths.
+    {
+        use crate::render_thread::{LoadRoot, RenderCommand, RenderThreadHandle};
+        let worker = RenderThreadHandle::spawn(48_000);
+        worker.send(RenderCommand::ProjectChanged {
+            project: Box::new(loaded),
+            soundfont_path: PathBuf::new(),
+            root: Some(LoadRoot::Document(media)),
+            warm: false,
+        });
+        let error = worker
+            .wait_project_loaded(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.contains("original project folder"), "{error}");
+    }
     assert!(render().is_err(), "range published the other song's sample");
     assert!(!output.exists());
     assert!(capture_offline_snapshot(&state, None, &Default::default()).is_err());

@@ -73,9 +73,17 @@ impl ProjectMedia {
         let root = self.root();
         if root.is_none()
             && self.origin.is_some()
-            && oc_dsl::media::declarations(project)
-                .iter()
-                .any(|media| Path::new(&media.path).is_relative())
+            && oc_dsl::media::declarations(project).iter().any(|media| {
+                // Preparation may already have joined a relative sample to
+                // the captured folder before the load reached this worker.
+                let asset = Path::new(&media.path);
+                asset.is_relative()
+                    || self
+                        .path
+                        .as_deref()
+                        .and_then(Path::parent)
+                        .is_some_and(|parent| asset.starts_with(nonempty_root(parent)))
+            })
         {
             return Err("The original project folder changed or is inaccessible. Restore it or grant access before playing or rendering relative media.".into());
         }

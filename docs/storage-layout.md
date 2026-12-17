@@ -102,8 +102,9 @@ by relative path, restore the original folder to its path before saving a
 copy. A replacement folder at that path cannot supply the resources. Ordinary
 saves, including agent and quit saves, refuse to write in a replacement folder.
 
-Playback, preview and export check the folder again before opening relative
-media. If you opened only the project file, grant access to its original
+Playback, preview and export check the folder again before opening media
+inside it. This includes queued playback that already resolved a relative
+path. If you opened only the project file, grant access to its original
 folder and retry. OpenCompose can resume with pending edits when it can
 verify both the folder and the unchanged project file. A link to the same
 project in another folder cannot establish that the samples belong to it.
