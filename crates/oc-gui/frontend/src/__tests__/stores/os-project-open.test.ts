@@ -1,8 +1,9 @@
 import { beforeEach, afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { createRoot, createSignal } from "solid-js";
+import { createEffect, createRoot, createSignal } from "solid-js";
 import { invokeMock, listenMock, makeSavedFile, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { mountOsProjectOpen } from "../../stores/osProjectOpen";
 import { store } from "../../stores/project";
+import { workspaceStore } from "../../stores/workspace";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
 import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
 
@@ -12,6 +13,7 @@ let dispose: (() => void) | undefined;
 let stop: (() => void) | undefined;
 let dirty = false, failOpen = false, failSave = false;
 beforeEach(async () => {
+  workspaceStore.reset();
   pending = []; dirty = false; failOpen = false; failSave = false;
   invokeMock.mockClear(); listenMock.mockClear();
   invokeMock.mockImplementation(async (command: string, args?: unknown) => {
@@ -24,7 +26,11 @@ beforeEach(async () => {
     if (command === "save_file") { if (failSave) throw new Error("Save failed"); return makeSavedFile("/music/current.ocp"); }
     if (command === "clip_project") {
       if (failOpen) throw new Error("Open failed");
-      return { ...makeSnapshot({ name: "Opened" }), file_path: (args as { path: string }).path,
+      const { path, restoreWorkspace } = args as { path: string; restoreWorkspace?: boolean };
+      const workspace_scope = restoreWorkspace
+        ? { path: "/music", chosen: true, detached: false, selection_epoch: 1 }
+        : undefined;
+      return { ...makeSnapshot({ name: "Opened" }), file_path: path, workspace_scope,
         authored: { project: { tracks: [{ id: 7, name: "Keys", placements: [{ id: 21, name: "First" }] }], buses: [] }, playback_gap: null } };
     }
     if (command === "get_project") return {
@@ -54,7 +60,7 @@ describe("OS project delivery", () => {
     await Promise.resolve(); wake(); expect(opened()).toHaveLength(0); finish();
     await vi.waitFor(() => expect(opened()).toHaveLength(1));
     expect(opened()[0][1]).toEqual({
-      path: "/music/cold.ocp", create: false, expectedRevision: 0,
+      path: "/music/cold.ocp", create: false, expectedRevision: 0, restoreWorkspace: true,
       base: { document_start: 7, revision: 0, content_epoch: 9, save_epoch: 0 },
     });
     await vi.waitFor(() => expect(pending).toHaveLength(0));
@@ -65,6 +71,59 @@ describe("OS project delivery", () => {
     await vi.waitFor(() => expect(acked()).toHaveLength(1));
     pending.push({id:2,path:"/music/warm.ocp"}); wake();
     await vi.waitFor(() => expect(acked()).toHaveLength(2)); expect(opened()).toHaveLength(1);
+  });
+  it("publishes a cold command-line file and workspace together without reading the view twice", async () => {
+    const path = "/music/sub/startup.ocp";
+    const observed: [string | null, string | null][] = [];
+    const original = invokeMock.getMockImplementation()!;
+    let finish!: () => void;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "get_project") return { ...makeSnapshot(), file_path: null };
+      if (command === "take_startup_project") return path;
+      if (command === "workspace_current") return new Promise(resolve => {
+        finish = () => resolve({ path: "/music", chosen: true, detached: false, projects: [] });
+      });
+      return original(command, args);
+    });
+    createRoot(end => {
+      dispose = end;
+      createEffect(() => { observed.push([store.filePath(), workspaceStore.scopePath()]); });
+    });
+    const startup = store.initStartupProject(workspaceStore.publishScope);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(await startup).toBe(true);
+    await workspaceStore.init();
+    expect(observed.filter(([file]) => file === path)).toEqual([[path, "/music"]]);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "workspace_current")).toHaveLength(1);
+    finish();
+  });
+  it("keeps the committed warm scope when its listing fails", async () => {
+    const path = "/music/sub/next.ocp";
+    const observed: (string | null)[] = [];
+    const original = invokeMock.getMockImplementation()!;
+    let finish!: () => void;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "workspace_current") return new Promise((_resolve, reject) => {
+        finish = () => reject(new Error("Listing interrupted"));
+      });
+      return original(command, args);
+    });
+    createRoot(end => {
+      dispose = end;
+      createEffect(() => { observed.push(workspaceStore.scopePath()); });
+      stop = mountOsProjectOpen(Promise.resolve());
+    });
+    pending.push({ id: 1, path });
+    wake();
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    await vi.waitFor(() => expect(acked()).toHaveLength(1));
+    expect(store.filePath()).toBe(path);
+    expect(workspaceStore.scopePath()).toBe("/music");
+    finish();
+    await vi.waitFor(() => expect(workspaceStore.error()).toBe("Listing interrupted"));
+    expect(workspaceStore.scopePath()).toBe("/music");
+    expect(observed).toContain("/music");
+    expect(observed).not.toContain("/music/sub");
   });
   it("opens a score path as authored when delivered through the OS", async () => {
     expect(store.authored()).toBeFalsy();
@@ -127,6 +186,7 @@ describe("OS project delivery", () => {
     failOpen = true; pending.push({id:1,path:"/music/missing.ocp"}); mount();
     await vi.waitFor(() => expect(acked()).toHaveLength(1)); expect(store.filePath()).toBe("/music/current.ocp");
     expect(store.error()).toContain("Open failed");
+    expect(invokeMock.mock.calls.some(([command]) => command === "workspace_current")).toBe(false);
   });
   it("acknowledges a cancelled OS open while keeping a live field on a clean document", async () => {
     const [draft, setDraft] = createSignal<string | undefined>("room");

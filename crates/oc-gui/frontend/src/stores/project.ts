@@ -56,6 +56,12 @@ const authoredRows = createMemo(() => {
   const doc = authored();
   return doc ? clipRows(doc.project, projectClock(project.properties)) : [];
 });
+function findPlacement(id: number) {
+  for (const row of authoredRows()) {
+    const placement = row.placements.find(use => use.id === id);
+    if (placement) return placement;
+  }
+}
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -470,9 +476,11 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     }
     // A surviving placement ID identifies the same use after a source rewrite.
     const placement = selectedPlacementId();
+    const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
+    setAuthored(snap.authored);
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-    if (replacing || !authored()?.project.tracks.some(track => track.placements.length)) {
+    if (replacing || !hadPlacements) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(firstPlacement);
     } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
@@ -481,8 +489,9 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     } else if (!origin && snap.authored && snap.dsl_source !== dslSource()) {
       const pick = selectedClipPart();
       if (pick) {
-        const rows = clipRows(snap.authored.project, projectClock(snap.project.properties));
-        const use = rows.flatMap(row => row.placements).find(use => use.id === pick.placement);
+        // Resolve against the same memo as the timeline. A snapshot can reorder
+        // rows without changing the identity of the selected occurrence.
+        const use = findPlacement(pick.placement);
         const score = use?.kind === "notes" && use.clipId === pick.clip ? use.data as Score : undefined;
         const part = score?.instruments.find(part => part.id === pick.part);
         if (!score || !part || (pick.output !== undefined &&
@@ -494,7 +503,6 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       }
     }
     if (replacing || snap.file_path !== filePath()) resetPeaks();
-    setAuthored(snap.authored);
   });
   setDocumentRevision(appliedRevision);
   setDslSource(snap.dsl_source);
@@ -777,13 +785,13 @@ async function saveForUnsavedPrompt(): Promise<void> {
   }
 }
 
-async function initStartupProject(): Promise<boolean> {
+async function initStartupProject(publishWorkspace?: ProjectOpenScope["publishWorkspace"]): Promise<boolean> {
   let supplied = false;
   await initProject();
   try {
     const path = await api.takeStartupProject();
     supplied = !!path;
-    if (path) await openFile(path);
+    if (path) await openFile(path, "clip", undefined, { restoreWorkspace: true, publishWorkspace });
   } catch (e) { setError(String(e)); }
   await recoveryStore.checkOnStartup();
   return supplied;
@@ -868,17 +876,21 @@ async function newProjectAt(path: string, template: ProjectReader | "starter" = 
   return installNewProject(() => api.newProjectAt(path, template === "starter" ? template : undefined, base), owner);
 }
 
-function clipProject(path: string, create: boolean, owner?: DocumentDecision) {
+type ProjectOpenScope = { restoreWorkspace: boolean; publishWorkspace?: (scope: NonNullable<ProjectSnapshot["workspace_scope"]>) => void };
+
+function clipProject(path: string, create: boolean, owner?: DocumentDecision, scope?: ProjectOpenScope) {
   const expected = Math.max(0, appliedRevision);
   const base = replacementBase(expected);
-  return installNewProject(() => api.clipProject(path, create, expected, base), owner);
+  return installNewProject(() => api.clipProject(path, create, expected, base, scope?.restoreWorkspace), owner, scope?.publishWorkspace);
 }
 
 function allowsReplacement(owner: DocumentDecision) {
   return owner.current() && owner.coversDrafts() && (dslDraft() === null || discardOnLoad === dslDraft());
 }
 
-async function installNewProject(create: () => Promise<ProjectSnapshot>, owner?: DocumentDecision): Promise<boolean> {
+async function installNewProject(
+  create: () => Promise<ProjectSnapshot>, owner?: DocumentDecision, publishWorkspace?: ProjectOpenScope["publishWorkspace"],
+): Promise<boolean> {
   const loadEpoch = await prepareProjectReplacement(owner);
   if (loadEpoch === null || loadEpoch !== projectLoadEpoch) return false;
   setLoading(true);
@@ -886,7 +898,12 @@ async function installNewProject(create: () => Promise<ProjectSnapshot>, owner?:
   try {
     const snap = await create();
     if (loadEpoch !== projectLoadEpoch) return false;
-    applySnapshot(snap, loadEpoch);
+    const applied = batch(() => {
+      const accepted = applySnapshot(snap, loadEpoch);
+      if (accepted && snap.workspace_scope) publishWorkspace?.(snap.workspace_scope);
+      return accepted;
+    });
+    if (!applied) return false;
     void restoreLoopForProject(filePath());
     clearUndoHistory();
     setSelectedTrackIndex(null);
@@ -912,8 +929,10 @@ async function setProjectName(name: string): Promise<boolean> {
   } catch (e) { setError(String(e)); return false; }
 }
 
-async function openFile(path: string, reader: ProjectReader = "clip", owner?: DocumentDecision): Promise<boolean> {
-  if (reader === "clip") return clipProject(path, false, owner);
+async function openFile(
+  path: string, reader: ProjectReader = "clip", owner?: DocumentDecision, scope?: ProjectOpenScope,
+): Promise<boolean> {
+  if (reader === "clip") return clipProject(path, false, owner, scope);
   const expected = Math.max(0, appliedRevision);
   const base = replacementBase(expected);
   const loadEpoch = await prepareProjectReplacement(owner);

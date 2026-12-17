@@ -23,6 +23,16 @@ export function midiNoteName(note: number): string {
   return `${pitch}${Math.floor(note / 12) - 1}`;
 }
 
+/** Written pitch chosen by the clip editor on insertion or transposition. */
+export function authoredMidiNoteName(note: number): string {
+  // Use the accidental defaults in oc_dsl::ast::Pitch::from_midi.
+  return midiNoteName(note).replace("D#", "Eb").replace("G#", "Ab").replace("A#", "Bb");
+}
+
+export function pitchLabel(name: string): string {
+  return name.replaceAll("#", "♯").replaceAll("b", "♭");
+}
+
 /** Alphanumerics only, lower case — the engine's key normalization. */
 function normalizeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");

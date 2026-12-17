@@ -212,6 +212,23 @@ pub fn monitor_latency_frames(device_buffer_frames: u64, chain_latency_frames: u
 // Commands from main thread → render thread
 // ============================================================================
 
+/// A document can wait in the load queue while its directory is moved.
+/// Standalone audio harnesses can also load a score directly from a directory.
+pub enum LoadRoot {
+    Document(crate::commands::shared::ProjectMedia),
+    Directory(PathBuf),
+}
+
+impl LoadRoot {
+    fn resolve(root: Option<Self>, project: &Project) -> Result<Option<PathBuf>, String> {
+        match root {
+            None => Ok(None),
+            Some(Self::Directory(path)) => Ok(Some(path)),
+            Some(Self::Document(media)) => Ok(media.for_score(project)?.map(PathBuf::from)),
+        }
+    }
+}
+
 /// Commands sent from the main thread to the render thread.
 pub enum RenderCommand {
     #[cfg(test)]
@@ -244,7 +261,7 @@ pub enum RenderCommand {
         soundfont_path: PathBuf,
         /// Directory the project's relative media paths resolve against. The
         /// worker holds no panel state, so the load carries its own.
-        root: Option<PathBuf>,
+        root: Option<LoadRoot>,
         /// Pre-render the opening lookahead while stopped (warm-up on load).
         warm: bool,
     },
@@ -252,13 +269,13 @@ pub enum RenderCommand {
     TrackPreviewChanged {
         project: Box<Project>,
         soundfont_path: PathBuf,
-        root: Option<PathBuf>,
+        root: Option<LoadRoot>,
         start_frame: u64,
     },
     SavedRackMacro {
         project: Box<Project>,
         soundfont_path: PathBuf,
-        root: Option<PathBuf>,
+        root: Option<LoadRoot>,
         warm: bool,
         edit: RackMacroEdit,
     },
@@ -4236,7 +4253,9 @@ fn render_loop(
                     playback.project_loads.fetch_add(1, Ordering::Relaxed);
                     warm_stage = false;
                     state.clear_seek_history(&playback.first_block);
-                    match state.load_track_preview(&project, soundfont_path, root, start_frame) {
+                    match LoadRoot::resolve(root, &project).and_then(|root| {
+                        state.load_track_preview(&project, soundfont_path, root, start_frame)
+                    }) {
                         Ok(()) => {
                             preview_refused = false;
                             state.playing = false;
@@ -4278,6 +4297,16 @@ fn render_loop(
                         report.queued = report.queued.saturating_sub(1);
                         report.error = None;
                     }
+                    let root = match LoadRoot::resolve(root, &project) {
+                        Ok(root) => root,
+                        Err(error) => {
+                            let run = state
+                                .playing
+                                .then(|| playback.play_applied.load(Ordering::Acquire));
+                            discard_failed_graph(&mut state, &playback, error, run);
+                            continue;
+                        }
+                    };
                     if state.playing
                         && rack_macro.as_ref().is_some_and(|edit| {
                             state.try_commit_rack_macro(

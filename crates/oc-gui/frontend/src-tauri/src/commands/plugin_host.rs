@@ -272,7 +272,7 @@ pub(crate) struct ClapPlaybackPreparation {
     pub(crate) project: ast::Project,
     pub(crate) revision: u64,
     pub(crate) content_epoch: u64,
-    pub(crate) file_path: Option<std::path::PathBuf>,
+    pub(crate) media: super::shared::ProjectMedia,
     pub(crate) warnings: Vec<String>,
     sample_rate: u32,
 }
@@ -280,7 +280,7 @@ impl ClapPlaybackPreparation {
     pub(crate) fn matches(&self, inner: &crate::state::AppStateInner) -> bool {
         inner.revision == self.revision
             && inner.content_epoch == self.content_epoch
-            && inner.file_path == self.file_path
+            && inner.file_path == self.media.path
             && inner.audio.sample_rate == self.sample_rate
     }
 }
@@ -316,7 +316,7 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 project: inner.project.clone(),
                 revision: inner.revision,
                 content_epoch: inner.content_epoch,
-                file_path: inner.file_path.clone(),
+                media: super::shared::ProjectMedia::capture(&inner),
                 warnings,
                 sample_rate: inner.audio.sample_rate,
             },
@@ -336,10 +336,7 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
             stamp,
             &project,
             preparation.sample_rate,
-            preparation
-                .file_path
-                .as_deref()
-                .and_then(std::path::Path::parent),
+            preparation.media.root(),
         )?;
         if capabilities.native_outputs.is_empty() {
             if let Some(gap) = gap {
@@ -384,7 +381,7 @@ pub(crate) struct PluginLoadPlan {
     pub(crate) sample_rate: u32,
     revision: u64,
     content_epoch: u64,
-    file_path: Option<std::path::PathBuf>,
+    media: super::shared::ProjectMedia,
     load_epoch: u64,
 }
 
@@ -394,7 +391,7 @@ impl PluginLoadPlan {
             && load_epoch == self.load_epoch
             && inner.revision == self.revision
             && inner.content_epoch == self.content_epoch
-            && inner.file_path == self.file_path
+            && inner.file_path == self.media.path
             && inner
                 .project
                 .presets
@@ -506,14 +503,14 @@ pub(crate) fn plugin_load_plan(
         sample_rate: inner.audio.sample_rate,
         revision: inner.revision,
         content_epoch: inner.content_epoch,
-        file_path: inner.file_path.clone(),
+        media: super::shared::ProjectMedia::capture(&inner),
         load_epoch,
     })
 }
 
 /// Instantiate the planned plugin; slow and therefore never called under the app lock.
 fn instantiate_plugin(plan: &PluginLoadPlan) -> Result<LoadedPlugin, String> {
-    let project_root = plan.file_path.as_deref().and_then(std::path::Path::parent);
+    let project_root = plan.media.root();
     // An AudioUnit is addressed by its component name, not by a bundle path.
     #[cfg(target_os = "macos")]
     if plan.format == oc_host::PluginFormat::Au {
@@ -1024,7 +1021,7 @@ async fn translated_preset_output_ports(
             std::path::Path::new(""),
             plan.sample_rate,
             120.0,
-            plan.file_path.as_deref().and_then(std::path::Path::parent),
+            plan.media.root(),
         )?;
         let ports = source.output_ports();
         let state = handle.state::<AppState>();

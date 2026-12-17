@@ -13,6 +13,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { store, type ProjectReader } from "./project";
 import { i18n } from "./i18n";
 import { directoryOf } from "../ai/sessions";
+import type { ProjectWorkspaceScope } from "../types/project";
 
 /** One `.ocp` file in the workspace. */
 export interface WorkspaceProject {
@@ -123,24 +124,36 @@ function startSurface(): boolean {
 }
 
 async function init(): Promise<void> {
-  try {
-    const answer = workspaceView(await invoke("workspace_current"));
-    if (answer) setView(answer);
-  } catch (e) {
-    setError(errorText(e));
-  } finally {
-    setAsked(true);
-  }
+  // A command-line open already staged this view with the document.
+  if (!view()) await syncView();
+  setAsked(true);
   await refresh();
 }
 
-/** Re-reads the view, so a chooser opened later is never stale. */
+/** Publish the scope from the same native commit as the document. */
+function publishScope(scope: ProjectWorkspaceScope): Promise<void> {
+  const previous = view();
+  const sameFolder = previous && previous.path === scope.path && previous.chosen === scope.chosen
+    && previous.detached === scope.detached;
+  setView({
+    ...(sameFolder ? previous : { exists: !!scope.path, projects: [], total_projects: 0 }),
+    ...scope,
+  });
+  return syncView();
+}
+
+/** Ignore listings from superseded documents or folder selections. */
 async function syncView(): Promise<void> {
+  const previous = view();
+  const generation = store.documentIdentity().generation;
+  const file = store.filePath();
+  const current = () => previous === view() && generation === store.documentIdentity().generation
+    && file === store.filePath();
   try {
     const answer = workspaceView(await invoke("workspace_current"));
-    if (answer) setView(answer);
+    if (answer && current()) setView(answer);
   } catch (e) {
-    setError(errorText(e));
+    if (current()) setError(errorText(e));
   }
 }
 
@@ -195,6 +208,10 @@ async function openProject(
   };
   try {
     if (!await store.confirmDiscardChanges(owner)) return false;
+    const listed = view();
+    const nested = path !== null && path === store.filePath()
+      && listed?.chosen && listed.path && listed.path !== directoryOf(path)
+      && listed.projects.some(project => project.path === path);
     if (path === null) {
       const current = projectPickerTarget();
       const { open: pick } = await import("@tauri-apps/plugin-dialog");
@@ -219,7 +236,8 @@ async function openProject(
     }
     // A rejected document must leave the conversation scope and recents alone.
     if (source === "workspace") {
-      if (!await open(path, "project")) store.setError(error());
+      if (nested) await syncView();
+      else if (!await open(path, "project")) store.setError(error());
       setChooserOpen(false);
     }
     return true;
@@ -344,6 +362,7 @@ export const workspaceStore = {
   failedFolder,
   chooserOpen,
   init,
+  publishScope,
   refresh,
   open,
   openProject,

@@ -50,6 +50,7 @@ fn history_relocation_blocks_replacement_and_both_phases_of_save() {
         .begin_history_move(crate::project_data::PendingRelocation {
             from: from.clone(),
             to: to.clone(),
+            source_key: None,
             how: crate::project_data::Relocation::Move,
         });
     let previous = oc_dsl::parse(SONG).unwrap();
@@ -101,6 +102,238 @@ fn a_save_refuses_a_project_file_changed_outside_the_app() {
         std::fs::read_to_string(path).unwrap(),
         "@project \"External writer\"\n  tempo: 90\n"
     );
+}
+
+#[test]
+fn score_save_as_also_works_after_the_parent_directory_moves() {
+    let dir = TempDir::new("save-as-score-after-move");
+    let source = dir.path().join("before");
+    std::fs::create_dir_all(&source).unwrap();
+    let state = state_with_project(SONG, &source);
+    let initial = save_document(None, &state, None).unwrap();
+    let expected = std::fs::read(&initial.path).unwrap();
+    std::fs::rename(&source, dir.path().join("after")).unwrap();
+    let destination = dir.path().join("Score.ocp");
+    let saved = save_document(Some(destination.display().to_string()), &state, None).unwrap();
+    assert!(saved.published);
+    assert_eq!(std::fs::read(&destination).unwrap(), expected);
+    assert_eq!(state.lock_inner().file_path.as_ref(), Some(&destination));
+}
+
+#[test]
+fn score_save_as_recovers_after_its_original_folder_moves() {
+    let dir = TempDir::new("score-save-after-folder-move");
+    let root = dir.path().join("original");
+    std::fs::create_dir_all(&root).unwrap();
+    let original = root.join("Song.ocp");
+    std::fs::write(&original, SONG).unwrap();
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::open_project(&mut inner, SONG, Some(original.clone())).unwrap();
+        inner.project.properties.tempo = 130.0;
+        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.bump_revision();
+        inner.dirty = true;
+    }
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    assert!(save_document(None, &state, None).is_err());
+    assert!(!original.exists());
+
+    let recovered = dir.path().join("Recovered.ocp");
+    let result = save_document(Some(recovered.display().to_string()), &state, None).unwrap();
+    assert!(result.published);
+    let reopened = oc_dsl::parse(&std::fs::read_to_string(&recovered).unwrap()).unwrap();
+    assert_eq!(reopened.properties.tempo, 130.0);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("Song.ocp")).unwrap(),
+        SONG
+    );
+    assert!(!state.lock_inner().dirty);
+}
+
+#[test]
+fn agent_and_quit_flush_do_not_publish_in_a_recreated_project_folder() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = TempDir::new("flush-after-folder-move");
+    let root = dir.path().join("original");
+    std::fs::create_dir_all(&root).unwrap();
+    let original = root.join("Song.ocp");
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        inner.dirty = true;
+    }
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    assert!(crate::project_persist::flush_state(&state).is_err());
+    crate::project_persist::flush_exit(&state);
+    assert!(!original.exists());
+    assert!(!crate::project_persist::backup_path(&original).exists());
+    assert_eq!(
+        std::fs::read_to_string(moved.join("Song.ocp")).unwrap(),
+        SONG
+    );
+    assert!(state.lock_inner().dirty);
+}
+
+#[test]
+fn save_as_recovers_a_self_contained_project_after_its_folder_moves() {
+    use crate::state::clip_document::Candidate;
+    use crate::state::{UndoEdit, UndoScope};
+
+    let dir = TempDir::new("save-as-after-folder-move");
+    let root = dir.path().join("original");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let original = nested.join("Song.ocp");
+    let state = crate::state::AppState::new();
+    let edited = SONG.replace("120", "130");
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let before = &inner.authored.as_ref().unwrap().project;
+        let next = Candidate::parse_edit(edited.clone(), before).unwrap();
+        let revision = inner.revision;
+        inner
+            .commit_clip(
+                next,
+                UndoEdit::new("Tempo", UndoScope::Project),
+                revision,
+                None,
+            )
+            .unwrap();
+    }
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    assert!(save_document(None, &state, None).is_err());
+    assert!(state.lock_inner().dirty);
+
+    let target = dir.path().join("Recovered.ocp");
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
+    assert!(saved.published);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), edited);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("nested/Song.ocp")).unwrap(),
+        SONG
+    );
+    assert!(!original.exists());
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_deref(), Some(target.as_path()));
+    assert!(!inner.dirty);
+}
+
+#[test]
+fn save_as_does_not_bind_relative_media_to_a_different_file_after_its_folder_moves() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = TempDir::new("save-as-missing-relative-media");
+    let root = dir.path().join("original");
+    let nested = root.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let original = nested.join("Song.ocp");
+    let source = "@project\n@clip hit | sample: \"hit.wav\"\n@track drums\n  clip: hit [0 - 1]\n";
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        inner.dirty = true;
+    }
+    std::fs::write(nested.join("hit.wav"), b"original media").unwrap();
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    let target = dir.path().join("Recovered.ocp");
+    let other_media = dir.path().join("hit.wav");
+    std::fs::write(&other_media, b"different media").unwrap();
+
+    assert!(save_document(Some(target.display().to_string()), &state, None).is_err());
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(other_media).unwrap(), b"different media");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("hit.wav"), b"replacement media").unwrap();
+    let clean_target = dir.path().join("clean");
+    std::fs::create_dir(&clean_target).unwrap();
+    let clean_project = clean_target.join("Recovered.ocp");
+    assert!(save_document(Some(clean_project.display().to_string()), &state, None).is_err());
+    assert!(save_document(None, &state, None).is_err());
+    assert!(!clean_project.exists());
+    assert!(!clean_target.join("hit.wav").exists());
+    assert!(!original.exists());
+    assert_eq!(
+        std::fs::read(nested.join("hit.wav")).unwrap(),
+        b"replacement media"
+    );
+    let inner = state.lock_inner();
+    assert_eq!(inner.file_path.as_deref(), Some(original.as_path()));
+    assert!(inner.dirty);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_copies_the_original_note_when_its_folder_is_redirected() {
+    use crate::ai::project_instructions;
+    use crate::state::clip_document::Candidate;
+
+    let dir = TempDir::new("save-as-redirected-notes");
+    let root = dir.path().join("original");
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let _notes = project_instructions::test_root(&dir.path().join("notes"));
+    let original = root.join("Song.ocp");
+    let other_project = other.join("Song.ocp");
+    std::fs::write(&other_project, SONG).unwrap();
+    let state = crate::state::AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            original.clone(),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let notes = project_instructions::Store::config();
+    notes.save(&original, "Original note").unwrap();
+    notes.save(&other_project, "Unrelated note").unwrap();
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &root).unwrap();
+
+    let target = dir.path().join("Recovered.ocp");
+    let saved = save_document(Some(target.display().to_string()), &state, None).unwrap();
+    assert!(saved.published);
+    assert_eq!(notes.load(&target).unwrap().text, "Original note");
+    assert_eq!(notes.load(&other_project).unwrap().text, "Unrelated note");
+    assert_eq!(std::fs::read_to_string(&other_project).unwrap(), SONG);
 }
 
 #[test]

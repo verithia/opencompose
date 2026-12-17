@@ -99,6 +99,9 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
     const pointerId = event.pointerId;
     const move = (next: PointerEvent) => {
       if (drag !== owned || next.pointerId !== pointerId) return;
+      // Capture can deliver a hover before pointerup. Keep both the value
+      // and the origin of the next relative step at the last held sample.
+      if ((next.buttons & 1) === 0 || !Number.isFinite(next.clientY)) return;
       const sensitivity = next.shiftKey ? 0.1 : 1;
       drag.position = Math.max(0, Math.min(1, drag.position + (drag.lastY - next.clientY) / 160 * sensitivity));
       drag.lastY = next.clientY;

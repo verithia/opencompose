@@ -880,6 +880,7 @@ fn clip_command(name: &str) -> bool {
                 | "create_insert_automation_clip"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
+                | "clip_replace_preset"
                 | "new_project_at"
                 | "open_file"
                 | "save_file"

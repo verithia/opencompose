@@ -79,6 +79,20 @@ tinted header to reduce paint work. Moving a score audio clip at constant
 tempo shifts its block and reuses its waveform canvas. With a tempo map,
 the waveform updates to follow the clip's position during the drag.
 
+An OS or command-line clip open carries the committed workspace scope in
+the project snapshot. The store publishes these together. The native host
+checks the selected folder and its identity before restoring it. Directory
+listing runs separately and the store ignores replies for an earlier
+document or folder. Recent entries never broaden a conversation scope.
+
+The clip editor keeps the selection by placement, instrument and output.
+History and attached edits use the reconciled IDs in the published document.
+The editor resolves those IDs against the timeline rows. Changing a preset
+uses the scoped edit owner to validate the base, isolate an occurrence when
+requested and publish one history entry. The command checks the old preset
+identity, pad mapping, output compatibility and control targets. The shared
+publication check rejects a new playback gap.
+
 The clip route picker binds its choices to the document base, placement,
 instrument output, edit scope and send being replaced. Native validation
 resolves the existing buses and Master against the same audio, sidechain and

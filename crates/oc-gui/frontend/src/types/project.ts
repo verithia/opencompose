@@ -850,7 +850,15 @@ export type ParamValue =
 
 export type ParameterTargetStamp = string & { readonly __parameterTargetStamp: unique symbol };
 
+export interface ProjectWorkspaceScope {
+  path: string | null;
+  selection_epoch: number;
+  chosen: boolean;
+  detached: boolean;
+}
+
 export interface ProjectSnapshot {
+  workspace_scope?: ProjectWorkspaceScope;
   /** Revision at installation, stable through edits and saves. */
   document_start?: number;
   workspace_epoch?: number;

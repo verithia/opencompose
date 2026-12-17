@@ -363,6 +363,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::clip_route_options,
             commands::clip_instrument_sources,
             commands::clip_add_instrument,
+            commands::clip_replace_preset,
             commands::clip_project,
             commands::update_clip_source,
             commands::new_project_at,

@@ -298,6 +298,7 @@ pub async fn clip_project(
     create: bool,
     expected_revision: u64,
     base: Option<super::shared::DocumentBase>,
+    restore_workspace: Option<bool>,
     app: tauri::AppHandle,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let state = app.state::<AppState>();
@@ -307,7 +308,12 @@ pub async fn clip_project(
     let load_epoch = begin_project_load(&state);
     let path = PathBuf::from(path);
     let input = path.clone();
-    let (candidate, lease) = run_open(move || {
+    let restore_workspace = restore_workspace == Some(true) && !create;
+    let launch = restore_workspace.then(|| {
+        let inner = state.lock_inner();
+        (inner.file_path.clone(), inner.workspace_forget_epoch)
+    });
+    let (candidate, lease, scope) = run_open(move || {
         use crate::state::clip_document::Candidate;
         let mut lease = ProjectLease::acquire(&input).map_err(ProjectError::from_lock)?;
         let candidate = if create {
@@ -324,12 +330,22 @@ pub async fn clip_project(
             let source = read_project_source(&mut lease)?;
             Candidate::parse(source).map_err(|error| ProjectError::other(error.message))?
         };
-        Ok((candidate, lease))
+        let scope = launch.map(|(previous, epoch)| {
+            super::workspace::LaunchScope::prepare(&input, previous, epoch)
+        });
+        Ok((candidate, lease, scope))
     })
     .await?;
     save_before_replacement(&app);
-    let result = dispatch_replacement(app.clone(), load_epoch, move |inner| {
-        install_requested_clip_leased(inner, path, candidate, create, admitted, lease)?;
+    let result = dispatch_replacement(app.clone(), load_epoch, restore_workspace, move |inner| {
+        let install = |inner: &mut AppStateInner| {
+            install_requested_clip_leased(inner, path, candidate, create, admitted, lease)
+        };
+        if let Some(scope) = scope {
+            scope.install(inner, install)?;
+        } else {
+            install(inner)?;
+        }
         Ok(())
     })
     .await?;
@@ -509,7 +525,7 @@ pub async fn open_file(
     .await?;
     let parsed = started.elapsed();
     save_before_replacement(&app);
-    let snapshot = dispatch_replacement(app.clone(), load_epoch, move |inner| {
+    let snapshot = dispatch_replacement(app.clone(), load_epoch, false, move |inner| {
         install_requested_score_leased(inner, path.into(), project, text, admitted, lease)?;
         Ok(())
     })
@@ -655,7 +671,7 @@ pub(crate) async fn restore_project_on_main_thread(
     admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
     save_before_replacement(&app);
-    dispatch_replacement(app, load_epoch, move |inner| {
+    dispatch_replacement(app, load_epoch, false, move |inner| {
         admitted.check_open(inner)?;
         replace_project_with(inner, project, path, false, None, false)?;
         inner.dirty = true;
@@ -674,7 +690,7 @@ async fn create_project_on_main_thread(
     admitted: super::shared::DocumentBase,
 ) -> Result<ProjectSnapshot, ProjectError> {
     save_before_replacement(&app);
-    dispatch_replacement(app, load_epoch, move |inner| {
+    dispatch_replacement(app, load_epoch, false, move |inner| {
         create_requested_project(inner, path, starter, admitted)?;
         Ok(())
     })
@@ -710,6 +726,7 @@ fn save_before_replacement(app: &tauri::AppHandle) {
 async fn dispatch_replacement(
     app: tauri::AppHandle,
     load_epoch: u64,
+    restore_workspace: bool,
     apply: impl FnOnce(&mut AppStateInner) -> Result<(), ProjectError> + std::marker::Send + 'static,
 ) -> Result<ProjectSnapshot, ProjectError> {
     let handle = app.clone();
@@ -719,7 +736,10 @@ async fn dispatch_replacement(
         let result = commit_project_load(&state.project_load_epoch, load_epoch, || {
             let mut inner = state.lock_inner();
             apply(&mut inner)?;
-            let result = snapshot(&inner);
+            let mut result = snapshot(&inner);
+            if restore_workspace {
+                result.workspace_scope = Some(super::workspace::scope_snapshot(&inner));
+            }
             drop(inner);
             state.discard_range_cache_hold();
             state.audition.invalidate();
@@ -979,7 +999,15 @@ fn replace_project_unchecked_with_lease(
     } else if inner.file_path != path || path.is_none() {
         inner.project_file = None;
     }
+    if let Some(lease) = &lease {
+        inner.project_origin = Some(lease.origin.clone());
+    } else if inner.file_path != path || path.is_none() || inner.project_origin.is_none() {
+        inner.project_origin = path
+            .as_deref()
+            .map(crate::project_ownership::ProjectOrigin::capture);
+    }
     inner.file_path = path;
+    inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.dirty = false;
     // A replacement is a different document: an earlier Don't Save answer, and
     // the exit write it armed, belong to the one it replaced.
@@ -1121,6 +1149,8 @@ pub(crate) struct SaveRequest {
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
+    origin: Option<crate::project_ownership::ProjectOrigin>,
+    destination_origin: Option<crate::project_ownership::ProjectOrigin>,
     pub(crate) save_path: PathBuf,
     written_revision: Arc<AtomicU64>,
     save_epoch: u64,
@@ -1274,6 +1304,8 @@ fn capture_save(
         project: inner.project.clone(),
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
+        origin: inner.project_origin.clone(),
+        destination_origin: None,
         save_epoch: inner.save_epoch,
         discard_epoch: inner.discard_epoch,
         written_revision: inner.track_save_target(&save_path),
@@ -1324,19 +1356,22 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
-    if let Some(document) = &request.authored {
+    let file = if let Some(document) = &request.authored {
         let file = crate::project_resources::stage_clips_with_expectation(
             document,
             &request.dsl_source,
             request.old_path.as_deref(),
             &request.save_path,
             expected,
+            request.origin.as_ref(),
         )?;
         request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-        Ok(file)
+        file
     } else {
-        stage_score(request, library)
-    }
+        stage_score(request, library)?
+    };
+    request.destination_origin = Some(file.destination_origin.clone());
+    Ok(file)
 }
 
 fn stage_score(
@@ -1351,6 +1386,7 @@ fn stage_score(
         &request.save_path,
         Some(library),
         expected,
+        request.origin.as_ref(),
     )?;
     if let Some((project, source)) = prepared.rewritten {
         request.project = project;
@@ -1404,7 +1440,11 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         inner.dsl_source = request.dsl_source.clone();
         inner.bump_revision();
     }
+    if request.changes_path() || inner.project_origin.is_none() {
+        inner.project_origin = request.destination_origin.take();
+    }
     inner.file_path = Some(request.save_path.clone());
+    inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.project_file = request.published_fingerprint.clone();
     if request.authored.is_some() {
         inner.saved_clip.replace(
@@ -1425,6 +1465,10 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
             let pending = crate::project_data::PendingRelocation {
                 from,
                 to: request.save_path.clone(),
+                source_key: request
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.storage_key.clone()),
                 how: request.relocation,
             };
             inner.begin_history_move(pending.clone());
@@ -1639,7 +1683,7 @@ pub(crate) fn move_project_at(
         }
         Ok(())
     };
-    let from = {
+    let (from, origin) = {
         let inner = state.lock_inner();
         check_source(&inner)?;
         inner.refuse_in_preview().map_err(ProjectError::other)?;
@@ -1653,10 +1697,11 @@ pub(crate) fn move_project_at(
                 "Stop recording before moving the project.",
             ));
         }
-        inner
+        let path = inner
             .file_path
             .clone()
-            .ok_or_else(|| ProjectError::other("Save the project before moving it."))?
+            .ok_or_else(|| ProjectError::other("Save the project before moving it."))?;
+        (path, inner.project_origin.clone())
     };
     if to == from {
         return Ok((snapshot(&state.lock_inner()), false));
@@ -1681,6 +1726,9 @@ pub(crate) fn move_project_at(
     let check_move = |inner: &AppStateInner| {
         check_source(inner)?;
         if inner.file_path.as_ref() != Some(&from)
+            || origin
+                .as_ref()
+                .is_some_and(|origin| !origin.recover_resource_directory(&from))
             || inner
                 .project_file
                 .as_ref()
@@ -1711,6 +1759,7 @@ pub(crate) fn move_project_at(
         // The destination's lock is taken before the rename; a path another
         // process holds leaves the project where it is.
         let next_lock = acquire_project_lock(&to)?;
+        let next_origin = crate::project_ownership::ProjectOrigin::capture(&to);
         let pending = {
             let mut inner = state.lock_inner();
             check_move(&inner)?;
@@ -1731,13 +1780,16 @@ pub(crate) fn move_project_at(
                 })
                 .map_err(ProjectError::other)?;
             inner.saved_clip.renamed(&from, &to, file_sha.as_deref());
+            inner.project_origin = Some(next_origin);
             inner.file_path = Some(to.clone());
+            inner.audio.project_media = Some(super::shared::ProjectMedia::capture(&inner));
             inner.project_file = Some(source.fingerprint.clone());
             inner.save_epoch = inner.save_epoch.saturating_add(1);
             inner.project_lock = Some(next_lock);
             let pending = crate::project_data::PendingRelocation {
                 from: from.clone(),
                 to: to.clone(),
+                source_key: origin.as_ref().map(|origin| origin.storage_key.clone()),
                 how: crate::project_data::Relocation::Move,
             };
             inner.begin_history_move(pending.clone());

@@ -163,6 +163,8 @@ pub struct AudioState {
     /// Per-track incremental render cache — used for legacy offline renders (export, preview)
     pub render_cache: Option<RenderCache>,
     pub resource_root: Option<PathBuf>,
+    /// Document identity travels with deferred loads, including edits during Play.
+    pub(crate) project_media: Option<crate::commands::shared::ProjectMedia>,
     /// Background streaming render thread (used for main playback)
     pub render_thread: Option<RenderThreadHandle>,
     /// Whether we're using streaming mode (true) or legacy mode (false) for current playback
@@ -516,6 +518,7 @@ impl AudioState {
             render_dirty: true,
             render_cache: None,
             resource_root: None,
+            project_media: None,
             render_thread: None,
             streaming_active: false,
             playback_state: PlaybackState::Stopped,
@@ -1725,7 +1728,7 @@ impl AudioState {
             || stale_state;
         if did_render {
             let project = Box::new(self.project_for_playback(project));
-            let root = self.resource_root.clone();
+            let root = self.queued_root();
             let command = match target {
                 PlayTarget::Arrangement => RenderCommand::ProjectChanged {
                     project,
@@ -2776,6 +2779,14 @@ impl AudioState {
         self.retime_loop_on(&project.properties);
     }
 
+    fn queued_root(&self) -> Option<crate::render_thread::LoadRoot> {
+        use crate::render_thread::LoadRoot;
+        match &self.project_media {
+            Some(media) => Some(LoadRoot::Document(media.clone())),
+            None => self.resource_root.clone().map(LoadRoot::Directory),
+        }
+    }
+
     /// Eagerly build the project in the background and pre-render the opening
     /// lookahead so the next play only has to start the consumer.
     /// Call this after loading a project or a structural edit.
@@ -2878,7 +2889,7 @@ impl AudioState {
             rack_macro.filter(|_| self.playback_state == PlaybackState::Playing)
         {
             RenderCommand::SavedRackMacro {
-                root: self.resource_root.clone(),
+                root: self.queued_root(),
                 project: Box::new(playback),
                 soundfont_path,
                 warm,
@@ -2886,7 +2897,7 @@ impl AudioState {
             }
         } else {
             RenderCommand::ProjectChanged {
-                root: self.resource_root.clone(),
+                root: self.queued_root(),
                 project: Box::new(playback),
                 soundfont_path,
                 warm,

@@ -104,5 +104,5 @@ export function createRollZoom(
       <button type="button" data-zoom="row-in" aria-label={t("clipEditor.rowIn")} title={t("clipEditor.rowIn")} onClick={() => zoom(true, 1.25)}>↕+</button>
     </div>;
   }
-  return { Controls, board, height: () => height() ? height() + "px" : undefined };
+  return { Controls, board, height: () => height() ? height() + "px" : undefined, compact: () => (height() ?? 20) < 16 };
 }

@@ -311,8 +311,14 @@ export function workspaceScope(
 
 /** The directory a project file lives in. */
 export function directoryOf(path: string): string | null {
-  const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
-  return cut > 0 ? path.slice(0, cut) : null;
+  const drive = /^(?:[\\/]{2}[?.][\\/])?[a-z]:[\\/]/i.exec(path);
+  // Absolute drive and UNC forms identify Windows paths from their spelling.
+  const windows = drive !== null || path.startsWith("\\\\") || path.startsWith("//");
+  const slash = path.lastIndexOf("/");
+  const cut = windows ? Math.max(slash, path.lastIndexOf("\\")) : slash;
+  if (cut < 0) return null;
+  const rootLength = drive?.[0].length ?? (path.startsWith("/") ? 1 : 0);
+  return path.slice(0, Math.max(cut, rootLength)) || null;
 }
 
 /** The name a header shows for a directory: its own, never the whole path. */

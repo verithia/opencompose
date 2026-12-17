@@ -51,12 +51,14 @@ pub struct RelocationReport {
 pub(crate) struct PendingRelocation {
     pub(crate) from: PathBuf,
     pub(crate) to: PathBuf,
+    /// Save As retains the key observed when the original document was opened.
+    pub(crate) source_key: Option<String>,
     pub(crate) how: Relocation,
 }
 
 impl PendingRelocation {
     pub(crate) fn run(self) -> RelocationReport {
-        relocate(&self.from, &self.to, self.how)
+        relocate_from(&self.from, &self.to, self.how, self.source_key.as_deref())
     }
 }
 
@@ -64,6 +66,15 @@ impl PendingRelocation {
 /// fails is logged and keeps its data at the old path, which the stale sweep
 /// reports instead of losing. The history is a store like the rest.
 pub fn relocate(from: &Path, to: &Path, how: Relocation) -> RelocationReport {
+    relocate_from(from, to, how, None)
+}
+
+fn relocate_from(
+    from: &Path,
+    to: &Path,
+    how: Relocation,
+    source_key: Option<&str>,
+) -> RelocationReport {
     // The destination belongs to the project being opened; another process
     // holding it keeps the data where it is instead of mixing the two.
     let _to_lock =
@@ -85,8 +96,15 @@ pub fn relocate(from: &Path, to: &Path, how: Relocation) -> RelocationReport {
             }
         };
     let copy = how == Relocation::Copy;
-    let history = relocate_history(from, to, how);
-    let note = match crate::ai::project_instructions::Store::config().relocate(from, to, copy) {
+    let source_key = source_key
+        .map(str::to_owned)
+        .unwrap_or_else(|| super::path_key(from));
+    let history = relocate_history(from, to, how, &source_key);
+    let note = match crate::ai::project_instructions::Store::config().relocate_from_key(
+        &source_key,
+        to,
+        copy,
+    ) {
         Ok(_) if copy => StoreOutcome::Copied,
         Ok(_) => StoreOutcome::Moved,
         Err(error) => {
@@ -133,8 +151,8 @@ pub fn relocate(from: &Path, to: &Path, how: Relocation) -> RelocationReport {
 }
 
 /// Move or copy the history directory of `from` to the one for `to`.
-fn relocate_history(from: &Path, to: &Path, how: Relocation) -> StoreOutcome {
-    let source = journal::dir_for(from);
+fn relocate_history(from: &Path, to: &Path, how: Relocation, source_key: &str) -> StoreOutcome {
+    let source = journal::root().join(source_key);
     if !source.is_dir() {
         return StoreOutcome::Absent;
     }
