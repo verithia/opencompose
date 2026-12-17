@@ -54,8 +54,12 @@ fn request(
     .unwrap()
 }
 
-fn submit(state: &AppState, request: AutomationPointsRequest) -> Result<ProjectSnapshot, Issue> {
-    tauri::async_runtime::block_on(apply(state, request))
+fn submit(
+    state: &AppState,
+    request: AutomationPointsRequest,
+) -> Result<crate::commands::shared::ProjectSnapshot, Issue> {
+    tauri::async_runtime::block_on(apply(state, request))?;
+    Ok(crate::commands::snapshot(&state.lock_inner()))
 }
 
 fn points(project: &Project, index: usize) -> &[AutomationPoint] {

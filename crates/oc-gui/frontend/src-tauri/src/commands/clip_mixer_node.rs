@@ -210,7 +210,7 @@ pub(crate) async fn clip_edit_mixer_node(
     let mut inner = state.lock_inner();
     base.check(&inner)?;
     facts.check(&inner)?;
-    base.publish(&mut inner, next, label).map(Into::into)
+    base.publish(&mut inner, next, label)
 }
 
 #[cfg(test)]

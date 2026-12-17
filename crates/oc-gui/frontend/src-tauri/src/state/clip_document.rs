@@ -632,7 +632,7 @@ impl AppStateInner {
         expected: u64,
         owner: Option<&str>,
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
-    ) -> Result<(), Issue> {
+    ) -> Result<Option<super::PreviousDocument>, Issue> {
         let current = self
             .authored
             .as_ref()
@@ -661,7 +661,7 @@ impl AppStateInner {
         edit: UndoEdit,
         expected: u64,
         owner: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<super::PreviousDocument>, String> {
         self.refuse_in_preview()?;
         let current = self.authored.as_ref().ok_or("Expected a clip document")?;
         if expected != self.revision {
@@ -673,7 +673,7 @@ impl AppStateInner {
             return Err("Another editor owns the active transaction".into());
         }
         if self.dsl_source == next.source {
-            return Ok(());
+            return Ok(None);
         }
         // When a turn returns to its base, both the entry and its provisional
         // inverse must name the same identities that installation restores.
@@ -719,8 +719,7 @@ impl AppStateInner {
             self.undo
                 .push_clip_entry(entry, &next.document, &next.source);
         }
-        self.install_clip(next);
-        Ok(())
+        Ok(Some(self.install_clip(next)))
     }
     pub(super) fn undo_clip_step(&mut self) -> Result<(String, super::PreviousDocument), String> {
         let batch = self.transaction.as_mut().ok_or("no active transaction")?;
@@ -753,19 +752,11 @@ impl AppStateInner {
         }
         batch.clip_entry = Some(entry);
         let label = batch.label.clone();
-        let previous = self.install_clip_with(candidate, std::convert::identity);
+        let previous = self.install_clip(candidate);
         Ok((label, previous))
     }
 
-    pub(super) fn install_clip(&mut self, next: Candidate) {
-        self.install_clip_with(next, drop);
-    }
-
-    fn install_clip_with<T>(
-        &mut self,
-        next: Candidate,
-        retain: impl FnOnce(super::PreviousDocument) -> T,
-    ) -> T {
+    fn install_clip(&mut self, next: Candidate) -> super::PreviousDocument {
         let high_water = self
             .authored
             .as_ref()
@@ -781,8 +772,7 @@ impl AppStateInner {
         } else {
             (Some(next.document), next.score)
         };
-        // Normal edits release the displaced trees before playback preparation.
-        let previous = retain(self.replace_document(authored, score, next.source));
+        let previous = self.replace_document(authored, score, next.source);
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }
@@ -807,7 +797,7 @@ impl AppStateInner {
             self.authored.as_ref().ok_or("Workspace changed")?,
             &self.dsl_source,
         )?;
-        let previous = self.install_clip_with(candidate, std::convert::identity);
+        let previous = self.install_clip(candidate);
         // Only committed history restores may clear the edit's dirty flag.
         // Transactions, recovery and discard have their own policy.
         self.dirty = !self

@@ -164,7 +164,7 @@ fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, 
     .ok_or_else(target)
 }
 
-pub(super) async fn apply(state: &AppState, request: Request) -> Result<ProjectSnapshot, Issue> {
+pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditReply, Issue> {
     let base = request.base;
     let (project, source) = {
         let inner = state.lock_inner();

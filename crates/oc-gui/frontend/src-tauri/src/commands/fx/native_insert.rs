@@ -487,7 +487,7 @@ pub async fn create_insert_automation_clip(
             if let Err(error) = close_insert_automation_editor(session, app).await {
                 log::warn!("Could not close the hosted insert editor after capture: {error}");
             }
-            Ok(result.into())
+            Ok(result)
         }
     }
 }

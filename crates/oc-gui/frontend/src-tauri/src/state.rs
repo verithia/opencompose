@@ -1642,7 +1642,7 @@ pub struct MixerTouch {
     pub old_project: Project,
 }
 
-/// The document displaced by a successful history step. The desktop builds a
+/// The document displaced by a successful edit or history step. The desktop builds a
 /// delta against these owned trees without cloning a publication baseline.
 pub(crate) struct PreviousDocument {
     pub(crate) authored: Option<clip_document::ClipDocument>,
@@ -2016,6 +2016,7 @@ impl AppStateInner {
 
     /// Move the history cursor to `level` applied entries, loading entries
     /// outside the window from disk. Refused inside a batch.
+    #[cfg(test)]
     pub fn restore_level(&mut self, level: usize) -> Result<(), String> {
         self.restore_with_previous(level).map(drop)
     }

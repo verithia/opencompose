@@ -4,7 +4,7 @@ mod replace;
 use super::{
     clip_reply::EditReply,
     clip_scoped::{self, Base, Ids, Scope, body},
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
@@ -370,7 +370,7 @@ pub(crate) async fn clip_replace_preset(
     request: replace::Request,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditReply, Issue> {
-    replace::apply(&state, request).await.map(Into::into)
+    replace::apply(&state, request).await
 }
 
 #[tauri::command]
@@ -378,10 +378,10 @@ pub(crate) async fn clip_add_instrument(
     request: AddInstrument,
     state: tauri::State<'_, AppState>,
 ) -> Result<EditReply, Issue> {
-    apply(&state, request).await.map(Into::into)
+    apply(&state, request).await
 }
 
-async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
+async fn apply(state: &AppState, request: AddInstrument) -> Result<EditReply, Issue> {
     let font = state.lock_inner().audio.soundfont_path.clone();
     let stamp = request.source.inventory_stamp();
     clip_scoped::edit_if(

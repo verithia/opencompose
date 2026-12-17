@@ -1,5 +1,8 @@
 //! One revision-bound publication for an optional isolation and its content edit.
-use super::shared::{ProjectSnapshot, project_root, run_blocking, snapshot};
+use super::{
+    clip_reply::EditReply,
+    shared::{project_root, run_blocking},
+};
 use crate::state::{
     AppState, AppStateInner, UndoEdit, UndoScope,
     clip_document::{Candidate, Issue, PlaybackGap},
@@ -87,7 +90,7 @@ impl Base {
         inner: &mut AppStateInner,
         next: Option<Candidate>,
         label: &str,
-    ) -> Result<ProjectSnapshot, Issue> {
+    ) -> Result<EditReply, Issue> {
         self.publish_if(inner, next, label, PartialEq::eq)
     }
 
@@ -97,25 +100,21 @@ impl Base {
         next: Option<Candidate>,
         label: &str,
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
-    ) -> Result<ProjectSnapshot, Issue> {
+    ) -> Result<EditReply, Issue> {
         self.check(inner)?;
-        let patch = match &next {
-            Some(candidate) => super::clip_reply::Patch::capture(inner, candidate),
-            None => Some(super::clip_reply::Patch::unchanged(inner)),
-        };
-        if let Some(next) = next {
+        let base = Self::capture(inner);
+        let previous = if let Some(next) = next {
             inner.commit_playable_clip(
                 next,
                 UndoEdit::new(label, UndoScope::Project),
                 self.revision,
                 None,
                 same_gap,
-            )?;
-        }
-        Ok(ProjectSnapshot {
-            edit_patch: patch,
-            ..snapshot(inner)
-        })
+            )?
+        } else {
+            None
+        };
+        Ok(EditReply::published(base, previous.as_ref(), inner))
     }
 }
 
@@ -284,7 +283,7 @@ pub(super) async fn edit(
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
     + Send
     + 'static,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     edit_if(state, base, target, label, apply, |_| Ok(())).await
 }
 
@@ -297,7 +296,7 @@ pub(super) async fn edit_if<Permit>(
     + Send
     + 'static,
     check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     let (project, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;

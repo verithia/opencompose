@@ -6,7 +6,7 @@ use crate::ai::agent_loop::host::scopeguard;
 use crate::ai::sessions::Store;
 use crate::ai_service::Requests;
 use crate::commands::clip_reply::EditReply;
-use crate::commands::shared::{DocumentBase, snapshot_for_publication};
+use crate::commands::shared::DocumentBase;
 use crate::edit_history::{Author, MAX_OUTSIDE_ENTRIES};
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -161,6 +161,15 @@ pub(crate) fn recall_in(
     )
 }
 
+struct RewindBase {
+    stamp: DocumentBase,
+    dirty: bool,
+    discard_pending: bool,
+    history: crate::state::UndoHistory,
+    solo: Option<crate::audio::clip_track_solo::ClipTrackSolo>,
+    document: crate::state::PreviousDocument,
+}
+
 /// The recall with its cut supplied, so a test can make the cut fail.
 ///
 /// The document lock is held from the cursor move through the cut, so no
@@ -262,13 +271,16 @@ fn recall_with(
             }
             // Keep the document, history cursor and live solo selection so a
             // failed cut can recover a solo whose track is absent at the target.
-            before = Some((
-                snapshot_for_publication(&inner),
-                inner.discard_pending,
-                inner.undo.take_copy(),
-                inner.audio.clip_track_solo.clone(),
-            ));
-            inner.restore_level(level)?;
+            before = Some(RewindBase {
+                stamp: DocumentBase::capture(&inner),
+                dirty: inner.dirty,
+                discard_pending: inner.discard_pending,
+                history: inner.undo.take_copy(),
+                solo: inner.audio.clip_track_solo.clone(),
+                document: inner
+                    .restore_with_previous(level)?
+                    .ok_or("History position changed")?,
+            });
         }
     }
     // The session store never takes the document lock, so holding it here
@@ -288,21 +300,17 @@ fn recall_with(
         cut(store, &point)
     })();
     if let Err(error) = cut_result {
-        if let Some((before, discard_pending, history, solo)) = before {
-            inner.authored = before.authored.clone();
-            inner.project = before.project.clone();
-            inner.undo.put_back(history);
-            inner.audio.clip_track_solo = solo;
+        if let Some(base) = before {
+            inner.authored = base.document.authored.clone();
+            inner.project = base.document.project.clone();
+            inner.undo.put_back(base.history);
+            inner.audio.clip_track_solo = base.solo;
             inner.resync_after_history();
-            inner.dsl_source.clone_from(&before.dsl_source);
-            inner.dirty = before.dirty;
-            inner.discard_pending = discard_pending;
+            inner.dsl_source.clone_from(&base.document.source);
+            inner.dirty = base.dirty;
+            inner.discard_pending = base.discard_pending;
             *recovery = Some(DesktopProjectNotification {
-                snapshot: EditReply::between(
-                    DocumentBase::from_snapshot(&before),
-                    &before,
-                    snapshot_for_publication(&inner),
-                ),
+                snapshot: EditReply::published(base.stamp, Some(&base.document), &inner),
                 replaces_document: false,
             });
         }
@@ -316,13 +324,9 @@ fn recall_with(
             CutFailure::Store(message) => Err(message),
         };
     }
-    let (snapshot, unsaved) = if let Some((before, _, _, _)) = before {
+    let (snapshot, unsaved) = if let Some(base) = before {
         let unsaved = crate::commands::publish_restored(&mut inner).err();
-        let reply = EditReply::between(
-            DocumentBase::from_snapshot(&before),
-            &before,
-            snapshot_for_publication(&inner),
-        );
+        let reply = EditReply::published(base.stamp, Some(&base.document), &inner);
         (Some(Box::new(reply)), unsaved)
     } else {
         (None, None)

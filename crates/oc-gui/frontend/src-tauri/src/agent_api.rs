@@ -1761,11 +1761,9 @@ fn dispatch_with_policy(
     } else {
         None
     };
+    drop(before);
     if let Some(update) = update
-        && let Err(error) = app.emit(
-            "agent_project_changed",
-            &update.into_notification(before.as_ref()),
-        )
+        && let Err(error) = app.emit("agent_project_changed", &update)
     {
         log::warn!("External project edit could not notify the GUI: {error}");
         if let Some(object) = result.as_object_mut() {
@@ -1816,14 +1814,6 @@ impl DesktopProjectBase {
             && self.snapshot.dirty == inner.dirty
     }
 
-    pub(crate) fn into_reply(self, before: Option<&Self>) -> EditReply {
-        if let Some(before) = before {
-            EditReply::between(before.stamp, &before.snapshot, self.snapshot)
-        } else {
-            self.snapshot.into()
-        }
-    }
-
     pub(crate) fn reply_since(&self, before: Option<&Self>) -> EditReply {
         if let Some(before) = before {
             EditReply::between_borrowed(before.stamp, &before.snapshot, &self.snapshot)
@@ -1839,26 +1829,6 @@ pub(crate) struct DesktopProjectNotification {
     pub(crate) replaces_document: bool,
 }
 
-struct ExternalProjectUpdate {
-    after: DesktopProjectBase,
-    replaces_document: bool,
-}
-
-impl ExternalProjectUpdate {
-    fn source(&self) -> &str {
-        &self.after.snapshot.dsl_source
-    }
-
-    fn into_notification(self, before: Option<&DesktopProjectBase>) -> DesktopProjectNotification {
-        DesktopProjectNotification {
-            snapshot: self
-                .after
-                .into_reply(before.filter(|_| !self.replaces_document)),
-            replaces_document: self.replaces_document,
-        }
-    }
-}
-
 /// External batches publish one committed edit; the panel publishes its own
 /// provisional edits after each tool and must not race a duplicate event.
 fn capture_external_project_update(
@@ -1867,7 +1837,7 @@ fn capture_external_project_update(
     caller: &str,
     result: &Value,
     before: Option<&DesktopProjectBase>,
-) -> Option<ExternalProjectUpdate> {
+) -> Option<DesktopProjectNotification> {
     let saved = tool == "project_save"
         && result["path"]["published"] == true
         && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
@@ -1886,8 +1856,13 @@ fn capture_external_project_update(
     if !replaces_document && before.is_some_and(|base| base.is_current(inner)) {
         return None;
     }
-    Some(ExternalProjectUpdate {
-        after: DesktopProjectBase::capture(inner),
+    Some(DesktopProjectNotification {
+        snapshot: EditReply::since_snapshot(
+            before
+                .filter(|_| !replaces_document)
+                .map(|old| &old.snapshot),
+            inner,
+        ),
         replaces_document,
     })
 }
@@ -8480,7 +8455,7 @@ providers:
         let mut inner = state.lock_inner();
         let notify = |inner: &crate::state::AppStateInner| {
             capture_external_project_update(inner, "project_save", HTTP_BATCH_OWNER, &result, None)
-                .map(|update| json!(update.into_notification(None)))
+                .map(|update| json!(update))
         };
         let event = notify(&inner).unwrap();
         assert_eq!(event["replaces_document"], false);
@@ -8526,7 +8501,7 @@ providers:
         let update =
             capture_external_project_update(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok, None)
                 .unwrap();
-        let edit = json!(update.into_notification(None));
+        let edit = json!(update);
         assert_eq!(edit["snapshot"]["revision"], inner.revision);
         assert_eq!(edit["replaces_document"], false);
         // A client bound to a saved conversation is still external to the panel.
@@ -8551,7 +8526,7 @@ providers:
         let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
         let mut inner = state.lock_inner();
         commands::set_tempo_inner(&mut inner, 132.0).unwrap();
-        let baseline = DesktopProjectBase::capture(&inner).into_reply(None);
+        let baseline = EditReply::since_snapshot(None, &inner);
         assert!(json!(baseline).get("edit_patch").is_none());
         let command_reply = EditReply::from(commands::shared::snapshot(&inner));
         assert!(json!(command_reply).get("edit_patch").is_some());
@@ -8597,7 +8572,7 @@ providers:
                 Some(&base),
             )
             .unwrap();
-            let reply = json!(update.into_notification(Some(&base)));
+            let reply = json!(update);
             assert_eq!(
                 reply["snapshot"]["edit_patch"]["base"]["revision"],
                 base.snapshot.revision

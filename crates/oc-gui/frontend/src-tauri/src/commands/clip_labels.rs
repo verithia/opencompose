@@ -1,7 +1,7 @@
 //! Timeline edits target authored owners, independent of their playback paths.
 use super::{
     clip_scoped::{Base, definition, publication, target},
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::state::{
     AppState, AppStateInner,
@@ -46,7 +46,7 @@ impl LabelEdit {
         base: Base,
         inner: &mut AppStateInner,
         next: Option<Candidate>,
-    ) -> Result<ProjectSnapshot, Issue> {
+    ) -> Result<super::clip_reply::EditReply, Issue> {
         if matches!(
             self,
             Self::TrackName { .. } | Self::PlacementName { .. } | Self::ClipName { .. }
@@ -168,7 +168,6 @@ pub(crate) async fn clip_label(
     .map_err(publication)?;
     let next = next?;
     edit.publish(base, &mut state.lock_inner(), next)
-        .map(Into::into)
 }
 
 #[cfg(test)]

@@ -86,9 +86,40 @@ impl Patch {
 }
 
 impl EditReply {
-    pub(in crate::commands) fn history(
+    pub(crate) fn published(
         base: DocumentBase,
         previous: Option<&crate::state::PreviousDocument>,
+        inner: &crate::state::AppStateInner,
+    ) -> Self {
+        let before = previous.map(|doc| super::View {
+            authored: doc.authored.as_ref(),
+            score: &doc.project,
+            source: &doc.source,
+        });
+        Self::project(base, before, inner)
+    }
+
+    pub(crate) fn since_snapshot(
+        before: Option<&ProjectSnapshot>,
+        inner: &crate::state::AppStateInner,
+    ) -> Self {
+        let Some(before) = before.filter(|old| {
+            old.document_start == inner.document_start
+                && old.workspace_epoch == inner.workspace_epoch
+                && old.authored.is_some() == inner.authored.is_some()
+        }) else {
+            return crate::commands::shared::snapshot_for_publication(inner).into();
+        };
+        Self::project(
+            DocumentBase::from_snapshot(before),
+            Some(before.into()),
+            inner,
+        )
+    }
+
+    fn project(
+        base: DocumentBase,
+        previous: Option<super::View<'_>>,
         inner: &crate::state::AppStateInner,
     ) -> Self {
         let score = crate::commands::shared::published_score(inner, &inner.project);
@@ -97,11 +128,7 @@ impl EditReply {
             score,
             source: &inner.dsl_source,
         };
-        let before = previous.map_or_else(current, |doc| super::View {
-            authored: doc.authored.as_ref(),
-            score: &doc.project,
-            source: &doc.source,
-        });
+        let before = previous.unwrap_or_else(current);
         let patch = Patch::diff(base, before, current());
         let snapshot = crate::commands::shared::snapshot_projection(
             inner,
@@ -158,6 +185,27 @@ mod tests {
     use super::*;
     use crate::commands::shared::snapshot_view;
     use crate::state::{AppState, clip_document::Candidate};
+
+    #[test]
+    fn external_replies_reuse_only_the_same_document_and_workspace() {
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        let old = crate::commands::shared::snapshot_for_publication(&inner);
+        inner.project.properties.tempo = 93.0;
+        inner.bump_revision();
+        let wire = |inner: &crate::state::AppStateInner| {
+            serde_json::to_value(EditReply::since_snapshot(Some(&old), inner)).unwrap()
+        };
+        let full = crate::commands::shared::snapshot_for_publication(&inner);
+        let expected = EditReply::between(DocumentBase::from_snapshot(&old), &old, full);
+        assert_eq!(wire(&inner), serde_json::to_value(expected).unwrap());
+        assert!(wire(&inner)["edit_patch"].is_object());
+        inner.workspace_epoch += 1;
+        assert!(wire(&inner).get("edit_patch").is_none());
+        inner.workspace_epoch = old.workspace_epoch;
+        inner.document_start += 1;
+        assert!(wire(&inner).get("edit_patch").is_none());
+    }
 
     #[test]
     fn borrowed_reply_preserves_header_wire_values() {

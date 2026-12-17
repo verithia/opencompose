@@ -292,7 +292,6 @@ pub async fn clip_notes(
         move |project, id, ids, _| request.apply(project, id, ids),
     )
     .await
-    .map(Into::into)
 }
 
 #[cfg(test)]

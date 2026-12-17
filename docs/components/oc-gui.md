@@ -116,11 +116,21 @@ units and retain unchanged text, including comments. Project audio follows its
 own document order when a track moves. Eligible large replies use bounded gzip
 with the publication metadata outside the compressed body.
 
-When you undo, redo or jump to a history entry, the desktop retains the
-displaced document as the base. The reply copies only the selected rows and
-header fields from the new state. A live mixer gesture uses its last published
-score as the base. History still validates the restored text and prepares the
-playback score before publishing it.
+When you edit a clip, move through history or rewind an agent turn, the
+desktop retains the displaced document until it has built the reply. It
+compares that base with the installed document, so a comment edit that keeps
+existing identities never advertises the parser's temporary IDs. External
+edits use the last publication visible to the desktop. All these paths copy
+only selected rows and header fields into the reply. A live mixer gesture
+uses its last published score as the base. History still validates the
+restored text and prepares the playback score before publishing it.
+
+Deleting several groups of events in one gesture can leave long stretches
+untouched. For a pure deletion or insertion, the desktop can describe up to
+4,096 disjoint ranges in the original array. Undo uses the same coordinates
+relative to its own base. The editor checks lengths, order and bounds before
+publishing the result. Mixed changes or more ranges use a single replacement
+of the changed interval in that array.
 
 A terminal edit can deliver its acknowledgement before the window processes
 the change event. The editor keeps the write reservation until it sees the

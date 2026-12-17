@@ -2,7 +2,6 @@
 //! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
 use crate::state::clip_document::{same_clip, same_placement, source_edits};
-use crate::state::{AppStateInner, clip_document::Candidate};
 use oc_dsl::ast::AudioClip;
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
@@ -157,32 +156,6 @@ impl Patch {
                 source: new_source,
             },
         ))
-    }
-
-    pub(super) fn unchanged(inner: &AppStateInner) -> Box<Self> {
-        let view = || View {
-            authored: inner.authored.as_ref(),
-            score: &inner.project,
-            source: &inner.dsl_source,
-        };
-        Self::diff(DocumentBase::capture(inner), view(), view())
-    }
-
-    pub(super) fn capture(inner: &AppStateInner, next: &Candidate) -> Option<Box<Self>> {
-        if inner.transaction.is_some() {
-            return None;
-        }
-        let before = View {
-            authored: Some(inner.authored.as_ref()?),
-            score: &inner.project,
-            source: &inner.dsl_source,
-        };
-        let after = View {
-            authored: Some(&next.document),
-            score: &next.score,
-            source: &next.source,
-        };
-        Some(Self::diff(DocumentBase::capture(inner), before, after))
     }
 
     pub(super) fn between(
@@ -347,6 +320,7 @@ impl Serialize for EditReply {
     }
 }
 
+#[cfg(test)]
 impl EditReply {
     pub(crate) fn between(
         base: DocumentBase,

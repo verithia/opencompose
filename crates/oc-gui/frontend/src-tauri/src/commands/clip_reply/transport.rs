@@ -200,7 +200,7 @@ mod tests {
         let source_ptr = inner.dsl_source.as_ptr();
         let (_, previous) = inner.undo_with_previous().unwrap();
         assert_eq!(source_ptr, previous.source.as_ptr());
-        let mut publication = super::super::EditReply::history(
+        let mut publication = super::super::EditReply::published(
             DocumentBase::from_snapshot(&before),
             Some(&previous),
             &inner,

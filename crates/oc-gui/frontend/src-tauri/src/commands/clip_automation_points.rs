@@ -1,8 +1,5 @@
 //! Source-preserving edits to authored automation anchors.
-use super::{
-    clip_scoped::{self, Base, Ids, Scope, definition, target},
-    shared::ProjectSnapshot,
-};
+use super::clip_scoped::{self, Base, Ids, Scope, definition, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Curve,
@@ -191,13 +188,13 @@ pub(crate) async fn clip_automation_points(
     request: AutomationPointsRequest,
     state: tauri::State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
-    apply(&state, request).await.map(Into::into)
+    apply(&state, request).await
 }
 
 async fn apply(
     state: &AppState,
     request: AutomationPointsRequest,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     let label = match &request.change {
         Change::Insert { .. } => "Insert automation anchor",
         Change::Update { .. } => "Edit automation anchor",

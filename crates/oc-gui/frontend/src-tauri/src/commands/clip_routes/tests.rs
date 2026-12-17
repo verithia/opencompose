@@ -58,7 +58,8 @@ fn request(state: &AppState, action: Value) -> OutputEdit {
 }
 
 fn submit(state: &AppState, request: OutputEdit) -> Result<Project, Issue> {
-    let snapshot = tauri::async_runtime::block_on(apply(state, request))?;
+    tauri::async_runtime::block_on(apply(state, request))?;
+    let snapshot = crate::commands::snapshot(&state.lock_inner());
     let document = snapshot.authored.unwrap();
     assert!(document.playback_gap.is_none());
     Ok(document.project)
@@ -314,8 +315,14 @@ fn authored_detector_targets_the_selected_numbered_or_named_output() {
                 .code,
             "clip.target"
         );
-        let changed = tauri::async_runtime::block_on(apply(&state, connect(effect))).unwrap();
-        let changed = changed.authored.unwrap().project;
+        tauri::async_runtime::block_on(apply(&state, connect(effect))).unwrap();
+        let changed = state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clone();
         assert_eq!(sends(&changed)[0].destination, RouteDestination::Master);
         assert_eq!(
             sends(&changed)[1].destination.canonical_text(),
@@ -961,11 +968,15 @@ fn route_options_classify_control_feedback_and_agree_with_submitted_routes() {
         &state,
         json!({"kind":"retarget","index":0,"to":{"kind":"bus","bus_id":room}}),
     );
-    let next = tauri::async_runtime::block_on(apply(&state, allowed)).unwrap();
-    assert_eq!(
-        sends(&next.authored.unwrap().project),
-        [route(RouteDestination::Bus("room".into()))]
-    );
+    tauri::async_runtime::block_on(apply(&state, allowed)).unwrap();
+    let next = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    assert_eq!(sends(&next), [route(RouteDestination::Bus("room".into()))]);
 }
 
 #[test]

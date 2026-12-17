@@ -462,3 +462,31 @@ fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
         assert_eq!(inner.dsl_source, GAPPED);
     }
 }
+
+#[test]
+fn formatting_edit_projects_the_installed_ids_and_preserves_unchanged_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let mut live = Candidate::parse(SONG.into()).unwrap();
+    live.document.project.tracks[0].id = TrackId(900);
+    live.document.project.identity_high_water = 900;
+    let before =
+        commands::install_clip_project(&mut inner, dir.path().join("Song.ocp"), live, true)
+            .unwrap();
+    let base = Base::capture(&inner);
+    let next = Candidate::parse(format!("{SONG}\n// outro")).unwrap();
+    assert_ne!(next.document.project.tracks[0].id, TrackId(900));
+    let reply = base.publish(&mut inner, Some(next), "Comment").unwrap();
+    let after = commands::snapshot(&inner);
+    assert_eq!(
+        after.authored.as_ref().unwrap().project.tracks[0].id,
+        TrackId(900)
+    );
+    let wire = serde_json::to_value(reply).unwrap();
+    assert_eq!(wire["authored"]["project"]["tracks"], json!([]));
+    assert_eq!(wire["dsl_source"], "\n// outro");
+    let expected = commands::clip_reply::EditReply::between(base, &before, after);
+    assert_eq!(wire, serde_json::to_value(expected).unwrap());
+}

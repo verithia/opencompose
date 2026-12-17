@@ -4,7 +4,7 @@ use super::{
     LaneTarget, Project, TimeRange, instrument, label, publication, run_blocking, stage_automation,
     unavailable, unique_name,
 };
-use crate::commands::{clip_scoped::Base, plugin_host::NativeControl, shared::ProjectSnapshot};
+use crate::commands::{clip_scoped::Base, plugin_host::NativeControl};
 use oc_dsl::{
     address::{EffectSelector, OutputSelector},
     ast::{self, EffectType},
@@ -174,7 +174,7 @@ pub(crate) async fn publish_insert(
     range: TimeRange,
     parameter: u32,
     capture: NativeControl,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<crate::commands::clip_reply::EditReply, Issue> {
     let (project, source) = {
         let inner = state.lock_inner();
         request.base().check(&inner)?;

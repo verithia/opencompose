@@ -1,9 +1,6 @@
 //! Edit sampled audio at the placement the user selected. A repeated
 //! occurrence is isolated only when the edit actually changes its sound.
-use super::{
-    clip_scoped::{self, Base, Scope, definition, target},
-    shared::ProjectSnapshot,
-};
+use super::clip_scoped::{self, Base, Scope, definition, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::authored::{ClipContent, ClipId, Interval, Level, PlacementId, SampleClip};
 use serde::Deserialize;
@@ -64,10 +61,13 @@ pub(crate) async fn clip_sample_settings(
     request: SampleSettings,
     state: tauri::State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
-    apply(&state, request).await.map(Into::into)
+    apply(&state, request).await
 }
 
-async fn apply(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, Issue> {
+async fn apply(
+    state: &AppState,
+    request: SampleSettings,
+) -> Result<super::clip_reply::EditReply, Issue> {
     clip_scoped::edit(
         state,
         request.base,

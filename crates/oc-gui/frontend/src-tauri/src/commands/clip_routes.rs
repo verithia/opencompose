@@ -2,7 +2,7 @@
 //! exact base revision, including when cloning expands a detector send.
 use super::{
     clip_scoped::{self, Base, Ids, Scope, body, publication, target},
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::state::{
     AppState,
@@ -277,9 +277,7 @@ pub(crate) async fn clip_edit_output(
     let ports = detector_target(&request.action)
         .map(|(receiver, _)| detector::inspect(&app, request.base, receiver))
         .transpose()?;
-    apply_with_ports(&state, request, facts, ports)
-        .await
-        .map(Into::into)
+    apply_with_ports(&state, request, facts, ports).await
 }
 
 fn resolve_output(
@@ -458,7 +456,10 @@ fn read_facts(state: &AppState, base: Base) -> Result<RouteFactsRead, Issue> {
 }
 
 #[cfg(test)]
-async fn apply(state: &AppState, request: OutputEdit) -> Result<ProjectSnapshot, Issue> {
+async fn apply(
+    state: &AppState,
+    request: OutputEdit,
+) -> Result<super::clip_reply::EditReply, Issue> {
     let facts = read_facts(state, request.base)?;
     apply_with(state, request, facts).await
 }
@@ -468,7 +469,7 @@ async fn apply_with(
     state: &AppState,
     request: OutputEdit,
     facts: RouteFactsRead,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     apply_with_ports(state, request, facts, None).await
 }
 
@@ -477,7 +478,7 @@ async fn apply_with_ports(
     request: OutputEdit,
     facts: RouteFactsRead,
     ports: Option<detector::Ports>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     let (label, existing_destination) = match &request.action {
         Action::Add {
             to: To::NewBus { .. },

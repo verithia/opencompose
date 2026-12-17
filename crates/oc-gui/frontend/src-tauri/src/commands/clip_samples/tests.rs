@@ -50,8 +50,12 @@ fn request_at(state: &AppState, scope: &str, changes: Value, index: usize) -> Sa
     .unwrap()
 }
 
-fn submit(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, Issue> {
-    tauri::async_runtime::block_on(apply(state, request))
+fn submit(
+    state: &AppState,
+    request: SampleSettings,
+) -> Result<crate::commands::shared::ProjectSnapshot, Issue> {
+    tauri::async_runtime::block_on(apply(state, request))?;
+    Ok(crate::commands::snapshot(&state.lock_inner()))
 }
 
 #[test]

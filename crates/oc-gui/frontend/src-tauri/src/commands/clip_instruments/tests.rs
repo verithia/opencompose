@@ -48,8 +48,12 @@ fn request(state: &AppState, scope: &str, source: Value) -> AddInstrument {
     .unwrap()
 }
 
-fn submit(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
-    tauri::async_runtime::block_on(apply(state, request))
+fn submit(
+    state: &AppState,
+    request: AddInstrument,
+) -> Result<crate::commands::shared::ProjectSnapshot, Issue> {
+    tauri::async_runtime::block_on(apply(state, request))?;
+    Ok(crate::commands::snapshot(&state.lock_inner()))
 }
 
 #[test]
@@ -278,7 +282,15 @@ fn change(state: &AppState, request: Value) -> Result<Project, Issue> {
         state,
         serde_json::from_value(request).unwrap(),
     ))
-    .map(|snapshot| snapshot.authored.unwrap().project)
+    .map(|_| {
+        state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clone()
+    })
 }
 
 #[test]

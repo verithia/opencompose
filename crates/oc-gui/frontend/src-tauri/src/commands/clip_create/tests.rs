@@ -71,10 +71,10 @@ fn instrument_creation_and_first_track_commit_as_one_edit_and_keep_source() {
     let next = base.publish(&mut inner, Some(next), "Add clip").unwrap();
     assert_eq!(inner.undo.applied_level(), 1);
     assert!(!base.matches(&inner));
-    let reference = &next.authored.as_ref().unwrap().project.tracks[0].placements[0].content;
+    let reference = &inner.authored.as_ref().unwrap().project.tracks[0].placements[0].content;
     assert!(matches!(reference, PlacedContent::Shared(_)));
     let reply = serde_json::to_value(Created {
-        snapshot: next.into(),
+        snapshot: next,
         track_id: track,
         placement_id: Some(placed),
     })

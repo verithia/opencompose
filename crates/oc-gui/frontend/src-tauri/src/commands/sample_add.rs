@@ -21,7 +21,7 @@ use super::sample_market::{
     SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
     unique_name,
 };
-use super::shared::{DocumentBase, ProjectSnapshot, project_root, resync_with_undo, snapshot};
+use super::shared::{DocumentBase, project_root, resync_with_undo, snapshot};
 use super::{clip_create, clip_scoped::Ids};
 use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
@@ -326,13 +326,13 @@ impl Placement {
         self,
         base: DocumentBase,
         inner: &mut AppStateInner,
-    ) -> Result<ProjectSnapshot, SampleCommandError> {
+    ) -> Result<EditReply, SampleCommandError> {
         match self {
             Self::Authored(next) => Ok(base.publish(inner, Some(*next), "add sample")?),
             Self::Score(next) => {
                 let old = std::mem::replace(&mut inner.project, *next);
                 resync_with_undo(inner, old, UndoEdit::new("add sample", UndoScope::Project))?;
-                Ok(snapshot(inner))
+                Ok(snapshot(inner).into())
             }
         }
     }
@@ -522,7 +522,6 @@ fn publish(
         copy.keep();
         changed
     };
-    let snapshot = EditReply::from(snapshot);
     Ok(match input {
         Input::Local(_) => {
             json!({ "status": "ok", "track": track, "file": file, "snapshot": snapshot })
@@ -573,16 +572,16 @@ pub(super) fn place_existing(
     name: &str,
     seconds: f64,
     requested: Option<&str>,
-) -> Result<(ProjectSnapshot, String), String> {
+) -> Result<(super::shared::ProjectSnapshot, String), String> {
     let mut ticket =
         Ticket::capture(inner, requested, None, None).map_err(|error| error.message)?;
     let (candidate, track) = ticket
         .candidate(path, name, seconds)
         .map_err(|error| error.message)?;
-    let snapshot = candidate
+    candidate
         .publish(ticket.base, inner)
         .map_err(|error| error.message)?;
-    Ok((snapshot, track))
+    Ok((snapshot(inner), track))
 }
 
 #[cfg(test)]

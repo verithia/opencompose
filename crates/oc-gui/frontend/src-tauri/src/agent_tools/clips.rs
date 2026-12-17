@@ -343,16 +343,13 @@ impl ClipInput {
         if matches!(mode, CommitMode::Structured) {
             // current() above verified the live revision and content epoch
             // under the same lock. Keep source replacement available for repair.
-            return inner.commit_playable_clip(
-                next,
-                edit(),
-                inner.revision,
-                Some(owner),
-                PartialEq::eq,
-            );
+            return inner
+                .commit_playable_clip(next, edit(), inner.revision, Some(owner), PartialEq::eq)
+                .map(drop);
         }
         inner
             .commit_clip(next, edit(), self.stamp.revision, Some(owner))
+            .map(drop)
             .map_err(|message| Issue::refusal("clip.refused", message))
     }
 }

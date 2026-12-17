@@ -158,16 +158,16 @@ fn editing_one_sidechain_stream_undoes_redoes_and_reopens() {
         .unwrap();
         let base = request.base;
         let next = stage(project, source, request, &Capabilities::default()).unwrap();
-        let published = base
-            .publish(&mut inner, next, "Edit input send level")
+        base.publish(&mut inner, next, "Edit input send level")
             .unwrap();
         assert_eq!(inner.undo.total_levels(), 1);
-        assert_ne!(published.dsl_source, source);
+        let published = inner.dsl_source.clone();
+        assert_ne!(published, source);
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
         inner.redo_step().unwrap();
-        assert_eq!(inner.dsl_source, published.dsl_source);
-        published.dsl_source
+        assert_eq!(inner.dsl_source, published);
+        published
     };
     crate::commands::save_file_inner(None, &state).unwrap();
     drop(state);

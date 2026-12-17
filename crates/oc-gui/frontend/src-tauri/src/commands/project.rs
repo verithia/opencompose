@@ -17,7 +17,7 @@ use crate::state::{AppState, AppStateInner};
 use crate::state::{UndoEdit, UndoScope};
 use oc_audio::bounded_file::ReadError;
 
-use super::clip_reply::{EditReply, Patch};
+use super::clip_reply::EditReply;
 use super::patch::clone_track_preset;
 use super::plugin_host::warm_transport_plugins;
 use super::shared::{
@@ -438,9 +438,7 @@ pub async fn update_clip_source(
     expected_revision: u64,
     state: State<'_, AppState>,
 ) -> Result<EditReply, String> {
-    apply_clip_source(source, source_patch, expected_revision, &state)
-        .await
-        .map(Into::into)
+    apply_clip_source(source, source_patch, expected_revision, &state).await
 }
 
 async fn apply_clip_source(
@@ -448,7 +446,7 @@ async fn apply_clip_source(
     source_patch: Option<SourcePatch>,
     expected_revision: u64,
     state: &AppState,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<EditReply, String> {
     let (base, previous, source) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
@@ -471,17 +469,13 @@ async fn apply_clip_source(
     if !base.matches(&inner) {
         return Err(source_edit::STALE.into());
     }
-    let patch = Patch::capture(&inner, &next);
-    inner.commit_clip(
+    let previous = inner.commit_clip(
         next,
         UndoEdit::new("Clip source", UndoScope::Project),
         expected_revision,
         None,
     )?;
-    Ok(ProjectSnapshot {
-        edit_patch: patch,
-        ..snapshot(&inner)
-    })
+    Ok(EditReply::published(base, previous.as_ref(), &inner))
 }
 
 #[tauri::command]
@@ -504,7 +498,7 @@ pub async fn clip_operation(
             .map_err(|error| error.message)
     })
     .await?;
-    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch).map(Into::into)
+    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch)
 }
 
 pub(crate) fn publish_clip_operation(
@@ -512,12 +506,12 @@ pub(crate) fn publish_clip_operation(
     next: crate::state::clip_document::Candidate,
     revision: u64,
     epoch: u64,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<EditReply, String> {
     if epoch != inner.content_epoch {
         return Err("The document changed. Reload before applying.".into());
     }
-    let patch = super::clip_reply::Patch::capture(inner, &next);
-    inner
+    let base = DocumentBase::capture(inner);
+    let previous = inner
         .commit_playable_clip(
             next,
             UndoEdit::new("Placement edit", UndoScope::Project),
@@ -526,10 +520,7 @@ pub(crate) fn publish_clip_operation(
             PartialEq::eq,
         )
         .map_err(|issue| issue.message)?;
-    Ok(ProjectSnapshot {
-        edit_patch: patch,
-        ..snapshot(inner)
-    })
+    Ok(EditReply::published(base, previous.as_ref(), inner))
 }
 
 /// Open a project file.
@@ -2724,7 +2715,7 @@ fn history_step(
         }
     };
     inner.sync_history();
-    let reply = EditReply::history(base, previous.as_ref(), &inner);
+    let reply = EditReply::published(base, previous.as_ref(), &inner);
     drop(inner);
     Ok(HistoryStep::Applied {
         snapshot: Box::new(reply),
@@ -3100,7 +3091,7 @@ mod history_step_tests {
             &state,
         ))
         .unwrap();
-        let wire = serde_json::to_value(EditReply::from(publication)).unwrap();
+        let wire = serde_json::to_value(publication).unwrap();
         assert_eq!(
             wire["edit_patch"]["base"],
             serde_json::to_value(base).unwrap()

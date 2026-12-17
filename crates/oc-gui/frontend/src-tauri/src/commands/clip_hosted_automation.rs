@@ -382,14 +382,11 @@ pub(crate) async fn create_clip_hosted_automation(
     let next = run_blocking(move || Ok(stage(project, &source, owner, request.range, capture)))
         .await
         .map_err(publication)??;
-    owner
-        .base
-        .publish(
-            &mut state.lock_inner(),
-            Some(next),
-            "create hosted automation clip",
-        )
-        .map(Into::into)
+    owner.base.publish(
+        &mut state.lock_inner(),
+        Some(next),
+        "create hosted automation clip",
+    )
 }
 
 fn stage(
@@ -691,12 +688,16 @@ mod tests {
         assert!(next.source.contains("hold"));
         assert_eq!(next.score.tracks[0].automation().count(), 0);
         assert_eq!(next.score.tracks[1].automation().count(), 1);
-        let snap = owner
+        let reply = owner
             .base
             .publish(&mut inner, Some(next), "create hosted automation clip")
             .unwrap();
         assert_eq!(inner.undo.applied_level(), 1);
-        assert_eq!(snap.authored.unwrap().project.tracks.len(), 2);
+        assert_eq!(inner.authored.as_ref().unwrap().project.tracks.len(), 2);
+        assert_eq!(
+            serde_json::to_value(reply).unwrap()["edit_patch"]["authored"]["tracks"]["length"],
+            2
+        );
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
         assert_eq!(owner.base.check(&inner).unwrap_err().code, "clip.stale");

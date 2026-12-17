@@ -1,8 +1,8 @@
 //! Toolbar changes to the starting clock of a clip document. The text owns all
 //! positions, so their written bars and time expressions survive a meter edit.
 use super::{
-    clip_reply::{EditReply, Patch},
-    shared::{ProjectSnapshot, run_blocking, snapshot},
+    clip_reply::EditReply,
+    shared::{DocumentBase, run_blocking},
 };
 use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope, clip_document::Candidate};
 use oc_dsl::authored::{ClockEdit, Project};
@@ -88,14 +88,14 @@ impl ClipClockRequest {
         &self,
         inner: &mut AppStateInner,
         next: Candidate,
-    ) -> Result<ProjectSnapshot, ClipClockError> {
+    ) -> Result<EditReply, ClipClockError> {
         self.check(inner)?;
         let label = match self.edit {
             ClockEdit::Tempo { .. } => "tempo",
             ClockEdit::Meter { .. } => "time signature",
         };
-        let patch = Patch::capture(inner, &next);
-        inner
+        let base = DocumentBase::capture(inner);
+        let previous = inner
             .commit_playable_clip(
                 next,
                 UndoEdit::new(label, UndoScope::Transport),
@@ -104,10 +104,7 @@ impl ClipClockRequest {
                 PartialEq::eq,
             )
             .map_err(|issue| ClipClockError::Invalid(issue.message))?;
-        Ok(ProjectSnapshot {
-            edit_patch: patch,
-            ..snapshot(inner)
-        })
+        Ok(EditReply::published(base, previous.as_ref(), inner))
     }
 }
 
@@ -125,9 +122,7 @@ pub async fn clip_clock(
     let next = run_blocking(move || Ok(request.stage(&previous, source)))
         .await
         .map_err(ClipClockError::Invalid)??;
-    request
-        .publish(&mut state.lock_inner(), next)
-        .map(Into::into)
+    request.publish(&mut state.lock_inner(), next)
 }
 
 #[cfg(test)]
@@ -177,7 +172,7 @@ mod tests {
         let tempo = request(&inner, ClockEdit::Tempo { tempo: 94.0 });
         let unchanged = stage(&inner, tempo);
         let unchanged = tempo.publish(&mut inner, unchanged).unwrap();
-        let wire = serde_json::to_value(EditReply::from(unchanged)).unwrap();
+        let wire = serde_json::to_value(unchanged).unwrap();
         assert_eq!(wire["edit_patch"]["prefix"], SONG.encode_utf16().count());
         assert_eq!(wire["dsl_source"], "");
         assert_eq!(
@@ -189,11 +184,12 @@ mod tests {
 
         let tempo = request(&inner, ClockEdit::Tempo { tempo: 999.0 });
         let next = stage(&inner, tempo);
-        let snapshot = tempo.publish(&mut inner, next).unwrap();
+        let reply = tempo.publish(&mut inner, next).unwrap();
+        let snapshot = crate::commands::snapshot(&inner);
         assert_eq!(snapshot.project.properties.tempo, 999.0);
         assert_eq!(snapshot.project.properties.tempo_map[0].bpm, 115.0);
         assert_eq!(snapshot.dsl_source, SONG.replace("94.00", "999"));
-        let wire = serde_json::to_value(EditReply::from(snapshot.clone())).unwrap();
+        let wire = serde_json::to_value(reply).unwrap();
         let patch = &wire["edit_patch"];
         assert_eq!(patch["base"]["revision"], tempo.revision);
         let prefix = patch["prefix"].as_u64().unwrap() as usize;
@@ -212,7 +208,8 @@ mod tests {
             },
         );
         let next = stage(&inner, meter);
-        let changed = meter.publish(&mut inner, next).unwrap();
+        meter.publish(&mut inner, next).unwrap();
+        let changed = crate::commands::snapshot(&inner);
         assert_eq!(
             changed.dsl_source,
             snapshot.dsl_source.replace("4/4", "3/8")

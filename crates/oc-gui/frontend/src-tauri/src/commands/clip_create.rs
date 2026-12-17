@@ -360,7 +360,7 @@ pub(crate) async fn clip_create(
                 .ok_or_else(clip_instruments::stale_inventory)
         })
         .transpose()?;
-    let snapshot = base.publish(&mut inner, Some(next), label)?.into();
+    let snapshot = base.publish(&mut inner, Some(next), label)?;
     Ok(Created {
         snapshot,
         track_id,

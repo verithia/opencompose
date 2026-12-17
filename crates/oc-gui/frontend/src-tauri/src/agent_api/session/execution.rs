@@ -502,8 +502,12 @@ impl Client<'_> {
                 )
             })
             .flatten();
-        let saved_source = (changed && update.is_none()).then(|| inner.dsl_source.clone());
+        // Document evidence names the committed source, never a sparse reply fragment.
+        let source_hash = changed
+            .then(|| crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes()))
+            .flatten();
         drop(inner);
+        drop(before);
         let mut reply = json!({
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
             "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()
@@ -530,17 +534,9 @@ impl Client<'_> {
         } else {
             Stage::Skipped
         };
-        let source = update
-            .as_ref()
-            .map(|update| update.source())
-            .or(saved_source.as_deref());
-        let document = source.filter(|_| changed).and_then(|source| {
-            crate::project_data::content_sha256_bytes(source.as_bytes()).map(|source_sha256| {
-                DocumentEvidence {
-                    source_sha256,
-                    history,
-                }
-            })
+        let document = source_hash.map(|source_sha256| DocumentEvidence {
+            source_sha256,
+            history,
         });
         let mut commit = Commit {
             host: binding.host.clone(),
@@ -568,9 +564,8 @@ impl Client<'_> {
         if edit {
             self.settle_document(binding, &mut commit);
         }
-        let notification = update.map(|update| update.into_notification(before.as_ref()));
         drop(writing);
-        commit.reply["ui_synced"] = json!(notification.as_ref().is_none_or(self.notify));
+        commit.reply["ui_synced"] = json!(update.as_ref().is_none_or(self.notify));
         self.settle_archive(
             binding,
             &receipt.operation(),
