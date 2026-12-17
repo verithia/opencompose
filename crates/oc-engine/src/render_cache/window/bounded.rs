@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 const AUDIO_BUDGET: usize = 128 * 1024 * 1024;
 const PROJECT_TEXT_BUDGET: usize = 1024 * 1024;
+const MASTER_TEXT_BUDGET: usize = 4 * PROJECT_TEXT_BUDGET;
 
 /// A cache owns at most one partial timeline. Both forms share every
 /// invalidation point, including capture changes and failed renders.
@@ -25,12 +26,12 @@ pub(in crate::render_cache) struct BoundedPrefix {
 }
 
 /// Only a full prefix owns the source history needed for a different mix.
-/// A successful isolated selection can retain its master even when the
-/// mixer discarded the individual tracks to stay within its PCM budget.
+/// An exact master can answer only its original selection. For an authored
+/// row projection the whole lowered project is the selection.
 enum PrefixAudio {
     Full(Box<RenderCache>),
-    Selection {
-        tracks: Vec<usize>,
+    Master {
+        tracks: Option<Vec<usize>>,
         master: Vec<f32>,
         stamps: NativeStateStamps,
     },
@@ -40,7 +41,7 @@ impl PrefixAudio {
     fn current(&self) -> bool {
         match self {
             Self::Full(source) => !source.is_dirty(),
-            Self::Selection { stamps, .. } => native_states_current(stamps),
+            Self::Master { stamps, .. } => native_states_current(stamps),
         }
     }
 }
@@ -228,37 +229,35 @@ impl RenderCache {
             return;
         }
         let rate = source.sample_rate;
-        // Spend part of the existing PCM allowance on larger lowered clip
-        // documents when no per-track buffers need to be retained.
-        let metadata = if selected.is_some() {
-            4 * PROJECT_TEXT_BUDGET
-        } else {
-            PROJECT_TEXT_BUDGET
-        };
-        if write!(&mut MetadataBudget(metadata), "{project:?}").is_err()
-            || !eligible(project, selected.as_deref())
+        // A lowered row selection can have many source tracks even when
+        // the requested output is short. Charge its description once and
+        // keep only the stereo result if the sources would exceed the cap.
+        let mut metadata = MetadataBudget(MASTER_TEXT_BUDGET);
+        if write!(&mut metadata, "{project:?}").is_err() || !eligible(project, selected.as_deref())
         {
             return;
         }
-        let audio = if let Some(tracks) = selected {
+        let description = MASTER_TEXT_BUDGET - metadata.0;
+        let audio = if selected.is_none()
+            && description <= PROJECT_TEXT_BUDGET
+            && !source.is_dirty()
+            && audio_bytes(&source).is_some_and(|bytes| bytes <= AUDIO_BUDGET - description)
+        {
+            source.bounded_range = None;
+            PrefixAudio::Full(Box::new(source))
+        } else {
             let master = source.master_buffer.take().expect("checked master");
             if master.is_empty()
                 || !native_states_current(&source.native_state_stamps)
-                || master.capacity() > (AUDIO_BUDGET - metadata) / size_of::<f32>()
+                || master.capacity() > (AUDIO_BUDGET - MASTER_TEXT_BUDGET) / size_of::<f32>()
             {
                 return;
             }
-            PrefixAudio::Selection {
-                tracks,
+            PrefixAudio::Master {
+                tracks: selected,
                 master,
                 stamps: source.native_state_stamps,
             }
-        } else {
-            if source.is_dirty() || audio_bytes(&source).is_none_or(|bytes| bytes > AUDIO_BUDGET) {
-                return;
-            }
-            source.bounded_range = None;
-            PrefixAudio::Full(Box::new(source))
         };
         self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
             project: project.clone(),
@@ -309,8 +308,8 @@ impl RenderCache {
             selected = None;
         }
         if entry.rate != rate
-            || matches!(&entry.audio, PrefixAudio::Selection { tracks, .. }
-                if Some(tracks) != selected.as_ref())
+            || matches!(&entry.audio, PrefixAudio::Master { tracks, .. }
+                if tracks != &selected)
             || entry.soundfont != soundfont
             || entry.soundfont_stamp != native_state_stamp(soundfont).ok()
             || entry.resource_root != self.resource_root
@@ -338,7 +337,7 @@ impl RenderCache {
                     PrefixAudio::Full(source) => {
                         source.master_buffer.as_deref().expect("admitted master")
                     }
-                    PrefixAudio::Selection { master, .. } => master,
+                    PrefixAudio::Master { master, .. } => master,
                 };
                 RangeRenderOutput {
                     audio: slice_stereo_range(master, pass.request.start_sample, pass.frames),
@@ -482,7 +481,7 @@ mod tests {
         // Match a source spill, which retains the completed master but
         // deliberately has no clean per-track buffers for a remix.
         cache.mix_pcm_budget = crate::render_memory::PcmBudget::default();
-        cache.retain_spilled_master(&full, RenderTarget::Cache);
+        cache.retain_spilled_master(full.clone(), RenderTarget::Cache);
         assert!(cache.master_only());
         let subset = |cache: &mut RenderCache, project: &Project, slice| {
             cache
@@ -673,12 +672,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stereo_only_prefix_cannot_answer_a_different_mix() {
+        let mut project = project();
+        project.name = Some("x".repeat(PROJECT_TEXT_BUDGET + 1));
+        let mut cache = RenderCache::new();
+        let first = range(&mut cache, &project, request(None));
+        assert!(!first.cache_hit);
+        let repeat = range(&mut cache, &project, request(None));
+        assert!(repeat.cache_hit);
+        assert_eq!(first.audio, repeat.audio);
+        let selected = range(&mut cache, &project, request(Some(vec![0])));
+        assert!(!selected.cache_hit);
+        assert_ne!(first.audio, selected.audio);
+        let all = range(&mut cache, &project, request(None));
+        assert!(!all.cache_hit);
+        assert_eq!(all.audio, first.audio);
+    }
+
+    #[test]
     fn bounded_admission_rejects_capacity_and_metadata_budget_without_changing_output() {
         let project = project();
         let mut owner = RenderCache::new();
         let mut source = RenderCache::new();
         source.mix_dirty = false;
-        source.master_buffer = Some(Vec::with_capacity(AUDIO_BUDGET / 4 + 1));
+        let mut oversized = Vec::with_capacity(AUDIO_BUDGET / size_of::<f32>() + 1);
+        oversized.push(0.0);
+        source.master_buffer = Some(oversized);
         assert!(!source.fits_selection_cache());
         owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
         assert!(!owner.has_bounded_range());
@@ -686,8 +705,22 @@ mod tests {
         source.mix_dirty = false;
         source.master_buffer = Some(vec![0.0; 2]);
         assert!(source.fits_selection_cache());
+        // An oversized source history still permits reuse of a small master.
+        source
+            .track_buffers
+            .push(Some(Vec::with_capacity(AUDIO_BUDGET / size_of::<f32>())));
+        assert!(!source.fits_selection_cache());
+        owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
+        assert!(
+            matches!(owner.bounded_range.take(), Some(BoundedRange::Rendered(entry))
+            if matches!(entry.audio, PrefixAudio::Master { tracks: None, .. }))
+        );
+
+        let mut source = RenderCache::new();
+        source.mix_dirty = false;
+        source.master_buffer = Some(vec![0.0; 2]);
         let mut huge = project.clone();
-        huge.name = Some("x".repeat(PROJECT_TEXT_BUDGET + 1));
+        huge.name = Some("x".repeat(MASTER_TEXT_BUDGET + 1));
         owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 3000, None, source);
         assert!(!owner.has_bounded_range());
     }

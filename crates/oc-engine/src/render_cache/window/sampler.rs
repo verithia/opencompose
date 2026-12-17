@@ -554,7 +554,7 @@ impl SamplerPrefix {
                 let active = !events.is_empty() || sampler.is_active();
                 // With fixed track gains and no inserts or control sources,
                 // only a routing delay can contribute during a voice-free gap.
-                if !active && !graph.has_track_route_delay(index) {
+                if !active && graph.track_route_delay_frames(index) == 0 {
                     continue;
                 }
                 buffer.resize(samples, 0.0);
@@ -611,17 +611,12 @@ impl SamplerPrefix {
                         job.render(buffer, start, rate);
                     }
                 }
-                // The serial mixer takes its span from the longest input
-                // even when the entire block precedes the first note.
-                if buffers.iter().all(Vec::is_empty) {
-                    buffers[0].resize(samples, 0.0);
-                }
-                output.copy_from_slice(graph.mix_processed_in_pool(
+                output.copy_from_slice(graph.mix_processed_block(
                     &mut buffers,
-                    Some(transport.clone()),
+                    samples,
+                    Some(&transport),
                     None,
                     &HashMap::new(),
-                    1,
                     source_workers.as_mut(),
                 ));
             }

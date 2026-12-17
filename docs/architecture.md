@@ -102,13 +102,37 @@ The streaming producer and offline renderer can schedule sources, track
 processing and buses together. The prepared graph in `graph/parallel.rs`
 owns the eligibility decision. A bus becomes runnable when the jobs supplying
 its inputs finish. The routing plan fixes the order of summation even when
-workers finish in a different order.
+workers finish in a different order. Before dispatch, the graph removes
+proven empty post-insert inputs and unfed buses from the jobs for this block
+and resolves their outgoing dependencies. Other jobs are ranked by remaining
+path cost. A preallocated hierarchy of ready bits lets workers claim the
+highest priority available job without walking past all completed jobs.
+Only the leaf bit grants ownership. The last dependency publishes its writes
+before another worker reads them.
 
 When a spectrum analyser or control source needs a different read order,
 or the prepared plan does not match the source layout, the caller renders
 sources first and then runs the graph in stages. Use this same decision for
 new consumers. A second eligibility check in a caller can accidentally
 disable parallel work or advance a source twice.
+
+When the full source buffers exceed the offline memory budget, the renderer
+can spool source audio and feed the same graph in blocks. For a static mix
+that preserves silence, the spool records the first and last stored frames
+of each source. A delayed route receives every block from the first frame
+through the last frame plus its longest active compensation delay. This
+keeps gaps and delayed tails intact. The prepared graph plans those reads
+from the stored spans and its routes. The requested output length advances
+the clock even when every input buffer is empty.
+Key taps and stem capture still receive explicit silence. Downstream effects
+on reached buses and the master continue processing through the end.
+
+Resident and spooled inputs use the same offline schedule. A resident track
+enters before its inserts. A spooled track enters after them because the
+first pass already applied its gain to measure stereo width. Both still
+publish key taps and run the fader and sends. Reserve the extra memory for
+pre-fader copies and bus scratch before enabling scheduled blocks. Capture
+and hosted inserts keep their ordered processing and teardown.
 
 ## 5. Loudness, limiting and the sample rate
 
@@ -143,6 +167,10 @@ the command line, and the same seed and length always produce the same bytes.
   products also depend on the requested rate and quality. A short output
   window alone tells you nothing about how much input a decoder reads.
 - `render_cache` can retain per-track products for reuse across renders.
+  A range borrows a validated master and copies only the requested frames.
+  The desktop retains one full mix and one selection under the document
+  revision and sample rate. A different selection replaces the previous
+  entry only after successful publication and budget admission.
   An offline render may hold the entire mix. Streaming playback instead
   prepares blocks ahead of the device. When you change a cache key, check
   both reuse and invalidation against the inputs that change the audio.

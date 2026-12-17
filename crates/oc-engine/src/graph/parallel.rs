@@ -31,11 +31,13 @@
 //! writes them. A bus therefore starts as soon as the tracks it hears are
 //! done instead of after every source in the project.
 
+mod ready;
+
 use super::prepared::{PreparedBus, PreparedGraph, SignalSlot};
 use super::*;
 use crate::block_workers::{BlockWorkers, DisjointSlice};
 use gain_ramp::{GainRamp, TrackRamps};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Concurrency fixed when the graph is prepared.
@@ -87,6 +89,41 @@ pub trait BlockSources: Sync {
     /// Called only after `mix_track` returned for `track` in this block.
     /// Concurrent calls only read.
     unsafe fn aux(&self, track: usize, pair: usize) -> Option<&[f32]>;
+}
+
+/// Whole-window sources prepared by the offline cache, submitted to the graph
+/// flow as the track inputs. Source decoding, decode caches, source inserts and
+/// width evidence stay in offline preparation: the live `BlockSources`
+/// contract is block-synchronous and owns per-block instrument state, which is
+/// not the whole-window offline source cache. Track chains, routing, buses and
+/// master are scheduled by the graph DAG.
+#[cfg(feature = "plugin-host")]
+struct PreparedTrackSources;
+
+#[cfg(feature = "plugin-host")]
+impl BlockSources for PreparedTrackSources {
+    fn source_tracks(&self) -> &[usize] {
+        &[]
+    }
+
+    unsafe fn render(&self, _: usize) {
+        unreachable!("prepared offline sources have no block source nodes")
+    }
+
+    // The offline track buffers already contain the sum of the sources.
+    unsafe fn mix_track(&self, _: usize, _: &mut [f32]) {}
+
+    unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
+        None
+    }
+}
+
+/// The input stage belongs to the render pass. A spool has already
+/// applied track inserts to measure the width that reaches the fader.
+enum TrackInput<'a> {
+    Sources(&'a dyn BlockSources),
+    #[cfg(feature = "plugin-host")]
+    PostInsert,
 }
 
 /// Bus dependencies and the per-block state that schedules them; in a flow
@@ -154,7 +191,8 @@ struct BusPlan {
 struct BusQueue {
     /// Dependencies still running, per node.
     pending: Vec<AtomicUsize>,
-    state: Vec<AtomicU8>,
+    position: Vec<usize>,
+    ready: ready::ReadySet,
     /// Nodes not yet finished.
     remaining: AtomicUsize,
     /// Set when a job panics, so the other workers stop waiting.
@@ -164,10 +202,6 @@ struct BusQueue {
     /// Running average of each node's job time in nanoseconds.
     cost: Vec<AtomicU64>,
 }
-
-const WAITING: u8 = 0;
-const READY: u8 = 1;
-const TAKEN: u8 = 2;
 
 /// Polls of an empty ready set before a worker yields its core.
 const SPINS_BEFORE_YIELD: u32 = 256;
@@ -260,6 +294,7 @@ impl<T> Table<T> {
 
 /// What the caller hands one scheduled block.
 struct FlowInput<'a> {
+    post_insert: bool,
     tracks: &'a mut [Vec<f32>],
     /// Interleaved samples in the block, which a graph without tracks cannot
     /// read from a track buffer.
@@ -270,6 +305,7 @@ struct FlowInput<'a> {
 
 /// Track state shared by one block's track and bus jobs.
 struct FlowBlock<'a> {
+    post_insert: bool,
     sources: &'a dyn BlockSources,
     buffers: DisjointSlice<'a, Vec<f32>>,
     chains: DisjointSlice<'a, EffectChain>,
@@ -547,7 +583,8 @@ impl BusPlan {
             order: (0..count).collect(),
             queue: BusQueue {
                 pending: (0..count).map(|_| AtomicUsize::new(0)).collect(),
-                state: (0..count).map(|_| AtomicU8::new(WAITING)).collect(),
+                position: vec![0; count],
+                ready: ready::ReadySet::new(count),
                 remaining: AtomicUsize::new(0),
                 aborted: AtomicBool::new(false),
                 live: (0..bus_count).map(|_| AtomicBool::new(false)).collect(),
@@ -571,51 +608,66 @@ impl BusPlan {
     /// Rank every node by the costliest path from it to the master and order
     /// the nodes by rank. Targets follow their sources in index order, so one
     /// backward pass sees every dependent's rank first.
-    fn rank_nodes(&mut self) {
+    fn reset_queue(&mut self, skip: impl Fn(usize) -> bool) {
+        // Omitted nodes leave the default track result or an unfed bus.
+        // Resolve their outgoing dependencies before any job can run.
+        let queue = &mut self.queue;
+        self.order.clear();
+        queue.ready.clear();
+        for (pending, &count) in queue.pending.iter_mut().zip(&self.dependencies) {
+            *pending.get_mut() = count;
+        }
         for node in (0..self.rank.len()).rev() {
-            let downstream = self
-                .dependents_of(node)
+            let targets =
+                &self.dependents[self.dependent_starts[node]..self.dependent_starts[node + 1]];
+            if skip(node) {
+                self.rank[node] = 0;
+                queue.position[node] = usize::MAX;
+                for &target in targets {
+                    *queue.pending[target].get_mut() -= 1;
+                }
+                continue;
+            }
+            let downstream = targets
                 .iter()
                 .map(|&dependent| self.rank[dependent])
                 .max()
                 .unwrap_or(0);
-            let own = self.queue.cost[node].load(Ordering::Relaxed);
+            let own = queue.cost[node].load(Ordering::Relaxed);
             self.rank[node] = own.saturating_add(downstream);
+            self.order.push(node);
         }
         let rank = &self.rank;
-        // In-place and without allocation; ties keep a stable node order.
         self.order
             .sort_unstable_by_key(|&node| (std::cmp::Reverse(rank[node]), node));
-    }
-
-    fn reset_queue(&self) {
-        let queue = &self.queue;
-        queue
-            .remaining
-            .store(self.dependencies.len(), Ordering::Relaxed);
-        queue.aborted.store(false, Ordering::Relaxed);
-        for (node, &count) in self.dependencies.iter().enumerate() {
-            queue.pending[node].store(count, Ordering::Relaxed);
-            let state = if count == 0 { READY } else { WAITING };
-            queue.state[node].store(state, Ordering::Relaxed);
+        for (position, &node) in self.order.iter().enumerate() {
+            queue.position[node] = position;
+            if *queue.pending[node].get_mut() == 0 {
+                queue.ready.seed(position);
+            }
         }
-        for live in &queue.live {
-            live.store(false, Ordering::Relaxed);
+        *queue.remaining.get_mut() = self.order.len();
+        *queue.aborted.get_mut() = false;
+        for live in &mut queue.live {
+            *live.get_mut() = false;
+        }
+    }
+    fn dispatch(&self, workers: &mut BlockWorkers, run: impl Fn(usize) + Sync) {
+        let jobs = workers.parallelism().min(self.width).min(self.order.len());
+        if jobs == 0 {
+            return;
+        }
+        // A failed chain unwinds the render thread as it would serially.
+        if let Err(error) = workers.dispatch(jobs, &|_| {
+            self.queue
+                .work(&self.order, |node| self.dependents_of(node), &run);
+        }) {
+            panic!("graph block: {error}");
         }
     }
 }
 
 impl BusQueue {
-    /// Claim the ready node with the highest rank.
-    fn take(&self, order: &[usize]) -> Option<usize> {
-        order.iter().copied().find(|&node| {
-            self.state[node].load(Ordering::Relaxed) == READY
-                && self.state[node]
-                    .compare_exchange(READY, TAKEN, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
-        })
-    }
-
     /// Fold one measured job time into the node's running average.
     fn record_cost(&self, node: usize, nanos: u64) {
         let previous = self.cost[node].load(Ordering::Relaxed);
@@ -642,7 +694,7 @@ impl BusQueue {
             if self.remaining.load(Ordering::Acquire) == 0 || self.aborted.load(Ordering::Acquire) {
                 return;
             }
-            let Some(node) = self.take(order) else {
+            let Some(node) = self.ready.take().map(|position| order[position]) else {
                 idle = idle.saturating_add(1);
                 if idle < SPINS_BEFORE_YIELD {
                     std::hint::spin_loop();
@@ -663,7 +715,10 @@ impl BusQueue {
             self.record_cost(node, started.elapsed().as_nanos() as u64);
             for &dependent in dependents(node) {
                 if self.pending[dependent].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    self.state[dependent].store(READY, Ordering::Release);
+                    let position = self.position[dependent];
+                    if position != usize::MAX {
+                        self.ready.publish(position);
+                    }
                 }
             }
             self.remaining.fetch_sub(1, Ordering::AcqRel);
@@ -686,6 +741,9 @@ fn buses_capacity(graph: &AudioGraph) -> usize {
 /// directly to the renderer and discard the consumed preparation.
 enum BlockOutput<'a> {
     Copy(&'a mut [f32]),
+    #[cfg(feature = "plugin-host")]
+    Append(usize, &'a mut Vec<f32>),
+    #[cfg(feature = "plugin-host")]
     Take(usize, &'a mut Vec<f32>),
 }
 
@@ -818,8 +876,7 @@ impl AudioGraph {
             prepared.parallel = Some(parallel);
             return false;
         }
-        plan.rank_nodes();
-        plan.reset_queue();
+        plan.reset_queue(|bus| prepared.silent_spill_buses.get(bus) == Some(&true));
         let sample_rate = self.sample_rate;
         // Moved out for the dispatch so each job can borrow its own entry while
         // the rest of the plan is shared.
@@ -831,7 +888,6 @@ impl AudioGraph {
                 plan,
                 scratch: &scratch,
                 sparse,
-                silent_spill_buses: &prepared.silent_spill_buses,
                 flow: None,
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -839,17 +895,10 @@ impl AudioGraph {
                 transport,
                 ramp_frames,
             };
-            let queue = &plan.queue;
             // SAFETY: the queue hands each bus to one job per block, after
             // every bus it gathers from or reads a key of.
             let run = |bus: usize| unsafe { jobs.run_bus(bus) };
-            let result = workers.dispatch(workers.parallelism().min(plan.width), &|_| {
-                queue.work(&plan.order, |bus| plan.dependents_of(bus), run);
-            });
-            // A panicking chain unwinds the render thread as it would serially.
-            if let Err(error) = result {
-                panic!("bus chain: {error}");
-            }
+            plan.dispatch(workers, run);
         }
         plan.scratch = scratch;
         self.gather_bus_returns(plan, prepared, master);
@@ -980,12 +1029,13 @@ impl AudioGraph {
             transport,
             BlockOutput::Copy(output),
             workers,
-            sources,
+            TrackInput::Sources(sources),
         )
     }
 
     /// Offline blocks can have empty tracks when a lane is idle and has no
     /// delay to drain. Keep rendering quiet effect tails at full precision.
+    #[cfg(any(feature = "plugin-host", test))]
     pub(crate) fn process_offline_with_sources(
         &mut self,
         tracks: &mut [Vec<f32>],
@@ -994,37 +1044,51 @@ impl AudioGraph {
         workers: &mut BlockWorkers,
         sources: &dyn BlockSources,
     ) -> Result<bool, PreparationError> {
-        if self.block_sources.as_deref() != Some(sources.source_tracks()) {
-            self.set_block_sources(Some(sources.source_tracks()));
-        }
-        self.ensure_prepared(tracks, &HashMap::new(), output.len());
         self.process_scheduled_block::<false>(
             tracks,
             transport,
             BlockOutput::Copy(output),
             workers,
-            sources,
+            TrackInput::Sources(sources),
+        )
+    }
+
+    /// Route a block of post-insert PCM through the same track and bus jobs.
+    /// A declined schedule leaves the output and DSP state untouched.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn append_post_insert_mix(
+        &mut self,
+        tracks: &mut [Vec<f32>],
+        transport: &PluginTransport,
+        samples: usize,
+        workers: &mut BlockWorkers,
+        output: &mut Vec<f32>,
+    ) -> Result<bool, PreparationError> {
+        self.process_scheduled_block::<false>(
+            tracks,
+            Some(transport),
+            BlockOutput::Append(samples, output),
+            workers,
+            TrackInput::PostInsert,
         )
     }
 
     /// Schedule a final offline mix. No further block will reuse its master.
+    #[cfg(feature = "plugin-host")]
     pub(crate) fn take_offline_mix(
         &mut self,
         tracks: &mut [Vec<f32>],
         transport: &PluginTransport,
         samples: usize,
         workers: &mut BlockWorkers,
-        sources: &dyn BlockSources,
     ) -> Result<Option<Vec<f32>>, PreparationError> {
-        self.set_block_sources(Some(sources.source_tracks()));
-        self.ensure_prepared(tracks, &HashMap::new(), samples);
         let mut master = Vec::new();
         let ran = self.process_scheduled_block::<false>(
             tracks,
             Some(transport),
             BlockOutput::Take(samples, &mut master),
             workers,
-            sources,
+            TrackInput::Sources(&PreparedTrackSources),
         )?;
         Ok(ran.then_some(master))
     }
@@ -1035,18 +1099,31 @@ impl AudioGraph {
         transport: Option<&PluginTransport>,
         output: BlockOutput<'_>,
         workers: &mut BlockWorkers,
-        sources: &dyn BlockSources,
+        input: TrackInput<'_>,
     ) -> Result<bool, PreparationError> {
+        let (sources, post_insert): (&dyn BlockSources, bool) = match input {
+            TrackInput::Sources(sources) => (sources, false),
+            #[cfg(feature = "plugin-host")]
+            TrackInput::PostInsert => (&PreparedTrackSources, true),
+        };
         let samples = match &output {
             BlockOutput::Copy(buffer) => buffer.len(),
-            BlockOutput::Take(samples, _) => *samples,
+            #[cfg(feature = "plugin-host")]
+            BlockOutput::Take(samples, _) | BlockOutput::Append(samples, _) => *samples,
         };
-        let prepared = self
-            .prepared
-            .as_ref()
-            .ok_or(PreparationError::NotPrepared)?;
         let no_aux = HashMap::new();
-        prepared.preflight(self, tracks, &no_aux, samples)?;
+        // A device may change latency between blocks. Only offline work can
+        // rebuild the plan here. Streaming reports the mismatch to its owner.
+        if STREAMING {
+            self.check_prepared(tracks, &no_aux, samples)?;
+        } else {
+            if self.block_sources.as_deref() != Some(sources.source_tracks()) {
+                self.set_block_sources(Some(sources.source_tracks()));
+            }
+            if self.prepare_if_needed(tracks, &no_aux, samples)? {
+                self.check_prepared(tracks, &no_aux, samples)?;
+            }
+        }
         if let Some(transport) = transport {
             transport
                 .checked_block_end(samples / 2)
@@ -1088,6 +1165,7 @@ impl AudioGraph {
         self.mix_flow(
             plan,
             FlowInput {
+                post_insert,
                 tracks,
                 samples,
                 transport,
@@ -1107,6 +1185,13 @@ impl AudioGraph {
                 prepared.master = master;
                 self.prepared = Some(prepared);
             }
+            #[cfg(feature = "plugin-host")]
+            BlockOutput::Append(_, buffer) => {
+                buffer.extend_from_slice(&master);
+                prepared.master = master;
+                self.prepared = Some(prepared);
+            }
+            #[cfg(feature = "plugin-host")]
             BlockOutput::Take(_, owned) => *owned = master,
         }
         Ok(true)
@@ -1122,6 +1207,7 @@ impl AudioGraph {
         prepared: &mut PreparedGraph,
     ) {
         let FlowInput {
+            post_insert,
             tracks,
             samples,
             transport,
@@ -1174,14 +1260,23 @@ impl AudioGraph {
                 .push(delay.map_or(std::ptr::null_mut(), |delay| delay as *mut _));
         }
         plan.track_blocks.fill(TrackBlock::default());
-        plan.rank_nodes();
-        plan.reset_queue();
+        let first_bus = plan.first_bus();
+        plan.reset_queue(|node| {
+            if node >= first_bus {
+                prepared.silent_spill_buses.get(node - first_bus) == Some(&true)
+            } else {
+                // In this mode the caller supplies all post-insert PCM and
+                // includes explicit zeroes for every key or delayed feed.
+                post_insert && tracks[node].is_empty()
+            }
+        });
 
         let mut scratch = std::mem::take(&mut plan.scratch);
         let mut pre_fader = std::mem::take(&mut plan.pre_fader);
         let mut blocks = std::mem::take(&mut plan.track_blocks);
         {
             let flow = FlowBlock {
+                post_insert,
                 sources,
                 buffers: DisjointSlice::new(tracks),
                 chains: DisjointSlice::new(&mut self.track_chains),
@@ -1205,7 +1300,6 @@ impl AudioGraph {
                 plan,
                 scratch: &scratch,
                 sparse: false,
-                silent_spill_buses: &[],
                 flow: Some(&flow),
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -1213,7 +1307,6 @@ impl AudioGraph {
                 transport,
                 ramp_frames,
             };
-            let first_bus = plan.first_bus();
             let run = |node: usize| {
                 // SAFETY: the queue runs each node once per block, a source
                 // before its track, and a track before every bus that hears
@@ -1228,14 +1321,7 @@ impl AudioGraph {
                     }
                 }
             };
-            let queue = &plan.queue;
-            let result = workers.dispatch(workers.parallelism().min(plan.width), &|_| {
-                queue.work(&plan.order, |node| plan.dependents_of(node), run);
-            });
-            // A panicking job unwinds the render thread as it would serially.
-            if let Err(error) = result {
-                panic!("graph block: {error}");
-            }
+            plan.dispatch(workers, run);
         }
         plan.scratch = scratch;
         plan.pre_fader = pre_fader;
@@ -1331,7 +1417,6 @@ impl BusPlan {
 /// What every job of one block shares.
 struct BusJobs<'a> {
     sparse: bool,
-    silent_spill_buses: &'a [bool],
     plan: &'a BusPlan,
     scratch: &'a DisjointSlice<'a, Vec<f32>>,
     flow: Option<&'a FlowBlock<'a>>,
@@ -1370,7 +1455,10 @@ impl BusJobs<'_> {
         // SAFETY: every source of the track has rendered.
         unsafe { flow.sources.mix_track(track, buffer) };
         let route = &flow.routing[track];
-        if !chain.effects.is_empty() && (!route.mute || flow.key_plan.is_tapped(track)) {
+        if !flow.post_insert
+            && !chain.effects.is_empty()
+            && (!route.mute || flow.key_plan.is_tapped(track))
+        {
             chain.process_with_lookup(
                 buffer,
                 flow.track_taps,
@@ -1439,9 +1527,6 @@ impl BusJobs<'_> {
     /// Runs once per block for `target`, after every track and bus it hears
     /// or reads a key of.
     unsafe fn run_bus(&self, target: usize) {
-        if self.silent_spill_buses.get(target) == Some(&true) {
-            return;
-        }
         let plan = self.plan;
         let node: *mut BusNode = plan.nodes.0[target];
         // SAFETY: guaranteed by the caller: only this job touches the node,

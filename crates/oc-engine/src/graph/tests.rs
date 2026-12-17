@@ -2470,8 +2470,8 @@ fn changed_effect_latency_invalidates_compensation_plan() {
     assert!(graph.refresh_latency_compensation());
     assert_eq!(graph.direct_delays[0].delay_frames(), 2);
     graph.direct_delays[0].process(&mut [1.0, 2.0]);
-    assert!(graph.has_track_route_delay(0));
-    assert!(!graph.has_track_route_delay(1));
+    assert_eq!(graph.track_route_delay_frames(0), 2);
+    assert_eq!(graph.track_route_delay_frames(1), 0);
 
     latency.store(4, Ordering::Relaxed);
 
@@ -3100,6 +3100,9 @@ fn pdc_aligns_a_merge_to_its_destination_not_the_global_maximum() {
     // The early source waits for the destination, not for the graph.
     assert_eq!(applied_delay(&graph.send_delays[&(0, 0)]), 128);
     assert_eq!(applied_delay(&graph.send_delays[&(1, 0)]), 0);
+    // Neither source sends directly to the master.
+    assert_eq!(graph.track_route_delay_frames(0), 128);
+    assert_eq!(graph.track_route_delay_frames(1), 0);
     // The destination's own return carries the rest of the master reference.
     assert_eq!(
         applied_delay(&graph.bus_route_delays[&("B".to_string(), "master".to_string())]),

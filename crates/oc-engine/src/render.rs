@@ -905,7 +905,8 @@ fn mix_offline_blocks(
     graph.detect_track_widths(sources);
     for start in (0..samples).step_by(block) {
         let (end, clock) = read(&mut tracks, sources, start);
-        let mixed = graph.mix_processed_in_pool(&mut tracks, clock, None, &aux, 1, None);
+        let mixed =
+            graph.mix_processed_block(&mut tracks, end - start, clock.as_ref(), None, &aux, None);
         if mixed.len() != end - start {
             return Err("The offline graph did not render a complete block".into());
         }

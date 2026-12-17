@@ -24,7 +24,7 @@ impl Drop for Directory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn fixture(mode: &str, root: &Path) -> CommandSpec {
+pub(super) fn fixture(mode: &str, root: &Path) -> CommandSpec {
     let mut command = CommandSpec::new(std::env::current_exe().unwrap());
     // libtest consumes these filters; the fixture reads only its own explicit
     // metadata values. No process-global environment or extra binary is needed.

@@ -642,6 +642,30 @@ impl AudioGraph {
         Ok(())
     }
 
+    /// Turn observed post-insert spans into source reads for a fresh graph.
+    /// Only an admitted static mix can prune permanently unfed buses or
+    /// start a delayed input late. Keep interior gaps so line state advances.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn plan_source_feeds(
+        &mut self,
+        mut spans: Vec<std::ops::Range<usize>>,
+        static_mix: bool,
+        capture: bool,
+    ) -> Vec<std::ops::Range<usize>> {
+        if static_mix && !capture {
+            self.skip_unfed_spill_buses(|index| !spans[index].is_empty());
+        }
+        for (index, span) in spans.iter_mut().enumerate() {
+            let delay = self.track_route_delay_frames(index) as usize;
+            if capture || self.is_key_source(index) || (!static_mix && delay != 0) {
+                *span = 0..usize::MAX;
+            } else if span.start < span.end {
+                span.end = span.end.saturating_add(delay);
+            }
+        }
+        spans
+    }
+
     /// Exclude unfed buses in a fresh scratch mix of the entire source spool.
     /// The caller admits only zero-preserving inserts with no key/control
     /// inputs, and supplies full source spans rather than block activity.
@@ -730,11 +754,7 @@ impl AudioGraph {
             aux,
             output,
         } = block;
-        let prepared = self
-            .prepared
-            .as_ref()
-            .ok_or(PreparationError::NotPrepared)?;
-        prepared.preflight(self, tracks, aux, output.len())?;
+        self.check_prepared(tracks, aux, output.len())?;
         if let Some(transport) = transport {
             transport
                 .checked_block_end(output.len() / 2)
@@ -794,22 +814,31 @@ impl AudioGraph {
 }
 
 impl AudioGraph {
-    pub(super) fn ensure_prepared(
+    pub(super) fn check_prepared(
+        &self,
+        tracks: &[Vec<f32>],
+        aux: &HashMap<(usize, usize), Vec<f32>>,
+        samples: usize,
+    ) -> Result<(), PreparationError> {
+        self.prepared
+            .as_ref()
+            .ok_or(PreparationError::NotPrepared)?
+            .preflight(self, tracks, aux, samples)
+    }
+
+    /// Return true when offline scratch had to be rebuilt. Scheduled work
+    /// must validate its buffers against the new plan before dispatch.
+    pub(super) fn prepare_if_needed(
         &mut self,
         tracks: &[Vec<f32>],
         aux: &HashMap<(usize, usize), Vec<f32>>,
         samples: usize,
-    ) {
-        let reusable = self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.preflight(self, tracks, aux, samples).is_ok());
-        if !reusable {
-            // Vec lengths cannot exceed isize::MAX, so the rounded stereo
-            // frame count is representable on every supported platform.
-            self.prepare(samples.div_ceil(2))
-                .expect("representable graph block capacity");
+    ) -> Result<bool, PreparationError> {
+        if self.check_prepared(tracks, aux, samples).is_ok() {
+            return Ok(false);
         }
+        self.prepare(samples.div_ceil(2))?;
+        Ok(true)
     }
 
     pub(super) fn route_prepared_bus(

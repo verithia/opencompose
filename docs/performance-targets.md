@@ -346,9 +346,12 @@ selection. In an isolated graph, a selection of self-contained instruments
 can reuse its stereo output even when other tracks use a SoundFont or kit.
 A hit requires the same source set, project, sample rate, resource context
 and file stamps. Stems and windows beyond that prefix require fresh work.
-The selection reserves 4 MiB of the 128 MiB audio allowance for the project
-description check. It retains no per-track audio. The full master stays
-available separately.
+Authored rows are lowered into a project containing the selected material.
+When its source history exceeds the 128 MiB allowance or its description
+exceeds 1 MiB, the cache can still retain the exact stereo mix. This form
+reserves 4 MiB of the same allowance for the description and keeps no track
+buffers. A different projection or source set requires a fresh render.
+The complete song master stays available separately.
 
 ## Streaming chunks
 
