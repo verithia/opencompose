@@ -95,24 +95,30 @@ with external inserts or control followers require a whole-span mix on
 this path. Bus routing scratch is charged once per destination
 that receives another bus, including when multiple sends converge there.
 
-For a full mix with compatible source devices and mixer routing, an oversized
-source pass renders batches to temporary PCM. When source preparation fits
-and the whole-span mixer exceeds its budget, the renderer moves the prepared
-sources to temporary PCM. Both paths replay through the same graph in blocks
-and release the source PCM from the render cache. This path supports static
-gain, stereo matrix, EQ, dynamic EQ, compression, chorus, phaser, saturator,
-reverb and limiter inserts. Track gain envelopes run before the spool measures
-width. Bus and master envelopes run during replay. Delay qualifies at fixed
-tempo. A connected detector requires the ordinary path. A cold full-mix
-audition that exceeds its scratch PCM budget can use the same spill pass and
-slice the requested interval. Cancellation and other errors stop the request.
-The source pass measures each track's width over its full signal, and
-the replay preserves routing delays. CLI stem exports can spool the grouped
-taps from the same block pass.
+When a full mix exceeds the source PCM budget, the engine renders independent
+tracks in batches and stages their audio on disk. Explicit outputs of one
+instrument stay in one batch, including outputs connected through a common
+track. A group that cannot fit on its own fails admission. If only the
+whole-span mixer exceeds its budget, the engine stages the prepared tracks
+directly. Both paths release the source buffers and retain the stereo result.
+
+Track gain runs before the engine measures pan width over the complete signal.
+The same graph then replays the staged sources in order, including silent
+blocks. Mixer automation, sidechains, delay compensation and tails advance
+on the project clock. Hosted inserts stay on their processing thread through
+teardown, including slots that automation can enable later. Cross-track
+control feeds, auxiliary captures and track inserts requiring a shared pass
+still use the resident renderer. Sparse selections and short windows keep
+their stricter checks for static, silence-preserving inserts.
+
+The spool omits runs of digital silence at least one block long and restores
+their positions on read. A cold full-mix audition can use the same pass
+and slice the requested interval. CLI stem exports can spool the grouped
+taps from that block pass.
 The publisher reads one stem at a time and stages the complete set before
 replacing any export files.
 
-For a fresh full mix without stem capture, the prepared graph follows sends
+For a static full mix without stem capture, the prepared graph follows sends
 from every track with PCM anywhere in the complete spool. It skips only
 unreachable buses whose inserts preserve silence. A quiet block never removes
 a reachable return, so delays and releases can ring out through downstream

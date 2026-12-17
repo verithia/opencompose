@@ -273,11 +273,15 @@ impl RenderCache {
         // identity: a changed split makes every cached source buffer stale.
         let lanes = crate::source_lanes::plan(project)?;
         let lane_project = lanes.tracks();
-        super::clap_prepare::prepare_clap_render_owners(
-            lane_project,
-            plugin_instances,
-            self.resource_root.as_deref(),
-        )?;
+        // The outer full pass prepared the request owners. Reapplying their
+        // state between batches would reset prior MIDI and controller history.
+        if !matches!(scope, RenderScope::SourceBatch { .. }) {
+            super::clap_prepare::prepare_clap_render_owners(
+                lane_project,
+                plugin_instances,
+                self.resource_root.as_deref(),
+            )?;
+        }
         let targets = &lanes.targets;
         let num_tracks = project.tracks.len();
         let num_lanes = targets.len();
@@ -743,7 +747,7 @@ impl RenderCache {
         {
             if scope.is_full()
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
-                && spill::eligible(project)
+                && self.can_spool_mix(project)
             {
                 // A source spill discards the stems and individual tracks. Only
                 // the final stereo mix can serve another full-mix request.
@@ -757,7 +761,9 @@ impl RenderCache {
                     soundfont_path,
                     spill::Plan {
                         frames: total_frames,
-                        track_frames: &track_frames,
+                        batches: spill::batches::plan(lane_project, targets, &track_frames)
+                            .map_err(ScopedRenderError::PcmBudget)?,
+                        plugins: plugin_instances,
                         workers: worker_options,
                     },
                 )?;
@@ -2154,11 +2160,10 @@ impl RenderCache {
         let mix_memory = match admit() {
             Ok(memory) => memory,
             Err(_)
-                if matches!(
-                    purpose,
-                    GraphMixPurpose::FullAudio | GraphMixPurpose::SparseSubset
-                ) && (stems.is_none() || self.stem_block_sink.is_some())
-                    && spill::eligible(project) =>
+                if (stems.is_none() || self.stem_block_sink.is_some())
+                    && ((purpose == GraphMixPurpose::FullAudio && self.can_spool_mix(project))
+                        || (purpose == GraphMixPurpose::SparseSubset
+                            && spill::eligible(project))) =>
             {
                 let master =
                     self.spill_cached_mix(project, &layout, stems, graph, worker_options)?;
@@ -2198,7 +2203,7 @@ impl RenderCache {
         let workers = worker_options
             .workers()
             .min(track_bufs.len() + graph.bus_chains.len());
-        let hosted = crate::graph::hosted_effect_count(project) > 0;
+        let hosted = crate::graph::declares_hosted_inserts(project);
         let mut scheduled = None;
         if purpose == GraphMixPurpose::FullAudio
             && selection.is_none()
@@ -2393,10 +2398,7 @@ impl RenderCache {
                 pool.as_mut(),
             )
         };
-        for bus in graph.bus_chains.values_mut() {
-            bus.chain.end_processing();
-        }
-        graph.master_chain.end_processing();
+        graph.end_mix_processing();
         crate::processing_failure::graph(&graph, cancel.as_ref())
             .map_err(|error| error.to_string())?;
         if crate::render_cancel::stopped(cancel.as_ref()) {
