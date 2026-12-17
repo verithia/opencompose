@@ -5,6 +5,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { log } from "../../stores/log";
+import { createRoot } from "solid-js";
+import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
 import type { Project } from "../../types/project";
 import {
   invokeMock, makeSavedFile, makeSnapshot, makeTrack, makePattern, makeNote, makeEffect, createOwnedUndoFixture,
@@ -68,6 +70,112 @@ describe("initProject", () => {
     invokeMock.mockRejectedValueOnce(new Error("boom"));
     await store.initProject();
     expect(store.error()).toContain("boom");
+  });
+});
+
+describe("opened clips", () => {
+  const uses = [{ clip: 10, placement: 101 }, { clip: 20, placement: 201 },
+    { clip: 30, placement: 301 }, { clip: 10, placement: 102 }];
+  function clipProject(revision: number, placements = uses, path = "/opened.ocp", documentStart = 1) {
+    const clips = [...new Set(placements.map(use => use.clip))].map(id => ({
+      id, name: `Clip ${id}`, content: { Instrument: { instruments: [] } },
+    }));
+    const tracks = [{ id: 1, name: "Track", placements: placements.map((use, index) => ({
+      id: use.placement, content: { Shared: { name: `Clip ${use.clip}`, id: use.clip } },
+      pass: { start: { bar: index + 1, beat: 1, subdivision: 0 }, end: { bar: index + 2, beat: 1, subdivision: 0 } },
+    })) }];
+    return { ...makeSnapshot(), file_path: path, revision, document_start: documentStart, content_epoch: revision,
+      authored: { project: { tracks, clips, buses: [] }, playback_gap: null } };
+  }
+
+  beforeEach(async () => {
+    invokeMock.mockImplementationOnce(async () => clipProject(1));
+    await store.initProject();
+  });
+
+  it("keeps opening order, remembers each occurrence, and closes by focus history", () => {
+    expect(store.openedClips()).toEqual([]);
+    expect(store.selectedPlacementId()).toBe(101);
+    store.initializeOpenedClips();
+    expect(store.openedClips()).toEqual([{ clipId: 10, placement: 101 }]);
+    expect(store.recentClipUses()).toEqual([]);
+    expect(store.selectPlacement(201)).toBe(true);
+    expect(store.selectPlacement(301)).toBe(true);
+    expect(store.selectPlacement(102)).toBe(true);
+    expect(store.openedClips()).toEqual([
+      { clipId: 10, placement: 102 }, { clipId: 20, placement: 201 }, { clipId: 30, placement: 301 },
+    ]);
+    expect(store.recentClipUses().map(tab => tab.clipId)).toEqual([10, 30, 20]);
+    expect(store.focusOpenedClip(20)).toBe(true);
+    expect(store.closeOpenedClip(30)).toBe(true);
+    expect(store.selectedPlacementId()).toBe(201);
+    expect(store.closeOpenedClip(20)).toBe(true);
+    expect(store.activeOpenedClip()).toBe(10);
+    expect(store.selectedPlacementId()).toBe(102);
+    expect(store.closeOpenedClip(10)).toBe(true);
+    store.initializeOpenedClips();
+    expect(store.openedClips()).toEqual([]);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.applyExternalSnapshot(clipProject(2))).toBe(true);
+    expect(store.openedClips()).toEqual([]);
+    expect(store.selectedPlacementId()).toBeNull();
+  });
+
+  it("keeps a surviving occurrence, prunes deleted tabs, and seeds a replacement document", () => {
+    store.initializeOpenedClips();
+    store.selectPlacement(201);
+    store.selectPlacement(102);
+    expect(store.applyExternalSnapshot(clipProject(2, uses.filter(use => use.placement !== 102)))).toBe(true);
+    expect(store.selectedPlacementId()).toBe(101);
+    expect(store.applyExternalSnapshot(clipProject(3, uses.filter(use => use.clip !== 10)))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 20, placement: 201 }]);
+    expect(store.selectedPlacementId()).toBe(201);
+    expect(store.applyExternalSnapshot(clipProject(4))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 20, placement: 201 }]);
+    expect(store.applyExternalSnapshot(clipProject(5, uses, "/replacement.ocp", 5), true)).toBe(true);
+    expect(store.openedClips()).toEqual([]);
+    store.initializeOpenedClips();
+    expect(store.openedClips()).toEqual([{ clipId: 10, placement: 101 }]);
+    expect(store.recentClipUses()).toEqual([]);
+  });
+
+  it("follows the selected occurrence when an edit assigns it a unique definition", () => {
+    store.initializeOpenedClips();
+    store.selectPlacement(201);
+    store.selectPlacement(102);
+    expect(store.applyExternalSnapshot(clipProject(2, uses.map(use => use.placement === 102 ? { ...use, clip: 40 } : use)))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 40, placement: 102 }, { clipId: 20, placement: 201 }]);
+    expect(store.activeOpenedClip()).toBe(40);
+    expect(store.selectedPlacementId()).toBe(102);
+    expect(store.applyExternalSnapshot(clipProject(3))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 10, placement: 102 }, { clipId: 20, placement: 201 }]);
+  });
+
+  it("protects the active tab while a draft or a submitted clip edit owns it", () => {
+    store.initializeOpenedClips();
+    store.selectPlacement(201);
+    const releaseDraft = createRoot(dispose => {
+      useDocumentDraft(() => "pending text", "note");
+      return dispose;
+    });
+    try {
+      expect(store.focusOpenedClip(10)).toBe(false);
+      expect(store.closeOpenedClip(10)).toBe(true);
+      expect(store.closeOpenedClip(20)).toBe(false);
+      expect(store.selectedPlacementId()).toBe(201);
+    } finally { releaseDraft(); }
+    const releaseWrite = holdDocumentWrite(() => true, "clip");
+    try { expect(store.closeOpenedClip(20)).toBe(false); }
+    finally { releaseWrite(); }
+    expect(store.closeOpenedClip(20)).toBe(true);
+    expect(store.selectedPlacementId()).toBeNull();
+  });
+
+  it("opens only the first clip the person picks before opening the editor", () => {
+    store.selectPlacement(201);
+    store.initializeOpenedClips();
+    expect(store.openedClips()).toEqual([{ clipId: 20, placement: 201 }]);
+    expect(store.selectedPlacementId()).toBe(201);
   });
 });
 

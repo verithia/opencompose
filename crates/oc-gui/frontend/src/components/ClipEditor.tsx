@@ -14,7 +14,7 @@ import { ClipHostedControls } from "./ClipHostedControls";
 import { ClipRoutes } from "./ClipRoutes";
 import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
-import { PlacedClips } from "./PlacedClips";
+import { OpenedClips } from "./OpenedClips";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
 import "./ClipEditor.css";
@@ -49,6 +49,8 @@ function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
 }
 
 export function ClipEditor() {
+  createEffect(on([() => store.documentIdentity().generation, () => store.documentLoadPending],
+    () => store.initializeOpenedClips()));
   const clock = createMemo(() => projectClock(store.project.properties));
   const project = () => store.authored()?.project as { presets?: Preset[] } | undefined;
   const presets = createMemo(() => new Map(project()?.presets?.map(preset => [preset.name, preset])));
@@ -113,10 +115,8 @@ export function ClipEditor() {
     store.setSelectedClipPart({ clip: item()!.clipId, placement: item()!.id,
       part: part.id, name: part.name, output: output && portKey(output.selector) });
   }
-  function show(id: number) {
-    if (!store.selectPlacement(id)) return false;
+  function reveal(id: number) {
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
-    return true;
   }
   function addInstrument(opener: HTMLButtonElement) {
     // WebKit does not focus a button on pointer activation.
@@ -131,6 +131,7 @@ export function ClipEditor() {
       pick?.part !== voice.part.id || pick?.name !== voice.part.name || pick?.output !== portKey(out.selector)))
       selectPart(voice.part, out);
   });
+  createEffect(on(() => !!item(), present => { if (present) setColumn("roll"); }));
   createEffect(() => {
     if (!item()) setColumn("clips");
     else if (!score() && column() !== "clips") setColumn("roll");
@@ -154,6 +155,8 @@ export function ClipEditor() {
   return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
     data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}>
     <picker.View />
+    <div class="ce-workspace">
+    <OpenedClips clock={clock()} reveal={reveal} />
     <div class="ce-heading">
       <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
         <strong title={p().clipName}>{p().clipName}</strong>
@@ -168,7 +171,9 @@ export function ClipEditor() {
             })}
             disabled={!store.canSelectPlacement()}
             onChange={e => {
-              if (!show(Number(e.currentTarget.value))) e.currentTarget.value = String(p().id);
+              const id = Number(e.currentTarget.value);
+              if (store.selectPlacement(id)) reveal(id);
+              else e.currentTarget.value = String(p().id);
             }}>
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
@@ -182,10 +187,10 @@ export function ClipEditor() {
         </Show>
         <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
       </>}</Show>
-      <button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      <Show when={item()}><button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button></Show>
     </div>
     <div class="ce-switch">
-      <button aria-pressed={column() === "clips"} onClick={() => setColumn("clips")}>{t("panel.clips")}</button>
+      <button aria-pressed={column() === "clips"} onClick={() => setColumn("clips")}>{t("clipEditor.opened")}</button>
       <Show when={score()}>
         <button aria-pressed={column() === "parts"} onClick={() => setColumn("parts")}>{t("clipEditor.instrument")}</button>
         <button aria-pressed={column() === "outputs"} onClick={() => setColumn("outputs")}>{t("clipEditor.output")}</button>
@@ -193,7 +198,6 @@ export function ClipEditor() {
       <Show when={item()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
     </div>
     <div class="ce-body" classList={{ "ce-media": !score() }}>
-      <PlacedClips clock={clock()} select={show} />
       <Show when={score()} fallback={
         <div class="ce-details">
           <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
@@ -283,6 +287,7 @@ export function ClipEditor() {
         <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
       </Show>
+    </div>
     </div>
   </div>;
 }

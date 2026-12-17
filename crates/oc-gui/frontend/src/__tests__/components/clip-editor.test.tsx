@@ -178,6 +178,7 @@ it("stages wheel, relative drag and exact sample settings until Apply", async ()
 
 it("protects a sample draft when changing placement, clip, or panel", () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  store.selectPlacement(3);
   store.setSelectedPlacementId(8);
   panelStore.openBottom("clips");
   render(() => <ClipEditor />);
@@ -188,6 +189,7 @@ it("protects a sample draft when changing placement, clip, or panel", () => {
   fireEvent.input(speed(), { target: { value: "1.75" } });
   expect(placement).toBeDisabled();
   expect(other).toBeDisabled();
+  expect(button(/^Close Sweep$/)).toBeDisabled();
   fireEvent.change(placement, { target: { value: "7" } });
   fireEvent.click(other);
   expect(store.selectedPlacementId()).toBe(8);
@@ -518,8 +520,10 @@ it("uses real kit lanes and keeps the chosen named port across refresh, remount 
 it("navigates definitions and individual occurrences without an edit, and retains source access", () => {
   render(() => <ClipEditor />);
   expect(screen.getByText(/Shared clip · Placements · 2/)).toBeVisible();
-  const clips = screen.getByRole("region", { name: "Placed clips" });
-  expect(within(clips).getAllByRole("button")).toHaveLength(2);
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  expect(within(clips).queryByRole("button", { name: "Sweep" })).toBeNull();
+  store.selectPlacement(8);
+  store.selectPlacement(3);
   fireEvent.change(screen.getByLabelText("Placement"), { target: { value: "4" } });
   fireEvent.click(button(/^Theme$/));
   expect(store.selectedPlacementId()).toBe(4);
@@ -566,71 +570,68 @@ function largePlacedClips() {
   return { ...snapshot, authored: { ...snapshot.authored, project: { ...snapshot.authored.project, clips, tracks } } };
 }
 
-it("bounds mounted clip rows and reaches offscreen definitions by scroll and keyboard", () => {
+it("bounds mounted tabs even after opening hundreds by hand and reaches offscreen clips by keyboard", () => {
   store.applyPreviewSnapshot(largePlacedClips());
+  for (let i = 0; i < 393; i++) store.selectPlacement(20000 + i);
   store.setSelectedPlacementId(20000);
   const { container } = render(() => <ClipEditor />);
-  const clips = screen.getByRole("region", { name: "Placed clips" });
-  const rows = () => within(clips).getAllByRole("button");
-  const list = container.querySelector<HTMLDivElement>(".ce-placed-list")!;
-  expect(clips).toHaveTextContent("Placed clips · 393");
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  const rows = () => clips.querySelectorAll("[data-clip-id]");
+  const list = container.querySelector<HTMLDivElement>(".ce-open-list")!;
   expect(rows().length).toBeLessThanOrEqual(20);
   for (const index of [70, 200, 390, 40]) {
-    list.scrollTop = index * 24;
+    list.scrollTop = index * 23;
     fireEvent.scroll(list);
     expect(within(clips).getByRole("button", { name: "Extended clip variation " + String(index).padStart(4, "0") })).toBeInTheDocument();
     expect(rows().length).toBeLessThanOrEqual(20);
   }
-
-  const first = within(clips).getByRole("button", { name: /0000$/ });
+  const first = within(clips).getByRole("button", { name: /^Extended.*0000$/ });
   first.focus();
   fireEvent.keyDown(first, { key: "End" });
-  const last = within(clips).getByRole("button", { name: /0392$/ });
+  const last = within(clips).getByRole("button", { name: /^Extended.*0392$/ });
   expect(last).toHaveFocus();
   expect(last).toHaveAttribute("aria-pressed", "true");
   expect(store.selectedPlacementId()).toBe(20392);
   fireEvent.keyDown(last, { key: "ArrowUp" });
-  expect(within(clips).getByRole("button", { name: /0391$/ })).toHaveFocus();
+  expect(within(clips).getByRole("button", { name: /^Extended.*0391$/ })).toHaveFocus();
   expect(store.selectedPlacementId()).toBe(20391);
-  screen.getByRole("searchbox", { name: "Search clips" }).focus();
-  expect(rows()[0]).toHaveAccessibleName(/0391$/);
-  expect(rows()[1]).toHaveAccessibleName(/0392$/);
 });
 
-it("ranks real uses before declaration ties and preserves selection and recency across filtering", async () => {
+it("keeps only opened clips in stable order, remembers a shared occurrence and closes without editing", async () => {
   store.applyPreviewSnapshot(largePlacedClips());
-  // The timeline uses the same selection entry point even while the dock is closed.
-  store.selectPlacement(20785);
+  store.selectPlacement(20000);
+  store.selectPlacement(20392);
   store.selectPlacement(20021);
+  store.selectPlacement(20785);
   render(() => <ClipEditor />);
-  const clips = screen.getByRole("region", { name: "Placed clips" });
-  const rows = () => within(clips).queryAllByRole("button");
-  expect(rows().slice(0, 3).map(row => row.getAttribute("aria-label"))).toEqual([
-    "Extended clip variation 0021", "Extended clip variation 0392", "Extended clip variation 0000",
-  ]);
-  const search = screen.getByRole("searchbox", { name: "Search clips" });
-  search.focus();
-  fireEvent.input(search, { target: { value: "VARIATION 0392" } });
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0]).toHaveAttribute("tabindex", "0");
-  expect(rows()[0]).toHaveAttribute("aria-pressed", "false");
-  expect(store.selectedPlacementId()).toBe(20021);
-  expect(search).toHaveFocus();
-  fireEvent.input(search, { target: { value: "No such clip" } });
-  expect(within(clips).getByRole("status")).toHaveTextContent("No results");
-  expect(rows()).toHaveLength(0);
-  fireEvent.input(search, { target: { value: "" } });
-  expect(rows()[0]).toHaveAccessibleName(/0021$/);
-  fireEvent.click(rows()[1]);
+  const clips = screen.getByRole("region", { name: "Opened clips" });
+  const names = () => [...clips.querySelectorAll("[data-clip-id]")].map(el => el.getAttribute("aria-label")?.slice(-4));
+  expect(names()).toEqual(["0000", "0392", "0021"]);
+  expect(clips.querySelector("input,header")).toBeNull();
+  expect(clips.querySelectorAll('[data-clip-kind="notes"]')).toHaveLength(3);
+  const revision = store.documentRevision();
+  fireEvent.click(within(clips).getByRole("button", { name: /^Extended.*0021$/ }));
+  fireEvent.click(within(clips).getByRole("button", { name: /^Extended.*0392$/ }));
+  expect(names()).toEqual(["0000", "0392", "0021"]);
   expect(store.selectedPlacementId()).toBe(20785);
-  expect(rows()[0]).toHaveAccessibleName(/0392$/);
-  fireEvent.input(search, { target: { value: "0392" } });
-
+  const close = (suffix: string) => fireEvent.click(within(clips).getByRole("button", { name: new RegExp("^Close .*" + suffix + "$") }));
+  close("0000");
+  expect(store.selectedPlacementId()).toBe(20785);
+  close("0392");
+  expect(names()).toEqual(["0021"]);
+  expect(store.selectedPlacementId()).toBe(20021);
+  close("0021");
+  expect(names()).toEqual([]);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.getByText("Select a clip on the timeline.")).toBeVisible();
+  expect(store.documentRevision()).toBe(revision);
+  store.selectPlacement(20021);
+  expect(names()).toEqual(["0021"]);
   await store.initProject();
-  expect(search).toHaveValue("");
   expect(store.recentClipUses()).toEqual([]);
-  expect(rows().map(row => row.getAttribute("aria-label"))).toEqual(["Theme", "Sweep"]);
   expect(store.selectedPlacementId()).toBe(3);
+  expect(clips.querySelectorAll("[data-clip-id]")).toHaveLength(1);
+  expect(within(clips).getByRole("button", { name: "Theme" })).toBeVisible();
 });
 
 it("updates navigation labels in every locale without changing selections", () => {
@@ -744,6 +745,12 @@ it("keeps a named output on the second use across an attached edit, undo and red
   const removed = fixture(5);
   removed.authored.project.tracks[0].placements.pop();
   expect(store.applyExternalSnapshot(removed)).toBe(true);
+  // The definition is still open. Its other placement has a fresh instrument selection.
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 3, part: 10 });
+  const deleted = fixture(6);
+  deleted.authored.project.tracks[0].placements.length = 0;
+  expect(store.applyExternalSnapshot(deleted)).toBe(true);
   expect(store.selectedPlacementId()).toBeNull();
   expect(store.selectedClipPart()).toBeUndefined();
 });
@@ -768,8 +775,8 @@ it("keeps routing accessible and preserves only surviving picks after a source e
   const removed = { ...fixture(4), dsl_source: "removed" };
   removed.authored.project.tracks[0].placements.shift();
   store.applyPreviewSnapshot(removed);
-  expect(screen.queryByRole("group")).toBeNull();
-  fireEvent.click(button(/^Theme$/));
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(screen.getByRole("group", { name: "Piano roll" })).toBeVisible();
   expect(button(/^Upper/)).toHaveAttribute("aria-pressed", "true");
 });
 
@@ -1591,7 +1598,7 @@ it("keeps a short roll zoomable after shrinking a long definition", async () => 
   expect(long()).toBe(51200);
   for (let i = 0; i < 30; i++) zoom("time-out");
   expect(long()).toBe(96);
-  fireEvent.click(button(/^Theme$/));
+  store.selectPlacement(4);
   expect(store.selectedPlacementId()).toBe(4);
   const short = layout();
   const before = short();

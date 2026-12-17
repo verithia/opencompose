@@ -10,7 +10,7 @@ import { invokeMock, makeSnapshot } from "../setup";
 const css = (file: string) => readFileSync("src/" + file, "utf8");
 const styles = css("styles/daw.css").replace(/@import\s+"([^"]+)";/g, (_, file) => css("styles/" + file))
   + css("styles/catppuccin.css") + css("components/InstrumentPicker.css") + css("components/ClipRoutes.css")
-  + css("components/PlacedClips.css") + css("components/ClipEditor.css");
+  + css("components/OpenedClips.css") + css("components/ClipEditor.css");
 
 async function loadClips() {
   const preset = "Concert grand piano with close microphones";
@@ -36,7 +36,8 @@ async function loadClips() {
   invokeMock.mockResolvedValueOnce({ ...makeSnapshot(), revision: 1, document_start: 1,
     content_epoch: 1, save_epoch: 0, authored: { project, playback_gap: null } });
   await store.initProject();
-  store.setSelectedPlacementId(102);
+  for (const { id } of clips) store.selectPlacement(101 + id);
+  store.selectPlacement(102);
 }
 
 for (const engine of [chromium, webkit]) {
@@ -101,6 +102,21 @@ for (const engine of [chromium, webkit]) {
               const outputs = Math.max(210, 210 * scale);
               const expected = wide ? [132 * scale, 138 * scale, outputs, editor.clientWidth - 270 * scale - outputs][index] : editor.clientWidth;
               if (Math.abs(section.offsetWidth - expected) > 2) fail(column + " width " + section.offsetWidth);
+              if (index === 0) {
+                const list = get(".ce-open-list");
+                const row = get(".ce-open-row");
+                const close = get(".ce-close-clip");
+                const suffix = get(".ce-clip-suffix");
+                if (!fits(list) || list.scrollHeight <= list.clientHeight || !fits(suffix)) fail("opened clip overflow");
+                if (list.querySelectorAll("[data-clip-id]").length > 20) fail("mounted clip list");
+                if (section.querySelector("header, input") || row.offsetHeight > 25) fail("unexpected tab chrome");
+                if (wide && Math.abs(section.getBoundingClientRect().top - get(".ce-heading").getBoundingClientRect().top) > 1)
+                  fail("tabs below the clip title");
+                const box = close.getBoundingClientRect();
+                if (close.offsetWidth < 20 || !close.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)))
+                  fail("inaccessible close action");
+                continue;
+              }
               if (index === 3) continue;
               const header = get(column + " > header");
               if (!fits(header) || [...header.children].some(el => !fits(el as HTMLElement))) fail(column + " count");
@@ -129,13 +145,7 @@ for (const engine of [chromium, webkit]) {
               const list = get(column + " .ce-list");
               if (!fits(list) || list.scrollHeight <= list.clientHeight) fail(column + " list");
               const row = get(column + " .ce-list button");
-              if (row.offsetHeight > (index ? 43 : 25) * scale) fail(column + " row height " + row.offsetHeight);
-              if (index === 0) {
-                const search = get(".ce-clip-search input");
-                const suffix = row.querySelector(".ce-clip-suffix")!;
-                if (!fits(search) || !list.clientHeight || !fits(suffix as HTMLElement)) fail("clip search or numeric suffix");
-                if (list.querySelectorAll("button").length > 20) fail("mounted clip list");
-              }
+              if (row.offsetHeight > 43 * scale) fail(column + " row height " + row.offsetHeight);
               if (index === 1) {
                 const detail = row.querySelector("span")!;
                 const font = parseFloat(getComputedStyle(detail).fontSize);

@@ -15,7 +15,8 @@ const position = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
 const placed = (id: number, clip: typeof dawn, bar = 1) => ({ id,
   pass: { start: position(bar), end: position(bar + 1) }, content: { Shared: { id: clip.id, name: clip.name } } });
 const row = (placements = [placed(10, dawn), placed(11, wind, 2)]) => ({ id: 9, name: "Keys", placements });
-function snapshot(revision: number, tracks: ReturnType<typeof row>[], clips = [dawn, wind],
+function snapshot(revision: number, tracks: ReturnType<typeof row>[],
+  clips: { id: number; name: string; content: object }[] = [dawn, wind],
   buses: { name: string; mix: { gain: { Db: number } } }[] = []) {
   const project = { tracks, clips, buses };
   return { ...makeSnapshot(), revision, document_start: 1, save_epoch: 1, content_epoch: revision,
@@ -77,6 +78,42 @@ it("opens with R outside fields, lists top-level clips and searches in recent or
     fireEvent.dragEnd(match);
     expect(resourceDrag()).toBeUndefined();
   } finally { window.removeEventListener("keydown", dispatchKeydown); }
+});
+
+it("distinguishes clip kinds, local samples, and providers while keeping their details searchable", async () => {
+  opened = snapshot(1, [row()], [dawn,
+    { id: 5, name: "Snare", content: { Sample: { sample: "Snare.wav" } } },
+    { id: 6, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } } } } },
+  ]);
+  await store.initProject();
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const panel = within(screen.getByRole("complementary", { name: "Resources" }));
+  const search = panel.getByRole("searchbox");
+  const glyph = (entry: HTMLElement, kind: string) => {
+    const icon = entry.querySelector(`svg[data-clip-kind="${kind}"]`);
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    return icon?.querySelector("path")?.getAttribute("d");
+  };
+  const notes = glyph(panel.getByRole("button", { name: "Dawn, Instrument" }), "notes");
+  const wave = glyph(panel.getByRole("button", { name: "Snare, Sample" }), "sample");
+  const automation = glyph(panel.getByRole("button", { name: "Fade, Automation" }), "automation");
+  fireEvent.input(search, { target: { value: "automation" } });
+  expect(panel.getByRole("button", { name: "Fade, Automation" })).toBeEnabled();
+  expect(panel.queryByRole("button", { name: /Dawn/ })).toBeNull();
+  fireEvent.input(search, { target: { value: "" } });
+  fireEvent.click(panel.getByRole("button", { name: "Samples" }));
+  const sample = await panel.findByRole("button", { name: /Kick\.wav, WAV/ });
+  expect(glyph(sample, "sample")).toBe(wave);
+  expect(sample).toHaveAttribute("title", "Kick.wav · WAV · Drums/Kick.wav");
+  fireEvent.input(search, { target: { value: "cc0" } });
+  fireEvent.click(panel.getByRole("button", { name: "Providers" }));
+  const provider = (await panel.findByText("Open Library")).closest(".resource-list-row") as HTMLElement;
+  const storeIcon = glyph(provider, "provider");
+  expect(new Set([notes, wave, automation, storeIcon]).size).toBe(4);
+  expect(provider).toHaveAttribute("title", "Open Library · CC0");
+  expect(panel.queryByRole("button", { name: /Open Library/ })).toBeNull();
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_create" || command === "local_sample_add")).toBe(false);
 });
 
 it("places the first instrument clip and opens its editor with one command", async () => {

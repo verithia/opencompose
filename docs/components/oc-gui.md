@@ -89,8 +89,12 @@ The clip editor keeps the selection by placement, instrument and output.
 History and attached edits use the reconciled IDs in the published document.
 The project store indexes the timeline rows by placement and clip. Explicit
 selections in the timeline and editor record the most recent use of each clip
-for the open document. The placed-clip list filters by clip name and renders
-only rows near its viewport, plus its focused row and tab target. Changing a preset
+for the open document. Resources uses that order for search. The editor stores
+one tab per opened clip in opening order, with a separate focus order for
+choosing the next tab on close. It mounts only rows near its viewport, its
+focused row and its tab target. Closing changes selection only. Reconciliation
+follows the placement through an edit, falls back to another placement of
+the same clip and removes a tab when no placement survives. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared

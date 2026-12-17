@@ -11,6 +11,7 @@ import { panelStore } from "../stores/panels";
 import { store } from "../stores/project";
 import { reusableClips } from "../utils/clipRows";
 import type { Level } from "../utils/clipMusic";
+import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
 import { useDialogFocus } from "./dialogFocus";
 import { useTopmostEscape } from "./modalEscape";
 import "./ResourcesPanel.css";
@@ -48,12 +49,22 @@ function useLocalSamples(query: () => string) {
   };
 }
 
-function ResourceRow(props: { item: ClipResource; detail: string }) {
+function ResourceDetails(props: { kind: ClipKind; label: string; detail: string }) {
+  return <>
+    <ClipKindIcon kind={props.kind} />
+    <span class="resource-list-labels">
+      <span>{props.label}</span><small>{props.detail}</small>
+    </span>
+  </>;
+}
+
+function ResourceRow(props: { item: ClipResource; kind: ClipKind; detail: string }) {
   return <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
-    draggable={!resourcesBlocked()} title={props.item.label}
+    aria-label={props.item.label + ", " + props.detail}
+    draggable={!resourcesBlocked()} title={props.item.label + " · " + props.detail}
     onDragStart={event => dragResource(event, props.item)} onDragEnd={endResourceDrag}
     onClick={() => void placeResource(props.item, defaultResourceTarget())}>
-    <span>{props.item.label}</span><small>{props.detail}</small>
+    <ResourceDetails kind={props.kind} label={props.item.label} detail={props.detail} />
   </button>;
 }
 
@@ -69,7 +80,8 @@ function ClipResources(props: { query: string }) {
   });
   return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
     <For each={clips()}>{clip => <ResourceRow
-      item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }} detail={t(kindKey[clip.kind])} />}</For>
+      item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }}
+      kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
   </Show>;
 }
 
@@ -77,7 +89,8 @@ function SampleResources(props: { query: string }) {
   const samples = useLocalSamples(() => props.query);
   return <Show when={samples.items().length} fallback={<p role="status">{samples.status()}</p>}>
     <For each={samples.items()}>{sample => <ResourceRow
-      item={{ kind: "sample", path: sample.path, label: sample.name }} detail={[sample.format, sample.relative].join(" · ")} />}</For>
+      item={{ kind: "sample", path: sample.path, label: sample.name }} kind="sample"
+      detail={[sample.format, sample.relative].join(" · ")} />}</For>
   </Show>;
 }
 
@@ -90,11 +103,14 @@ function ProviderResources(props: { query: string }) {
   const status = () => providers.loading ? "…" : providers()?.error
     ? t("resources.loadFailed", { message: providers()!.error! }) : t("resources.noProviders");
   return <Show when={matching().length} fallback={<p role="status">{status()}</p>}>
-    <For each={matching()}>{provider => <div class="resource-list-row provider">
-      <span>{provider.label}</span><small>{provider.available ? provider.license : provider.requires_key
+    <For each={matching()}>{provider => {
+      const detail = () => provider.available ? provider.license : provider.requires_key
         ? t("sample.source.needsKey", { provider: provider.label })
-        : t("sample.source.unavailable", { provider: provider.label })}</small>
-    </div>}</For>
+        : t("sample.source.unavailable", { provider: provider.label });
+      return <div class="resource-list-row" title={provider.label + " · " + detail()}>
+        <ResourceDetails kind="provider" label={provider.label} detail={detail()} />
+      </div>;
+    }}</For>
   </Show>;
 }
 

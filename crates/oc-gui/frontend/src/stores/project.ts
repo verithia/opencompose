@@ -227,7 +227,16 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
-const [recentClipUses, setRecentClipUses] = createSignal<readonly { clipId: number; placement: number }[]>([]);
+type ClipSelection = { clipId: number; placement: number };
+const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[]>([]);
+const [openedClipState, setOpenedClipState] = createSignal<{
+  tabs: readonly ClipSelection[];
+  focused: readonly number[];
+}>({ tabs: [], focused: [] });
+const openedClips = () => openedClipState().tabs;
+const activeOpenedClip = () => openedClipState().focused[0];
+// The initial timeline pick becomes a tab only if the editor opens first.
+let initialOpenedPlacement: number | undefined;
 const [clipSoloTracks, setClipSoloTracks] = createSignal<readonly number[]>([]);
 const [clipSoloPending, setClipSoloPending] = createSignal(false);
 // A dock change can unmount the editor. Keep only the local identities,
@@ -490,20 +499,18 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
       setSelectedPresetName(null);
     }
-    // A surviving placement ID identifies the same use after a source rewrite.
-    const placement = selectedPlacementId();
-    const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
     setAuthored(snap.authored);
     if (!sameClip) setClipSoloTracks(snap.clip_solo_tracks ?? []);
-    const tracks = snap.authored?.project.tracks ?? [];
-    const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-    if (replacing || !hadPlacements) {
+    if (replacing) {
       setSelectedClipPart(undefined);
-      setSelectedPlacementId(firstPlacement);
-    } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
-      setSelectedClipPart(undefined);
-      setSelectedPlacementId(null);
-    } else if (!origin && snap.authored && snap.dsl_source !== dslSource()) {
+      const first = authoredRows().find(row => row.placements.length)?.placements[0];
+      initialOpenedPlacement = first?.id;
+      setOpenedClipState({ tabs: [], focused: [] });
+      setSelectedPlacementId(first?.id ?? null);
+    } else {
+      reconcileOpenedClips();
+    }
+    if (!replacing && !origin && snap.authored && snap.dsl_source !== dslSource()) {
       const pick = selectedClipPart();
       if (pick) {
         // Resolve against the same memo as the timeline. A snapshot can reorder
@@ -1194,19 +1201,117 @@ function canSelectPlacement(id?: number) {
   return id === selectedPlacementId() || !hasSampleDraft();
 }
 
-function selectPlacement(id: number) {
-  if (!canSelectPlacement(id)) return false;
-  const { byPlacement, byClip } = authoredClipUses();
-  const use = byPlacement.get(id);
+function activateOpenedPlacement(use: ClipUse, rememberRecent: boolean) {
+  const { clipId, id: placement } = use.item;
+  initialOpenedPlacement = undefined;
   batch(() => {
-    setSelectedPlacementId(id);
-    if (!use) return;
-    const clipId = use.item.clipId;
+    const { tabs, focused } = openedClipState();
+    const previous = tabs.find(tab => tab.clipId === clipId);
+    if (previous?.placement !== placement || focused[0] !== clipId) {
+      const next = { clipId, placement };
+      setOpenedClipState({
+        tabs: !previous ? [...tabs, next]
+          : previous.placement === placement ? tabs : tabs.map(tab => tab === previous ? next : tab),
+        focused: focused[0] === clipId ? focused : [clipId, ...focused.filter(id => id !== clipId)],
+      });
+    }
+    setSelectedPlacementId(placement);
+    if (!rememberRecent) return;
     const recent = recentClipUses();
-    if (recent[0]?.clipId === clipId && recent[0].placement === id) return;
-    setRecentClipUses([{ clipId, placement: id }, ...recent.filter(entry => entry.clipId !== clipId && byClip.has(entry.clipId))]);
+    if (recent[0]?.clipId === clipId && recent[0].placement === placement) return;
+    const { byClip } = authoredClipUses();
+    setRecentClipUses([{ clipId, placement }, ...recent.filter(entry => entry.clipId !== clipId && byClip.has(entry.clipId))]);
+  });
+}
+
+function initializeOpenedClips() {
+  if (initialOpenedPlacement === undefined || documentLoadPending !== null) return;
+  const use = authoredClipUses().byPlacement.get(initialOpenedPlacement);
+  initialOpenedPlacement = undefined;
+  if (use) activateOpenedPlacement(use, false);
+}
+
+function selectPlacement(id: number) {
+  if (documentLoadPending !== null || !canSelectPlacement(id)) return false;
+  const use = authoredClipUses().byPlacement.get(id);
+  if (!use) return false;
+  activateOpenedPlacement(use, true);
+  return true;
+}
+
+function focusOpenedClip(clipId: number) {
+  const tab = openedClips().find(entry => entry.clipId === clipId);
+  if (!tab || (tab.placement !== selectedPlacementId() && hasClipDraft())) return false;
+  return selectPlacement(tab.placement);
+}
+
+function closeOpenedClip(clipId: number) {
+  const { tabs, focused } = openedClipState();
+  if (documentLoadPending !== null || !tabs.some(tab => tab.clipId === clipId)) return false;
+  const active = focused[0] === clipId;
+  if (active && clipEditBlocked()) return false;
+  const remaining = tabs.filter(tab => tab.clipId !== clipId);
+  const next = focused.filter(id => id !== clipId);
+  batch(() => {
+    setOpenedClipState({ tabs: remaining, focused: next });
+    if (active) {
+      setSelectedClipPart(undefined);
+      setSelectedPlacementId(remaining.find(tab => tab.clipId === next[0])?.placement ?? null);
+    }
   });
   return true;
+}
+
+function reconcileOpenedClips() {
+  const { tabs, focused } = openedClipState();
+  if (!tabs.length) {
+    if (initialOpenedPlacement !== undefined && !authoredClipUses().byPlacement.has(initialOpenedPlacement)) {
+      initialOpenedPlacement = undefined;
+      setSelectedPlacementId(null);
+    }
+    return;
+  }
+  const { byClip, byPlacement } = authoredClipUses();
+  const ranks = new Map(focused.map((id, rank) => [id, rank]));
+  const remapped = new Map<number, number>();
+  const remaining = new Map<number, { tab: ClipSelection; rank: number }>();
+  for (const tab of tabs) {
+    // Occurrence edits can give a surviving placement a new definition.
+    // If the placement is gone, keep the tab only if that clip has another use.
+    const item = (byPlacement.get(tab.placement) ?? byClip.get(tab.clipId)?.[0])?.item;
+    if (!item) continue;
+    remapped.set(tab.clipId, item.clipId);
+    const rank = ranks.get(tab.clipId) ?? focused.length;
+    const existing = remaining.get(item.clipId);
+    if (!existing || rank < existing.rank) {
+      remaining.set(item.clipId, { rank, tab: item.clipId === tab.clipId && item.id === tab.placement
+        ? tab : { clipId: item.clipId, placement: item.id } });
+    }
+  }
+  const nextTabs = Array.from(remaining.values(), row => row.tab);
+  if (tabs.length !== nextTabs.length || !tabs.every((tab, index) => tab === nextTabs[index])) {
+    const next = [...new Set(focused.flatMap(id => {
+      const clip = remapped.get(id);
+      return clip === undefined ? [] : [clip];
+    }))];
+    setOpenedClipState({ tabs: nextTabs, focused: next });
+    const placement = remaining.get(next[0])?.tab.placement ?? null;
+    if (placement !== selectedPlacementId()) {
+      setSelectedClipPart(undefined);
+      setSelectedPlacementId(placement);
+    }
+  }
+}
+
+function setPlacementSelection(id: number | null) {
+  const use = id === null ? undefined : authoredClipUses().byPlacement.get(id);
+  if (use) activateOpenedPlacement(use, false);
+  else if (id === null) batch(() => {
+    initialOpenedPlacement = undefined;
+    setOpenedClipState({ tabs: [], focused: [] });
+    setSelectedClipPart(undefined);
+    setSelectedPlacementId(null);
+  });
 }
 
 function clipEditRefusal(hasDraft = hasClipDraft): string | null {
@@ -2527,6 +2632,8 @@ export const store = {
   selectedPresetName,
   selectedPlacementId,
   recentClipUses,
+  openedClips,
+  activeOpenedClip,
   selectedClipPart,
   selectedPatternName,
   selectedPattern,
@@ -2747,9 +2854,12 @@ export const store = {
   setExportSettings,
   restoreFromRecovery,
   setSelectedTrackIndex,
-  setSelectedPlacementId,
+  setSelectedPlacementId: setPlacementSelection,
   canSelectPlacement,
   selectPlacement,
+  initializeOpenedClips,
+  focusOpenedClip,
+  closeOpenedClip,
   setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,

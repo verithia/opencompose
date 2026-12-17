@@ -80,12 +80,12 @@
 }
 
 .resource-list-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
   width: 100%;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 3px;
-  padding: 7px 10px;
+  column-gap: 6px;
+  padding: 3px 8px;
   border: 0;
   border-bottom: 1px solid var(--border);
   background: transparent;
@@ -97,9 +97,20 @@
 
 button.resource-list-row:not(:disabled) { cursor: grab; }
 button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
-.resource-list-row small { color: var(--text-secondary); }
-.resource-list-row > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.resource-list-row.provider small { white-space: normal; }
+.resource-list-row > svg { color: var(--text-secondary); }
+.resource-list-labels {
+  display: grid;
+  min-width: 0;
+  line-height: 1.2;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+.resource-list-labels > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resource-list-labels small {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: 400;
+}
 
 .clip-resources :is(button, input):focus-visible,
 .new-clip-dialog :is(button, input, select):focus-visible {

@@ -7,18 +7,18 @@ source is in `crates/oc-gui/frontend/`, and the Rust backend is in
 ## Layout
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│ toolbar: transport, position, tempo, meter, file, MIDI, render│
-├───────────────────────────────────────────────┬──────────────┤
-│ Timeline (always visible)                     │  Sidebar:     │
-│  track headers + ruler + clips                │  DSL          │
-├───────────────────────────────────────────────┤  Plugins      │
-│ Bottom panel: Clips | Piano Roll | Presets |   │  Store        │
-│ Mixer | Drum Kit | Samples | History |         │  AI           │
-│ Inspector                                     │               │
-├───────────────────────────────────────────────┴──────────────┤
-│ status bar: state, track/bus count, selection, project, time  │
-└──────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ File   Resources   Transport   Position   Tempo   Meter       │
+├───────────────┬────────────────────────────────────┬──────────┤
+│ Resources     │ Timeline                           │ Sidebar  │
+│ Search        │ Track headers, ruler and clips     │          │
+│ Categories    ├────────────────────────────────────┤          │
+│ Results       │ Clip editor   Mixer   History      │          │
+│               ├──────────────┬─────────────────────┤          │
+│ New clip      │ Opened clips │ Active clip editor  │          │
+├───────────────┴──────────────┴─────────────────────┴──────────┤
+│ Status, selection, project and time                           │
+└───────────────────────────────────────────────────────────────┘
 ```
 
 Drag the split between the timeline and the bottom panel to resize them. The
@@ -26,12 +26,12 @@ sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
 
 Choose **Resources** in the toolbar to open the left panel, or press **R** outside a text
-field. Search the reusable clips, samples in your sound folders or available
+field. If a track is armed, **R** controls recording instead. Search the reusable clips, samples in your sound folders or available
 sample providers. Drag a clip or local sample onto a track to preview its snapped
 position, then drop it to place it. Selecting a result places it at the playhead
 on the selected track.
 
-In an empty clip project, choose **New clip** in Resources or on the timeline.
+In an empty clip project, choose **New clip** at the bottom of Resources or on the timeline.
 Choose an instrument, a local sample or an automation target, then select a track
 or choose **New track**. **Place clip** opens the result in the editor and adds
 one undo entry for the creation. Reuse the new clip from Resources.
@@ -634,7 +634,7 @@ text field has focus.
 | Mod+E | Export audio |
 | Mod+Z / Mod+Shift+Z | Undo / redo |
 | C | Toggle the Clips panel |
-| R | Toggle Resources in a clip project or Piano Roll in a score project |
+| R | Start or stop recording when armed. Otherwise toggle Resources in a clip project or Piano Roll in a score project |
 | P | Toggle the Presets panel |
 | M | Toggle the Mixer |
 | K | Toggle the Drum Kit panel |
@@ -734,11 +734,13 @@ back. **Quit OpenCompose** uses the app-wide unsaved-work prompt.
 
 In a clip project, right-click a block to select it and read its properties.
 Choose **Open clip editor** to keep working on it. The playhead stays in place.
-Use **Search clips** in **Placed clips** to find a clip by name, including
-its numeric suffix. Recent selections from the timeline and list appear
-first. Selecting a shared clip in the list returns to its last selected
-placement. Use the arrow keys, **Home** and **End** to move through the list.
-Typing or clearing a search keeps the current selection.
+Click a clip on the timeline to add it to **Opened clips**. Double-click to
+open the editor. Its left column keeps clips in opening order. A shared clip
+has one entry and remembers its most recent placement. Use the arrow keys,
+**Home** and **End** to switch entries. Click **×** to close an entry. Closing
+the active clip returns to the last one you used. Closing leaves the project
+and its history untouched. Search reusable clips in **Resources**, where
+recently used clips appear first.
 
 In a score project, right-click a clip to read its properties without changing
 the selection or moving playback. The menu shows the placement and duration, the track, the
