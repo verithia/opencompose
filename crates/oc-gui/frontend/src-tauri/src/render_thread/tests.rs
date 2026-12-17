@@ -1,6 +1,80 @@
 mod loop_recovery;
 
 #[test]
+fn exit_wait_rechecks_worker_completion_after_servicing_native_work() {
+    use std::{cell::Cell, time::Instant};
+
+    let completed = Cell::new(false);
+    super::wait_for_exit(
+        Instant::now(),
+        || completed.get(),
+        || {
+            completed.set(true);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(completed.get());
+}
+
+#[test]
+fn exit_signals_all_renderers_before_waiting_for_their_source_builders() {
+    use super::*;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let (retired, completions) = mpsc::channel();
+    let mut releases = Vec::new();
+    let mut shutdowns = Vec::new();
+    let workers = (0..2)
+        .map(|index| {
+            let (cmd_tx, commands) = mpsc::channel();
+            let (builder_tx, builder_rx) = mpsc::channel();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            shutdowns.push(Arc::clone(&shutdown));
+            let thread = std::thread::spawn(move || {
+                assert!(matches!(commands.recv().unwrap(), RenderCommand::Shutdown));
+                builder_tx.send(()).unwrap();
+            });
+            let (release, proceed) = mpsc::channel();
+            releases.push(release);
+            let retired = retired.clone();
+            let source_builder = std::thread::spawn(move || {
+                builder_rx.recv().unwrap();
+                proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+                retired.send(index).unwrap();
+            });
+            RenderThreadHandle {
+                cmd_tx,
+                playback: callback_fixture().1,
+                thread: Some(thread),
+                source_builder: Some(source_builder),
+                test_build_delay_ms: Arc::new(AtomicU64::new(0)),
+                shutdown,
+                _producer_moved: true,
+            }
+        })
+        .collect();
+    let mut polled = false;
+    RenderThreadHandle::shutdown_for_exit(workers, Instant::now() + Duration::from_secs(5), || {
+        if !polled {
+            assert!(shutdowns.iter().all(|flag| flag.load(Ordering::Acquire)));
+            for release in &releases {
+                release.send(()).unwrap();
+            }
+            polled = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut completed: Vec<_> = completions.try_iter().collect();
+    completed.sort_unstable();
+    assert_eq!(completed, [0, 1]);
+}
+
+#[test]
 fn live_midi_cc_reaches_mixer_effects_without_an_audition_or_take() {
     use super::*;
     use crate::midi_bridge::LiveEvent;

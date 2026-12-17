@@ -267,7 +267,7 @@ export function createPlaybackStore(
         for (const observer of transportObservers) observer(raw);
         pollAutomationReadouts(state.position_beats, state.playing);
         pollAutomationWrites(state.position_beats, state.playing);
-        if (!state.warming && !state.starting) setLoading(false);
+        if (playbackLoading() && !waitingForFirstPlayback(state)) setLoading(false);
         if (state.status) {
           if (state.status !== lastTransportStatus) {
             lastTransportStatus = state.status;
@@ -278,7 +278,7 @@ export function createPlaybackStore(
         }
         // Recording needs the poll even after the arrangement stops. Outside
         // a take, allow for transient playing=false during a seek.
-        if (!state.playing && !raw.record?.recording) {
+        if (!state.playing && !playbackLoading() && !raw.record?.recording) {
           consecutiveStoppedPolls++;
           if (raw.track_preview_rebuild) {
             setCursorActive(false);
@@ -287,7 +287,7 @@ export function createPlaybackStore(
             const anchor = previewAnchor;
             stopTransportPoll();
             if (anchor) {
-              ++playbackEpoch;
+              advancePlaybackEpoch();
               void stopTrackPreview(anchor, true);
             }
           }
@@ -323,6 +323,18 @@ export function createPlaybackStore(
 
   let playPending = false;
   let playbackEpoch = 0;
+
+  function advancePlaybackEpoch() {
+    setLoading(false);
+    return ++playbackEpoch;
+  }
+
+  function waitingForFirstPlayback(state: TransportSnapshot) {
+    if (state.status || (!state.playing && !state.starting)) return false;
+    const block = state.first_block;
+    if (block && block.seq > 0 && block.delivered) return false;
+    return Boolean(state.warming || state.starting);
+  }
   let pendingSeek: { epoch: number; operation: Promise<boolean>; toggle: boolean } | null = null;
   let pendingTrack: { epoch: number; index: number; paused: boolean } | null = null;
   let lastTransportStatus: string | null = null;
@@ -338,17 +350,17 @@ export function createPlaybackStore(
     if (playPending && !auditionActive() && !pendingTrack) return;
     const epoch = ++playbackEpoch;
     playPending = true;
+    setLoading(true);
     stopTransportPoll();
     try {
       if (auditionActive() || pendingPreview) await stopAuditionForTimeline();
       if (epoch !== playbackEpoch) return;
       releasePlayheadHold();
-      setLoading(true);
       lastTransportStatus = null;
       // Optimistically show cursor at current position while render starts
       const currentPos = transport().position_beats;
       setCursorActive(true);
-      setTransport({ ...transport(), playing: true });
+      setTransport({ ...transport(), playing: true, starting: true });
       setSmoothPositionBeats(currentPos);
       lastPollTime = performance.now();
       // Start RAF for smooth cursor (but NOT the backend poll yet —
@@ -372,15 +384,18 @@ export function createPlaybackStore(
       // Re-anchor interpolation to actual backend state
       lastPollTime = performance.now();
       setSmoothPositionBeats(state.position_beats);
-      // A press during a background build returns at once; keep the chip up until
-      // the worker reports audio instead of pretending the transport is ready.
-      setLoading(Boolean(state.warming || state.starting));
-      // NOW start polling — backend is confirmed playing
-      if (state.playing) {
+      // A prepared graph can still be waiting for its first device callback.
+      const waiting = waitingForFirstPlayback(state);
+      setLoading(waiting);
+      if (state.playing || waiting) {
         startTransportPoll();
       } else {
         stopCursorRaf();
         setCursorActive(false);
+      }
+      if (state.status) {
+        lastTransportStatus = state.status;
+        setError(state.status);
       }
       if (state.did_render) {
         log.info("transport", "Project load queued for streaming");
@@ -395,10 +410,11 @@ export function createPlaybackStore(
       }
     } catch (e) {
       if (epoch !== playbackEpoch) return;
-      setError(String(e)); setLoading(false);
+      setError(String(e));
+      setLoading(false);
       stopCursorRaf();
       setCursorActive(false);
-      setTransport({ ...transport(), playing: false });
+      setTransport({ ...transport(), playing: false, starting: false });
     } finally {
       if (epoch === playbackEpoch) playPending = false;
     }
@@ -407,9 +423,8 @@ export function createPlaybackStore(
   async function pause() {
     if (takeBlocksPlayback()) return;
     const wasPlaying = transport().playing;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = false;
-    setLoading(false);
     stopTransportPoll();
     if (auditionActive() || pendingPreview) await stopAuditionForTimeline();
     if (epoch !== playbackEpoch) return;
@@ -429,9 +444,8 @@ export function createPlaybackStore(
 
   async function stop() {
     const arrangementDuration = previewAnchor?.duration ?? transport().duration_seconds;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = false;
-    setLoading(false);
     stopTransportPoll();
     if (auditionActive() || abPair() || pendingPreview) {
       pendingPreview = null;
@@ -468,9 +482,8 @@ export function createPlaybackStore(
     if (takeBlocksPlayback()) return false;
     const wasPlaying = transport().playing;
     const arrangementDuration = previewAnchor?.duration ?? transport().duration_seconds;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = false;
-    setLoading(false);
     stopTransportPoll();
     if (auditionActive() || pendingPreview) await stopAuditionForTimeline();
     if (epoch !== playbackEpoch) return false;
@@ -508,6 +521,7 @@ export function createPlaybackStore(
       if (!applied || seek.epoch !== playbackEpoch || !seek.toggle) return;
       seek.toggle = false;
     }
+    if (playPending && playbackLoading()) { await pause(); return; }
     if (toggleStartingPreview()) return;
     if (pendingTrack?.epoch === playbackEpoch) { await toggleTrackPreview(); return; }
     if (auditionActive()) { await toggleAudition(); return; }
@@ -644,7 +658,7 @@ export function createPlaybackStore(
   }
 
   async function finishAudition(resume: boolean, preserveAbReadout = false) {
-    ++playbackEpoch;
+    advancePlaybackEpoch();
     const shouldResume = resume && auditionResume;
     auditionResume = false;
     clearAuditionState(preserveAbReadout && !shouldResume);
@@ -764,7 +778,7 @@ export function createPlaybackStore(
   /** Start streamed comparison; measurement arrives asynchronously for this pair. */
   async function compareFactoryPatches(a: AbCandidateInput, b: AbCandidateInput) {
     if (takeBlocksPlayback()) return null;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     const request = ++abRequest;
     const target = `ab:${request}`;
     const pending = { epoch, target, paused: false };
@@ -873,7 +887,7 @@ export function createPlaybackStore(
     }
     auditionTogglePending = true;
     auditionDesiredPaused = audition()?.paused !== true;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     stopAuditionPoll();
     try {
       for (;;) {
@@ -954,7 +968,7 @@ export function createPlaybackStore(
     if (!auditionActive() && !abPair() && !startingPreview()) return;
     pendingPreview = null;
     clearAbPair();
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = false;
     stopAuditionPoll();
     if (auditionKind() === "track") {
@@ -1004,7 +1018,7 @@ export function createPlaybackStore(
   function parkPreviewForDryKeyboard(): Promise<boolean> | undefined {
     if (dryKeyboardParking) return dryKeyboardParking;
     if (!auditionActive() && !startingPreview() && !abPair() && !pendingTrack) return;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = false;
     stopTransportPoll();
     stopAuditionPoll();
@@ -1083,7 +1097,7 @@ export function createPlaybackStore(
       return;
     }
     if (trackIndex === null || !previewAnchor || playPending) return;
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     const pending = { epoch, index: trackIndex, paused: transport().playing };
     pendingTrack = pending;
     playPending = true;
@@ -1117,7 +1131,7 @@ export function createPlaybackStore(
       await toggleTrackPreview();
       return;
     }
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     playPending = true;
     const pending = { epoch, index: trackIndex, paused: false };
     pendingTrack = pending;
@@ -1222,7 +1236,7 @@ export function createPlaybackStore(
       const restart = await toggleAudition();
       if (!restart || restart.restartEpoch !== playbackEpoch) return;
     }
-    const epoch = ++playbackEpoch;
+    const epoch = advancePlaybackEpoch();
     const pending = { epoch, target, paused: false };
     pendingPreview = pending;
     playPending = false;
@@ -1272,8 +1286,7 @@ export function createPlaybackStore(
   }
 
   function retirePlayback() {
-    ++playbackEpoch;
-    setLoading(false);
+    advancePlaybackEpoch();
     stopTransportPoll();
     playPending = false;
     pendingSeek = null;
@@ -1327,8 +1340,7 @@ export function createPlaybackStore(
     // A Play still in flight reached the backend after this edit, so its
     // reply, not this one, says what the transport does.
     if (previewAnchor || playPending) return;
-    ++playbackEpoch;
-    setLoading(false);
+    advancePlaybackEpoch();
     stopTransportPoll();
     releasePlayheadHold();
     setTransport(current => ({

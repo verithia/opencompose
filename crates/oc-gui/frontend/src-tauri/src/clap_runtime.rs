@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
+use crate::render_thread::{RenderThreadHandle, wait_for_exit};
 use oc_host::application_main::{ApplicationMainExecutor as ClapMainExecutor, MainRuntime};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -60,11 +61,10 @@ impl ClapRuntime {
         if let Some((workers, instances)) = retired {
             // Native calls themselves need process isolation to bound a hung
             // plugin. This deadline bounds waiting on cooperative source workers.
-            for worker in workers {
-                let timeout = deadline.saturating_duration_since(std::time::Instant::now());
-                if let Err(error) = worker.shutdown_for_exit(&executor, timeout) {
-                    log::warn!("CLAP render retirement: {error}");
-                }
+            if let Err(error) =
+                RenderThreadHandle::shutdown_for_exit(workers, deadline, || executor.poll())
+            {
+                log::warn!("Native audio retirement: {error}");
             }
             drop(instances);
         }
@@ -72,19 +72,11 @@ impl ClapRuntime {
             // No document/native registry mutex is retained while servicing main
             // requests. Detached blocking tasks own their receipts until all of
             // their native instances have queued retirement.
-            while jobs.active() != 0 {
-                if let Err(error) = executor.poll() {
-                    log::warn!("CLAP export retirement: {error}");
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    log::warn!(
-                        "{} native render jobs did not finish during shutdown; their ownership remains retained",
-                        jobs.active()
-                    );
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+            if let Err(error) = wait_for_exit(deadline, || jobs.active() == 0, || executor.poll()) {
+                log::warn!(
+                    "Native export retirement ({} active): {error}",
+                    jobs.active()
+                );
             }
         }
         if let Err(error) = executor.poll() {

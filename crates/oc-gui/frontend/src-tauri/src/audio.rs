@@ -1328,7 +1328,18 @@ impl AudioState {
                     pending.started = std::time::Instant::now();
                 }
             }
-            self.poll_stream_state(ready, playback_error);
+            // A filled ring does not prove the device consumed a block. Keep
+            // the existing startup deadline armed through the first callback.
+            // Count-in can deliberately precede project audio by several bars.
+            let awaiting_device = self.pending_start.is_some()
+                && first_block.as_ref().is_some_and(|block| !block.delivered)
+                && self.render_thread.as_ref().is_some_and(|rt| {
+                    matches!(
+                        rt.playback.first_block.path(),
+                        StartPath::Play | StartPath::Resume | StartPath::Rebuild
+                    ) && rt.playback.progress().remaining.load(Ordering::Acquire) == 0
+                });
+            self.poll_stream_state(ready && !awaiting_device, playback_error);
         }
         // A rejected start can restore a parked cursor during this very poll.
         if let Some(frame) = self.parked_cursor.map(ParkedCursor::frame) {

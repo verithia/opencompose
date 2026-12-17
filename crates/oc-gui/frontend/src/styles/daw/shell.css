@@ -1,3 +1,12 @@
+/* The body isolates its panels below the toolbar. Put just the leading
+   handle above the brand (100), without widening or cutting the corner. */
+.clip-cursor-layer {
+  position: absolute; grid-row: 2 / 3; top: 0; left: var(--track-header-width);
+  z-index: 101; width: 0; height: calc(var(--ruler-height) - 1px);
+  pointer-events: none;
+}
+.clip-cursor-layer .clip-cursor-head { pointer-events: auto; }
+
 /* ── Product mark ── */
 .brand-block {
   position: absolute;
@@ -21,13 +30,6 @@
   color: var(--text-primary);
   -webkit-user-select: none;
   user-select: none;
-}
-
-/* The ruler's seek handle straddles the divider. Expose its leading wing
-   without changing the lockup or its hit area in the rest of the corner. */
-.daw-root:has(.clip-cursor-head[data-divider]) .brand-block {
-  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 9px),
-    calc(100% - 6px) calc(100% - 9px), 100% calc(100% - 1px), 100% 100%, 0 100%);
 }
 
 .brand-lights {

@@ -3,6 +3,7 @@
  * Uses fake timers to test interval behavior and cursor visibility rules.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { nativeCommandGroups } from "../../stores/nativeMenu";
 import { store } from "../../stores/project";
 import { invokeMock, makeSnapshot, TRANSPORT_STOPPED, TRANSPORT_PLAYING } from "../setup";
 
@@ -776,6 +777,54 @@ describe("transport polling", () => {
     expect(store.loading()).toBe(false);
   });
 
+  it("keeps first-play feedback while the prepared graph waits for its first device block", async () => {
+    const firstBlock = { path: "play", seq: 1, delivered: false, latency_ms: null,
+      since_start_ms: 0, block_frames: 0, frames_computed: 0, blocks_computed: 0,
+      queued_frames: 0, splice_ms: null };
+    let sample = { ...TRANSPORT_PLAYING(), warming: false, prepared: true,
+      starting: true, first_block: firstBlock };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "transport_play") {
+        expect(store.playbackLoading()).toBe(true);
+        return { ...sample, warming: true, prepared: false, starting: true };
+      }
+      if (cmd === "get_transport_state") return sample;
+      return makeSnapshot();
+    });
+    const request = store.play();
+    expect(store.playbackLoading()).toBe(true);
+    await request;
+    await vi.advanceTimersByTimeAsync(60);
+    expect(store.transport().prepared).toBe(true);
+    expect(store.playbackLoading()).toBe(true);
+
+    const starter = () => nativeCommandGroups(false).find(group => group.id === "file")!
+      .items.find(item => item.id === "file.starter")!;
+    expect(starter().enabled).toBe(false);
+    sample = { ...sample, starting: false, first_block: { ...firstBlock, delivered: true } };
+    await vi.advanceTimersByTimeAsync(60);
+    expect(store.playbackLoading()).toBe(false);
+    expect(starter().enabled).toBe(true);
+  });
+
+  it("shows first-play feedback while waiting for the audition to stop", async () => {
+    let completeStop!: () => void;
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "preview_preset") return undefined;
+      if (cmd === "stop_audition") return new Promise<void>(resolve => { completeStop = resolve; });
+      if (cmd === "transport_play") return TRANSPORT_PLAYING();
+      return TRANSPORT_STOPPED();
+    });
+    await store.previewPreset("Sustained");
+    invokeMock.mockClear();
+    const request = store.play();
+    expect(store.playbackLoading()).toBe(true);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "transport_play")).toBe(false);
+    completeStop();
+    await request;
+    expect(store.playbackLoading()).toBe(false);
+  });
+
   it("honors pause while the first playback request is pending", async () => {
     let complete!: (value: ReturnType<typeof TRANSPORT_PLAYING>) => void;
     invokeMock.mockImplementation((cmd: string) => {
@@ -784,12 +833,15 @@ describe("transport polling", () => {
       return Promise.resolve(makeSnapshot());
     });
     const first = store.play();
+    expect(store.playbackLoading()).toBe(true);
     await store.togglePlayPause();
+    expect(store.playbackLoading()).toBe(false);
     expect(invokeMock.mock.calls.filter(([c]) => c === "transport_play")).toHaveLength(1);
     expect(invokeMock.mock.calls.filter(([c]) => c === "transport_pause")).toHaveLength(1);
     complete(TRANSPORT_PLAYING());
     await first;
     expect(store.transport().playing).not.toBe(true);
+    expect(store.playbackLoading()).toBe(false);
   });
 
   it("clears optimistic playback after a failed start and permits retry", async () => {
@@ -797,6 +849,7 @@ describe("transport polling", () => {
     await store.play();
     expect(store.transport().playing).toBe(false);
     expect(store.cursorActive()).toBe(false);
+    expect(store.playbackLoading()).toBe(false);
     await store.togglePlayPause();
     expect(store.transport().playing).toBe(true);
   });

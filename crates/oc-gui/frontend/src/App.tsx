@@ -116,6 +116,7 @@ export default function App() {
   const [renameProject, setRenameProject] = createSignal<string | null>(null);
   let buildPollFastUntil = 0;
   let dividerRef: HTMLDivElement | undefined;
+  let clipCursorLayer!: HTMLDivElement;
   let splitContainerRef: HTMLDivElement | undefined;
 
   const statusProject = () => store.authored()?.project ?? store.project;
@@ -517,6 +518,7 @@ export default function App() {
     )}>
     <div class="daw-root">
       <Brand />
+      <div class="clip-cursor-layer" ref={clipCursorLayer} />
       <ProxySuggestion />
       <WindowResizeEdges />
 
@@ -540,7 +542,7 @@ export default function App() {
               fallback={<div class="workspace-start"><WorkspaceChooser /></div>}
             >
               <Show when={store.authored()} fallback={<Timeline />}>
-                <ClipTimeline />
+                <ClipTimeline cursorLayer={clipCursorLayer} />
               </Show>
             </Show>
           </div>
@@ -699,7 +701,9 @@ export default function App() {
               {/* While instruments load, the loading chip already says why
                   playback waits; a second chip would only take its room. */}
               <Show when={store.loading() && !buildProgress()}>
-                <span class="status-chip loading">{i18n.t("status.rendering")}</span>
+                <span class="status-chip loading" role="status">
+                  {i18n.t(store.playbackLoading() ? "status.startingPlayback" : "status.rendering")}
+                </span>
               </Show>
               <BuildProgressChip build={buildProgress()} />
             </div>

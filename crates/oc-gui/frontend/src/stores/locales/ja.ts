@@ -736,6 +736,7 @@ export const ja = {
   "status.renameProject": "プロジェクト名を変更",
   "status.renameProjectHint": "ダブルクリックで名前を変更",
   "status.rendering": "レンダリング中...",
+  "status.startingPlayback": "再生を開始しています…",
   "build.stage.reading": "プロジェクトを読み込み中",
   "build.stage.instruments": "音源を準備中",
   "build.stage.arrangement": "トラックを配置中",

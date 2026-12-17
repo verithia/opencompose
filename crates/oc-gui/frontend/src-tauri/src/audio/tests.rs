@@ -2684,6 +2684,33 @@ fn play_returns_promptly_and_reports_a_bounded_first_chunk_failure() {
 }
 
 #[test]
+fn ready_ring_without_a_device_callback_keeps_the_start_deadline() {
+    let backend = fake_backend();
+    let mut audio = audio_on(&backend);
+    let project = native_test_project();
+    let clock = oc_dsl::timing::ProjectClock::new(&project.properties).unwrap();
+    audio.play(&project, &mut Default::default()).unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snapshot = audio.transport_snapshot(&clock).unwrap();
+        let pb = &audio.render_thread.as_ref().unwrap().playback;
+        if !audio.load_queued
+            && pb.ready.load(Ordering::Acquire)
+            && audio.pending_start.is_none_or(|p| p.applied(pb))
+        {
+            assert!(snapshot.starting);
+            break;
+        }
+        assert!(std::time::Instant::now() < limit, "{:?}", snapshot.status);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    audio.pending_start.as_mut().unwrap().started -= FIRST_CHUNK_DEADLINE;
+    let stalled = audio.transport_snapshot(&clock).unwrap();
+    assert!(!stalled.playing && !stalled.starting);
+    assert!(stalled.status.unwrap().contains("no audio"));
+}
+
+#[test]
 fn pending_play_does_not_report_a_first_block_timeout_during_project_loading() {
     let mut audio = AudioState::new();
     audio.load_queued = true;

@@ -106,6 +106,24 @@ describe("arrangement display clock", () => {
     await vi.advanceTimersByTimeAsync(0);
   });
 
+  it("shows the Play control and status as waiting before the play request returns", async () => {
+    const invoke = invokeMock.getMockImplementation()!;
+    let reply!: (state: TransportSnapshot) => void;
+    invokeMock.mockImplementation((cmd, args) => cmd === "transport_play"
+      ? new Promise(resolve => { reply = resolve; })
+      : invoke(cmd, args));
+    const button = container.querySelector<HTMLButtonElement>(".transport-btn.play")!;
+    fireEvent.click(button);
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(container.querySelector(".status-chip.loading")?.textContent).toContain("Starting playback");
+    expect(transportRequests).toBe(0);
+    await vi.advanceTimersByTimeAsync(0);
+    reply({ ...sample, first_block: trace(1) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(button.getAttribute("aria-busy")).toBe("false");
+    expect(container.querySelector(".status-chip.loading")).toBeNull();
+  });
+
   it("holds a delayed sample until the raw clock catches the displayed playhead", async () => {
     await store.play();
     store.setSelectedPatternName("melody");

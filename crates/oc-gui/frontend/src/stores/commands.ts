@@ -7,6 +7,7 @@
  * all read this one table, so a rebinding cannot make the keyboard and the
  * palette disagree.
  */
+import { workspaceStore } from "./workspace";
 import { helpUi } from "./helpUi";
 import { createSignal } from "solid-js";
 import { i18n, type I18nKey } from "./i18n";
@@ -318,6 +319,8 @@ function handlerReason(id: string, key: I18nKey) {
 
 // ── The registry ────────────────────────────────────────────────────────────
 
+const canReplaceProject = () => !workspaceStore.busy() && !store.loading();
+
 export const COMMANDS: readonly Command[] = [
   // transport
   {
@@ -390,12 +393,22 @@ export const COMMANDS: readonly Command[] = [
 
   // file
   {
+    id: "file.workspace",
+    labelKey: "workspace.switch",
+    category: "file",
+    defaultBinding: null,
+    guard: "none",
+    enabled: () => !workspaceStore.startSurface() && !workspaceStore.chooserOpen() && !workspaceStore.busy(),
+    run: () => workspaceStore.openChooser(),
+  },
+  {
     id: "file.new",
     labelKey: "command.file.new",
     category: "file",
     defaultBinding: { key: "n", mod: true, shift: false, alt: false },
     guard: "none",
     ignoreShift: true,
+    enabled: canReplaceProject,
     run: () => void newProjectDialog(),
   },
   {
@@ -405,6 +418,7 @@ export const COMMANDS: readonly Command[] = [
     defaultBinding: { key: "o", mod: true, shift: false, alt: false },
     guard: "none",
     ignoreShift: true,
+    enabled: canReplaceProject,
     run: () => void openFileDialog(),
   },
   {
@@ -413,6 +427,7 @@ export const COMMANDS: readonly Command[] = [
     category: "file",
     defaultBinding: null,
     guard: "none",
+    enabled: canReplaceProject,
     run: () => void newProjectDialog("score"),
   },
   {
@@ -421,7 +436,17 @@ export const COMMANDS: readonly Command[] = [
     category: "file",
     defaultBinding: null,
     guard: "none",
+    enabled: canReplaceProject,
     run: () => void openFileDialog("score"),
+  },
+  {
+    id: "file.starter",
+    labelKey: "workspace.starterProject",
+    category: "file",
+    defaultBinding: null,
+    guard: "none",
+    enabled: canReplaceProject,
+    run: () => void newProjectDialog("starter"),
   },
   {
     id: "file.save",

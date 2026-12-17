@@ -11,6 +11,7 @@ import { store } from "../stores/project";
 import { workspaceStore, type WorkspaceEntry, type WorkspaceProject } from "../stores/workspace";
 import { WorkspaceChooser } from "../components/WorkspaceChooser";
 import App from "../App";
+import { nativeCommandGroups, runNativeCommand } from "../stores/nativeMenu";
 import { i18n } from "../stores/i18n";
 
 const RECENTS: WorkspaceEntry[] = [
@@ -361,13 +362,14 @@ describe("the start surface", () => {
     expect(invokeMock.mock.calls.some(([name]) => ["clip_project", "open_file", "workspace_open"].includes(name))).toBe(false);
   });
 
-  it("creates the bundled starter in one command at the chosen filename", async () => {
+  it.each(["startup", "native"])("creates the bundled starter in one command from %s", async (entry) => {
     await workspaceStore.init();
     await workspaceStore.open("/Users/me/songs");
     saveDialogMock.mockResolvedValueOnce("/Users/me/songs/My first sketch.ocp");
     const view = render(() => <WorkspaceChooser />);
     invokeMock.mockClear();
-    fireEvent.click(view.container.querySelector(".workspace-action-starter-project")!);
+    if (entry === "native") expect(await runNativeCommand("file.starter", false)).toBe(true);
+    else fireEvent.click(view.container.querySelector(".workspace-action-starter-project")!);
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("new_project_at", {
       path: "/Users/me/songs/My first sketch.ocp", template: "starter",
     }));
@@ -721,7 +723,7 @@ describe("the app's start surface", () => {
     expect(view.container.querySelector(".workspace-chooser")).toBeFalsy();
   });
 
-  it("reopens the chooser from the File menu after a workspace is open", async () => {
+  it.each(["toolbar", "native"])("reopens the startup chooser from %s File without replacing the project", async (entry) => {
     const view = render(() => <App />);
     await waitFor(() => expect(chooser()).toBeTruthy());
     fireEvent.click(view.container.querySelector(".workspace-action-detached")!);
@@ -732,9 +734,21 @@ describe("the app's start surface", () => {
     fireEvent.click(view.container.querySelector(".workspace-action-open-project")!);
     await waitFor(() => expect(view.container.querySelector(".workspace-chooser")).toBeFalsy());
 
-    fireEvent.click(view.container.querySelector('[aria-label="More file actions"]')!);
-    fireEvent.click(screenItem("Switch workspace…"));
+    await waitFor(() => expect(workspaceStore.busy()).toBe(false));
+    if (entry === "native") {
+      const file = nativeCommandGroups(false).find(group => group.id === "file")!;
+      expect(file.items[0]).toMatchObject({ id: "file.workspace", text: "Switch workspace…", enabled: true });
+      expect(await runNativeCommand("file.workspace", true)).toBe(false);
+      expect(await runNativeCommand("file.workspace", false)).toBe(true);
+    } else {
+      fireEvent.click(view.container.querySelector('[aria-label="More file actions"]')!);
+      fireEvent.click(screenItem("Switch workspace…"));
+    }
     await waitFor(() => expect(document.querySelector(".workspace-chooser-dialog")).toBeTruthy());
+    expect(await runNativeCommand("file.workspace", false)).toBe(false);
+    fireEvent.click(document.querySelector(".workspace-overlay")!);
+    expect(workspaceStore.chooserOpen()).toBe(false);
+    expect(store.filePath()).toBe("/Users/me/loose/song.ocp");
   });
 });
 

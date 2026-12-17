@@ -72,7 +72,7 @@ function projectPath(picked: string): string {
  * place. Every project has a file from the start, because its edit history is
  * kept beside it.
  */
-export async function newProjectDialog(kind: ProjectReader = "clip") {
+export async function newProjectDialog(kind: ProjectReader | "starter" = "clip") {
   if (workspaceStore.busy() || store.loading()) return;
   const owner = store.beginDocumentDecision({ reportBusy: true });
   if (!owner) return;
@@ -81,7 +81,8 @@ export async function newProjectDialog(kind: ProjectReader = "clip") {
     const current = projectPickerTarget();
     const { save } = await import("@tauri-apps/plugin-dialog");
     const picked = await save({
-      title: i18n.t(kind === "score" ? "workspace.newScoreProject" : "workspace.newProject"),
+      title: i18n.t(kind === "score" ? "workspace.newScoreProject"
+        : kind === "starter" ? "workspace.starterProject" : "workspace.newProject"),
       defaultPath: newProjectDefaultPath(),
       filters: [{ name: "OpenCompose", extensions: ["ocp"] }],
     });
