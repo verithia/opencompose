@@ -37,6 +37,15 @@ fn placement_header<'s>(line: &Line<'s>) -> Read<'s, PlacementHeader<'s>> {
 }
 
 impl Line<'_> {
+    /// Whether this direct track child introduces a placement.
+    pub fn is_track_placement(&self) -> bool {
+        self.text.starts_with("clip:")
+            || matches!(
+                self.text.split_whitespace().next(),
+                Some("@clip" | "@pattern" | "@phrase")
+            )
+    }
+
     /// Edit one placement option without rewriting neighboring fields or clip properties.
     pub fn placement_option_edit(
         &self,
@@ -115,10 +124,7 @@ impl Reader {
         let mut f = Fields::new(props)?;
         let mut placements = vec![];
         for child in &line.children {
-            let keyword = child.text.split_whitespace().next().unwrap();
-            if child.text.starts_with("clip:")
-                || matches!(keyword, "@clip" | "@pattern" | "@phrase")
-            {
+            if child.is_track_placement() {
                 placements.push(self.placement(child)?);
             } else {
                 if !child.children.is_empty() {

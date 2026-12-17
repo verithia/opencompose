@@ -45,11 +45,14 @@ fn master_line<'a>(doc: &'a Document<'_>) -> Option<&'a Line<'a>> {
     })
 }
 
-fn track_block<'a>(tree: &'a SourceTree<'a>, index: usize) -> Option<&'a Line<'a>> {
+fn track_blocks<'a>(tree: &'a SourceTree<'a>) -> impl Iterator<Item = &'a Line<'a>> {
     tree.blocks
         .iter()
         .filter(|row| row.text.split_whitespace().next() == Some("@track"))
-        .nth(index)
+}
+
+fn track_block<'a>(tree: &'a SourceTree<'a>, index: usize) -> Option<&'a Line<'a>> {
+    track_blocks(tree).nth(index)
 }
 
 fn placed<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Placement), Issue> {
@@ -67,9 +70,14 @@ fn selected<'a>(doc: &'a Document<'_>, index: usize) -> Result<(usize, &'a Line<
     Ok((row, line(doc, placement.id.0)?))
 }
 
-pub(super) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
-    let doc = parse_document(source)?;
-    let (_, row) = selected(&doc, index)?;
+pub(crate) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
+    let tree = scan_source(source)?;
+    // The authored reader only collects placements from direct track children.
+    let row = track_blocks(&tree)
+        .flat_map(|row| &row.children)
+        .filter(|row| row.is_track_placement())
+        .nth(index)
+        .ok_or_else(missing)?;
     let (span, text) = row.placement_mute_edit(muted).ok_or_else(missing)?;
     apply(source, vec![(span, text.into())])
 }

@@ -28,7 +28,7 @@ mod splice;
 mod targets;
 pub(crate) use splice::{MixOwner, mix_property};
 pub(crate) use splice::{
-    append_definitions, append_placement, insert_track, isolate, labels, track_metadata,
+    append_definitions, append_placement, insert_track, isolate, labels, set_mute, track_metadata,
 };
 pub(crate) use targets::TargetIndex;
 pub(crate) use targets::replacement;
@@ -169,13 +169,15 @@ impl ClipOperation {
                     .enumerate()
                     .find(|(_, p)| p.id == id)
                     .ok_or_else(splice::missing)?;
-                if placement.muted != muted {
-                    placement.muted = muted;
-                    project.revision = project.revision.checked_add(1).ok_or_else(|| {
-                        Issue::refusal("clip.operation", "Placement revision overflow.")
-                    })?;
+                if placement.muted == muted {
+                    return Candidate::from_splice(project, source.to_owned());
                 }
-                return Candidate::from_edit(project, |_| splice::set_mute(source, index, muted));
+                placement.muted = muted;
+                project.revision = project.revision.checked_add(1).ok_or_else(|| {
+                    Issue::refusal("clip.operation", "Placement revision overflow.")
+                })?;
+                let text = set_mute(source, index, muted)?;
+                return Candidate::from_splice(project, text);
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,

@@ -60,7 +60,7 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
             }
             let renamed = matches!((&p.content, &q.content),
                 (PlacedContent::Shared(a), PlacedContent::Shared(b)) if a.name != b.name);
-            if !renamed && p.name == q.name && p.muted == q.muted {
+            if !renamed && p.name == q.name {
                 continue;
             }
             let a = line(&old, p.id.0)?;
@@ -81,10 +81,6 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
                     let at = a.header_range().ok_or_else(missing)?.end;
                     changes.push((at..at, format!(", name: {name}")));
                 }
-            }
-            if p.muted != q.muted {
-                let (span, text) = a.placement_mute_edit(q.muted).ok_or_else(missing)?;
-                changes.push((span, text.into()));
             }
         }
     }

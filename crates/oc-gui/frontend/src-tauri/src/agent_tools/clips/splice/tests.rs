@@ -202,8 +202,11 @@ fn placement_comments_survive_unique_sidechains_and_control_links() {
 
 #[test]
 fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
-    let source = r#"@track A
+    let source = r#"@preset p | source: builtin
+@track A
   @clip pad [0 - 4], name: "mute, mute | test", mute, x2 | length: q // mute
+    - keys | preset: p
+      C4 q // nested note
   @clip tail [8 - 9] | length: q"#
         .replace('\n', "\r\n");
     let doc = Candidate::parse(source.clone()).unwrap();
@@ -219,6 +222,14 @@ fn placement_mute_ignores_quoted_flags_and_preserves_an_inline_definition() {
     assert!(row.placements[0].muted);
     assert!(!row.placements[1].muted);
     assert!(!row.muted);
+    let unchanged = request
+        .stage(muted.document.project.clone(), &muted.source)
+        .unwrap();
+    assert_eq!(unchanged.source, muted.source);
+    assert_eq!(
+        unchanged.document.project.revision,
+        muted.document.project.revision
+    );
     request.start = Some("3:1".into());
     assert!(
         request

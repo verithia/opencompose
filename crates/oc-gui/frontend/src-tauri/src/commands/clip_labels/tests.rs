@@ -341,6 +341,38 @@ fn placement_edits_preserve_pass_and_repetition_spelling() {
 }
 
 #[test]
+fn placement_mute_targets_a_named_reference_after_other_tracks() {
+    let source = r##"@preset p | source: builtin
+@clip song | length: q
+@track A
+  @clip phrase [0 - 1] | length: q
+    - keys | preset: p
+      C4 q // nested note
+@track B
+  color: "#112233" // track info
+  clip: song [2 - 3], name: "late, mute" // placement comment"##
+        .replace('\n', "\r\n");
+    let input = Candidate::parse(source.clone()).unwrap();
+    let id = input.document.project.tracks[1].placements[0].id;
+    let edit = LabelEdit::PlacementMute { id, muted: true };
+    let muted = staged(&input, edit.clone());
+    assert_eq!(
+        muted.source,
+        source.replace(" // placement comment", ", mute // placement comment")
+    );
+    assert!(!muted.document.project.tracks[0].placements[0].muted);
+    assert!(muted.document.project.tracks[1].placements[0].muted);
+    assert_eq!(muted.document.project.tracks[1].placements[0].id, id);
+    assert!(
+        edit.stage(muted.document.project.clone(), &muted.source)
+            .unwrap()
+            .is_none()
+    );
+    let unmuted = staged(&muted, LabelEdit::PlacementMute { id, muted: false });
+    assert_eq!(unmuted.source, source);
+}
+
+#[test]
 fn renaming_a_gapped_owner_preserves_the_gap_without_weakening_other_edits() {
     const GAPPED: &str = r#"@clip vox | sample: "a.wav"
   tune: | scale: G major, snap: scale, retune: 12ms
