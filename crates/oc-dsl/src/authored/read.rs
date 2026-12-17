@@ -52,6 +52,12 @@ pub fn parse(source: &str) -> Result<Project, Diagnostic> {
 pub fn parse_document(source: &str) -> Result<Document<'_>, Diagnostic> {
     parse_with_limits(source, SourceLimits::default())
 }
+
+/// Locate declarations in previously validated source without decoding values.
+pub fn scan_source(source: &str) -> Result<SourceTree<'_>, Diagnostic> {
+    scan(source, SourceLimits::default()).map_err(|error| error.locate(source, &[]))
+}
+
 pub fn parse_with_limits(text: &str, limits: SourceLimits) -> Result<Document<'_>, Diagnostic> {
     read_document(text, limits, &mut Reader::new(text, limits))
 }

@@ -21,10 +21,28 @@ pub fn serialize_and_reopen(
     project: &Project,
     limits: SourceLimits,
 ) -> Result<(String, Project), Diagnostic> {
+    reopen(project, limits, |document| document.project)
+}
+
+/// Give a source editor the canonical text and its syntax and identity maps.
+/// Writing and reopening use the same limits. The caller owns semantic validation.
+pub fn with_serialized_document<T>(
+    project: &Project,
+    limits: SourceLimits,
+    edit: impl FnOnce(Document<'_>) -> T,
+) -> Result<T, Diagnostic> {
+    reopen(project, limits, edit).map(|(_, result)| result)
+}
+
+fn reopen<T>(
+    project: &Project,
+    limits: SourceLimits,
+    read: impl FnOnce(Document<'_>) -> T,
+) -> Result<(String, T), Diagnostic> {
     let mut out = Output::new(limits.max_source_bytes());
     render(project, &mut out).map_err(|_| out.limit_error())?;
-    let reopened = parse_with_limits(&out.text, limits)?.project;
-    Ok((out.text, reopened))
+    let result = read(parse_with_limits(&out.text, limits)?);
+    Ok((out.text, result))
 }
 
 struct Output {
@@ -91,6 +109,22 @@ pub fn serialize(p: &Project) -> String {
     let mut out = Output::new(usize::MAX);
     render(p, &mut out).expect("unlimited string");
     out.text
+}
+
+/// Write only the track metadata. The same wrapping and limits apply to
+/// an in-place header edit and a complete document.
+pub fn serialize_track_header(track: &TrackRow) -> Result<String, Diagnostic> {
+    let mut out = Output::new(SourceLimits::default().max_source_bytes());
+    track_header(track, &mut out).map_err(|_| out.limit_error())?;
+    Ok(out.text)
+}
+
+fn track_header(t: &TrackRow, out: &mut Output) -> fmt::Result {
+    let mut f = Props::default();
+    f.opt("color", t.color.as_deref().map(quote));
+    f.flag("mute", t.muted);
+    title(out, "@track", Some(&t.name))?;
+    f.finish_header(out)
 }
 
 fn render(p: &Project, out: &mut Output) -> fmt::Result {
@@ -175,12 +209,8 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
     mixer::controls(lengths, out, &p.controls)?;
     let mut names = HashMap::new();
     for t in &p.tracks {
-        let mut f = Props::default();
-        f.opt("color", t.color.as_deref().map(quote));
-        f.flag("mute", t.muted);
         out.write_char('\n')?;
-        title(out, "@track", Some(&t.name))?;
-        f.finish_header(out)?;
+        track_header(t, out)?;
         for placement in &t.placements {
             if let Some(n) = &placement.name {
                 names.insert(placement.id, name(n));
@@ -394,9 +424,23 @@ fn repeated_group_titles_stop_at_the_first_excess_scalar() {
         assert_eq!(err.span.start(), start);
         assert_eq!(err.span.text(&full), Some("🎵"));
         assert_eq!(err, parse_with_limits(&full, limits).unwrap_err());
+        assert_eq!(
+            with_serialized_document(&project, limits, |_| panic!("excess output was accepted"))
+                .unwrap_err(),
+            err
+        );
     }
     limits.document.max_encoded_bytes = full.len();
     let (rendered, reopened) = serialize_and_reopen(&project, limits).unwrap();
     assert_eq!(rendered, full);
     assert_eq!(serialize(&reopened), full);
+    with_serialized_document(&project, limits, |document| {
+        let row = &document.project.tracks[0];
+        assert_eq!(
+            document.lines[row.id.0 as usize - 1].text(&full),
+            Some("@track \"row\"")
+        );
+        assert_eq!(document.source.text, full);
+    })
+    .unwrap();
 }

@@ -84,6 +84,25 @@ impl AutomationClip {
         let clock = window::Clock::new(&project.properties())?;
         let (start, _, _) = clock.span(placement)?;
         let origin = clock.origin(start, placement.offset)?;
+        self.insertion_index_at_origin(&clock, origin, position)
+    }
+
+    /// Locate an inserted anchor in the source editor's clock at project zero.
+    pub fn source_insertion_index(
+        &self,
+        project: &Project,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        let clock = window::Clock::new(&project.properties())?;
+        self.insertion_index_at_origin(&clock, Rational::zero(), position)
+    }
+
+    fn insertion_index_at_origin(
+        &self,
+        clock: &window::Clock,
+        origin: Rational,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
         let target = clock.local(origin, position)?;
         let mut cursor = origin;
         for (index, point) in self.points.iter().enumerate() {
