@@ -2416,7 +2416,7 @@ impl FakeBackend {
         }
     }
 
-    /// Drive the most recently opened output that is still live.
+    /// Drive the newest live output, or return silence if all outputs closed.
     pub fn fill_output(&self, samples: &mut [f32]) {
         let sink = self
             .lock()
@@ -2426,6 +2426,8 @@ impl FakeBackend {
             .find_map(|stream| stream.upgrade().map(|live| Arc::clone(&live.0)));
         if let Some(sink) = sink {
             sink.fill(samples);
+        } else {
+            samples.fill(0.0);
         }
     }
 

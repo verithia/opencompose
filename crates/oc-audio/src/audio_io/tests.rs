@@ -69,7 +69,6 @@ fn closing_a_preview_restores_the_live_main_callback() {
     io.fill_output(&mut block);
     assert_eq!(block, [0.25; 8]);
     drop(main);
-    block.fill(0.0);
     io.fill_output(&mut block);
     assert_eq!(block, [0.0; 8]);
 }
