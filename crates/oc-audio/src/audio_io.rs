@@ -2320,7 +2320,7 @@ struct FakeState {
     /// Every open attempt, including probes.
     opens: Vec<(Option<String>, StreamSpec)>,
     /// Callbacks of the streams that are currently open.
-    sinks: Vec<Arc<dyn RenderSink>>,
+    sinks: Vec<std::sync::Weak<FakeOutput>>,
     inputs: Vec<InputDevice>,
     input_lists: usize,
     default_input: Option<String>,
@@ -2331,6 +2331,10 @@ struct FakeState {
     /// Capture callbacks of the input streams that are open.
     input_sinks: Vec<Arc<dyn InputSink>>,
 }
+
+// Each open has its own lifetime, even if the caller reuses the same
+// RenderSink. Only the StreamSink handle keeps this registration alive.
+struct FakeOutput(Arc<dyn RenderSink>);
 
 impl FakeBackend {
     pub fn new(devices: Vec<OutputDevice>, default: Option<String>) -> Self {
@@ -2404,17 +2408,22 @@ impl FakeBackend {
         self.lock().opens.clone()
     }
 
-    /// Report a device error to the last stream opened on it.
+    /// Report a device error to all live output streams.
     pub fn disconnect(&self, message: &str) {
         let sinks = self.lock().sinks.clone();
-        for sink in sinks {
-            sink.failed(message.to_string());
+        for stream in sinks.iter().filter_map(std::sync::Weak::upgrade) {
+            stream.0.failed(message.to_string());
         }
     }
 
-    /// Drive the last output callback without opening a real audio device.
+    /// Drive the most recently opened output that is still live.
     pub fn fill_output(&self, samples: &mut [f32]) {
-        let sink = self.lock().sinks.last().cloned();
+        let sink = self
+            .lock()
+            .sinks
+            .iter()
+            .rev()
+            .find_map(|stream| stream.upgrade().map(|live| Arc::clone(&live.0)));
         if let Some(sink) = sink {
             sink.fill(samples);
         }
@@ -2471,19 +2480,17 @@ impl DeviceBackend for FakeBackend {
         if spec.buffer_frames.is_some() && state.fixed_refused.iter().any(|fixed| fixed == &name) {
             fallback = Some("the device refuses a fixed period".to_string());
         }
-        if fallback.is_some() {
-            state.opens.push((spec.key.clone(), spec.clone()));
-            state.sinks.push(Arc::clone(&sink));
-            return Ok(StreamSink::new((), spec.sample_rate, None, false, fallback));
-        }
         state.opens.push((spec.key.clone(), spec.clone()));
-        state.sinks.push(sink);
+        let stream = Arc::new(FakeOutput(sink));
+        state.sinks.retain(|entry| entry.strong_count() != 0);
+        state.sinks.push(Arc::downgrade(&stream));
+        let frames = spec.buffer_frames.filter(|_| fallback.is_none());
         Ok(StreamSink::new(
-            (),
+            stream,
             spec.sample_rate,
-            spec.buffer_frames,
-            spec.buffer_frames.is_some(),
-            None,
+            frames,
+            frames.is_some(),
+            fallback,
         ))
     }
 

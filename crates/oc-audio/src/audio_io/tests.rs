@@ -47,6 +47,33 @@ fn backend() -> Arc<FakeBackend> {
     ))
 }
 
+#[test]
+fn closing_a_preview_restores_the_live_main_callback() {
+    struct Tone(f32);
+    impl RenderSink for Tone {
+        fn fill(&self, samples: &mut [f32]) {
+            samples.fill(self.0);
+        }
+    }
+
+    let io = backend();
+    let spec = StreamSpec::new(None, 48_000, Some(256));
+    let main = io.open_output(&spec, Arc::new(Tone(0.25))).unwrap();
+    // The caller may retain the sink while the device handle is closed.
+    let callback: Arc<dyn RenderSink> = Arc::new(Tone(0.5));
+    let preview = io.open_output(&spec, Arc::clone(&callback)).unwrap();
+    let mut block = [0.0; 8];
+    io.fill_output(&mut block);
+    assert_eq!(block, [0.5; 8]);
+    drop(preview);
+    io.fill_output(&mut block);
+    assert_eq!(block, [0.25; 8]);
+    drop(main);
+    block.fill(0.0);
+    io.fill_output(&mut block);
+    assert_eq!(block, [0.0; 8]);
+}
+
 /// A managed stream double: records every reopen and can refuse to come back.
 struct TestStream {
     role: &'static str,
