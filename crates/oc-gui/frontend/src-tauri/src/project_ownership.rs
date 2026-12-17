@@ -301,7 +301,8 @@ impl ProjectLease {
             .generation()
     }
 
-    pub(crate) fn into_lock(mut self) -> ProcessLock {
+    /// Commit the file and transfer its lock while retaining the read evidence.
+    pub(crate) fn commit_lock(&mut self) -> ProcessLock {
         self.created = None;
         self.lock.take().expect("active project lease")
     }
