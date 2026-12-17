@@ -346,15 +346,20 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               document.documentElement.dataset.theme = theme;
               const brand = document.querySelector(".brand-block")!;
               const axis = document.querySelector(".clip-axis")!;
-              const head = axis.querySelector(".clip-cursor-head")!.getBoundingClientRect();
+              const handle = axis.querySelector(".clip-cursor-head")!;
+              const head = handle.getBoundingClientRect();
               const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
+              const divider = brand.getBoundingClientRect().right;
+              const center = head.left + head.width / 2;
               const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
               return {
-                headClearance: head.left - brand.getBoundingClientRect().right,
                 originOffsets: [
-                  head.left + head.width / 2, line.left + line.width / 2,
+                  center, line.left + line.width / 2, beatZero,
+                  axis.querySelector(".clip-ticks span")!.getBoundingClientRect().left,
                   document.querySelector(".clip-use")!.getBoundingClientRect().left,
-                ].map(x => Math.abs(x - beatZero)),
+                ].map(x => Math.abs(x - divider)),
+                wingHits: [-1, 1].map(direction =>
+                  document.elementFromPoint(center + direction * head.width / 4, head.top + head.height / 4) === handle),
                 headHeight: head.height,
                 headBottom: head.bottom - axis.getBoundingClientRect().bottom,
                 warningTop: document.querySelector(".clip-warning")?.getBoundingClientRect().top,
@@ -371,8 +376,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
-            expect(geometry.headClearance).toBeGreaterThanOrEqual(-0.5);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
+            expect(geometry.wingHits).toEqual([true, true]);
             expect(geometry.headHeight).toBeGreaterThan(0);
             expect(geometry.headBottom).toBeLessThanOrEqual(0);
             expect(geometry.corner).toMatch(/^1px solid/);
@@ -433,6 +438,37 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
   }
 });
 
+
+it("keeps the cursor behind the divider when the timeline scrolls past it", async () => {
+  const page = await browser.newPage({ viewport: { width: 640, height: 600 } });
+  const rows = mockStackRow();
+  const mounted = mountFixture("clip");
+  try {
+    const scroller = mounted.container.querySelector<HTMLElement>(".clip-scroll")!;
+    scroller.scrollLeft = 40;
+    scroller.dispatchEvent(new Event("scroll"));
+    await page.setContent(frozenFixtureHtml(mounted.container, 1, "macos"));
+    const geometry = await page.evaluate(() => {
+      const scroll = document.querySelector(".clip-scroll")!;
+      scroll.scrollLeft = 40;
+      const brand = document.querySelector(".brand-block")!;
+      const corner = brand.getBoundingClientRect();
+      const head = document.querySelector<HTMLElement>(".clip-cursor-head")!;
+      const line = document.querySelector<HTMLElement>(".clip-lines b")!;
+      return {
+        scroll: scroll.scrollLeft,
+        head: head.getBoundingClientRect().width,
+        line: line.getBoundingClientRect().width,
+        corner: brand.contains(document.elementFromPoint(corner.right - 3, corner.bottom - 4)),
+      };
+    });
+    expect(geometry).toEqual({ scroll: 40, head: 0, line: 0, corner: true });
+  } finally {
+    mounted.unmount();
+    rows.mockRestore();
+    await page.close();
+  }
+});
 
 describe("the brand lockup sits below the caption row", () => {
   for (const platform of ["macos", "windows", "linux"]) {

@@ -84,12 +84,12 @@ export function ClipTimeline() {
     row.placements.reduce((v, p) => Math.max(v, p.end), end), 16));
   const [available, setAvailable] = createSignal(1024);
   const [customZoom, setCustomZoom] = createSignal<number>();
-  // Leave half a cursor on either end so the first and last beats can
-  // both sit under a complete triangle, clear of the sticky track header.
-  const cursorRoom = 6;
-  const fitScale = () => Math.max(1, available() - cursorRoom) / total();
+  // Only the trailing wing needs space inside the sheet. At beat zero the
+  // leading wing extends over the divider.
+  const cursorWing = 6;
+  const fitScale = () => Math.max(1, available() - cursorWing) / total();
   const scale = () => customZoom() ?? Math.min(28, fitScale());
-  const width = () => Math.max(available(), Math.ceil(total() * scale()) + cursorRoom);
+  const width = () => Math.max(available(), Math.ceil(total() * scale()) + cursorWing);
   const [scrollLeft, setScrollLeft] = createSignal(0);
   const [dragging, setDragging] = createSignal(false);
   const [heldByRow, setHeldByRow] = createStore<Record<number, number | undefined>>({});
@@ -132,6 +132,7 @@ export function ClipTimeline() {
   const [seeking, setSeeking] = createSignal<number>();
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
   const playheadX = () => (seeking() ?? cursor()) * scale();
+  const cursorOffset = () => playheadX() - scrollLeft();
   const uses = createMemo(() => {
     const counts = new Map<number, number>();
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
@@ -188,7 +189,7 @@ export function ClipTimeline() {
     measure();
   }
   function measure() {
-    const size = viewport.clientWidth - gutter.offsetWidth - cursorRoom;
+    const size = viewport.clientWidth - gutter.offsetWidth;
     const widthChanged = size > 0 && size !== available();
     batch(() => {
       if (widthChanged) setAvailable(size);
@@ -479,7 +480,7 @@ export function ClipTimeline() {
       e.preventDefault();
       zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
     }}>
-      <div class="clip-sheet" style={{ "--sheet-width": px(width()), "--cursor-room": px(cursorRoom) }}>
+      <div class="clip-sheet" style={{ "--sheet-width": px(width()), "--clip-cursor-wing": px(cursorWing) }}>
         <div class="clip-axis">
           <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
             <button aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
@@ -499,12 +500,14 @@ export function ClipTimeline() {
             <div class="clip-ticks">
               <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
             </div>
-            <i class="clip-cursor-head" aria-hidden="true" style={{ left: px(playheadX()) }} />
+            <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
+              data-divider={cursorOffset() >= 0 && cursorOffset() < cursorWing ? "" : undefined}
+              style={{ left: px(playheadX()) }} />
           </div>
         </div>
         <div class="clip-lines">
           <For each={marks().bars}>{bar => <i style={{ left: barLeft(bar) }} />}</For>
-          <b style={{ left: px(playheadX()) }} />
+          <b hidden={cursorOffset() < 0} style={{ left: px(playheadX()) }} />
         </div>
         <For each={rows()}>{(row, index) => {
           const [nearby, setNearby] = createSignal(false);
