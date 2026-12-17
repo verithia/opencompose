@@ -202,17 +202,24 @@ and newer work is left in place.
   file path and the undo mark, and returns the base revision.
 - Inside an open batch, mutations do not publish revisions one by one, and
   `expected_revision` accepts the base revision for every call in the batch.
-- `transaction_commit` publishes one revision and squashes the batch into one
-  undo entry.
-- `transaction_rollback` restores the snapshot byte for byte, drops the batch's
-  undo and redo entries, and moves the revision forward so stale guards fail.
+- `transaction_commit` publishes a changed batch as one revision and one undo
+  entry. A clip batch that returns to the starting source can still advance
+  `content_epoch` with the same revision and no new undo entry.
+- `transaction_rollback` restores the starting document and history. Rolling
+  back changes can advance the revision so stale guards fail.
 - A failed mutation changes nothing and keeps the batch open. `dispatch`
   returns the error as the call's result, and the edits before it stay in the
   batch. A batch that a client owns directly is discarded only by an explicit
   `transaction_rollback`; a failed commit leaves the batch open for its owner.
   A panel or headless turn commits its own batch on every ending, including a
   cancel or a stop.
-- While a batch is open, save, undo and redo are refused.
+- Saving, redo and desktop history controls are available after the batch
+  closes. The batch owner can use `undo` to rewind a working edit.
+
+For clients attached to the desktop, closing a transaction publishes the
+document change to the editor. These events use the
+[desktop edit publication contract](components/oc-gui.md#desktop-edit-publications).
+The HTTP and MCP tool responses keep their own schemas.
 
 The full contract, including what an agent may assume about a render that
 finishes after an edit, is in [Agent feedback loop](agent-loop.md).

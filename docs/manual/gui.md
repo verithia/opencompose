@@ -11,11 +11,11 @@ source is in `crates/oc-gui/frontend/`, and the Rust backend is in
 │ File   Resources   Transport   Position   Tempo   Meter       │
 ├───────────────┬────────────────────────────────────┬──────────┤
 │ Resources     │ Timeline                           │ Sidebar  │
-│ Search        │ Track headers, ruler and clips     │          │
-│ Categories    ├────────────────────────────────────┤          │
-│ Results       │ Clip editor   Mixer   History      │          │
-│               ├──────────────┬─────────────────────┤          │
-│ New clip      │ Opened clips │ Active clip editor  │          │
+│ New clip      │ Track headers, ruler and clips     │          │
+│ Search        ├────────────────────────────────────┤          │
+│ Categories    │ Clip editor   Mixer   History      │          │
+│ Results       ├──────────────┬─────────────────────┤          │
+│               │ Opened clips │ Active clip editor  │          │
 ├───────────────┴──────────────┴─────────────────────┴──────────┤
 │ Status, selection, project and time                           │
 └───────────────────────────────────────────────────────────────┘
@@ -25,13 +25,19 @@ Drag the split between the timeline and the bottom panel to resize them. The
 sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
 
-Choose **Resources** in the toolbar to open the left panel, or press **R** outside a text
-field. If a track is armed, **R** controls recording instead. Search the reusable clips, samples in your sound folders or available
-sample providers. Each category remembers its search. Clicking a project clip
-opens its most recent placement in the editor without adding another copy.
-The stripe beside a clip shows its color. If it has none, the stripe
-uses the color of the track that opens with the clip.
-An unplaced clip shows its contents. Drag it onto a track to edit it there.
+Resources opens when you open an empty clip project. Use **Resources** in the
+toolbar or press **R** outside a text field to toggle the panel. If a track is
+armed, **R** controls recording. Closing Resources keeps it folded while you
+edit the same project. Search reusable clips, files in your sound folders or
+available sample providers. Each category remembers its search.
+
+Click a project clip once to highlight it in Resources. Double-click it or
+focus it and press **Enter** to open the shared clip in the editor, even before
+it has a placement. A sample defined directly on the timeline opens at its
+placement. Drag a clip onto a track to add a placement. The piano keyboard
+marks an instrument clip, the musical notes mark a sample and the curve marks
+automation. The colour stripe shows the clip's colour or the colour of its
+associated track.
 
 **Samples** lists project samples and a page of files from your sound folders
 even when the search is blank. Manage folders from that panel. Select a local
@@ -39,7 +45,8 @@ file and choose **Add** to place it at the playhead on the selected track.
 Drag a reusable clip or local file onto a track to preview its snapped position,
 then drop it to place it.
 
-In an empty clip project, choose **New clip** at the bottom of Resources or on the timeline.
+Choose **New clip** above the Resources search field. An empty clip project
+also offers **New clip** on the timeline.
 Choose an instrument, a local sample or an automation target, then select a track
 or choose **New track**. **Place clip** opens the result in the editor and adds
 one undo entry for the creation. Reuse the new clip from Resources.
@@ -116,8 +123,8 @@ The folder holds four files:
   of the file's content.
 - `entries.jsonl` has one entry per line.
 - `index.bin` is the live linear history.
-- `state.json` holds the cursor, the id of the applied entry and the document at
-  that entry.
+- `state.json` holds the cursor, the ID of the applied entry and the state
+  needed to restore it. See [On-disk storage](../storage-layout.md#edit-history).
 
 Every entry records its author: you, the agent of a named conversation, an
 external client, or a change made to the file outside OpenCompose. It also
@@ -183,12 +190,13 @@ an instrument in the clip editor to see all its notes.
 
 Choose **Add Track** in the lower left of the timeline to append a track. Right-click a
 track name and choose **Insert track before** or **Insert track after** to
-place one next to it. The track header also has **Preview**, **M** for mute
-and **S** for solo. Preview plays the selected track while the arrangement
+place one next to it. **Preview** plays the selected track while the arrangement
 playhead stays parked. Press **Space** to pause or resume the preview.
-Mute is saved with the project. Solo affects arrangement playback for the
-current session, supports several tracks at once and keeps sidechain inputs
-available to soloed tracks.
+Click **M** to toggle the track's saved mute setting. To isolate a track, open
+the **M** menu with a right-click, **Shift+F10** or the **Context Menu** key and
+choose **Mute other tracks**. The same option is available in the track menu.
+You can enable it for several tracks. The selection applies to arrangement
+playback for the current session and keeps sidechain inputs available.
 
 To change a sound, select the instrument and choose **Change preset** in
 the instrument header. Pick a compatible preset from this project. For a
@@ -598,8 +606,10 @@ a separate window and lists the bundled catalog of free plugins.
 ## DSL editor
 
 Press **D** to open the DSL sidebar, which shows the project as highlighted
-text. **Mod+Enter** parses and applies the text. A parse error is shown inline
-and nothing is applied. Each apply is one undo entry.
+text. **Mod+Enter** validates and applies your draft against the document
+revision it started from. A syntax error appears inline and keeps the draft
+available for correction. If the document changes before you apply the draft,
+the editor refuses the stale edit. Each successful apply is one undo entry.
 
 ## AI panel
 
@@ -748,7 +758,8 @@ has one entry and remembers its most recent placement. Use the arrow keys,
 **Home** and **End** to switch entries. Click **×** to close an entry. Closing
 the active clip returns to the last one you used. Closing leaves the project
 and its history untouched. Search reusable clips in **Resources**, where
-recently used clips appear first.
+recently used clips appear first. Open a named clip there to edit its shared
+definition. Open a timeline block to work from a specific placement.
 
 In a score project, right-click a clip to read its properties without changing
 the selection or moving playback. The menu shows the placement and duration, the track, the

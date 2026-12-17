@@ -38,6 +38,11 @@ handle until history is attached. Recheck the file stamp before reusing
 the digest from that read. If the file changed, skip history attachment.
 A fresh read of the replacement could associate the wrong journal.
 
+The desktop keeps the source text, authored project and playback score tied
+to the same document revision. The native command validates each edit and
+records the history change. The frontend reconciles published subtrees before
+updating the timeline and editor. See [Desktop edit publications](components/oc-gui.md#desktop-edit-publications).
+
 Native close and quit handlers try the document lock without waiting.
 A busy document goes through the same panel decision as unsaved edits.
 Preparation, discard and exit approval can wait on the blocking pool.

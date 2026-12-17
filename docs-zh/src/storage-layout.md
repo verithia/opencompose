@@ -19,7 +19,7 @@
     project.json                marker: version, canonical path, content SHA-256
     entries.jsonl               one stored entry per line
     index.bin                   fixed-size rows: the live linear history
-    state.json                  cursor and the document at the cursor
+    state.json                  cursor and restorable document state
   recovery/
     <key>/
       <stamp>-<key>.ocp         one whole project document
@@ -81,7 +81,9 @@
 | `project.json` | 标识 `{version: 1, path, sha256}`：工程的规范路径，以及应用最近一次读写时文件内容的 SHA-256。每次成功写入工程都会更新它，包括智能体发布、退出时的写盘和用**新建工程**创建的工程。 |
 | `entries.jsonl` | 每行一条记录，包含压缩后的正向和反向补丁、作者和范围。普通编辑不写可选字段 `cause`；当前版本不认识的 cause 按普通编辑加载。显示文本不保存。这个文件只增不减：被重做分支取代的行会一直留着，直到历史被重写。 |
 | `index.bin` | 当前线性历史的定长行，从旧到新。丢弃重做分支时会截断它。 |
-| `state.json` | 光标、光标所在记录的 id 以及光标处的文档文本，以一次原子替换写入。如果较短的索引让该记录换了行，打开历史时会按 id 找到它。只有索引中已没有该 id 时才会丢弃这个头部，所以写了一半的文件绝不会把光标和错误的文档配在一起。 |
+| `state.json` | 光标、当前所在记录的 ID 和可恢复的状态，以一次原子替换写入。乐谱可直接记录文档文本，片段工程可引用日志中的检查点。如果缩短后的索引让该记录换了行，打开历史时会按 ID 找到它。 |
+
+片段工程的历史保存编辑文档及其源码的正向和反向变更。日志定期存下包含完整编辑状态和源码的检查点，供恢复或跳转到较远的历史位置。恢复时，应用从当前状态或附近的检查点开始应用所需的变更，校验重建后的文档，再发布结果。历史也可以读取以完整片段快照保存的记录。
 
 应用先按路径查找历史。如果该路径没有历史，就把文件内容的 SHA-256 与每份历史的标识比对。工程文件已不存在的历史会跟随内容相同的文件，所以在应用之外移动或复制的文件仍能保留撤销。旧文件还在时复制历史，旧文件已不在时移动历史。位于未挂载卷上的文件仍拥有自己的历史。用**新建工程**创建的工程从全新的历史开始，绝不接收其他文件的历史。
 

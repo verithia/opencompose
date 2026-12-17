@@ -330,7 +330,7 @@ that process.
 | Surface | Authority |
 |---|---|
 | Desktop panel | Offers workspace and tool set selections. Can ask for approval or review an edit. |
-| Attached terminal | Requires desktop opt-in, an exact open binding, and a ready editor for changes. The desktop receives one snapshot per changed commit. |
+| Attached terminal | Requires desktop opt-in, an exact open binding, and a ready editor for changes. The desktop receives one edit publication per changed commit or content epoch refresh. |
 | Standalone terminal | Pins one project until shutdown. Writes successful edits through the project save path when launched with edit access. |
 | Direct HTTP and MCP | Use the [agent surface](agent-surface.md) on an ordinary host. Their broader authority is unavailable on a terminal-only launch. |
 

@@ -85,7 +85,8 @@ checks the selected folder and its identity before restoring it. Directory
 listing runs separately and the store ignores replies for an earlier
 document or folder. Recent entries never broaden a conversation scope.
 
-The clip editor keeps the selection by placement, instrument and output.
+The clip editor keeps the selection by clip, optional placement, instrument
+and output.
 History and attached edits use the reconciled IDs in the published document.
 The project store indexes the timeline rows by placement and clip. Explicit
 selections in the timeline and editor record the most recent use of each clip
@@ -94,25 +95,44 @@ one tab per opened clip in opening order, with a separate focus order for
 choosing the next tab on close. It mounts only rows near its viewport, its
 focused row and its tab target. Closing changes selection only. Reconciliation
 follows the placement through an edit, falls back to another placement of
-the same clip and keeps the definition open for inspection if no placement
-survives. Closing the last tab clears the selection. Only a drop or explicit
-add action requests placement from the resource panel. The panel opts in to
-bounded empty-query browsing of the local sample catalogue. Changing a preset
+the same clip and keeps the shared definition open for editing if no placement
+survives. Closing the last tab clears the selection. A click highlights a row
+in Resources. Double-click or **Enter** opens a named clip's shared definition
+regardless of placement. A drop or explicit add action requests placement.
+The panel opts in to bounded empty-query browsing of the local sample
+catalogue. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared
 publication check rejects a new playback gap.
 
-Desktop edits to notes, automation, routes, sample settings, labels and
-placements return changed rows against the exact document base. The source
-splice counts UTF-16 units on either side, including comments. Authored
-definitions and the playback projection have separate slot lists. Project
-audio uses its own document order even when a track moves. The store expands
-the reply before publishing it and preserves the identities of unchanged rows
-and placements. If the base changed, it reads the current document once
-without repeating the edit. Undo, sessions and project opens still use full
-snapshots. During a drag the editor moves a local preview. Release submits a
-single operation, including all selected notes in a group gesture.
+## Desktop edit publications
+
+Desktop mutations, history steps and attached agent updates use `EditReply`.
+An edit can carry changed subtrees of the authored document and its playback
+score, together with source text splices. Its base identifies the document,
+workspace, revision, content epoch and save epoch. Splices count UTF-16 code
+units and retain unchanged text, including comments. Project audio follows its
+own document order when a track moves. Eligible large replies use bounded gzip
+with the publication metadata outside the compressed body.
+
+The store expands a reply against the exact base and retains the identities of
+unchanged rows and placements. The timeline reuses those rows and updates the
+affected projections. For a stale or unusable reply, recovery reads the current
+document under the same document guard.
+Opening, replacing or recovering a document can supply a complete snapshot.
+During a drag, the editor moves a local preview. Release submits one operation
+for all selected notes in the gesture.
+
+The DSL editor can submit a `SourcePatch` with the draft's exact document base,
+the base source length and ordered text splices. Each splice gives the number of
+UTF-16 code units to keep and remove from the preceding position, then the text
+to insert. The backend checks the base, source length and character boundaries
+before reconstructing the text. It validates the resulting document before
+recording the change as one undo step. The same commands accept complete source
+text for explicit replacement.
+
+## Clip routes
 
 The clip route picker binds its choices to the document base, placement,
 instrument output, edit scope and send being replaced. Native validation
@@ -159,8 +179,9 @@ A later explicit selection or document change supersedes the pending reply.
 
 The desktop answers each edit request once. The backend holds the permit
 through publication or rollback. The frontend keeps the editor reserved until
-a snapshot covers the released document, revision and content epoch. A late
-snapshot cannot overwrite a newer document or clear another request.
+its published state covers the released document, revision and content epoch.
+Late replies are checked against the current document and the request that
+owns the reservation.
 
 If an approval reply is lost, the frontend sends a refusal with the same
 request ID. This joins or retires the original decision before recovery reads
