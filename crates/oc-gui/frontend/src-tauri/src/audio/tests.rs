@@ -1095,6 +1095,29 @@ fn a_rate_change_preserves_the_edit_endpoint_and_restart() {
     assert!(audio.transport_snapshot(&clock).unwrap().position_seconds < 1.0);
 }
 
+/// Drive the production callback only after joining the simulated device.
+/// A worker stall still has a deadline, independent of the fake device clock.
+fn drain_playback(playback: &StreamingPlayback) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut block = [0.0; 1024];
+    while !playback.has_played_out() {
+        let before = playback.timeline_frames();
+        streaming_audio_callback(&mut block, playback);
+        assert!(block.iter().all(|sample| sample.is_finite()));
+        assert!(
+            std::time::Instant::now() < deadline,
+            "playback stalled at {}, end {}, output end {}, error {:?}",
+            playback.timeline_frames(),
+            playback.total_frames.load(Ordering::Acquire),
+            playback.run_output_end_frame(),
+            playback.stream_error.lock().ok().as_deref()
+        );
+        if before == playback.timeline_frames() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
 #[test]
 fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     let mut project = late_phrase_project();
@@ -1112,7 +1135,8 @@ fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     let mut instances = std::collections::HashMap::new();
     audio.play(&project, &mut instances).unwrap();
     let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
-    wait_for_audio(|| playback.has_played_out());
+    drop(audio.simulated_output.take());
+    drain_playback(&playback);
     let ended = audio.transport_snapshot(&clock).unwrap();
     assert!(!ended.playing);
     assert_eq!(ended.position_seconds, ended.duration_seconds);
@@ -1121,7 +1145,7 @@ fn play_after_an_effect_drain_restarts_the_arrangement_at_zero() {
     audio.play(&project, &mut instances).unwrap();
     let starting = audio.transport_snapshot(&clock).unwrap();
     assert!(starting.playing);
-    assert!(starting.position_beats < 1.0);
+    assert_eq!(starting.position_beats, 0.0);
     audio.reset_project();
 }
 
@@ -4162,14 +4186,7 @@ fn opensynth_preset_preview_repeated_resume_delivers_new_nonzero_pcm() {
     }
     // Consume the real finite figure through the device callback, not by
     // moving its cursor or declaring the producer finished.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !playback.has_played_out() {
-        let mut block = [0.0; 1024];
-        streaming_audio_callback(&mut block, &playback);
-        assert!(block.iter().all(|sample| sample.is_finite()));
-        assert!(Instant::now() < deadline, "audition never played out");
-        std::thread::yield_now();
-    }
+    drain_playback(&playback);
     {
         let mut inner = state.lock_inner();
         inner.audio.pause_private_audition();

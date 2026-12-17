@@ -661,7 +661,14 @@ impl Provider for GeminiGenerate {
                     .await
                     .map_err(|error| map_reqwest(error, &self.entry.name))?;
                 if !response.status().is_success() {
-                    return Err(map_status(response.status().as_u16(), &self.entry.name));
+                    let status = response.status().as_u16();
+                    if status == 400 && super::media::has_audio(request) {
+                        let bytes = super::read_limited(response).await.unwrap_or_default();
+                        if let Some(error) = super::media::audio_refusal(request, &bytes) {
+                            return Err(error);
+                        }
+                    }
+                    return Err(map_status(status, &self.entry.name));
                 }
                 let mut response = response;
                 {
@@ -1256,6 +1263,27 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_audio_rejection_has_a_safe_actionable_error() {
+        let (base, server) = canned(
+            400,
+            "non-image attachments are not supported. private-error",
+        );
+        let mut req = request();
+        req.turns = turns_from_wire(&json!([{
+            "role":"user","content":"Listen","input_audio":{"format":"wav","data":"UklGRg=="}
+        }]))
+        .unwrap();
+        let error = provider_at(&base)
+            .stream(&req, &mut |_| {})
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::Request);
+        assert!(error.message.contains("audio attachments"));
+        assert!(!error.message.contains("private-error"));
     }
 
     #[tokio::test]

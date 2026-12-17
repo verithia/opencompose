@@ -503,7 +503,7 @@ impl Store {
             spend_started(&dir, &started);
         }
         meta.tokens = appended.kept_tokens(&view);
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         Ok(saved)
     }
@@ -554,7 +554,7 @@ impl Store {
             let appended = self.append(dir, &[super::turn_record(&now(), messages)])?;
             let (view, _) = read_view(dir)?;
             meta.tokens = appended.kept_tokens(&view);
-            meta.updated = now();
+            meta.updated = self.recency_stamp();
             write_meta(dir, meta)?;
         }
         write_started(dir, &HashSet::new())?;
@@ -605,7 +605,7 @@ impl Store {
         // a reload rebuilds from the record.
         spend_started(&dir, &HashSet::new());
         meta.tokens = appended.kept_tokens(&kept);
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         if let Err(error) = write_meta(&dir, &meta) {
             log::warn!(
                 "[ai] session metadata not written in {}: {error}",

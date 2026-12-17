@@ -101,6 +101,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
@@ -528,6 +529,8 @@ pub struct Store {
     /// The largest `messages.jsonl` this store writes; tests lower it to
     /// exercise the trim path without a gigabyte of data.
     session_cap: u64,
+    #[cfg(test)]
+    recency_time: Option<(RecencyClock, SystemTime)>,
 }
 
 impl Store {
@@ -536,6 +539,8 @@ impl Store {
             root: root.into(),
             lookup: Arc::new(lookup::Disk),
             session_cap: MAX_SESSION_BYTES,
+            #[cfg(test)]
+            recency_time: None,
         }
     }
 
@@ -664,8 +669,9 @@ impl Store {
             }
             None => (None, None),
         };
-        let at = now();
         let key = self.workspace_key(workspace);
+        let millis = self.next_recency_millis();
+        let at = oc_diag::time::format_unix_millis(millis);
         self.ensure_workspace(&key, workspace, &at)?;
         let forked_title = parent
             .as_ref()
@@ -689,8 +695,9 @@ impl Store {
             }),
             _ => None,
         };
+        let (id, dir) = reserve_session_dir(&self.root.join(&key), || new_id(millis))?;
         let meta = SessionMeta {
-            id: new_id(),
+            id,
             title: clean_title(title.or(forked_title.as_deref()).unwrap_or_default()),
             created: at.clone(),
             updated: at.clone(),
@@ -720,8 +727,6 @@ impl Store {
             compacted_at: None,
             parent: parent.as_ref().map(|parent| parent.id.clone()),
         };
-        let dir = self.root.join(&key).join(&meta.id);
-        private_fs::ensure_dir(&dir).map_err(|error| format!("sessions: {error}"))?;
         let created = (|| {
             if let Some(inherited) = inherited.filter(|messages| !messages.is_empty()) {
                 if let Some(parent) = &parent {
@@ -729,7 +734,7 @@ impl Store {
                     versions::copy_references(&parent_dir, &dir, &inherited)?;
                     tool_results::copy_references(&parent_dir, &dir, &inherited)?;
                 }
-                write_records(&dir, &[turn_record(&at, inherited)])?;
+                write_records(&dir, &[turn_record(&now(), inherited)])?;
             }
             super::session_usage::initialize(&dir).map_err(|error| error.message)?;
             write_meta(&dir, &meta)
@@ -804,7 +809,7 @@ impl Store {
         super::session_usage::verify_at(&dir, incarnation).map_err(|error| error.message)?;
         meta.title = clean_title(title);
         meta.named = true;
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         Ok(meta)
     }
@@ -819,7 +824,7 @@ impl Store {
         let _lock = self.mutation_lock()?;
         let (dir, mut meta) = self.find(id)?;
         meta.permission = permission;
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         Ok(meta)
     }
@@ -857,7 +862,7 @@ impl Store {
         let (dir, mut meta) = self.find(id)?;
         let (view, _) = read_view(&dir)?;
         let open_round = turn_running || !turns::open_calls(&view).is_empty();
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         if open_round {
             meta.pending_state = Some(state);
             write_meta(&dir, &meta)?;
@@ -1093,7 +1098,7 @@ impl Store {
             || estimate_tokens(&view),
             |appended| appended.kept_tokens(&view),
         );
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         let _ = facts;
         write_meta(&dir, &meta)?;
         Ok(meta)
@@ -1211,7 +1216,7 @@ impl Store {
         let written = self.append(dir, &[record])?;
         meta.compacted_at = Some(outcome.compacted_at.clone());
         meta.tokens = written.kept_tokens(&outcome.messages);
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         if let Err(error) = write_meta(dir, meta) {
             log::warn!(
                 "[ai] session {} compacted, but its metadata was not updated: {error}",
@@ -1315,7 +1320,7 @@ impl Store {
         let dropped = records.len() - from;
         write_records(&dir, &kept)?;
         let mut meta = meta;
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         let removed_assets = self.collect_unreferenced_locked();
         let after = root_size(&self.root);
@@ -1382,7 +1387,7 @@ impl Store {
         for (dir, from, total, kept) in rewrites {
             write_records(&dir, &kept)?;
             if let Some(mut meta) = read_meta(&dir.join(META_FILE)) {
-                meta.updated = now();
+                meta.updated = self.recency_stamp();
                 let _ = write_meta(&dir, &meta);
             }
             report.sessions += 1;
@@ -1626,11 +1631,47 @@ pub(crate) fn now() -> String {
 }
 
 fn rfc3339_from(time: SystemTime) -> String {
-    let millis = time
-        .duration_since(UNIX_EPOCH)
+    oc_diag::time::format_unix_millis(unix_millis(time))
+}
+
+fn unix_millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    oc_diag::time::format_unix_millis(millis)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Default)]
+struct RecencyClock(AtomicU64);
+
+impl RecencyClock {
+    fn next(&self, time: SystemTime) -> u64 {
+        let wall = unix_millis(time);
+        let advance = |previous: u64| wall.max(previous.saturating_add(1));
+        let previous = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous| {
+                Some(advance(previous))
+            })
+            .expect("the session clock always accepts a new stamp");
+        advance(previous)
+    }
+}
+
+impl Store {
+    fn next_recency_millis(&self) -> u64 {
+        #[cfg(test)]
+        if let Some((clock, time)) = &self.recency_time {
+            return clock.next(*time);
+        }
+        // Store handles in this process share a clock. Across independent
+        // processes, ordering still comes from the persisted timestamps and IDs.
+        static CLOCK: RecencyClock = RecencyClock(AtomicU64::new(0));
+        CLOCK.next(SystemTime::now())
+    }
+
+    fn recency_stamp(&self) -> String {
+        oc_diag::time::format_unix_millis(self.next_recency_millis())
+    }
 }
 
 pub(crate) fn canonical_path(path: &Path) -> PathBuf {
@@ -1687,11 +1728,25 @@ pub fn dsl_digest(dsl: &str) -> String {
     text
 }
 
-fn new_id() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default();
+/// An ID from another process can already exist. Reserve the leaf before
+/// writing its ledger so failure cleanup can only remove our own directory.
+fn reserve_session_dir(
+    parent: &Path,
+    mut next: impl FnMut() -> String,
+) -> Result<(String, PathBuf), String> {
+    for _ in 0..=MAX_SESSIONS_PER_WORKSPACE {
+        let id = next();
+        let path = parent.join(&id);
+        match private_fs::create_new_dir(&path) {
+            Ok(()) => return Ok((id, path)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("sessions: {error}")),
+        }
+    }
+    Err("sessions: could not reserve a new conversation ID".into())
+}
+
+fn new_id(millis: u64) -> String {
     let counter = ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{millis:013x}{:04x}", counter & 0xffff)
 }

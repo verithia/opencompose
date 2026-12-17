@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions transport, preserved for DeepSeek, Ollama and
 //! custom OpenAI-compatible endpoints.
 use super::auth::AuthPlan;
-use super::media::MediaKind;
+use super::media::{audio_refusal, has_audio};
 use super::route::Route;
 use super::{
     Block, BoxFuture, MAX_TOOL_CALLS_PER_BATCH, Provider, ProviderError, ProviderErrorKind,
@@ -49,7 +49,7 @@ impl ChatCompletions {
         let model = &self.entry.model;
         let mut body = json!({
             "model": model,
-            "messages": chat_messages(request, model, sanitize)?,
+            "messages": chat_messages(request, self, sanitize)?,
             "stream": request.stream
         });
         if reasoning_model(&self.entry, model) {
@@ -78,7 +78,7 @@ impl ChatCompletions {
     /// this surface; the last-resort body below gives it up only after this
     /// shape is refused too.
     fn compatible_body(&self, request: &ProviderRequest) -> Result<Value, ProviderError> {
-        let messages = chat_messages(request, &self.entry.model, true)?;
+        let messages = chat_messages(request, self, true)?;
         let mut body = json!({
             "model": self.entry.model,
             "messages": compatible_messages(messages.as_array().map(Vec::as_slice).unwrap_or_default()),
@@ -96,7 +96,7 @@ impl ChatCompletions {
     /// and the streaming flag. This is the last resort after both the
     /// sanitized and the tool-preserving bodies were refused.
     fn minimal_body(&self, request: &ProviderRequest) -> Result<Value, ProviderError> {
-        let messages = chat_messages(request, &self.entry.model, true)?;
+        let messages = chat_messages(request, self, true)?;
         Ok(json!({
             "model": self.entry.model,
             "messages": compatible_messages(messages.as_array().map(Vec::as_slice).unwrap_or_default()),
@@ -168,11 +168,53 @@ fn merge_user_content(previous: &Value, current: &Value) -> Value {
     }
 }
 
+// The agent records normalized calls. Their opaque signatures travel in the
+// same provider_state slot as the other transports, scoped to the saved route.
+fn call_scope(provider: &ChatCompletions) -> Result<String, ProviderError> {
+    use sha2::{Digest, Sha256};
+    let entry = &provider.entry;
+    let url = provider
+        .route
+        .request_url(&entry.model)
+        .map_err(ProviderError::config)?;
+    let identity = json!([entry.id, entry.wire(), url.as_str(), entry.model]);
+    Ok(format!("{:x}", Sha256::digest(identity.to_string())))
+}
+
+const CALL_FIELDS: [&str; 2] = ["signature", "extra_content"];
+
+fn decode_assistant(provider: &ChatCompletions, message: &Value) -> Result<Turn, ProviderError> {
+    let mut turn = assistant_turn_from_wire(message)?;
+    // Scope is a local receipt. A remote response cannot supply it.
+    turn.continuity = None;
+    let mut calls = serde_json::Map::new();
+    for block in &turn.blocks {
+        if let Block::ToolUse {
+            id,
+            extra: Some(extra),
+            ..
+        } = block
+        {
+            for key in CALL_FIELDS {
+                if let Some(value) = extra.get(key) {
+                    calls.entry(id.clone()).or_insert(Value::Null)[key] = value.clone();
+                }
+            }
+        }
+    }
+    if !calls.is_empty() {
+        turn.continuity = Some(json!({"chat_scope":call_scope(provider)?, "calls":calls}));
+    }
+    Ok(turn)
+}
+
 fn chat_messages(
     request: &ProviderRequest,
-    model: &str,
+    provider: &ChatCompletions,
     sanitize: bool,
 ) -> Result<Value, ProviderError> {
+    let model = &provider.entry.model;
+    let scope = call_scope(provider)?;
     let mut messages = Vec::new();
     // A tool result is only valid immediately after the assistant message that
     // called it. A stopped or steered turn can leave a late result after a
@@ -190,6 +232,14 @@ fn chat_messages(
             }
             Role::Assistant => {
                 close_pending_results(&mut messages, &mut pending);
+                // A direct reply can also carry the original extras outside
+                // provider_state. Scope both copies before constructing history.
+                let sanitize = sanitize
+                    || turn
+                        .continuity
+                        .as_ref()
+                        .and_then(|state| state.get("chat_scope"))
+                        .is_some_and(|saved| saved.as_str() != Some(scope.as_str()));
                 let text = super::block_text(&turn.blocks);
                 let calls = turn
                     .blocks
@@ -200,12 +250,26 @@ fn chat_messages(
                             name,
                             input,
                             extra,
-                        } => Some(super::tool_call_to_wire(
-                            id,
-                            name,
-                            input,
-                            if sanitize { &None } else { extra },
-                        )),
+                        } => {
+                            let mut call = super::tool_call_to_wire(
+                                id,
+                                name,
+                                input,
+                                if sanitize { &None } else { extra },
+                            );
+                            if !sanitize
+                                && let Some(saved) = &turn.continuity
+                                && saved.get("chat_scope").is_some()
+                                && let Some(fields) = saved["calls"].get(id)
+                            {
+                                for key in CALL_FIELDS {
+                                    if let Some(value) = fields.get(key) {
+                                        call[key] = value.clone();
+                                    }
+                                }
+                            }
+                            Some(call)
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -608,47 +672,21 @@ impl ChatCompletions {
     }
 }
 
-async fn status_error(response: reqwest::Response, provider_name: &str) -> ProviderError {
-    let status = response.status().as_u16();
-    let bytes = read_limited(response).await.unwrap_or_default();
-    error_from_body(status, &bytes, provider_name)
-}
-
 fn error_from_body(status: u16, bytes: &[u8], provider_name: &str) -> ProviderError {
     let mut error = map_status(status, provider_name);
-    // A structured provider message is shown once; the log keeps the raw body
-    // so a failing provider can be diagnosed without asking for a screenshot.
-    let body: String = String::from_utf8_lossy(bytes).chars().take(600).collect();
-    log::warn!("ai: {provider_name} returned {status}: {body}");
+    // Gateway bodies can echo private request data.
+    log::warn!("ai: {provider_name} returned {status}");
     if let Some(message) = provider_message(bytes) {
         error.message = format!("{} {message}", error.message);
     }
     error
 }
 
-/// Audio is the one shape the OpenAI chat conversion on this gateway refuses;
-/// the same host exposes Gemini's native generateContent, which accepts it.
-fn has_audio(request: &ProviderRequest) -> bool {
-    request.turns.iter().any(|turn| {
-        turn.blocks.iter().any(|block| {
-            matches!(
-                block,
-                Block::Media {
-                    kind: MediaKind::Audio,
-                    ..
-                }
-            )
-        })
-    })
-}
-
-/// A Gemini-family entry that was refused audio on the OpenAI chat route can
-/// use the gateway's native Gemini surface instead; the adapter only names the
-/// fix, it does not switch routes behind the operator's back.
+/// Describe a possible native route. The gateway decides its media support.
 fn gemini_audio_hint(entry: &AiProviderEntry) -> Option<&'static str> {
     let family = format!("{} {} {}", entry.id, entry.name, entry.model).to_ascii_lowercase();
     (family.contains("google") || family.contains("gemini")).then_some(
-        "If you are using standard chat completions for Google Gemini models, switch to a Gemini generateContent entry at /v1beta with the bare model id (`gemini-4-argon`, not `google/gemini-4-argon`); that route accepts audio input.",
+        "The gateway rejected a request containing audio. Check whether it supports Gemini generateContent at /v1beta with audio input and a bare model id.",
     )
 }
 
@@ -663,68 +701,40 @@ impl Provider for ChatCompletions {
                 .route
                 .request_url(&self.entry.model)
                 .map_err(ProviderError::config)?;
-            let body = self.body(request)?;
-            let mut response = self.post(url.clone(), &body).await?;
-            if response.status().as_u16() == 400 {
-                let bytes = response.bytes().await.unwrap_or_default();
-                if unsupported_shape(&String::from_utf8_lossy(&bytes)) {
-                    if has_audio(request)
-                        && let Some(hint) = gemini_audio_hint(&self.entry)
-                    {
-                        log::warn!(
-                            "ai: {} rejected audio on chat completions; naming the Gemini native endpoint",
-                            self.entry.name
-                        );
-                        return Err(ProviderError::new(ProviderErrorKind::Request, hint));
-                    }
-                    log::warn!(
-                        "ai: {} rejected the request shape; retrying without optional fields",
-                        self.entry.name
-                    );
-                    let sanitized = self.sanitized_body(request)?;
-                    let retry_response = self.post(url.clone(), &sanitized).await?;
-                    if retry_response.status().is_success() {
-                        response = retry_response;
-                    } else if retry_response.status().as_u16() == 400 {
-                        let retry_bytes = retry_response.bytes().await.unwrap_or_default();
-                        if !unsupported_shape(&String::from_utf8_lossy(&retry_bytes)) {
-                            return Err(error_from_body(400, &retry_bytes, &self.entry.name));
-                        }
-                        // A reasoning parameter is a common gateway refusal;
-                        // drop it without dropping the tools the turn needs.
-                        let compatible = self.compatible_body(request)?;
-                        let compatible_response = self.post(url.clone(), &compatible).await?;
-                        if compatible_response.status().is_success() {
-                            response = compatible_response;
-                        } else if compatible_response.status().as_u16() == 400 {
-                            let compatible_bytes =
-                                compatible_response.bytes().await.unwrap_or_default();
-                            if !unsupported_shape(&String::from_utf8_lossy(&compatible_bytes)) {
-                                return Err(error_from_body(
-                                    400,
-                                    &compatible_bytes,
-                                    &self.entry.name,
-                                ));
-                            }
-                            let minimal = self.minimal_body(request)?;
-                            let minimal_response = self.post(url, &minimal).await?;
-                            if minimal_response.status().is_success() {
-                                response = minimal_response;
-                            } else {
-                                return Err(status_error(minimal_response, &self.entry.name).await);
-                            }
-                        } else {
-                            return Err(status_error(compatible_response, &self.entry.name).await);
-                        }
-                    } else {
-                        return Err(status_error(retry_response, &self.entry.name).await);
-                    }
-                } else {
-                    return Err(error_from_body(400, &bytes, &self.entry.name));
+            // Build just one body at a time. A fallback must apply the same
+            // media refusal and response limits as the original request.
+            let mut fallbacks = [
+                Self::sanitized_body,
+                Self::compatible_body,
+                Self::minimal_body,
+            ]
+            .into_iter();
+            let mut response = self.post(url.clone(), &self.body(request)?).await?;
+            while !response.status().is_success() {
+                let status = response.status().as_u16();
+                let bytes = read_limited(response).await.unwrap_or_default();
+                if status == 400
+                    && let Some(error) = audio_refusal(request, &bytes)
+                {
+                    return Err(error);
                 }
-            }
-            if !response.status().is_success() {
-                return Err(status_error(response, &self.entry.name).await);
+                if status != 400 || !unsupported_shape(&String::from_utf8_lossy(&bytes)) {
+                    return Err(error_from_body(status, &bytes, &self.entry.name));
+                }
+                if has_audio(request)
+                    && !request.turns.iter().any(|turn| {
+                        turn.continuity
+                            .as_ref()
+                            .is_some_and(|state| state.get("chat_scope").is_some())
+                    })
+                    && let Some(hint) = gemini_audio_hint(&self.entry)
+                {
+                    return Err(ProviderError::new(ProviderErrorKind::Request, hint));
+                }
+                let Some(build) = fallbacks.next() else {
+                    return Err(error_from_body(status, &bytes, &self.entry.name));
+                };
+                response = self.post(url.clone(), &build(self, request)?).await?;
             }
             if !request.stream {
                 let bytes = read_limited(response).await?;
@@ -753,7 +763,7 @@ impl Provider for ChatCompletions {
                 {
                     message["thinking"] = json!([{"text": text}]);
                 }
-                let turn = assistant_turn_from_wire(&message)?;
+                let turn = decode_assistant(self, &message)?;
                 let stop = choice["finish_reason"].as_str().unwrap_or_default();
                 if super::block_text(&turn.blocks).is_empty()
                     && !turn
@@ -787,7 +797,7 @@ impl Provider for ChatCompletions {
             sse::drive(&mut response, &mut on_frame).await?;
             let stop = completion.stop_reason();
             let message = completion.result()?;
-            let turn = assistant_turn_from_wire(&message)?;
+            let turn = decode_assistant(self, &message)?;
             super::tool_use_events(&turn, sink);
             sink(StreamEvent::Done { reason: stop });
             Ok(turn)
@@ -797,6 +807,13 @@ impl Provider for ChatCompletions {
 
 #[cfg(test)]
 mod tests {
+    fn fixture_chat() -> ChatCompletions {
+        ChatCompletions::for_test(
+            provider_entry("https://gw.example.test/v1".into(), true),
+            AuthPlan::default(),
+        )
+    }
+
     #[test]
     fn local_message_metadata_never_reaches_the_provider_body() {
         let request = super::super::ProviderRequest {
@@ -817,7 +834,7 @@ mod tests {
                 .iter()
                 .any(|block| matches!(block, super::super::Block::Thinking { .. }))
         );
-        let body = chat_messages(&request, "fixture-model", false).unwrap();
+        let body = chat_messages(&request, &fixture_chat(), false).unwrap();
         let captured = serde_json::to_string(&body).unwrap();
         assert!(!captured.contains("message_meta"), "{captured}");
         assert!(!captured.contains("standing_intent"), "{captured}");
@@ -854,7 +871,7 @@ mod tests {
                 thinking_level: "medium".into(),
                 stream: true,
             };
-            let body = chat_messages(&request, "fixture-model", false).unwrap();
+            let body = chat_messages(&request, &fixture_chat(), false).unwrap();
             let sent = &body[0];
             for key in ["message_meta", "context", "dsl_sha", "source_render"] {
                 assert!(
@@ -877,6 +894,7 @@ mod tests {
         }
     }
 
+    use super::super::media::MediaKind;
     use super::*;
 
     #[test]
@@ -983,7 +1001,7 @@ mod tests {
             thinking_level: "medium".into(),
             stream: false,
         };
-        let body = chat_messages(&request, "gemini-4-argon", true).unwrap();
+        let body = chat_messages(&request, &fixture_chat(), true).unwrap();
         let roles = body
             .as_array()
             .unwrap()
@@ -1033,7 +1051,7 @@ mod tests {
             thinking_level: "medium".into(),
             stream: false,
         };
-        let body = chat_messages(&request, "gemini-4-argon", true).unwrap();
+        let body = chat_messages(&request, &fixture_chat(), true).unwrap();
         let messages = body.as_array().unwrap();
         let roles = messages
             .iter()
@@ -1494,6 +1512,64 @@ mod tests {
         assert!(error.message.contains("bare model id"), "{}", error.message);
     }
 
+    #[test]
+    fn a_gateway_audio_refusal_requires_media_and_an_explicit_reason() {
+        let mut entry = provider_entry("https://gw.example.test/v1".into(), false);
+        entry.capabilities.audio_in = true;
+        let (mut request, _) = request_from_wire(
+            &entry,
+            json!([
+                {"role":"user","content":"Listen","input_audio":{"format":"wav","data":"UklGRg=="}}
+            ]),
+            false,
+            None,
+        )
+        .unwrap();
+        let refusal = b"non-image Gemini attachments are not supported on this gateway. sensitive";
+        let error = audio_refusal(&request, refusal).unwrap();
+        assert_eq!(error.kind, ProviderErrorKind::Request);
+        assert!(!error.message.contains("sensitive"));
+        assert!(audio_refusal(&request, b"invalid input").is_none());
+        assert!(
+            audio_refusal(
+                &request,
+                br#"{"error":{"message":"unsupported parameter"},"echo":"audio input"}"#
+            )
+            .is_none()
+        );
+        assert!(audio_refusal(&request, SHAPE_REJECTION.as_bytes()).is_none());
+        request.turns.clear();
+        assert!(audio_refusal(&request, refusal).is_none());
+    }
+
+    #[tokio::test]
+    async fn audio_refusal_stops_each_fallback_without_echoing_the_gateway_body() {
+        for attempts in 2..=4 {
+            let mut calls = 0;
+            let (base, server) = canned_by_request(attempts, move |_| {
+                calls += 1;
+                if calls == attempts {
+                    (
+                        400,
+                        r#"{"error":{"message":"Audio input is not supported. Private detail."}}"#
+                            .into(),
+                    )
+                } else {
+                    (400, SHAPE_REJECTION.to_owned())
+                }
+            });
+            let mut entry = provider_entry(format!("{base}v1/chat/completions"), false);
+            entry.model = "audio-model".into();
+            entry.capabilities.audio_in = true;
+            let error = run_turn(&entry, json!([{
+                "role":"user","content":"Listen","input_audio":{"format":"wav","data":"UklGRg=="}
+            }])).await.unwrap_err();
+            assert_eq!(server.join().unwrap().len(), attempts);
+            assert!(error.message.contains("audio attachments"));
+            assert!(!error.message.contains("Private detail"));
+        }
+    }
+
     #[tokio::test]
     async fn an_unsupported_history_shape_retries_without_private_fields() {
         let mut calls = 0;
@@ -1505,12 +1581,15 @@ mod tests {
                 (200, SET_GAIN_DONE.to_owned())
             }
         });
-        let entry = provider_entry(format!("{base}v1/chat/completions"), false);
+        let mut entry = provider_entry(format!("{base}v1/chat/completions"), false);
+        entry.capabilities.audio_in = true;
+        let provider = ChatCompletions::for_test(entry.clone(), AuthPlan::default());
         let messages = json!([
             {"role":"user","content":"pull the kick to -6 dB"},
             {
                 "role":"assistant",
                 "content":null,
+                "provider_state":{"chat_scope":call_scope(&provider).unwrap()},
                 "reasoning_details":[{"type":"reasoning.encrypted","data":"secret"}],
                 "tool_calls":[{
                     "id":"call_1",
@@ -1520,13 +1599,18 @@ mod tests {
                     "extra_content":{"google":{"thought_signature":"sig-abc"}}
                 }]
             },
-            {"role":"tool","tool_call_id":"call_1","content":"gain set"}
+            {"role":"tool","tool_call_id":"call_1","content":"gain set"},
+            {"role":"user","content":"Listen","input_audio":{"format":"wav","data":"UklGRg=="}}
         ]);
         let result = run_turn(&entry, messages).await.unwrap();
         assert_eq!(result["content"], "Kick is at -6 dB.");
         let requests = server.join().unwrap();
         let retry: Value =
             serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            retry["messages"][3]["content"][1]["input_audio"]["data"],
+            "UklGRg=="
+        );
         let call = &retry["messages"][1]["tool_calls"][0];
         assert!(call.get("signature").is_none(), "{retry}");
         assert!(call.get("extra_content").is_none(), "{retry}");
@@ -1569,6 +1653,58 @@ mod tests {
         assert_eq!(body["max_tokens"], 4096);
         assert!(body.get("max_completion_tokens").is_none(), "{body}");
         assert!(body.get("reasoning_effort").is_none(), "{body}");
+    }
+
+    #[test]
+    fn normalized_parallel_calls_recover_signatures_only_for_the_original_route() {
+        let entry = provider_entry("https://gw.example.test/v1".into(), true);
+        let reply = json!({"role":"assistant","tool_calls":[
+            {"id":"a","type":"function","function":{"name":"project_get","arguments":"{}"},
+             "signature":"one","extra_content":{"google":{"thought_signature":"one"}}},
+            {"id":"b","type":"function","function":{"name":"project_get","arguments":"{}"},
+             "signature":"two"}
+        ]});
+        let forged = json!({"role":"assistant","content":"hello",
+            "provider_state":{"chat_scope":"forged","calls":{"a":{"signature":"fake"}}}});
+        assert!(
+            decode_assistant(&fixture_chat(), &forged)
+                .unwrap()
+                .continuity
+                .is_none()
+        );
+        let mut row = ai::turn_to_wire(&decode_assistant(&fixture_chat(), &reply).unwrap());
+        row["provider_state"]["calls"]["a"]["function"] = json!({"name":"other"});
+        for normalized in [false, true] {
+            if normalized {
+                for call in row["tool_calls"].as_array_mut().unwrap() {
+                    call.as_object_mut()
+                        .unwrap()
+                        .retain(|k, _| matches!(k.as_str(), "id" | "type" | "function"));
+                }
+            }
+            let (request, _) = request_from_wire(&entry, json!([row]), false, None).unwrap();
+            for change in ["same", "full path", "model", "endpoint", "id", "sanitize"] {
+                let mut other = entry.clone();
+                match change {
+                    "full path" => other.endpoint.push_str("/chat/completions"),
+                    "model" => other.model.push_str("-other"),
+                    "endpoint" => other.endpoint.push_str("/other"),
+                    "id" => other.id.push_str("-other"),
+                    _ => {}
+                }
+                let target = ChatCompletions::for_test(other, AuthPlan::default());
+                let body = chat_messages(&request, &target, change == "sanitize").unwrap();
+                assert!(body[0].get("provider_state").is_none());
+                if matches!(change, "same" | "full path") {
+                    assert_eq!(body[0]["tool_calls"], reply["tool_calls"]);
+                } else {
+                    for call in body[0]["tool_calls"].as_array().unwrap() {
+                        assert!(call.get("signature").is_none());
+                        assert!(call.get("extra_content").is_none());
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

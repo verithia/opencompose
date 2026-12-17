@@ -123,7 +123,7 @@ impl Store {
         if meta.pending_binding.is_none() {
             meta.pending_binding = Some(PendingBinding { from, cause });
         }
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         Ok(meta)
     }
