@@ -85,8 +85,10 @@
   align-items: center;
   width: 100%;
   column-gap: 6px;
-  padding: 3px 8px;
+  padding-block: 3px;
+  padding-inline: 5px 8px;
   border: 0;
+  border-inline-start: 3px solid var(--resource-ink, transparent);
   border-bottom: 1px solid var(--border);
   background: transparent;
   color: var(--text-primary);
@@ -108,7 +110,8 @@ button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
 .resource-list-labels > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-list-labels small {
   color: var(--text-secondary);
-  font-size: var(--font-size-xs);
+  font-size: calc(var(--font-size-xs) - 1px);
+  line-height: calc(var(--font-size-xs) * 1.2);
   font-weight: 400;
 }
 

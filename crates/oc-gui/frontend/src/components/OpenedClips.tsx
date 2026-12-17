@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSelector, createSignal, For, on, onClea
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { dragResource, endResourceDrag, resourcesBlocked } from "../stores/clipResources";
+import { clipInk } from "../utils/clipRows";
 import { positionLabel } from "../utils/clipInfo";
 import type { ProjectClock } from "../utils/projectClock";
 import { useTooltip } from "./Tooltip";
@@ -124,8 +125,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
           return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
             style={{ top: `${(indices().get(id) ?? 0) * rowHeight}px`, height: `${rowHeight}px`,
-              "--ce-ink": use()?.item.color ?? definition()?.color ?? use()?.row.color ??
-                (use() ? `var(--track-color-${use()!.rowIndex % 8})` : undefined) }}>
+              "--ce-ink": clipInk(use(), definition()?.color) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
               draggable={draggable()}
               disabled={!selected(id) && !canSwitch()} tabIndex={tabStop() === id ? 0 : -1}

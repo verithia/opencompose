@@ -10,6 +10,7 @@ import { i18n } from "../stores/i18n";
 import { panelStore } from "../stores/panels";
 import { preferencesUi } from "../stores/preferencesUi";
 import { store } from "../stores/project";
+import { clipInk } from "../utils/clipRows";
 import type { Level } from "../utils/clipMusic";
 import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
 import { useDialogFocus } from "./dialogFocus";
@@ -76,7 +77,7 @@ function useLocalSamples(query: () => string) {
 
 function ResourceDetails(props: { kind: ClipKind; label: string; detail: string }) {
   return <>
-    <ClipKindIcon kind={props.kind} />
+    <ClipKindIcon kind={props.kind} size={16} />
     <span class="resource-list-labels">
       <span>{props.label}</span><small>{props.detail}</small>
     </span>
@@ -87,7 +88,13 @@ function ResourceRow(props: {
   item: ClipResource; kind: ClipKind; detail: string; onActivate: () => void;
   draggable?: boolean; selected?: boolean; action?: JSX.Element;
 }) {
+  const ink = createMemo(() => {
+    const item = props.item;
+    if (item.kind !== "clip") return;
+    return clipInk(store.preferredClipUse(item.clipId), store.authoredClipDefinitions().get(item.clipId)?.color);
+  });
   const row = <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
+    style={{ "--resource-ink": ink() }}
     aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selected}
     draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
     onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}

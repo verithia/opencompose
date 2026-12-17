@@ -6,7 +6,7 @@ const rows = {
   "resources.providers": ["Providers", "来源", "來源", "提供元", "Proveedores"],
   "resources.projectSamples": ["Project samples", "工程采样", "專案取樣", "プロジェクトのサンプル", "Muestras del proyecto"],
   "resources.manageSoundFolders": ["Manage folders", "管理文件夹", "管理資料夾", "フォルダーを管理", "Gestionar carpetas"],
-  "resources.emptySoundFolders": ["No audio files found in your sound folders.", "声音文件夹内没有找到音频文件。", "聲音資料夾內找不到音訊檔案。", "サウンドフォルダーにオーディオファイルがありません。", "No se encontraron archivos de audio en las carpetas de sonidos."],
+  "resources.emptySoundFolders": ["No audio files found in your sound folders.", "音色文件夹中未找到音频文件。", "音色資料夾中找不到音訊檔案。", "サウンドフォルダーにオーディオファイルがありません。", "No se encontraron archivos de audio en las carpetas de sonidos."],
   "resources.search": ["Search resources", "搜索资源", "搜尋資源", "リソースを検索", "Buscar recursos"],
   "resources.newClip": ["New clip", "新建片段", "新增片段", "新しいクリップ", "Nuevo clip"],
   "resources.noClips": ["No reusable clips found.", "未找到可复用的片段。", "找不到可重複使用的片段。", "再利用できるクリップがありません。", "No se encontraron clips reutilizables."],

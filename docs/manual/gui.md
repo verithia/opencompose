@@ -29,6 +29,8 @@ Choose **Resources** in the toolbar to open the left panel, or press **R** outsi
 field. If a track is armed, **R** controls recording instead. Search the reusable clips, samples in your sound folders or available
 sample providers. Each category remembers its search. Clicking a project clip
 opens its most recent placement in the editor without adding another copy.
+The stripe beside a clip shows its color. If it has none, the stripe
+uses the color of the track that opens with the clip.
 An unplaced clip shows its contents. Drag it onto a track to edit it there.
 
 **Samples** lists project samples and a page of files from your sound folders

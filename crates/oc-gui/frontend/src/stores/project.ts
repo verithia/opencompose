@@ -233,6 +233,15 @@ let trackPresetSeq = 0;
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
 type ClipSelection = { clipId: number; placement: number | null };
 const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[]>([]);
+const recentPlacements = createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement])));
+
+/** Browsing and opening a resource must agree about which track it inherits. */
+function preferredClipUse(clipId: number) {
+  const { byClip, byPlacement } = authoredClipUses();
+  const last = recentPlacements().get(clipId);
+  const use = last != null ? byPlacement.get(last) : undefined;
+  return use?.item.clipId === clipId ? use : byClip.get(clipId)?.[0];
+}
 const [openedClipState, setOpenedClipState] = createSignal<{
   tabs: readonly ClipSelection[];
   focused: readonly number[];
@@ -2671,6 +2680,7 @@ export const store = {
   selectedPresetName,
   selectedPlacementId,
   recentClipUses,
+  preferredClipUse,
   openedClips,
   activeOpenedClip,
   selectedClipPart,

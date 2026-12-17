@@ -10,6 +10,14 @@ export interface ClipRow {
   placements: ClipRowPlacement[];
 }
 
+export function rowInk(row: ClipRow, index: number) {
+  return row.color || `var(--track-color-${index % 8})`;
+}
+
+export function clipInk(use?: { item: ClipRowPlacement; row: ClipRow; rowIndex: number }, color?: string | null) {
+  return use?.item.color || color || (use && rowInk(use.row, use.rowIndex));
+}
+
 export interface ClipRowPlacement {
   clipId: number;
   sourceLength?: number;

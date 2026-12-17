@@ -83,6 +83,27 @@ it("opens with R outside fields, lists top-level clips and searches in recent or
   } finally { window.removeEventListener("keydown", dispatchKeydown); }
 });
 
+it("shows authored colors and follows the same occurrence that opening a shared clip would select", async () => {
+  const first = { ...row(), color: "#407380" };
+  const second = { ...row([placed(12, dawn)]), id: 10, color: "#e08050" };
+  const sample = { id: 6, name: "Kick", color: "#30a481", content: { Sample: { sample: "Hit.wav" } } };
+  const fixed = { ...wind, color: "#9372cd" };
+  opened = snapshot(1, [first, second], [dawn, fixed, sample]);
+  await store.initProject();
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const panel = within(screen.getByRole("complementary", { name: "Resources" }));
+  const ink = (name: RegExp) => panel.getByRole("button", { name }).style.getPropertyValue("--resource-ink");
+  expect(ink(/^Dawn,/)).toBe(first.color);
+  expect(ink(/^Wind,/)).toBe(fixed.color);
+  expect(ink(/^Kick,/)).toBe(sample.color);
+  store.selectPlacement(12);
+  expect(ink(/^Dawn,/)).toBe(second.color);
+  fireEvent.click(panel.getByRole("button", { name: "Samples" }));
+  expect(ink(/^Kick,/)).toBe(sample.color);
+  expect((await panel.findByRole("button", { name: /^Kick\.wav,/ })).style.getPropertyValue("--resource-ink")).toBe("");
+});
+
 it("distinguishes clip kinds, local samples, and providers while keeping their details searchable", async () => {
   opened = snapshot(1, [row()], [dawn,
     { id: 5, name: "Snare", content: { Sample: { sample: "Snare.wav" } } },

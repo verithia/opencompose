@@ -14,7 +14,7 @@ import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
 import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snappedQuarterText, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
-import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
+import { rowInk, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
@@ -648,7 +648,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
             return [...keep].sort((a, b) => a - b).map(at => ordered[at]);
           }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
           return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
-            style={{ "--row-ink": row.color || "var(--track-color-" + (index() % 8) + ")" }}>
+            style={{ "--row-ink": rowInk(row, index()) }}>
             <div class="clip-gutter clip-track-header">
               <button type="button" class="clip-row-button" aria-haspopup="menu"
                 aria-label={String(index() + 1).padStart(2, "0") + " " + row.name}

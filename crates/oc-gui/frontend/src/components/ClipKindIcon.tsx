@@ -3,15 +3,17 @@ import type { ClipRowPlacement } from "../utils/clipRows";
 export type ClipKind = ClipRowPlacement["kind"] | "provider";
 
 const paths: Record<ClipKind, string> = {
-  notes: "M6 11.5V4l7-1.5V10M6 11.5a2 1.4 0 1 1-4 0 2 1.4 0 1 1 4 0m7-1.5a2 1.4 0 1 1-4 0 2 1.4 0 1 1 4 0",
-  sample: "M2 7v2m3-4v6m3-9v12m3-10v8m3-5v2",
-  automation: "m4.2 10.8 2.6-4m2.5-1.4 2.4-.9M4.5 12a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0m5-6.5a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0m5-2a1.5 1.5 0 1 1-3 0 1.5 1.5 0 1 1 3 0",
-  provider: "M2.5 5.5 4 3h8l1.5 2.5V13H2.5ZM2.5 5.5h11M6 8a2 2 0 0 0 4 0",
+  notes: "M5 3.8 16.5 1.5v12.1c0 3.3-6.5 4.1-6.5.8 0-1.9 2.7-3.2 4.6-2.5V6L7 7.5v8c0 3.3-6.5 4.1-6.5.8 0-1.9 2.7-3.2 4.5-2.5Z",
+  sample: "M1 10h2l1.5-4 2 12 2.5-16 2.5 12 2-7 2 5 1.5-2h2",
+  automation: "M5 15C11 15 9 5 15 5M5 15a2 2 0 1 1-4 0 2 2 0 1 1 4 0M19 5a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+  provider: "M2 7 5 4h10l3 3v10H2ZM2 7h16M7 10a3 3 0 0 0 6 0",
 };
 
 export function ClipKindIcon(props: { kind: ClipKind; size?: number }) {
-  return <svg width={props.size ?? 14} height={props.size ?? 14} viewBox="0 0 16 16" fill="none"
-    stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" stroke-linecap="round"
+  const solid = () => props.kind === "notes";
+  return <svg width={props.size ?? 14} height={props.size ?? 14} viewBox="0 0 20 20"
+    fill={solid() ? "currentColor" : "none"} stroke={solid() ? "none" : "currentColor"}
+    stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"
     aria-hidden="true" data-clip-kind={props.kind}>
     <path d={paths[props.kind]} />
   </svg>;
