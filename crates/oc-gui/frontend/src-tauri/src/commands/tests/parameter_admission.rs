@@ -222,10 +222,10 @@ fn parameter_admission_history_and_same_name_document_replacement_never_reuse_ca
     )
     .unwrap();
     let before_history = stamp(&app);
-    commands::undo(app.state()).unwrap();
+    commands::step_agent_history(&mut app.state::<AppState>().lock_inner(), true).unwrap();
     let after_undo = stamp(&app);
     assert_ne!(after_undo, before_history);
-    commands::redo(app.state()).unwrap();
+    commands::step_agent_history(&mut app.state::<AppState>().lock_inner(), false).unwrap();
     let after_redo = stamp(&app);
     assert_ne!(after_redo, after_undo);
     assert!(

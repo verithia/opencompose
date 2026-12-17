@@ -2603,20 +2603,7 @@ pub struct UndoState {
     pub can_redo: bool,
 }
 
-/// Undo for the agent's `undo` tool, which may step back inside its own batch.
-pub fn undo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let mut inner = state.lock_inner();
-    step_agent_history(&mut inner, true)?;
-    Ok(snapshot(&inner))
-}
-
-/// Redo for the agent's `redo` tool.
-pub fn redo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let mut inner = state.lock_inner();
-    step_agent_history(&mut inner, false)?;
-    Ok(snapshot(&inner))
-}
-
+/// An agent can step back inside its own batch.
 pub(crate) fn step_agent_history(inner: &mut AppStateInner, undo: bool) -> Result<(), String> {
     if undo {
         let label = inner.undo_step()?;

@@ -45,7 +45,6 @@ mod audition_media;
 mod dispatch_policy;
 mod mutation_reply;
 use dispatch_policy::{DispatchOptions, InstallPolicy};
-use mutation_reply::ReplyProjection;
 mod separator_process;
 
 const DEFAULT_PORT: u16 = 38642;
@@ -1589,7 +1588,6 @@ pub fn dispatch(
             install_policy: InstallPolicy::External,
             attach_changes: false,
             cancel: None,
-            reply_projection: ReplyProjection::Snapshot,
         },
     )
     .map(|dispatched| dispatched.value)
@@ -1615,7 +1613,6 @@ pub(crate) fn dispatch_panel(
             install_policy: InstallPolicy::Panel,
             attach_changes: true,
             cancel: Some(cancel),
-            reply_projection: ReplyProjection::AgentReceipt,
         },
     )
     .map_err(|error| error.message)
@@ -1746,7 +1743,6 @@ fn dispatch_with_policy(
         args,
         caller,
         options.install_policy,
-        options.reply_projection,
         options.cancel,
     )?;
     drop(acting);
@@ -3206,7 +3202,7 @@ fn open_clip(
         .map_err(|e| e.to_string())?
         .expected()
         .ok_or("Clip projects require expected_revision")?;
-    to_value(block_on(commands::clip_project(
+    mutation_reply::opened(block_on(commands::clip_project(
         path,
         create,
         expected,
@@ -3294,7 +3290,6 @@ fn dispatch_tool(
     args: &Value,
     caller: &str,
     install_policy: InstallPolicy,
-    reply_projection: ReplyProjection,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
@@ -3528,7 +3523,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?
                 .expected();
             let base = commands::DocumentBase::admit_open(&state(app), None, expected)?;
-            to_value(
+            mutation_reply::opened(
                 block_on(commands::new_project_at(
                     request.path,
                     request.template,
@@ -3549,7 +3544,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?
                 .expected()
                 .unwrap_or_else(|| state(app).lock_inner().revision);
-            to_value(
+            mutation_reply::opened(
                 block_on(commands::open_file(
                     request.path,
                     expected,
@@ -3579,15 +3574,8 @@ fn dispatch_tool(
         | ToolId::Redo => {
             let request = crate::agent_tools::project_mutation::Request::decode(id, args)
                 .map_err(|error| error.to_string())?;
-            match reply_projection {
-                ReplyProjection::Snapshot => {
-                    crate::agent_tools::project_mutation::execute(state(app), request)
-                }
-                ReplyProjection::AgentReceipt => {
-                    crate::agent_tools::project_mutation::execute_compact(state(app), request)
-                }
-            }
-            .map_err(ToolError::from)
+            crate::agent_tools::project_mutation::execute(state(app), request)
+                .map_err(ToolError::from)
         }
         ToolId::TempoMapSet => {
             tempo_map_set_request(state(app).inner(), args).map_err(ToolError::from)
@@ -3657,6 +3645,8 @@ fn dispatch_tool(
                 midi_commands::apply_for_agent(app, &request.path, request.import_options())?;
             Ok(json!({
                 "summary": summary,
+                "revision": snapshot.revision,
+                "content_epoch": snapshot.content_epoch,
                 "track_count": snapshot.track_count,
                 "dirty": snapshot.dirty,
             }))
@@ -3702,7 +3692,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let app_state = state(app);
             let mut inner = app_state.lock_inner();
-            to_value(commands::add_track_checked(
+            mutation_reply::from_command(commands::add_track_checked(
                 &mut inner,
                 &request.name,
                 request.instrument_category.as_deref().unwrap_or("synth"),
@@ -3716,7 +3706,7 @@ fn dispatch_tool(
                 .map_err(|error| error.to_string())?;
             let app_state = state(app);
             let mut inner = app_state.lock_inner();
-            to_value(commands::create_track_checked(
+            mutation_reply::from_command(commands::create_track_checked(
                 &mut inner,
                 &request.name,
                 request.instrument_category.as_deref().unwrap_or("synth"),
@@ -3729,7 +3719,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_track(request.index, state(app))?)
+            mutation_reply::from_command(commands::remove_track(request.index, state(app))?)
         }
         ToolId::TracksDuplicate => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -3741,7 +3731,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksRenameArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::rename_track(
+            mutation_reply::from_command(commands::rename_track(
                 request.index,
                 request.name,
                 state(app),
@@ -3751,13 +3741,13 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksMixArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            mutation_reply::tracks_mix(app, request, reply_projection)
+            mutation_reply::tracks_mix(app, request)
         }
         ToolId::TracksMute => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksMuteArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_mute(
+            mutation_reply::from_command(commands::set_track_mute(
                 request.index,
                 request.mute,
                 state(app),
@@ -3767,7 +3757,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSoloArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_solo(
+            mutation_reply::from_command(commands::set_track_solo(
                 request.index,
                 request.solo,
                 state(app),
@@ -3777,7 +3767,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksPresetArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_preset_blocking(
+            mutation_reply::from_command(commands::set_track_preset_blocking(
                 &state(app),
                 request.index,
                 request.preset,
@@ -3787,7 +3777,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksOutputArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_track_output(
+            mutation_reply::from_command(commands::set_track_output(
                 request.index,
                 request.output,
                 state(app),
@@ -3797,7 +3787,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSendAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_send(
+            mutation_reply::from_command(commands::add_send(
                 request.index,
                 request.bus,
                 request.amount.unwrap_or(1.0),
@@ -3812,7 +3802,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::tracks::TracksSendRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_send(
+            mutation_reply::from_command(commands::remove_send(
                 request.index,
                 request.bus,
                 request.source_owner,
@@ -3843,7 +3833,7 @@ fn dispatch_tool(
                 request.label,
                 state(app),
             )?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
         ToolId::SectionsSet => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -3870,14 +3860,14 @@ fn dispatch_tool(
                 label,
                 state(app),
             )?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
         ToolId::SectionsRemove => {
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::sections::SectionsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             let snapshot = commands::remove_section(request.name, state(app))?;
-            commands::summary(&snapshot.project, snapshot.revision).map_err(ToolError::from)
+            mutation_reply::from_command(snapshot)
         }
 
         // ---- content libraries ------------------------------------------
@@ -3978,7 +3968,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_preset(
+            mutation_reply::from_command(commands::add_preset(
                 request.name,
                 request.source,
                 request.program,
@@ -3992,7 +3982,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_preset(request.name, state(app))?)
+            mutation_reply::from_command(commands::remove_preset(request.name, state(app))?)
         }
         ToolId::PresetsRename => {
             use crate::tool_registry::arguments::ToolArguments;
@@ -4010,7 +4000,7 @@ fn dispatch_tool(
             use crate::tool_registry::arguments::ToolArguments;
             let request = crate::agent_tools::presets::PresetsSetParamArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_preset_param(
+            mutation_reply::from_command(commands::set_preset_param(
                 request.name,
                 request.param,
                 request.value,
@@ -4024,7 +4014,7 @@ fn dispatch_tool(
             let params = params_to_pairs(&request.params)?;
             let replace_synth = request.replace_synth.unwrap_or(false);
             let ticket = replace_synth.then(|| state(app).patch_load.begin());
-            to_value(commands::set_preset_params_blocking(
+            mutation_reply::from_command(commands::set_preset_params_blocking(
                 &state(app),
                 request.name,
                 params,
@@ -4180,12 +4170,12 @@ fn dispatch_tool(
             let request = crate::agent_tools::plugins::PluginsSaveStateArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             match request.mode.as_str() {
-                "embedded" => to_value(on_main(app, move |state| {
+                "embedded" => mutation_reply::from_command(on_main(app, move |state| {
                     commands::save_plugin_state_embedded_inner(state, &request.preset)
                 })?),
                 "file" => {
                     let path = request.path.clone().ok_or("mode=file needs path")?;
-                    to_value(on_main(app, move |state| {
+                    mutation_reply::from_command(on_main(app, move |state| {
                         commands::save_plugin_state_file_inner(state, &request.preset, &path)
                     })?)
                 }
@@ -4215,7 +4205,7 @@ fn dispatch_tool(
                 mode: request.mode,
                 path: request.path,
             };
-            to_value(on_main(app, move |state| {
+            mutation_reply::from_command(on_main(app, move |state| {
                 commands::select_plugin_program_request(state, &request.preset, selection)
             })?)
         }
@@ -4232,7 +4222,7 @@ fn dispatch_tool(
         ToolId::PluginsApplyState => {
             let request = crate::agent_tools::plugins::PluginsApplyStateArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::apply_plugin_state_value(
+            mutation_reply::from_command(commands::apply_plugin_state_value(
                 &state(app),
                 &request.preset,
                 &request.state_hex,
@@ -4361,7 +4351,7 @@ fn dispatch_tool(
         ToolId::DevicePresetApply => {
             let request = crate::agent_tools::device::DevicePresetApplyArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(crate::device_presets::apply_to(
+            mutation_reply::from_command(crate::device_presets::apply_to(
                 &state(app),
                 &request.id,
                 &request.target,
@@ -4372,7 +4362,7 @@ fn dispatch_tool(
         ToolId::EffectsAdd => {
             let request = crate::agent_tools::effects::EffectsAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_effect(
+            mutation_reply::from_command(commands::add_effect(
                 request.target,
                 request.effect_type,
                 state(app),
@@ -4381,7 +4371,7 @@ fn dispatch_tool(
         ToolId::EffectsRemove => {
             let request = crate::agent_tools::effects::EffectsRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_effect(
+            mutation_reply::from_command(commands::remove_effect(
                 request.target,
                 request.index,
                 state(app),
@@ -4406,7 +4396,7 @@ fn dispatch_tool(
         ToolId::EffectsSetParam => {
             let request = crate::agent_tools::effects::EffectsSetParamArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_effect_param(
+            mutation_reply::from_command(commands::set_effect_param(
                 request.target,
                 request.index,
                 request.param,
@@ -4417,7 +4407,7 @@ fn dispatch_tool(
         ToolId::BusesAdd => {
             let request = crate::agent_tools::bus::BusesAddArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::add_bus(
+            mutation_reply::from_command(commands::add_bus(
                 request.name,
                 request.routes.unwrap_or_default(),
                 state(app),
@@ -4426,7 +4416,7 @@ fn dispatch_tool(
         ToolId::BusesRoutes => {
             let request = crate::agent_tools::bus::BusesRoutesArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::set_bus_routes(
+            mutation_reply::from_command(commands::set_bus_routes(
                 request.name,
                 request.routes,
                 state(app),
@@ -4435,7 +4425,7 @@ fn dispatch_tool(
         ToolId::BusesMix => {
             let request = crate::agent_tools::bus::BusesMixArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::update_bus_mix(
+            mutation_reply::from_command(commands::update_bus_mix(
                 request.name,
                 request.volume_db,
                 request.mute,
@@ -4446,7 +4436,7 @@ fn dispatch_tool(
         ToolId::BusesRemove => {
             let request = crate::agent_tools::bus::BusesRemoveArgs::decode(args)
                 .map_err(|error| error.to_string())?;
-            to_value(commands::remove_bus(
+            mutation_reply::from_command(commands::remove_bus(
                 request.name,
                 request.reroute,
                 state(app),

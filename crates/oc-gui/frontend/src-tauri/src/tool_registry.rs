@@ -362,7 +362,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Validate a DSL replacement without applying it. In a clip project, inspect playback_gap separately from validity and verify media by rendering. Path grammar is described by `read_skill dsl-subtree-paths`.",
         ),
         arguments::tool::<crate::agent_tools::project_mutation::EditArgs>(
-            "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
+            "Apply one complete DSL subtree replacement. Returns a compact receipt. Clip projects accept an inspection base or exact expected_dsl. See `read_skill dsl-subtree-paths` for path grammar.",
         ),
         arguments::tool::<crate::agent_tools::project_query::ExtractArgs>(
             "Extract a DSL subtree without changing the project; path grammar is described by `read_skill dsl-subtree-paths`.",
@@ -410,13 +410,13 @@ pub fn catalog() -> Vec<ToolSpec> {
             "List the arrangement sections in written order with their spans, repeats and labels, and the rendered end (`rendered_end`, `rendered_bars`). Read-only; call it before editing so the name and range are known.",
         ),
         arguments::tool::<crate::agent_tools::sections::SectionsAddArgs>(
-            "Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
+            "Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
         ),
         arguments::tool::<crate::agent_tools::sections::SectionsSetArgs>(
-            "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.",
+            "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.",
         ),
         arguments::tool::<crate::agent_tools::sections::SectionsRemoveArgs>(
-            "Remove a section by name. Returns the updated section list and rendered end.",
+            "Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.",
         ),
         // content libraries
         arguments::tool::<crate::agent_tools::content::ContentLibrariesArgs>(

@@ -1321,10 +1321,10 @@
     "name": "project_validate"
   },
   {
-    "description": "Apply one complete DSL subtree replacement. Clip projects accept an inspection base or exact expected_dsl and return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
+    "description": "Apply one complete DSL subtree replacement. Returns a compact receipt. Clip projects accept an inspection base or exact expected_dsl. See `read_skill dsl-subtree-paths` for path grammar.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Apply one complete DSL subtree replacement. Clip projects return a compact receipt. Score projects return a snapshot and diff. See `read_skill dsl-subtree-paths` for path grammar.",
+      "description": "Apply one complete DSL subtree replacement. Returns a compact receipt. See `read_skill dsl-subtree-paths` for path grammar.",
       "properties": {
         "base": {
           "additionalProperties": false,
@@ -1850,10 +1850,10 @@
     "name": "sections_list"
   },
   {
-    "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
+    "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns the updated section list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
+      "description": "Add a section: a named span of the arrangement, plus an optional repeat. Returns a receipt. Use sections_list for the updated list and rendered end. Spans must not overlap; the list stays in written order and the arrangement must fit the 600-second project extent.",
       "properties": {
         "end": {
           "description": "End-exclusive end as bar:beat:subdivision, e.g. \"17:1\"",
@@ -1890,10 +1890,10 @@
     "name": "sections_add"
   },
   {
-    "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.",
+    "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns the updated section list and rendered end.",
+      "description": "Move or resize a section, set its repeat, rename it or change its label — use it when a part should repeat, last longer or move. Omitted fields keep their value; `repeat: null` or 1 clears a repeat and `label: null` or an empty string clears the label. Returns a receipt. Use sections_list for the updated list and rendered end.",
       "properties": {
         "end": {
           "description": "New end-exclusive end as bar:beat:subdivision",
@@ -1938,10 +1938,10 @@
     "name": "sections_set"
   },
   {
-    "description": "Remove a section by name. Returns the updated section list and rendered end.",
+    "description": "Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Remove a section by name. Returns the updated section list and rendered end.",
+      "description": "Remove a section by name. Returns a receipt. Use sections_list for the updated list and rendered end.",
       "properties": {
         "expected_revision": {
           "description": "Project revision guard; the call fails if the project moved to another revision",

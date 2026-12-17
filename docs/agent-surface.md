@@ -64,6 +64,23 @@ phrase, it searches with the words it knows. It gets back a bounded list of hits
 each with an addressable `path`; for sections and markers the `path` points
 into `sections`.
 
+## Edit receipts
+
+The panel, `/call` and MCP share the same edit replies. Use the top-level
+`revision` to identify a committed change. Inside a transaction several
+operations can share a revision. Use `content_epoch` when supplied to
+distinguish their provisional states. Check for a refusal or a save warning
+before treating an edit as durable.
+
+Clients that read `project`, `snapshot` or `diff` from a score edit, undo
+or redo must refresh the relevant subtree with `project_extract`. Use
+`project_get` for an explicit snapshot. New and Open return the file path
+and revision. Use `sections_list` for the arrangement after editing a section.
+Plug-in edits keep their program or state metadata. A desktop
+connected to the same document receives a separate update against its base.
+This lets the client confirm an edit without copying the project into every
+tool result and conversation turn.
+
 ## Clip projects
 
 Both readers use `.ocp`. Desktop New and Open use the clip reader. Choose

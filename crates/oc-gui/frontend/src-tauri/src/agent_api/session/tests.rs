@@ -118,9 +118,9 @@ impl Rig {
         if let Some(reply) = super::super::dispatch_skill(id, args) {
             return reply.map_err(|_| Error::ToolFailed);
         }
-        use crate::agent_tools::project_mutation::{Request, execute_compact};
+        use crate::agent_tools::project_mutation::{Request, execute};
         let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
-        execute_compact(self.app.state(), request).map_err(|_| Error::ToolFailed)
+        execute(self.app.state(), request).map_err(|_| Error::ToolFailed)
     }
 
     fn client<'a>(

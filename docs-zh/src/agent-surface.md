@@ -23,6 +23,12 @@ tool_registry::catalog  ──►  /tools, /mcp tools/list, /ai/tools
 agent_api::dispatch  ◄──  POST /call, POST /mcp tools/call, panel calls
 ```
 
+## 编辑回执 {#edit-receipts}
+
+AI 助手、`/call` 和 MCP 共用同一套编辑回执。提交后可用顶层的 `revision` 确认修订号。同一事务中的多次操作可能共用一个修订号。回执提供 `content_epoch` 时，可用它区分各次操作的临时状态。确认编辑已保存前，请检查操作是否被拒绝、保存是否出现警告。
+
+以前从乐谱编辑、撤销或重做的结果中读取 `project`、`snapshot` 或 `diff` 的客户端，请改用 `project_extract` 刷新相关子树。需要完整快照时，显式调用 `project_get`。新建和打开工程会返回路径和修订号。编辑段落后请通过 `sections_list` 获取更新后的编排。插件编辑会保留音色或状态的相关信息。连接到同一文档的桌面界面另行接收基于当前版本的增量更新，避免工具结果和对话记录反复携带整份工程。
+
 ## 工具目录 {#the-catalog}
 
 <!-- tool-registry: mcp=128 panel=100 -->

@@ -1,19 +1,69 @@
-//! Host-selected replies for mixer mutations; document events remain separate.
+//! Tool receipts carry the revision captured by the command. Only the desktop
+//! publication may carry the document or its patch.
 
 use serde::Serialize;
 use serde_json::Value;
 use tauri::AppHandle;
 
 use crate::agent_tools::tracks::TracksMixArgs;
-use crate::commands;
+use crate::commands::{self, shared::ProjectSnapshot};
 use crate::state::AppStateInner;
 
 use super::{ToolError, state, to_value};
 
-#[derive(Clone, Copy)]
-pub(super) enum ReplyProjection {
-    Snapshot,
-    AgentReceipt,
+pub(super) trait CommandReceipt {
+    fn receipt(self) -> Value;
+}
+
+impl CommandReceipt for ProjectSnapshot {
+    fn receipt(self) -> Value {
+        serde_json::json!({
+            "ok": true,
+            "revision": self.revision,
+            "content_epoch": self.content_epoch,
+            "dirty": self.dirty,
+            "track_count": self.track_count,
+            "document_start": self.document_start,
+            "save_epoch": self.save_epoch,
+        })
+    }
+}
+
+impl CommandReceipt for commands::PluginStateApplied {
+    fn receipt(self) -> Value {
+        let mut result = self.snapshot.receipt();
+        result["preset"] = self.preset.into();
+        result["format"] = self.format.into();
+        result["param"] = self.param.into();
+        result["bytes"] = self.bytes.into();
+        result["sha256"] = self.sha256.into();
+        result
+    }
+}
+
+impl CommandReceipt for commands::PluginProgramSelection {
+    fn receipt(self) -> Value {
+        let mut result = self.snapshot.receipt();
+        result["preset"] = self.preset.into();
+        result["format"] = self.format.into();
+        result["mechanism"] = self.mechanism.into();
+        result["program"] = serde_json::json!(self.program);
+        result["state_param"] = self.state_param.into();
+        result["state_bytes"] = self.state_bytes.into();
+        result["state_file"] = self.state_file.into();
+        result
+    }
+}
+
+pub(super) fn opened(mut snapshot: ProjectSnapshot) -> Result<Value, ToolError> {
+    let path = snapshot.file_path.take();
+    let mut result = snapshot.receipt();
+    result["file_path"] = path.into();
+    Ok(result)
+}
+
+pub(super) fn from_command(command: impl CommandReceipt) -> Result<Value, ToolError> {
+    Ok(command.receipt())
 }
 
 #[derive(Serialize)]
@@ -28,6 +78,7 @@ struct AppliedTrackMix {
 struct TrackMixReceipt {
     applied: bool,
     revision: u64,
+    content_epoch: u64,
     dirty: bool,
     track_count: usize,
     track: AppliedTrackMix,
@@ -42,6 +93,7 @@ fn apply_receipt(
     Ok(TrackMixReceipt {
         applied: true,
         revision: inner.revision,
+        content_epoch: inner.content_epoch,
         dirty: inner.dirty,
         track_count: inner.project.tracks.len(),
         track: AppliedTrackMix {
@@ -53,24 +105,10 @@ fn apply_receipt(
     })
 }
 
-pub(super) fn tracks_mix(
-    app: &AppHandle,
-    args: TracksMixArgs,
-    projection: ReplyProjection,
-) -> Result<Value, ToolError> {
-    match projection {
-        ReplyProjection::Snapshot => to_value(commands::update_track_mix(
-            args.index,
-            args.volume_db,
-            args.pan,
-            state(app),
-        )?),
-        ReplyProjection::AgentReceipt => {
-            let state = state(app);
-            let mut inner = state.lock_inner();
-            to_value(apply_receipt(&mut inner, &args)?)
-        }
-    }
+pub(super) fn tracks_mix(app: &AppHandle, args: TracksMixArgs) -> Result<Value, ToolError> {
+    let state = state(app);
+    let mut inner = state.lock_inner();
+    to_value(apply_receipt(&mut inner, &args)?)
 }
 
 #[cfg(test)]
@@ -91,6 +129,50 @@ mod tests {
             inner.dsl_source = oc_dsl::serialize(&inner.project);
         }
         state
+    }
+
+    #[test]
+    fn only_the_explicit_read_carries_the_document_even_for_nested_plugin_replies() {
+        let state = state_with_score();
+        let mut inner = state.lock_inner();
+        inner.dsl_source = "unrelated content".repeat(100_000);
+        let stamp = snapshot(&inner);
+        let program = commands::PluginProgramSelection {
+            snapshot: stamp.clone(),
+            preset: "pad".into(),
+            format: "VST3".into(),
+            mechanism: "native_program_data".into(),
+            program: None,
+            state_param: "state".into(),
+            state_bytes: 512,
+            state_file: None,
+        }
+        .receipt();
+        let applied = commands::PluginStateApplied {
+            snapshot: stamp.clone(),
+            preset: "pad".into(),
+            format: "VST3".into(),
+            param: "state".into(),
+            bytes: 512,
+            sha256: "digest".into(),
+        }
+        .receipt();
+        assert_eq!(program["state_bytes"], 512);
+        assert_eq!(applied["sha256"], "digest");
+        for reply in [program, applied, stamp.receipt()] {
+            assert_eq!(reply["revision"], inner.revision);
+            assert_eq!(reply["content_epoch"], inner.content_epoch);
+            assert!(reply.to_string().len() < 512);
+            for key in [
+                "project",
+                "snapshot",
+                "dsl_source",
+                "authored",
+                "edit_patch",
+            ] {
+                assert!(reply.get(key).is_none());
+            }
+        }
     }
 
     #[test]
