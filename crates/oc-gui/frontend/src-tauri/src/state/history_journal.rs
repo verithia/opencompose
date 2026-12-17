@@ -4,6 +4,7 @@
 //! which compares the window with the journal entry by entry, so a squash, a
 //! rollback, a merge or a put-back needs no journal code of its own.
 
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -21,6 +22,7 @@ use crate::edit_history::{
     OutsideEntry,
 };
 use crate::project_data::{OwnerAccess, Relocation, RelocationReport};
+use crate::project_ownership::ProjectLease;
 
 /// Entries a window reload keeps below the cursor; the rest stay on disk.
 const WINDOW_BELOW: usize = 2 * HISTORY_PAGE;
@@ -817,6 +819,22 @@ impl HistoryCursor {
     }
 }
 
+fn attachment_sha256(
+    path: &Path,
+    lease: Option<&ProjectLease>,
+    read: impl FnOnce(&Path) -> Option<String>,
+) -> std::io::Result<Option<String>> {
+    // The earlier installation check does not cover changes while settling the
+    // outgoing history. Recheck the stamp here before using the admitted hash.
+    if let Some(lease) = lease.filter(|lease| lease.path() == path)
+        && let Some(observed) = lease.observed()
+    {
+        lease.verify_observed()?;
+        return Ok(Some(observed.hex_digest()));
+    }
+    Ok(read(path))
+}
+
 impl AppStateInner {
     /// Write the history's changes to disk. Skipped while a batch
     /// is open (its entries are provisional until it commits) and while a
@@ -886,12 +904,21 @@ impl AppStateInner {
     /// file differs from the document the history last recorded, one entry
     /// bridges the two, so every older entry still undoes onto the document
     /// it was recorded against.
-    pub(crate) fn attach_history(&mut self) {
+    pub(crate) fn attach_history(&mut self, lease: Option<&ProjectLease>) {
         self.saved_clip.replace(None);
         let Some(path) = self.file_path.clone() else {
             return;
         };
-        let file_sha = crate::project_data::content_sha256(&path);
+        let file_sha = match attachment_sha256(&path, lease, crate::project_data::content_sha256) {
+            Ok(sha) => sha,
+            Err(error) => {
+                if self.undo.journaled() {
+                    self.undo.clear();
+                }
+                log::warn!("[history] skipping attachment: {}", io_text(error));
+                return;
+            }
+        };
         // The source may have been read before an overlapping save. Only
         // trust the installed text when the file fingerprint still agrees.
         if self.authored.is_some()
@@ -1070,5 +1097,77 @@ impl AppStateInner {
     pub(crate) fn begin_history_move(&mut self, pending: crate::project_data::PendingRelocation) {
         self.history_move = Some(pending);
         self.undo.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_data::{content_sha256, content_sha256_bytes};
+
+    #[test]
+    fn history_attachment_reuses_verified_bytes_without_hashing_the_file_again() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("project.ocp");
+        std::fs::write(&path, b"original").unwrap();
+        let mut lease = ProjectLease::acquire(&path).unwrap();
+        assert_eq!(lease.read(64).unwrap(), b"original");
+        let _lock = lease.commit_lock();
+
+        assert_eq!(
+            attachment_sha256(&path, Some(&lease), |_| panic!("rehashed verified file")).unwrap(),
+            content_sha256_bytes(b"original")
+        );
+    }
+
+    #[test]
+    fn history_attachment_falls_back_when_file_evidence_is_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("project.ocp");
+        std::fs::write(&path, b"original").unwrap();
+        let lease = ProjectLease::acquire(&path).unwrap();
+        assert_eq!(
+            attachment_sha256(&path, Some(&lease), content_sha256).unwrap(),
+            content_sha256_bytes(b"original")
+        );
+        assert_eq!(
+            attachment_sha256(&path, None, content_sha256).unwrap(),
+            content_sha256_bytes(b"original")
+        );
+    }
+
+    #[test]
+    fn stale_leased_history_attachment_does_not_adopt_or_write_a_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let _history = journal::test_root(root.path().join("history"));
+        let path = root.path().join("project.ocp");
+        std::fs::write(&path, b"original").unwrap();
+        let mut lease = ProjectLease::acquire(&path).unwrap();
+        assert_eq!(lease.read(64).unwrap(), b"original");
+        let _lock = lease.commit_lock();
+
+        let replacement = root.path().join("replacement.ocp");
+        std::fs::write(&replacement, b"modified").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+
+        assert!(
+            attachment_sha256(&path, Some(&lease), |_| panic!("hashed a replaced file")).is_err()
+        );
+
+        let state = crate::state::AppState::new();
+        let mut inner = state.lock_inner();
+        let previous = root.path().join("previous.ocp");
+        inner
+            .undo
+            .attach_journal(Journal::open(&previous).unwrap())
+            .unwrap();
+        inner.file_path = Some(path.clone());
+        let target_history = journal::dir_for(&path);
+        assert!(!target_history.exists());
+
+        inner.attach_history(Some(&lease));
+
+        assert!(!inner.undo.journaled());
+        assert!(!target_history.exists());
     }
 }

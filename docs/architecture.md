@@ -33,6 +33,16 @@ master limiter → 32-bit float mix
 
 `oc_dsl::authored::parse_document` reads the clip document. Keep the authored project for editing and formatting. Scheduling resolves placement windows and event times. Playback preparation also checks whether the renderer can represent the project. An unsupported source transform or routing layout can fail here even when the file formats correctly. Loading media and devices can still fail later.
 
+Desktop project installation transfers the file lock and keeps the read
+handle until history is attached. Recheck the file stamp before reusing
+the digest from that read. If the file changed, skip history attachment.
+A fresh read of the replacement could associate the wrong journal.
+
+Native close and quit handlers try the document lock without waiting.
+A busy document goes through the same panel decision as unsaved edits.
+Preparation, discard and exit approval can wait on the blocking pool.
+The desktop requests an explicit process exit only after approval.
+
 ## 2. Interpret the arrangement
 
 `Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share one note history, controller state, and insert chain. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
@@ -152,8 +162,14 @@ sidechain detectors still process their inputs and tails.
 For a full cache render, each instrument's declared release extends from that
 source lane's last event. A later note or audio clip on another lane does not
 restart that release. The render also preserves the normal fallback tail,
-the arrangement end and any requested minimum duration; graph effect tails
+the arrangement end and any requested minimum duration. Graph effect tails
 extend the resulting source horizon.
+
+The full renderer and streaming playback use the written end of a timed
+phrase when there is no section schedule. Lowering records the end of an
+instrument placement there, including its final rest. Convert it on the
+project clock at the render rate. This lower bound never restarts a
+release or extends an explicitly requested window.
 
 If the sources cannot all fit in memory, the offline renderer can stage eligible tracks in bounded batches and run the same bus graph with one worker pool for the whole pass. Empty inputs may be omitted only when no delayed route, tap or control feed needs their history. Bus tails continue through silent blocks. A retained stereo master can serve a subsequent full-mix window. Its missing track buffers stay dirty and cannot answer a subset request. A sparse subset keeps the original track indices and latency graph.
 

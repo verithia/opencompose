@@ -817,7 +817,9 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
         }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen { .. } => open_events::focus_main_window(handle),
-        tauri::RunEvent::ExitRequested { api, .. } => quit_intent::intercept_exit(handle, &api),
+        tauri::RunEvent::ExitRequested { api, code, .. } => {
+            quit_intent::intercept_exit(handle, code, &api);
+        }
         // The last-resort write, armed by `quit_now` alone.
         tauri::RunEvent::Exit => {
             // The endpoint file names a port that stops listening with this

@@ -935,7 +935,7 @@ fn replace_project_unchecked_with_lease(
     preload: bool,
     text: Option<ProjectText>,
     fresh_history: bool,
-    lease: Option<ProjectLease>,
+    mut lease: Option<ProjectLease>,
 ) -> Result<ProjectSnapshot, ProjectError> {
     // The target's lock is taken before the outgoing document is touched and
     // kept in a local guard until the switch commits, so a refusal elsewhere
@@ -1039,10 +1039,13 @@ fn replace_project_unchecked_with_lease(
     }
     // The new document becomes the locked one here; the outgoing lock drops
     // with the value it is replacing.
-    inner.project_lock = lease.map(ProjectLease::into_lock).or(fallback_lock);
+    inner.project_lock = lease
+        .as_mut()
+        .map(ProjectLease::commit_lock)
+        .or(fallback_lock);
     install_document_with(inner, project, dsl_source, preload);
     inner.document_start = inner.revision;
-    inner.attach_history();
+    inner.attach_history(lease.as_ref());
     Ok(snapshot(inner))
 }
 

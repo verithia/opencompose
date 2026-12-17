@@ -1983,12 +1983,18 @@ impl RenderState {
             .max(full_performance_end);
         let clip_end = oc_engine::audio_clip::project_end_frame(project, self.sample_rate)?;
         let tail = self.sample_rate as u64 * 2;
-        let section_frames = (crate::project_extent::section_seconds(project)?
-            * f64::from(self.sample_rate))
-        .ceil() as u64;
+        let declared_frames = if !project.sections.is_empty() {
+            // Keep the desktop section budget and its existing frame rounding.
+            (crate::project_extent::section_seconds(project)? * f64::from(self.sample_rate)).ceil()
+                as u64
+        } else {
+            // A preview can hand this prepared graph back to the arrangement.
+            // Only play_end_frame limits an audition, never the graph length.
+            oc_dsl::arrangement::playback_floor_sample(project, self.sample_rate)?
+        };
         self.total_frames = (last_event.max(clip_end) + tail)
             .max(self.sample_rate as u64)
-            .max(section_frames);
+            .max(declared_frames);
 
         if let Some(cursor) = progressive_cursor {
             self.clip_lanes = ClipLanes::load_progressively_for_tracks(

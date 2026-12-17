@@ -91,6 +91,7 @@ fn a_fresh_state_starts_without_a_project_lock() {
 fn desktop_score_open_checks_the_lock_before_the_reader_and_keeps_it_after_install() {
     let dir = tempfile::tempdir().unwrap();
     let target = project_file(dir.path(), "score.ocp", "invalid project");
+    let _history = crate::edit_history::journal::test_root(dir.path().join("history"));
     let lock_path = crate::project_data::project_lock_path(&target);
     let writer = hold_elsewhere(&lock_path);
     assert!(matches!(
@@ -107,10 +108,18 @@ fn desktop_score_open_checks_the_lock_before_the_reader_and_keeps_it_after_insta
     let (project, text, lease) = crate::commands::project::read_score_project(&target).unwrap();
     assert_eq!(text.source, saved);
     let observed = lease.observed().cloned().unwrap();
+    let file_sha = observed.hex_digest();
+    let history = crate::edit_history::journal::dir_for(&target);
     let generation = lease.lock_generation();
     crate::commands::install_requested_score_leased(&mut inner, target, project, text, base, lease)
         .unwrap();
     assert_eq!(inner.project_file, Some(observed));
+    assert_eq!(
+        crate::edit_history::journal::read_marker(&history)
+            .unwrap()
+            .sha256,
+        Some(file_sha)
+    );
     assert_eq!(
         inner.project_lock.as_ref().unwrap().generation(),
         generation

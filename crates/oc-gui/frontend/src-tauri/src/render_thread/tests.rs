@@ -4343,6 +4343,65 @@ fn native_curve_tail_export_and_seek_match() {
 use super::*;
 
 #[test]
+fn instrument_placement_rest_survives_play_seek_and_shortening() {
+    let mut state = RenderState::new(8000);
+    let mut cache = oc_engine::render_cache::RenderCache::new();
+    for (end, frames) in [
+        ("33", 132000),
+        ("100/3q", 133333),
+        ("9", 36000),
+        ("2", 24000),
+    ] {
+        let project = oc_dsl::authored::parse(&format!(
+            r#"@project "Duet"
+  tempo: 120
+@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    C4 q
+@track row
+  clip: line [0 - 1]
+  clip: line [1 - {end}]
+"#
+        ))
+        .unwrap()
+        .lower()
+        .unwrap();
+        state.load_project(&project, PathBuf::new()).unwrap();
+        assert_eq!(state.total_frames, frames);
+        let offline = cache
+            .render_full(
+                &project,
+                std::path::Path::new(""),
+                8000,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert_eq!(offline.len() as u64, frames * 2);
+        if end == "33" {
+            // A pristine preview can hand its graph straight to the arrangement.
+            let mut cold = RenderState::new(8000);
+            cold.load_track_preview(&project, PathBuf::new(), None, 0)
+                .unwrap();
+            cold.play_end_frame = Some(4000);
+            assert_eq!(cold.playback_end(), 4000);
+            cold.load_project_from(&project, PathBuf::new(), None, 0)
+                .unwrap();
+            assert_eq!(cold.total_frames, frames);
+            assert_eq!(cold.play_end_frame, None);
+            state.seek_to(80000).unwrap();
+            while state.seek_target.is_some() {
+                state.preroll_chunk();
+            }
+            assert_eq!(state.render_cursor, 80000);
+            let rest = state.render_chunk(CHUNK_FRAMES);
+            assert!(!rest.is_empty());
+            assert!(rest.iter().all(|x| x.abs() < 1e-6));
+        }
+    }
+}
+
+#[test]
 fn streaming_preserves_silent_section_extent_and_resets_after_edit() {
     let mut project = oc_dsl::parse("@project\n  tempo: 120\n").unwrap();
     crate::project_extent::tests::add_section(&mut project, 5);
