@@ -10,6 +10,49 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub(super) fn has_audio(request: &ProviderRequest) -> bool {
+    request.turns.iter().any(|turn| {
+        turn.blocks.iter().any(|block| {
+            matches!(
+                block,
+                Block::Media {
+                    kind: MediaKind::Audio,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// Translate explicit attachment refusals without echoing remote diagnostic
+/// text or changing routes. Other request failures retain their normal path.
+pub(super) fn audio_refusal(request: &ProviderRequest, body: &[u8]) -> Option<ProviderError> {
+    if !has_audio(request) {
+        return None;
+    }
+    let bytes = &body[..body.len().min(4096)];
+    let diagnostic = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+    let reason = match &diagnostic {
+        Some(value) => value["error"]["message"]
+            .as_str()
+            .or_else(|| value["error"].as_str())
+            .or_else(|| value["message"].as_str())?
+            .to_ascii_lowercase(),
+        None if bytes.trim_ascii_start().starts_with(b"{") => return None,
+        None => String::from_utf8_lossy(bytes).to_ascii_lowercase(),
+    };
+    let excludes_audio = reason.contains("non-image") && reason.contains("attachment")
+        || reason.contains("audio input")
+        || reason.contains("audio attachment");
+    let refused = reason.contains("not supported")
+        || reason.contains("unsupported")
+        || reason.contains("does not support");
+    (excludes_audio && refused).then(|| ProviderError::new(
+        super::ProviderErrorKind::Request,
+        "The provider rejected audio attachments. Choose a model and endpoint that accept audio before retrying the audition.",
+    ))
+}
+
 /// Inline media is base64, which inflates by 4/3. Gemini documents 20 MB as the
 /// total inline request budget, so a 12 MiB file leaves ~4 MB for the prompt.
 pub const MAX_FILE_BYTES: u64 = 12 * 1024 * 1024;

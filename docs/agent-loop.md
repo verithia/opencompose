@@ -31,6 +31,27 @@ Stop in the AI panel also cancels its active external separator process.
 Each split writes a fresh subfolder in the output directory. Use the returned
 stem paths to find its files after a retry or an automatic fallback.
 
+## Continuing a tool round
+
+The agent saves normalized tool calls and keeps their opaque signatures in
+the assistant message's provider state. Chat Completions restores them by
+call ID only for the same provider entry, resolved endpoint, protocol and
+model. Steering follows the complete batch of tool results. Reopening the
+conversation preserves both the signed round and its saved audition.
+
+A gateway may accept text and tools while refusing audio attachments. An
+explicit refusal stops the round with a message about the endpoint. Choose
+an audio-capable route before retrying. The host keeps the audition local
+and never reroutes it to a different service on its own.
+
+The session list and retention policy order conversations by the saved
+update time, breaking ties by ID. Each application process advances its
+session timestamps by at least one millisecond per update, even when the
+clock moves back. Independent hosts compare persisted times and IDs.
+Journal entries keep their original wall time. A new conversation reserves
+its own directory before writing history. A collision retries with a fresh
+ID and leaves the existing session intact.
+
 ## Headless agent host
 
 Set `OPENCOMPOSE_HEADLESS=1` when starting the native application to run its

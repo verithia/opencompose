@@ -1347,6 +1347,33 @@ async fn steering_finishes_all_tool_results_without_cancelling_or_splitting_batc
 }
 
 #[tokio::test]
+async fn signed_parallel_calls_retain_provider_state_across_steering_and_reopen() {
+    let state =
+        json!({"chat_scope":"route", "calls":{"a":{"signature":"one"},"b":{"signature":"two"}}});
+    let fake = Fake::new(vec![
+        json!({"role":"assistant", "content":null, "provider_state":state, "tool_calls":[
+            {"id":"a","type":"function","function":{"name":"project_get","arguments":"{}"}},
+            {"id":"b","type":"function","function":{"name":"project_get","arguments":"{}"}}
+        ]}),
+        json!({"role":"assistant","content":"done"}),
+    ]);
+    fake.world().steer_on_tool = Some("project_get".into());
+    assert!(!fake.run(SessionPermission::Write).await.failed);
+    let check = |rows: &[Value]| {
+        let index = rows
+            .iter()
+            .position(|row| row["tool_calls"].is_array())
+            .unwrap();
+        assert_eq!(rows[index]["provider_state"], state);
+        assert_eq!(rows[index + 1]["tool_call_id"], "a");
+        assert_eq!(rows[index + 2]["tool_call_id"], "b");
+        assert_eq!(rows[index + 3]["role"], "user");
+    };
+    check(&fake.world().sent[1]);
+    check(&fake.saved());
+}
+
+#[tokio::test]
 async fn steering_arriving_during_a_final_reply_continues_the_same_turn() {
     let fake = Fake::new(vec![
         json!({"role":"assistant","content":"first answer"}),
