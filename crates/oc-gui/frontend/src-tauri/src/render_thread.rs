@@ -1987,9 +1987,9 @@ impl RenderState {
             // Keep the desktop section budget and its existing frame rounding.
             (crate::project_extent::section_seconds(project)? * f64::from(self.sample_rate)).ceil()
                 as u64
-        } else if self.preview_timing.is_some() {
-            0
         } else {
+            // A preview can hand this prepared graph back to the arrangement.
+            // Only play_end_frame limits an audition, never the graph length.
             oc_dsl::arrangement::playback_floor_sample(project, self.sample_rate)?
         };
         self.total_frames = (last_event.max(clip_end) + tail)

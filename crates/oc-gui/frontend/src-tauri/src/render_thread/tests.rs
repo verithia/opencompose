@@ -4379,6 +4379,16 @@ fn instrument_placement_rest_survives_play_seek_and_shortening() {
             .unwrap();
         assert_eq!(offline.len() as u64, frames * 2);
         if end == "33" {
+            // A pristine preview can hand its graph straight to the arrangement.
+            let mut cold = RenderState::new(8000);
+            cold.load_track_preview(&project, PathBuf::new(), None, 0)
+                .unwrap();
+            cold.play_end_frame = Some(4000);
+            assert_eq!(cold.playback_end(), 4000);
+            cold.load_project_from(&project, PathBuf::new(), None, 0)
+                .unwrap();
+            assert_eq!(cold.total_frames, frames);
+            assert_eq!(cold.play_end_frame, None);
             state.seek_to(80000).unwrap();
             while state.seek_target.is_some() {
                 state.preroll_chunk();
