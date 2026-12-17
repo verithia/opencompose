@@ -234,7 +234,7 @@ fn buses_are_ranked_by_the_costliest_path_to_the_master() {
     for (name, cost) in [("head", 10), ("wide", 500), ("tail", 900)] {
         plan.queue.cost[index(name)].store(cost, Ordering::Relaxed);
     }
-    plan.rank_nodes();
+    plan.reset_queue(|_| false);
     let order: Vec<&str> = plan.order.iter().map(|&bus| names[bus].as_str()).collect();
     assert_eq!(order, ["head", "tail", "wide"]);
     assert_eq!(plan.rank[index("head")], 910);
@@ -793,20 +793,24 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
         let mut reference = AudioGraph::from_project(&project, RATE);
         reference.prepare(MAX_FRAMES).unwrap();
         for amplitude in [0.0, 0.25, 0.0] {
-            let expected = reference.mix_processed_in_pool(
+            let expected = reference.mix_processed_block(
                 &mut [vec![amplitude; 512]],
+                512,
                 None,
                 None,
                 &HashMap::new(),
-                1,
                 None,
             );
-            let output = graph.mix_processed_in_pool(
-                &mut [vec![amplitude; 512]],
+            let output = graph.mix_processed_block(
+                &mut [if amplitude == 0.0 {
+                    Vec::new()
+                } else {
+                    vec![amplitude; 512]
+                }],
+                512,
                 None,
                 None,
                 &HashMap::new(),
-                1,
                 parallel.then_some(&mut workers),
             );
             assert!(
@@ -819,5 +823,71 @@ fn scratch_spill_workers_skip_unfed_buses_but_keep_routed_descendants() {
         }
         assert_eq!(unused.load(Ordering::Relaxed), 0);
         assert!(tail.load(Ordering::Relaxed) >= 3);
+    }
+}
+
+#[cfg(feature = "plugin-host")]
+#[test]
+fn post_insert_jobs_follow_each_blocks_active_inputs_without_allocating() {
+    const TRACKS: usize = 257;
+    const SAMPLES: usize = 128;
+    let mut score =
+        String::from("@project\n@bus sum\n  routes: [master]\n@bus idle\n  routes: [sum]\n");
+    for i in 0..TRACKS {
+        writeln!(
+            score,
+            "@track lane{i} | instrument: audio/clip\n  mix: | output: sum"
+        )
+        .unwrap();
+    }
+    let project = oc_dsl::parse(&score).unwrap();
+    let mut graph = AudioGraph::from_project(&project, RATE);
+    let mut reference = AudioGraph::from_project(&project, RATE);
+    let mut workers = BlockWorkers::offline(4, "sparse-mix").unwrap();
+    graph.set_block_sources(Some(&[]));
+    graph.prepare(SAMPLES / 2).unwrap();
+    graph.skip_unfed_spill_buses(|_| true);
+    let mut output = Vec::with_capacity(SAMPLES);
+    for (index, count) in [TRACKS, 1, 0, 65, 2, TRACKS].into_iter().enumerate() {
+        let mut tracks = vec![Vec::new(); TRACKS];
+        for track in tracks.iter_mut().rev().take(count) {
+            track.resize(SAMPLES, 0.001);
+        }
+        let at = PluginTransport::new((index * SAMPLES / 2) as u64, RATE, 120.0);
+        let expected = reference.mix_processed_block(
+            &mut tracks.clone(),
+            SAMPLES,
+            Some(&at),
+            None,
+            &HashMap::new(),
+            None,
+        );
+        output.clear();
+        let operations = crate::test_alloc::operations(|| {
+            assert!(
+                graph
+                    .append_post_insert_mix(&mut tracks, &at, SAMPLES, &mut workers, &mut output)
+                    .unwrap()
+            );
+        });
+        assert_eq!(operations, 0);
+        let plan = graph
+            .prepared
+            .as_ref()
+            .unwrap()
+            .parallel
+            .as_ref()
+            .unwrap()
+            .flow
+            .as_ref()
+            .unwrap();
+        // The reached return keeps running even with no current input.
+        assert_eq!(plan.order.len(), count + 1);
+        assert!(
+            output
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(expected.iter().map(|v| v.to_bits()))
+        );
     }
 }

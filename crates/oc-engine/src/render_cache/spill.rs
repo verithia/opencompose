@@ -79,12 +79,12 @@ fn admit_blocks(
     graph: &AudioGraph,
     tracks: usize,
     capture: Option<&crate::graph::StemCapture>,
-    mut memory: PcmBudget,
+    memory: &mut PcmBudget,
 ) -> Result<usize, String> {
     let block = layout.render_total.clamp(1, BLOCK_FRAMES);
     memory.stereo(layout.render_total, 1)?;
     memory.stereo(block, tracks + 1)?;
-    graph.admit_offline_pcm(&mut memory, block, capture)?;
+    graph.admit_offline_pcm(memory, block, capture)?;
     Ok(block)
 }
 
@@ -134,36 +134,8 @@ fn source_feed_ranges(
     tracks: &[TrackPcm],
     capture: Option<&crate::graph::StemCapture>,
 ) -> Vec<Range<usize>> {
-    let always = 0..usize::MAX;
-    if capture.is_some() {
-        return vec![always; tracks.len()];
-    }
-    let sparse_graph = eligible(project);
-    if sparse_graph {
-        graph.skip_unfed_spill_buses(|index| !tracks[index].timeline.is_empty());
-    }
-    tracks
-        .iter()
-        .enumerate()
-        .map(|(index, track)| {
-            // The first buffer supplies the frame clock. Key taps also need
-            // explicit silence even when no sound reaches the master.
-            if index == 0 || graph.is_key_source(index) {
-                return always.clone();
-            }
-            let delay = graph.track_route_delay_frames(index) as usize;
-            if delay != 0 && !sparse_graph {
-                return always.clone();
-            }
-            // A fresh delay line is empty until the first stored sample. Keep
-            // all interior gaps and drain the longest route after the last one.
-            let mut feed = track.timeline.clone();
-            if !feed.is_empty() {
-                feed.end = feed.end.saturating_add(delay);
-            }
-            feed
-        })
-        .collect()
+    let spans = tracks.iter().map(|track| track.timeline.clone()).collect();
+    graph.plan_source_feeds(spans, eligible(project), capture.is_some())
 }
 
 fn apply_track_gain(
@@ -456,13 +428,20 @@ impl RenderCache {
         let SpilledSources { pcm, tracks } = sources;
         let cancel = self.cancel.clone();
         let cancel = cancel.as_ref();
-        let block_frames = admit_blocks(
-            layout,
-            &graph,
-            tracks.len(),
-            capture.as_ref(),
-            self.mix_pcm_budget,
-        )?;
+        let mut memory = self.mix_pcm_budget;
+        let block_frames =
+            admit_blocks(layout, &graph, tracks.len(), capture.as_ref(), &mut memory)?;
+        let parallelism = workers.workers().min(tracks.len() + graph.bus_chains.len());
+        let mut pool = (parallelism > 1
+            && capture.is_none()
+            && !crate::graph::declares_hosted_inserts(project))
+        .then(|| crate::block_workers::BlockWorkers::offline(parallelism, "spill-mix").ok())
+        .flatten();
+        let mut schedule =
+            pool.is_some() && super::cache::permits_offline_flow(&graph, memory, block_frames);
+        if schedule {
+            graph.set_block_sources(Some(&[]));
+        }
         let widths: Vec<_> = tracks.iter().map(|track| track.width).collect();
         graph.set_track_widths(&widths);
         graph
@@ -475,14 +454,6 @@ impl RenderCache {
             .try_reserve_exact(layout.render_stereo())
             .map_err(|_| "Cannot allocate render mix")?;
         let aux = HashMap::new();
-        // Reuse the graph's bus workers across blocks. Capture owns separate
-        // taps and keeps its ordered, serial fallback. Never spawn per block.
-        let parallelism = workers.workers().min(graph.bus_chains.len());
-        let mut pool = (parallelism > 1
-            && capture.is_none()
-            && !crate::graph::declares_hosted_inserts(project))
-        .then(|| crate::block_workers::BlockWorkers::offline(parallelism, "spill-buses").ok())
-        .flatten();
         let result = (|| -> Result<(), String> {
             for start in (0..layout.render_total).step_by(block_frames) {
                 if render_cancel::stopped(cancel) {
@@ -497,15 +468,38 @@ impl RenderCache {
                     }
                 }
                 let transport = project_transport(project, start as u64, self.sample_rate);
-                let block = graph.mix_processed_in_pool(
-                    &mut buffers,
-                    Some(transport),
-                    capture.as_mut(),
-                    &aux,
-                    1,
-                    pool.as_mut(),
-                );
-                if block.len() != (end - start) * 2 {
+                let samples = (end - start) * 2;
+                if schedule && let Some(workers) = pool.as_mut() {
+                    // A failed job may have changed DSP state. Only a declined
+                    // schedule can safely fall back to the staged graph.
+                    schedule = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        graph.append_post_insert_mix(
+                            &mut buffers,
+                            &transport,
+                            samples,
+                            workers,
+                            &mut master,
+                        )
+                    }))
+                    .map_err(|_| "Render refused: an offline graph worker panicked")?
+                    .map_err(|error| error.to_string())?;
+                }
+                #[cfg(test)]
+                if schedule && start == 0 {
+                    self.counters.offline_graph_dag += 1;
+                }
+                if !schedule {
+                    let block = graph.mix_processed_block(
+                        &mut buffers,
+                        samples,
+                        Some(&transport),
+                        capture.as_mut(),
+                        &aux,
+                        pool.as_mut(),
+                    );
+                    master.extend_from_slice(block);
+                }
+                if master.len() != end * 2 {
                     return Err("The offline graph did not render a complete block".into());
                 }
                 if let Some(capture) = capture.as_mut()
@@ -520,7 +514,6 @@ impl RenderCache {
                         capture,
                     )?;
                 }
-                master.extend_from_slice(block);
                 self.report_progress(RenderStage::Mixing, end, layout.render_total);
             }
             Ok(())
@@ -602,7 +595,7 @@ mod tests {
         const SCORE: &str = r#"@project
 @bus sum
   routes: [master]
-@track clock | instrument: keys/piano
+@track delayed | instrument: keys/piano
   mix: | output: sum
 @track silent | instrument: keys/piano
   mix: | polarity: invert
@@ -642,7 +635,7 @@ mod tests {
         assert!((1..4).all(|index| graph.track_route_delay_frames(index) == DELAY as u32));
         assert_eq!(
             source_feed_ranges(&score, &mut graph, &tracks, None),
-            [0..usize::MAX, 0..0, first..last + 1 + DELAY, 0..1 + DELAY]
+            [0..0, 0..0, first..last + 1 + DELAY, 0..1 + DELAY]
         );
         assert_eq!(
             source_feed_ranges(&score, &mut graph, &tracks, Some(&Default::default())),
@@ -655,13 +648,13 @@ mod tests {
         assert!(!eligible(&keyed));
         assert_eq!(
             source_feed_ranges(&keyed, &mut build(&keyed), &tracks, None),
-            vec![0..usize::MAX; 4]
+            [0..0, 0..usize::MAX, 0..usize::MAX, 0..usize::MAX]
         );
 
         let mut no_delay = AudioGraph::from_project(&keyed, RATE);
         assert_eq!(
             source_feed_ranges(&keyed, &mut no_delay, &tracks, None),
-            [0..usize::MAX, 0..0, 0..usize::MAX, 0..1]
+            [0..0, 0..0, 0..usize::MAX, 0..1]
         );
 
         let layout = MixLayout::new(&graph, RATE, BLOCK_FRAMES * 6, &[]).unwrap();
@@ -890,7 +883,7 @@ mod tests {
             .render_full(&score, unused, 8000, &mut HashMap::new())
             .unwrap();
         bounded.discard_cached_pcm();
-        bounded.retain_spilled_master(&master, RenderTarget::Cache);
+        bounded.retain_spilled_master(master, RenderTarget::Cache);
         bounded.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
         let actual = range(&mut bounded, Some(vec![1]));
         assert!(bits(&actual.audio).eq(bits(&expected.audio)));
@@ -959,7 +952,7 @@ mod tests {
         assert!(PcmBudget::default().stereo(BLOCK_FRAMES, tracks).is_err());
         let layout = MixLayout::new(&graph, 8000, 16, &[]).unwrap();
         assert_eq!(
-            admit_blocks(&layout, &graph, tracks, None, PcmBudget::default()),
+            admit_blocks(&layout, &graph, tracks, None, &mut PcmBudget::default()),
             Ok(16)
         );
     }
@@ -1026,7 +1019,8 @@ mod tests {
             std::num::NonZeroUsize::MIN,
             std::num::NonZeroUsize::new(4).unwrap(),
         ] {
-            let actual = cache(dir.path(), &score)
+            let mut bounded = cache(dir.path(), &score);
+            let actual = bounded
                 .render_spilled_mix(
                     &score,
                     &score,
@@ -1039,8 +1033,44 @@ mod tests {
                     },
                 )
                 .unwrap();
+            assert_eq!(
+                bounded.render_counters().offline_graph_dag,
+                usize::from(workers.get() > 1)
+            );
             assert!(bits(&actual).eq(bits(&expected)), "{workers} workers");
         }
+    }
+
+    #[test]
+    fn changing_master_latency_keeps_spilled_workers_in_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut score = fixture(dir.path());
+        score.master = oc_dsl::parse(
+            "@project\n@master\n  effects:\n    - limiter: lookahead=5ms\n  automation: fx1.lookahead {1:1=5ms, 1:2=20ms}\n"
+        ).unwrap().master;
+        assert!(!eligible(&score));
+        let frames = BLOCK_FRAMES * 4;
+        let render = |workers| {
+            let mut bounded = cache(dir.path(), &score);
+            bounded
+                .render_spilled_mix(
+                    &score,
+                    &score,
+                    Path::new("unused.sf2"),
+                    Plan {
+                        frames: frames as u64,
+                        batches: fixture_batches(&score, &vec![frames; score.tracks.len()]),
+                        plugins: &mut HashMap::new(),
+                        workers: RenderWorkerOptions::new(
+                            std::num::NonZeroUsize::new(workers).unwrap(),
+                        ),
+                    },
+                )
+                .unwrap()
+        };
+        let serial = render(1);
+        assert!(serial.iter().any(|sample| sample.abs() > 0.0));
+        assert!(bits(&serial).eq(bits(&render(4))));
     }
 
     #[test]

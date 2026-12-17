@@ -2,33 +2,7 @@
 
 use super::*;
 use crate::block_workers::BlockWorkers;
-use crate::graph::BlockSources;
 use crate::render_memory::PcmBudget;
-
-/// Whole-window sources prepared by the offline cache, submitted to the graph
-/// flow as the track inputs. Source decoding, decode caches, source inserts and
-/// width evidence stay in offline preparation: the live `BlockSources`
-/// contract is block-synchronous and owns per-block instrument state, which is
-/// not the whole-window offline source cache. Track chains, routing, buses and
-/// master are scheduled by the graph DAG.
-struct PreparedTrackSources;
-
-impl BlockSources for PreparedTrackSources {
-    fn source_tracks(&self) -> &[usize] {
-        &[]
-    }
-
-    unsafe fn render(&self, _: usize) {
-        unreachable!("prepared offline sources have no block source nodes")
-    }
-
-    // The offline track buffers already contain the sum of the sources.
-    unsafe fn mix_track(&self, _: usize, _: &mut [f32]) {}
-
-    unsafe fn aux(&self, _: usize, _: usize) -> Option<&[f32]> {
-        None
-    }
-}
 
 pub(super) fn permits_offline_flow(graph: &AudioGraph, budget: PcmBudget, frames: usize) -> bool {
     fits_offline_flow(
@@ -91,6 +65,13 @@ impl From<ScopedRenderError> for String {
     fn from(error: ScopedRenderError) -> Self {
         error.to_string()
     }
+}
+
+/// A scoped render either leaves its master in the cache or hands it to
+/// the caller. Range reads only copy the requested frames in either case.
+pub(super) enum RenderedMaster {
+    Cached,
+    Owned(Vec<f32>),
 }
 
 impl RenderCache {
@@ -169,6 +150,26 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
     ) -> Result<Vec<f32>, ScopedRenderError> {
+        match self.render_scoped_master(
+            project,
+            soundfont_path,
+            sample_rate,
+            plugin_instances,
+            pass,
+        )? {
+            RenderedMaster::Cached => Ok(self.master_buffer.clone().unwrap_or_default()),
+            RenderedMaster::Owned(master) => Ok(master),
+        }
+    }
+
+    fn render_scoped_master(
+        &mut self,
+        project: &Project,
+        soundfont_path: &Path,
+        sample_rate: u32,
+        plugin_instances: &mut HashMap<String, ClapInstance>,
+        pass: RenderPass<'_>,
+    ) -> Result<RenderedMaster, ScopedRenderError> {
         // Retained live CLAP owners may have failed since the last successful
         // render. A clean master is not permission to bypass their authority.
         for instance in plugin_instances.values() {
@@ -200,18 +201,23 @@ impl RenderCache {
         !self.mix_dirty && self.render_horizon_samples == 0 && self.master_buffer.is_some()
     }
 
-    pub(super) fn retain_spilled_master(&mut self, master: &[f32], target: RenderTarget) {
+    pub(super) fn retain_spilled_master(
+        &mut self,
+        master: Vec<f32>,
+        target: RenderTarget,
+    ) -> RenderedMaster {
+        let mut budget = self.mix_pcm_budget;
         if matches!(target, RenderTarget::Cache)
             && !self.consume_source_buffers
             && self.stem_block_sink.is_none()
             && self.stem_capture.is_none()
-            && {
-                let mut budget = self.mix_pcm_budget;
-                budget.stereo(master.len() / 2, 2).is_ok()
-            }
+            && budget.stereo(master.len() / 2, 2).is_ok()
         {
-            self.master_buffer = Some(master.to_vec());
+            self.master_buffer = Some(master);
             self.mix_dirty = false;
+            RenderedMaster::Cached
+        } else {
+            RenderedMaster::Owned(master)
         }
     }
 
@@ -241,7 +247,7 @@ impl RenderCache {
         plugin_instances: &mut HashMap<String, ClapInstance>,
         pass: RenderPass<'_>,
         state_files: &mut VstStateFiles,
-    ) -> Result<Vec<f32>, ScopedRenderError> {
+    ) -> Result<RenderedMaster, ScopedRenderError> {
         project
             .properties
             .checked_automation_normalization()
@@ -537,7 +543,7 @@ impl RenderCache {
             self.bounded_range = Some(super::window::bounded::BoundedRange::Sampler(Box::new(
                 prefix,
             )));
-            return Ok(Vec::new());
+            return Ok(RenderedMaster::Owned(Vec::new()));
         }
         // Static origin mixes need only the future source frames consumed by
         // master latency compensation. Keep the same graph for the mix, then
@@ -758,7 +764,7 @@ impl RenderCache {
                 // the final stereo mix can serve another full-mix request.
                 // Revalidate media, rates and state above before reusing it.
                 if self.master_only() {
-                    return Ok(self.master_buffer.clone().expect("checked master"));
+                    return Ok(RenderedMaster::Cached);
                 }
                 let master = self.render_spilled_mix(
                     requested_project,
@@ -772,8 +778,7 @@ impl RenderCache {
                         workers: worker_options,
                     },
                 )?;
-                self.retain_spilled_master(&master, target);
-                return Ok(master);
+                return Ok(self.retain_spilled_master(master, target));
             }
             return Err(ScopedRenderError::PcmBudget(error));
         }
@@ -1881,7 +1886,7 @@ impl RenderCache {
         }
         crate::stage_log::push("audio clips", clips_start);
         if matches!(scope, RenderScope::SourceBatch { .. }) {
-            return Ok(Vec::new());
+            return Ok(RenderedMaster::Owned(Vec::new()));
         }
 
         // Mix all track buffers through the audio graph
@@ -1952,25 +1957,30 @@ impl RenderCache {
                 self.master_buffer = None;
                 self.render_horizon_samples = 0;
                 self.mix_dirty = true;
-                return Ok(master);
+                return Ok(RenderedMaster::Owned(master));
             }
             self.duration_seconds = layout.output_total as f64 / f64::from(sample_rate);
             if !spilled {
                 self.render_horizon_samples = layout.output_total;
                 self.mix_dirty = false;
-                if !self.consume_source_buffers && matches!(target, RenderTarget::Cache) {
-                    self.master_buffer = Some(master.clone());
-                }
             }
+            let result = if !spilled
+                && !self.consume_source_buffers
+                && matches!(target, RenderTarget::Cache)
+            {
+                self.master_buffer = Some(master);
+                RenderedMaster::Cached
+            } else {
+                RenderedMaster::Owned(master)
+            };
             self.report_progress(
                 crate::render_cancel::RenderStage::Mixing,
                 progress_total,
                 progress_total,
             );
-            Ok(master)
+            Ok(result)
         } else {
-            // Nothing changed, return cached master
-            Ok(self.master_buffer.clone().unwrap_or_default())
+            Ok(RenderedMaster::Cached)
         }
     }
 
@@ -2231,7 +2241,6 @@ impl RenderCache {
                     &transport,
                     layout.render_stereo(),
                     &mut pool,
-                    &PreparedTrackSources,
                 )
             }))
             .map_err(|_| "Render refused: an offline graph worker panicked")?
@@ -2553,7 +2562,7 @@ impl RenderCache {
                 }
             }
         }
-        let master = match self.render_scoped(
+        let master = match self.render_scoped_master(
             project,
             soundfont_path,
             sample_rate,
@@ -2567,8 +2576,12 @@ impl RenderCache {
         ) {
             Ok(master) => master,
             // An empty project is a valid silent range, not a render error.
-            Err(ScopedRenderError::Empty) => Vec::new(),
+            Err(ScopedRenderError::Empty) => RenderedMaster::Owned(Vec::new()),
             Err(error) => return Err(error.into()),
+        };
+        let master = match &master {
+            RenderedMaster::Cached => self.master_buffer.as_deref().unwrap_or_default(),
+            RenderedMaster::Owned(master) => master.as_slice(),
         };
         let mut stems = Vec::new();
         if request.stems
@@ -2583,7 +2596,7 @@ impl RenderCache {
             }
         }
         Ok(RangeRenderOutput {
-            audio: slice_stereo_range(&master, request.start_sample, frames),
+            audio: slice_stereo_range(master, request.start_sample, frames),
             stems,
             sample_rate,
             frames,
@@ -2742,4 +2755,74 @@ fn offline_admission_limits_extra_full_span_buffers_before_preparation() {
     tight_budget.stereo(128, 1).unwrap();
     assert!(fits_offline_flow(tight_budget, 128, 0, 1));
     assert!(!fits_offline_flow(tight_budget, 129, 0, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn a_retained_master_stays_in_the_cache_for_cold_and_warm_range_reads() {
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.test_tone"
+  params: {frequency: 220, amplitude: 0.2, waveform: 0}
+@track lead | preset: tone, instrument: synth/lead_square
+  @phrase line [1:1 - 2:1]
+    C4 q
+"#,
+    )
+    .unwrap();
+    let soundfont = Path::new("unused.sf2");
+    let mut cache = RenderCache::new();
+    let mut plugins = HashMap::new();
+    let rate = 8_000;
+    let mut allocation = None;
+    for _ in 0..2 {
+        let master = cache
+            .render_scoped_master(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RenderPass {
+                    timeline: None,
+                    scope: RenderScope::Full,
+                    target: RenderTarget::Cache,
+                    workers: Default::default(),
+                },
+            )
+            .unwrap();
+        assert!(matches!(master, RenderedMaster::Cached));
+        let pcm = cache.master_buffer.as_ref().unwrap();
+        let before = pcm.as_ptr();
+        assert_eq!(*allocation.get_or_insert(before), before);
+
+        let expected = pcm[200..600].to_vec();
+        assert!(expected.iter().any(|&sample| sample != 0.0));
+        let range = cache
+            .render_range(
+                &project,
+                soundfont,
+                rate,
+                &mut plugins,
+                RangeRenderRequest {
+                    start_sample: 100,
+                    end_sample: 300,
+                    tracks: None,
+                    stems: false,
+                },
+            )
+            .unwrap();
+        assert!(range.cache_hit);
+        assert!(
+            range
+                .audio
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(range.audio.len(), 400);
+        assert_eq!(cache.master_buffer.as_ref().unwrap().as_ptr(), before);
+    }
 }

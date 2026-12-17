@@ -482,7 +482,7 @@ mod tests {
         // Match a source spill, which retains the completed master but
         // deliberately has no clean per-track buffers for a remix.
         cache.mix_pcm_budget = crate::render_memory::PcmBudget::default();
-        cache.retain_spilled_master(&full, RenderTarget::Cache);
+        cache.retain_spilled_master(full.clone(), RenderTarget::Cache);
         assert!(cache.master_only());
         let subset = |cache: &mut RenderCache, project: &Project, slice| {
             cache

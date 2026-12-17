@@ -2527,7 +2527,8 @@ impl AudioGraph {
         indices: Option<&[usize]>,
     ) {
         let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
-        self.ensure_prepared(track_buffers, &HashMap::new(), samples);
+        self.prepare_if_needed(track_buffers, &HashMap::new(), samples)
+            .expect("representable graph block capacity");
         let mut prepared = self.prepared.take().unwrap();
         self.process_track_effects_prepared(
             track_buffers,
@@ -3031,15 +3032,20 @@ impl AudioGraph {
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
         bus_workers: usize,
     ) -> Vec<f32> {
-        self.mix_processed_in_pool(
+        let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
+        self.mix_to_scratch(
             track_buffers,
-            transport,
-            stems,
-            aux_buffers,
-            bus_workers,
-            None,
+            PreparedMixOptions {
+                transport: transport.as_ref(),
+                stems,
+                aux_buffers,
+                bus_workers,
+                block_workers: None,
+                samples,
+            },
         )
-        .to_vec()
+        .map(|prepared| self.prepared.insert(prepared).master.clone())
+        .unwrap_or_default()
     }
 
     /// Release the mixer inserts on the thread that processed the final block.
@@ -3051,24 +3057,28 @@ impl AudioGraph {
         self.master_chain.end_processing();
     }
 
-    /// Reuse an offline request's source workers for independent bus chains.
-    /// A serial fallback avoids spawning scoped threads per audio block.
-    pub(crate) fn mix_processed_in_pool(
+    /// Mix post-insert sources for exactly the requested stereo span. Empty
+    /// inputs do not stop the output clock or the tails of reached buses.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn mix_processed_block(
         &mut self,
         track_buffers: &mut [Vec<f32>],
-        transport: Option<PluginTransport>,
+        samples: usize,
+        transport: Option<&PluginTransport>,
         stems: Option<&mut StemCapture>,
         aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
-        bus_workers: usize,
-        block_workers: Option<&mut crate::block_workers::BlockWorkers>,
+        pool: Option<&mut crate::block_workers::BlockWorkers>,
     ) -> &[f32] {
         let Some(prepared) = self.mix_to_scratch(
             track_buffers,
-            transport,
-            stems,
-            aux_buffers,
-            bus_workers,
-            block_workers.map(BusWorkers::Reusable),
+            PreparedMixOptions {
+                transport,
+                stems,
+                aux_buffers,
+                bus_workers: 1,
+                block_workers: pool.map(BusWorkers::Reusable),
+                samples,
+            },
         ) else {
             return &[];
         };
@@ -3088,13 +3098,17 @@ impl AudioGraph {
         bus_workers: usize,
         sparse_workers: Option<&mut crate::block_workers::BlockWorkers>,
     ) -> Vec<f32> {
+        let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
         self.mix_to_scratch(
             track_buffers,
-            transport,
-            stems,
-            aux_buffers,
-            bus_workers,
-            sparse_workers.map(BusWorkers::SparsePrefix),
+            PreparedMixOptions {
+                transport: transport.as_ref(),
+                stems,
+                aux_buffers,
+                bus_workers,
+                block_workers: sparse_workers.map(BusWorkers::SparsePrefix),
+                samples,
+            },
         )
         .map(|prepared| prepared.master)
         .unwrap_or_default()
@@ -3103,30 +3117,15 @@ impl AudioGraph {
     fn mix_to_scratch(
         &mut self,
         track_buffers: &mut [Vec<f32>],
-        transport: Option<PluginTransport>,
-        stems: Option<&mut StemCapture>,
-        aux_buffers: &HashMap<(usize, usize), Vec<f32>>,
-        bus_workers: usize,
-        block_workers: Option<BusWorkers<'_>>,
+        options: PreparedMixOptions<'_>,
     ) -> Option<PreparedGraph> {
-        let samples = track_buffers.iter().map(Vec::len).max().unwrap_or(0);
-        if samples == 0 {
+        if options.samples == 0 {
             return None;
         }
-        self.ensure_prepared(track_buffers, aux_buffers, samples);
+        self.prepare_if_needed(track_buffers, options.aux_buffers, options.samples)
+            .expect("representable graph block capacity");
         let mut prepared = self.prepared.take().unwrap();
-        self.mix_prepared(
-            track_buffers,
-            PreparedMixOptions {
-                transport: transport.as_ref(),
-                stems,
-                aux_buffers,
-                bus_workers,
-                block_workers,
-                samples,
-            },
-            &mut prepared,
-        );
+        self.mix_prepared(track_buffers, options, &mut prepared);
         Some(prepared)
     }
 
