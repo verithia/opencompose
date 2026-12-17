@@ -26,6 +26,7 @@ import {
 import { devicesCatalog, findDevice, findParam } from "../devices/catalog";
 import { effectDeviceId, effectLaneName } from "../devices/effectIds";
 import { i18n } from "../stores/i18n";
+import { bezierProgress } from "./bezier";
 
 /** Height one lane row occupies under its track lane, in px. */
 export const AUTOMATION_ROW_HEIGHT = 38;
@@ -222,7 +223,8 @@ export function unmappedAutomationValue(value: number, mapping?: AutomationValue
  * segment holds its value, a half sine is a half-sine ease, and a smooth
  * segment blends towards a smoothstep by `tension` (1 by default).
  */
-function segmentShape(curve: AutomationCurve, tension: number, position: number, curvature: number): number {
+function segmentShape({ curve, tension, curvature, bezier }: LaneVertex, position: number): number {
+  if (bezier) return bezierProgress(position, bezier);
   switch (curve) {
     case "exponential":
       return exponentialShape(position, curvature);
@@ -248,6 +250,7 @@ interface LaneVertex {
   curve: AutomationCurve;
   tension: number;
   curvature: number;
+  bezier?: AutomationPoint["bezier"];
 }
 
 /** The lane's points as drawn vertices, ordered by x. */
@@ -268,6 +271,7 @@ function laneVertices(
         curve: point.curve ?? "linear",
         tension: point.tension ?? 1,
         curvature: point.curvature ?? 0,
+        bezier: point.bezier,
       };
     })
     .sort((a, b) => a.x - b.x);
@@ -285,18 +289,39 @@ export function lanePolyline(
   pxPerBeat: number,
   domain: LaneDomain,
   height: number,
+  compressPixels = false,
 ): string {
   const vertices = laneVertices(lane, quarterAt, pxPerBeat, domain, height);
   const drawn: string[] = [];
-  const push = (x: number, y: number) => drawn.push(`${x.toFixed(2)},${y.toFixed(2)}`);
+  const write = (x: number, y: number) => drawn.push(`${x.toFixed(2)},${y.toFixed(2)}`);
+  type Sample = { x: number; y: number; index: number };
+  let bucket: { column: number; first: Sample; last: Sample; low: Sample; high: Sample } | undefined;
+  let count = 0;
+  const flush = () => {
+    if (!bucket) return;
+    const { first, last, low, high } = bucket;
+    // Retain spikes and vertical jumps in each column in their source order.
+    for (const { x, y } of [...new Set([first, low, high, last])].sort((a, b) => a.index - b.index)) write(x, y);
+  };
+  const push = compressPixels ? (x: number, y: number) => {
+    const sample = { x, y, index: count++ }, column = Math.floor(x);
+    if (!bucket || bucket.column !== column) {
+      flush();
+      bucket = { column, first: sample, last: sample, low: sample, high: sample };
+    } else {
+      bucket.last = sample;
+      if (y < bucket.low.y) bucket.low = sample;
+      if (y > bucket.high.y) bucket.high = sample;
+    }
+  } : write;
   for (const [index, point] of vertices.entries()) {
     push(point.x, point.y);
     const next = vertices[index + 1];
     // A missing neighbour or a non-numeric height leaves a straight segment.
     if (!next || point.value === null || next.value === null) continue;
     if (next.x <= point.x) continue;
-    if (point.curve === "linear" && lane.value_mapping?.curve !== "exponential" && lane.value_mapping?.input_quantization_steps === undefined) continue;
-    if (point.curve === "stairs") {
+    if (!point.bezier && point.curve === "linear" && lane.value_mapping?.curve !== "exponential" && lane.value_mapping?.input_quantization_steps === undefined) continue;
+    if (!point.bezier && point.curve === "stairs") {
       // Hold the value across the segment, then jump at its end.
       push(next.x, point.y);
       continue;
@@ -320,7 +345,7 @@ export function lanePolyline(
           let lo = 0, hi = 1;
           for (let iteration = 0; iteration < 40; iteration++) {
             const middle = (lo + hi) * .5;
-            if (segmentShape(point.curve, point.tension, middle, point.curvature) < ratio) lo = middle;
+            if (segmentShape(point, middle) < ratio) lo = middle;
             else hi = middle;
           }
           const x = point.x + (next.x - point.x) * (lo + hi) * .5;
@@ -338,10 +363,11 @@ export function lanePolyline(
       const progress = sample / CURVE_SEGMENT_SAMPLES;
       const value =
         point.value +
-        (next.value - point.value) * segmentShape(point.curve, point.tension, progress, point.curvature);
+        (next.value - point.value) * segmentShape(point, progress);
       push(point.x + (next.x - point.x) * progress, valueToY(mappedAutomationValue(value, lane.value_mapping), domain, height));
     }
   }
+  flush();
   return drawn.join(" ");
 }
 

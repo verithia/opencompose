@@ -188,30 +188,44 @@ fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
         "    @1q 0.4 // Keep.\r\n    @3q 0.8 // Tail."
     );
     let (_dir, state) = opened(source);
-    let insert = |position, value| {
+    let insert = |position, value, shape: serde_json::Value| {
         request(
             &state,
             0,
             "linked",
             json!({
-                "action":"insert", "position":position, "value":{"Number":value}
+                "action":"insert", "position":position, "value":{"Number":value}, "shape":shape
             }),
         )
     };
-    let project = submit(&state, insert("0q", 0.2))
-        .unwrap()
-        .authored
-        .unwrap()
-        .project;
+    let project = submit(
+        &state,
+        insert("0q", 0.2, json!({"curve":"smooth", "tension":0.25})),
+    )
+    .unwrap()
+    .authored
+    .unwrap()
+    .project;
     let added = points(&project, 0)[0].id;
     assert_eq!(points(&project, 0).len(), 3);
-    assert!(submit(&state, insert("1q", 0.9)).is_err());
-    let project = submit(&state, insert("7/2q", 0.9))
-        .unwrap()
-        .authored
-        .unwrap()
-        .project;
+    assert_eq!(points(&project, 0)[0].curve, Some(Curve::Smooth));
+    assert_eq!(points(&project, 0)[0].tension, Some(0.25));
+    assert!(submit(&state, insert("1q", 0.9, json!(null))).is_err());
+    let project = submit(
+        &state,
+        insert(
+            "7/2q",
+            0.9,
+            json!({"curve":"exponential", "curvature":-3.0}),
+        ),
+    )
+    .unwrap()
+    .authored
+    .unwrap()
+    .project;
     assert_eq!(points(&project, 0)[3].value, Value::Number(0.9));
+    assert_eq!(points(&project, 0)[3].curve, Some(Curve::Exponential));
+    assert_eq!(points(&project, 0)[3].curvature, Some(-3.0));
     let remove = request(
         &state,
         0,
@@ -224,11 +238,10 @@ fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
     assert!(source.contains("@1q 0.4 // Keep.\r\n"));
     assert!(source.contains("@3q 0.8 // Tail.\r\n"));
     assert!(!source.replace("\r\n", "").contains('\n'));
-    assert!(
-        Candidate::parse(source.clone())
-            .unwrap()
-            .document
-            .playback_gap
-            .is_none()
+    let reopened = Candidate::parse(source.clone()).unwrap();
+    assert!(reopened.document.playback_gap.is_none());
+    assert_eq!(
+        points(&reopened.document.project, 0)[2].curvature,
+        Some(-3.0)
     );
 }

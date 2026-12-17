@@ -756,6 +756,8 @@ export interface AutomationPoint {
   tension?: number | null;
   /** Signed exponential coefficient; absent means a straight segment. */
   curvature?: number | null;
+  /** Authored cubic controls from this point to the next. */
+  bezier?: readonly [number, number, number, number] | null;
 }
 
 export interface Bus {

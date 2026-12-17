@@ -204,7 +204,7 @@ export type ClipAutomationShape = {
   bezier?: [number, number, number, number] | null;
 };
 export type ClipAutomationChange =
-  | { action: "insert"; position: string; value: AuthoredAutomationValue; curve?: AutomationCurve | null }
+  | { action: "insert"; position: string; value: AuthoredAutomationValue; shape?: ClipAutomationShape }
   | { action: "update"; point_id: number; position?: string; value?: AuthoredAutomationValue; shape?: ClipAutomationShape }
   | { action: "delete"; point_id: number };
 export type ClipAutomationEdit = {

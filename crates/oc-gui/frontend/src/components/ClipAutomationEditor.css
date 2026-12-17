@@ -124,3 +124,11 @@
   width: 100%;
   box-sizing: border-box;
 }
+
+.ce-envelope-inspector .ce-envelope-silence {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ce-envelope-silence input { width: auto; }

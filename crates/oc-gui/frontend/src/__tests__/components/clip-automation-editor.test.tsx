@@ -28,7 +28,7 @@ const arrangement = (revision = 1, documentStart = 8) => ({
   ...makeSnapshot(),
   document_start: documentStart, content_epoch: revision, revision, save_epoch: 1,
   authored: { playback_gap: null, project: {
-    clips: [clip], tracks: [{ id: 1, name: "Fader", placements: [1, 2].map(bar => ({
+    clips: [clip], buses: [], tracks: [{ id: 1, name: "Fader", placements: [1, 2].map(bar => ({
       id: bar + 4, pass: { start: at(bar), end: at(bar + 1) }, content: { Shared: { id: 3, name: clip.name } },
     })) }],
   } },
@@ -95,13 +95,79 @@ it("supports keyboard-friendly insertion and deletion in one occurrence", async 
   update("Anchor value (dB)", "-8");
   fireEvent.click(button("Apply"));
   await waitFor(() => expect(requests()[0]?.change).toEqual({
-    action: "insert", position: "1/2q", value: { Level: { Db: -8 } }, curve: "linear",
+    action: "insert", position: "1/2q", value: { Level: { Db: -8 } }, shape: { curve: "linear" },
   }));
   await waitFor(() => expect(button("Delete anchor")).toBeEnabled());
   fireEvent.click(button("Anchor at 2q"));
   fireEvent.click(button("Delete anchor"));
   await waitFor(() => expect(requests()[1]?.change).toEqual({ action: "delete", point_id: 11 }));
   expect(requests().map(request => request.scope)).toEqual(["occurrence", "occurrence"]);
+});
+
+it.each([
+  { curve: "smooth", field: "Tension", value: "0.25", shape: { curve: "smooth", tension: .25 } },
+  { curve: "exponential", field: "Curvature", value: "-3", shape: { curve: "exponential", curvature: -3 } },
+])("submits the $field shape of a new anchor", async ({ curve, field, value, shape }) => {
+  fireEvent.click(button(/Add anchor/));
+  fireEvent.change(input("Curve"), { target: { value: curve } });
+  update(field, value);
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "insert", position: "9/4q", value: { Level: { Db: -12 } }, shape,
+  }));
+});
+
+it("draws a dense envelope's off-stride spike without mounting every anchor", () => {
+  const snapshot = structuredClone(arrangement(2));
+  const points = snapshot.authored.project.clips[0].content.Automation.points;
+  points.splice(0, points.length, ...Array.from({ length: 361 }, (_, id) => {
+    const position = anchorPosition(id / 90);
+    position.exact.musical = { num: id, den: 90 };
+    return { id: id + 1000, position, curve: "linear", value: { Level: { Db: id === 1 ? 12 : -12 } } };
+  }));
+  store.applyPreviewSnapshot(snapshot);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  expect(graph.querySelectorAll("button").length).toBeLessThan(181);
+  const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d")!;
+  expect(path).toMatch(/L2\.22,13\.79/);
+});
+
+it("uses the authored Bézier easing rather than a straight line between its endpoints", () => {
+  const snapshot = structuredClone(arrangement(2));
+  const [left, right] = snapshot.authored.project.clips[0].content.Automation.points;
+  Object.assign(left, { value: { Number: 0 }, curve: null, bezier: [.25, 0, .75, 0] });
+  Object.assign(right, { value: { Number: 1 }, position: anchorPosition(4) });
+  store.applyPreviewSnapshot(snapshot);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d")!;
+  expect(path).toContain("L400.00,175.00");
+});
+
+it("edits frequency and silent gain while retaining the typed band value", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  const [first] = snapshot.authored.project.clips[0].content.Automation.points;
+  Object.assign(first, { value: { Band: { gain: "Silence", frequency: { Kilohertz: 2 } } } });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => arrangement(3);
+  expect(input("Silence")).toBeChecked();
+  expect(input("Anchor value (dB)")).toBeDisabled();
+  expect(input("Frequency (kHz)")).toHaveValue(2);
+  update("Frequency (kHz)", "2.5");
+  fireEvent.click(input("Silence"));
+  update("Anchor value (dB)", "-5.5");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, value: { Band: { gain: { Db: -5.5 }, frequency: { Kilohertz: 2.5 } } },
+  }));
+});
+
+it("writes the authored silence level instead of a finite dB floor", async () => {
+  fireEvent.click(input("Silence"));
+  expect(input("Anchor value (dB)")).toBeDisabled();
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, value: { Level: "Silence" },
+  }));
 });
 
 it("cancels a drag on Escape and commits a single edit on pointer release outside the graph", async () => {
@@ -122,6 +188,25 @@ it("cancels a drag on Escape and commits a single edit on pointer release outsid
   expect(requests()[0].change).toMatchObject({ action: "update", point_id: 11, position: "10/4q" });
   expect((requests()[0].change as { value: { Level: { Db: number } } }).value.Level.Db).toBeLessThan(-3);
 });
+
+it.each([true, false])("leaves the anchor and history unchanged after returning to the press point (move event=%s)",
+  (returnMove) => {
+    const graph = screen.getByRole("group", { name: "Automation curve" });
+    vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+    const anchor = button("Anchor at 2q");
+    const left = anchor.style.left;
+    synthPointer(anchor, "pointerdown", 3, 6, { clientX: 200 });
+    synthPointer(window, "pointermove", 3, 24, { clientX: 250 });
+    expect(anchor.style.left).not.toBe(left);
+    if (returnMove) {
+      synthPointer(window, "pointermove", 3, 6, { clientX: 200 });
+      expect(anchor.style.left).toBe(left);
+    }
+    synthPointer(window, "pointerup", 3, 6, { clientX: 200 });
+    expect(anchor.style.left).toBe(left);
+    expect(requests()).toEqual([]);
+    expect(store.documentRevision()).toBe(1);
+  });
 
 it("drops a source draft when a different document publishes with the same placement numbers", async () => {
   update("Anchor value (dB)", "-2");

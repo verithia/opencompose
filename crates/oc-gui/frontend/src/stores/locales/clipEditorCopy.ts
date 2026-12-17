@@ -153,6 +153,8 @@ const rows = {
   "clipEditor.automationInsert": ["Add anchor", "添加锚点", "新增錨點", "アンカーを追加", "Añadir punto"],
   "clipEditor.automationDelete": ["Delete anchor", "删除锚点", "刪除錨點", "アンカーを削除", "Eliminar punto"],
   "clipEditor.automationValue": ["Anchor value", "锚点值", "錨點值", "アンカーの値", "Valor del punto"],
+  "clipEditor.automationFrequency": ["Frequency", "频率", "頻率", "周波数", "Frecuencia"],
+  "clipEditor.automationSilence": ["Silence", "静音", "靜音", "無音", "Silencio"],
   "clipEditor.automationPrevious": ["Previous anchor", "上一个锚点", "上一個錨點", "前のアンカー", "Punto anterior"],
   "clipEditor.automationNext": ["Next anchor", "下一个锚点", "下一個錨點", "次のアンカー", "Punto siguiente"],
   "clipEditor.automationBezier": ["Bézier", "贝塞尔", "貝茲", "ベジェ", "Bézier"],

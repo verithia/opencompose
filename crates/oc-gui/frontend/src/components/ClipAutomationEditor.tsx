@@ -10,7 +10,7 @@ import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationCh
   type ClipScope } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
 import { lanePolyline, valueToY, yToValue } from "../utils/automationRow";
-import { fixedStep, type Step } from "../utils/clipMusic";
+import { fixedStep, type Level, type Step } from "../utils/clipMusic";
 import { clipPosition, type ClipRowPlacement } from "../utils/clipRows";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import type { ProjectClock } from "../utils/projectClock";
@@ -25,7 +25,7 @@ type Anchor = ClipAutomationShape & {
 };
 type Lane = { points?: Anchor[]; step?: Step };
 type TimedAnchor = Anchor & { quarter: number; time: string };
-type Fields = { position: string; value: string; curve: AutomationCurve | "bezier"; shaping: string };
+type Fields = { position: string; value: string; frequency: string; silent: boolean; curve: AutomationCurve | "bezier"; shaping: string };
 type Draft = { point?: TimedAnchor; source: AuthoredAutomationValue; initial: Fields; fields: Fields };
 type Scalar = { value: number; unit: string; encode: (value: number) => AuthoredAutomationValue };
 const t = i18n.t;
@@ -36,12 +36,19 @@ const clamp = (n: number, low: number, high: number) => Math.min(high, Math.max(
 const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
 const compact = (n: number) => String(Number(n.toPrecision(6)));
 
+const gainOf = (value: AuthoredAutomationValue) => "Level" in value ? value.Level : "Band" in value ? value.Band.gain : undefined;
+const withGain = (value: AuthoredAutomationValue, gain: Level): AuthoredAutomationValue =>
+  "Band" in value ? { Band: { ...value.Band, gain } } : { Level: gain };
+const frequencyOf = (value: AuthoredAutomationValue) => "Band" in value ? value.Band.frequency : undefined;
+
 function scalar(value: AuthoredAutomationValue): Scalar | undefined {
-  if ("Level" in value) {
-    const level = value.Level;
-    if (level === "Silence") return;
-    if ("Db" in level) return { value: level.Db, unit: "dB", encode: n => ({ Level: { Db: n } }) };
-    return { value: level.Percent, unit: "%", encode: n => ({ Level: { Percent: n } }) };
+  const level = gainOf(value);
+  if (level !== undefined) {
+    if (level === "Silence" || "Db" in level) return {
+      value: level === "Silence" ? -Infinity : level.Db,
+      unit: "dB", encode: n => withGain(value, { Db: n }),
+    };
+    return { value: level.Percent, unit: "%", encode: n => withGain(value, { Percent: n }) };
   }
   if ("Seconds" in value) return {
     value: value.Seconds.mantissa / 10 ** value.Seconds.scale, unit: "s",
@@ -61,11 +68,11 @@ function scalar(value: AuthoredAutomationValue): Scalar | undefined {
 
 function sourceText(value: AuthoredAutomationValue): string {
   const numeric = scalar(value);
-  if (numeric) return String(numeric.value);
+  if (numeric) return Number.isFinite(numeric.value) ? String(numeric.value) : "0";
   if ("Symbol" in value) return value.Symbol;
   if ("Text" in value) return value.Text;
   if ("Ratio" in value) return value.Ratio.join(":");
-  return "Level" in value ? "−∞" : "";
+  return "";
 }
 
 function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomationValue | undefined {
@@ -84,7 +91,9 @@ function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomatio
 
 function fieldsFor(point: TimedAnchor | undefined, source: AuthoredAutomationValue, position: string): Fields {
   const curve = point?.bezier ? "bezier" : point?.curve ?? "linear";
-  return { position, value: sourceText(source), curve,
+  const frequency = frequencyOf(source);
+  return { position, value: sourceText(source), curve, silent: gainOf(source) === "Silence",
+    frequency: frequency ? String("Hertz" in frequency ? frequency.Hertz : frequency.Kilohertz) : "",
     shaping: curve === "smooth" ? String(point?.tension ?? 1)
       : curve === "exponential" ? String(point?.curvature ?? AUTOMATION_CURVES.curvature.default) : "" };
 }
@@ -98,15 +107,34 @@ function shapeFor(fields: Fields): ClipAutomationShape | undefined {
   return n >= min && n <= max ? { curve: fields.curve, curvature: n } : undefined;
 }
 
+function editedValue({ fields, initial, source }: Draft): AuthoredAutomationValue | undefined {
+  let value = source;
+  if (fields.value !== initial.value || fields.silent !== initial.silent) {
+    const updated = fields.silent ? withGain(source, "Silence") : encode(source, fields.value);
+    if (!updated) return;
+    value = updated;
+  }
+  if ("Band" in value && fields.frequency !== initial.frequency) {
+    const frequency = fields.frequency.trim() ? Number(fields.frequency) : NaN;
+    if (!Number.isFinite(frequency) || frequency <= 0) return;
+    return { Band: { ...value.Band, frequency: "Hertz" in value.Band.frequency
+      ? { Hertz: frequency } : { Kilohertz: frequency } } };
+  }
+  return value;
+}
+
 function changeFor(draft: Draft): ClipAutomationChange | undefined {
   const { fields, initial, point, source } = draft;
   const position = fields.position.trim();
-  const value = fields.value === initial.value ? source : encode(source, fields.value);
+  const value = editedValue(draft);
   if (!position || value === undefined) return;
-  if (!point) return { action: "insert", position, value, curve: fields.curve === "bezier" ? null : fields.curve };
+  if (!point) {
+    const shape = shapeFor(fields);
+    return shape && { action: "insert", position, value, shape };
+  }
   const change: Extract<ClipAutomationChange, { action: "update" }> = { action: "update", point_id: point.id };
   if (fields.position !== initial.position) change.position = position;
-  if (fields.value !== initial.value) change.value = value;
+  if (value !== source) change.value = value;
   if (fields.curve !== initial.curve || fields.shaping !== initial.shaping) {
     const shape = shapeFor(fields);
     if (!shape) return;
@@ -172,11 +200,15 @@ export function ClipAutomationEditor(props: Props) {
     let min = Infinity, max = -Infinity;
     for (const point of anchors()) {
       const n = scalar(point.value)?.value;
+      if (n === -Infinity) {
+        min = Math.min(min, -60);
+        max = Math.max(max, 0);
+      }
       if (n === undefined || !Number.isFinite(n)) continue;
       min = Math.min(min, n);
       max = Math.max(max, n);
     }
-    if (min >= 0 && max <= 1) return { min: 0, max: 1 };
+    if (!Number.isFinite(min) || (min >= 0 && max <= 1)) return { min: 0, max: 1 };
     const pad = Math.max((max - min) * .08, Math.abs(max) * .025, .001);
     return { min: min - pad, max: max + pad };
   });
@@ -196,19 +228,21 @@ export function ClipAutomationEditor(props: Props) {
   const path = createMemo(() => {
     const quarters = new Map<BarBeat, number>();
     const points: AutomationPoint[] = [];
+    const range = domain();
     let first: number | undefined;
-    for (const source of sampled()) {
+    for (const source of anchors()) {
       const current = plotted(source);
-      const value = scalar(current.value)?.value;
-      if (value === undefined) continue;
+      const numeric = scalar(current.value)?.value;
+      if (numeric === undefined) continue;
+      const value = numeric === -Infinity ? range.min : numeric;
       first ??= value;
       const position = { bar: 1, beat: 1, subdivision: 0 };
       quarters.set(position, current.quarter);
       points.push({ position, value: { Number: value }, curve: current.curve ?? "linear",
-        tension: current.tension ?? undefined, curvature: current.curvature ?? undefined });
+        tension: current.tension ?? undefined, curvature: current.curvature ?? undefined, bezier: current.bezier });
     }
     if (first === undefined) return "";
-    return `M0,${valueToY(first, domain(), height)}L${lanePolyline({ points }, p => quarters.get(p) ?? 0, width / end(), domain(), height).replaceAll(" ", "L")}H${width}`;
+    return `M0,${valueToY(first, range, height)}L${lanePolyline({ points }, p => quarters.get(p) ?? 0, width / end(), range, height, true).replaceAll(" ", "L")}H${width}`;
   });
 
   function select(point: TimedAnchor) {
@@ -217,7 +251,7 @@ export function ClipAutomationEditor(props: Props) {
     setError(undefined);
   }
 
-  function update(field: keyof Fields, value: string) {
+  function update<Key extends keyof Fields>(field: Key, value: Fields[Key]) {
     const previous = draft();
     if (!previous) return;
     const fields: Fields = { ...previous.fields, [field]: value };
@@ -321,24 +355,32 @@ export function ClipAutomationEditor(props: Props) {
     const y = codec ? valueToY(codec.value, scale, box.height) : 0;
     const target = event.currentTarget;
     target.focus({ preventScroll: true });
-    let patch: ClipAutomationChange | undefined;
+    let patch: Extract<ClipAutomationChange, { action: "update" }> | undefined;
+    const updateDrag = (x: number, nextY: number) => {
+      if (context() !== before || Math.hypot(x - startX, nextY - startY) < 3) {
+        patch = undefined;
+        setGhost(undefined);
+        return;
+      }
+      const snapped = Math.round((point.quarter + (x - startX) * span / box.width) * d);
+      const quarter = low <= high && Math.abs(x - startX) >= 3 ? clamp(snapped, low, high) / d : point.quarter;
+      const amount = yToValue(y + nextY - startY, scale, box.height);
+      const value = codec && Math.abs(nextY - startY) >= 3 ? codec.encode(Number(compact(amount))) : point.value;
+      const position = quarter === point.quarter ? undefined : exactPosition(quarter, d);
+      const adjustedValue = value !== point.value ? value : undefined;
+      patch = position !== undefined || adjustedValue !== undefined
+        ? { action: "update", point_id: point.id, position, value: adjustedValue } : undefined;
+      setGhost(patch && { id: point.id, quarter, value });
+    };
     stopDrag = beginPointerDrag({ element: target, pointerId: event.pointerId, cursor: "grabbing",
-      onMove(x, nextY) {
-        if (Math.hypot(x - startX, nextY - startY) < 3 || context() !== before) return;
-        const snapped = Math.round((point.quarter + (x - startX) * span / box.width) * d);
-        const quarter = low <= high && Math.abs(x - startX) >= 3 ? clamp(snapped, low, high) / d : point.quarter;
-        const amount = yToValue(y + nextY - startY, scale, box.height);
-        const value = codec && Math.abs(nextY - startY) >= 3 ? codec.encode(Number(compact(amount))) : point.value;
-        setGhost({ id: point.id, quarter, value });
-        patch = { action: "update", point_id: point.id,
-          ...(quarter !== point.quarter && { position: exactPosition(quarter, d) }),
-          ...(value !== point.value && { value }),
-        };
-      },
-      onEnd(committed) {
+      onMove: updateDrag,
+      onEnd(committed, release) {
         stopDrag = undefined;
-        if (committed && patch?.action === "update" && (patch.position !== undefined || patch.value !== undefined))
-          void commit(patch, before);
+        // An in-graph release may arrive without a last pointer move. Outside
+        // the graph, keep the last preview that was delivered during the drag.
+        if (committed && release && release.clientX >= box.left && release.clientX <= box.right &&
+            release.clientY >= box.top && release.clientY <= box.bottom) updateDrag(release.clientX, release.clientY);
+        if (committed && patch) void commit(patch, before);
         setGhost(undefined);
       },
     });
@@ -397,7 +439,8 @@ export function ClipAutomationEditor(props: Props) {
         </label>
         <Show when={scalar(current().source) || "Symbol" in current().source || "Text" in current().source || "Ratio" in current().source}>
           <label>{t("clipEditor.automationValue")}{scalar(current().source)?.unit ? ` (${scalar(current().source)?.unit})` : ""}
-            <Show when={"Bool" in current().source} fallback={<input value={current().fields.value}
+            <Show when={"Bool" in current().source} fallback={<input value={current().fields.silent ? "" : current().fields.value}
+              disabled={current().fields.silent}
               type={scalar(current().source) ? "number" : "text"} step="any" onInput={e => update("value", e.currentTarget.value)} />}>
               <select value={current().fields.value} onChange={e => update("value", e.currentTarget.value)}>
                 <option value="0">0</option><option value="1">1</option>
@@ -405,13 +448,23 @@ export function ClipAutomationEditor(props: Props) {
             </Show>
           </label>
         </Show>
+        <Show when={gainOf(current().source) !== undefined}>
+          <label class="ce-envelope-silence"><input type="checkbox" checked={current().fields.silent}
+            onChange={e => update("silent", e.currentTarget.checked)} />{t("clipEditor.automationSilence")}</label>
+        </Show>
+        <Show when={frequencyOf(current().source)}>{frequency =>
+          <label>{t("clipEditor.automationFrequency")} ({"Hertz" in frequency() ? "Hz" : "kHz"})
+            <input type="number" min={0} step="any" value={current().fields.frequency}
+              onInput={e => update("frequency", e.currentTarget.value)} />
+          </label>
+        }</Show>
         <label>{t("device.automation.curve")}
-          <select value={current().fields.curve} onChange={e => update("curve", e.currentTarget.value)}>
+          <select value={current().fields.curve} onChange={e => update("curve", e.currentTarget.value as Fields["curve"])}>
             <Show when={current().initial.curve === "bezier"}><option value="bezier" disabled>{t("clipEditor.automationBezier")}</option></Show>
             <For each={curves}>{curve => <option value={curve}>{t(`device.automation.curve.${curve}`)}</option>}</For>
           </select>
         </label>
-        <Show when={current().point && (current().fields.curve === "smooth" || current().fields.curve === "exponential")}>
+        <Show when={current().fields.curve === "smooth" || current().fields.curve === "exponential"}>
           <label>{t(current().fields.curve === "smooth" ? "device.automation.tension" : "device.automation.curvature")}
             <input type="number" step="any" value={current().fields.shaping}
               min={current().fields.curve === "smooth" ? 0 : AUTOMATION_CURVES.curvature.min}

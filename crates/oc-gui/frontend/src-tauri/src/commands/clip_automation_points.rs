@@ -30,7 +30,7 @@ enum Change {
     Insert {
         position: String,
         value: Value,
-        curve: Option<Curve>,
+        shape: Option<Shape>,
     },
     Update {
         point_id: PointId,
@@ -43,7 +43,7 @@ enum Change {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Shape {
     #[serde(deserialize_with = "Deserialize::deserialize")]
@@ -51,6 +51,15 @@ struct Shape {
     curvature: Option<f64>,
     tension: Option<f64>,
     bezier: Option<Bezier>,
+}
+
+impl Shape {
+    fn apply(self, anchor: &mut AutomationPoint) {
+        anchor.curve = self.curve;
+        anchor.curvature = self.curvature;
+        anchor.tension = self.tension;
+        anchor.bezier = self.bezier;
+    }
 }
 
 fn automation(content: &ClipContent) -> Result<&AutomationClip, Issue> {
@@ -120,20 +129,19 @@ impl AutomationPointsRequest {
             return Err(target());
         };
         match self.change {
-            Change::Insert { value, curve, .. } => {
+            Change::Insert { value, shape, .. } => {
                 pin_successor(lane, at)?;
-                lane.points.insert(
-                    at,
-                    AutomationPoint {
-                        id: PointId(ids.next()?),
-                        position: inserted,
-                        value,
-                        curve,
-                        curvature: None,
-                        tension: None,
-                        bezier: None,
-                    },
-                );
+                let mut point = AutomationPoint {
+                    id: PointId(ids.next()?),
+                    position: inserted,
+                    value,
+                    curve: None,
+                    curvature: None,
+                    tension: None,
+                    bezier: None,
+                };
+                shape.unwrap_or_default().apply(&mut point);
+                lane.points.insert(at, point);
             }
             Change::Update {
                 position: text,
@@ -153,10 +161,7 @@ impl AutomationPointsRequest {
                     point.value = value;
                 }
                 if let Some(shape) = shape {
-                    point.curve = shape.curve;
-                    point.curvature = shape.curvature;
-                    point.tension = shape.tension;
-                    point.bezier = shape.bezier;
+                    shape.apply(point);
                 }
             }
             Change::Delete { .. } => {
