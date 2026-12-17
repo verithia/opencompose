@@ -58,11 +58,13 @@ function ResourceRow(props: { item: ClipResource; detail: string }) {
 }
 
 function ClipResources(props: { query: string }) {
-  const clips = createMemo(() => {
+  const entries = createMemo(() => {
     const document = store.authored();
-    if (!document) return [];
+    return document ? reusableClips(document.project) : [];
+  });
+  const clips = createMemo(() => {
     const rank = new Map(store.recentClipUses().map((use, i) => [use.clipId, i]));
-    return reusableClips(document.project).filter(clip => matches(props.query, clip.name, t(kindKey[clip.kind])))
+    return entries().filter(clip => matches(props.query, clip.name, t(kindKey[clip.kind])))
       .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || a.name.localeCompare(b.name));
   });
   return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
@@ -122,9 +124,6 @@ function ResourcesPanel() {
   const [query, setQuery] = createSignal("");
   onCleanup(endResourceDrag);
   return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
-    <button type="button" class="toolbar-btn text-btn resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
-      {t("resources.newClip")}
-    </button>
     <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
       onInput={event => setQuery(event.currentTarget.value)} />
     <div class="resources-categories" role="group" aria-label={t("resources.title")}>
@@ -138,6 +137,11 @@ function ResourcesPanel() {
         <Match when={category() === "providers"}><ProviderResources query={query()} /></Match>
       </Switch>
     </div>
+    <footer>
+      <button type="button" class="resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
+        {t("resources.newClip")}
+      </button>
+    </footer>
   </aside>;
 }
 

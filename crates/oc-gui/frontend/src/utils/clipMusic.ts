@@ -81,6 +81,21 @@ export function combineQuarters(left: QuarterFraction, right: QuarterFraction, d
     ? quarterFraction(Number(reduced.num) / Number(reduced.den)) : reduced;
 }
 
+/** A decimal spelling for derived fractions that exceed the authored parser's
+ * numerator or denominator bound. Exact fractions within the bound stay intact.
+ */
+export function boundedQuarterText(time: QuarterFraction): string | undefined {
+  // Match the two 1,000,000 limits in oc_dsl::units. The plain decimal
+  // keeps the denominator within that bound and applies it to the integer part.
+  const limit = 1_000_000n;
+  const magnitude = time.num < 0n ? -time.num : time.num;
+  if (time.den <= limit && magnitude <= limit) return;
+  const rounded = (magnitude * limit * 2n + time.den) / (2n * time.den);
+  const sign = time.num < 0n && rounded !== 0n ? "-" : "";
+  const fraction = String(rounded % limit).padStart(6, "0").replace(/0+$/, "");
+  return `${sign}${rounded / limit}${fraction ? "." + fraction : ""}q`;
+}
+
 // Follow the authored cursor, including rests and instantaneous controllers.
 // The roll shows the whole definition. Only thumbnails crop to a placement.
 export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {

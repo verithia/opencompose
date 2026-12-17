@@ -13,7 +13,22 @@
   background: var(--panel-bg);
 }
 
-.resources-new { align-self: start; margin: 10px; }
+.clip-resources footer {
+  padding: 6px 8px;
+  border-top: 1px solid var(--border);
+}
+.resources-new {
+  width: 100%;
+  min-height: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+.resources-new:enabled:hover { border-color: var(--accent); }
+.resources-new:disabled { opacity: .55; cursor: default; }
 
 .clip-resources input,
 .new-clip-dialog input,
@@ -30,7 +45,7 @@
   font: inherit;
 }
 
-.clip-resources input { width: calc(100% - 20px); margin: 0 10px 8px; }
+.clip-resources input { width: calc(100% - 20px); margin: 10px 10px 4px; }
 
 .resources-categories {
   display: flex;
@@ -55,7 +70,7 @@
   color: var(--text-primary);
 }
 
-.resources-results { overflow: auto; }
+.resources-results { flex: 1; min-height: 0; overflow: auto; }
 
 .resources-results p,
 .new-clip-dialog p {

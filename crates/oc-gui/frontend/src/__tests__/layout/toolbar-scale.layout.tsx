@@ -393,6 +393,9 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               const head = handle.getBoundingClientRect();
               const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
               const dock = document.querySelector(".clip-resources")?.getBoundingClientRect();
+              const search = document.querySelector(".clip-resources input")?.getBoundingClientRect();
+              const categories = document.querySelector(".clip-resources .resources-categories")?.getBoundingClientRect();
+              const create = document.querySelector(".resources-new")?.getBoundingClientRect();
               const divider = brand.getBoundingClientRect().right + (dock?.width ?? 0);
               const center = head.left + head.width / 2;
               const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
@@ -407,7 +410,9 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                   button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
               };
               return {
-                dockVisible: !!dock && dock.top >= brand.getBoundingClientRect().bottom - .5,
+                dockVisible: !!(dock && search && categories && create) && dock.top >= brand.getBoundingClientRect().bottom - .5 &&
+                  search.top >= dock.top && search.bottom <= categories.top + .5 &&
+                  categories.bottom <= create.top && create.bottom <= dock.bottom + .5,
                 originOffsets: [
                   center, line.left + line.width / 2, beatZero,
                   axis.querySelector(".clip-ticks span")!.getBoundingClientRect().left,

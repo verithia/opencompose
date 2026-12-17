@@ -4,7 +4,7 @@ import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { holdDocumentWrite } from "../stores/documentAdmission";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
-import { combineQuarters, type QuarterFraction } from "../utils/clipMusic";
+import { boundedQuarterText, combineQuarters, type QuarterFraction } from "../utils/clipMusic";
 
 export type Lane = string | number;
 type Key = { event: number; member: number };
@@ -15,6 +15,8 @@ type Move = Block & { patch: ClipNoteUpdate };
 export const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
 
 function quarterText(time: QuarterFraction, division: bigint) {
+  const bounded = boundedQuarterText(time);
+  if (bounded !== undefined) return bounded;
   const ticks = time.num * division;
   if (ticks % time.den) return time.num + "/" + time.den + "q";
   const units = ticks / time.den;

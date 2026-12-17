@@ -2,7 +2,7 @@ import { createSignal } from "solid-js";
 import { clipCreate, localSampleAdd, type ClipCreateOutcome, type ClipCreateSource } from "./api";
 import { dialogOpen } from "./dialog";
 import { terminalEditing } from "./externalProjectChanges";
-import { gridDivision } from "./grid";
+import { gridDivision, snappedQuarterText } from "./grid";
 import { i18n } from "./i18n";
 import { panelStore } from "./panels";
 import { store } from "./project";
@@ -52,8 +52,7 @@ export function dragResource(event: DragEvent, resource: ClipResource) {
 export function defaultResourceTarget(): PlacementTarget {
   const trackId = store.authoredClipUses().byPlacement.get(store.selectedPlacementId() ?? -1)?.row.id
     ?? store.authoredRows()[store.selectedTrackIndex() ?? 0]?.id ?? null;
-  const division = gridDivision();
-  return { trackId, start: `${Math.round(Math.max(0, store.smoothPositionBeats()) * division)}/${division}q` };
+  return { trackId, start: snappedQuarterText(store.smoothPositionBeats(), gridDivision()) };
 }
 
 export function openNewClip(target: Partial<PlacementTarget> = {}) {

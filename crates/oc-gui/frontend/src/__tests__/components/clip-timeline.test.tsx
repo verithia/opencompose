@@ -7,6 +7,7 @@ import { i18n } from "../../stores/i18n";
 import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
 import { parseBinding } from "../../stores/commands";
 import { gridDivision } from "../../stores/grid";
+import { closeNewClip, newClipRequest } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { ClipEditor } from "../../components/ClipEditor";
@@ -53,11 +54,22 @@ beforeEach(async () => {
 
 afterEach(() => {
   closeContextMenu();
+  closeNewClip();
   cleanup();
   panelStore.closeSidebar();
   panelStore.closeBottom();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+it("snaps the track menu's new clip position from a fractional transport cursor", async () => {
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 1.23456789 });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const track = screen.getByRole("button", { name: "01 Opening" });
+  fireEvent.contextMenu(track);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "New clip" }));
+  const division = gridDivision();
+  expect(newClipRequest()?.target).toEqual({ trackId: 5, start: `${Math.round(1.23456789 * division)}/${division}q` });
 });
 
 const edits = () => invokeMock.mock.calls.filter(([cmd]) => cmd === "clip_operation").map(([, args]) => args.request);

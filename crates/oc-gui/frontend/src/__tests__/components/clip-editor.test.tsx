@@ -2114,3 +2114,23 @@ it.each(["start", "duration"] as const)("keeps exact off-grid group %s offsets a
   ] });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
+
+it("moves an elapsed-time note with a musical selection using a parseable quarter position", async () => {
+  const snapshot = fixture(2);
+  const events = snapshot.authored.project.clips[0].content.Instrument.instruments[0].events;
+  Object.assign(events[2], { position: { authored: "1.234s", exact: {
+    anchored: false, musical: { num: 0, den: 1 }, has_time: true, time: { mantissa: 1234, scale: 3 },
+  } } });
+  store.applyPreviewSnapshot(snapshot);
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  fireEvent.pointerDown(button(/^C4 ·/), { button: 0, ...at(.1, 60) });
+  fireEvent.pointerMove(window, at(1.1, 60));
+  fireEvent.pointerUp(window, at(1.1, 60));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, start: "1q" },
+    { action: "update", event_id: 20, member: 1, start: "1q" },
+    { action: "update", event_id: 22, member: 0, start: "3.632533q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+});

@@ -12,7 +12,7 @@ import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } f
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
-import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snapQuarterToGrid } from "../stores/grid";
+import { gridDivision, GRID_OPTIONS, gridOptionLabel, setGridDivision, snappedQuarterText, snapQuarterToGrid } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
@@ -336,8 +336,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   }
   const at = (clientX: number) => Math.max(0, (clientX - ruler.getBoundingClientRect().left) / scale());
   function snappedAt(x: number) {
-    const division = gridDivision();
-    return Math.round(at(x) * division) + "/" + division + "q";
+    return snappedQuarterText(at(x), gridDivision());
   }
   const [drop, setDrop] = createSignal<{ track: number; start: number; duration: number }>();
   createEffect(() => { if (!resourceDrag()) setDrop(undefined); });
@@ -432,13 +431,12 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           if (!end) return;
           if (edge) {
             const q = edge === "start" ? end.start : end.start + end.duration;
-            if (q !== p[edge]) void edit(p.id, () => store.trimPlacement(p.id, edge,
-              Math.round(q * division) + "/" + division + "q", revision));
+            if (q !== p[edge]) void edit(p.id, () => store.trimPlacement(p.id, edge, snappedQuarterText(q, division), revision));
             return;
           }
           if (row?.id === end.row && p.start === end.start) return;
           // Vertical motion must preserve the source expression, including exact time.
-          const text = p.start === end.start ? p.startExpression : Math.round(end.start * division) + "/" + division + "q";
+          const text = p.start === end.start ? p.startExpression : snappedQuarterText(end.start, division);
           if (text) void edit(p.id, () => store.movePlacement(p.id, end.row, text, revision));
         } finally { releaseDrag?.(); }
       },
@@ -478,7 +476,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       openContextMenu({ ...menu, items: [
         { type: "heading", label: row.name }, ...labels, { type: "separator" },
         { label: t("resources.newClip"), disabled: blocked() || !Number.isFinite(cursor()), onSelect: () => {
-          if (current() && !blocked()) openNewClip({ trackId: row.id, start: cursor() + "q" });
+          if (current() && !blocked()) openNewClip({ trackId: row.id, start: snappedQuarterText(cursor(), gridDivision()) });
         } },
         { label: t("arrangement.insertTrackBefore"), disabled: blocked(), onSelect: () => {
           if (current()) void addTrack({ kind: "before", track: row.id }, opener);

@@ -41,6 +41,11 @@ export function snapQuarterToGrid(quarter: number, division: number): number {
   return Math.max(0, Math.round(quarter / step) * step);
 }
 
+/** Format a snapped project position for the authored edit commands. */
+export function snappedQuarterText(quarter: number, division: number): string {
+  return `${Math.round(snapQuarterToGrid(quarter, division) * division)}/${division}q`;
+}
+
 /**
  * Quarter-note step a block position can hold. A clip range is written as
  * `bar:beat:subdivision`, whose subdivision divides a beat into four, so a
