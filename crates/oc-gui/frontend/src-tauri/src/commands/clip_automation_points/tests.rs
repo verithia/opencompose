@@ -1,0 +1,234 @@
+use super::*;
+use crate::{commands, state::clip_document::Candidate};
+use oc_dsl::{authored::PlacedContent, units::Rational};
+use serde_json::json;
+
+const SOURCE: &str = r#"// Arrangement comment.
+@bus aux
+  effects:
+    - amp | gain: factor=1
+@clip fade | automation: bus(aux).fx(amp).factor, step: q, length: 4q, mapping(linear) // Keep the target.
+  @0 0.1 // Opening.
+  0.6 curve=smooth tension=0.5 // Fixed-step anchor.
+  @3q 0.8 // Closing.
+@track controls
+  clip: fade [0q - 4q]
+  clip: fade [4q - 8q]
+"#;
+
+fn opened(source: &str) -> (tempfile::TempDir, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    inner.audio.soundfont_path = None;
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Song.ocp"),
+        Candidate::parse(source.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(inner.authored.as_ref().unwrap().playback_gap.is_none());
+    drop(inner);
+    (dir, state)
+}
+
+fn request(
+    state: &AppState,
+    index: usize,
+    scope: &str,
+    change: serde_json::Value,
+) -> AutomationPointsRequest {
+    let inner = state.lock_inner();
+    let placement = &inner.authored.as_ref().unwrap().project.tracks[0].placements[index];
+    let id = match &placement.content {
+        PlacedContent::Inline(clip) => clip.id,
+        PlacedContent::Shared(clip) => clip.id.unwrap(),
+    };
+    serde_json::from_value(json!({
+        "base": {"document_start": inner.document_start, "revision": inner.revision,
+            "content_epoch": inner.content_epoch, "save_epoch": inner.save_epoch},
+        "placement_id":placement.id, "clip_id":id, "scope":scope, "change":change
+    }))
+    .unwrap()
+}
+
+fn submit(state: &AppState, request: AutomationPointsRequest) -> Result<ProjectSnapshot, Issue> {
+    tauri::async_runtime::block_on(apply(state, request))
+}
+
+fn points(project: &Project, index: usize) -> &[AutomationPoint] {
+    &automation(&project.definitions().nth(index).unwrap().content)
+        .unwrap()
+        .points
+}
+
+#[test]
+fn linked_edits_preserve_identity_comments_and_implicit_onsets_through_reopen_and_undo() {
+    let (_dir, state) = opened(SOURCE);
+    let ids: Vec<_> = points(&state.lock_inner().authored.as_ref().unwrap().project, 0)
+        .iter()
+        .map(|point| point.id)
+        .collect();
+    let update = |position| {
+        request(
+            &state,
+            0,
+            "linked",
+            json!({
+                "action":"update", "point_id":ids[0], "position":position,
+                "value":{"Number":0.25}, "shape":{"curve":"exponential","curvature":2}
+            }),
+        )
+    };
+    let stale = update("1/4q");
+    let project = submit(&state, update("1/2q"))
+        .unwrap()
+        .authored
+        .unwrap()
+        .project;
+    assert_eq!(submit(&state, stale).unwrap_err().code, "clip.stale");
+    assert_eq!(project.clips.len(), 1);
+    let points = points(&project, 0);
+    assert_eq!(points.iter().map(|point| point.id).collect::<Vec<_>>(), ids);
+    assert_eq!(points[0].value, Value::Number(0.25));
+    assert_eq!(points[0].curve, Some(Curve::Exponential));
+    assert_eq!(points[0].curvature, Some(2.0));
+    assert_eq!(
+        points[1]
+            .position
+            .as_ref()
+            .unwrap()
+            .exact()
+            .unwrap()
+            .musical,
+        Rational::from_i128(1)
+    );
+    assert_eq!(points[1].tension, Some(0.5));
+    let mut inner = state.lock_inner();
+    let source = inner.dsl_source.clone();
+    for unchanged in [
+        "// Arrangement comment.",
+        "// Keep the target.",
+        "0.25 curve=exponential curvature=2 // Opening.",
+        "0.6 curve=smooth tension=0.5 // Fixed-step anchor.",
+        "@3q 0.8 // Closing.",
+    ] {
+        assert!(source.contains(unchanged), "{source}");
+    }
+    let reopened = Candidate::parse(source.clone()).unwrap();
+    assert!(reopened.document.playback_gap.is_none());
+    assert_eq!(
+        oc_dsl::authored::serialize(&reopened.document.project),
+        oc_dsl::authored::serialize(&project)
+    );
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SOURCE);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
+fn occurrence_edits_copy_only_once_and_failures_do_not_split() {
+    let (_dir, state) = opened(SOURCE);
+    let original = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let point = points(&original, 0)[0].id;
+    let change = |change| request(&state, 1, "occurrence", change);
+    submit(
+        &state,
+        change(json!({"action":"update", "point_id":point, "value":{"Number":0.1}})),
+    )
+    .unwrap();
+    assert!(
+        submit(
+            &state,
+            change(json!({"action":"update", "point_id":point, "position":"3q"}))
+        )
+        .is_err()
+    );
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(state.lock_inner().dsl_source, SOURCE);
+    let result = submit(
+        &state,
+        change(json!({"action":"update", "point_id":point, "value":{"Number":0.2}})),
+    )
+    .unwrap()
+    .authored
+    .unwrap()
+    .project;
+    assert_eq!(result.clips.len(), 2);
+    assert_eq!(points(&result, 0), points(&original, 0));
+    assert_eq!(points(&result, 1)[0].value, Value::Number(0.2));
+    assert_ne!(points(&result, 1)[0].id, point);
+    assert_eq!(
+        result.tracks[0].placements[0].content,
+        original.tracks[0].placements[0].content
+    );
+    assert_ne!(
+        result.tracks[0].placements[1].content,
+        original.tracks[0].placements[1].content
+    );
+    assert_eq!(state.lock_inner().undo.applied_level(), 1);
+}
+
+#[test]
+fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
+    let source = concat!(
+        "@bus aux\r\n  effects:\r\n    - amp | gain: factor=1\r\n",
+        "@track controls\r\n",
+        "  @clip fade [0q - 4q] | automation: bus(aux).fx(amp).factor, length: 4q\r\n",
+        "    @1q 0.4 // Keep.\r\n    @3q 0.8 // Tail."
+    );
+    let (_dir, state) = opened(source);
+    let insert = |position, value| {
+        request(
+            &state,
+            0,
+            "linked",
+            json!({
+                "action":"insert", "position":position, "value":{"Number":value}
+            }),
+        )
+    };
+    let project = submit(&state, insert("0q", 0.2))
+        .unwrap()
+        .authored
+        .unwrap()
+        .project;
+    let added = points(&project, 0)[0].id;
+    assert_eq!(points(&project, 0).len(), 3);
+    assert!(submit(&state, insert("1q", 0.9)).is_err());
+    let project = submit(&state, insert("7/2q", 0.9))
+        .unwrap()
+        .authored
+        .unwrap()
+        .project;
+    assert_eq!(points(&project, 0)[3].value, Value::Number(0.9));
+    let remove = request(
+        &state,
+        0,
+        "linked",
+        json!({"action":"delete","point_id":added}),
+    );
+    let project = submit(&state, remove).unwrap().authored.unwrap().project;
+    assert_eq!(points(&project, 0).len(), 3);
+    let source = &state.lock_inner().dsl_source.clone();
+    assert!(source.contains("@1q 0.4 // Keep.\r\n"));
+    assert!(source.contains("@3q 0.8 // Tail.\r\n"));
+    assert!(!source.replace("\r\n", "").contains('\n'));
+    assert!(
+        Candidate::parse(source.clone())
+            .unwrap()
+            .document
+            .playback_gap
+            .is_none()
+    );
+}

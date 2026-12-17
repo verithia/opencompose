@@ -29,6 +29,26 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn checked_editor_preview_still_validates_and_compares_its_final_source() {
+    use authored::ops::Editor;
+
+    let project = authored::parse(SONG).unwrap();
+    let editor = Editor::new(project.clone(), 1).unwrap();
+    let gesture = editor.begin();
+    let preview = || editor.preview_with_source(&gesture).unwrap();
+    let invalid = Candidate::from_preview(preview(), |_| Ok("@track".into()));
+    assert!(invalid.is_err());
+    let changed = Candidate::from_preview(preview(), |text| Ok(text.replace("C4", "D4")));
+    assert_eq!(changed.unwrap_err().code, "authored.roundtrip");
+    let preserved = Candidate::from_preview(preview(), |text| {
+        Ok(format!("// Preserved comment\n{text}"))
+    })
+    .unwrap();
+    assert!(preserved.source.starts_with("// Preserved comment\n"));
+    assert_eq!(preserved.document.project.tracks, project.tracks);
+}
+
+#[test]
 fn clip_candidate_defers_native_detector_alias_until_device_preparation() {
     let source = r#"@preset p | source: vst3, plugin: "instrument"
   effects:
@@ -118,6 +138,21 @@ fn edit_source(inner: &mut AppStateInner, source: String) {
             None,
         )
         .unwrap();
+}
+
+#[test]
+fn clip_history_description_can_read_a_stored_edit_without_preparing_the_source() {
+    let before = Candidate::parse(SONG.to_owned()).unwrap().document.project;
+    let after = Candidate::parse(SONG.replace("[1 - 2]", "[2 - 3]"))
+        .unwrap()
+        .document
+        .project;
+    let inverse = encode(&before, SONG).unwrap();
+    let impossible_source = encode(&after, SONG).unwrap();
+    let described = entry_changes(&impossible_source, &inverse).unwrap();
+    assert_eq!(described, changes(&before, &after));
+    assert!(!described.changes.is_empty());
+    assert!(decode(&impossible_source).is_err());
 }
 
 #[test]

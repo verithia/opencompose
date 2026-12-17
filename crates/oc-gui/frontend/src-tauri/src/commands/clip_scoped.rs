@@ -70,6 +70,9 @@ impl Base {
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
     ) -> Result<ProjectSnapshot, Issue> {
         self.check(inner)?;
+        let patch = next
+            .as_ref()
+            .and_then(|n| super::clip_reply::Patch::capture(inner, n));
         if let Some(next) = next {
             inner.commit_playable_clip(
                 next,
@@ -79,7 +82,10 @@ impl Base {
                 same_gap,
             )?;
         }
-        Ok(snapshot(inner))
+        Ok(ProjectSnapshot {
+            edit_patch: patch,
+            ..snapshot(inner)
+        })
     }
 }
 

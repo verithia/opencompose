@@ -1,8 +1,8 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
 use super::{ClipContent, InstrumentClip, Issue, PlacedContent, target};
-use oc_dsl::authored::{Document, Line, parse_document};
-use std::ops::Range;
+use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
+use std::{collections::HashSet, ops::Range};
 
 pub(super) enum Change {
     Header(usize),
@@ -10,13 +10,21 @@ pub(super) enum Change {
     Output(usize),
     Replace(usize, usize, usize),
     Remove(usize, usize),
+    Insert(usize, usize, usize),
     Append(usize, usize),
     Instrument(usize),
+}
+
+pub(super) enum AnchorChange {
+    Insert(usize),
+    Remove(usize),
+    Replace(usize, usize),
 }
 
 pub(super) enum Changes {
     Instruments(Vec<Change>),
     Sample(Vec<&'static str>),
+    Automation(Vec<AnchorChange>),
 }
 
 impl Changes {
@@ -52,9 +60,41 @@ impl Changes {
                         .collect(),
                 ))
             }
+            (ClipContent::Automation(a), ClipContent::Automation(b)) => {
+                Ok(Self::Automation(Self::anchors(&a.points, &b.points)?))
+            }
             _ => Err(target()),
         }
     }
+    fn anchors(
+        before: &[AutomationPoint],
+        after: &[AutomationPoint],
+    ) -> Result<Vec<AnchorChange>, Issue> {
+        let mut changes = vec![];
+        let mut old = before.iter().enumerate().peekable();
+        let mut new = after.iter().enumerate().peekable();
+        while let (Some(&(i, a)), Some(&(j, b))) = (old.peek(), new.peek()) {
+            if a.id == b.id {
+                if a != b {
+                    changes.push(AnchorChange::Replace(i, j));
+                }
+                old.next();
+                new.next();
+            } else if before.len() > after.len() {
+                changes.push(AnchorChange::Remove(i));
+                old.next();
+            } else if after.len() > before.len() {
+                changes.push(AnchorChange::Insert(j));
+                new.next();
+            } else {
+                return Err(target());
+            }
+        }
+        changes.extend(old.map(|(i, _)| AnchorChange::Remove(i)));
+        changes.extend(new.map(|(i, _)| AnchorChange::Insert(i)));
+        Ok(changes)
+    }
+
     fn instruments(before: &InstrumentClip, after: &InstrumentClip) -> Self {
         let mut changes = vec![];
         for (i, part) in after.instruments.iter().enumerate() {
@@ -68,7 +108,11 @@ impl Changes {
                 changes.push(Change::Preset(i));
             }
             let mut remaining = part.events.iter().enumerate().peekable();
+            let original_ids: HashSet<_> = old.events.iter().map(|event| event.id).collect();
             for (j, event) in old.events.iter().enumerate() {
+                while let Some((k, _)) = remaining.next_if(|(_, e)| !original_ids.contains(&e.id)) {
+                    changes.push(Change::Insert(i, j, k));
+                }
                 match remaining.next_if(|(_, e)| e.id == event.id) {
                     Some((k, next)) if next != event => changes.push(Change::Replace(i, j, k)),
                     Some(_) => {}
@@ -141,6 +185,37 @@ impl Changes {
                 }
                 return Ok(patched(source, edits));
             }
+            if let Self::Automation(changes) = self {
+                let (ClipContent::Automation(before), ClipContent::Automation(after)) =
+                    (before, after)
+                else {
+                    return Err(target());
+                };
+                for change in changes {
+                    let patch = match change {
+                        AnchorChange::Insert(index) => {
+                            let next = line(&new, after.points[index].id.0)?;
+                            if let Some(anchor) = before.points.get(index) {
+                                let following = line(&old, anchor.id.0)?;
+                                insert_before(source, following, next.text, newline)
+                            } else {
+                                insert(source, original, next.text, newline)
+                            }
+                        }
+                        AnchorChange::Remove(index) => {
+                            let previous = line(&old, before.points[index].id.0)?;
+                            (span(previous), String::new())
+                        }
+                        AnchorChange::Replace(i, j) => {
+                            let previous = line(&old, before.points[i].id.0)?;
+                            let next = line(&new, after.points[j].id.0)?;
+                            (span(previous), next.text.to_owned())
+                        }
+                    };
+                    edits.push(patch);
+                }
+                return Ok(patched(source, edits));
+            }
             let (
                 Self::Instruments(changes),
                 ClipContent::Instrument(before),
@@ -159,6 +234,11 @@ impl Changes {
                         let parent = line(&old, before.instruments[i].id.0)?;
                         let child = line(&new, after.instruments[i].events[k].id.0)?;
                         insert(source, parent, child.text, newline)
+                    }
+                    Change::Insert(i, j, k) => {
+                        let following = line(&old, before.instruments[i].events[j].id.0)?;
+                        let child = line(&new, after.instruments[i].events[k].id.0)?;
+                        insert_before(source, following, child.text, newline)
                     }
                     Change::Replace(i, j, k) => {
                         let prev = line(&old, before.instruments[i].events[j].id.0)?;
@@ -214,10 +294,14 @@ impl Changes {
 
 fn patched(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(range, _)| range.start);
-    let mut output = source.to_owned();
-    for (range, text) in edits.into_iter().rev() {
-        output.replace_range(range, &text);
+    let mut output = String::with_capacity(source.len());
+    let mut consumed = 0;
+    for (range, text) in edits {
+        output.push_str(&source[consumed..range.start]);
+        output.push_str(&text);
+        consumed = range.end;
     }
+    output.push_str(&source[consumed..]);
     output
 }
 
@@ -273,6 +357,17 @@ fn block<'a>(source: &'a str, line: &Line<'_>) -> &'a str {
 
 fn insert(source: &str, parent: &Line<'_>, text: &str, newline: &str) -> (Range<usize>, String) {
     insert_lines(source, parent, &[text], newline)
+}
+
+fn insert_before(
+    source: &str,
+    line: &Line<'_>,
+    text: &str,
+    newline: &str,
+) -> (Range<usize>, String) {
+    let at = line.span.start();
+    let margin = source[..at].rsplit('\n').next().unwrap_or_default();
+    (at..at, format!("{text}{newline}{margin}"))
 }
 
 fn insert_lines(

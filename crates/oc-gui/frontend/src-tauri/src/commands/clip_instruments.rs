@@ -29,7 +29,7 @@ pub(crate) struct AddInstrument {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Source {
+pub(super) enum Source {
     Reuse {
         preset_id: PresetId,
     },
@@ -43,6 +43,17 @@ enum Source {
         plugin_id: String,
         inventory_stamp: Option<u64>,
     },
+}
+
+impl Source {
+    pub(super) fn inventory_stamp(&self) -> Option<u64> {
+        match self {
+            Self::Plugin {
+                inventory_stamp, ..
+            } => *inventory_stamp,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -167,7 +178,7 @@ fn plugin_section(
     )
 }
 
-fn stale_inventory() -> Issue {
+pub(super) fn stale_inventory() -> Issue {
     Issue::refusal(
         "clip.instrument_source_stale",
         "The plugin inventory changed. Select the instrument again.",
@@ -247,7 +258,7 @@ fn available<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
-fn add(
+pub(super) fn add(
     project: &mut Project,
     clip: ClipId,
     ids: &mut Ids,
@@ -371,12 +382,7 @@ pub(crate) async fn clip_add_instrument(
 
 async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
     let font = state.lock_inner().audio.soundfont_path.clone();
-    let stamp = match &request.source {
-        Source::Plugin {
-            inventory_stamp, ..
-        } => *inventory_stamp,
-        _ => None,
-    };
+    let stamp = request.source.inventory_stamp();
     clip_scoped::edit_if(
         state,
         request.base,

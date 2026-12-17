@@ -2378,25 +2378,30 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     let rig = Rig::new(dir.path(), true, None);
     let run = |call: Value| {
         let op = crate::agent_tools::clips::ClipOperation::decode(&call["args"]).unwrap();
-        tauri::async_runtime::block_on(crate::commands::clip_operation(
+        let previous = rig.source();
+        let reply = tauri::async_runtime::block_on(crate::commands::clip_operation(
             op,
             rig.app.state::<AppState>(),
         ))
-        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(reply).unwrap();
+        let patch = &wire["edit_patch"];
+        let prefix = patch["prefix"].as_u64().unwrap() as usize;
+        let suffix = patch["suffix"].as_u64().unwrap() as usize;
+        let mut text = previous.encode_utf16().collect::<Vec<_>>();
+        text.splice(
+            prefix..text.len() - suffix,
+            wire["dsl_source"].as_str().unwrap().encode_utf16(),
+        );
+        let text = String::from_utf16(&text).unwrap();
+        assert_eq!(text, rig.source());
+        text
     };
     let moved = run(placement_move(&rig, "2:1"));
-    assert!(
-        moved
-            .dsl_source
-            .starts_with(source.split("  clip:").next().unwrap())
-    );
-    assert!(moved.dsl_source.contains(", x2 // arrangement"));
+    assert!(moved.starts_with(source.split("  clip:").next().unwrap()));
+    assert!(moved.contains(", x2 // arrangement"));
     let isolated = run(placement_unique(&rig));
-    assert!(
-        isolated
-            .dsl_source
-            .starts_with(&moved.dsl_source.replace("clip: line", "clip: solo"))
-    );
+    assert!(isolated.starts_with(&moved.replace("clip: line", "clip: solo")));
     let args = placement_move(&rig, "3:1");
     let result = crate::agent_tools::clips::dispatch(
         rig.state(),

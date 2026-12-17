@@ -37,6 +37,40 @@ fn placement_header<'s>(line: &Line<'s>) -> Read<'s, PlacementHeader<'s>> {
 }
 
 impl Line<'_> {
+    /// Edit one placement option without rewriting neighboring fields or clip properties.
+    pub fn placement_option_edit(
+        &self,
+        updated: &Line<'_>,
+        key: &str,
+    ) -> Option<(std::ops::Range<usize>, String)> {
+        let field_matches = |part: &str| {
+            let mut fields = Fields::new(Some(part)).ok()?;
+            if fields.take(key).ok()?.is_some() {
+                return Some(true);
+            }
+            Some(key == "loop" && fields.count().ok()?.is_some())
+        };
+        let next = placement_header(updated)
+            .ok()?
+            .parts
+            .into_iter()
+            .skip(1)
+            .find(|part| field_matches(part) == Some(true));
+        let tokens = placement_header(self).ok()?;
+        let mut end = self.token_range(tokens.range).end;
+        for part in tokens.parts.into_iter().skip(1) {
+            let range = self.token_range(part);
+            if field_matches(part)? {
+                return Some(match next {
+                    Some(text) => (range, text.to_owned()),
+                    None => (end..range.end, String::new()),
+                });
+            }
+            end = range.end;
+        }
+        next.map(|part| (end..end, format!(", {part}")))
+    }
+
     /// A source patch for the placement flag only. Retain the spelling of the
     /// pass, repetitions, quoted names, and any inline definition after the pipe.
     pub fn placement_mute_edit(

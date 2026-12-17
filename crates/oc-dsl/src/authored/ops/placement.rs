@@ -52,6 +52,12 @@ fn position(q: Rational) -> Result<Position> {
 }
 
 impl Clock {
+    fn elapsed_length(&self, start: Rational, end: Rational) -> Result<ExactDecimal> {
+        let elapsed = self.seconds(end)? - self.seconds(start)?;
+        // Resolve the integrated clock before rounding to the source precision.
+        ExactDecimal::new((elapsed * 1_000_000.0).round() as i128, 6).ok_or(EditError::Invalid)
+    }
+
     fn shift_offset(
         &self,
         p: &Placement,
@@ -60,12 +66,7 @@ impl Clock {
     ) -> Result<ClipOffset> {
         let offset = match p.offset {
             Some(ClipOffset::Seconds(value)) => {
-                let elapsed = self.seconds(retained)? - self.seconds(start)?;
-                // Resolve the integrated clock first, then quantize once at the
-                // elapsed-time vocabulary's microsecond precision.
-                let delta = ExactDecimal::new((elapsed * 1_000_000.0).round() as i128, 6)
-                    .ok_or(EditError::Invalid)?;
-                let adjusted = value.checked_add(delta)?;
+                let adjusted = value.checked_add(self.elapsed_length(start, retained)?)?;
                 if adjusted.is_negative() {
                     return Err(EditError::Invalid);
                 }
@@ -82,6 +83,12 @@ impl Clock {
         };
         Ok(offset)
     }
+}
+
+fn loop_phase(distance: Rational, period: Rational) -> Result<Rational> {
+    let ratio = distance.checked_div(period)?;
+    let passes = Rational::from_i128(ratio.numerator().div_euclid(ratio.denominator()));
+    Ok(distance.checked_sub(period.checked_mul(passes)?)?)
 }
 
 impl Candidate {
@@ -151,6 +158,70 @@ impl Candidate {
         Ok(())
     }
 
+    pub(super) fn trim_boundary(&mut self, id: PlacementId, boundary: &Boundary) -> Result<()> {
+        let p = self.snapshot.project.placed_mut(id)?;
+        let clock = &self.clock;
+        let (start, period, total) = clock.span(p)?;
+        let end = start.checked_add(total)?;
+        let original_loop = p.loop_length;
+        let loop_length = |length, from, to| -> Result<PlaybackLength> {
+            Ok(match original_loop {
+                Some(PlaybackLength::Seconds(_)) => {
+                    PlaybackLength::Seconds(clock.elapsed_length(from, to)?)
+                }
+                _ => PlaybackLength::Quarters(length),
+            })
+        };
+        match boundary {
+            Boundary::End(at) => {
+                let target = clock.at(at)?;
+                if target == end {
+                    return Ok(());
+                }
+                let length = target.checked_sub(start)?;
+                if !length.is_positive() {
+                    return Err(EditError::Invalid);
+                }
+                if p.loop_length.is_some() {
+                    p.loop_length = Some(loop_length(length, start, target)?);
+                } else {
+                    p.pass.end = at.clone();
+                }
+            }
+            Boundary::Start(at) => {
+                let target = clock.at(at)?;
+                if target == start {
+                    return Ok(());
+                }
+                let remaining = end.checked_sub(target)?;
+                if target.is_negative() || !remaining.is_positive() {
+                    return Err(EditError::Invalid);
+                }
+                if p.loop_length.is_none() {
+                    p.offset = Some(clock.shift_offset(p, start, target)?);
+                } else {
+                    let phase = loop_phase(target.checked_sub(start)?, period)?;
+                    if phase.is_zero() {
+                        p.loop_length = Some(loop_length(remaining, target, end)?);
+                        p.pass.end = position(target.checked_add(period)?)?;
+                    } else {
+                        // The first partial pass cannot share its shifted offset with a wrap.
+                        if remaining > period.checked_sub(phase)? || p.fades.crossfade.is_some() {
+                            return Err(EditError::LoopWindow);
+                        }
+                        p.offset =
+                            Some(clock.shift_offset(p, target.checked_sub(phase)?, target)?);
+                        p.pass.end = position(end)?;
+                        p.loop_length = None;
+                    }
+                }
+                p.pass.start = at.clone();
+            }
+        }
+        clock.span(p)?;
+        Ok(())
+    }
+
     pub(super) fn repeat(&mut self, id: PlacementId, total: Repeat) -> Result<()> {
         let p = self.snapshot.project.placed_mut(id)?;
         p.loop_length = match total {
@@ -207,10 +278,7 @@ impl Candidate {
         if left.fades.crossfade.is_some() {
             return Err(EditError::LoopWindow);
         }
-        let ratio = length.checked_div(period)?;
-        let phase = length.checked_sub(
-            period.checked_mul(Rational::from_i128(ratio.numerator() / ratio.denominator()))?,
-        )?;
+        let phase = loop_phase(length, period)?;
         self.ids.reserve(left)?;
         let mut right = left.clone();
         right.id = PlacementId(self.ids.next()?);

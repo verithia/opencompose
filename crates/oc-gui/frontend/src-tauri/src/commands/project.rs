@@ -462,7 +462,7 @@ pub async fn update_clip_source(
 pub async fn clip_operation(
     request: crate::agent_tools::clips::ClipOperation,
     state: State<'_, AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<super::clip_reply::EditReply, String> {
     let revision = request.expected_revision.0;
     let ((project, source), epoch) = {
         let inner = state.lock_inner();
@@ -478,7 +478,7 @@ pub async fn clip_operation(
             .map_err(|error| error.message)
     })
     .await?;
-    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch)
+    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch).map(Into::into)
 }
 
 pub(crate) fn publish_clip_operation(
@@ -490,6 +490,7 @@ pub(crate) fn publish_clip_operation(
     if epoch != inner.content_epoch {
         return Err("The document changed. Reload before applying.".into());
     }
+    let patch = super::clip_reply::Patch::capture(inner, &next);
     inner
         .commit_playable_clip(
             next,
@@ -499,7 +500,10 @@ pub(crate) fn publish_clip_operation(
             PartialEq::eq,
         )
         .map_err(|issue| issue.message)?;
-    Ok(snapshot(inner))
+    Ok(ProjectSnapshot {
+        edit_patch: patch,
+        ..snapshot(inner)
+    })
 }
 
 /// Open a project file.
@@ -978,6 +982,7 @@ fn replace_project_unchecked_with_lease(
     // A graph reset can also happen within a document. Only a replacement
     // retires the solo, even if the incoming track and take names match.
     inner.audio.take_solo = None;
+    inner.audio.clip_track_solo = None;
     inner.audio.recorder.armed = None;
     crate::record::say(inner, None);
     inner.vst3_plugin_instances.clear();
@@ -2704,36 +2709,83 @@ pub fn history_jump(
 /// One page of the history, newest first: up to `limit` (at most 64) entries
 /// below level `before`, or the newest ones.
 #[tauri::command]
-pub fn history_page(
+pub async fn history_page(
     expected_revision: u64,
     before: Option<usize>,
     limit: Option<usize>,
-    state: State<AppState>,
+    app: tauri::AppHandle,
 ) -> Result<crate::state::HistoryPage, String> {
-    let mut inner = state.lock_inner();
-    inner.refuse_in_transaction()?;
-    inner.check_revision(Some(expected_revision))?;
-    // A journal read must describe the same entries as the live cursor.
-    inner.try_sync_history().map_err(String::from)?;
-    if inner.undo.journaled() && inner.undo.is_dirty() {
-        return Err("History is not synchronized".into());
-    }
-    inner
-        .undo
-        .history_page(
-            before,
-            limit.unwrap_or(crate::state::HISTORY_PAGE),
-            &inner.project.properties,
-        )
-        .map_err(String::from)
+    let queued = std::time::Instant::now();
+    run_blocking(move || {
+        let started = std::time::Instant::now();
+        let state = app.state::<AppState>();
+        let read = {
+            let inner = state.lock_inner();
+            inner.refuse_in_transaction()?;
+            inner.check_revision(Some(expected_revision))?;
+            check_history_page(&inner, inner.undo.total_levels())?;
+            inner.undo.capture_history_page(
+                before,
+                limit.unwrap_or(crate::state::HISTORY_PAGE),
+                &inner.project.properties,
+            )?
+        };
+        let captured = std::time::Instant::now();
+        let page = read.read()?;
+        log::debug!(
+            "gui: history page before={before:?} entries={} queue={:?} capture={:?} read={:?}",
+            page.entries.len(),
+            started - queued,
+            captured - started,
+            captured.elapsed()
+        );
+        let inner = state.lock_inner();
+        inner.refuse_in_transaction()?;
+        inner.check_revision(Some(expected_revision))?;
+        check_history_page(&inner, page.total)?;
+        Ok(page)
+    })
+    .await
 }
 
 /// Where the history is kept and the space it occupies.
 #[tauri::command]
-pub fn history_info(state: State<AppState>) -> crate::state::HistoryInfo {
-    let mut inner = state.lock_inner();
-    inner.sync_history();
-    inner.undo.history_info()
+pub async fn history_info(
+    expected_revision: u64,
+    app: tauri::AppHandle,
+) -> Result<crate::state::HistoryInfo, String> {
+    let queued = std::time::Instant::now();
+    run_blocking(move || {
+        let started = std::time::Instant::now();
+        let state = app.state::<AppState>();
+        let (mut info, path) = {
+            let inner = state.lock_inner();
+            inner.check_revision(Some(expected_revision))?;
+            (
+                inner.undo.history_storage_snapshot(),
+                inner.undo.history_storage_path().map(Path::to_owned),
+            )
+        };
+        let captured = std::time::Instant::now();
+        info.bytes = path
+            .as_deref()
+            .map(crate::project_data::dir_bytes)
+            .unwrap_or(0);
+        log::debug!(
+            "gui: history storage queue={:?} capture={:?} read={:?}",
+            started - queued,
+            captured - started,
+            captured.elapsed()
+        );
+        let inner = state.lock_inner();
+        inner.check_revision(Some(expected_revision))?;
+        check_history_page(&inner, info.total)?;
+        if inner.undo.history_storage_path() != path.as_deref() {
+            return Err("The history changed. Refresh the History panel.".into());
+        }
+        Ok(info)
+    })
+    .await
 }
 
 /// Drop all but the newest `keep` entries (never one that is undone).

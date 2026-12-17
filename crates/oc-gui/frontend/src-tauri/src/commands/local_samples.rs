@@ -105,10 +105,11 @@ pub async fn local_sample_add(
     path: String,
     track: Option<String>,
     base: Option<DocumentBase>,
+    placement: Option<sample_add::PlacementTarget>,
 ) -> Result<Value, SampleCommandError> {
     run_sample(move || {
         let state = app.state::<AppState>();
-        sample_add::prepare(&state, track.as_deref(), base, || {
+        sample_add::prepare_targeted(&state, track.as_deref(), base, placement.as_ref(), || {
             Ok(sample_add::Input::Local(local::resolve(&path)?))
         })
     })

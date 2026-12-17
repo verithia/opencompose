@@ -2,11 +2,15 @@
 //! Session IDs survive moves and copies. Parser IDs index only their own text,
 //! so the bridge between snapshots is the placement's current ordinal.
 use super::Issue;
-use oc_dsl::authored::{ClipContent, Document, Line, OutputMix, Project, parse_document};
+use oc_dsl::authored::{
+    ClipContent, Document, Line, OutputMix, Placement, Project, parse_document,
+};
 use std::ops::Range;
 
 mod labels;
 pub(crate) use labels::labels;
+mod mixer;
+pub(crate) use mixer::{MixOwner, mix_property};
 
 #[cfg(test)]
 mod tests;
@@ -33,14 +37,26 @@ fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
     }
 }
 
-fn selected<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Line<'a>), Issue> {
+fn master_line<'a>(doc: &'a Document<'_>) -> Option<&'a Line<'a>> {
+    doc.source.blocks.iter().find(|line| {
+        line.header_range()
+            .is_some_and(|range| &doc.source.text[range] == "@master")
+    })
+}
+
+fn placed<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Placement), Issue> {
     for (row, track) in doc.project.tracks.iter().enumerate() {
         if let Some(placement) = track.placements.get(index) {
-            return Ok((row, line(doc, placement.id.0)?));
+            return Ok((row, placement));
         }
         index -= track.placements.len();
     }
     Err(missing())
+}
+
+fn selected<'a>(doc: &'a Document<'_>, index: usize) -> Result<(usize, &'a Line<'a>), Issue> {
+    let (row, placement) = placed(doc, index)?;
+    Ok((row, line(doc, placement.id.0)?))
 }
 
 pub(super) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
@@ -118,10 +134,13 @@ fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result
         || after_line(source, parent.span.end()),
         |child| owned(source, child).end,
     );
-    let prefix = parent
-        .children
-        .first()
-        .map_or("  ", |line| margin(source, line));
+    let first_child_margin;
+    let prefix = if let Some(line) = parent.children.first() {
+        margin(source, line)
+    } else {
+        first_child_margin = format!("{}  ", margin(source, parent));
+        &first_child_margin
+    };
     let nl = newline(source);
     let mut text = String::new();
     if !source[..at].ends_with('\n') {
@@ -156,15 +175,72 @@ pub(crate) fn append_placement(source: &str, canonical: &str, row: usize) -> Res
         let patch = insert(source, line(&old, previous.id.0)?, block, indent)?;
         return apply(source, vec![patch]);
     }
-    let block = line(&new, track.id.0)?;
-    let nl = newline(source);
-    let mut result = source.to_owned();
-    if !result.is_empty() && !result.ends_with('\n') {
-        result.push_str(nl);
+    splice_track(source, canonical, &old, &new, row)
+}
+
+pub(crate) fn append_definitions(
+    mut source: String,
+    canonical: &str,
+    presets: usize,
+    clips: usize,
+    add_master: bool,
+) -> Result<String, Issue> {
+    let document = parse_document(canonical)?;
+    let ids = document
+        .project
+        .presets
+        .iter()
+        .skip(presets)
+        .map(|p| p.id.0)
+        .chain(document.project.clips.iter().skip(clips).map(|c| c.id.0));
+    let master = if add_master {
+        Some(master_line(&document).ok_or_else(missing)?)
+    } else {
+        None
+    };
+    let nl = newline(&source);
+    for block in ids
+        .map(|id| line(&document, id))
+        .chain(master.into_iter().map(Ok))
+    {
+        let block = block?;
+        if !source.is_empty() && !source.ends_with('\n') {
+            source.push_str(nl);
+        }
+        source.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
+        source.push_str(nl);
     }
-    result.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
-    result.push_str(nl);
-    Ok(result)
+    Ok(source)
+}
+
+pub(crate) fn insert_track(source: &str, canonical: &str, row: usize) -> Result<String, Issue> {
+    let old = parse_document(source)?;
+    let new = parse_document(canonical)?;
+    splice_track(source, canonical, &old, &new, row)
+}
+
+fn splice_track(
+    source: &str,
+    canonical: &str,
+    old: &Document<'_>,
+    new: &Document<'_>,
+    row: usize,
+) -> Result<String, Issue> {
+    let track = new.project.tracks.get(row).ok_or_else(missing)?;
+    let block = line(new, track.id.0)?;
+    let at = if let Some(next) = old.project.tracks.get(row) {
+        owned(source, line(old, next.id.0)?).start
+    } else {
+        source.len()
+    };
+    let nl = newline(source);
+    let mut text = String::new();
+    if at > 0 && !source[..at].ends_with('\n') {
+        text.push_str(nl);
+    }
+    text.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
+    text.push_str(nl);
+    apply(source, vec![(at..at, text)])
 }
 
 pub(super) fn move_placement(
@@ -192,6 +268,34 @@ pub(super) fn move_placement(
     let destination = line(&old, old.project.tracks.get(to).ok_or_else(missing)?.id.0)?;
     let append = insert(source, destination, &block, margin(source, original).len())?;
     apply(source, vec![(bytes, String::new()), append])
+}
+
+pub(super) fn trim_placement(source: &str, canonical: &str, index: usize) -> Result<String, Issue> {
+    let old = parse_document(source)?;
+    let new = parse_document(canonical)?;
+    let (_, before) = placed(&old, index)?;
+    let (_, after) = placed(&new, index)?;
+    let original = line(&old, before.id.0)?;
+    let updated = line(&new, after.id.0)?;
+    let mut patches = Vec::new();
+    if before.pass != after.pass {
+        let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
+        let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
+        patches.push((pass, canonical[next_pass].to_owned()));
+    }
+    for (key, changed) in [
+        ("loop", before.loop_length != after.loop_length),
+        ("offset", before.offset != after.offset),
+    ] {
+        if changed {
+            patches.push(
+                original
+                    .placement_option_edit(updated, key)
+                    .ok_or_else(missing)?,
+            );
+        }
+    }
+    apply(source, patches)
 }
 
 // MakeClipUnique may add a detector route or retarget a scoped sidechain.

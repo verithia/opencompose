@@ -77,6 +77,20 @@ fn sends(project: &Project) -> &[Route] {
 }
 
 #[test]
+fn an_implicit_instrument_main_send_materializes_with_its_own_level() {
+    let (_dir, state) = opened(SONG);
+    let project = submit(
+        &state,
+        request(&state, json!({"kind":"level","index":0,"db":-3.0})),
+    )
+    .unwrap();
+    let part = &score(&project, 0).instruments[0];
+    assert!(part.main_mix.as_ref().unwrap().gain.is_none());
+    assert_eq!(sends(&project)[0].destination, RouteDestination::Master);
+    assert_eq!(sends(&project)[0].level, Some(Level::Db(-3.0)));
+}
+
+#[test]
 fn authored_detector_targets_the_verified_insert_and_preserves_the_main_send() {
     let (_dir, state) = opened(SONG);
     let (bus, effect, unsupported) = {
@@ -290,6 +304,42 @@ fn last_send_disconnects_and_master_reconnects_with_revision_and_history_checks(
     assert_eq!(inner.dsl_source, SONG);
     inner.redo_step().unwrap();
     assert!(sends(&inner.authored.as_ref().unwrap().project).is_empty());
+}
+
+#[test]
+fn changing_output_gain_does_not_create_an_explicit_send_and_undoes_independently() {
+    let (_dir, state) = opened(SONG);
+    let gain = |db| request(&state, json!({"kind":"gain","db":db}));
+    let level = |db| request(&state, json!({"kind":"level","index":0,"db":db}));
+    let no_change = submit(&state, level(0.0)).unwrap();
+    assert!(score(&no_change, 0).instruments[0].main_mix.is_none());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+
+    let doc = submit(&state, gain(-2.375)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(-2.375)));
+    assert_eq!(mix.routes, AuthoredRoutes::Omitted);
+    let doc = submit(&state, level(-6.5)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(-2.375)));
+    let mut master = route(RouteDestination::Master);
+    master.level = Some(Level::Db(-6.5));
+    assert_eq!(sends(&doc), [master]);
+
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 2);
+    inner.undo_step().unwrap();
+    let project = &inner.authored.as_ref().unwrap().project;
+    assert_eq!(
+        score(project, 0).instruments[0]
+            .main_mix
+            .as_ref()
+            .unwrap()
+            .routes,
+        AuthoredRoutes::Omitted
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
 }
 
 #[test]
@@ -628,6 +678,44 @@ fn sibling_key_rejects_an_index_created_only_during_isolation() {
     assert_eq!(inner.dsl_source, SIBLING_KEY);
     assert_eq!(inner.undo.applied_level(), 0);
     assert!(inner.authored.as_ref().unwrap().project.buses.is_empty());
+}
+
+#[test]
+fn occurrence_send_level_preserves_both_definition_wide_receivers_and_other_placements() {
+    let source = SIBLING_KEY.replace(
+        "sidechain1]",
+        "sidechain1: {level: 60%, tap: pre, pan: 0.2, name: key}]",
+    );
+    let (_dir, state) = opened(&source);
+    let edit = |index, db| {
+        let mut edit = request(&state, json!({"kind":"level","index":index,"db":db}));
+        edit.scope = Scope::Occurrence;
+        edit
+    };
+    assert_eq!(
+        submit(&state, edit(1, -4.0)).unwrap_err().code,
+        "clip.target"
+    );
+    assert!(submit(&state, edit(0, 50.0)).is_err());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    let doc = submit(&state, edit(0, -4.0)).unwrap();
+    let mut expected = sends(&doc).to_vec();
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|send| send.level == Some(Level::Percent(60.0)))
+    );
+    for send in &mut expected {
+        send.level = Some(Level::Db(-4.0));
+    }
+    assert_eq!(isolated_sends(&doc), expected);
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    assert_eq!(isolated_sends(&reopened.document.project), expected);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
 }
 
 fn bus_options(state: &AppState, scope: Scope, replace: Option<usize>) -> Result<Options, Issue> {

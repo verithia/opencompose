@@ -72,6 +72,50 @@ impl ClipDefinition {
     }
 }
 
+impl AutomationClip {
+    /// Locate an inserted anchor on the selected placement's first pass.
+    /// Source validation checks the result on all passes and linked placements.
+    pub fn insertion_index(
+        &self,
+        project: &Project,
+        placement: &Placement,
+        position: &Position,
+    ) -> Result<usize, window::WindowError> {
+        let clock = window::Clock::new(&project.properties())?;
+        let (start, _, _) = clock.span(placement)?;
+        let origin = clock.origin(start, placement.offset)?;
+        let target = clock.local(origin, position)?;
+        let mut cursor = origin;
+        for (index, point) in self.points.iter().enumerate() {
+            let at = match &point.position {
+                Some(position) => clock.local(origin, position)?,
+                None => cursor,
+            };
+            if at >= target {
+                return Ok(index);
+            }
+            cursor = advance(self.step, at, at)?;
+        }
+        Ok(self.points.len())
+    }
+
+    /// Resolve a fixed-step point without baking any placement's tempo into
+    /// its source. An elapsed predecessor makes that impossible in general.
+    pub fn musical_anchor(&self, index: usize) -> Option<Rational> {
+        let points = self.points.get(..=index)?;
+        let start = points
+            .iter()
+            .rposition(|p| p.position.is_some())
+            .unwrap_or(0);
+        let mut cursor = Rational::zero();
+        for point in &points[start..index] {
+            let at = local_start(point.position.as_ref(), cursor)?;
+            cursor = advance(self.step, at, at).ok()?;
+        }
+        local_start(points[index].position.as_ref(), cursor)
+    }
+}
+
 impl InstrumentEvent {
     pub(super) fn duration(&self) -> Option<Rational> {
         let q = match &self.kind {

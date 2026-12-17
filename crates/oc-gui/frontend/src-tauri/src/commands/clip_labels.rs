@@ -138,7 +138,7 @@ pub(crate) async fn clip_label(
     base: Base,
     edit: LabelEdit,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     edit.validate()?;
     let (project, source) = {
         let inner = state.lock_inner();
@@ -154,6 +154,7 @@ pub(crate) async fn clip_label(
     .map_err(publication)?;
     let next = next?;
     edit.publish(base, &mut state.lock_inner(), next)
+        .map(Into::into)
 }
 
 #[cfg(test)]

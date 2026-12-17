@@ -9,17 +9,19 @@ use std::sync::{
 use oc_dsl::{
     ast::{Project, TimeRange},
     authored::{self, ClipId, PlacementId, TrackId},
+    position::Position,
     timing::ProjectClock,
+    units::Rational,
 };
 use oc_sample::store::SampleReceipt;
 use serde_json::{Value, json};
 
-use super::clip_scoped::Ids;
 use super::sample_market::{
     SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
     unique_name,
 };
 use super::shared::{DocumentBase, ProjectSnapshot, project_root, resync_with_undo, snapshot};
+use super::{clip_create, clip_scoped::Ids};
 use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
 use crate::state::{
@@ -67,6 +69,14 @@ struct Ticket {
     clock: ProjectClock,
     frame: u64,
     rate: u32,
+    start: Option<Rational>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementTarget {
+    track_id: Option<TrackId>,
+    start: String,
 }
 
 impl Ticket {
@@ -74,9 +84,12 @@ impl Ticket {
         inner: &AppStateInner,
         track: Option<&str>,
         expected: Option<DocumentBase>,
+        placement: Option<&PlacementTarget>,
     ) -> Result<Self, SampleCommandError> {
         let base = DocumentBase::capture(inner);
-        if expected.is_some_and(|expected| !expected.matches(inner)) {
+        if expected.is_some_and(|expected| !expected.matches(inner))
+            || (placement.is_some() && expected.is_none())
+        {
             return Err(stale());
         }
         base.check(inner)?;
@@ -87,15 +100,29 @@ impl Ticket {
             )
         })?;
         let root = project_root(inner).ok_or_else(stale)?;
-        let (target, clock) = if let Some(document) = &inner.authored {
+        let (target, clock, start) = if let Some(document) = &inner.authored {
             let project = &document.project;
-            let track = track.and_then(|name| {
-                project
-                    .tracks
-                    .iter()
-                    .find(|row| row.name == name)
-                    .map(|row| row.id)
-            });
+            let (track, start) = if let Some(placement) = placement {
+                if placement
+                    .track_id
+                    .is_some_and(|id| !project.tracks.iter().any(|row| row.id == id))
+                {
+                    return Err(stale());
+                }
+                (
+                    placement.track_id,
+                    Some(clip_create::musical_start(project, &placement.start)?),
+                )
+            } else {
+                let track = track.and_then(|name| {
+                    project
+                        .tracks
+                        .iter()
+                        .find(|row| row.name == name)
+                        .map(|row| row.id)
+                });
+                (track, None)
+            };
             (
                 Target::Authored {
                     project: project.clone(),
@@ -103,8 +130,12 @@ impl Ticket {
                     track,
                 },
                 ProjectClock::new(&project.properties())?,
+                start,
             )
         } else {
+            if placement.is_some() {
+                return Err(stale());
+            }
             let track = track
                 .filter(|name| inner.project.tracks.iter().any(|row| row.name == *name))
                 .map(str::to_owned);
@@ -114,6 +145,7 @@ impl Ticket {
                     track,
                 },
                 ProjectClock::new(&inner.project.properties)?,
+                None,
             )
         };
         Ok(Self {
@@ -124,6 +156,7 @@ impl Ticket {
             clock,
             frame: inner.audio.timeline_cursor_frame(),
             rate: inner.audio.sample_rate,
+            start,
         })
     }
 
@@ -138,6 +171,21 @@ impl Ticket {
     fn range(&self, seconds: f64) -> Result<TimeRange, String> {
         if !seconds.is_finite() || seconds <= 0.0 {
             return Err("The sample has no playable duration.".into());
+        }
+        if let Some(start) = self.start {
+            let q = start.to_f64();
+            let origin = self.clock.seconds_at_quarter(q)?;
+            let end = self
+                .clock
+                .quarter_at_seconds(origin + seconds)?
+                .max(q + MIN_CLIP_QUARTERS);
+            let meter = self
+                .clock
+                .meter_at_bar(self.clock.bar_beat_floor_at_quarter(q)?.bar)?;
+            return Ok(TimeRange {
+                start: Position::from_quarters(start),
+                end: grid_end(&self.clock, end, meter.denominator.into())?,
+            });
         }
         let position = self.clock.position_at_sample(self.frame, self.rate)?;
         let start = self.clock.bar_beat_floor_at_quarter(position.quarter)?;
@@ -154,6 +202,24 @@ impl Ticket {
             position.signature.denominator.into(),
         )?;
         Ok(TimeRange { start, end })
+    }
+
+    fn authored_position(&self, position: Position) -> Result<Position, String> {
+        if !position.is_legacy() || position.subdivision == 0 {
+            return Ok(position);
+        }
+        // Authored positions represent their notated subdivision as an exact residual.
+        let meter = self.clock.meter_at_bar(position.bar)?;
+        let residual = Rational::new(
+            i128::from(position.subdivision),
+            i128::from(meter.denominator),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Position::anchored_quarters(
+            position.bar,
+            position.beat,
+            residual,
+        ))
     }
 
     fn candidate(
@@ -193,25 +259,7 @@ impl Ticket {
                 track,
             } => {
                 let mut ids = Ids::for_project(&project, ClipId(0))?;
-                let row = if let Some(id) = track {
-                    project
-                        .tracks
-                        .iter()
-                        .position(|row| row.id == id)
-                        .ok_or_else(stale)?
-                } else {
-                    let name = unique_name("Samples", |name| {
-                        project.tracks.iter().any(|row| row.name == name)
-                    });
-                    project.tracks.push(authored::TrackRow {
-                        id: TrackId(ids.next()?),
-                        name,
-                        color: None,
-                        muted: false,
-                        placements: vec![],
-                    });
-                    project.tracks.len() - 1
-                };
+                let row = clip_create::row(&mut project, &mut ids, track, "Samples")?;
                 let name = unique_name(sample_name(name), |name| {
                     project.definitions().any(|clip| clip.name == name)
                 });
@@ -243,29 +291,14 @@ impl Ticket {
                     })),
                 };
                 let track = &mut project.tracks[row];
-                track.placements.push(authored::Placement {
-                    id: PlacementId(ids.next()?),
-                    name: None,
-                    content: authored::PlacedContent::Inline(Box::new(clip)),
-                    pass: authored::ProjectRange {
-                        start: range.start,
-                        end: range.end,
+                track.placements.push(clip_create::placement(
+                    PlacementId(ids.next()?),
+                    authored::PlacedContent::Inline(Box::new(clip)),
+                    authored::ProjectRange {
+                        start: self.authored_position(range.start)?,
+                        end: self.authored_position(range.end)?,
                     },
-                    offset: None,
-                    loop_length: None,
-                    fades: authored::BoundaryFades {
-                        fade_in: None,
-                        fade_out: None,
-                        fade_in_curve: None,
-                        fade_out_curve: None,
-                        crossfade: None,
-                    },
-                    trim: None,
-                    take_group: None,
-                    take: None,
-                    stereo_offset: None,
-                    muted: false,
-                });
+                ));
                 let track = track.name.clone();
                 project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
                 let next = Candidate::from_edit(project, |canonical| {
@@ -409,12 +442,22 @@ pub(super) fn prepare(
     base: Option<DocumentBase>,
     resolve: impl FnOnce() -> Result<Input, SampleCommandError>,
 ) -> Result<Value, SampleCommandError> {
+    prepare_targeted(state, track, base, None, resolve)
+}
+
+pub(super) fn prepare_targeted(
+    state: &AppState,
+    track: Option<&str>,
+    base: Option<DocumentBase>,
+    placement: Option<&PlacementTarget>,
+    resolve: impl FnOnce() -> Result<Input, SampleCommandError>,
+) -> Result<Value, SampleCommandError> {
     let slot = &state.sample_add;
     let _preparing = slot.preparing.try_lock().map_err(|_| SampleCommandError {
         code: Some("sample_add_busy"),
         message: "Wait for the current sample to finish preparing.".into(),
     })?;
-    let mut ticket = Ticket::capture(&state.lock_inner(), track, base)?;
+    let mut ticket = Ticket::capture(&state.lock_inner(), track, base, placement)?;
     let previous = slot
         .pending
         .0
@@ -529,7 +572,8 @@ pub(super) fn place_existing(
     seconds: f64,
     requested: Option<&str>,
 ) -> Result<(ProjectSnapshot, String), String> {
-    let mut ticket = Ticket::capture(inner, requested, None).map_err(|error| error.message)?;
+    let mut ticket =
+        Ticket::capture(inner, requested, None, None).map_err(|error| error.message)?;
     let (candidate, track) = ticket
         .candidate(path, name, seconds)
         .map_err(|error| error.message)?;

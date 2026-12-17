@@ -104,6 +104,39 @@ fn journal_appends_truncates_and_reopens_with_its_cursor_and_head() {
 }
 
 #[test]
+fn a_captured_history_page_spans_the_journal_and_memory_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&project_file(dir.path())).unwrap();
+    journal
+        .append(&(1..=200).map(entry).collect::<Vec<_>>())
+        .unwrap();
+    journal.write_state(130, SOURCE).unwrap();
+    let mut stack = UndoStack::new();
+    stack.attach_journal(journal).unwrap();
+    let properties = Default::default();
+
+    // The oldest two entries and newest six entries are outside the window.
+    // A clear rewrites the journal, but an in-flight read owns its file range.
+    let older = stack.capture_history_page(Some(4), 4, &properties).unwrap();
+    let newer = stack.capture_history_page(None, 8, &properties).unwrap();
+    assert_eq!(stack.clear_older(100).unwrap(), 100);
+    for (read, indexes, applied) in [(older, 1..=4, true), (newer, 193..=200, false)] {
+        let page = read.read().unwrap();
+        assert_eq!((page.total, page.applied), (200, 130));
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| (entry.index, entry.timestamp, entry.applied))
+                .collect::<Vec<_>>(),
+            indexes
+                .rev()
+                .map(|index| (index, index as u64 * 10, applied))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
 fn a_failed_index_write_rewinds_the_entries_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = project_file(dir.path());
@@ -1272,11 +1305,15 @@ fn a_history_page_entry_carries_typed_changes_and_no_display_text() {
     let state = opened(dir.path(), SOURCE);
     let mut inner = state.lock_inner();
     set_tempo(&mut inner, 132.0);
-    inner.sync_history();
+    // Reading the live window must not flush or require already synced edits.
+    assert!(inner.undo.is_dirty());
+    let storage_before = inner.undo.history_info().bytes;
     let page = inner
         .undo
         .history_page(None, 64, &inner.project.properties)
         .unwrap();
+    assert!(inner.undo.is_dirty());
+    assert_eq!(inner.undo.history_info().bytes, storage_before);
     let entry = &page.entries[0];
     assert_eq!(
         entry.changes.changes,

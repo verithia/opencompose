@@ -85,6 +85,41 @@ fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
     assert!(file.is_file(), "redo keeps its media");
 }
 
+#[test]
+fn a_targeted_local_sample_keeps_the_exact_drop_position_and_track() {
+    let project = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let file = library.path().join("hit.wav");
+    std::fs::write(&file, wave()).unwrap();
+    let state = authored_state(&project.path().join("song.ocp"), "@track A\n@track B\n");
+    let (base, track) = {
+        let inner = state.lock_inner();
+        (
+            DocumentBase::capture(&inner),
+            inner.authored.as_ref().unwrap().project.tracks[1].id,
+        )
+    };
+    let target = PlacementTarget {
+        track_id: Some(track),
+        start: "7/3q".into(),
+    };
+    let ticket = prepare_targeted(&state, None, Some(base), Some(&target), || {
+        Ok(Input::Local(file))
+    })
+    .unwrap();
+    let result = complete(&state, &ticket).unwrap();
+    assert_eq!(result["track"], "B");
+    let inner = state.lock_inner();
+    let rows = &inner.authored.as_ref().unwrap().project.tracks;
+    assert!(rows[0].placements.is_empty());
+    assert_eq!(rows[1].id, track);
+    assert_eq!(
+        rows[1].placements[0].pass.start,
+        Position::from_quarters(Rational::new(7, 3).unwrap())
+    );
+    assert_eq!(inner.undo.applied_level(), 1);
+}
+
 struct Audio(Vec<u8>);
 impl SampleFetch for Audio {
     fn get(&self, _: &str, max: usize) -> Result<FetchResponse, FetchError> {

@@ -1,0 +1,200 @@
+//! Source-preserving edits to authored automation anchors.
+use super::{
+    clip_scoped::{self, Base, Ids, Scope, definition, target},
+    shared::ProjectSnapshot,
+};
+use crate::state::{AppState, clip_document::Issue};
+use oc_dsl::{
+    ast::Curve,
+    authored::{
+        AutomationClip, AutomationPoint, Bezier, ClipContent, ClipId, PlacementId, PointId,
+        Project, Value,
+    },
+    position::{Position, PositionContext, parse_position},
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AutomationPointsRequest {
+    base: Base,
+    placement_id: PlacementId,
+    clip_id: ClipId,
+    scope: Scope,
+    change: Change,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    Insert {
+        position: String,
+        value: Value,
+        curve: Option<Curve>,
+    },
+    Update {
+        point_id: PointId,
+        position: Option<String>,
+        value: Option<Value>,
+        shape: Option<Shape>,
+    },
+    Delete {
+        point_id: PointId,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shape {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    curve: Option<Curve>,
+    curvature: Option<f64>,
+    tension: Option<f64>,
+    bezier: Option<Bezier>,
+}
+
+fn automation(content: &ClipContent) -> Result<&AutomationClip, Issue> {
+    match content {
+        ClipContent::Automation(lane) => Ok(lane),
+        _ => Err(target()),
+    }
+}
+
+fn position(text: &str) -> Result<Position, Issue> {
+    parse_position(text, PositionContext::Clip, None)
+        .map_err(|e| Issue::refusal("clip.position", e.to_string()))
+}
+
+/// The successor's old implicit position would change when this anchor moves
+/// or disappears. Keep the following anchors at their original times.
+fn pin_successor(lane: &mut AutomationClip, index: usize) -> Result<(), Issue> {
+    if lane.points.get(index).is_some_and(|p| p.position.is_none()) {
+        let at = lane.musical_anchor(index).ok_or_else(|| {
+            Issue::refusal(
+                "clip.cursor",
+                "Give the following automation anchor an explicit position in the clip source first.",
+            )
+        })?;
+        lane.points[index].position = Some(Position::from_quarters(at));
+    }
+    Ok(())
+}
+
+impl AutomationPointsRequest {
+    fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
+        if self.clip_id != ids.original {
+            return Err(target());
+        }
+        let original = project
+            .definitions()
+            .find(|c| c.id == ids.original)
+            .ok_or_else(target)?;
+        let lane = automation(&original.content)?;
+        // An occurrence copy gets fresh IDs. Look up the original ID and edit
+        // the corresponding anchor without depending on parser line numbers.
+        let existing = |id| {
+            lane.points
+                .iter()
+                .position(|p| p.id == id)
+                .ok_or_else(target)
+        };
+        let mut inserted = None;
+        let at = match &self.change {
+            Change::Update { point_id, .. } | Change::Delete { point_id } => existing(*point_id)?,
+            Change::Insert { position: text, .. } => {
+                let position = position(text)?;
+                let placement = project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.placements)
+                    .find(|p| p.id == self.placement_id)
+                    .ok_or_else(target)?;
+                let at = lane
+                    .insertion_index(project, placement, &position)
+                    .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
+                inserted = Some(position);
+                at
+            }
+        };
+        let ClipContent::Automation(lane) = &mut definition(project, clip)?.content else {
+            return Err(target());
+        };
+        match self.change {
+            Change::Insert { value, curve, .. } => {
+                pin_successor(lane, at)?;
+                lane.points.insert(
+                    at,
+                    AutomationPoint {
+                        id: PointId(ids.next()?),
+                        position: inserted,
+                        value,
+                        curve,
+                        curvature: None,
+                        tension: None,
+                        bezier: None,
+                    },
+                );
+            }
+            Change::Update {
+                position: text,
+                value,
+                shape,
+                ..
+            } => {
+                if let Some(text) = text {
+                    let position = position(&text)?;
+                    if lane.points[at].position.as_ref() != Some(&position) {
+                        pin_successor(lane, at + 1)?;
+                        lane.points[at].position = Some(position);
+                    }
+                }
+                let point = &mut lane.points[at];
+                if let Some(value) = value {
+                    point.value = value;
+                }
+                if let Some(shape) = shape {
+                    point.curve = shape.curve;
+                    point.curvature = shape.curvature;
+                    point.tension = shape.tension;
+                    point.bezier = shape.bezier;
+                }
+            }
+            Change::Delete { .. } => {
+                pin_successor(lane, at + 1)?;
+                lane.points.remove(at);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn clip_automation_points(
+    request: AutomationPointsRequest,
+    state: tauri::State<'_, AppState>,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    apply(&state, request).await.map(Into::into)
+}
+
+async fn apply(
+    state: &AppState,
+    request: AutomationPointsRequest,
+) -> Result<ProjectSnapshot, Issue> {
+    let label = match &request.change {
+        Change::Insert { .. } => "Insert automation anchor",
+        Change::Update { .. } => "Edit automation anchor",
+        Change::Delete { .. } => "Delete automation anchor",
+    };
+    clip_scoped::edit(
+        state,
+        request.base,
+        request.placement_id,
+        request.scope,
+        label,
+        move |project, id, ids, _| request.apply(project, id, ids),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests;

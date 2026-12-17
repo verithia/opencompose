@@ -106,6 +106,177 @@ fn linked_member_keeps_expression_and_sequential_controller_at_its_old_onset() {
 }
 
 #[test]
+fn batch_splits_selected_members_and_keeps_unselected_notes_and_comments() {
+    let source = SONG.replace('\n', "\r\n");
+    let doc = authored::parse(&source).unwrap();
+    let old = first(&doc).events.clone();
+    let updated = run(
+        doc,
+        &source,
+        Scope::Linked,
+        json!({"action":"batch", "changes":[
+            {"action":"update", "member":1, "event_id":old[0].id, "pitch":65,
+             "velocity":101, "start":"1/3q", "duration":"1/3q"},
+            {"action":"update", "member":0, "event_id":old[3].id, "pitch":63}
+        ]}),
+    )
+    .unwrap()
+    .unwrap();
+    let new = &first(&updated.document.project).events;
+    let EventKind::Notes {
+        pitches,
+        performance,
+    } = &new[0].kind
+    else {
+        panic!("expected the retained note");
+    };
+    let EventKind::Notes {
+        performance: old_performance,
+        ..
+    } = &old[0].kind
+    else {
+        panic!("expected the original chord");
+    };
+    assert_eq!(new[0].id, old[0].id);
+    assert_eq!(new[0].position, old[0].position);
+    assert_eq!(performance, old_performance);
+    assert_eq!(pitches[0].to_midi(), 60);
+    let EventKind::Notes {
+        pitches,
+        performance,
+    } = &new[1].kind
+    else {
+        panic!("expected the moved note");
+    };
+    assert!(old.iter().all(|event| event.id != new[1].id));
+    assert_eq!(new[1].position, Some(position("1/3q").unwrap()));
+    assert_eq!(performance.duration, Some(gate("1/3q").unwrap()));
+    assert_eq!(performance.velocity, Some(101));
+    assert_eq!(pitches[0].to_midi(), 65);
+    assert_eq!(new[2].id, old[1].id);
+    assert_eq!(new[2].position, Some(position("1q").unwrap()));
+    assert_eq!(new[3], old[2]);
+    assert_eq!(new[4].id, old[3].id);
+    assert_eq!(updated.source.matches("// chord\r\n").count(), 1);
+    assert!(updated.source.contains("v=80 // chord\r\n    @1/3q F4"));
+    assert!(updated.source.contains("cc1 32 // controller\r\n"));
+    assert_eq!(authored::parse(&updated.source).unwrap().clips.len(), 1);
+}
+
+#[test]
+fn batch_updates_adjacent_events_at_their_old_onsets_and_keeps_whole_chords() {
+    let source = SONG.replace("    cc1 32 // controller\n    rest q\n", "");
+    let doc = authored::parse(&source).unwrap();
+    let old = first(&doc).events.clone();
+    let updated = run(
+        doc,
+        &source,
+        Scope::Linked,
+        json!({"action":"batch", "changes":[
+            {"action":"update", "member":1, "event_id":old[0].id, "duration":"2q"},
+            {"action":"update", "member":0, "event_id":old[0].id, "duration":"2q"},
+            {"action":"update", "member":0, "event_id":old[1].id, "duration":"1/2q"}
+        ]}),
+    )
+    .unwrap()
+    .unwrap();
+    let new = &first(&updated.document.project).events;
+    assert_eq!(new.len(), old.len());
+    assert_eq!(new[0].id, old[0].id);
+    assert_eq!(new[0].position, None);
+    assert_eq!(length(&new[0].kind), gate("2q").unwrap());
+    assert_eq!(new[1].id, old[1].id);
+    assert_eq!(new[1].position, Some(position("1q").unwrap()));
+    assert_eq!(length(&new[1].kind), gate("1/2q").unwrap());
+}
+
+#[test]
+fn a_batch_refuses_if_splitting_would_move_a_tempo_dependent_sequential_event() {
+    let source = SONG.replace("[C4 E4]", "@0.25s [C4 E4]");
+    let doc = authored::parse(&source).unwrap();
+    let chord = first(&doc).events[0].id;
+    let issue = run(
+        doc,
+        &source,
+        Scope::Linked,
+        json!({"action":"batch", "changes":[
+            {"action":"update", "member":1, "event_id":chord, "duration":"2q"}
+        ]}),
+    )
+    .unwrap_err();
+    assert_eq!(issue.code, "clip.cursor");
+}
+
+#[test]
+fn batch_member_delete_and_pitch_edit_isolate_and_undo_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let song = SONG.replace("    cc1 32 // controller\n", "");
+    let snap = crate::commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Song.ocp"),
+        Candidate::parse(song.clone()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let doc = snap.authored.unwrap().project;
+    let old = &first(&doc).events;
+    let base = || {
+        serde_json::from_value::<Base>(json!({
+            "document_start":snap.document_start, "revision":snap.revision,
+            "content_epoch":snap.content_epoch, "save_epoch":snap.save_epoch
+        }))
+        .unwrap()
+    };
+    let edit = |member, event_id| {
+        run(
+            doc.clone(),
+            &song,
+            Scope::Occurrence,
+            json!({"action":"batch", "changes":[
+                {"action":"delete", "member":0, "event_id":old[0].id},
+                {"action":"update", "member":member, "event_id":event_id, "pitch":63}
+            ]}),
+        )
+    };
+    assert_eq!(edit(1, old[2].id).unwrap_err().code, "clip.target");
+    assert_eq!(edit(0, EventId(u64::MAX)).unwrap_err().code, "clip.target");
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, song);
+    let next = edit(0, old[2].id).unwrap().unwrap();
+    assert_eq!(next.document.project.clips.len(), 2);
+    assert_eq!(next.document.project.clips[0], doc.clips[0]);
+    let ClipContent::Instrument(body) = &next.document.project.clips[1].content else {
+        panic!("expected an instrument clip");
+    };
+    let copied = &body.instruments[0].events;
+    let EventKind::Notes { pitches, .. } = &copied[0].kind else {
+        panic!("expected the retained chord member");
+    };
+    assert_eq!(pitches.iter().map(Pitch::to_midi).collect::<Vec<_>>(), [64]);
+    assert_eq!(copied[2].position, old[2].position);
+    assert_ne!(copied[0].id, old[0].id);
+    assert!(next.source.contains("[C4 E4] q v=80 // chord"));
+    base()
+        .publish(&mut inner, Some(next), "Edit clip notes")
+        .unwrap();
+    let published = inner.dsl_source.clone();
+    assert_eq!(
+        base()
+            .publish(&mut inner, edit(0, old[2].id).unwrap(), "Stale")
+            .unwrap_err()
+            .code,
+        "clip.stale"
+    );
+    assert_eq!(inner.dsl_source, published);
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, song);
+}
+
+#[test]
 fn one_occurrence_is_one_undo_and_stale_snapshots_cannot_commit() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();

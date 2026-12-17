@@ -30,6 +30,8 @@ use crate::render_thread::{RenderCommand, RenderThreadHandle, StreamingPlayback}
 #[cfg(test)]
 use oc_engine::render_cache::RangeRenderRequest;
 
+pub(crate) mod clip_track_solo;
+
 // ============================================================================
 // Shared playback state (lock-free, used by audio callback)
 // ============================================================================
@@ -136,6 +138,7 @@ pub struct AudioState {
     /// Take auditioned through the live render thread. Session state: it never
     /// reaches the DSL, so it cannot survive into an export.
     pub(crate) take_solo: Option<(String, u32)>,
+    pub(crate) clip_track_solo: Option<clip_track_solo::ClipTrackSolo>,
     /// Count-in queued for the next play.
     pub(crate) pending_count_in: Option<oc_audio::click::CountInPlan>,
     /// Legacy: Cached render — stays alive across pause/resume (used for previews + export)
@@ -502,6 +505,7 @@ impl AudioState {
             recorder: crate::record::Recorder::default(),
             midi_recorder: crate::midi_record::MidiRecorder::default(),
             take_solo: None,
+            clip_track_solo: None,
             pending_count_in: None,
             playback: None,
             audition_playback: None,
@@ -2797,6 +2801,9 @@ impl AudioState {
     /// other passes of its group are muted, but the document keeps every flag
     /// the user wrote, so an export never hears the audition.
     fn project_for_playback(&self, project: &Project) -> Project {
+        if let Some(selection) = &self.clip_track_solo {
+            return selection.score.clone();
+        }
         let Some((track, take)) = self.take_solo.as_ref() else {
             return project.clone();
         };
@@ -2833,6 +2840,16 @@ impl AudioState {
         self.build_floor = crate::build_progress::retire();
         self.settle_cursor_on(project);
         self.retime_loop_on(&project.properties);
+    }
+
+    pub(crate) fn refresh_clip_track_solo(
+        &mut self,
+        project: &oc_dsl::authored::Project,
+        full: &Project,
+    ) {
+        if let Some(selection) = self.clip_track_solo.take() {
+            self.clip_track_solo = selection.refresh(project, full);
+        }
     }
 
     fn queued_root(&self) -> Option<crate::render_thread::LoadRoot> {

@@ -34,6 +34,12 @@ pub enum Repeat {
 }
 
 #[derive(Debug, Clone)]
+pub enum Boundary {
+    Start(Position),
+    End(Position),
+}
+
+#[derive(Debug, Clone)]
 pub enum Edit {
     Move {
         id: PlacementId,
@@ -50,6 +56,10 @@ pub enum Edit {
         id: PlacementId,
         start: Position,
         scope: Scope,
+    },
+    TrimBoundary {
+        id: PlacementId,
+        boundary: Boundary,
     },
     Slip {
         id: PlacementId,
@@ -158,6 +168,23 @@ pub struct Gesture {
     edits: Vec<Edit>,
 }
 
+/// The staged project and source checked together by the editor.
+#[derive(Debug)]
+pub struct CheckedPreview {
+    project: Project,
+    source: String,
+}
+
+impl CheckedPreview {
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn into_parts(self) -> (Project, String) {
+        (self.project, self.source)
+    }
+}
+
 impl Editor {
     pub fn new(project: Project, history_capacity: usize) -> Result<Self> {
         Self::with_capabilities(
@@ -219,7 +246,7 @@ impl Editor {
             .checked_add(1)
             .ok_or(EditError::Limit)
     }
-    fn stage(&self, g: &Gesture) -> Result<Candidate> {
+    fn stage(&self, g: &Gesture) -> Result<(Candidate, String)> {
         self.stage_with_limit(
             g,
             crate::source_map::SourceLimits::default()
@@ -227,7 +254,7 @@ impl Editor {
                 .max_decoded_bytes,
         )
     }
-    fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+    fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<(Candidate, String)> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -264,17 +291,22 @@ impl Editor {
         }
         // The strict reader enforces text-only size and spelling constraints
         // before a newly generated name or position enters history.
-        serialize_checked(p).map_err(|e| EditError::Source(Box::new(e)))?;
-        Ok(candidate)
+        let source = serialize_checked(p).map_err(|e| EditError::Source(Box::new(e)))?;
+        Ok((candidate, source))
     }
     pub fn preview(&self, g: &Gesture) -> Result<Project> {
-        Ok(self.stage(g)?.snapshot.project)
+        Ok(self.preview_with_source(g)?.project)
+    }
+    pub fn preview_with_source(&self, g: &Gesture) -> Result<CheckedPreview> {
+        let (candidate, source) = self.stage(g)?;
+        Ok(CheckedPreview {
+            project: candidate.snapshot.project,
+            source,
+        })
     }
     pub fn commit(&mut self, g: Gesture) -> Result<u64> {
-        let mut c = self.stage(&g)?;
-        if c.snapshot.project == self.active.project
-            && serialize(&c.snapshot.project) == serialize(&self.active.project)
-        {
+        let (mut c, source) = self.stage(&g)?;
+        if c.snapshot.project == self.active.project && source == serialize(&self.active.project) {
             return Ok(self.project().revision);
         }
         let revision = self.next()?;
@@ -386,6 +418,7 @@ impl Candidate {
             Edit::Trim { id, start, scope } => {
                 self.shift(*id, placement::Change::Trim, start, *scope)?
             }
+            Edit::TrimBoundary { id, boundary } => self.trim_boundary(*id, boundary)?,
             Edit::Slip { id, offset } => p.placed_mut(*id)?.offset = *offset,
             Edit::Repeat { id, total } => self.repeat(*id, *total)?,
             Edit::Split { id, at, right_name } => self.split(*id, at, right_name.clone())?,

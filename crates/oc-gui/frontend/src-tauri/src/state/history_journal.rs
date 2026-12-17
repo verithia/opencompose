@@ -16,7 +16,7 @@ use super::{
     AppStateInner, HISTORY_PAGE, MAX_UNDO, NEXT_ENTRY_ID, UndoEdit, UndoEntry, UndoHistoryEntry,
     UndoScope, UndoStack, entry_changes,
 };
-use crate::edit_history::journal::{self, Journal, StoredEntry};
+use crate::edit_history::journal::{self, Journal, JournalRange, StoredEntry};
 use crate::edit_history::{
     Author, Brief, EditCause, HistoryMark, MAX_OUTSIDE_COUNT, MAX_OUTSIDE_ENTRIES, OutsideChanges,
     OutsideEntry,
@@ -133,6 +133,38 @@ pub struct HistoryPage {
     pub journaled: bool,
 }
 
+/// A bounded view of the live window and any older or newer journal rows it
+/// does not hold. Resolving it does not need the project lock.
+pub(crate) struct HistoryPageRead {
+    page: HistoryPage,
+    start: usize,
+    below: Option<JournalRange>,
+    window: Vec<StoredEntry>,
+    above: Option<JournalRange>,
+    properties: ProjectProperties,
+}
+
+impl HistoryPageRead {
+    pub(crate) fn read(self) -> Result<HistoryPage, HistoryError> {
+        let mut page = self.page;
+        page.entries = self
+            .below
+            .into_iter()
+            .flat_map(JournalRange::entries)
+            .chain(self.window.into_iter().map(Ok))
+            .chain(self.above.into_iter().flat_map(JournalRange::entries))
+            .enumerate()
+            .map(|(offset, entry)| {
+                entry.map(|entry| {
+                    page_entry(self.start + offset, page.applied, entry, &self.properties)
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        page.entries.reverse();
+        Ok(page)
+    }
+}
+
 /// Where the history lives and what it occupies.
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryInfo {
@@ -140,6 +172,8 @@ pub struct HistoryInfo {
     pub applied: usize,
     pub journaled: bool,
     pub bytes: u64,
+    /// The periodic journal writer still has changes to commit.
+    pub pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -701,51 +735,84 @@ impl UndoStack {
         Ok(self.undo.last().map(|entry| entry.tag.clone()))
     }
 
-    /// Up to `limit` (at most one page) entries older than level `before`,
-    /// newest first. With a journal the window must be synced. Only the
-    /// returned entries decode their patches.
+    /// Capture up to one page. New and merged entries come from the live
+    /// window even if the periodic writer has yet to commit them.
+    pub(crate) fn capture_history_page(
+        &self,
+        before: Option<usize>,
+        limit: usize,
+        properties: &ProjectProperties,
+    ) -> Result<HistoryPageRead, HistoryError> {
+        let total = self.total_levels();
+        let applied = self.applied_level();
+        let end = before.unwrap_or(total).min(total);
+        let start = end.saturating_sub(limit.clamp(1, HISTORY_PAGE));
+        let journal_range = |from, to| {
+            (from < to)
+                .then(|| {
+                    self.journal
+                        .as_ref()
+                        .ok_or(HistoryError::NotJournaled)?
+                        .capture_range(from..to)
+                        .map_err(io_text)
+                })
+                .transpose()
+        };
+        let window_end = applied + self.redo.len();
+        let window = (start.max(self.below)..end.min(window_end))
+            .map(|position| {
+                if position < applied {
+                    stored(&self.undo[position - self.below], false)
+                } else {
+                    stored(&self.redo[window_end - 1 - position], true)
+                }
+            })
+            .collect();
+        Ok(HistoryPageRead {
+            start,
+            below: journal_range(start, end.min(self.below))?,
+            window,
+            above: journal_range(start.max(window_end), end)?,
+            properties: properties.clone(),
+            page: HistoryPage {
+                entries: Vec::new(),
+                total,
+                applied,
+                journaled: self.journal.is_some(),
+            },
+        })
+    }
+
+    #[cfg(test)]
     pub fn history_page(
         &self,
         before: Option<usize>,
         limit: usize,
         properties: &ProjectProperties,
     ) -> Result<HistoryPage, HistoryError> {
-        let total = self.total_levels();
-        let applied = self.applied_level();
-        let end = before.unwrap_or(total).min(total);
-        let start = end.saturating_sub(limit.clamp(1, HISTORY_PAGE));
-        let entries = match self.journal.as_ref() {
-            Some(journal) => journal
-                .read_range(start..end)
-                .map_err(io_text)?
-                .into_iter()
-                .enumerate()
-                .map(|(offset, entry)| page_entry(start + offset, applied, entry, properties))
-                .rev()
-                .collect(),
-            None => {
-                let all = self.history(properties);
-                all[start..end].iter().rev().cloned().collect()
-            }
-        };
-        Ok(HistoryPage {
-            entries,
-            total,
-            applied,
-            journaled: self.journal.is_some(),
-        })
+        self.capture_history_page(before, limit, properties)?.read()
+    }
+
+    pub(crate) fn history_storage_path(&self) -> Option<&Path> {
+        self.journal.as_ref().map(Journal::dir)
     }
 
     pub fn history_info(&self) -> HistoryInfo {
+        let mut info = self.history_storage_snapshot();
+        info.bytes = self.journal.as_ref().map(Journal::bytes).unwrap_or(0);
+        info
+    }
+
+    pub(crate) fn history_storage_snapshot(&self) -> HistoryInfo {
         HistoryInfo {
             total: self.total_levels(),
             applied: self.applied_level(),
             journaled: self.journal.is_some(),
-            bytes: self.journal.as_ref().map(Journal::bytes).unwrap_or(0),
+            bytes: 0,
+            pending: self.journaled() && self.is_dirty(),
             path: self
-                .journal
-                .as_ref()
-                .map(|journal| journal.dir().display().to_string()),
+                .history_storage_path()
+                .map(|path| path.display().to_string()),
         }
     }
 

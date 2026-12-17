@@ -1,8 +1,5 @@
 //! Edits address authored events and chord members, never projected MIDI.
-use super::{
-    clip_scoped::{self, Base, Ids, Scope, body, target},
-    shared::ProjectSnapshot,
-};
+use super::clip_scoped::{self, Base, Ids, Scope, body, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
@@ -15,6 +12,8 @@ use oc_dsl::{
     units::Rational,
 };
 use serde::Deserialize;
+
+mod batch;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +49,9 @@ enum Change {
     },
     Delete {
         event_id: EventId,
+    },
+    Batch {
+        changes: Vec<batch::MemberChange>,
     },
 }
 
@@ -89,6 +91,13 @@ fn length(kind: &EventKind) -> Rational {
     .unwrap_or(Rational::from_i128(1))
 }
 
+fn cursor_refusal() -> Issue {
+    Issue::refusal(
+        "clip.cursor",
+        "Set an explicit position for the following event in the clip source first.",
+    )
+}
+
 // A sequential follower (including a controller or a rest) must stay at its
 // old onset. Never bake a tempo-dependent onset from one placement into all.
 fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position, Issue> {
@@ -98,16 +107,12 @@ fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position,
         .unwrap_or(0);
     let mut cursor = match &events[at].position {
         None => Rational::zero(),
-        Some(p) => p
-            .exact()
-            .filter(|e| e.time.is_zero() && !e.anchored)
-            .ok_or_else(|| {
-                Issue::refusal(
-                    "clip.cursor",
-                    "Set an explicit position for the following event in the clip source first.",
-                )
-            })?
-            .musical,
+        Some(p) => {
+            p.exact()
+                .filter(|e| e.time.is_zero() && !e.anchored)
+                .ok_or_else(cursor_refusal)?
+                .musical
+        }
     };
     for e in &events[at..] {
         cursor = cursor
@@ -128,6 +133,11 @@ impl NoteRequest {
             .iter()
             .position(|p| p.id == self.instrument_id)
             .ok_or_else(target)?;
+        let batch = if let Change::Batch { changes } = &self.change {
+            Some(batch::locate(&original[part].events, changes)?)
+        } else {
+            None
+        };
         let at = match &self.change {
             Change::Update { event_id, .. } | Change::Delete { event_id } => original[part]
                 .events
@@ -146,6 +156,14 @@ impl NoteRequest {
         let instrument = body.instruments.get_mut(part).ok_or_else(target)?;
         let events = &mut instrument.events;
         match self.change {
+            Change::Batch { changes } => batch::apply(
+                events,
+                changes,
+                batch.ok_or_else(target)?,
+                body.step,
+                inferred,
+                ids,
+            )?,
             Change::Channel { channel } => instrument.midi_channel = channel,
             Change::Insert {
                 pitch,
@@ -257,11 +275,12 @@ pub async fn clip_notes(
     state: tauri::State<'_, AppState>,
     base: Base,
     request: NoteRequest,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     let label = match &request.change {
         Change::Insert { .. } => "Insert clip note",
         Change::Delete { .. } => "Delete clip event",
         Change::Update { .. } => "Edit clip note",
+        Change::Batch { .. } => "Edit clip notes",
         Change::Channel { .. } => "Instrument MIDI channel",
     };
     clip_scoped::edit(
@@ -273,6 +292,7 @@ pub async fn clip_notes(
         move |project, id, ids, _| request.apply(project, id, ids),
     )
     .await
+    .map(Into::into)
 }
 
 #[cfg(test)]

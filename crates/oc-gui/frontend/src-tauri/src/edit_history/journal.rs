@@ -332,6 +332,38 @@ struct Row {
     len: u64,
 }
 
+/// Entries already indexed in an append-only file. Holding the open file
+/// keeps the range readable even if clearing history replaces the directory.
+pub(crate) struct JournalRange {
+    file: Option<File>,
+    rows: Vec<Row>,
+}
+
+impl JournalRange {
+    pub(crate) fn entries(mut self) -> impl Iterator<Item = io::Result<StoredEntry>> {
+        self.rows.into_iter().map(move |row| {
+            let file = self.file.as_mut().expect("a nonempty range opens the file");
+            let len = usize::try_from(row.len)
+                .map_err(|_| io::Error::other("history entry is too large"))?;
+            // Each record holds two bounded patches encoded as base64, plus metadata.
+            let patch_limit = oc_dsl::diff::compressed::CodecLimits::default().max_encoded_bytes;
+            let max_line = 2 * (patch_limit.div_ceil(3) * 4) + 1024 * 1024;
+            if len > max_line {
+                return Err(io::Error::other("history entry is too large"));
+            }
+            file.seek(SeekFrom::Start(row.offset))?;
+            let mut bytes = vec![0; len];
+            file.read_exact(&mut bytes)?;
+            let entry: StoredEntry = serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::other(format!("history entry: {error}")))?;
+            if entry.id != row.id {
+                return Err(io::Error::other("history index does not match its entries"));
+            }
+            Ok(entry)
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct StateFile {
     version: u32,
@@ -474,27 +506,21 @@ impl Journal {
 
     /// Read the entries at `range`, oldest first, with one open of the file.
     pub fn read_range(&self, range: std::ops::Range<usize>) -> io::Result<Vec<StoredEntry>> {
+        self.capture_range(range)?.entries().collect()
+    }
+
+    pub(crate) fn capture_range(&self, range: std::ops::Range<usize>) -> io::Result<JournalRange> {
         let rows = self
             .rows
             .get(range)
             .ok_or_else(|| io::Error::other("history position out of range"))?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut file = File::open(self.dir.join(ENTRIES))?;
-        rows.iter()
-            .map(|row| {
-                file.seek(SeekFrom::Start(row.offset))?;
-                let mut bytes = vec![0; row.len as usize];
-                file.read_exact(&mut bytes)?;
-                let entry: StoredEntry = serde_json::from_slice(&bytes)
-                    .map_err(|error| io::Error::other(format!("history entry: {error}")))?;
-                if entry.id != row.id {
-                    return Err(io::Error::other("history index does not match its entries"));
-                }
-                Ok(entry)
-            })
-            .collect()
+        let file = (!rows.is_empty())
+            .then(|| File::open(self.dir.join(ENTRIES)))
+            .transpose()?;
+        Ok(JournalRange {
+            file,
+            rows: rows.to_vec(),
+        })
     }
 
     /// Drop every entry from `len` on; their lines stay in the entries file.

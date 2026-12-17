@@ -1884,6 +1884,10 @@ impl AppStateInner {
     }
 
     fn refresh_history_audio(&mut self) {
+        if let Some(document) = &self.authored {
+            self.audio
+                .refresh_clip_track_solo(&document.project, &self.project);
+        }
         if self.require_playback().is_err() {
             // An edit outside the playback subset must never leave the old
             // arrangement audible or resumable.

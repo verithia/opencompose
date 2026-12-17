@@ -63,8 +63,8 @@ impl Changes {
 pub(crate) async fn clip_sample_settings(
     request: SampleSettings,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
-    apply(&state, request).await
+) -> Result<super::clip_reply::EditReply, Issue> {
+    apply(&state, request).await.map(Into::into)
 }
 
 async fn apply(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, Issue> {

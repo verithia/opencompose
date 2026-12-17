@@ -114,6 +114,8 @@ pub fn project_root(inner: &crate::state::AppStateInner) -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Project document and its UI state.
 pub struct ProjectSnapshot {
+    #[serde(skip)]
+    pub(super) edit_patch: Option<Box<super::clip_reply::Patch>>,
     #[serde(default)]
     pub document_start: u64,
     #[serde(default)]
@@ -128,6 +130,8 @@ pub struct ProjectSnapshot {
     pub transaction_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored: Option<crate::state::clip_document::ClipDocument>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_solo_tracks: Vec<oc_dsl::authored::TrackId>,
     pub project: ast::Project,
     pub dsl_source: String,
     pub file_path: Option<String>,
@@ -181,6 +185,7 @@ where
 
 pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
     ProjectSnapshot {
+        edit_patch: None,
         document_start: inner.document_start,
         save_epoch: inner.save_epoch,
         content_epoch: inner.content_epoch,
@@ -188,6 +193,11 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         workspace_scope: None,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
         authored: inner.authored.clone(),
+        clip_solo_tracks: inner
+            .audio
+            .clip_track_solo
+            .as_ref()
+            .map_or_else(Vec::new, |solo| solo.tracks.clone()),
         track_count: inner.track_count(),
         duration_seconds: crate::project_extent::arrangement_seconds(&inner.project).unwrap_or(0.0),
         project: inner.project.clone(),

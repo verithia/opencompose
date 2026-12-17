@@ -13,7 +13,7 @@ use crate::{
 use oc_dsl::{
     authored::{
         self,
-        ops::{Edit, Editor, Scope},
+        ops::{Boundary, Edit, Editor, Scope},
     },
     position::{PositionContext, parse_position},
 };
@@ -25,7 +25,8 @@ pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
 mod splice;
 mod targets;
-pub(crate) use splice::{append_placement, isolate, labels};
+pub(crate) use splice::{MixOwner, mix_property};
+pub(crate) use splice::{append_definitions, append_placement, insert_track, isolate, labels};
 pub(crate) use targets::TargetIndex;
 pub(crate) use targets::replacement;
 #[cfg(test)]
@@ -38,10 +39,22 @@ pub enum Action {
     MakeUnique,
     Mute,
     Unmute,
+    Trim,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Edge {
+    Start,
+    End,
 }
 
 fn action_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
     <Action as schemars::JsonSchema>::json_schema(generator)
+}
+
+fn edge_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+    <Edge as schemars::JsonSchema>::json_schema(generator)
 }
 
 typed_arguments! {
@@ -54,6 +67,12 @@ typed_arguments! {
         pub track_id:Option<u64>,
         /// Project position for move, such as 3:1.
         pub start:Option<String>,
+        /// Placement boundary for trim.
+        #[serde(default)]
+        #[schemars(schema_with="edge_schema")]
+        pub edge:Option<Edge>,
+        /// Project position of the trimmed boundary, such as 3:1.
+        pub position:Option<String>,
         /// New clip name for make_unique.
         pub name:Option<String>,
         /// Current content_epoch from project_get. Required after an edit inside a transaction.
@@ -110,15 +129,35 @@ impl ClipOperation {
         source: &str,
     ) -> Result<Candidate, Issue> {
         let id = authored::PlacementId(self.placement_id);
-        let op = match (&self.action, self.track_id, &self.start, &self.name) {
-            (Action::Move, Some(track), Some(start), None) => Edit::Move {
+        let at = |text| {
+            parse_position(text, PositionContext::Project, Some(&project.properties()))
+                .map_err(|error| Issue::refusal("clip.position", error.to_string()))
+        };
+        let op = match (
+            &self.action,
+            self.track_id,
+            &self.start,
+            &self.name,
+            &self.edge,
+            &self.position,
+        ) {
+            (Action::Move, Some(track), Some(start), None, None, None) => Edit::Move {
                 id,
                 to: authored::TrackId(track),
-                start: parse_position(start, PositionContext::Project, Some(&project.properties()))
-                    .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
+                start: at(start)?,
                 scope: Scope::Single,
             },
-            (Action::Mute | Action::Unmute, None, None, None) => {
+            (Action::Trim, None, None, None, Some(edge), Some(position)) => {
+                let position = at(position)?;
+                Edit::TrimBoundary {
+                    id,
+                    boundary: match edge {
+                        Edge::Start => Boundary::Start(position),
+                        Edge::End => Boundary::End(position),
+                    },
+                }
+            }
+            (Action::Mute | Action::Unmute, None, None, None, None, None) => {
                 let muted = matches!(self.action, Action::Mute);
                 let (index, placement) = project
                     .tracks
@@ -135,14 +174,14 @@ impl ClipOperation {
                 }
                 return Candidate::from_edit(project, |_| splice::set_mute(source, index, muted));
             }
-            (Action::MakeUnique, None, None, Some(name)) => Edit::MakeClipUnique {
+            (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
                 name: name.clone(),
             },
             _ => {
                 return Err(Issue::refusal(
                     "clip.arguments",
-                    "Supply track_id and start for move, name for make_unique, and none of these for mute or unmute.",
+                    "Supply track_id and start for move, edge and position for trim, or name for make_unique. Mute and unmute take no other action fields.",
                 ));
             }
         };
@@ -154,7 +193,7 @@ impl ClipOperation {
         let editor = Editor::new(project, 1).map_err(fail)?;
         let mut gesture = editor.begin();
         gesture.push(op).map_err(fail)?;
-        let next = editor.preview(&gesture).map_err(fail)?;
+        let next = editor.preview_with_source(&gesture).map_err(fail)?;
         let index = |doc: &authored::Project| {
             doc.tracks
                 .iter()
@@ -163,10 +202,15 @@ impl ClipOperation {
                 .ok_or_else(splice::missing)
         };
         let before = index(editor.project())?;
-        let after = index(&next)?;
-        Candidate::from_edit(next, |canonical| match self.action {
-            Action::Move => splice::move_placement(source, &canonical, before, after),
-            Action::MakeUnique => isolate(source, &canonical, before),
+        let after = if matches!(self.action, Action::Move) {
+            index(next.project())?
+        } else {
+            before
+        };
+        Candidate::from_preview(next, |canonical| match self.action {
+            Action::Move => splice::move_placement(source, canonical, before, after),
+            Action::Trim => splice::trim_placement(source, canonical, before),
+            Action::MakeUnique => isolate(source, canonical, before),
             Action::Mute | Action::Unmute => Err(splice::missing()),
         })
     }

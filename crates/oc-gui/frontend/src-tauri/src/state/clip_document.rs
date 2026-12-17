@@ -342,7 +342,23 @@ impl Candidate {
         edit: impl FnOnce(String) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
         let canonical = authored::serialize_checked(&project)?;
-        let source = edit(canonical.clone())?;
+        Self::from_checked_edit(project, &canonical, |text| edit(text.to_owned()))
+    }
+
+    pub(crate) fn from_preview(
+        preview: authored::ops::CheckedPreview,
+        edit: impl FnOnce(&str) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let (project, canonical) = preview.into_parts();
+        Self::from_checked_edit(project, &canonical, edit)
+    }
+
+    fn from_checked_edit(
+        project: authored::Project,
+        canonical: &str,
+        edit: impl FnOnce(&str) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let source = edit(canonical)?;
         let (parsed, warnings) = Self::read(&source)?;
         if authored::serialize(&parsed) != canonical {
             return Err(Issue::refusal(
@@ -447,7 +463,7 @@ pub(super) fn decode_head(head: &str) -> Result<Candidate, String> {
     decode(&data)
 }
 
-fn decode(bytes: &[u8]) -> Result<Candidate, String> {
+fn decode_payload<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     let limits = SourceLimits::default().document;
     let data = bytes
         .strip_prefix(HEADER)
@@ -463,8 +479,11 @@ fn decode(bytes: &[u8]) -> Result<Candidate, String> {
     if plain.len() > limits.max_decoded_bytes {
         return Err("Clip history entry is too large".into());
     }
-    let (project, source): (authored::Project, String) =
-        serde_json::from_slice(&plain).map_err(|e| e.to_string())?;
+    serde_json::from_slice(&plain).map_err(|e| e.to_string())
+}
+
+fn decode(bytes: &[u8]) -> Result<Candidate, String> {
+    let (project, source): (authored::Project, String) = decode_payload(bytes)?;
     let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
     if authored::serialize_checked(&project).map_err(|e| e.to_string())?
         != authored::serialize(&parsed)
@@ -478,9 +497,12 @@ pub(super) fn entry_changes(forward: &[u8], inverse: &[u8]) -> Option<oc_dsl::ch
     if !forward.starts_with(HEADER) {
         return None;
     }
-    let after = decode(forward).ok()?;
-    let before = decode(inverse).ok()?;
-    Some(changes(&before.document.project, &after.document.project))
+    // A description only reads the stored edit. Installing a history entry
+    // still checks the parallel source and prepares the restored project.
+    type Description = (authored::Project, serde::de::IgnoredAny);
+    let (after, _): Description = decode_payload(forward).ok()?;
+    let (before, _): Description = decode_payload(inverse).ok()?;
+    Some(changes(&before, &after))
 }
 
 /// Use authored owners for history, including projects that cannot lower.
@@ -897,9 +919,11 @@ fn clip_command(name: &str) -> bool {
                 | "update_clip_source"
                 | "clip_operation"
                 | "clip_clock"
+                | "clip_create"
                 | "clip_label"
                 | "clip_notes"
                 | "clip_edit_output"
+                | "clip_edit_mixer_node"
                 | "clip_route_options"
                 | "clip_detector_ports"
                 | "clip_hosted_automation_controls"
@@ -910,6 +934,7 @@ fn clip_command(name: &str) -> bool {
                 | "poll_insert_automation_editor"
                 | "close_insert_automation_editor"
                 | "create_insert_automation_clip"
+                | "clip_automation_points"
                 | "clip_sample_settings"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
@@ -949,6 +974,7 @@ fn clip_command(name: &str) -> bool {
                 | "audio_clip_peaks"
                 | "audio_file_preview"
                 | "preview_authored"
+                | "clip_track_solo"
                 | "preview_saved_audition"
                 | "open_saved_audition_render"
                 | "stop_audition"

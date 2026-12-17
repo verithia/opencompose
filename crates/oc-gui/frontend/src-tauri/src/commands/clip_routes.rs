@@ -11,7 +11,7 @@ use crate::state::{
 use oc_dsl::{
     address::{OutputSelector, RouteDestination, RouteScope, SidechainOwner},
     authored::{
-        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, InstrumentClip, InstrumentId,
+        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, InstrumentClip, InstrumentId, Level,
         OutputConfigurationId, OutputMix, PlacementId, Project, Route,
         validation::{
             BusRouteEditError, Capabilities, DetectorRouteReceiver, OutputRouteOptions, Severity,
@@ -40,6 +40,8 @@ enum Action {
     Add { to: To },
     Retarget { index: usize, to: To },
     Remove { index: usize },
+    Level { index: usize, db: f64 },
+    Gain { db: f64 },
 }
 
 #[derive(Deserialize)]
@@ -196,18 +198,25 @@ fn change(
     ports: Option<&detector::Ports>,
     caps: &Capabilities,
 ) -> Result<(), Issue> {
+    if let Action::Gain { db } = action {
+        set_db(&mut mix.gain, db);
+        return Ok(());
+    }
     let mut routes = mix.routes.effective().to_vec();
     // The companion is always later, so the submitted index stays valid.
     let index = match action {
-        Action::Retarget { index, .. } | Action::Remove { index } => Some(index),
-        Action::Add { .. } => None,
+        Action::Retarget { index, .. } | Action::Remove { index } | Action::Level { index, .. } => {
+            Some(index)
+        }
+        Action::Add { .. } | Action::Gain { .. } => None,
     };
-    if let Some(at) = companion(project, ids.original, selected, &routes, index)? {
-        routes.remove(at);
-    }
+    let companion = companion(project, ids.original, selected, &routes, index)?;
     match action {
         Action::Add { to } => routes.push(route(to.resolve(project, ids, ports, caps)?)),
         Action::Retarget { index, to } => {
+            if let Some(at) = companion {
+                routes.remove(at);
+            }
             let send = routes.get_mut(index).ok_or_else(target)?;
             if matches!(send.scope, Some(RouteScope::Placement(_))) {
                 return Err(target());
@@ -219,14 +228,35 @@ fn change(
             send.destination = to;
         }
         Action::Remove { index } if index < routes.len() => {
+            if let Some(at) = companion {
+                routes.remove(at);
+            }
             routes.remove(index);
         }
         Action::Remove { .. } => return Err(target()),
+        Action::Level { index, db } => {
+            // Isolation can split one definition-wide send into two receivers.
+            // A level edit changes the logical send without changing its destinations.
+            for at in [Some(index), companion].into_iter().flatten() {
+                set_db(&mut routes.get_mut(at).ok_or_else(target)?.level, db);
+            }
+            if routes == mix.routes.effective() {
+                return Ok(());
+            }
+        }
+        Action::Gain { .. } => unreachable!(),
     }
     // The domain validator checks duplicate endpoints, feedback, controls
     // and sidechain selectors. Explicit [] disconnects even the final send.
     mix.routes = AuthoredRoutes::Explicit(routes);
     Ok(())
+}
+
+pub(super) fn set_db(level: &mut Option<Level>, db: f64) {
+    let next = Level::Db(db);
+    if level.unwrap_or(Level::Db(0.0)) != next {
+        *level = Some(next);
+    }
 }
 
 #[tauri::command]
@@ -242,12 +272,14 @@ pub(crate) async fn clip_edit_output(
     request: OutputEdit,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     let facts = read_facts(&state, request.base)?;
     let ports = detector_target(&request.action)
         .map(|(receiver, _)| detector::inspect(&app, request.base, receiver))
         .transpose()?;
-    apply_with_ports(&state, request, facts, ports).await
+    apply_with_ports(&state, request, facts, ports)
+        .await
+        .map(Into::into)
 }
 
 fn resolve_output(
@@ -456,6 +488,8 @@ async fn apply_with_ports(
         } => ("Create and connect bus", false),
         Action::Add { .. } | Action::Retarget { .. } => ("Edit output", true),
         Action::Remove { .. } => ("Edit output", false),
+        Action::Level { .. } => ("Edit send level", false),
+        Action::Gain { .. } => ("Edit output gain", false),
     };
     let captured = facts.clone();
     let selected = detector_target(&request.action);

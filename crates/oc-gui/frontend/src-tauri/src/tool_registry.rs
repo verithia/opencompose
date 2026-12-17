@@ -283,7 +283,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ),
         // project
         arguments::tool::<crate::agent_tools::clips::ClipOperation>(
-            "In a clip workspace, move, mute or unmute one placement or make its clip unique. Use expected_revision and placement_id from project_get. Move takes track_id and start, make_unique takes name, mute and unmute take no other action fields. Refresh target IDs after editing.",
+            "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(
             "Start with view summary for counts, revision and content_epoch. Clip pages require expected_revision and expected_content_epoch from summary. Repeat with next_offset until null. Omit view for the full snapshot, which can be very large.",
