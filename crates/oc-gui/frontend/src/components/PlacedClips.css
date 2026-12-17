@@ -1,0 +1,30 @@
+.ce-clip-search {
+  padding: 4px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+}
+.ce-clip-search input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+}
+.ce-clip-search input:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
+.ce-placed-list { overflow-anchor: none; }
+.ce-placed-list > p { margin: 5px; color: var(--text-secondary); }
+.ce-placed-rows { position: relative; }
+.ce-clips .ce-placed-rows > button {
+  position: absolute;
+  box-sizing: border-box;
+  align-items: center;
+  min-height: 0;
+  border-inline-start: 4px solid var(--ce-ink);
+  padding-block: 0;
+}
+.ce-placed-rows > button > :first-child { min-width: 0; }
+.ce-placed-rows .ce-clip-suffix { flex: none; }

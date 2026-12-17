@@ -1217,10 +1217,15 @@ export function createPlaybackStore(
   function previewAuthored(
     selection: api.AuthoredPreviewSelection, base: api.ClipBase, origin: number, label: string,
   ) {
-    const target = JSON.stringify(["authored", selection.kind, selection.id, base]);
+    const target = authoredPreviewTarget(selection, base);
     setAuditionOriginBeats(origin);
     return startPrivatePreview("clip", target, label, () => api.previewAuthored(selection, base, true));
   }
+
+  const authoredPreviewTarget = (selection: api.AuthoredPreviewSelection, base: api.ClipBase) =>
+    JSON.stringify(["authored", selection.kind, selection.id, base]);
+  const authoredPreviewAction = (selection: api.AuthoredPreviewSelection, base: api.ClipBase) =>
+    auditionAction(authoredPreviewTarget(selection, base));
 
   async function startPrivatePreview(
     kind: "preset" | "pattern" | "clip",
@@ -1407,6 +1412,7 @@ export function createPlaybackStore(
     previewTrack,
     previewBlock,
     previewAuthored,
+    authoredPreviewAction,
     endPlaybackForProjectReplacement,
     resetExternalPlayback,
     resetPosition,

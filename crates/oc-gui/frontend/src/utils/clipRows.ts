@@ -136,12 +136,23 @@ function describe(content: Definition["content"]): Pick<ClipRowPlacement, "kind"
   return { kind: "automation", data: content.Automation, target: automationAddress(content.Automation.target) };
 }
 
+export function reusableClips(project: Project) {
+  return ((project as TimelineProject).clips ?? []).map(clip => ({
+    id: clip.id,
+    name: clip.name,
+    kind: describe(clip.content).kind,
+    duration: clip.authored_length && clip.authored_length.num / clip.authored_length.den,
+  }));
+}
+
 /** A placement stays on its authored row even when its clip drives many instruments. */
-export function clipRows(project: Project, clock: ProjectClock): ClipRow[] {
+export function clipRows(project: Project, clock: ProjectClock, previous?: ClipRow[]): ClipRow[] {
   const { clips = [], tracks } = project as TimelineProject;
   const byId = new Map(clips.map(clip => [clip.id, clip]));
   const byName = new Map(clips.map(clip => [clip.name, clip]));
+  const prior = new Map(previous?.map(row => [row.id, row]));
   return tracks.map(track => {
+    const old = prior.get(track.id);
     const placements: ClipRowPlacement[] = [];
     for (const placement of track.placements) {
       const { content, pass, offset, loop_length: loop } = placement;
@@ -155,7 +166,7 @@ export function clipRows(project: Project, clock: ProjectClock): ClipRow[] {
         : shift(clock, start, seconds(loop.Seconds));
       const skipped = !offset ? 0 : "Quarters" in offset ? offset.Quarters.num / offset.Quarters.den
         : start - shift(clock, start, -seconds(offset.Seconds));
-      placements.push({
+      const item: ClipRowPlacement = {
         id: placement.id,
         clipId: definition.id,
         sourceLength: definition.authored_length ? definition.authored_length.num / definition.authored_length.den : undefined,
@@ -169,8 +180,20 @@ export function clipRows(project: Project, clock: ProjectClock): ClipRow[] {
         startExpression: pass.start.authored ?? (pass.start.exact ? undefined
           : [pass.start.bar, pass.start.beat, pass.start.subdivision].join(":")),
         ...describe(definition.content),
-      });
+      };
+      const before = old?.placements[placements.length];
+      placements.push(before && samePlacement(before, item) ? before : item);
     }
+    if (old && old.name === track.name && old.color === (track.color ?? undefined) &&
+        old.muted === (track.muted ?? false) && old.placements.length === placements.length &&
+        placements.every((item, i) => item === old.placements[i])) return old;
     return { id: track.id, name: track.name, color: track.color ?? undefined, muted: track.muted ?? false, placements };
   });
+}
+
+// All fields are scalar except the definition payload, whose identity is
+// retained by the edit reply only when its authored content is unchanged.
+function samePlacement(a: ClipRowPlacement, b: ClipRowPlacement) {
+  const keys = Object.keys(a) as (keyof ClipRowPlacement)[];
+  return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key]);
 }

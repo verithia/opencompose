@@ -1,0 +1,433 @@
+import { batch, createEffect, createMemo, createSignal, For, on, onCleanup, Show, untrack } from "solid-js";
+import { AUTOMATION_CURVES } from "../data/automationCurves.gen";
+import { useDocumentDraft } from "../stores/documentAdmission";
+import { terminalEditing } from "../stores/externalProjectChanges";
+import { isSecondaryClick } from "../stores/gesture";
+import { gridDivision } from "../stores/grid";
+import { i18n } from "../stores/i18n";
+import { store } from "../stores/project";
+import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationChange, type ClipAutomationShape,
+  type ClipScope } from "../stores/projectApi";
+import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
+import { lanePolyline, valueToY, yToValue } from "../utils/automationRow";
+import { fixedStep, type Step } from "../utils/clipMusic";
+import { clipPosition, type ClipRowPlacement } from "../utils/clipRows";
+import { beginPointerDrag } from "../utils/pointerDrag";
+import type { ProjectClock } from "../utils/projectClock";
+import "./ClipAutomationEditor.css";
+
+type Props = { placement: ClipRowPlacement; revision: number; scope: ClipScope; clock: ProjectClock };
+type Position = BarBeat & { authored?: string };
+type Anchor = ClipAutomationShape & {
+  id: number;
+  position?: Position | null;
+  value: AuthoredAutomationValue;
+};
+type Lane = { points?: Anchor[]; step?: Step };
+type TimedAnchor = Anchor & { quarter: number; time: string };
+type Fields = { position: string; value: string; curve: AutomationCurve | "bezier"; shaping: string };
+type Draft = { point?: TimedAnchor; source: AuthoredAutomationValue; initial: Fields; fields: Fields };
+type Scalar = { value: number; unit: string; encode: (value: number) => AuthoredAutomationValue };
+const t = i18n.t;
+const curves: AutomationCurve[] = ["linear", "stairs", "half_sine", "smooth", "exponential"];
+const width = 800, height = 200;
+const visibleAnchors = 180;
+const clamp = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
+const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
+const compact = (n: number) => String(Number(n.toPrecision(6)));
+
+function scalar(value: AuthoredAutomationValue): Scalar | undefined {
+  if ("Level" in value) {
+    const level = value.Level;
+    if (level === "Silence") return;
+    if ("Db" in level) return { value: level.Db, unit: "dB", encode: n => ({ Level: { Db: n } }) };
+    return { value: level.Percent, unit: "%", encode: n => ({ Level: { Percent: n } }) };
+  }
+  if ("Seconds" in value) return {
+    value: value.Seconds.mantissa / 10 ** value.Seconds.scale, unit: "s",
+    encode: n => ({ Seconds: { mantissa: Math.round(n * 1e6), scale: 6 } }),
+  };
+  const units = { Number: "", Hertz: "Hz", Kilohertz: "kHz", Semitones: "st",
+    Cents: "ct", TruePeak: "dBTP", Bool: "" };
+  for (const key of Object.keys(units) as (keyof typeof units)[]) {
+    if (!(key in value)) continue;
+    const n = (value as unknown as Record<typeof key, number | boolean>)[key];
+    return {
+      value: Number(n), unit: units[key],
+      encode: next => ({ [key]: key === "Bool" ? next >= .5 : next }) as AuthoredAutomationValue,
+    };
+  }
+}
+
+function sourceText(value: AuthoredAutomationValue): string {
+  const numeric = scalar(value);
+  if (numeric) return String(numeric.value);
+  if ("Symbol" in value) return value.Symbol;
+  if ("Text" in value) return value.Text;
+  if ("Ratio" in value) return value.Ratio.join(":");
+  return "Level" in value ? "−∞" : "";
+}
+
+function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomationValue | undefined {
+  if ("Symbol" in value) return text.trim() ? { Symbol: text.trim() } : undefined;
+  if ("Text" in value) return { Text: text };
+  if ("Ratio" in value) {
+    const [a, b, ...extra] = text.split(":").map(part => part.trim());
+    return a && b && !extra.length && [a, b].every(n => Number.isFinite(Number(n)))
+      ? { Ratio: [Number(a), Number(b)] } : undefined;
+  }
+  const numeric = scalar(value);
+  const n = text.trim() === "" ? NaN : Number(text);
+  return numeric && Number.isFinite(n) && (!("Seconds" in value) || Number.isSafeInteger(Math.round(n * 1e6)))
+    ? numeric.encode(n) : undefined;
+}
+
+function fieldsFor(point: TimedAnchor | undefined, source: AuthoredAutomationValue, position: string): Fields {
+  const curve = point?.bezier ? "bezier" : point?.curve ?? "linear";
+  return { position, value: sourceText(source), curve,
+    shaping: curve === "smooth" ? String(point?.tension ?? 1)
+      : curve === "exponential" ? String(point?.curvature ?? AUTOMATION_CURVES.curvature.default) : "" };
+}
+
+function shapeFor(fields: Fields): ClipAutomationShape | undefined {
+  if (fields.curve === "bezier") return;
+  if (fields.curve !== "smooth" && fields.curve !== "exponential") return { curve: fields.curve };
+  const n = fields.shaping.trim() ? Number(fields.shaping) : NaN;
+  if (fields.curve === "smooth") return n >= 0 && n <= 1 ? { curve: fields.curve, tension: n } : undefined;
+  const { min, max } = AUTOMATION_CURVES.curvature;
+  return n >= min && n <= max ? { curve: fields.curve, curvature: n } : undefined;
+}
+
+function changeFor(draft: Draft): ClipAutomationChange | undefined {
+  const { fields, initial, point, source } = draft;
+  const position = fields.position.trim();
+  const value = fields.value === initial.value ? source : encode(source, fields.value);
+  if (!position || value === undefined) return;
+  if (!point) return { action: "insert", position, value, curve: fields.curve === "bezier" ? null : fields.curve };
+  const change: Extract<ClipAutomationChange, { action: "update" }> = { action: "update", point_id: point.id };
+  if (fields.position !== initial.position) change.position = position;
+  if (fields.value !== initial.value) change.value = value;
+  if (fields.curve !== initial.curve || fields.shaping !== initial.shaping) {
+    const shape = shapeFor(fields);
+    if (!shape) return;
+    change.shape = shape;
+  }
+  return change.position !== undefined || change.value !== undefined || change.shape !== undefined ? change : undefined;
+}
+
+export function ClipAutomationEditor(props: Props) {
+  const [selectedId, setSelectedId] = createSignal<number>();
+  const [edit, setEdit] = createSignal<Draft>();
+  const [ghost, setGhost] = createSignal<{ id: number; quarter: number; value: AuthoredAutomationValue }>();
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<"failed" | "position" | "stale">();
+  let stopDrag: (() => void) | undefined;
+  let graph!: HTMLDivElement;
+  let alive = true;
+  onCleanup(() => { alive = false; stopDrag?.(); });
+  const context = createMemo(() => ({
+    generation: store.documentIdentity().generation, path: store.filePath(), revision: props.revision,
+    placement: props.placement.id, clip: props.placement.clipId, scope: props.scope, division: gridDivision(),
+  }));
+  const sourceIdentity = createMemo(() => {
+    const { generation, path, revision, placement, clip } = context();
+    return JSON.stringify([generation, path, revision, placement, clip]);
+  });
+  createEffect(on(sourceIdentity, () => {
+    setEdit(undefined);
+    setError(undefined);
+  }, { defer: true }));
+  createEffect(on(context, () => stopDrag?.(), { defer: true }));
+  createEffect(() => { if (terminalEditing() || store.documentLoadPending) stopDrag?.(); });
+
+  const exactPosition = (quarter: number, division = gridDivision()) => fraction(Math.round(quarter * division), division);
+  const lane = () => props.placement.data as Lane;
+  const anchors = createMemo(() => {
+    const origin = props.placement.start - props.placement.offset;
+    const step = fixedStep(lane().step) ?? 0;
+    let cursor = 0;
+    return (lane().points ?? []).map(point => {
+      const quarter = point.position ? clipPosition(point.position, props.clock, origin) : cursor;
+      cursor = quarter + step;
+      return { ...point, quarter, time: point.position?.authored ?? compact(quarter) + "q" };
+    });
+  });
+  const index = createMemo(() => Math.max(0, anchors().findIndex(anchor => anchor.id === selectedId())));
+  const selected = () => anchors()[index()];
+  const draft = createMemo(() => {
+    if (edit()) return edit();
+    const point = selected();
+    if (!point) return;
+    const initial = fieldsFor(point, point.value, point.time);
+    return { point, source: point.value, initial, fields: initial };
+  });
+  const change = createMemo(() => { const next = draft(); return next && changeFor(next); });
+  const owner = useDocumentDraft(() => edit() ?? ghost(), "clip");
+  const blocked = () => busy() || terminalEditing() || !!store.dslDraft() || store.clipEditBlocked(owner)
+    || store.documentLoadPending || store.documentDecisionActive();
+
+  const end = createMemo(() => Math.max(.25, props.placement.sourceLength ?? (props.placement.offset + props.placement.pass),
+    anchors().at(-1)?.quarter ?? 0));
+  const domain = createMemo(() => {
+    let min = Infinity, max = -Infinity;
+    for (const point of anchors()) {
+      const n = scalar(point.value)?.value;
+      if (n === undefined || !Number.isFinite(n)) continue;
+      min = Math.min(min, n);
+      max = Math.max(max, n);
+    }
+    if (min >= 0 && max <= 1) return { min: 0, max: 1 };
+    const pad = Math.max((max - min) * .08, Math.abs(max) * .025, .001);
+    return { min: min - pad, max: max + pad };
+  });
+  const sampled = createMemo(() => {
+    const points = anchors();
+    return points.length <= visibleAnchors ? points : points.filter((p, i) => i === index()
+      || i === points.length - 1 || i % Math.ceil(points.length / visibleAnchors) === 0 || p.id === ghost()?.id);
+  });
+  const visible = createMemo(() => new Map(sampled().map(point => [point.id, point])));
+  const plotted = (point: TimedAnchor): TimedAnchor => {
+    const move = ghost();
+    if (move?.id === point.id) return { ...point, ...move };
+    const patch = change();
+    if (patch?.action !== "update" || patch.point_id !== point.id) return point;
+    return { ...point, ...patch.shape, value: patch.value ?? point.value };
+  };
+  const path = createMemo(() => {
+    const quarters = new Map<BarBeat, number>();
+    const points: AutomationPoint[] = [];
+    let first: number | undefined;
+    for (const source of sampled()) {
+      const current = plotted(source);
+      const value = scalar(current.value)?.value;
+      if (value === undefined) continue;
+      first ??= value;
+      const position = { bar: 1, beat: 1, subdivision: 0 };
+      quarters.set(position, current.quarter);
+      points.push({ position, value: { Number: value }, curve: current.curve ?? "linear",
+        tension: current.tension ?? undefined, curvature: current.curvature ?? undefined });
+    }
+    if (first === undefined) return "";
+    return `M0,${valueToY(first, domain(), height)}L${lanePolyline({ points }, p => quarters.get(p) ?? 0, width / end(), domain(), height).replaceAll(" ", "L")}H${width}`;
+  });
+
+  function select(point: TimedAnchor) {
+    if (busy() || (edit() && edit()?.point?.id !== point.id)) return;
+    setSelectedId(point.id);
+    setError(undefined);
+  }
+
+  function update(field: keyof Fields, value: string) {
+    const previous = draft();
+    if (!previous) return;
+    const fields: Fields = { ...previous.fields, [field]: value };
+    if (field === "curve") {
+      fields.shaping = value === previous.initial.curve ? previous.initial.shaping
+        : value === "smooth" ? "1" : value === "exponential" ? String(AUTOMATION_CURVES.curvature.default) : "";
+    }
+    const original = previous.point && Object.keys(fields).every(key =>
+      fields[key as keyof Fields] === previous.initial[key as keyof Fields]);
+    setEdit(original ? undefined : { ...previous, fields });
+    setError(undefined);
+  }
+
+  async function commit(request: ClipAutomationChange, before = context()) {
+    if (before !== context() || blocked()) return;
+    const oldIndex = index();
+    setBusy(true);
+    setError(undefined);
+    try {
+      const applied = await store.scopedEdit(before.revision, base => editClipAutomation(base, {
+        placement_id: before.placement, clip_id: before.clip, scope: before.scope, change: request,
+      }), owner);
+      const after = context();
+      if (!alive || after.generation !== before.generation || after.placement !== before.placement) return;
+      if (applied) {
+        const next = request.action === "insert" ? anchors().find(point => point.position?.authored === request.position)
+          : anchors().find(point => point.id === selectedId());
+        setSelectedId((next ?? anchors()[Math.min(oldIndex, anchors().length - 1)])?.id);
+        setEdit(undefined);
+      } else if (after === before) {
+        setError("stale");
+      }
+    } catch (reason) {
+      if (alive && context() === before) {
+        const code = (reason as { code?: string } | null)?.code;
+        setError(code === "clip.stale" ? "stale" : code === "clip.position" || code === "clip.cursor" ? "position" : "failed");
+      }
+    } finally {
+      if (alive) setBusy(false);
+    }
+  }
+
+  function startInsert(quarter?: number, value?: number) {
+    if (blocked() || edit() || ghost()) return;
+    const source = selected()?.value ?? { Number: 0 };
+    const points = anchors();
+    const d = gridDivision();
+    if (quarter === undefined) {
+      const last = points.at(-1)?.quarter;
+      quarter = last === undefined ? 0 : (Math.floor(last * d) + 1) / d;
+      if (quarter > end()) {
+        const occupied = new Set(points.map(point => point.quarter));
+        let step = 0;
+        while (occupied.has(step / d)) step++;
+        quarter = step / d;
+      }
+    }
+    const input = value === undefined ? source : scalar(source)?.encode(value) ?? source;
+    const initial = fieldsFor(undefined, input, exactPosition(quarter));
+    setEdit({ source: input, initial, fields: initial });
+    setError(undefined);
+    queueMicrotask(() => {
+      if (alive) graph.parentElement?.querySelector<HTMLInputElement>("[data-anchor-time]")?.focus();
+    });
+  }
+
+  function graphNavigate(event: KeyboardEvent) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || edit() || busy()) return;
+    const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : undefined;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? anchors().length - 1
+      : step === undefined ? undefined : index() + step;
+    const point = next === undefined ? undefined : anchors()[next];
+    if (!point) return;
+    event.preventDefault();
+    event.stopPropagation();
+    select(point);
+    graph.querySelector<HTMLButtonElement>(`[data-anchor-id="${point.id}"]`)?.focus({ preventScroll: true });
+  }
+
+  function graphInsert(event: MouseEvent) {
+    if (event.target instanceof HTMLElement && event.target.closest("button")) return;
+    const box = graph.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    startInsert(clamp((event.clientX - box.left) / box.width, 0, 1) * end(),
+      Number(compact(yToValue(event.clientY - box.top, domain(), box.height))));
+  }
+
+  function drag(point: TimedAnchor, event: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    if (blocked() || edit() || isSecondaryClick(event) || event.button !== 0) return;
+    select(point);
+    const codec = scalar(point.value);
+    const box = graph.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const before = context();
+    const at = anchors().findIndex(p => p.id === point.id);
+    const d = before.division, span = end(), scale = domain();
+    const left = anchors()[at - 1]?.quarter ?? -1 / d;
+    const right = anchors()[at + 1]?.quarter ?? span + 1 / d;
+    const low = Math.floor(left * d) + 1, high = Math.ceil(right * d) - 1;
+    const startX = event.clientX, startY = event.clientY;
+    const y = codec ? valueToY(codec.value, scale, box.height) : 0;
+    const target = event.currentTarget;
+    target.focus({ preventScroll: true });
+    let patch: ClipAutomationChange | undefined;
+    stopDrag = beginPointerDrag({ element: target, pointerId: event.pointerId, cursor: "grabbing",
+      onMove(x, nextY) {
+        if (Math.hypot(x - startX, nextY - startY) < 3 || context() !== before) return;
+        const snapped = Math.round((point.quarter + (x - startX) * span / box.width) * d);
+        const quarter = low <= high && Math.abs(x - startX) >= 3 ? clamp(snapped, low, high) / d : point.quarter;
+        const amount = yToValue(y + nextY - startY, scale, box.height);
+        const value = codec && Math.abs(nextY - startY) >= 3 ? codec.encode(Number(compact(amount))) : point.value;
+        setGhost({ id: point.id, quarter, value });
+        patch = { action: "update", point_id: point.id,
+          ...(quarter !== point.quarter && { position: exactPosition(quarter, d) }),
+          ...(value !== point.value && { value }),
+        };
+      },
+      onEnd(committed) {
+        stopDrag = undefined;
+        if (committed && patch?.action === "update" && (patch.position !== undefined || patch.value !== undefined))
+          void commit(patch, before);
+        setGhost(undefined);
+      },
+    });
+  }
+
+  return <div class="ce-envelope" role="region" aria-label={t("clipEditor.automationEditor")} aria-busy={busy()}
+    onKeyDown={event => {
+      if (event.key !== "Escape" || event.isComposing || !edit() || busy()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      batch(() => { setEdit(undefined); setError(undefined); });
+    }}>
+    <div class="ce-envelope-chart">
+      <div ref={graph} class="ce-envelope-graph" role="group" aria-label={t("clipEditor.automationGraph")} onDblClick={graphInsert} onKeyDown={graphNavigate}>
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
+          <path class="ce-envelope-grid" d={`M0 ${height / 2}H${width} M${width / 4} 0V${height} M${width / 2} 0V${height} M${width * .75} 0V${height}`} />
+          <path class="ce-envelope-line" d={path()} />
+        </svg>
+        <For each={[...visible().keys()]}>{id => {
+          const initial = untrack(() => visible().get(id)!);
+          const anchor = () => visible().get(id) ?? initial;
+          const shown = () => plotted(anchor());
+          return <button type="button" class="ce-envelope-anchor" data-anchor-id={id} tabIndex={selected()?.id === id ? 0 : -1}
+            classList={{ "ce-envelope-dragging": ghost()?.id === id }}
+            style={{ left: shown().quarter / end() * 100 + "%",
+              top: valueToY(scalar(shown().value)?.value ?? (domain().max + domain().min) / 2, domain(), 100) + "%" }}
+            aria-label={t("clipEditor.automationAnchor", { position: anchor().time })} aria-pressed={selected()?.id === id}
+            disabled={busy() || !!edit()} onPointerDown={event => drag(anchor(), event)}
+            onClick={() => select(anchor())} />;
+        }}</For>
+      </div>
+      <div class="ce-envelope-scale" aria-hidden="true"><span>0q</span><span>{compact(end())}q</span></div>
+    </div>
+    <div class="ce-envelope-tools">
+      <button type="button" disabled={blocked() || !!edit()} onClick={() => startInsert()}>
+        + {t("clipEditor.automationInsert")}
+      </button>
+      <Show when={selected()}>
+        <div class="ce-envelope-nav">
+          <button type="button" aria-label={t("clipEditor.automationPrevious")}
+            disabled={busy() || !!edit() || index() === 0} onClick={() => select(anchors()[index() - 1])}>‹</button>
+          <span>{index() + 1} / {anchors().length}</span>
+          <button type="button" aria-label={t("clipEditor.automationNext")}
+            disabled={busy() || !!edit() || index() + 1 >= anchors().length} onClick={() => select(anchors()[index() + 1])}>›</button>
+        </div>
+      </Show>
+    </div>
+    <Show when={draft()}>{current => <form class="ce-envelope-inspector" onSubmit={event => {
+      event.preventDefault();
+      const next = change();
+      if (next) void commit(next);
+    }}>
+      <fieldset disabled={blocked()}>
+        <label>{t("clipEditor.localStart")}
+          <input data-anchor-time type="text" value={current().fields.position} onInput={e => update("position", e.currentTarget.value)} required />
+        </label>
+        <Show when={scalar(current().source) || "Symbol" in current().source || "Text" in current().source || "Ratio" in current().source}>
+          <label>{t("clipEditor.automationValue")}{scalar(current().source)?.unit ? ` (${scalar(current().source)?.unit})` : ""}
+            <Show when={"Bool" in current().source} fallback={<input value={current().fields.value}
+              type={scalar(current().source) ? "number" : "text"} step="any" onInput={e => update("value", e.currentTarget.value)} />}>
+              <select value={current().fields.value} onChange={e => update("value", e.currentTarget.value)}>
+                <option value="0">0</option><option value="1">1</option>
+              </select>
+            </Show>
+          </label>
+        </Show>
+        <label>{t("device.automation.curve")}
+          <select value={current().fields.curve} onChange={e => update("curve", e.currentTarget.value)}>
+            <Show when={current().initial.curve === "bezier"}><option value="bezier" disabled>{t("clipEditor.automationBezier")}</option></Show>
+            <For each={curves}>{curve => <option value={curve}>{t(`device.automation.curve.${curve}`)}</option>}</For>
+          </select>
+        </label>
+        <Show when={current().point && (current().fields.curve === "smooth" || current().fields.curve === "exponential")}>
+          <label>{t(current().fields.curve === "smooth" ? "device.automation.tension" : "device.automation.curvature")}
+            <input type="number" step="any" value={current().fields.shaping}
+              min={current().fields.curve === "smooth" ? 0 : AUTOMATION_CURVES.curvature.min}
+              max={current().fields.curve === "smooth" ? 1 : AUTOMATION_CURVES.curvature.max}
+              aria-invalid={!shapeFor(current().fields)} onInput={e => update("shaping", e.currentTarget.value)} />
+          </label>
+        </Show>
+      </fieldset>
+      <div class="ce-envelope-actions">
+        <button type="submit" disabled={blocked() || !change()}>{t("clipPlayback.apply")}</button>
+        <button type="button" disabled={busy() || !edit()} onClick={() => setEdit(undefined)}>{t("dialog.cancel")}</button>
+        <Show when={current().point}>{point => <button type="button" disabled={blocked() || !!edit()}
+          onClick={() => void commit({ action: "delete", point_id: point().id })}>{t("clipEditor.automationDelete")}</button>}</Show>
+      </div>
+    </form>}</Show>
+    <Show when={error()}>{reason => <span role="status">{t(reason() === "position" ? "clipEditor.automationPositionError"
+      : reason() === "stale" ? "dsl.stale" : "clipEditor.automationEditFailed")}</span>}</Show>
+  </div>;
+}

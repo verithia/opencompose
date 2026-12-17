@@ -188,6 +188,29 @@ describe("HistoryPanel", () => {
     expect(container.querySelector('[data-level="1"]')).not.toBeNull();
   });
 
+  it("shows the panel while its reads are pending and reuses both results on reopening", async () => {
+    const invoke = invokeMock.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "history_page" || command === "history_info") await pending;
+      return invoke(command, args);
+    });
+    const first = render(() => <HistoryPanel />);
+    expect(first.getByRole("region", { name: "History" })).toBeDefined();
+    expect(first.getByLabelText("Keep newest")).toBeEnabled();
+    first.unmount();
+    const second = render(() => <HistoryPanel />);
+    release();
+    await waitFor(() => expect(second.getByLabelText("Restore level 2")).toBeEnabled());
+    await waitFor(() => expect(second.getByText("2.0 KiB on disk")).toBeDefined());
+    second.unmount();
+    const third = render(() => <HistoryPanel />);
+    expect(third.getByLabelText("Restore level 2")).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "history_page")).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "history_info")).toHaveLength(1);
+  });
+
   it("follows a new edit that dropped the redo levels", async () => {
     const { container } = render(() => <HistoryPanel />);
     await waitFor(() => expect(container.querySelectorAll(".undo-history-entry.redo").length).toBe(1));

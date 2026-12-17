@@ -1,0 +1,14 @@
+.ce-sample-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6em), 1fr));
+  gap: 6px;
+}
+
+.clip-editor .ce-sample-grid .synth-param-button {
+  padding: 3px;
+  border: 0;
+  background: transparent;
+  cursor: ns-resize;
+}
+
+.clip-editor .ce-sample-grid .synth-param-button:disabled { cursor: default; }

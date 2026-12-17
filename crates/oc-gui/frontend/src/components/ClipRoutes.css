@@ -1,7 +1,64 @@
 .cr-heading, .cr-send { display: flex; align-items: center; gap: 4px; margin-block: 3px; }
 .ce-mix .cr-heading strong { flex: 1; margin: 0; }
-.clip-editor .cr-heading button { background: var(--accent-dim); color: var(--text-accent); }
-.cr-send [data-route] { min-width: 0; flex: 1; text-align: start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-editor .cr-heading [data-add-route], .clip-editor .cr-send .cr-remove {
+  display: grid;
+  flex: none;
+  place-content: center;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+}
+.clip-editor .cr-send .cr-remove {
+  color: var(--meter-red);
+  border-color: color-mix(in srgb, var(--meter-red) 55%, var(--border));
+  background: color-mix(in srgb, var(--meter-red) 9%, var(--bg-secondary));
+}
+.clip-editor .cr-send .cr-remove:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--meter-red) 18%, var(--bg-secondary));
+}
+.clip-editor .cr-send [data-route] {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  padding: 2px 4px;
+  line-height: 1.2;
+  text-align: start;
+}
+.cr-send [data-route] > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cr-send-details { color: var(--text-secondary); font-size: var(--font-size-xs); }
+.cr-output-level { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+.ce-mix .cr-output-level strong { margin: 0; }
+.cr-level {
+  flex: none;
+  --border-strong: color-mix(in srgb, var(--text-secondary) 45%, var(--border));
+}
+.clip-editor .cr-level .synth-param-button {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  min-width: 28px;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: ns-resize;
+}
+.cr-level .synth-param-dial-face { flex-basis: 24px; width: 24px; height: 24px; }
+.cr-level .synth-param-dial-face::before { inset: 2px; }
+.cr-level .synth-param-dial-marker { inset: 4px; }
+.cr-level .synth-param-dial-marker::before { height: 5px; }
+.cr-level .synth-param-caption { display: none; }
+.cr-output-level .synth-param-value {
+  position: static;
+  transform: none;
+  display: block;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}
 .cr-send button:disabled, .cr-heading button:disabled { cursor: default; opacity: .65; }
 .cr-picker .ce-results { display: block; max-height: 45vh; min-height: 3em; }
 .cr-paths { max-height: 15vh; overflow: auto; padding: 4px 12px; overflow-wrap: anywhere; color: var(--text-secondary); }

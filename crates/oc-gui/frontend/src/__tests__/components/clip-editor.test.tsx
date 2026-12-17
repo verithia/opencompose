@@ -12,6 +12,7 @@ import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { hasClipDraft, holdDocumentWrite } from "../../stores/documentAdmission";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import { synthPointer as pointer } from "../helpers/synthRange";
 import { invokeMock, listenMock, makeSnapshot, saveDialogMock } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -100,6 +101,11 @@ afterEach(() => {
 });
 
 const button = (name: RegExp) => screen.getByRole("button", { name });
+const sampleDial = (name: string) => screen.getByRole("button", { name });
+function sampleNumber(name: string) {
+  fireEvent.doubleClick(sampleDial(name));
+  return screen.getByRole<HTMLInputElement>("spinbutton", { name });
+}
 
 it("applies a sparse sample patch with the chosen occurrence scope and original precision", async () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
@@ -110,14 +116,14 @@ it("applies a sparse sample patch with the chosen occurrence scope and original 
   render(() => <ClipEditor />);
   const scope = screen.getByRole("combobox", { name: "Edit scope" });
   expect(scope).toHaveValue("linked");
-  expect(screen.getByRole("spinbutton", { name: "Gain (dB)" })).toHaveValue(-6.123456);
-  expect(screen.getByRole("spinbutton", { name: "Pitch (semitones)" })).toHaveValue(2.37125);
+  expect(sampleNumber("Gain (dB)")).toHaveValue(-6.123456);
+  expect(sampleNumber("Pitch (semitones)")).toHaveValue(2.37125);
   expect(screen.getByRole("checkbox", { name: "Keep Pitch" })).toBeChecked();
   expect(screen.getByText("audio/sweep.wav")).toBeVisible();
   expect(button(/^Apply$/)).toBeDisabled();
 
   fireEvent.change(scope, { target: { value: "occurrence" } });
-  fireEvent.input(screen.getByRole("spinbutton", { name: "Speed (×)" }), { target: { value: "1.234567" } });
+  fireEvent.input(sampleNumber("Speed (×)"), { target: { value: "1.234567" } });
   fireEvent.click(screen.getByRole("checkbox", { name: "Reverse playback" }));
   expect(invokeMock.mock.calls.filter(([command]) => command === "clip_sample_settings")).toHaveLength(0);
   fireEvent.click(button(/^Apply$/));
@@ -130,12 +136,52 @@ it("applies a sparse sample patch with the chosen occurrence scope and original 
   ]);
 });
 
+it("stages wheel, relative drag and exact sample settings until Apply", async () => {
+  store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_sample_settings"
+    ? fixture(2) : fallback?.(command, args));
+  render(() => <ClipEditor />);
+  for (const name of ["Gain (dB)", "Speed (×)", "Stretch (×)", "Pitch (semitones)", "Source tempo (BPM)",
+    "Formant shift (semitones)"]) {
+    expect(sampleDial(name)).toBeEnabled();
+  }
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  const speed = sampleDial("Speed (×)");
+  expect(fireEvent.wheel(speed, { deltaY: -40 })).toBe(false);
+  expect(speed).toHaveAccessibleDescription("1.01 ×");
+  pointer(speed, "pointerdown", 1, 100);
+  pointer(window, "pointermove", 1, 96);
+  expect(speed).toHaveAccessibleDescription("1.08 ×");
+  pointer(window, "pointercancel", 1, 96);
+  expect(speed).toHaveAccessibleDescription("1.01 ×");
+
+  const formant = sampleDial("Formant shift (semitones)");
+  pointer(formant, "pointerdown", 2, 100);
+  pointer(window, "pointermove", 2, 80);
+  pointer(window, "pointerup", 2, 80);
+  expect(formant).toHaveAccessibleDescription("3 st");
+
+  const tempoLabel = "Source tempo (BPM)";
+  expect(sampleDial(tempoLabel)).toHaveAccessibleDescription("—");
+  fireEvent.keyDown(sampleDial(tempoLabel), { key: "F2" });
+  const tempo = screen.getByRole("spinbutton", { name: tempoLabel });
+  await waitFor(() => expect(tempo).toHaveFocus());
+  expect(tempo).toHaveValue(null);
+  fireEvent.input(tempo, { target: { value: "132.1234567" } });
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1])
+    .toMatchObject({ request: { changes: { speed: 1.01, formant: 3, source_tempo: 132.1234567 } } });
+});
+
 it("protects a sample draft when changing placement, clip, or panel", () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   panelStore.openBottom("clips");
   render(() => <ClipEditor />);
-  const speed = () => screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = () => sampleNumber("Speed (×)");
   const placement = screen.getByRole("combobox", { name: "Placement" });
   const other = button(/^Theme$/);
 
@@ -157,6 +203,7 @@ it("protects a sample draft when changing placement, clip, or panel", () => {
   expect(speed()).toHaveValue(1.75);
 
   fireEvent.keyDown(speed(), { key: "Escape" });
+  fireEvent.keyDown(sampleDial("Speed (×)"), { key: "Escape" });
   expect(hasClipDraft()).toBe(false);
   expect(speed()).toHaveValue(1);
   expect(placement).toBeEnabled();
@@ -172,7 +219,7 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   const { container } = render(() => <><ClipEditor /><DslEditor /><ClipTimeline /></>);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = sampleNumber("Speed (×)");
   const source = within(container.querySelector<HTMLElement>(".dsl-editor-panel")!);
   const placement = source.getByRole("combobox", { name: "Placement" });
   const other = container.querySelector<HTMLButtonElement>('[data-placement="7"]')!;
@@ -197,14 +244,14 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   expect(placement).toBeEnabled();
   fireEvent.change(placement, { target: { value: "7" } });
   expect(store.selectedPlacementId()).toBe(7);
-  expect(screen.getByRole("spinbutton", { name: "Speed (×)" })).toHaveValue(1);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1);
 });
 
 it("protects a sample draft while its editor floats", () => {
   store.setSelectedPlacementId(8);
   panelStore.detachPanel("clips");
   render(() => <ClipEditor />);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = sampleNumber("Speed (×)");
   fireEvent.input(speed, { target: { value: "2" } });
   panelStore.toggleMinimize("clips");
   panelStore.dockPanel("clips");
@@ -224,7 +271,7 @@ it("does not submit a sample draft to a newer external snapshot", () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   render(() => <ClipEditor />);
-  const speed = () => screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = () => sampleNumber("Speed (×)");
   fireEvent.input(speed(), { target: { value: "2" } });
   store.applyPreviewSnapshot(repeatedSampleFixture(3));
   expect(speed()).toHaveValue(1);
@@ -241,7 +288,7 @@ it("keeps a rejected sample draft, displays its issue, and releases the edit cla
     return fallback?.(command, args);
   });
   render(() => <ClipEditor />);
-  const speed = screen.getByRole("spinbutton", { name: "Speed (×)" });
+  const speed = sampleNumber("Speed (×)");
   const follow = screen.getByRole("checkbox", { name: "Follow project tempo" });
   fireEvent.input(speed, { target: { value: "1.25" } });
   fireEvent.click(follow);
@@ -250,14 +297,14 @@ it("keeps a rejected sample draft, displays its issue, and releases the edit cla
   fireEvent.click(button(/^Apply$/));
 
   expect(await screen.findByRole("status")).toHaveTextContent("Source tempo is required for tempo following.");
-  expect(speed).toHaveValue(1.25);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1.25);
   expect(follow).toBeChecked();
   expect(hasClipDraft()).toBe(true);
   fireEvent.click(button(/^Cancel$/));
-  expect(speed).toHaveValue(1);
+  expect(sampleNumber("Speed (×)")).toHaveValue(1);
   expect(follow).not.toBeChecked();
   expect(hasClipDraft()).toBe(false);
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(within(follow.closest("form")!).queryByRole("status")).toBeNull();
   expect(button(/^Apply$/)).toBeDisabled();
 });
 
@@ -265,15 +312,20 @@ it("does not submit changes alongside a blank or partial sample number", () => {
   store.setSelectedPlacementId(8);
   render(() => <ClipEditor />);
   const group = screen.getByRole("group", { name: "Sample playback" });
-  const speed = within(group).getByRole("spinbutton", { name: "Speed (×)" });
-  const tempo = within(group).getByRole("spinbutton", { name: "Source tempo (BPM)" }) as HTMLInputElement;
+  const speed = sampleNumber("Speed (×)");
   fireEvent.click(within(group).getByRole("checkbox", { name: "Keep Pitch" }));
-  fireEvent.input(speed, { target: { value: "" } });
+  // Model the exposed empty value of a native, in-progress number edit.
+  speed.value = "";
+  const writeValue = vi.spyOn(speed, "value", "set");
+  fireEvent.input(speed);
+  expect(writeValue).not.toHaveBeenCalled();
+  writeValue.mockRestore();
   expect(speed).toHaveAttribute("aria-invalid", "true");
   expect(button(/^Apply$/)).toBeDisabled();
 
   fireEvent.input(speed, { target: { value: "1" } });
   expect(button(/^Apply$/)).toBeEnabled();
+  const tempo = sampleNumber("Source tempo (BPM)");
   // Browsers report a partial number with an empty value and badInput set.
   const validity = Object.create(tempo.validity, { badInput: { value: true } });
   Object.defineProperty(tempo, "validity", { configurable: true, value: validity });
@@ -497,6 +549,90 @@ it("advances fixed steps over controllers and retains the cropped head in clip-l
   expect(button(/^D4 · Clip position 4.5q/)).toBeVisible();
 });
 
+function largePlacedClips() {
+  const snapshot = fixture(2);
+  const clips = Array.from({ length: 393 }, (_, i) => ({
+    id: 1000 + i, name: "Extended clip variation " + String(i).padStart(4, "0"),
+    content: { Instrument: { ...snapshot.authored.project.clips[0].content.Instrument, instruments: [], outputs: [] } },
+  }));
+  const tracks = Array.from({ length: 27 }, (_, track) => ({
+    id: 10000 + track, name: "Track " + track,
+    placements: Array.from({ length: track < 15 ? 68 : 67 }, (_, row) => {
+      const index = track * 68 - Math.max(0, track - 15) + row;
+      const { id, name } = clips[index % clips.length];
+      return { id: 20000 + index, pass: { start: at(row + 1), end: at(row + 2) }, content: { Shared: { id, name } } };
+    }),
+  }));
+  return { ...snapshot, authored: { ...snapshot.authored, project: { ...snapshot.authored.project, clips, tracks } } };
+}
+
+it("bounds mounted clip rows and reaches offscreen definitions by scroll and keyboard", () => {
+  store.applyPreviewSnapshot(largePlacedClips());
+  store.setSelectedPlacementId(20000);
+  const { container } = render(() => <ClipEditor />);
+  const clips = screen.getByRole("region", { name: "Placed clips" });
+  const rows = () => within(clips).getAllByRole("button");
+  const list = container.querySelector<HTMLDivElement>(".ce-placed-list")!;
+  expect(clips).toHaveTextContent("Placed clips · 393");
+  expect(rows().length).toBeLessThanOrEqual(20);
+  for (const index of [70, 200, 390, 40]) {
+    list.scrollTop = index * 24;
+    fireEvent.scroll(list);
+    expect(within(clips).getByRole("button", { name: "Extended clip variation " + String(index).padStart(4, "0") })).toBeInTheDocument();
+    expect(rows().length).toBeLessThanOrEqual(20);
+  }
+
+  const first = within(clips).getByRole("button", { name: /0000$/ });
+  first.focus();
+  fireEvent.keyDown(first, { key: "End" });
+  const last = within(clips).getByRole("button", { name: /0392$/ });
+  expect(last).toHaveFocus();
+  expect(last).toHaveAttribute("aria-pressed", "true");
+  expect(store.selectedPlacementId()).toBe(20392);
+  fireEvent.keyDown(last, { key: "ArrowUp" });
+  expect(within(clips).getByRole("button", { name: /0391$/ })).toHaveFocus();
+  expect(store.selectedPlacementId()).toBe(20391);
+  screen.getByRole("searchbox", { name: "Search clips" }).focus();
+  expect(rows()[0]).toHaveAccessibleName(/0391$/);
+  expect(rows()[1]).toHaveAccessibleName(/0392$/);
+});
+
+it("ranks real uses before declaration ties and preserves selection and recency across filtering", async () => {
+  store.applyPreviewSnapshot(largePlacedClips());
+  // The timeline uses the same selection entry point even while the dock is closed.
+  store.selectPlacement(20785);
+  store.selectPlacement(20021);
+  render(() => <ClipEditor />);
+  const clips = screen.getByRole("region", { name: "Placed clips" });
+  const rows = () => within(clips).queryAllByRole("button");
+  expect(rows().slice(0, 3).map(row => row.getAttribute("aria-label"))).toEqual([
+    "Extended clip variation 0021", "Extended clip variation 0392", "Extended clip variation 0000",
+  ]);
+  const search = screen.getByRole("searchbox", { name: "Search clips" });
+  search.focus();
+  fireEvent.input(search, { target: { value: "VARIATION 0392" } });
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0]).toHaveAttribute("tabindex", "0");
+  expect(rows()[0]).toHaveAttribute("aria-pressed", "false");
+  expect(store.selectedPlacementId()).toBe(20021);
+  expect(search).toHaveFocus();
+  fireEvent.input(search, { target: { value: "No such clip" } });
+  expect(within(clips).getByRole("status")).toHaveTextContent("No results");
+  expect(rows()).toHaveLength(0);
+  fireEvent.input(search, { target: { value: "" } });
+  expect(rows()[0]).toHaveAccessibleName(/0021$/);
+  fireEvent.click(rows()[1]);
+  expect(store.selectedPlacementId()).toBe(20785);
+  expect(rows()[0]).toHaveAccessibleName(/0392$/);
+  fireEvent.input(search, { target: { value: "0392" } });
+
+  await store.initProject();
+  expect(search).toHaveValue("");
+  expect(store.recentClipUses()).toEqual([]);
+  expect(rows().map(row => row.getAttribute("aria-label"))).toEqual(["Theme", "Sweep"]);
+  expect(store.selectedPlacementId()).toBe(3);
+});
+
 it("updates navigation labels in every locale without changing selections", () => {
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));
@@ -638,7 +774,14 @@ it("keeps routing accessible and preserves only surviving picks after a source e
 });
 
 const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_notes").map(([, args]) => args);
-const enter = (name: string, value: string) => fireEvent.input(screen.getByLabelText(name), { target: { value } });
+function showNoteDetails() {
+  const toggle = button(/^Note details$/);
+  if (toggle.getAttribute("aria-pressed") !== "true") fireEvent.click(toggle);
+}
+function enter(name: string, value: string) {
+  showNoteDetails();
+  fireEvent.input(screen.getByLabelText(name), { target: { value } });
+}
 
 const localScope = () => fireEvent.change(screen.getByLabelText("Edit scope"), { target: { value: "occurrence" } });
 
@@ -682,6 +825,7 @@ it("keeps an inline placement local and a sole reference attached to its named d
 it("publishes one scoped chord edit and restores the selected member after isolation", async () => {
   render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  showNoteDetails();
   expect(screen.getByText(/deletion affect all 2/)).toBeVisible();
   localScope();
   expect(screen.getByLabelText("Edit scope")).toHaveValue("occurrence");
@@ -706,7 +850,7 @@ it("publishes one scoped chord edit and restores the selected member after isola
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
   fireEvent.keyDown(button(/^F4 ·/), { key: "Delete" });
   expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: 110, scope: "occurrence",
-    change: { action: "delete", event_id: 120 } });
+    change: { action: "batch", changes: [{ action: "delete", event_id: 120, member: 1 }] } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
@@ -866,6 +1010,7 @@ it("links drum edits by default and separates a drum hit from its instrument cha
   render(() => <ClipEditor />);
   fireEvent.click(button(/^Groove/));
   expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(screen.getByLabelText("MIDI channel")).toBeEnabled());
@@ -879,6 +1024,7 @@ it("links drum edits by default and separates a drum hit from its instrument cha
   expect(screen.getByLabelText("Edit scope")).toHaveValue("linked");
   localScope();
   fireEvent.keyDown(button(/^Rim ·/), { key: "Insert" });
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   fireEvent.click(button(/^Insert note$/));
   expect(edits()[2].request).toEqual({ placement_id: 4, instrument_id: 11, scope: "occurrence",
@@ -942,6 +1088,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
   await probe(false);
   fireEvent.click(button(/^Groove/));
   await probe(true);
+  showNoteDetails();
   fireEvent.change(screen.getByLabelText("Pad"), { target: { value: "Hat" } });
   await probe(false);
   fireEvent.click(button(/^Cancel$/));
@@ -1004,6 +1151,7 @@ it.each(["Escape", "Cancel", "correction"])("releases an incomplete optional vel
   Reflect.deleteProperty(kind.Notes.performance, "velocity");
   store.applyPreviewSnapshot(next);
   render(() => <ClipEditor />);
+  showNoteDetails();
   const field = screen.getByLabelText("Velocity") as HTMLInputElement;
   expect(field.value).toBe("");
   expect(store.acceptsTerminalEdit(2)).toBe(true);
@@ -1100,6 +1248,7 @@ async function reserveEditor() {
 it("protects the pitch field before answering a terminal request through publication", async () => {
   render(() => <ClipEditor />);
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
+  showNoteDetails();
   const pitch = screen.getByLabelText("MIDI pitch");
   pitch.focus();
   expect(pitch).toHaveValue(64);
@@ -1721,6 +1870,7 @@ it("protects an incomplete optional velocity even when the input still reports a
   Object.assign(event.kind, { Notes: { pitches: [pitch("C")], performance: { duration: half } } });
   store.applyPreviewSnapshot(doc);
   render(() => <ClipEditor />);
+  showNoteDetails();
   const velocity = screen.getByLabelText<HTMLInputElement>("Velocity");
   expect(velocity.value).toBe("");
   Object.defineProperty(velocity, "validity", { value: { badInput: true } });
@@ -1768,7 +1918,8 @@ it.each([0.8, 1.25].flatMap(scale => [false, true].map(drums => ({ scale, drums 
     expect(edits()).toEqual([]);
     drag(edge + 30 * scale);
     await waitFor(() => expect(edits()).toHaveLength(1));
-    expect(edits()[0].request.change).toMatchObject({ action: "update", start: "1/4q" });
+    const change = { action: "update", start: "1/4q" };
+    expect(edits()[0].request.change).toMatchObject(drums ? change : { action: "batch", changes: [change] });
   },
 );
 
@@ -1781,6 +1932,7 @@ it("renders A5 at MIDI 81 and keeps authored pitch spellings in the roll and edi
   store.applyExternalSnapshot(snapshot, true);
   const { container } = render(() => <ClipEditor />);
 
+  showNoteDetails();
   const pitchInput = () => screen.getByRole("spinbutton", { name: "MIDI pitch" });
   const readout = () => pitchInput().closest("label");
   fireEvent.click(button(/^A5 ·/));
@@ -1861,4 +2013,104 @@ it("exposes untruncated clip, instrument and output details on focus and hover",
   } finally {
     vi.useRealTimers();
   }
+});
+
+function noteBoard() {
+  const { container } = render(() => <ClipEditor />);
+  const viewport = container.querySelector<HTMLElement>(".ce-roll")!;
+  const grid = container.querySelector<HTMLElement>(".ce-grid")!;
+  const keyboard = container.querySelector<HTMLElement>(".ce-lanes")!;
+  viewport.getBoundingClientRect = () => new DOMRect(0, 0, 452, 240);
+  keyboard.getBoundingClientRect = () => new DOMRect(0, -1200, 52, 2560);
+  keyboard.firstElementChild!.getBoundingClientRect = () => new DOMRect(0, -1200, 52, 20);
+  grid.getBoundingClientRect = () => new DOMRect(52, -1200, 400, 2560);
+  const at = (q: number, midi: number) => ({
+    pointerId: 31, clientX: 52 + q * 100, clientY: (127 - midi) * 20 - 1190,
+  });
+  return { viewport, grid, at };
+}
+
+it("draws from a single press, moves before release and keeps precise entry optional", async () => {
+  const { grid, at, viewport } = noteBoard();
+  expect(viewport.querySelector(".ce-ruler")).toHaveTextContent("1");
+  expect(screen.queryByRole("spinbutton", { name: "MIDI pitch" })).toBeNull();
+  fireEvent.pointerDown(grid, { button: 0, ...at(2, 61) });
+  expect(grid.querySelector(".ce-ghost")).toBeTruthy();
+  fireEvent.pointerMove(window, at(2.24, 63));
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(2.24, 63));
+  expect(edits()[0].request.change).toEqual({ action: "insert", pitch: 63, velocity: 96, start: "9/4q", duration: "1/4q" });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  fireEvent.doubleClick(button(/^D4 ·/));
+  expect(screen.getByRole("spinbutton", { name: "MIDI pitch" })).toHaveValue(62);
+});
+
+it("marquees chord members, moves as one batch and erases the selected group only", async () => {
+  const { grid, at } = noteBoard();
+  fireEvent.click(button(/^Select tool$/));
+  fireEvent.pointerDown(grid, { button: 0, ...at(0.75, 65) });
+  fireEvent.pointerMove(window, at(0, 59));
+  expect(grid.querySelector(".ce-marquee")).toBeTruthy();
+  fireEvent.pointerUp(window, at(0, 59));
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(2);
+  fireEvent.pointerDown(button(/^C4 ·/), { button: 0, ...at(0.1, 60) });
+  fireEvent.pointerMove(window, at(0.6, 61));
+  expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(2);
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(0.6, 61));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, pitch: 61, start: "2/4q" },
+    { action: "update", event_id: 20, member: 1, pitch: 65, start: "2/4q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  await waitFor(() => expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(2));
+  fireEvent.keyDown(grid, { key: "Backspace" });
+  expect(edits()[1].request.change).toEqual({ action: "batch", changes: [
+    { action: "delete", event_id: 20, member: 0 }, { action: "delete", event_id: 20, member: 1 },
+  ] });
+});
+
+it("selects all, cancels a group resize and erases one member with the secondary button", async () => {
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(3);
+  fireEvent.pointerDown(button(/^E4 ·/).querySelector(".ce-resize")!, { button: 0, ...at(.48, 64) });
+  fireEvent.pointerMove(window, at(.98, 64));
+  expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(3);
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerDown(button(/^E4 ·/), { button: 2, ...at(.1, 64) });
+  fireEvent.pointerUp(window, { button: 2, ...at(.1, 64) });
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [{ action: "delete", event_id: 20, member: 1 }] });
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+});
+
+it.each(["start", "duration"] as const)("keeps exact off-grid group %s offsets and reuses the ghost nodes", async field => {
+  const snapshot = fixture(2);
+  const events = snapshot.authored.project.clips[0].content.Instrument.instruments[0].events;
+  const third = { num: 1, den: 3 };
+  Object.assign(events[1], { kind: { Rest: { duration: third } } });
+  Object.assign(events[2], { kind: { Notes: { pitches: [pitch("D")], performance: { velocity: 75, duration: third } } } });
+  store.applyPreviewSnapshot(snapshot);
+  const { grid, at } = noteBoard();
+  fireEvent.keyDown(grid, { key: "a", metaKey: true });
+  const key = button(/^C4 ·/);
+  const press = field === "start" ? .1 : .48;
+  fireEvent.pointerDown(field === "start" ? key : key.querySelector(".ce-resize")!, { button: 0, ...at(press, 60) });
+  fireEvent.pointerMove(window, at(press + .25, 60));
+  const ghosts = Array.from(grid.querySelectorAll<HTMLElement>(".ce-ghost"));
+  expect(ghosts).toHaveLength(3);
+  fireEvent.pointerMove(window, at(press + .5, 60));
+  for (const [index, ghost] of grid.querySelectorAll(".ce-ghost").entries()) expect(ghost).toBe(ghosts[index]);
+  const style = field === "start" ? ghosts[2].style.left : ghosts[2].style.width;
+  expect(parseFloat(style)).toBeCloseTo((field === "start" ? 4 / 3 : 5 / 6) * 25);
+  expect(edits()).toHaveLength(0);
+  fireEvent.pointerUp(window, at(press + .5, 60));
+  expect(edits()[0].request.change).toEqual({ action: "batch", changes: [
+    { action: "update", event_id: 20, member: 0, [field]: field === "start" ? "2/4q" : "1q" },
+    { action: "update", event_id: 20, member: 1, [field]: field === "start" ? "2/4q" : "1q" },
+    { action: "update", event_id: 22, member: 0, [field]: field === "start" ? "4/3q" : "5/6q" },
+  ] });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
 });

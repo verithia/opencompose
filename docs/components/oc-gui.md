@@ -87,11 +87,25 @@ document or folder. Recent entries never broaden a conversation scope.
 
 The clip editor keeps the selection by placement, instrument and output.
 History and attached edits use the reconciled IDs in the published document.
-The editor resolves those IDs against the timeline rows. Changing a preset
+The project store indexes the timeline rows by placement and clip. Explicit
+selections in the timeline and editor record the most recent use of each clip
+for the open document. The placed-clip list filters by clip name and renders
+only rows near its viewport, plus its focused row and tab target. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared
 publication check rejects a new playback gap.
+
+Desktop edits to notes, automation, routes, sample settings, labels and
+placements return changed rows against the exact document base. The source
+splice counts UTF-16 units on either side, including comments. Authored
+definitions and the playback projection have separate slot lists. Project
+audio uses its own document order even when a track moves. The store expands
+the reply before publishing it and preserves the identities of unchanged rows
+and placements. If the base changed, it reads the current document once
+without repeating the edit. Undo, sessions and project opens still use full
+snapshots. During a drag the editor moves a local preview. Release submits a
+single operation, including all selected notes in a group gesture.
 
 The clip route picker binds its choices to the document base, placement,
 instrument output, edit scope and send being replaced. Native validation

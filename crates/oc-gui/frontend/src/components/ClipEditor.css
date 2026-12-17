@@ -43,12 +43,12 @@
 .ce-switch, .ce-active { display: none; }
 .ce-body {
   display: grid;
-  grid-template-columns: 9em 11.5em max(210px, 17.5em) minmax(0, 1fr);
+  grid-template-columns: 11em 11.5em max(210px, 17.5em) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   flex: 1;
 }
-.ce-body.ce-media { grid-template-columns: 9em minmax(0, 1fr); }
+.ce-body.ce-media { grid-template-columns: 11em minmax(0, 1fr); }
 .ce-body section { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
 .ce-body header { font-weight: 600; min-height: 32px; padding: 3px 4px; gap: 4px; }
 .ce-body .ce-performance > header > button { padding: 2px 4px; min-width: 22px; min-height: 22px; }
@@ -97,7 +97,6 @@
   box-shadow: none;
   background: var(--accent-dim);
 }
-.ce-clips .ce-list button { display: block; border-left: 4px solid var(--ce-ink); }
 .ce-clips button, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ce-parts button { flex-direction: column; gap: 2px; }
 .ce-parts button span, .ce-parts small { color: var(--text-secondary); font-size: var(--font-size-xs); }
@@ -234,9 +233,7 @@
 .ce-sample-settings { display: grid; gap: 6px; padding-block-end: 8px; margin-block-end: 8px; border-bottom: 1px solid var(--border); }
 .ce-sample-settings fieldset { margin: 0; border: 0; padding: 0; min-inline-size: 0; }
 .ce-sample-settings legend { font-weight: 600; padding: 0; margin-block-end: 4px; }
-.ce-sample-grid, .ce-sample-flags { display: flex; flex-wrap: wrap; gap: 4px 12px; }
-.ce-sample-grid label { display: flex; flex-direction: column; justify-content: space-between; gap: 2px; flex: 1 1 9em; min-width: 0; }
-.ce-sample-grid input { width: 100%; min-width: 0; box-sizing: border-box; padding: 3px 5px; font-variant-numeric: tabular-nums; }
+.ce-sample-flags { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .ce-sample-flags { margin-block-start: 8px; }
 .ce-sample-flags label { display: inline-flex; align-items: center; gap: 4px; }
 .ce-sample-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }

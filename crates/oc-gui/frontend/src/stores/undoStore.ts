@@ -1,6 +1,7 @@
 import { createSignal } from "solid-js";
 import type { ProjectSnapshot } from "../types/project";
 import type { HistoryBrief, HistoryStep, UndoHistoryEntry } from "../types/undo";
+import { measureHistory } from "../utils/historyTiming";
 import * as api from "./api";
 
 /** How long the footer keeps an undo's line. */
@@ -46,6 +47,8 @@ export function createUndoStore(
 
   let stateRequest = 0;
   let historyRequest = 0;
+  let reading: { request: number; owner: string | number } | undefined;
+  let olderPage: HistoryView | undefined;
   const ownsContext = (owner: string | number) => owner === context();
 
   function showNotice(next: HistoryNotice) {
@@ -57,14 +60,22 @@ export function createUndoStore(
   /** Read the newest page, replacing what was loaded. */
   async function readHistory(request: number, owner: string | number) {
     if (request !== historyRequest || !ownsContext(owner)) return;
+    const revision = currentRevision();
+    if (revision === null) return;
+    const read = { request, owner };
+    reading = read;
+    const started = performance.now();
     try {
-      const revision = currentRevision();
-      if (revision === null) return;
       const page = await api.historyPage(revision);
-      if (request === historyRequest && ownsContext(owner) && page && Array.isArray(page.entries)) {
+      if (request === historyRequest && ownsContext(owner) && currentRevision() === revision
+        && page && Array.isArray(page.entries)) {
+        measureHistory("first-page", started);
         setLoaded({ owner, view: page });
       }
     } catch { /* ignore */ }
+    finally {
+      if (reading === read) reading = undefined;
+    }
   }
 
   async function refreshUndoState() {
@@ -87,21 +98,26 @@ export function createUndoStore(
   async function loadOlderHistory() {
     const current = historyView();
     const oldest = current.entries.at(-1);
-    if (!oldest || oldest.index <= 1) return;
+    if (!oldest || oldest.index <= 1 || olderPage === current) return;
     const request = historyRequest;
     const owner = context();
+    const revision = currentRevision();
+    if (revision === null) return;
+    const stillCurrent = () => request === historyRequest && ownsContext(owner)
+      && currentRevision() === revision && historyView() === current;
+    olderPage = current;
     try {
-      const revision = currentRevision();
-      if (revision === null) return;
       const page = await api.historyPage(revision, oldest.index - 1);
-      if (request !== historyRequest || !ownsContext(owner) || historyView() !== current) return;
+      if (!stillCurrent()) return;
       if (page.total !== current.total || page.applied !== current.applied) {
         await refreshAfterPrune();
         return;
       }
       setLoaded({ owner, view: { ...page, entries: [...current.entries, ...page.entries] } });
     } catch (e) {
-      if (ownsContext(owner)) setError(String(e));
+      if (stillCurrent()) setError(String(e));
+    } finally {
+      if (olderPage === current) olderPage = undefined;
     }
   }
 
@@ -111,14 +127,19 @@ export function createUndoStore(
     // can advance the revision without scheduling that status read.
     const request = historyRequest;
     queueMicrotask(() => {
-      if (watchers && request === historyRequest && historyView() === EMPTY_VIEW) void refreshHistory();
+      if (watchers && request === historyRequest) ensureHistory();
     });
+  }
+
+  function ensureHistory() {
+    const pending = reading?.request === historyRequest && ownsContext(reading.owner);
+    if (historyView() === EMPTY_VIEW && !pending) void refreshHistory();
   }
 
   /** A History view is open; returns the call that closes it. */
   function watchHistory(): () => void {
     watchers += 1;
-    void refreshHistory();
+    ensureHistory();
     let closed = false;
     return () => {
       if (closed) return;

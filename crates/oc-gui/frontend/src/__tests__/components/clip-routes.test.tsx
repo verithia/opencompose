@@ -5,6 +5,7 @@ import { i18n, LOCALES } from "../../stores/i18n";
 import type { BusRouteOption, ClipBase, DetectorReceiver, DetectorRouteOption, RouteOptionsRequest } from "../../stores/projectApi";
 import { store } from "../../stores/project";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import { synthPointer as pointer } from "../helpers/synthRange";
 import { invokeMock, listenMock, makeSnapshot } from "../setup";
 
 const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
@@ -295,8 +296,98 @@ it("shows and submits linked ownership after a named clip loses its other placem
 });
 
 it("removes the implicit master without submitting a replacement", () => {
-  fireEvent.click(button(/^Remove send to Master/));
+  const remove = button(/^Remove send to Master/);
+  expect(remove).toHaveAttribute("title", remove.getAttribute("aria-label"));
+  fireEvent.click(remove);
   expect(requests()[0].action).toEqual({ kind: "remove", index: 0 });
+});
+
+it("edits the output gain separately from its implicit Master send and restores dial focus", async () => {
+  const output = button(/^Level · out1$/);
+  expect(output).toHaveAccessibleDescription("-3.142 dB");
+  expect(button(/^Send level to Master$/)).toHaveAccessibleDescription("0 dB");
+  edit = async () => {
+    const doc = fixture(11);
+    doc.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = -3.5;
+    return doc;
+  };
+  output.focus();
+  fireEvent.keyDown(output, { key: "ArrowDown" });
+  await waitFor(() => {
+    expect(output).not.toBeInTheDocument();
+    expect(button(/^Level · out1$/)).toHaveFocus();
+  });
+  expect(button(/^Level · out1$/)).toHaveAccessibleDescription("-3.5 dB");
+  expect(requests()).toMatchObject([{ placement_id: 2, instrument_id: 21, scope: "linked",
+    action: { kind: "gain", db: -3.5 } }]);
+});
+
+it("opens numeric send entry on double-click and writes only on Enter", async () => {
+  const send = button(/^Send level to Master$/);
+  const numericInput = async () => {
+    const field = screen.getByRole("spinbutton", { name: "Send level to Master" });
+    await waitFor(() => expect(field).toHaveFocus());
+    return field;
+  };
+  for (const id of [1, 2]) {
+    pointer(send, "pointerdown", id, 80);
+    pointer(window, "pointerup", id, 80);
+    fireEvent.click(send, { detail: id });
+  }
+  fireEvent.doubleClick(send);
+  const canceled = await numericInput();
+  expect(requests()).toEqual([]);
+  fireEvent.input(canceled, { target: { value: "-8.125" } });
+  fireEvent.keyDown(canceled, { key: "Escape" });
+  expect(send).toHaveFocus();
+  expect(requests()).toEqual([]);
+  expect(send).toHaveAttribute("aria-keyshortcuts", "F2");
+  fireEvent.keyDown(send, { key: "F2" });
+  const field = await numericInput();
+  expect(field).toHaveValue(0);
+  fireEvent.input(field, { target: { value: "13" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(requests()).toEqual([]);
+  fireEvent.input(field, { target: { value: "-8.125" } });
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(requests()).toMatchObject([{ action: { kind: "level", index: 0, db: -8.125 } }]));
+});
+
+it("commits a bus dial once on release outside the row and discards canceled gestures", async () => {
+  fireEvent.click(button(/^out3/));
+  localScope();
+  const send = button(/^Send level to Bus · Room$/);
+  expect(send).toHaveAccessibleDescription("0 dB");
+  expect(send).toHaveAttribute("aria-expanded", "false");
+  pointer(send, "pointerdown", 4, 80);
+  pointer(window, "pointermove", 4, 100);
+  expect(send).toHaveAccessibleDescription("-9 dB");
+  pointer(window, "pointercancel", 4, 100);
+  expect(send).toHaveAccessibleDescription("0 dB");
+  expect(requests()).toEqual([]);
+
+  pointer(send, "pointerdown", 5, 80);
+  pointer(window, "pointermove", 5, 100);
+  fireEvent.keyDown(document, { key: "Escape" });
+  pointer(window, "pointerup", 5, 100);
+  expect(requests()).toEqual([]);
+
+  edit = async () => {
+    const doc = fixture(11);
+    Object.assign(doc.authored.project.clips[0].content.Instrument.outputs[1].mix.routes.Explicit[0], { level: { Db: -9 } });
+    return doc;
+  };
+  pointer(send, "pointerdown", 6, 80);
+  pointer(window, "pointermove", 6, 100);
+  expect(requests()).toEqual([]);
+  pointer(window, "pointerup", 6, 100);
+  await waitFor(() => {
+    expect(send).not.toBeInTheDocument();
+    expect(button(/^Send level to Bus · Room$/)).toHaveFocus();
+  });
+  expect(button(/^Send level to Bus · Room$/)).toHaveAccessibleDescription("-9 dB");
+  expect(requests()).toMatchObject([{ placement_id: 2, output_id: 34, scope: "occurrence",
+    action: { kind: "level", index: 0, db: -9 } }]);
 });
 
 it("keeps the submitted output reserved across port navigation and an empty dock", async () => {

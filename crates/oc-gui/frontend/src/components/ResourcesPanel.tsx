@@ -1,0 +1,263 @@
+import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { Portal } from "solid-js/web";
+import { pluginFormatLabel } from "../devices/labels";
+import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
+import {
+  closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
+  newClipRequest, openNewClip, placeResource, recentResourceSamples, resourcesBlocked, type ClipResource,
+} from "../stores/clipResources";
+import { i18n } from "../stores/i18n";
+import { panelStore } from "../stores/panels";
+import { store } from "../stores/project";
+import { reusableClips } from "../utils/clipRows";
+import type { Level } from "../utils/clipMusic";
+import { useDialogFocus } from "./dialogFocus";
+import { useTopmostEscape } from "./modalEscape";
+import "./ResourcesPanel.css";
+
+const t = i18n.t;
+const categories = ["clips", "samples", "providers"] as const;
+type Category = typeof categories[number];
+const categoryKey = { clips: "resources.clips", samples: "panel.samples", providers: "resources.providers" } as const;
+const kindKey = { notes: "resources.instrument", sample: "resources.sample", automation: "resources.automation" } as const;
+
+function matches(query: string, ...terms: string[]) {
+  const text = terms.join(" ").toLocaleLowerCase(i18n.locale());
+  return query.trim().toLocaleLowerCase(i18n.locale()).split(/\s+/).every(word => text.includes(word));
+}
+
+function useLocalSamples(query: () => string) {
+  const [term, setTerm] = createSignal(query().trim());
+  createEffect(() => {
+    const value = query().trim();
+    const timer = setTimeout(() => setTerm(value), 140);
+    onCleanup(() => clearTimeout(timer));
+  });
+  const [samples] = createResource(term, async value => {
+    try { return { items: (await localSampleSearch({ query: value })).items }; }
+    catch (error) { return { items: [], error: String(error) }; }
+  });
+  return {
+    items: () => {
+      const rank = new Map(recentResourceSamples().map((path, i) => [path, i]));
+      return [...(samples()?.items ?? [])].sort((a, b) =>
+        (rank.get(a.path) ?? Infinity) - (rank.get(b.path) ?? Infinity) || a.name.localeCompare(b.name));
+    },
+    status: () => samples.loading ? t("sample.local.searching") : samples()?.error
+      ? t("sample.local.failed", { message: samples()!.error! }) : t("sample.local.none"),
+  };
+}
+
+function ResourceRow(props: { item: ClipResource; detail: string }) {
+  return <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
+    draggable={!resourcesBlocked()} title={props.item.label}
+    onDragStart={event => dragResource(event, props.item)} onDragEnd={endResourceDrag}
+    onClick={() => void placeResource(props.item, defaultResourceTarget())}>
+    <span>{props.item.label}</span><small>{props.detail}</small>
+  </button>;
+}
+
+function ClipResources(props: { query: string }) {
+  const clips = createMemo(() => {
+    const document = store.authored();
+    if (!document) return [];
+    const rank = new Map(store.recentClipUses().map((use, i) => [use.clipId, i]));
+    return reusableClips(document.project).filter(clip => matches(props.query, clip.name, t(kindKey[clip.kind])))
+      .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity) || a.name.localeCompare(b.name));
+  });
+  return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
+    <For each={clips()}>{clip => <ResourceRow
+      item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }} detail={t(kindKey[clip.kind])} />}</For>
+  </Show>;
+}
+
+function SampleResources(props: { query: string }) {
+  const samples = useLocalSamples(() => props.query);
+  return <Show when={samples.items().length} fallback={<p role="status">{samples.status()}</p>}>
+    <For each={samples.items()}>{sample => <ResourceRow
+      item={{ kind: "sample", path: sample.path, label: sample.name }} detail={[sample.format, sample.relative].join(" · ")} />}</For>
+  </Show>;
+}
+
+function ProviderResources(props: { query: string }) {
+  const [providers] = createResource(async () => {
+    try { return { items: await sampleMarketProviders() }; }
+    catch (error) { return { items: [], error: String(error) }; }
+  });
+  const matching = () => (providers()?.items ?? []).filter(provider => matches(props.query, provider.label, provider.license));
+  const status = () => providers.loading ? "…" : providers()?.error
+    ? t("resources.loadFailed", { message: providers()!.error! }) : t("resources.noProviders");
+  return <Show when={matching().length} fallback={<p role="status">{status()}</p>}>
+    <For each={matching()}>{provider => <div class="resource-list-row provider">
+      <span>{provider.label}</span><small>{provider.available ? provider.license : provider.requires_key
+        ? t("sample.source.needsKey", { provider: provider.label })
+        : t("sample.source.unavailable", { provider: provider.label })}</small>
+    </div>}</For>
+  </Show>;
+}
+
+export function ResourcesDock() {
+  return <>
+    <div class="resource-rail">
+      <button type="button" aria-expanded={panelStore.resourcesOpen()} aria-controls="resources-panel"
+        aria-keyshortcuts={store.authored() ? "R" : undefined}
+        classList={{ active: panelStore.resourcesOpen() }} onClick={panelStore.toggleResources}>
+        {t("resources.title")}
+      </button>
+    </div>
+    <Show when={panelStore.resourcesOpen()}><ResourcesPanel /></Show>
+    <Show when={newClipRequest()} keyed>{request => <NewClipDialog request={request} />}</Show>
+  </>;
+}
+
+function ResourcesPanel() {
+  const [category, setCategory] = createSignal<Category>("clips");
+  const [query, setQuery] = createSignal("");
+  onCleanup(endResourceDrag);
+  return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
+    <button type="button" class="toolbar-btn text-btn resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
+      {t("resources.newClip")}
+    </button>
+    <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
+      onInput={event => setQuery(event.currentTarget.value)} />
+    <div class="resources-categories" role="group" aria-label={t("resources.title")}>
+      <For each={categories}>{item => <button type="button" aria-pressed={category() === item}
+        onClick={() => setCategory(item)}>{t(categoryKey[item])}</button>}</For>
+    </div>
+    <div class="resources-results">
+      <Switch>
+        <Match when={category() === "clips"}><ClipResources query={query()} /></Match>
+        <Match when={category() === "samples"}><SampleResources query={query()} /></Match>
+        <Match when={category() === "providers"}><ProviderResources query={query()} /></Match>
+      </Switch>
+    </div>
+  </aside>;
+}
+
+function NewClipDialog(props: { request: NonNullable<ReturnType<typeof newClipRequest>> }) {
+  const [kind, setKind] = createSignal<"instrument" | "sample" | "automation">("instrument");
+  const [track, setTrack] = createSignal(props.request.target.trackId ?? null);
+  const [instrument, setInstrument] = createSignal("synth");
+  const [target, setTarget] = createSignal("");
+  const [sample, setSample] = createSignal("");
+  const [pending, setPending] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const [catalogue] = createResource(async () => {
+    try { return await instrumentSources(); }
+    catch { return null; }
+  });
+  let root!: HTMLDivElement;
+  const active = useTopmostEscape(closeNewClip, () => !pending());
+  useDialogFocus(() => root, active);
+  const generation = store.documentIdentity().generation;
+  const sameDocument = () => generation === store.documentIdentity().generation && !store.documentLoadPending;
+  createEffect(() => { if (!pending() && !props.request.current()) closeNewClip(); });
+
+  const instruments = createMemo(() => {
+    const choices: { name: string; key: string; source: InstrumentSource }[] = [
+      { name: "OpenSynth", key: "synth", source: { kind: "synth" } },
+      { name: t("preset.drumkit"), key: "kit", source: { kind: "kit" } },
+    ];
+    const doc = store.authored()?.project as { presets?: { id: number; name: string }[] } | undefined;
+    for (const preset of doc?.presets ?? []) {
+      choices.push({ name: preset.name, key: `preset:${preset.id}`, source: { kind: "reuse", preset_id: preset.id } });
+    }
+    const installed = catalogue();
+    if (installed?.inventory_stamp != null) for (const plugin of installed.plugins) {
+      choices.push({ name: `${plugin.name} · ${pluginFormatLabel(plugin.format)}`, key: `${plugin.format}:${plugin.id}`,
+        source: { kind: "plugin", format: plugin.format, plugin_id: plugin.id, inventory_stamp: installed.inventory_stamp } });
+    }
+    for (const program of installed?.programs ?? []) {
+      choices.push({ name: program.name, key: `sf:${program.program}`, source: { kind: "soundfont", program: program.program } });
+    }
+    return choices;
+  });
+  const busProject = () => store.authored()?.project as {
+    buses: { name: string; mix?: { gain?: Level } }[];
+    master?: { gain?: Level } | null;
+  } | undefined;
+  const buses = () => busProject()?.buses ?? [];
+
+  async function submit(event: SubmitEvent) {
+    event.preventDefault();
+    if (pending() || !props.request.current() || resourcesBlocked()) return;
+    const placement = { trackId: track(), start: props.request.target.start };
+    let source: ClipCreateSource | undefined;
+    if (kind() === "instrument") {
+      const choice = instruments().find(item => item.key === instrument());
+      if (!choice) return;
+      source = { kind: "instrument", source: choice.source };
+    } else if (kind() === "automation") {
+      const gain = target() ? buses().find(bus => bus.name === target())?.mix?.gain : busProject()?.master?.gain;
+      source = { kind: "automation", value: { Level: gain ?? { Db: 0 } }, target: target()
+        ? { BusMix: { bus: target(), control: "Vol" } } : { MasterMix: { control: "Vol" } } };
+    } else if (!sample()) return;
+    setPending(true);
+    setError("");
+    try {
+      const placed = source ? await createResourceClip(source, placement)
+        : await importResourceSample(sample(), placement, sameDocument);
+      if (placed) closeNewClip();
+    } catch (failure) {
+      if (sameDocument()) setError(t("resources.placeFailed", { message: String(failure) }));
+    } finally { setPending(false); }
+  }
+
+  return <Portal><div class="new-clip-overlay" onPointerDown={event => {
+    if (event.target === event.currentTarget && !pending()) closeNewClip();
+  }}>
+    <div class="new-clip-dialog" ref={root} role="dialog" aria-modal="true" aria-label={t("resources.newClip")} tabindex={-1}>
+      <h2>{t("resources.newClip")}</h2>
+      <form onSubmit={submit}>
+        <div class="resources-categories" role="group" aria-label={t("resources.newClip")}>
+          <For each={["instrument", "sample", "automation"] as const}>{item => <button type="button"
+            aria-pressed={kind() === item} disabled={pending()} onClick={() => setKind(item)}>{t(`resources.${item}`)}</button>}</For>
+        </div>
+        <label>{t("resources.track")}
+          <select value={track() ?? ""} disabled={pending()} onChange={event => setTrack(event.currentTarget.value ? Number(event.currentTarget.value) : null)}>
+            <For each={store.authoredRows()}>{row => <option value={row.id}>{row.name}</option>}</For>
+            <option value="">{t("resources.newTrack")}</option>
+          </select>
+        </label>
+        <Switch>
+          <Match when={kind() === "instrument"}><label>{t("resources.instrument")}
+            <select value={instrument()} disabled={pending()} onChange={event => setInstrument(event.currentTarget.value)}>
+              <For each={instruments()}>{item => <option value={item.key}>{item.name}</option>}</For>
+            </select>
+          </label></Match>
+          <Match when={kind() === "sample"}><NewSampleChoice choose={setSample} selected={sample()} disabled={pending()} /></Match>
+          <Match when={kind() === "automation"}><label>{t("resources.target")}
+            <select value={target()} disabled={pending()} onChange={event => setTarget(event.currentTarget.value)}>
+              <option value="">{t("mixer.masterFader")}</option>
+              <For each={buses()}>{bus => <option value={bus.name}>{t("resources.busLevel", { name: bus.name })}</option>}</For>
+            </select>
+          </label></Match>
+        </Switch>
+        <Show when={error()}><p role="alert">{error()}</p></Show>
+        <footer>
+          <button type="button" class="toolbar-btn text-btn" disabled={pending()} onClick={closeNewClip}>{t("dialog.cancel")}</button>
+          <button type="submit" class="toolbar-btn text-btn active"
+            disabled={pending() || resourcesBlocked() || (kind() === "sample" && !sample())}>
+            {t(pending() ? "resources.creating" : "resources.place")}
+          </button>
+        </footer>
+      </form>
+    </div>
+  </div></Portal>;
+}
+
+function NewSampleChoice(props: { choose: (path: string) => void; selected: string; disabled: boolean }) {
+  const [query, setQuery] = createSignal("");
+  const samples = useLocalSamples(query);
+  return <>
+    <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
+      disabled={props.disabled} onInput={event => { props.choose(""); setQuery(event.currentTarget.value); }} />
+    <label>{t("resources.sample")}
+      <select size={Math.max(2, Math.min(7, samples.items().length))} value={props.selected} disabled={props.disabled}
+        onChange={event => props.choose(event.currentTarget.value)}>
+        <For each={samples.items()}>{sample => <option value={sample.path}>{sample.name} · {sample.relative}</option>}</For>
+      </select>
+    </label>
+    <Show when={!samples.items().length}><p role="status">{samples.status()}</p></Show>
+  </>;
+}

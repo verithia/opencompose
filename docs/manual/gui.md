@@ -25,6 +25,17 @@ Drag the split between the timeline and the bottom panel to resize them. The
 sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
 
+Use **Resources** on the left of a clip project, or press **R** outside a text
+field. Search the reusable clips, samples in your sound folders or available
+sample providers. Drag a clip or local sample onto a track to preview its snapped
+position, then drop it to place it. Selecting a result places it at the playhead
+on the selected track.
+
+In an empty clip project, choose **New clip** in Resources or on the timeline.
+Choose an instrument, a local sample or an automation target, then select a track
+or choose **New track**. **Place clip** opens the result in the editor and adds
+one undo entry for the creation. Reuse the new clip from Resources.
+
 ## Transport
 
 The toolbar holds stop and play/pause, a beat-position readout, a tempo field
@@ -112,10 +123,11 @@ changes in the app's language, and names the author. While an agent turn is
 running or holds a batch, undo waits and the status bar says
 `Agent is editing the project, cannot undo.`
 
-The **History** tab in the bottom panel lists entries newest first, 64 at a
-time; **Load older entries** shows the rest. Click an entry to move the project
-to the state after it. Undone entries stay in the list until a new edit
-replaces them.
+The **History** tab opens while it loads the newest entries. Select **Load older
+entries** to fetch another page of up to 64. Switching back to History in the
+same project revision keeps the entries you already loaded. Click an entry to
+move the project to the state after it. Undone entries stay in the list until a
+new edit replaces them.
 
 The tab also shows how much space the history uses. **Clear older history**
 keeps the number of newest entries you choose and drops the rest after asking.
@@ -160,6 +172,15 @@ several instruments. The preview shows their notes on one pitch scale. Colours
 blend where parts play the same pitch together. Drum hits have separate rows.
 Dense previews sample notes from each part. Double-click the block and select
 an instrument in the clip editor to see all its notes.
+
+Choose **Add Track** by the timeline ruler to append a track. Right-click a
+track name and choose **Insert track before** or **Insert track after** to
+place one next to it. The track header also has **Preview**, **M** for mute
+and **S** for solo. Preview plays the selected track while the arrangement
+playhead stays parked. Press **Space** to pause or resume the preview.
+Mute is saved with the project. Solo affects arrangement playback for the
+current session, supports several tracks at once and keeps sidechain inputs
+available to soloed tracks.
 
 To change a sound, select the instrument and choose **Change preset** in
 the instrument header. Pick a compatible preset from this project. For a
@@ -451,8 +472,18 @@ grid step, and Shift+Left/Right by one beat.
 
 ## Mixer
 
-The Mixer panel has the selected node's inspector on the left and the routing
-view on the right, with a project-level routing toolbar above the bus graph.
+In a clip project, the mixer graph shows instrument output ports, sample
+outputs, buses and master. Shared placements use the same output nodes. Click
+a bus, master or a connection to see the receiving node's incoming streams.
+Each input shows its source, output port and tap, with a separate fader for its
+send level. Dashed sidechain connections identify the receiving effect and
+input. The output fader above the list adjusts the selected node's own level.
+The effects section lists its inserts, and supported plug-in inserts expose
+their automation controls there.
+
+In a score project, the Mixer panel has the selected node's inspector on the
+left and the routing view on the right, with a project-level routing toolbar
+above the bus graph.
 The graph shows the topology, the toolbar creates buses, and the inspector
 edits the selected node and connection.
 
@@ -603,7 +634,7 @@ text field has focus.
 | Mod+E | Export audio |
 | Mod+Z / Mod+Shift+Z | Undo / redo |
 | C | Toggle the Clips panel |
-| R | Toggle the Piano Roll |
+| R | Toggle Resources in a clip project or Piano Roll in a score project |
 | P | Toggle the Presets panel |
 | M | Toggle the Mixer |
 | K | Toggle the Drum Kit panel |
@@ -703,6 +734,11 @@ back. **Quit OpenCompose** uses the app-wide unsaved-work prompt.
 
 In a clip project, right-click a block to select it and read its properties.
 Choose **Open clip editor** to keep working on it. The playhead stays in place.
+Use **Search clips** in **Placed clips** to find a clip by name, including
+its numeric suffix. Recent selections from the timeline and list appear
+first. Selecting a shared clip in the list returns to its last selected
+placement. Use the arrow keys, **Home** and **End** to move through the list.
+Typing or clearing a search keeps the current selection.
 
 In a score project, right-click a clip to read its properties without changing
 the selection or moving playback. The menu shows the placement and duration, the track, the

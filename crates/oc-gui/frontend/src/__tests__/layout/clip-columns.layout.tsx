@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { chromium, webkit } from "@playwright/test";
-import { render } from "@solidjs/testing-library";
+import { fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
 import { store } from "../../stores/project";
 import { i18n, LOCALES } from "../../stores/i18n";
@@ -9,7 +9,8 @@ import { invokeMock, makeSnapshot } from "../setup";
 
 const css = (file: string) => readFileSync("src/" + file, "utf8");
 const styles = css("styles/daw.css").replace(/@import\s+"([^"]+)";/g, (_, file) => css("styles/" + file))
-  + css("styles/catppuccin.css") + css("components/InstrumentPicker.css") + css("components/ClipRoutes.css") + css("components/ClipEditor.css");
+  + css("styles/catppuccin.css") + css("components/InstrumentPicker.css") + css("components/ClipRoutes.css")
+  + css("components/PlacedClips.css") + css("components/ClipEditor.css");
 
 async function loadClips() {
   const preset = "Concert grand piano with close microphones";
@@ -21,7 +22,12 @@ async function loadClips() {
     content: { Instrument: { instruments: i ? [] : instruments } },
   }));
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
-  const project = { clips, buses: [],
+  const project = { clips, buses: [
+    { id: 302, name: "Concert hall with an exceptionally long return bus name one" },
+    { id: 303, name: "Concert hall with an exceptionally long return bus name two", mix: {
+      routes: { Explicit: [{ destination: { Bus: "Concert hall with an exceptionally long return bus name one" } }] },
+    } },
+  ],
     presets: [{ id: 301, name: preset, source: { Device: { kind: "Builtin", plugin: "builtin.open_synth" } } }],
     tracks: [{ id: 300, name: "Melody", placements: clips.map(({ id, name }) => ({
       id: 101 + id, pass: { start: at(id), end: at(id + 1) }, content: { Shared: { id, name } },
@@ -93,7 +99,7 @@ for (const engine of [chromium, webkit]) {
               const section = get(column);
               if (!wide && columns.some((selector, i) => !!get(selector).offsetWidth !== (i === index))) fail("hidden column");
               const outputs = Math.max(210, 210 * scale);
-              const expected = wide ? [108 * scale, 138 * scale, outputs, editor.clientWidth - 246 * scale - outputs][index] : editor.clientWidth;
+              const expected = wide ? [132 * scale, 138 * scale, outputs, editor.clientWidth - 270 * scale - outputs][index] : editor.clientWidth;
               if (Math.abs(section.offsetWidth - expected) > 2) fail(column + " width " + section.offsetWidth);
               if (index === 3) continue;
               const header = get(column + " > header");
@@ -124,6 +130,12 @@ for (const engine of [chromium, webkit]) {
               if (!fits(list) || list.scrollHeight <= list.clientHeight) fail(column + " list");
               const row = get(column + " .ce-list button");
               if (row.offsetHeight > (index ? 43 : 25) * scale) fail(column + " row height " + row.offsetHeight);
+              if (index === 0) {
+                const search = get(".ce-clip-search input");
+                const suffix = row.querySelector(".ce-clip-suffix")!;
+                if (!fits(search) || !list.clientHeight || !fits(suffix as HTMLElement)) fail("clip search or numeric suffix");
+                if (list.querySelectorAll("button").length > 20) fail("mounted clip list");
+              }
               if (index === 1) {
                 const detail = row.querySelector("span")!;
                 const font = parseFloat(getComputedStyle(detail).fontSize);
@@ -139,6 +151,86 @@ for (const engine of [chromium, webkit]) {
     } finally {
       await browser.close();
       i18n.setLocale("en");
+    }
+  });
+
+  it(engine.name() + " separates picker sections and aligns long option names with their details", async () => {
+    await loadClips();
+    const fallback = invokeMock.getMockImplementation();
+    onTestFinished(() => { if (fallback) invokeMock.mockImplementation(fallback); });
+    const name = "Grand piano captured with an extended close microphone configuration";
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "clip_instrument_sources") return {
+        plugins: [
+          { id: "grand-piano-clap", format: "Clap", vendor: "Concert Instruments", name },
+          { id: "grand-piano-vst3", format: "Vst3", vendor: "Concert Instruments", name },
+        ],
+        programs: [], inventory_stamp: 1, plugin_inventory: "ready",
+      };
+      if (command === "clip_route_options") return {
+        base: args.request.base,
+        choices: [
+          { to: { kind: "master" }, refusal: null },
+          { to: { kind: "bus", bus_id: 302 }, refusal: null },
+          { to: { kind: "bus", bus_id: 303 }, refusal: null },
+        ],
+      };
+      return fallback?.(command, args);
+    });
+    const mounted = render(() => <ClipEditor />);
+    fireEvent.click(screen.getByRole("button", { name: "Add instrument" }));
+    await waitFor(() => expect(screen.getAllByRole("option", { name: new RegExp(name) })).toHaveLength(2));
+    const instrument = screen.getByRole("dialog").outerHTML;
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Add send target/ }));
+    await screen.findByRole("option", { name: /return bus name two/ });
+    const route = screen.getByRole("dialog").outerHTML;
+    mounted.unmount();
+
+    const browser = await engine.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 760, height: 580 } });
+      for (const [picker, markup] of [["instruments", instrument], ["routes", route]]) {
+        for (const theme of ["ivory", "graphite"]) {
+          for (const scale of [1, 1.8]) {
+            await page.setContent(`<!doctype html><html data-theme="${theme}"><style>${styles}</style>
+              <body style="zoom:${scale}"><div class="ce-backdrop">${markup}</div></body></html>`);
+            await page.keyboard.press("Tab");
+            const problems = await page.evaluate(() => {
+              const issues: string[] = [];
+              const panel = document.querySelector<HTMLElement>(".ce-dialog")!;
+              const get = (selector: string) => panel.querySelector<HTMLElement>(selector)!;
+              const options = [...panel.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+              const selected = options.find(option => option.getAttribute("aria-selected") === "true")!;
+              const firstStyle = getComputedStyle(selected);
+              const panelRect = panel.getBoundingClientRect();
+              if (panel.scrollWidth > panel.clientWidth + 1 || panelRect.right > innerWidth + 1) issues.push("horizontal overflow");
+              for (const [selector, border] of [["header", "border-bottom-width"], ["footer", "border-top-width"]]) {
+                if (getComputedStyle(get(selector)).getPropertyValue(border) === "0px")
+                  issues.push(selector + " divider");
+              }
+              const reuse = panel.querySelector<HTMLElement>(".ce-results section + section");
+              if (reuse && getComputedStyle(reuse).borderTopWidth === "0px") issues.push("reuse divider");
+              if (firstStyle.outlineStyle === "none" || firstStyle.boxShadow === "none") issues.push("keyboard focus or selection indicator");
+              if (options.some(row => getComputedStyle(row).borderBottomWidth === "0px")) issues.push("row separation");
+              const longRows = options.filter(row => (row.querySelector("strong")?.textContent?.length ?? 0) > 55);
+              const details = longRows.map(row => row.querySelector("small")!);
+              if (details.length < 2 || Math.abs(details[0].getBoundingClientRect().left - details[1].getBoundingClientRect().left) > 1)
+                issues.push("misaligned details");
+              const titles = longRows.map(row => row.title);
+              if (new Set(titles).size !== titles.length) issues.push("indistinguishable duplicate titles");
+              if (!longRows.every(row => {
+                const title = row.querySelector("strong")!;
+                return getComputedStyle(title).textOverflow === "ellipsis" && title.scrollWidth > title.clientWidth;
+              })) issues.push("long title does not visibly truncate");
+              return issues;
+            });
+            expect(problems, `${picker} · ${theme} · ${scale}`).toEqual([]);
+          }
+        }
+      }
+    } finally {
+      await browser.close();
     }
   });
 }

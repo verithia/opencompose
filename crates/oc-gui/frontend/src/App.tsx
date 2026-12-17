@@ -28,6 +28,7 @@ import { BuildProgressChip } from "./components/BuildProgressChip";
 import { Toolbar } from "./components/Toolbar";
 import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
 import { ClipEditor } from "./components/ClipEditor";
+import { ResourcesDock } from "./components/ResourcesPanel";
 import { AuthoredMixerInserts } from "./components/AuthoredMixerInserts";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
@@ -231,7 +232,8 @@ export default function App() {
       buildPollFastUntil = performance.now() + 8000;
     }));
     // Another project has another history; its size decides the notice.
-    createEffect(on(() => store.filePath(), () => void historyStorage.refresh()));
+    createEffect(on(() => [store.documentIdentity().generation, store.filePath(), store.documentLoadPending, store.documentRevision() >= 0],
+      () => void historyStorage.refresh()));
     onCleanup(mountNativeMenu({
       blocked: () => dialogOpen() || onboardingStore.pending() || !languageChosen() || quitPrompt(),
       onQuit: () => void askToQuit(),
@@ -525,6 +527,7 @@ export default function App() {
       <Toolbar />
 
       <div class="daw-body">
+        <ResourcesDock />
         {/* ── Main content: split top/bottom ── */}
         <div
           class="daw-main"

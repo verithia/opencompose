@@ -9,8 +9,9 @@
 .ce-dialog {
   display: flex;
   flex-direction: column;
-  width: min(40rem, 92vw);
-  max-height: 84vh;
+  box-sizing: border-box;
+  width: min(40rem, 92%);
+  max-height: 84%;
   overflow: auto;
   background: var(--bg-elevated);
   color: var(--text-primary);
@@ -26,8 +27,15 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  background: var(--bg-secondary);
 }
-.ce-dialog footer { flex-wrap: wrap; font-size: var(--font-size-xs); color: var(--text-secondary); }
+.ce-dialog header { border-bottom: 1px solid var(--border-light); }
+.ce-dialog footer {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border-light);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
 .ce-dialog :is(button, select, input) {
   border: 1px solid var(--border-light);
   border-radius: var(--radius-sm);
@@ -36,30 +44,61 @@
   background: var(--bg-input);
   font: inherit;
 }
-.ce-dialog :is(button, select, input):focus-visible { outline: 2px solid var(--border-focus); }
+.ce-dialog :is(button, select, input):focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
 .ce-dialog button { cursor: pointer; }
 .ce-dialog header input { flex: 1; min-width: 0; font-size: 1.2em; padding: 8px; }
-.ce-dialog button:is(:hover,[aria-selected=true]) { background: var(--accent-dim); color: var(--text-accent); }
-.ce-results { display: grid; grid-auto-rows: minmax(5.5em, auto); overflow: auto; gap: 8px; padding: 0 12px; }
+.ce-dialog button:hover:not(:disabled) { background: var(--bg-hover); }
+.ce-results {
+  display: grid;
+  grid-auto-rows: minmax(5.5em, auto);
+  overflow: auto;
+  border-top: 1px solid var(--border-light);
+}
+.ce-dialog header + .ce-results { border-top: 0; }
 .ce-results section { display: flex; flex-direction: column; min-width: 0; }
+.ce-results section + section { border-top: 1px solid var(--border-light); }
 .ce-results section > div { overflow: auto; max-height: clamp(4em, calc(38vh - 6em), 19em); }
 .ce-results section:only-child > div { max-height: 52vh; }
-.ce-results h4 { margin: 0; padding: 5px; color: var(--text-secondary); }
+.ce-results h4 {
+  margin: 0;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+}
 .ce-results button {
-  width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 1em;
-  border: 0; text-align: left; background: transparent;
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 45%);
+  align-items: center;
+  gap: 1em;
+  padding: 6px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  text-align: left;
+  background: transparent;
 }
 .ce-results :is(strong,small) { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-.ce-results small { max-width: 55%; color: var(--text-secondary); }
+.ce-results small { color: var(--text-secondary); }
+.ce-dialog .ce-results button[aria-selected=true] {
+  background-color: var(--accent-dim);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.ce-dialog .ce-results button[aria-selected=true]:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 21%, transparent);
+}
+.ce-dialog:has([role=combobox]:focus-visible) .ce-results button[aria-selected=true] {
+  outline: 1px solid var(--border-focus);
+  outline-offset: -1px;
+}
 .ce-dialog footer label { display: flex; align-items: center; gap: 6px; }
 .ce-dialog footer span, .ce-dialog p { overflow-wrap: anywhere; }
 .ce-dialog p { margin: 0; padding: 4px 12px; }
 .ce-dialog [role=alert] { color: var(--stop-red); }
 .ce-dialog button:disabled { cursor: default; opacity: .65; }
-.ce-results button strong { flex: 1; }
-.ce-results button:is(:hover,[aria-selected=true]) small { color: inherit; }
 @media (max-height: 430px) {
-  .ce-dialog { max-height: 96vh; }
+  .ce-dialog { max-height: 96%; }
   .ce-dialog footer span:last-child { display: none; }
   .ce-dialog header, .ce-dialog footer { padding-block: 4px; }
 }

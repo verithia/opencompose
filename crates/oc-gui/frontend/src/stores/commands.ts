@@ -685,7 +685,7 @@ export const COMMANDS: readonly Command[] = [
   },
   {
     id: "view.togglePianoRoll",
-    labelKey: "command.view.togglePianoRoll",
+    labelKey: "resources.toggle",
     category: "view",
     defaultBinding: { key: "r", mod: false, shift: false, alt: false },
     guard: "input",
@@ -696,7 +696,8 @@ export const COMMANDS: readonly Command[] = [
         else void recordStore.start();
         return;
       }
-      panelStore.toggleBottom("pianoroll");
+      if (store.authored()) panelStore.toggleResources();
+      else panelStore.toggleBottom("pianoroll");
     },
   },
   {

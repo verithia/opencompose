@@ -1,0 +1,151 @@
+import type { AuthoredInsert } from "../stores/clipHostedAutomationApi";
+import type { MixerInputSource, MixerNode, OutputEdit } from "../stores/projectApi";
+import type { ProjectSnapshot } from "../types/project";
+import { port } from "./clipInfo";
+import { effectiveOutputRoutes, isAutomationHostedInsert, portKey, selectedOutputs,
+  type ClipEffect, type Level, type Mix, type Output, type Preset, type Score, type Send } from "./clipMusic";
+
+type Project = NonNullable<ProjectSnapshot["authored"]>["project"];
+type Definition = { id: number; name: string; content: { Instrument: Score } | { Sample: { mix?: Mix } } | { Automation: unknown } };
+type Placement = { id: number; muted?: boolean; content?: { Shared: { id?: number | null; name: string } } | { Inline: Definition } };
+type MixerProject = Omit<Project, "tracks" | "buses"> & {
+  clips?: Definition[];
+  presets?: Preset[];
+  tracks: { muted?: boolean; placements: Placement[] }[];
+  buses: { id: number; name: string; muted?: boolean; mix?: Mix; effects?: ClipEffect[] }[];
+  master?: { gain?: Level; effects?: ClipEffect[] } | null;
+};
+
+export type InstrumentOutput = Omit<OutputEdit, "action">;
+export type AuthoredStream = { kind: "instrument"; output: InstrumentOutput } | MixerInputSource;
+export type MixerEffect = { id: number; label?: string; device: ClipEffect["device"]; automation?: AuthoredInsert };
+
+export interface AuthoredMixerNode {
+  id: string;
+  kind: "master" | "bus" | "output";
+  name: string;
+  port: string;
+  gain?: Level;
+  muted?: boolean;
+  owner?: MixerNode;
+  source?: AuthoredStream;
+  effects: MixerEffect[];
+}
+
+export interface AuthoredMixerEdge {
+  id: string;
+  from: string;
+  to: string;
+  source: AuthoredStream;
+  index: number;
+  route: Send;
+}
+
+function effects(chain: ClipEffect[] = [], target?: Omit<Extract<AuthoredInsert, {kind: "clip"}>, "effect_id"> | MixerNode): MixerEffect[] {
+  return chain.map((effect, index) => ({
+    id: effect.id ?? index,
+    label: effect.label,
+    device: effect.device,
+    automation: target && effect.id != null && isAutomationHostedInsert(effect.device)
+      ? { ...target, effect_id: effect.id } : undefined,
+  }));
+}
+
+/** The graph follows audio definitions and their authored routes. Shared
+ * placements use one editable output, even when several timeline rows use it. */
+export function authoredMixerGraph(project: Project) {
+  const model = project as MixerProject;
+  const nodes: AuthoredMixerNode[] = [];
+  const pending: { node: AuthoredMixerNode; mix?: Mix }[] = [];
+  const master: AuthoredMixerNode = { id: "master", kind: "master", name: "", port: port("Main"),
+    gain: model.master?.gain, owner: { kind: "master" }, effects: effects(model.master?.effects, { kind: "master" }) };
+  nodes.push(master);
+
+  const buses = new Map<string, AuthoredMixerNode>();
+  for (const bus of model.buses) {
+    const owner = { kind: "bus", bus_id: bus.id } as const;
+    const node: AuthoredMixerNode = { id: `bus:${bus.id}`, kind: "bus", name: bus.name, port: port("Main"),
+      gain: bus.mix?.gain, muted: bus.muted, owner, source: owner, effects: effects(bus.effects, owner) };
+    nodes.push(node);
+    pending.push({ node, mix: bus.mix });
+    buses.set(bus.name, node);
+  }
+
+  const definitions = model.clips ?? [];
+  const byId = new Map(definitions.map(clip => [clip.id, clip]));
+  const byName = new Map(definitions.map(clip => [clip.name, clip]));
+  const presets = new Map(model.presets?.map(preset => [preset.name, preset]));
+  const uses = new Map<number, { clip: Definition; placement: number; muted: boolean }>();
+  for (const row of model.tracks) for (const placement of row.placements) {
+    const content = placement.content;
+    if (!content) continue;
+    const clip = "Inline" in content ? content.Inline :
+      content.Shared.id == null ? byName.get(content.Shared.name) : byId.get(content.Shared.id);
+    if (!clip) continue;
+    const muted = row.muted === true || placement.muted === true;
+    const use = uses.get(clip.id);
+    if (use) use.muted &&= muted;
+    else uses.set(clip.id, { clip, placement: placement.id, muted });
+  }
+
+  const outputsByAddress = new Map<string, AuthoredMixerNode>();
+  const address = (clip: string, instrument: string, output: string) => JSON.stringify([clip, instrument, output]);
+  for (const { clip, placement, muted } of uses.values()) {
+    if ("Sample" in clip.content) {
+      const mix = clip.content.Sample.mix;
+      const node: AuthoredMixerNode = { id: `sample:${clip.id}`, kind: "output", name: clip.name,
+        port: port("Main"), gain: mix?.gain, muted, source: { kind: "sample", clip_id: clip.id }, effects: [] };
+      nodes.push(node);
+      pending.push({ node, mix });
+      continue;
+    }
+    if (!("Instrument" in clip.content)) continue;
+    const score = clip.content.Instrument;
+    const byInstrument = new Map<number, Output[]>();
+    for (const output of score.outputs ?? []) {
+      const bank = byInstrument.get(output.instrument);
+      if (bank) bank.push(output);
+      else byInstrument.set(output.instrument, [output]);
+    }
+    for (const part of score.instruments) {
+      const preset = presets.get(part.preset);
+      const chains = new Map(preset?.effects?.map(group => [portKey(group.selector), group.chain]));
+      for (const output of selectedOutputs(part, byInstrument.get(part.id) ?? [])) {
+        const key = portKey(output.selector);
+        const reference: InstrumentOutput = { placement_id: placement, clip_id: clip.id,
+          instrument_id: part.id, output_id: output.id, scope: "linked" };
+        const automation = key === "out1" && preset?.id != null ? {
+          kind: "clip" as const, placement_id: placement, clip_id: clip.id, instrument_id: part.id, preset_id: preset.id,
+        } : undefined;
+        const node: AuthoredMixerNode = { id: `output:${clip.id}:${part.id}:${output.id ?? "main"}`, kind: "output",
+          name: `${clip.name} · ${part.name}`, port: port(output.selector), gain: output.mix.gain, muted,
+          source: { kind: "instrument", output: reference }, effects: effects(chains.get(key), automation) };
+        nodes.push(node);
+        pending.push({ node, mix: output.mix });
+        outputsByAddress.set(address(clip.name, part.name, key), node);
+      }
+    }
+  }
+
+  const edges: AuthoredMixerEdge[] = [];
+  for (const { node, mix } of pending) {
+    const source = node.source!;
+    effectiveOutputRoutes(mix).forEach((route, index) => {
+      const target = route.destination;
+      let receiver: AuthoredMixerNode | undefined;
+      if (target === "Master") receiver = master;
+      else if ("Bus" in target) receiver = buses.get(target.Bus);
+      else {
+        const { owner } = target.Sidechain;
+        if (owner === "Master") receiver = master;
+        else if ("Bus" in owner) receiver = buses.get(owner.Bus);
+        else {
+          const { clip, instrument, output } = owner.Clip;
+          receiver = outputsByAddress.get(address(clip, instrument, portKey(output)));
+        }
+      }
+      if (receiver) edges.push({ id: `${node.id}:${index}`, from: node.id, to: receiver.id, index, route, source });
+    });
+  }
+  return { nodes, edges };
+}

@@ -29,6 +29,44 @@
 .mixer-inserts > details summary { cursor: pointer; overflow-wrap: anywhere; }
 .mixer-inserts > details[open] summary { margin-bottom: 8px; color: var(--text-accent); }
 
+.authored-mixer .mixer-graph-area { height: 100%; }
+.authored-mixer .mixer-inserts > label select { flex: 1 1 auto; text-overflow: ellipsis; }
+.authored-mixer h3 {
+  margin: 0;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+}
+.authored-mixer-output,
+.authored-mixer-inputs,
+.authored-mixer-effects { border-bottom: 1px solid var(--border); }
+.authored-mixer-output > .authored-mixer-fader,
+.authored-mixer-input,
+.authored-mixer-effects details,
+.authored-mixer section > p { padding: 7px 10px; }
+.authored-mixer section > p { margin: 0; color: var(--text-secondary); }
+.authored-mixer-input + .authored-mixer-input,
+.authored-mixer-effects details + details { border-top: 1px solid var(--border); }
+.authored-mixer-input.selected { background: var(--bg-track-selected); }
+.authored-mixer-input.sidechain small { color: var(--accent-cool); }
+.authored-mixer-input small { display: block; color: var(--text-secondary); }
+.authored-mixer-input strong,
+.authored-mixer-input small,
+.authored-mixer-effects summary { overflow-wrap: anywhere; }
+.authored-mixer-effects summary { cursor: pointer; }
+.authored-mixer-effects details[open] summary { margin-bottom: 8px; }
+.authored-mixer-fader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(52px, auto);
+  align-items: center;
+  gap: 8px;
+}
+.authored-mixer-fader input { width: 100%; min-width: 0; margin: 0; accent-color: var(--accent); }
+.authored-mixer-fader input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.authored-mixer-fader output { text-align: end; font: var(--font-size-xs) var(--font-mono); }
+
 /* Below this width the inspector takes the full width and the graph keeps
    the remaining height, so the toolbar never has to squeeze into a zero-width
    column at a small window or a large UI scale. */

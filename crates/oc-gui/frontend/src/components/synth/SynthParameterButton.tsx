@@ -1,4 +1,4 @@
-import { createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { createEffect, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 
 export interface SynthParameterButtonProps {
@@ -10,11 +10,12 @@ export interface SynthParameterButtonProps {
   editable: boolean;
   decoration?: JSX.Element;
   onStep: (key: string) => void;
-  onReset: (event: MouseEvent) => void;
+  onReset?: (event: MouseEvent) => void;
   onClose?: () => void;
   onDragStart?: (event: PointerEvent) => boolean;
   onDragPosition?: (position: number) => void;
   onDragCancel?: (event: PointerEvent) => void;
+  numericEditor?: () => JSX.Element;
   children: JSX.Element;
 }
 
@@ -26,6 +27,7 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
   const popupId = `synth-parameter-popup-${++nextParameterId}`;
   const [open, setOpen] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
+  const [numeric, setNumeric] = createSignal(false);
   const [placement, setPlacement] = createSignal({ left: 0, top: 0 });
   let trigger!: HTMLButtonElement;
   let popup!: HTMLDivElement;
@@ -47,6 +49,7 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
     if (!open()) return;
     if (drag) retireDrag(drag.event);
     setOpen(false);
+    setNumeric(false);
     if (closeActiveParameter === closeWithoutFocus) closeActiveParameter = null;
     if (interrupt) props.onClose?.();
     if (restoreFocus && !disposed && trigger.isConnected && !props.disabled) trigger.focus();
@@ -66,18 +69,20 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
       top: Math.max(6, Math.min(window.innerHeight - height - 6, top)),
     });
   };
-  const toggle = () => {
+  const openEditor = (precise = false) => {
     if (!canEdit()) return;
-    if (open()) { close(); return; }
     closeActiveParameter?.();
     if (!canEdit()) return;
     closeActiveParameter = closeWithoutFocus;
     place();
+    setNumeric(precise);
     setOpen(true);
     queueMicrotask(() => {
-      if (!disposed && open() && !dragging()) popup.querySelector<HTMLInputElement>('input[type="range"]')?.focus();
+      if (!disposed && open() && !dragging() && numeric() === precise)
+        popup.querySelector<HTMLInputElement>(precise ? 'input[type="number"]' : 'input[type="range"]')?.focus();
     });
   };
+  const toggle = () => { if (open()) close(); else openEditor(); };
   const onPointerDown = (event: PointerEvent) => {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.isPrimary === false
       || !canEdit() || drag || !props.onDragStart || !props.onDragPosition) return;
@@ -139,7 +144,11 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (disposed || event.metaKey || event.ctrlKey || event.altKey) return;
-    if (event.key === " " || event.key === "Enter") {
+    if (event.key === "F2" && props.numericEditor) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && !dragging()) openEditor(true);
+    } else if (event.key === " " || event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat && !dragging()) toggle();
@@ -208,6 +217,7 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
       type="button"
       class="synth-param-button"
       aria-label={props.label}
+      aria-keyshortcuts={props.numericEditor ? "F2" : undefined}
       aria-expanded={open()}
       aria-controls={popupId}
       aria-describedby={`${popupId}-value`}
@@ -223,7 +233,11 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
         if (compatibilityClick) { event.preventDefault(); return; }
         if (!event.ctrlKey && event.button === 0) toggle();
       }}
-      onDblClick={(event) => { if (canEdit() && !event.ctrlKey && event.button === 0) props.onReset(event); }}
+      onDblClick={(event) => {
+        if (!canEdit() || event.ctrlKey || event.button !== 0) return;
+        if (props.numericEditor) openEditor(true);
+        else props.onReset?.(event);
+      }}
     >
       <span class="synth-param-dial-face" aria-hidden="true"><span class="synth-param-dial-marker" /></span>
       <span class="synth-param-caption">{props.label}{props.decoration}</span>
@@ -240,11 +254,13 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
         inert={dragging()}
         aria-hidden={dragging() ? true : undefined}
         data-dragging={dragging() ? "true" : undefined}
+        data-numeric={numeric() ? "true" : undefined}
         onFocusOut={onFocusOut}
         onKeyDown={(event) => { if (event.key === " " || event.key === "Enter") event.stopPropagation(); }}
         style={{ left: `${placement().left}px`, top: `${placement().top}px` }}
       >
         {props.children}
+        <Show when={numeric()}>{props.numericEditor?.()}</Show>
         <output class="synth-param-popup-value">{props.valueText}</output>
       </div>
     </Portal>

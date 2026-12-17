@@ -1,8 +1,10 @@
 import type { Pitch } from "../types/project";
 import { clipPosition } from "./clipRows";
 import type { ProjectClock } from "./projectClock";
+import { amountToDb } from "./mixerRouting";
 
 type Fraction = { num: number; den: number };
+export type QuarterFraction = { num: bigint; den: bigint };
 export type Step = "Follow" | { Fixed: Fraction };
 type Performance = { duration?: Fraction; velocity?: number; dynamics?: string };
 type InstrumentEvent = {
@@ -31,7 +33,7 @@ export type Part = {
   transpose?: { semitones: number; cents?: number }; main_mix?: Mix;
 };
 export type Score = { step?: Step; instruments: Part[]; outputs?: Output[] };
-export type ClipEffect = { id?: number; label?: string; device: string | { Plugin: string } };
+export type ClipEffect = { id?: number; label?: string; device: import("../types/project").EffectType };
 export type Preset = {
   id?: number;
   name: string;
@@ -58,27 +60,71 @@ export function isAutomationHostedInsert(device: ClipEffect["device"]): device i
 
 const quarters = (value?: Fraction) => value?.den ? value.num / value.den : 1;
 export const fixedStep = (step?: Step) => step && step !== "Follow" ? quarters(step.Fixed) : undefined;
+const maxRational = (1n << 127n) - 1n;
+
+export function quarterFraction(value: number): QuarterFraction {
+  return { num: BigInt(Math.round(value * 1e10)), den: 10_000_000_000n };
+}
+
+function exactFraction(value: Fraction | undefined, fallback: number): QuarterFraction {
+  return value && Number.isSafeInteger(value.num) && Number.isSafeInteger(value.den) && value.den > 0
+    ? { num: BigInt(value.num), den: BigInt(value.den) }
+    : quarterFraction(fallback);
+}
+
+export function combineQuarters(left: QuarterFraction, right: QuarterFraction, direction = 1n): QuarterFraction {
+  const num = left.num * right.den + direction * right.num * left.den, den = left.den * right.den;
+  let a = num < 0n ? -num : num, b = den;
+  while (b) [a, b] = [b, a % b];
+  const reduced = { num: num / a, den: den / a };
+  return reduced.den > maxRational || reduced.num > maxRational || reduced.num < -maxRational
+    ? quarterFraction(Number(reduced.num) / Number(reduced.den)) : reduced;
+}
 
 // Follow the authored cursor, including rests and instantaneous controllers.
 // The roll shows the whole definition. Only thumbnails crop to a placement.
-export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectClock, origin: number) {
+export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {
   const step = fixedStep(mode);
+  const fixed = exact && mode && mode !== "Follow" ? exactFraction(mode.Fixed, step!) : undefined;
   let cursor = 0;
+  let exactCursor: QuarterFraction = { num: 0n, den: 1n };
   for (const event of part.events) {
     const { position, kind } = event;
     const sound = kind.Notes ?? kind.Hits;
     const start = position == null ? cursor : clipPosition(position, clock, origin);
     const duration = sound || kind.Rest ? quarters(sound?.performance.duration ?? kind.Rest?.duration) : 0;
     cursor = start + (step ?? duration);
-    if (sound) yield { event, sound, start, duration };
+    let exactStart: QuarterFraction | undefined, exactDuration: QuarterFraction | undefined;
+    if (exact) {
+      const explicit = (position as { exact?: { anchored?: boolean; has_time?: boolean; musical?: Fraction } } | undefined)?.exact;
+      exactStart = position == null ? exactCursor : exactFraction(!explicit?.anchored && !explicit?.has_time ? explicit?.musical : undefined, start);
+      exactDuration = exactFraction(sound?.performance.duration ?? kind.Rest?.duration, duration);
+      exactCursor = combineQuarters(exactStart, fixed ?? exactDuration);
+    }
+    if (sound) yield { event, sound, start, duration, exactStart, exactDuration };
   }
 }
 
 export function outputs(score: Score, part: Part): Output[] {
-  const selected = score.outputs?.filter(output => output.instrument === part.id) ?? [];
+  return selectedOutputs(part, score.outputs?.filter(output => output.instrument === part.id) ?? []);
+}
+
+export function selectedOutputs(part: Part, configured: readonly Output[]): Output[] {
+  const selected = [...configured];
   if (part.main_mix || !selected.length)
     selected.unshift({ instrument: part.id, selector: "Main", mix: part.main_mix ?? {} });
   return selected;
+}
+
+const implicitMaster: readonly Send[] = [{ destination: "Master" }];
+
+export function effectiveOutputRoutes(mix?: Mix): readonly Send[] {
+  return !mix?.routes || mix.routes === "Omitted" ? implicitMaster : mix.routes.Explicit;
+}
+
+export function clipLevelDb(value?: Level): number {
+  return value === "Silence" ? -Infinity : !value ? 0
+    : "Db" in value ? value.Db : amountToDb(value.Percent / 100);
 }
 
 // A named port can literally be called "out2". Keep it distinct from port 2.

@@ -873,6 +873,8 @@ export interface ProjectSnapshot {
     dormant_hosted_automation?: number[];
   };
   content_epoch?: number;
+  /** Authored track solos belong to the current playback session. */
+  clip_solo_tracks?: number[];
   transaction_id?: number | null;
   /** Ephemeral opaque backend authority for parameter interaction admission. */
   parameter_target_stamp: ParameterTargetStamp | null;

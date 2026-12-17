@@ -38,9 +38,30 @@ it("holds stepped values until the next anchor and shows a single-point reset", 
     <ClipThumbnail {...placement} kind="automation" data={{ points }} />
     <ClipThumbnail {...placement} kind="automation" data={{ points: points.slice(0, 1) }} />
   </>);
-  const [step, reset] = Array.from(container.querySelectorAll("path"), p => p.getAttribute("d"));
+  const [step, reset] = Array.from(container.querySelectorAll("path:not(.clip-automation-anchors)"), p => p.getAttribute("d"));
   expect(step).toMatch(/96\.00,2\.21 96\.00,29\.79/);
   expect(reset).toMatch(/0\.00,2\.21H192$/);
+});
+
+it("marks only authored automation points in the slipped pass and tiles them with the curve", () => {
+  const points = [
+    { position: at(0), value: { Number: 0.9 } },
+    { position: at(1.25), value: { Number: 1 }, curve: "stairs" },
+    { position: at(2.25), value: { Number: 0 }, curve: "smooth" },
+    { position: at(2.75), value: { Number: 0.7 } },
+    { position: at(4), value: { Number: 0.5 } },
+  ];
+  const { container } = render(() => <ClipThumbnail {...placement} offset={1} duration={4.6}
+    kind="automation" data={{ points }} />);
+  const path = container.querySelector("pattern path:not(.clip-automation-anchors)")!;
+  expect(path.getAttribute("d")).toContain("120.00,2.21 120.00,29.79");
+  const dots = container.querySelector("pattern .clip-automation-anchors")!;
+  expect(dots.getAttribute("d")).toBe("M24.00,2.21h0M120.00,29.79h0M168.00,10.48h0");
+  expect(dots).toHaveAttribute("stroke-width", "2.8");
+  expect(dots).toHaveAttribute("stroke-linecap", "round");
+  expect(dots).toHaveAttribute("vector-effect", "non-scaling-stroke");
+  expect(container.querySelector("svg")?.getAttribute("viewBox")).toBe(`0 0 ${192 * (4.6 / 2)} 32`);
+  expect(container.querySelector("rect")?.getAttribute("fill")).toBe(`url(#${container.querySelector("pattern")!.id})`);
 });
 
 it("draws the actual slipped sample window from shared peaks, without fetching cached media", () => {

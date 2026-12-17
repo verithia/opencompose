@@ -27,7 +27,7 @@ type Automation = { step?: Step; points?: Point[] };
 const width = 192;
 const height = 32;
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
-type Stroke = { d: string; color: string };
+type Stroke = { d: string; color: string; anchors?: string };
 
 function notePaths(data: Score, props: Props, span: number): Stroke[] {
   let low = Infinity, high = -Infinity, padCount = 0;
@@ -104,7 +104,7 @@ function notePaths(data: Score, props: Props, span: number): Stroke[] {
   return strokes;
 }
 
-function automationPath(data: Automation, props: Props, span: number) {
+function automationStrokes(data: Automation, props: Props, span: number): Stroke[] {
   const step = fixedStep(data.step) ?? 0;
   let cursor = 0;
   const points: (AutomationPoint & { value: { Number: number } })[] = [];
@@ -123,15 +123,24 @@ function automationPath(data: Automation, props: Props, span: number) {
     positions.set(position, at - props.offset);
     points.push({ ...point, position, value: { Number: amount } });
   }
-  if (!points.length) return "";
+  if (!points.length) return [];
   if (min >= 0 && max <= 1) { min = 0; max = 1; }
   const pad = (max - min) * 0.08;
   const domain = { min: min - pad, max: max + pad };
   points.sort((a, b) => positions.get(a.position)! - positions.get(b.position)!);
-  const line = lanePolyline({ points }, p => positions.get(p)!, width / span, domain, height);
+  const scale = width / span;
+  const line = lanePolyline({ points }, p => positions.get(p)!, scale, domain, height);
+  const anchors = new Set<string>();
+  for (const { position, value } of points) {
+    const at = positions.get(position)!;
+    if (at < 0 || at > span) continue;
+    const x = (at * scale).toFixed(2);
+    const y = valueToY(value.Number, domain, height).toFixed(2);
+    anchors.add(`M${x},${y}h0`);
+  }
   // Hold the outer anchors up to the edges, even for a one-point reset.
   const first = valueToY(points[0].value.Number, domain, height);
-  return `M0,${first}L${line}H${width}`;
+  return [{ d: `M0,${first}L${line}H${width}`, color: "currentColor", anchors: [...anchors].join("") }];
 }
 
 // Visible placements often share media. Drop requests that scroll away before
@@ -236,7 +245,7 @@ export function ClipThumbnail(props: Props) {
     const cached = placement && paths.get(placement);
     if (cached?.clock === clock) return cached.strokes;
     const strokes = props.kind === "notes" ? notePaths(props.data as Score, props, span)
-      : [{ d: automationPath(props.data as Automation, props, span), color: "currentColor" }].filter(s => s.d);
+      : automationStrokes(props.data as Automation, props, span);
     if (placement) paths.set(placement, { clock, strokes });
     return strokes;
   });
@@ -244,13 +253,19 @@ export function ClipThumbnail(props: Props) {
   // Blend one translucent stroke per part. Overlapping pitches mix in place,
   // while retriggers within the same path keep the same weight.
   const layered = () => props.kind === "notes" && strokes().length > 1;
-  const ink = () => <For each={strokes()}>{stroke =>
+  const ink = () => <For each={strokes()}>{stroke => <>
     <path d={stroke.d} fill={props.kind === "sample" ? "currentColor" : "none"}
       stroke={props.kind === "sample" ? "none" : stroke.color}
       stroke-opacity={layered() ? 0.88 : undefined}
       stroke-width={props.kind === "notes" ? 1.65 : 1.35}
       stroke-linecap="round" stroke-linejoin="round"
-      vector-effect="non-scaling-stroke" />}</For>;
+      vector-effect="non-scaling-stroke" />
+    {/* A round cap on a zero-length stroke stays circular in a stretched viewBox. */}
+    <Show when={stroke.anchors}>
+      <path class="clip-automation-anchors" d={stroke.anchors} fill="none" stroke={stroke.color}
+        stroke-width="2.8" stroke-linecap="round" vector-effect="non-scaling-stroke" />
+    </Show>
+  </>}</For>;
   return (
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}
       viewBox={`0 0 ${width * repeats()} ${height}`} preserveAspectRatio="none">

@@ -1,5 +1,24 @@
-/** Local sample access errors, in language chooser order. */
+/** Resource panel and sample access copy, in language chooser order. */
 const rows = {
+  "resources.title": ["Resources", "资源", "資源", "リソース", "Recursos"],
+  "resources.toggle": ["Toggle Resources / Piano Roll", "开关资源／钢琴卷帘", "切換資源／鋼琴捲簾", "リソース／ピアノロールを切り替え", "Mostrar recursos o piano roll"],
+  "resources.clips": ["Clips", "片段", "片段", "クリップ", "Clips"],
+  "resources.providers": ["Providers", "来源", "來源", "提供元", "Proveedores"],
+  "resources.search": ["Search resources", "搜索资源", "搜尋資源", "リソースを検索", "Buscar recursos"],
+  "resources.newClip": ["New clip", "新建片段", "新增片段", "新しいクリップ", "Nuevo clip"],
+  "resources.noClips": ["No reusable clips found.", "未找到可复用的片段。", "找不到可重複使用的片段。", "再利用できるクリップがありません。", "No se encontraron clips reutilizables."],
+  "resources.noProviders": ["No matching providers.", "未找到匹配的来源。", "找不到相符的來源。", "一致する提供元がありません。", "No hay proveedores que coincidan."],
+  "resources.instrument": ["Instrument", "乐器", "樂器", "楽器", "Instrumento"],
+  "resources.sample": ["Sample", "采样", "取樣", "サンプル", "Muestra"],
+  "resources.automation": ["Automation", "自动化", "自動化", "オートメーション", "Automatización"],
+  "resources.target": ["Target", "目标", "目標", "対象", "Destino"],
+  "resources.track": ["Track", "轨道", "軌道", "トラック", "Pista"],
+  "resources.newTrack": ["New track", "新建轨道", "新增軌道", "新しいトラック", "Nueva pista"],
+  "resources.place": ["Place clip", "放置片段", "放置片段", "クリップを配置", "Colocar clip"],
+  "resources.creating": ["Placing…", "正在放置…", "正在放置…", "配置中…", "Colocando…"],
+  "resources.placeFailed": ["Could not place the clip. {message}", "无法放置片段。{message}", "無法放置片段。{message}", "クリップを配置できませんでした。{message}", "No se pudo colocar el clip. {message}"],
+  "resources.loadFailed": ["Could not load resources. {message}", "无法加载资源。{message}", "無法載入資源。{message}", "リソースを読み込めませんでした。{message}", "No se pudieron cargar los recursos. {message}"],
+  "resources.busLevel": ["{name} level", "{name} 电平", "{name} 電平", "{name} のレベル", "Nivel de {name}"],
   "sample.error.sourceDenied": [
     "Access to the source sample was denied.", "无权读取原始采样。", "沒有權限讀取原始取樣。",
     "元のサンプルへのアクセスが拒否されました。", "Se denegó el acceso a la muestra original.",

@@ -1,3 +1,4 @@
+import { ClipAutomationEditor } from "./ClipAutomationEditor";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
 import { fileName } from "../utils/clipContent";
 import { pluginFormatLabel } from "../devices/labels";
@@ -7,19 +8,18 @@ import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
-import type { ClipRow, ClipRowPlacement } from "../utils/clipRows";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipHostedControls } from "./ClipHostedControls";
 import { ClipRoutes } from "./ClipRoutes";
 import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
+import { PlacedClips } from "./PlacedClips";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
 import "./ClipEditor.css";
 
 const t = i18n.t;
-type Use = { row: ClipRow; item: ClipRowPlacement; color: string };
 
 function sourceName(preset?: Preset, compact = false) {
   if (preset?.source.Kit) return t("preset.drumkit");
@@ -50,24 +50,11 @@ function navigate(event: KeyboardEvent & { currentTarget: HTMLElement }) {
 
 export function ClipEditor() {
   const clock = createMemo(() => projectClock(store.project.properties));
-  const project = () => store.authored()?.project as { presets?: Preset[]; clips?: { id: number }[] } | undefined;
+  const project = () => store.authored()?.project as { presets?: Preset[] } | undefined;
   const presets = createMemo(() => new Map(project()?.presets?.map(preset => [preset.name, preset])));
-  const catalogue = createMemo(() => {
-    const clips = new Map<number, Use[]>(), placements = new Map<number, Use>();
-    store.authoredRows().forEach((row, i) => {
-      for (const item of row.placements) {
-        const use = { row, item, color: item.color ?? row.color ?? "var(--track-color-" + i % 8 + ")" };
-        placements.set(item.id, use);
-        if (!clips.has(item.clipId)) clips.set(item.clipId, []);
-        clips.get(item.clipId)!.push(use);
-      }
-    });
-    const ordered = new Set([...(project()?.clips ?? []).map(c => c.id), ...clips.keys()]);
-    return { clips, placements, ids: [...ordered].filter(id => clips.has(id)) };
-  });
-  const current = createMemo(() => catalogue().placements.get(store.selectedPlacementId()!));
+  const current = createMemo(() => store.authoredClipUses().byPlacement.get(store.selectedPlacementId()!));
   const item = () => current()?.item;
-  const uses = () => catalogue().clips.get(item()?.clipId!) ?? [];
+  const uses = createMemo(() => store.authoredClipUses().byClip.get(item()?.clipId!) ?? []);
   const sampleTarget = createMemo(() => {
     const placement = item();
     const generation = store.documentIdentity().generation;
@@ -136,7 +123,8 @@ export function ClipEditor() {
     opener.focus({ preventScroll: true });
     picker.open(item()!.id, scope());
   }
-  const useLabel = (use: Use) => [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
+  const useLabel = (use: NonNullable<ReturnType<typeof current>>) =>
+    [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
   createEffect(() => {
     const pick = saved(), voice = selected(), out = output();
     if (voice && out && (pick?.placement !== item()?.id || pick?.clip !== item()?.clipId ||
@@ -146,15 +134,21 @@ export function ClipEditor() {
   createEffect(() => {
     if (!item()) setColumn("clips");
     else if (!score() && column() !== "clips") setColumn("roll");
+  });
+  createEffect(() => {
     column();
     selected();
     output();
-    // Only scroll the list itself. Scrolling the window can hide the timeline.
-    for (const button of editor.querySelectorAll<HTMLElement>(".ce-list button[aria-pressed=true]")) {
-      const list = button.closest<HTMLElement>(".ce-list")!;
-      const y = button.getBoundingClientRect().top - list.getBoundingClientRect().top;
-      if (y < 0 || y + button.offsetHeight > list.clientHeight) list.scrollTop += y - list.clientHeight / 2;
-    }
+    // Wait until the panel lays out the selected part and output. Scrolling
+    // the individual list keeps the timeline in place.
+    const frame = requestAnimationFrame(() => {
+      for (const button of editor.querySelectorAll<HTMLElement>(":is(.ce-parts,.ce-outputs) .ce-list button[aria-pressed=true]")) {
+        const list = button.closest<HTMLElement>(".ce-list")!;
+        const y = button.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        if (y < 0 || y + button.offsetHeight > list.clientHeight) list.scrollTop += y - list.clientHeight / 2;
+      }
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
   });
 
   return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
@@ -179,7 +173,7 @@ export function ClipEditor() {
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>
-        <Show when={uses().length > 1 && (selected() || sampleTarget())}>
+        <Show when={uses().length > 1 && (selected() || sampleTarget() || item()?.kind === "automation")}>
           <select aria-label={t("clipEditor.scope")} value={scope()}
             onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
             <option value="occurrence">{t("clipEditor.single")}</option>
@@ -199,26 +193,15 @@ export function ClipEditor() {
       <Show when={item()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
     </div>
     <div class="ce-body" classList={{ "ce-media": !score() }}>
-      <section class="ce-clips" aria-label={t("clipEditor.placed")}>
-        <header>{t("clipEditor.placed")} · {catalogue().ids.length}</header>
-        <div class="ce-list" onKeyDown={navigate}>
-          <For each={catalogue().ids}>{(id, index) => {
-            const use = () => catalogue().clips.get(id)![0];
-            const active = () => item()?.clipId === id;
-            return <button type="button" aria-pressed={active()} disabled={!store.canSelectPlacement(active() ? item()!.id : use().item.id)}
-              tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
-              style={{ "--ce-ink": use().color }} onClick={() => show(active() ? item()!.id : use().item.id)}
-              {...useTooltip(() => use().item.clipName + " · " + useLabel(active() ? current()! : use()))}>
-              {use().item.clipName}
-            </button>;
-          }}</For>
-        </div>
-      </section>
+      <PlacedClips clock={clock()} select={show} />
       <Show when={score()} fallback={
         <div class="ce-details">
           <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
             <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
           </Show>
+          <Show when={item()?.kind === "automation" && [store.documentIdentity().generation, item()!.id].join("/")} keyed>{_key =>
+            <ClipAutomationEditor placement={item()!} revision={store.documentRevision()} scope={scope()} clock={clock()} />
+          }</Show>
           <Show when={sampleTarget()} keyed>{target =>
             <ClipSampleSettings placement={target.placement} revision={target.revision} scope={scope()} />
           }</Show>

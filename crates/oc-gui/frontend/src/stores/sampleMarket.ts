@@ -479,8 +479,9 @@ export const localSamplePreview = (path: string, label: string, startPaused: boo
   }>("local_sample_preview", { path, label, startPaused })));
 
 /** Copy one local file into the project and place it at the playhead. */
-export const localSampleAdd = (path: string, track: string | null, base?: ClipBase) =>
-  sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base }));
+export const localSampleAdd = (path: string, track: string | null, base?: ClipBase,
+  placement?: { track_id?: number | null; start: string }) =>
+  sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base, ...(placement && { placement }) }));
 
 export const finishSampleAdd = (ticket: string, publishSample: boolean) =>
   sampleCommand(() => invoke<SampleMarketAddResult | LocalSampleAddResult | { status: "cancelled" }>(

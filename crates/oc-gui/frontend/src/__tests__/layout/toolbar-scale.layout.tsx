@@ -368,6 +368,9 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
         const page = await browser.newPage();
         const documentState = vi.spyOn(store, "authored");
         const rows = mockStackRow();
+        rows.mockReturnValue(store.authoredRows().map(row => ({
+          ...row, name: "Main orchestral performance with an exceptionally long track name",
+        })));
         try {
           for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
@@ -386,6 +389,16 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               const divider = brand.getBoundingClientRect().right;
               const center = head.left + head.width / 2;
               const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
+              const axisButtons = [...document.querySelectorAll<HTMLButtonElement>(".clip-track-tools button")];
+              const trackHeader = document.querySelector(".clip-track-header")!;
+              const rowName = trackHeader.querySelector<HTMLElement>(".clip-row-button span")!;
+              const rowControls = [...trackHeader.querySelectorAll<HTMLButtonElement>("button:not(.clip-row-button)")];
+              const hit = (button: HTMLButtonElement) => {
+                const { left, right, top, bottom, width, height } = button.getBoundingClientRect();
+                return right <= divider && top >= brand.getBoundingClientRect().bottom - .5 &&
+                  bottom <= trackHeader.getBoundingClientRect().bottom && width >= 20 && height >= 18 &&
+                  button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+              };
               return {
                 originOffsets: [
                   center, line.left + line.width / 2, beatZero,
@@ -400,6 +413,10 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 scrollBottom: document.querySelector(".clip-scroll")!.getBoundingClientRect().bottom,
                 rowHeights: [".clip-row", ".clip-row-button", ".clip-use"].map(selector =>
                   document.querySelector(selector)!.getBoundingClientRect().height),
+                axisActions: axisButtons.length === 2 && axisButtons.every(hit) &&
+                  axisButtons[0].getBoundingClientRect().right < axisButtons[1].getBoundingClientRect().left,
+                rowActions: rowControls.length === 3 && rowControls.every(hit) &&
+                  rowName.scrollWidth > rowName.clientWidth && getComputedStyle(rowName).textOverflow === "ellipsis",
                 noteHeight: document.querySelector(".clip-picture svg")!.getBoundingClientRect().height,
                 delta: brand.getBoundingClientRect().bottom - axis.getBoundingClientRect().bottom,
                 corner: getComputedStyle(brand).borderBottom,
@@ -409,6 +426,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
+            expect(geometry.axisActions).toBe(true);
+            expect(geometry.rowActions).toBe(true);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
             expect(geometry.wingHits).toEqual([true, true, true, true]);

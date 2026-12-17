@@ -69,6 +69,7 @@ export interface HistoryInfo {
   applied: number;
   journaled: boolean;
   bytes: number;
+  pending?: boolean;
   path?: string;
 }
 

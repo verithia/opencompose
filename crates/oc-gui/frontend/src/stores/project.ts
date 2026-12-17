@@ -3,7 +3,8 @@ import { captureParameterAdmission, type ParameterRequestOwner } from "./paramet
  * Global project store — SolidJS signals wrapping the project state.
  */
 import { batch, createSignal, createMemo } from "solid-js";
-import { createStore } from "solid-js/store";
+import { expandClipReply, type EditReply } from "./clipReply";
+import { createStore, unwrap } from "solid-js/store";
 import type { BarBeat, ExportSettings, ProjectSnapshot, Project, ClipGroup, Track, Phrase, Pattern, TempoPoint, TimeSigPoint } from "../types/project";
 import type { RenderAudioRequest, RenderAudioResult } from "../types/export";
 import type { LibraryListing, LibraryPatch } from "./api";
@@ -11,7 +12,7 @@ import * as api from "./api";
 import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
-import { clipRows } from "../utils/clipRows";
+import { clipRows, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
 import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
@@ -52,16 +53,24 @@ const emptyProject: Project = {
 
 const [project, setProject] = createStore<Project>(emptyProject);
 const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
-const authoredRows = createMemo(() => {
+const authoredRows = createMemo<ClipRow[]>(previous => {
   const doc = authored();
-  return doc ? clipRows(doc.project, projectClock(project.properties)) : [];
+  return doc ? clipRows(doc.project, projectClock(project.properties), previous) : [];
 });
-function findPlacement(id: number) {
-  for (const row of authoredRows()) {
-    const placement = row.placements.find(use => use.id === id);
-    if (placement) return placement;
-  }
-}
+type ClipUse = { row: ClipRow; rowIndex: number; item: ClipRowPlacement };
+const authoredClipUses = createMemo(() => {
+  const byPlacement = new Map<number, ClipUse>(), byClip = new Map<number, ClipUse[]>();
+  authoredRows().forEach((row, rowIndex) => {
+    for (const item of row.placements) {
+      const use = { row, rowIndex, item };
+      byPlacement.set(item.id, use);
+      const uses = byClip.get(item.clipId);
+      if (uses) uses.push(use);
+      else byClip.set(item.clipId, [use]);
+    }
+  });
+  return { byPlacement, byClip };
+});
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -194,6 +203,7 @@ const {
   previewTrack,
   previewBlock,
   previewAuthored: startAuthoredPreview,
+  authoredPreviewAction: activeAuthoredPreview,
   endPlaybackForProjectReplacement,
   resetExternalPlayback,
   resetPosition,
@@ -217,6 +227,9 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
+const [recentClipUses, setRecentClipUses] = createSignal<readonly { clipId: number; placement: number }[]>([]);
+const [clipSoloTracks, setClipSoloTracks] = createSignal<readonly number[]>([]);
+const [clipSoloPending, setClipSoloPending] = createSignal(false);
 // A dock change can unmount the editor. Keep only the local identities,
 // never a reference to its old document or to a rendered track.
 const [selectedClipPart, setSelectedClipPart] = createSignal<{
@@ -391,6 +404,8 @@ function noteDocument(snap: ProjectSnapshot): void {
     generation: documentIdentity().generation + 1,
   });
   clearDocumentTakes();
+  setRecentClipUses([]);
+  setClipSoloPending(false);
   setSelectedPatternName(null);
   setBlockSelection([]);
   setEditorSelection(null);
@@ -479,6 +494,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     const placement = selectedPlacementId();
     const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
     setAuthored(snap.authored);
+    if (!sameClip) setClipSoloTracks(snap.clip_solo_tracks ?? []);
     const tracks = snap.authored?.project.tracks ?? [];
     const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
     if (replacing || !hadPlacements) {
@@ -492,7 +508,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
       if (pick) {
         // Resolve against the same memo as the timeline. A snapshot can reorder
         // rows without changing the identity of the selected occurrence.
-        const use = findPlacement(pick.placement);
+        const use = authoredClipUses().byPlacement.get(pick.placement)?.item;
         const score = use?.kind === "notes" && use.clipId === pick.clip ? use.data as Score : undefined;
         const part = score?.instruments.find(part => part.id === pick.part);
         if (!score || !part || (pick.output !== undefined &&
@@ -1159,6 +1175,10 @@ function movePlacement(placement: number, track: number, start: string, expected
   return placementEdit(expected, () => api.movePlacement(placement, track, start, expected), owner);
 }
 
+function trimPlacement(placement: number, edge: "start" | "end", position: string, expected: number) {
+  return placementEdit(expected, () => api.trimPlacement(placement, edge, position, expected));
+}
+
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
@@ -1176,7 +1196,16 @@ function canSelectPlacement(id?: number) {
 
 function selectPlacement(id: number) {
   if (!canSelectPlacement(id)) return false;
-  setSelectedPlacementId(id);
+  const { byPlacement, byClip } = authoredClipUses();
+  const use = byPlacement.get(id);
+  batch(() => {
+    setSelectedPlacementId(id);
+    if (!use) return;
+    const clipId = use.item.clipId;
+    const recent = recentClipUses();
+    if (recent[0]?.clipId === clipId && recent[0].placement === id) return;
+    setRecentClipUses([{ clipId, placement: id }, ...recent.filter(entry => entry.clipId !== clipId && byClip.has(entry.clipId))]);
+  });
   return true;
 }
 
@@ -1251,6 +1280,29 @@ function previewAuthored(selection: api.AuthoredPreviewSelection, origin: number
   return startAuthoredPreview(selection, base, origin, label);
 }
 
+function authoredPreviewAction(selection: api.AuthoredPreviewSelection) {
+  const base = documentBase(documentRevision());
+  return base ? activeAuthoredPreview(selection, base) : null;
+}
+
+async function setClipTrackSolo(track: number, enabled: boolean) {
+  if (clipSoloPending() || documentLoadPending !== null || documentDecisionActive() || !authored()) return;
+  const base = documentBase(documentRevision());
+  if (!base) return;
+  const generation = documentIdentity().generation;
+  setClipSoloPending(true);
+  try {
+    const tracks = await api.clipTrackSolo(base, track, enabled);
+    if (generation === documentIdentity().generation && base.content_epoch === appliedContentEpoch())
+      setClipSoloTracks(tracks);
+  } catch (error) {
+    if (generation === documentIdentity().generation)
+      setError((error as { message?: string })?.message ?? String(error));
+  } finally {
+    if (generation === documentIdentity().generation) setClipSoloPending(false);
+  }
+}
+
 function replacementBase(expected: number): api.ClipBase | undefined {
   const base = documentBase(expected);
   const workspace = workspaceEpoch();
@@ -1262,14 +1314,19 @@ async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Prom
   return base ? placementEdit(expected, () => submit(base), owner) : false;
 }
 
-async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>, owner?: DraftReader) {
+async function placementEdit(expected: number, submit: () => Promise<EditReply>, owner?: DraftReader) {
   if (dslDraft() || clipEditBlocked(owner)) return false;
   if (documentLoadPending !== null || documentDecisionActive() || expected !== documentRevision()) return false;
   const release = holdProjectWrite("clip");
   const generation = documentIdentity().generation;
   try {
-    const snapshot = await submit();
-    return generation === documentIdentity().generation && applyWithUndo(snapshot, "placementEdit");
+    const reply = await submit();
+    if (generation !== documentIdentity().generation) return false;
+    const expanded = expandClipReply(reply, documentBase(documentRevision()), authored(), unwrap(project), dslSource());
+    const snapshot = expanded ?? await api.getProject();
+    if (generation !== documentIdentity().generation) return false;
+    const adopted = applyWithUndo(snapshot, "placementEdit");
+    return adopted && snapshot.document_start === reply.document_start && snapshot.revision === reply.revision;
   } catch (error) {
     if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
     throw error;
@@ -2432,6 +2489,7 @@ export const store = {
   project,
   authored,
   authoredRows,
+  authoredClipUses,
   documentRevision,
   dslSource,
   dslDraft,
@@ -2468,6 +2526,7 @@ export const store = {
   selectedTrack,
   selectedPresetName,
   selectedPlacementId,
+  recentClipUses,
   selectedClipPart,
   selectedPatternName,
   selectedPattern,
@@ -2487,6 +2546,7 @@ export const store = {
   initStartupProject,
   newProjectAt,
   movePlacement,
+  trimPlacement,
   makePlacementUnique,
   scopedEdit,
   clipMenuPending,
@@ -2643,6 +2703,10 @@ export const store = {
   auditionAction,
   previewBlock,
   previewAuthored,
+  authoredPreviewAction,
+  clipSoloTracks,
+  clipSoloPending,
+  setClipTrackSolo,
   play,
   pause,
   stop,

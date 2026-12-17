@@ -1,3 +1,4 @@
+import type { EditReply } from "./clipReply";
 /**
  * Undo history, project open/save, edit preview and DSL commands.
  *
@@ -5,9 +6,11 @@
  * their owners.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
+import type { AutomationCurve, ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
 import type { TransportSnapshot } from "../types/transport";
-import type { Destination } from "../utils/clipMusic";
+import type { Destination, Level } from "../utils/clipMusic";
+import type { Decimal } from "../utils/clipRows";
+import type { InstrumentSource } from "./clipInstruments";
 import { startNativeAudio } from "./webAudioFocus";
 
 import type {
@@ -33,7 +36,7 @@ export const historyJump = (level: number, expectedRevision: number, expectedTot
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
 export const historyPage = (expectedRevision: number, before?: number, limit?: number) =>
   invoke<HistoryPage>("history_page", { expectedRevision, before: before ?? null, limit: limit ?? null });
-export const historyInfo = () => invoke<HistoryInfo>("history_info");
+export const historyInfo = (expectedRevision: number) => invoke<HistoryInfo>("history_info", { expectedRevision });
 export const historyClearOlder = (
   keep: number, expectedRevision: number, expectedTotal: number, expectedApplied: number,
 ) => invoke<HistoryClearOutcome>("history_clear_older", { keep, expectedRevision, expectedTotal, expectedApplied });
@@ -57,6 +60,28 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 
 export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number; workspace_epoch?: number };
 export type ClipScope = "linked" | "occurrence";
+
+export type ClipCreateSource =
+  | { kind: "track"; position: { kind: "end" } | { kind: "before" | "after"; track: number }; label: string }
+  | { kind: "blank" }
+  | { kind: "reuse"; clip_id: number }
+  | { kind: "instrument"; source: InstrumentSource }
+  | { kind: "automation";
+      target: { MasterMix: { control: "Vol" } } | { BusMix: { bus: string; control: "Vol" } };
+      value: { Level: Level } };
+export interface ClipCreateRequest {
+  base: ClipBase;
+  track_id?: number | null;
+  start?: string;
+  duration?: string;
+  source: ClipCreateSource;
+}
+export interface ClipCreateOutcome {
+  snapshot: ProjectSnapshot;
+  track_id: number;
+  placement_id: number | null;
+}
+export const clipCreate = (request: ClipCreateRequest) => invoke<ClipCreateOutcome>("clip_create", { request });
 
 /** Create, name and write a project in one command. */
 export const newProjectAt = (path: string, template?: "starter", base?: ClipBase) =>
@@ -142,7 +167,7 @@ export type DetectorReceiver =
 export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string }
   | { kind: "detector"; receiver: DetectorReceiver; input: number; port_label: string };
 export type OutputAction = { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
-  | { kind: "remove"; index: number };
+  | { kind: "remove"; index: number } | { kind: "level"; index: number; db: number } | { kind: "gain"; db: number };
 export type OutputEdit = {
   placement_id: number; clip_id: number; instrument_id: number; output_id?: number; scope: ClipScope; action: OutputAction;
 };
@@ -155,10 +180,51 @@ export type SampleSettingsEdit = {
 };
 
 export const editSampleSettings = (base: ClipBase, request: SampleSettingsEdit) =>
-  invoke<ProjectSnapshot>("clip_sample_settings", { request: { base, ...request } });
+  invoke<EditReply>("clip_sample_settings", { request: { base, ...request } });
+
+export type AuthoredAutomationValue =
+  | { Number: number }
+  | { Level: Level }
+  | { Hertz: number }
+  | { Kilohertz: number }
+  | { Seconds: Decimal }
+  | { Semitones: number }
+  | { Cents: number }
+  | { TruePeak: number }
+  | { Bool: boolean }
+  | { Symbol: string }
+  | { Text: string }
+  | { Ratio: [number, number] }
+  | { Band: { gain: Level; frequency: { Hertz: number } | { Kilohertz: number } } };
+
+export type ClipAutomationShape = {
+  curve: AutomationCurve | null;
+  curvature?: number | null;
+  tension?: number | null;
+  bezier?: [number, number, number, number] | null;
+};
+export type ClipAutomationChange =
+  | { action: "insert"; position: string; value: AuthoredAutomationValue; curve?: AutomationCurve | null }
+  | { action: "update"; point_id: number; position?: string; value?: AuthoredAutomationValue; shape?: ClipAutomationShape }
+  | { action: "delete"; point_id: number };
+export type ClipAutomationEdit = {
+  placement_id: number; clip_id: number; scope: ClipScope; change: ClipAutomationChange;
+};
+
+export const editClipAutomation = (base: ClipBase, request: ClipAutomationEdit) =>
+  invoke<EditReply>("clip_automation_points", { request: { base, ...request } });
 
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
-  invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
+  invoke<EditReply>("clip_edit_output", { request: { base, ...request } });
+
+export type MixerNode = { kind: "master" } | { kind: "bus"; bus_id: number };
+export type MixerInputSource = { kind: "bus"; bus_id: number } | { kind: "sample"; clip_id: number };
+export type MixerNodeEdit = {
+  node: MixerNode;
+  change: { kind: "gain"; db: number } | { kind: "input"; source: MixerInputSource; index: number; db: number };
+};
+export const editMixerNode = (base: ClipBase, request: MixerNodeEdit) =>
+  invoke<EditReply>("clip_edit_mixer_node", { request: { base, ...request } });
 
 type RouteRefusal = "duplicate" | "feedback" | "needs_output_facts" | null;
 export type BusRouteOption = { to: Extract<BusTarget, { kind: "master" | "bus" }>; refusal: RouteRefusal };
@@ -176,11 +242,14 @@ export const clipDetectorPorts = (base: ClipBase, receiver: DetectorReceiver) =>
 
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
+type ClipNoteMemberUpdate = { action: "update"; event_id: number; member: number } & ClipNoteUpdate;
+export type ClipNoteMemberChange = ClipNoteMemberUpdate | { action: "delete"; event_id: number; member: number };
 export type ClipNoteChange =
   | { action: "channel"; channel: number | null }
   | { action: "delete"; event_id: number }
   | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
-  | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+  | ClipNoteMemberUpdate
+  | { action: "batch"; changes: ClipNoteMemberChange[] };
 
 export type LabelEdit =
   | { action: "track_name" | "placement_name" | "clip_name"; id: number; name: string }
@@ -188,18 +257,24 @@ export type LabelEdit =
   | { action: "track_mute" | "placement_mute"; id: number; muted: boolean };
 
 export const clipLabel = (base: ClipBase, edit: LabelEdit) =>
-  invoke<ProjectSnapshot>("clip_label", { base, edit });
+  invoke<EditReply>("clip_label", { base, edit });
+export const clipTrackSolo = (base: ClipBase, track: number, enabled: boolean) =>
+  invoke<number[]>("clip_track_solo", { base, track, enabled });
 
 export const editClipNote = (base: ClipBase, request: {
   placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
-}) => invoke<ProjectSnapshot>("clip_notes", { base, request });
+}) => invoke<EditReply>("clip_notes", { base, request });
 
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("clip_operation", {
+  invoke<EditReply>("clip_operation", {
     request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },
   });
+export const trimPlacement = (placement: number, edge: "start" | "end", position: string, expectedRevision: number) =>
+  invoke<EditReply>("clip_operation", {
+    request: { action: "trim", placement_id: placement, edge, position, expected_revision: expectedRevision },
+  });
 export const makePlacementUnique = (placement: number, name: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("clip_operation", {
+  invoke<EditReply>("clip_operation", {
     request: { action: "make_unique", placement_id: placement, name, expected_revision: expectedRevision },
   });
 export const updateDsl = (source: string) => invoke<ProjectSnapshot>("update_dsl", { source });
