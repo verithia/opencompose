@@ -49,9 +49,12 @@ const rank = (p: ClipRowPlacement) => p.muted ? -1 : p.kind === "automation" ? 0
 // order is immutable for a snapshot, so only newly mounted nodes need inserting.
 function PlacementButtons(props: {
   placements: ClipRowPlacement[];
+  width: number;
   children: (p: ClipRowPlacement) => JSX.Element;
 }) {
-  const host = <div style={{ display: "contents" }} /> as HTMLDivElement;
+  // Clip percentages are relative to the musical span, independent of the
+  // remaining viewport space or the end playhead's trailing wing.
+  const host = <div class="clip-placements" style={{ width: px(props.width) }} /> as HTMLDivElement;
   const buttons = mapArray(() => props.placements, p => {
     const button = props.children(p) as HTMLButtonElement;
     onCleanup(() => button.remove());
@@ -89,7 +92,8 @@ export function ClipTimeline() {
   const cursorWing = 6;
   const fitScale = () => Math.max(1, available() - cursorWing) / total();
   const scale = () => customZoom() ?? Math.min(28, fitScale());
-  const width = () => Math.max(available(), Math.ceil(total() * scale()) + cursorWing);
+  const widthAt = (zoom: number) => Math.max(available(), Math.ceil(total() * zoom) + cursorWing);
+  const width = () => widthAt(scale());
   const [scrollLeft, setScrollLeft] = createSignal(0);
   const [dragging, setDragging] = createSignal(false);
   const [heldByRow, setHeldByRow] = createStore<Record<number, number | undefined>>({});
@@ -196,8 +200,7 @@ export function ClipTimeline() {
       scroll(widthChanged);
     });
   }
-  function scroll(resized = false) {
-    const left = viewport.scrollLeft;
+  function scroll(resized = false, left = viewport.scrollLeft) {
     if (!resized && left === scrollLeft() && bounds().right) return;
     const size = available();
     batch(() => {
@@ -207,16 +210,25 @@ export function ClipTimeline() {
         setBounds({ left: left - size, right: left + 2 * size });
     });
   }
+  function applyZoom(next: number | undefined, left: number) {
+    // Publish the final scale and window together so the old window doesn't
+    // mount placements just before the scroll position changes.
+    batch(() => {
+      setCustomZoom(next);
+      scroll(false, left);
+    });
+    viewport.scrollLeft = left;
+    scroll();
+  }
   function zoom(factor: number, anchor = available() / 2) {
-    const beat = (viewport.scrollLeft + anchor) / scale();
-    setCustomZoom(Math.min(160, Math.max(Math.min(4, fitScale()), scale() * factor)));
-    viewport.scrollLeft = Math.max(0, beat * scale() - anchor);
-    measure();
+    const previous = scale();
+    const next = Math.min(160, Math.max(Math.min(4, fitScale()), previous * factor));
+    if (next === previous) return;
+    const beat = (viewport.scrollLeft + anchor) / previous;
+    applyZoom(next, Math.min(widthAt(next) - available(), Math.max(0, beat * next - anchor)));
   }
   function fit() {
-    setCustomZoom(undefined);
-    viewport.scrollLeft = 0;
-    measure();
+    applyZoom(undefined, 0);
   }
   const marks = createMemo(() => {
     const bars: number[] = [];
@@ -480,7 +492,7 @@ export function ClipTimeline() {
       e.preventDefault();
       zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
     }}>
-      <div class="clip-sheet" style={{ "--sheet-width": px(width()), "--clip-cursor-wing": px(cursorWing) }}>
+      <div class="clip-sheet" style={{ width: `calc(var(--track-header-width) + ${px(width())})`, "--clip-cursor-wing": px(cursorWing) }}>
         <div class="clip-axis">
           <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
             <button aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
@@ -553,7 +565,7 @@ export function ClipTimeline() {
             <div class="clip-band" inert={terminalEditing()} onFocusOut={e => {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
             }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
-              <PlacementButtons placements={visible()}>{p => {
+              <PlacementButtons placements={visible()} width={total() * scale()}>{p => {
                 const w = () => (p.end - p.start) * scale();
                 const count = instrumentCount(p);
                 const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
@@ -563,7 +575,7 @@ export function ClipTimeline() {
                   aria-label={title() + (p.muted || row.muted ? " · " + t("tooltip.muted") : "")}
                   aria-description={dormant().has(p.clipId) ? t("clipEditor.hostedReceiverChanged") : undefined}
                   aria-pressed={store.selectedPlacementId() === p.id}
-                  style={{ left: px(p.start * scale()), width: px(Math.max(1, w())), "--clip-ink": p.color || "var(--row-ink)" }}
+                  style={{ left: `${p.start * 100 / total()}%`, width: `${(p.end - p.start) * 100 / total()}%`, "--clip-ink": p.color || "var(--row-ink)" }}
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={e => {

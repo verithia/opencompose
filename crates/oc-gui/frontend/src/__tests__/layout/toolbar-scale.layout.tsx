@@ -275,6 +275,38 @@ function mockStackRow() {
   }]);
 }
 
+it("keeps clip and empty-band hit targets aligned when the musical span resizes", async () => {
+  const page = await browser.newPage();
+  const rows = mockStackRow();
+  const [row] = store.authoredRows();
+  rows.mockReturnValue([{ ...row, placements: [{ ...row.placements[0], start: 2 }] }]);
+  try {
+    await page.setContent(fixtureHtml(1, "macos", "clip"));
+    const targets = await page.locator(".clip-use").evaluate(clip => {
+      const lane = clip.parentElement!;
+      const band = lane.parentElement!;
+      const before = lane.getBoundingClientRect();
+      const first = clip.getBoundingClientRect();
+      lane.style.width = before.width * 1.5 + "px";
+      const after = clip.getBoundingClientRect();
+      const hit = (x: number) => document.elementFromPoint(x, after.top + after.height / 2);
+      return {
+        offset: (after.left - before.left) / (first.left - before.left),
+        width: after.width / first.width,
+        clip: hit(after.left + after.width / 2)?.closest(".clip-use") === clip,
+        empty: hit(before.left + 1) === band,
+      };
+    });
+    expect(targets.offset).toBeCloseTo(1.5);
+    expect(targets.width).toBeCloseTo(1.5);
+    expect(targets.clip).toBe(true);
+    expect(targets.empty).toBe(true);
+  } finally {
+    rows.mockRestore();
+    await page.close();
+  }
+});
+
 it("distinguishes clip selection from keyboard focus with and without a caption", async () => {
   const page = await browser.newPage();
   const rows = mockStackRow();

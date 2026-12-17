@@ -388,8 +388,15 @@ it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on f
   const root = render(() => <ClipTimeline />);
   const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
   expect(placement(11)).toBeVisible();
+  const first = placement(4);
+  const lane = first.parentElement as HTMLElement;
+  const width = parseFloat(lane.style.width);
+  const geometry = first.getAttribute("style");
   fireEvent.wheel(viewport, { metaKey: true, deltaY: -1, clientX: 100 });
   expect(viewport.scrollLeft).toBeCloseTo(20);
+  expect(placement(4)).toBe(first);
+  expect(first.getAttribute("style")).toBe(geometry);
+  expect(parseFloat(lane.style.width)).toBeCloseTo(width * 1.2);
   for (let i = 0; i < 6; i++) fireEvent.click(root.getByLabelText("Zoom in"));
   expect(placement(11)).toBeNull();
   viewport.scrollLeft = 0;
@@ -415,7 +422,8 @@ async function scrollAwayFromFocus() {
   viewport.scrollLeft = 0;
   fireEvent.scroll(viewport);
   const first = placement(4);
-  const left = parseFloat(first.style.width) * 50;
+  const parent = first.parentElement as HTMLElement;
+  const left = parseFloat(parent.style.width) * parseFloat(first.style.width) / 2;
   expect(placement(11)).toBeNull();
   store.setSelectedPlacementId(6);
   first.focus();

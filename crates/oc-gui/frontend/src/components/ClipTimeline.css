@@ -12,7 +12,6 @@
 .clip-sheet {
   --row-height: 54px;
   position: relative;
-  width: calc(var(--track-header-width) + var(--sheet-width));
   min-height: 100%;
 }
 .clip-row, .clip-axis { display: flex; width: 100%; height: var(--row-height); }
@@ -36,7 +35,7 @@
 }
 .clip-gutter button:hover, .clip-gutter button[aria-pressed=true] { color: var(--text-accent); border-color: currentColor; background: var(--bg-surface); }
 .clip-bars, .clip-band {
-  width: var(--sheet-width); height: 100%;
+  flex: 1; min-width: 0; height: 100%;
   position: relative; touch-action: none; cursor: crosshair;
 }
 .clip-ticks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
@@ -60,6 +59,7 @@
 }
 .clip-row:nth-child(odd) .clip-band { background: color-mix(in srgb, var(--text-primary) 3%, transparent); }
 .clip-band { box-shadow: inset 0 -1px var(--border); }
+.clip-placements { position: absolute; inset: 0 auto 0 0; pointer-events: none; }
 .clip-use, .clip-drop {
   position: absolute; top: 0; height: 100%; border: 0; overflow: hidden; box-sizing: border-box;
   padding: 0; min-width: 0; border-radius: 3px; margin: 0; display: flex; flex-direction: column;
@@ -71,6 +71,7 @@
   outline-offset: -1px;
   cursor: grab; touch-action: none;
 }
+.clip-use { min-width: 1px; pointer-events: auto; }
 .clip-use span {
   flex: 0 0 18px; font-size: 11px; line-height: 18px; font-weight: 550; color: var(--text-primary);
   padding-inline: 7px; text-align: left; max-width: 100%; box-sizing: border-box;
