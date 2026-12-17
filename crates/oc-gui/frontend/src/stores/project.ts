@@ -12,7 +12,7 @@ import * as api from "./api";
 import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
-import { clipRows, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
+import { clipRows, reusableClips, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
 import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
@@ -53,6 +53,10 @@ const emptyProject: Project = {
 
 const [project, setProject] = createStore<Project>(emptyProject);
 const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
+const authoredClipDefinitions = createMemo(() => {
+  const doc = authored();
+  return new Map(doc && reusableClips(doc.project).map(clip => [clip.id, clip]));
+});
 const authoredRows = createMemo<ClipRow[]>(previous => {
   const doc = authored();
   return doc ? clipRows(doc.project, projectClock(project.properties), previous) : [];
@@ -227,7 +231,7 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
-type ClipSelection = { clipId: number; placement: number };
+type ClipSelection = { clipId: number; placement: number | null };
 const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[]>([]);
 const [openedClipState, setOpenedClipState] = createSignal<{
   tabs: readonly ClipSelection[];
@@ -499,16 +503,27 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
       setSelectedPresetName(null);
     }
+    const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
+    const tracks = snap.authored?.project.tracks ?? [];
+    const first = tracks.find(track => track.placements.length)?.placements[0]?.id;
+    const arranged = (id: number) => tracks.some(track => track.placements.some(placement => placement.id === id));
     setAuthored(snap.authored);
     if (!sameClip) setClipSoloTracks(snap.clip_solo_tracks ?? []);
     if (replacing) {
       setSelectedClipPart(undefined);
-      const first = authoredRows().find(row => row.placements.length)?.placements[0];
-      initialOpenedPlacement = first?.id;
+      initialOpenedPlacement = first;
       setOpenedClipState({ tabs: [], focused: [] });
-      setSelectedPlacementId(first?.id ?? null);
+      setSelectedPlacementId(first ?? null);
     } else {
-      reconcileOpenedClips();
+      reconcileOpenedClips(arranged);
+      const selected = selectedPlacementId();
+      if (selected === null && activeOpenedClip() === undefined && !hadPlacements && first !== undefined) {
+        setSelectedClipPart(undefined);
+        setSelectedPlacementId(first);
+      } else if (selected !== null && !arranged(selected)) {
+        setSelectedClipPart(undefined);
+        setSelectedPlacementId(null);
+      }
     }
     if (!replacing && !origin && snap.authored && snap.dsl_source !== dslSource()) {
       const pick = selectedClipPart();
@@ -1201,8 +1216,7 @@ function canSelectPlacement(id?: number) {
   return id === selectedPlacementId() || !hasSampleDraft();
 }
 
-function activateOpenedPlacement(use: ClipUse, rememberRecent: boolean) {
-  const { clipId, id: placement } = use.item;
+function activateOpenedClip(clipId: number, placement: number | null, rememberRecent: boolean) {
   initialOpenedPlacement = undefined;
   batch(() => {
     const { tabs, focused } = openedClipState();
@@ -1220,29 +1234,49 @@ function activateOpenedPlacement(use: ClipUse, rememberRecent: boolean) {
     const recent = recentClipUses();
     if (recent[0]?.clipId === clipId && recent[0].placement === placement) return;
     const { byClip } = authoredClipUses();
-    setRecentClipUses([{ clipId, placement }, ...recent.filter(entry => entry.clipId !== clipId && byClip.has(entry.clipId))]);
+    const definitions = authoredClipDefinitions();
+    setRecentClipUses([{ clipId, placement }, ...recent.filter(entry =>
+      entry.clipId !== clipId && (byClip.has(entry.clipId) || definitions.has(entry.clipId)))]);
   });
 }
 
 function initializeOpenedClips() {
   if (initialOpenedPlacement === undefined || documentLoadPending !== null) return;
   const use = authoredClipUses().byPlacement.get(initialOpenedPlacement);
+  if (use) activateOpenedClip(use.item.clipId, use.item.id, false);
+}
+
+function selectUnprojectedPlacement(id: number) {
+  // The source editor can act on arranged IDs even if no roll or timeline
+  // preview is available for their content.
+  const arranged = authored()?.project.tracks.some(track => track.placements.some(placement => placement.id === id));
+  if (!arranged) return false;
   initialOpenedPlacement = undefined;
-  if (use) activateOpenedPlacement(use, false);
+  setSelectedPlacementId(id);
+  return true;
 }
 
 function selectPlacement(id: number) {
   if (documentLoadPending !== null || !canSelectPlacement(id)) return false;
   const use = authoredClipUses().byPlacement.get(id);
-  if (!use) return false;
-  activateOpenedPlacement(use, true);
+  if (!use) return selectUnprojectedPlacement(id);
+  activateOpenedClip(use.item.clipId, id, true);
+  return true;
+}
+
+function openClipDefinition(clipId: number) {
+  if (documentLoadPending !== null || !authoredClipDefinitions().has(clipId) ||
+      (activeOpenedClip() !== clipId && hasClipDraft())) return false;
+  const placement = authoredClipUses().byClip.get(clipId)?.[0]?.item.id;
+  if (placement !== undefined) return selectPlacement(placement);
+  activateOpenedClip(clipId, null, true);
   return true;
 }
 
 function focusOpenedClip(clipId: number) {
   const tab = openedClips().find(entry => entry.clipId === clipId);
-  if (!tab || (tab.placement !== selectedPlacementId() && hasClipDraft())) return false;
-  return selectPlacement(tab.placement);
+  if (!tab || (clipId !== activeOpenedClip() && hasClipDraft())) return false;
+  return tab.placement === null ? openClipDefinition(clipId) : selectPlacement(tab.placement);
 }
 
 function closeOpenedClip(clipId: number) {
@@ -1262,30 +1296,33 @@ function closeOpenedClip(clipId: number) {
   return true;
 }
 
-function reconcileOpenedClips() {
+function reconcileOpenedClips(arranged: (id: number) => boolean) {
   const { tabs, focused } = openedClipState();
   if (!tabs.length) {
-    if (initialOpenedPlacement !== undefined && !authoredClipUses().byPlacement.has(initialOpenedPlacement)) {
-      initialOpenedPlacement = undefined;
-      setSelectedPlacementId(null);
-    }
+    if (initialOpenedPlacement !== undefined && !arranged(initialOpenedPlacement)) initialOpenedPlacement = undefined;
     return;
   }
+  const previousActive = tabs.find(tab => tab.clipId === focused[0]);
   const { byClip, byPlacement } = authoredClipUses();
+  const definitions = authoredClipDefinitions();
   const ranks = new Map(focused.map((id, rank) => [id, rank]));
   const remapped = new Map<number, number>();
   const remaining = new Map<number, { tab: ClipSelection; rank: number }>();
   for (const tab of tabs) {
     // Occurrence edits can give a surviving placement a new definition.
     // If the placement is gone, keep the tab only if that clip has another use.
-    const item = (byPlacement.get(tab.placement) ?? byClip.get(tab.clipId)?.[0])?.item;
-    if (!item) continue;
-    remapped.set(tab.clipId, item.clipId);
+    const projected = tab.placement === null ? undefined : byPlacement.get(tab.placement);
+    const survives = projected !== undefined || (tab.placement !== null && arranged(tab.placement));
+    const item = (projected ?? (survives ? undefined : byClip.get(tab.clipId)?.[0]))?.item;
+    if (!item && !survives && !definitions.has(tab.clipId)) continue;
+    const clipId = item?.clipId ?? tab.clipId;
+    const placement = item?.id ?? (survives ? tab.placement : null);
+    const nextTab = clipId === tab.clipId && placement === tab.placement ? tab : { clipId, placement };
+    remapped.set(tab.clipId, nextTab.clipId);
     const rank = ranks.get(tab.clipId) ?? focused.length;
-    const existing = remaining.get(item.clipId);
+    const existing = remaining.get(nextTab.clipId);
     if (!existing || rank < existing.rank) {
-      remaining.set(item.clipId, { rank, tab: item.clipId === tab.clipId && item.id === tab.placement
-        ? tab : { clipId: item.clipId, placement: item.id } });
+      remaining.set(nextTab.clipId, { rank, tab: nextTab });
     }
   }
   const nextTabs = Array.from(remaining.values(), row => row.tab);
@@ -1296,7 +1333,7 @@ function reconcileOpenedClips() {
     }))];
     setOpenedClipState({ tabs: nextTabs, focused: next });
     const placement = remaining.get(next[0])?.tab.placement ?? null;
-    if (placement !== selectedPlacementId()) {
+    if (previousActive?.placement === selectedPlacementId() && placement !== selectedPlacementId()) {
       setSelectedClipPart(undefined);
       setSelectedPlacementId(placement);
     }
@@ -1305,8 +1342,9 @@ function reconcileOpenedClips() {
 
 function setPlacementSelection(id: number | null) {
   const use = id === null ? undefined : authoredClipUses().byPlacement.get(id);
-  if (use) activateOpenedPlacement(use, false);
-  else if (id === null) batch(() => {
+  if (use) activateOpenedClip(use.item.clipId, use.item.id, false);
+  else if (id !== null) selectUnprojectedPlacement(id);
+  else batch(() => {
     initialOpenedPlacement = undefined;
     setOpenedClipState({ tabs: [], focused: [] });
     setSelectedClipPart(undefined);
@@ -2595,6 +2633,7 @@ export const store = {
   authored,
   authoredRows,
   authoredClipUses,
+  authoredClipDefinitions,
   documentRevision,
   dslSource,
   dslDraft,
@@ -2857,6 +2896,7 @@ export const store = {
   setSelectedPlacementId: setPlacementSelection,
   canSelectPlacement,
   selectPlacement,
+  openClipDefinition,
   initializeOpenedClips,
   focusOpenedClip,
   closeOpenedClip,

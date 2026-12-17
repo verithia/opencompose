@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { dragResource, endResourceDrag, resourcesBlocked } from "../stores/clipResources";
 import { positionLabel } from "../utils/clipInfo";
 import type { ProjectClock } from "../utils/projectClock";
 import { useTooltip } from "./Tooltip";
@@ -65,7 +66,8 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
   }, { defer: true }));
 
   function useFor(id: number) {
-    const use = catalogue().byPlacement.get(opened().get(id)!);
+    const placement = opened().get(id);
+    const use = placement != null ? catalogue().byPlacement.get(placement) : undefined;
     return use?.item.clipId === id ? use : catalogue().byClip.get(id)?.[0];
   }
 
@@ -77,13 +79,15 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
       list.closest<HTMLElement>(".clip-editor")?.focus({ preventScroll: true });
       return;
     }
-    if (wasActive) props.reveal(useFor(active)!.item.id);
+    const use = useFor(active);
+    if (wasActive && use) props.reveal(use.item.id);
     list.querySelector<HTMLButtonElement>(`[data-clip-id="${active}"]`)?.focus({ preventScroll: true });
   }
 
   function activate(id: number) {
     if (!store.focusOpenedClip(id)) return false;
-    props.reveal(useFor(id)!.item.id);
+    const use = useFor(id);
+    if (use) props.reveal(use.item.id);
     return true;
   }
 
@@ -98,8 +102,6 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
     event.preventDefault();
     event.stopPropagation();
     const nextIndex = (next + rows.length) % rows.length, target = rows[nextIndex];
-    const placement = useFor(target)!.item.id;
-    if (!store.canSelectPlacement(placement)) return;
     reveal(nextIndex, height());
     if (activate(target)) list.querySelector<HTMLButtonElement>(`[data-clip-id="${target}"]`)?.focus({ preventScroll: true });
   }
@@ -112,22 +114,34 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
       }} onKeyDown={navigate}>
       <div class="ce-open-rows" style={{ height: `${order().length * rowHeight}px` }}>
         <For each={visible()}>{id => {
-          const initial = untrack(() => useFor(id)!);
-          const use = () => useFor(id) ?? initial;
-          const name = () => use().item.clipName;
+          const initial = untrack(() => useFor(id));
+          const use = () => opened().get(id) === null ? undefined : useFor(id) ?? initial;
+          const definition = () => store.authoredClipDefinitions().get(id);
+          const name = () => use()?.item.clipName ?? definition()?.name ?? "";
+          const kind = () => use()?.item.kind ?? definition()?.kind;
+          const draggable = () => opened().get(id) === null && !!definition() && !resourcesBlocked();
           const suffix = createMemo(() => name().match(/\d+$/)?.[0] ?? "");
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
           return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
             style={{ top: `${(indices().get(id) ?? 0) * rowHeight}px`, height: `${rowHeight}px`,
-              "--ce-ink": use().item.color ?? use().row.color ?? `var(--track-color-${use().rowIndex % 8})` }}>
+              "--ce-ink": use()?.item.color ?? definition()?.color ?? use()?.row.color ??
+                (use() ? `var(--track-color-${use()!.rowIndex % 8})` : undefined) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
+              draggable={draggable()}
               disabled={!selected(id) && !canSwitch()} tabIndex={tabStop() === id ? 0 : -1}
               onFocus={() => setFocusedId(id)} onClick={() => activate(id)}
+              onDragStart={event => {
+                const clip = definition();
+                if (!draggable() || !clip) { event.preventDefault(); return; }
+                dragResource(event, { kind: "clip", clipId: id, label: clip.name, duration: clip.duration });
+              }} onDragEnd={endResourceDrag}
               {...useTooltip(() => {
-                const { item, row } = use();
+                const entry = use();
+                if (!entry) return name();
+                const { item, row } = entry;
                 return [item.clipName, row.name, item.label, positionLabel(props.clock, item.start)].join(" · ");
               })}>
-              <ClipKindIcon kind={use().item.kind} size={13} />
+              <Show when={kind()}>{value => <ClipKindIcon kind={value()} size={13} />}</Show>
               <span>{name().slice(0, name().length - suffix().length)}</span>
               <Show when={suffix()}><span class="ce-clip-suffix">{suffix()}</span></Show>
             </button>

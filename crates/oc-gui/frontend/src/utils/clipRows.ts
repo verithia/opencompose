@@ -140,7 +140,8 @@ export function reusableClips(project: Project) {
   return ((project as TimelineProject).clips ?? []).map(clip => ({
     id: clip.id,
     name: clip.name,
-    kind: describe(clip.content).kind,
+    ...describe(clip.content),
+    color: clip.color ?? undefined,
     duration: clip.authored_length && clip.authored_length.num / clip.authored_length.den,
   }));
 }

@@ -177,6 +177,61 @@ describe("opened clips", () => {
     expect(store.openedClips()).toEqual([{ clipId: 20, placement: 201 }]);
     expect(store.selectedPlacementId()).toBe(201);
   });
+
+  it("keeps a definition tab as placements are added or removed without editing on open", async () => {
+    const unplaced = (revision: number) => {
+      const snapshot = clipProject(revision, []);
+      snapshot.authored.project.clips.push({ id: 40, name: "Unplaced", content: { Instrument: { instruments: [] } } });
+      return snapshot;
+    };
+    invokeMock.mockImplementationOnce(async () => unplaced(1));
+    await store.initProject();
+    invokeMock.mockClear();
+    expect(store.openClipDefinition(40)).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 40, placement: null }]);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.focusOpenedClip(40)).toBe(true);
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    expect(store.applyExternalSnapshot(clipProject(2, [{ clip: 40, placement: 401 }]))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 40, placement: 401 }]);
+    expect(store.selectedPlacementId()).toBe(401);
+    expect(store.applyExternalSnapshot(unplaced(3))).toBe(true);
+    expect(store.openedClips()).toEqual([{ clipId: 40, placement: null }]);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.applyExternalSnapshot(clipProject(4, []))).toBe(true);
+    expect(store.openedClips()).toEqual([]);
+    expect(store.applyExternalSnapshot(unplaced(5))).toBe(true);
+    expect(store.openedClips()).toEqual([]);
+  });
+
+  it("keeps the arranged selection when a placement has no editor projection", async () => {
+    const unprojected = (revision: number, ids: number[]) => {
+      const snapshot = clipProject(revision);
+      return { ...snapshot, authored: { ...snapshot.authored, project: {
+        tracks: [{ id: 1, name: "Source", placements: ids.map(id => ({ id })) }], buses: [],
+      } } };
+    };
+    invokeMock.mockImplementationOnce(async () => unprojected(1, [101, 201]));
+    await store.initProject();
+    expect(store.selectedPlacementId()).toBe(101);
+    store.initializeOpenedClips();
+    expect(store.openedClips()).toEqual([]);
+    expect(store.selectPlacement(201)).toBe(true);
+    expect(store.applyExternalSnapshot(unprojected(2, [201, 101]))).toBe(true);
+    expect(store.selectedPlacementId()).toBe(201);
+    expect(store.applyExternalSnapshot(unprojected(3, [101]))).toBe(true);
+    expect(store.selectedPlacementId()).toBeNull();
+  });
+
+  it("selects the first arrangement entry when an empty project gains a placement", async () => {
+    invokeMock.mockImplementationOnce(async () => clipProject(1, []));
+    await store.initProject();
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.applyExternalSnapshot(clipProject(2))).toBe(true);
+    expect(store.selectedPlacementId()).toBe(101);
+    expect(store.openedClips()).toEqual([]);
+  });
 });
 
 describe("track preview lifecycle", () => {

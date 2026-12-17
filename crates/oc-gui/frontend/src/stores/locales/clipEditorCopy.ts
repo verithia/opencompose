@@ -133,6 +133,7 @@ const rows = {
   "clipEditor.drums": ["Drum roll", "鼓组卷帘", "鼓組捲簾", "ドラムロール", "Editor de batería"],
   "clipEditor.open": ["Open clip editor", "打开片段编辑器", "開啟片段編輯器", "クリップエディターを開く", "Abrir editor de clips"],
   "clipEditor.opened": ["Opened clips", "已打开的片段", "已開啟的片段", "開いているクリップ", "Clips abiertos"],
+  "clipEditor.dragToEdit": ["Drag to a track to edit", "拖到轨道上即可编辑", "拖到軌道上即可編輯", "トラックにドラッグして編集", "Arrastra el clip a una pista para editarlo"],
   "clipEditor.closeClip": ["Close {name}", "关闭 {name}", "關閉 {name}", "{name} を閉じる", "Cerrar {name}"],
   "arrangement.newTrackName": ["Track", "音轨", "音軌", "トラック", "Pista"],
   "arrangement.insertTrackBefore": ["Insert track before", "在前面插入音轨", "在前面插入音軌", "前にトラックを挿入", "Insertar pista antes"],

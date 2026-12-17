@@ -6,6 +6,7 @@ import { DslEditor } from "../../components/DslEditor";
 import { Toolbar } from "../../components/Toolbar";
 import { TooltipLayer } from "../../components/Tooltip";
 import { i18n, LOCALES } from "../../stores/i18n";
+import { openResourceClip } from "../../stores/clipResources";
 import { panelStore } from "../../stores/panels";
 import { dispatchKeydown } from "../../stores/keymap";
 import { setGridDivision } from "../../stores/grid";
@@ -538,6 +539,27 @@ it("navigates definitions and individual occurrences without an edit, and retain
   expect(panelStore.sidebarOpen()).toBe(true);
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === "clip_operation")).toBe(false);
   expect(store.documentRevision()).toBe(1);
+});
+
+it("opens an unplaced resource with source access and without creating a placement", () => {
+  const snapshot = fixture(2);
+  const clips = snapshot.authored.project.clips;
+  clips.push({ ...clips[0], id: 90, name: "Unplaced melody" });
+  store.applyPreviewSnapshot(snapshot);
+  render(() => <ClipEditor />);
+
+  openResourceClip(90);
+
+  const opened = screen.getByRole("region", { name: "Opened clips" });
+  expect(within(opened).getByRole("button", { name: "Unplaced melody" })).toHaveAttribute("draggable", "true");
+  expect(screen.getByText("Drag to a track to edit")).toBeVisible();
+  expect(screen.queryByRole("group", { name: "Piano roll" })).toBeNull();
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.documentRevision()).toBe(2);
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+  fireEvent.click(button(/^Edit clip source$/));
+  expect(panelStore.sidebarTab()).toBe("dsl");
+  expect(panelStore.sidebarOpen()).toBe(true);
 });
 
 it("advances fixed steps over controllers and retains the cropped head in clip-local time", () => {

@@ -6,7 +6,7 @@ import { i18n } from "../stores/i18n";
 import type { ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
+import { clipContentInfo, clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
@@ -56,6 +56,9 @@ export function ClipEditor() {
   const presets = createMemo(() => new Map(project()?.presets?.map(preset => [preset.name, preset])));
   const current = createMemo(() => store.authoredClipUses().byPlacement.get(store.selectedPlacementId()!));
   const item = () => current()?.item;
+  const definition = createMemo(() => store.selectedPlacementId() === null
+    ? store.authoredClipDefinitions().get(store.activeOpenedClip()!) : undefined);
+  const hasContent = () => !!item() || !!definition();
   const uses = createMemo(() => store.authoredClipUses().byClip.get(item()?.clipId!) ?? []);
   const sampleTarget = createMemo(() => {
     const placement = item();
@@ -103,7 +106,7 @@ export function ClipEditor() {
   // WebKit can focus the panel on mouse down before delivering a button
   // click. Switching columns then hides the very button being activated.
   onMount(() => {
-    const reveal = () => { if (item()) setColumn("roll"); };
+    const reveal = () => { if (hasContent()) setColumn("roll"); };
     editor.addEventListener("oc:show-clip-roll", reveal);
     onCleanup(() => editor.removeEventListener("oc:show-clip-roll", reveal));
   });
@@ -131,9 +134,10 @@ export function ClipEditor() {
       pick?.part !== voice.part.id || pick?.name !== voice.part.name || pick?.output !== portKey(out.selector)))
       selectPart(voice.part, out);
   });
-  createEffect(on(() => !!item(), present => { if (present) setColumn("roll"); }));
+  createEffect(on(hasContent, present => { if (present) setColumn("roll"); }));
+  createEffect(on(definition, clip => { if (clip) setColumn("roll"); }));
   createEffect(() => {
-    if (!item()) setColumn("clips");
+    if (!hasContent()) setColumn("clips");
     else if (!score() && column() !== "clips") setColumn("roll");
   });
   createEffect(() => {
@@ -158,7 +162,9 @@ export function ClipEditor() {
     <div class="ce-workspace">
     <OpenedClips clock={clock()} reveal={reveal} />
     <div class="ce-heading">
-      <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
+      <Show when={item()} fallback={<Show when={definition()} fallback={<span>{t("clipEditor.empty")}</span>}>
+        {clip => <strong title={clip().name}>{clip().name}</strong>}
+      </Show>}>{p => <>
         <strong title={p().clipName}>{p().clipName}</strong>
         <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
           : t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length })}</span>
@@ -187,7 +193,7 @@ export function ClipEditor() {
         </Show>
         <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
       </>}</Show>
-      <Show when={item()}><button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button></Show>
+      <Show when={hasContent()}><button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button></Show>
     </div>
     <div class="ce-switch">
       <button aria-pressed={column() === "clips"} onClick={() => setColumn("clips")}>{t("clipEditor.opened")}</button>
@@ -195,11 +201,15 @@ export function ClipEditor() {
         <button aria-pressed={column() === "parts"} onClick={() => setColumn("parts")}>{t("clipEditor.instrument")}</button>
         <button aria-pressed={column() === "outputs"} onClick={() => setColumn("outputs")}>{t("clipEditor.output")}</button>
       </Show>
-      <Show when={item()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
+      <Show when={hasContent()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
     </div>
     <div class="ce-body" classList={{ "ce-media": !score() }}>
       <Show when={score()} fallback={
         <div class="ce-details">
+          <Show when={definition()}>{clip => <>
+            <p>{t("clipEditor.dragToEdit")}</p>
+            <For each={clipContentInfo(clip())}>{detail => <div><strong>{detail.label}</strong> {detail.value}</div>}</For>
+          </>}</Show>
           <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
             <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
           </Show>

@@ -1,15 +1,15 @@
-import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { type JSX, createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
 import {
   closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
-  newClipRequest, openNewClip, placeResource, recentResourceSamples, resourcesBlocked, type ClipResource,
+  newClipRequest, openNewClip, openResourceClip, placeResource, recentResourceSamples, resourcesBlocked, type ClipResource,
 } from "../stores/clipResources";
 import { i18n } from "../stores/i18n";
 import { panelStore } from "../stores/panels";
+import { preferencesUi } from "../stores/preferencesUi";
 import { store } from "../stores/project";
-import { reusableClips } from "../utils/clipRows";
 import type { Level } from "../utils/clipMusic";
 import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
 import { useDialogFocus } from "./dialogFocus";
@@ -28,24 +28,49 @@ function matches(query: string, ...terms: string[]) {
 }
 
 function useLocalSamples(query: () => string) {
-  const [term, setTerm] = createSignal(query().trim());
+  const text = () => query().trim();
+  const [term, setTerm] = createSignal(text());
+  const [managing, setManaging] = createSignal(false);
   createEffect(() => {
-    const value = query().trim();
+    const value = text();
     const timer = setTimeout(() => setTerm(value), 140);
     onCleanup(() => clearTimeout(timer));
   });
-  const [samples] = createResource(term, async value => {
-    try { return { items: (await localSampleSearch({ query: value })).items }; }
-    catch (error) { return { items: [], error: String(error) }; }
+  const [samples, { refetch }] = createResource(term, async value => {
+    try {
+      const result = await localSampleSearch({ query: value }, { browse: true });
+      return { ...result, query: value };
+    } catch (error) { return { query: value, items: [], error: String(error) }; }
   });
+  createEffect(() => {
+    if (managing() && !preferencesUi.open()) {
+      setManaging(false);
+      void refetch();
+    }
+  });
+  const result = () => samples()?.query === text() ? samples() : undefined;
   return {
-    items: () => {
+    items: createMemo(() => {
       const rank = new Map(recentResourceSamples().map((path, i) => [path, i]));
-      return [...(samples()?.items ?? [])].sort((a, b) =>
+      return [...(result()?.items ?? [])].sort((a, b) =>
         (rank.get(a.path) ?? Infinity) - (rank.get(b.path) ?? Infinity) || a.name.localeCompare(b.name));
+    }),
+    status: () => {
+      if (term() !== text() || samples.loading) return t("sample.local.searching");
+      const current = result();
+      if (current && "error" in current && current.error)
+        return t("sample.local.failed", { message: current.error });
+      if (current && "folders" in current && current.folders === 0) return t("sample.local.noFolders");
+      return t(text() ? "sample.local.none" : "resources.emptySoundFolders");
     },
-    status: () => samples.loading ? t("sample.local.searching") : samples()?.error
-      ? t("sample.local.failed", { message: samples()!.error! }) : t("sample.local.none"),
+    truncated: () => {
+      const current = result();
+      return current && "truncated" in current && current.truncated;
+    },
+    manage(from: HTMLElement) {
+      preferencesUi.openOn("folders", undefined, from);
+      setManaging(true);
+    },
   };
 }
 
@@ -58,21 +83,22 @@ function ResourceDetails(props: { kind: ClipKind; label: string; detail: string 
   </>;
 }
 
-function ResourceRow(props: { item: ClipResource; kind: ClipKind; detail: string }) {
-  return <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
-    aria-label={props.item.label + ", " + props.detail}
-    draggable={!resourcesBlocked()} title={props.item.label + " · " + props.detail}
-    onDragStart={event => dragResource(event, props.item)} onDragEnd={endResourceDrag}
-    onClick={() => void placeResource(props.item, defaultResourceTarget())}>
+function ResourceRow(props: {
+  item: ClipResource; kind: ClipKind; detail: string; onActivate: () => void;
+  draggable?: boolean; selected?: boolean; action?: JSX.Element;
+}) {
+  const row = <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
+    aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selected}
+    draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
+    onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}
+    onDragEnd={endResourceDrag} onClick={() => props.onActivate()}>
     <ResourceDetails kind={props.kind} label={props.item.label} detail={props.detail} />
   </button>;
+  return "action" in props ? <div class="resource-with-action">{row}{props.action}</div> : row;
 }
 
 function ClipResources(props: { query: string }) {
-  const entries = createMemo(() => {
-    const document = store.authored();
-    return document ? reusableClips(document.project) : [];
-  });
+  const entries = createMemo(() => [...store.authoredClipDefinitions().values()]);
   const clips = createMemo(() => {
     const rank = new Map(store.recentClipUses().map((use, i) => [use.clipId, i]));
     return entries().filter(clip => matches(props.query, clip.name, t(kindKey[clip.kind])))
@@ -81,17 +107,66 @@ function ClipResources(props: { query: string }) {
   return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
     <For each={clips()}>{clip => <ResourceRow
       item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }}
-      kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
+      onActivate={() => openResourceClip(clip.id)} kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
   </Show>;
 }
 
 function SampleResources(props: { query: string }) {
   const samples = useLocalSamples(() => props.query);
-  return <Show when={samples.items().length} fallback={<p role="status">{samples.status()}</p>}>
-    <For each={samples.items()}>{sample => <ResourceRow
-      item={{ kind: "sample", path: sample.path, label: sample.name }} kind="sample"
-      detail={[sample.format, sample.relative].join(" · ")} />}</For>
-  </Show>;
+  const [selected, setSelected] = createSignal<string>();
+  const catalogue = createMemo(() => {
+    const entries = new Map<number, { id: number; name: string; duration?: number; shared: boolean; file?: string }>();
+    for (const clip of store.authoredClipDefinitions().values()) {
+      if (clip.kind === "sample") entries.set(clip.id, { ...clip, shared: true });
+    }
+    for (const row of store.authoredRows()) for (const clip of row.placements) {
+      if (clip.kind === "sample" && !entries.get(clip.clipId)?.file) {
+        entries.set(clip.clipId, { id: clip.clipId, name: clip.clipName, duration: clip.sourceLength,
+          shared: clip.shared, file: clip.file });
+      }
+    }
+    return [...entries.values()].sort((a, b) => a.name.localeCompare(b.name));
+  });
+  const projectSamples = createMemo(() => {
+    const rank = new Map(store.recentClipUses().map((entry, i) => [entry.clipId, i]));
+    return catalogue().filter(clip => matches(props.query, clip.name, clip.file ?? ""))
+      .sort((a, b) => (rank.get(a.id) ?? Infinity) - (rank.get(b.id) ?? Infinity));
+  });
+  return <>
+    <Show when={projectSamples().length}>
+      <section aria-label={t("resources.projectSamples")}>
+        <h3 class="resource-sample-heading">{t("resources.projectSamples")}</h3>
+        <For each={projectSamples()}>{clip => <ResourceRow
+          item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }} kind="sample"
+          detail={clip.file ?? t("resources.sample")} draggable={clip.shared}
+          onActivate={() => openResourceClip(clip.id)} />}</For>
+      </section>
+    </Show>
+    <section aria-label={t("folders.sounds")}>
+      <div class="resource-sample-header">
+        <h3 class="resource-sample-heading">{t("folders.sounds")}</h3>
+        <button type="button" class="toolbar-btn text-btn" onClick={event => samples.manage(event.currentTarget)}>
+          {t("resources.manageSoundFolders")}
+        </button>
+      </div>
+      <Show when={samples.items().length} fallback={<p role="status">{samples.status()}</p>}>
+        <For each={samples.items()}>{sample => {
+          const item = { kind: "sample", path: sample.path, label: sample.name } as const;
+          return <ResourceRow item={item} kind="sample" detail={[sample.format, sample.relative].join(" · ")}
+            onActivate={() => setSelected(sample.path)} selected={selected() === sample.path}
+            action={<Show when={selected() === sample.path}>
+              <button type="button" class="toolbar-btn text-btn" disabled={resourcesBlocked()}
+                aria-label={t("sample.add")} onClick={() => void placeResource(item, defaultResourceTarget())}>
+                {t("sample.addShort")}
+              </button>
+            </Show>} />;
+        }}</For>
+        <Show when={samples.truncated()}>
+          <p role="status">{t("sample.local.truncated", { count: String(samples.items().length) })}</p>
+        </Show>
+      </Show>
+    </section>
+  </>;
 }
 
 function ProviderResources(props: { query: string }) {
@@ -137,11 +212,12 @@ export function ResourcesDock() {
 
 function ResourcesPanel() {
   const [category, setCategory] = createSignal<Category>("clips");
-  const [query, setQuery] = createSignal("");
+  const [queries, setQueries] = createSignal({ clips: "", samples: "", providers: "" });
+  const query = () => queries()[category()];
   onCleanup(endResourceDrag);
   return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
     <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
-      onInput={event => setQuery(event.currentTarget.value)} />
+      onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
     <div class="resources-categories" role="group" aria-label={t("resources.title")}>
       <For each={categories}>{item => <button type="button" aria-pressed={category() === item}
         onClick={() => setCategory(item)}>{t(categoryKey[item])}</button>}</For>
@@ -286,5 +362,7 @@ function NewSampleChoice(props: { choose: (path: string) => void; selected: stri
       </select>
     </label>
     <Show when={!samples.items().length}><p role="status">{samples.status()}</p></Show>
+    <button type="button" class="toolbar-btn text-btn" disabled={props.disabled}
+      onClick={event => samples.manage(event.currentTarget)}>{t("resources.manageSoundFolders")}</button>
   </>;
 }

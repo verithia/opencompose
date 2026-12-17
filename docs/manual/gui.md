@@ -27,9 +27,15 @@ sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 
 Choose **Resources** in the toolbar to open the left panel, or press **R** outside a text
 field. If a track is armed, **R** controls recording instead. Search the reusable clips, samples in your sound folders or available
-sample providers. Drag a clip or local sample onto a track to preview its snapped
-position, then drop it to place it. Selecting a result places it at the playhead
-on the selected track.
+sample providers. Each category remembers its search. Clicking a project clip
+opens its most recent placement in the editor without adding another copy.
+An unplaced clip shows its contents. Drag it onto a track to edit it there.
+
+**Samples** lists project samples and a page of files from your sound folders
+even when the search is blank. Manage folders from that panel. Select a local
+file and choose **Add** to place it at the playhead on the selected track.
+Drag a reusable clip or local file onto a track to preview its snapped position,
+then drop it to place it.
 
 In an empty clip project, choose **New clip** at the bottom of Resources or on the timeline.
 Choose an instrument, a local sample or an automation target, then select a track

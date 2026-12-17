@@ -72,6 +72,11 @@ export function clipInfo(row: ClipRow, p: ClipRowPlacement, clock: ProjectClock,
   ];
   if (p.offset) details.push({ label: t("clip.info.sourceOffset"), value: fmt(p.offset) + "q" });
   if (p.end - p.start > p.pass + 1e-9) details.push({ label: t("clip.info.loop"), value: fmt(p.pass) + "q" });
+  return [...details, ...clipContentInfo(p)];
+}
+
+export function clipContentInfo(p: Pick<ClipRowPlacement, "target" | "kind" | "file" | "data">) {
+  const details: { label: string; value: string }[] = [];
   if (p.target) details.push({ label: t("clip.info.parameter"), value: p.target });
   if (p.kind === "notes") {
     const score = p.data as Score;

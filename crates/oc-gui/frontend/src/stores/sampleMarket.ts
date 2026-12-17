@@ -458,10 +458,11 @@ export interface LocalSampleAddResult {
 }
 
 /** Search the sound folders with the panel's text, kind and duration. */
-export const localSampleSearch = (filters: SampleMarketSearchFilters) =>
+export const localSampleSearch = (filters: SampleMarketSearchFilters, options?: { browse?: boolean }) =>
   sampleCommand(() => invoke<LocalSampleSearchResult>("local_sample_search", {
     args: {
       query: filters.query,
+      ...(options?.browse && { browse: true }),
       kind: filters.kind,
       min_seconds: filters.min_seconds,
       max_seconds: filters.max_seconds,

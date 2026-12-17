@@ -94,7 +94,10 @@ one tab per opened clip in opening order, with a separate focus order for
 choosing the next tab on close. It mounts only rows near its viewport, its
 focused row and its tab target. Closing changes selection only. Reconciliation
 follows the placement through an edit, falls back to another placement of
-the same clip and removes a tab when no placement survives. Changing a preset
+the same clip and keeps the definition open for inspection if no placement
+survives. Closing the last tab clears the selection. Only a drop or explicit
+add action requests placement from the resource panel. The panel opts in to
+bounded empty-query browsing of the local sample catalogue. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared

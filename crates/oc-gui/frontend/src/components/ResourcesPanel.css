@@ -112,6 +112,25 @@ button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
   font-weight: 400;
 }
 
+.resource-sample-heading {
+  margin: 4px 8px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.resource-sample-header,
+.resource-with-action {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.resource-sample-header { flex-wrap: wrap; justify-content: space-between; padding-inline-end: 4px; }
+.resource-with-action > .resource-list-row { min-width: 0; }
+.resource-with-action > .toolbar-btn { margin-inline-end: 4px; }
+.resource-list-row[aria-pressed="true"] { background: var(--bg-surface); }
+.resource-list-row[draggable="false"]:enabled { cursor: pointer; }
+
 .clip-resources :is(button, input):focus-visible,
 .new-clip-dialog :is(button, input, select):focus-visible {
   outline: 2px solid var(--accent);

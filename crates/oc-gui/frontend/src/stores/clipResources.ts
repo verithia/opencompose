@@ -60,8 +60,22 @@ export function openNewClip(target: Partial<PlacementTarget> = {}) {
   setNewClip({ target: { ...defaultResourceTarget(), ...target }, current: documentGuard() });
 }
 
+export function openResourceClip(clipId: number) {
+  if (resourcesBlocked()) return;
+  const { byClip, byPlacement } = store.authoredClipUses();
+  const last = store.recentClipUses().find(entry => entry.clipId === clipId);
+  const use = last?.placement != null ? byPlacement.get(last.placement) : undefined;
+  const placement = use?.item.clipId === clipId ? use : byClip.get(clipId)?.[0];
+  if (placement) showClipEditor(placement.item.id);
+  else if (store.openClipDefinition(clipId)) revealClipEditor();
+}
+
 export function showClipEditor(id: number) {
   if (!store.selectPlacement(id)) return;
+  revealClipEditor();
+}
+
+function revealClipEditor() {
   const floating = panelStore.getFloating("clips");
   if (floating) {
     if (floating.minimized) panelStore.toggleMinimize("clips");
