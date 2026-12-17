@@ -158,15 +158,6 @@ fn save(file: &Path, folders: &[PathBuf]) -> Result<(), FolderError> {
         .map_err(|error| FolderError::Io(error.to_string()))
 }
 
-/// Two spellings of one directory compare equal once both resolve.
-fn same_folder(left: &Path, right: &Path) -> bool {
-    left == right
-        || matches!(
-            (left.canonicalize(), right.canonicalize()),
-            (Ok(left), Ok(right)) if left == right
-        )
-}
-
 fn add_to(file: &Path, folder: &Path, standard: &[PathBuf]) -> Result<Vec<PathBuf>, FolderError> {
     add_with(file, folder, standard, |folder| {
         let path = folder.canonicalize()?;
@@ -191,10 +182,12 @@ fn add_with(
         _ => FolderError::Inspect(error.to_string()),
     })?;
     let mut folders = load(file)?;
-    if folders
-        .iter()
-        .chain(standard)
-        .any(|known| same_folder(known, &folder))
+    // Registered values are canonical. An unrelated registration must not
+    // open a listed folder whose permission was revoked.
+    if folders.contains(&folder)
+        || standard
+            .iter()
+            .any(|known| known == &folder || known.canonicalize().is_ok_and(|path| path == folder))
     {
         return Err(FolderError::AlreadySearched(folder));
     }
@@ -207,14 +200,24 @@ fn add_with(
 }
 
 fn remove_from(file: &Path, folder: &Path) -> Result<Vec<PathBuf>, FolderError> {
+    remove_with(file, folder, |path| path.canonicalize())
+}
+
+fn remove_with(
+    file: &Path,
+    folder: &Path,
+    resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> Result<Vec<PathBuf>, FolderError> {
     let mut folders = load(file)?;
-    let before = folders.len();
-    // A folder that no longer exists cannot be canonicalized, so the stored
-    // spelling is matched as well.
-    folders.retain(|known| !same_folder(known, folder));
-    if folders.len() == before {
-        return Err(FolderError::NotListed(folder.to_path_buf()));
-    }
+    let index = folders
+        .iter()
+        .position(|known| known == folder)
+        .or_else(|| {
+            let canonical = resolve(folder).ok()?;
+            folders.iter().position(|known| *known == canonical)
+        })
+        .ok_or_else(|| FolderError::NotListed(folder.to_path_buf()))?;
+    folders.remove(index);
     save(file, &folders)?;
     Ok(folders)
 }
@@ -337,6 +340,18 @@ mod tests {
             Err(FolderError::Invalid(_))
         ));
         assert_eq!(std::fs::read(scratch.file()).unwrap(), original);
+    }
+
+    #[test]
+    fn a_revoked_registered_folder_can_be_removed_without_opening_it() {
+        let scratch = Scratch::new("revoke");
+        let file = scratch.file();
+        let retained = scratch.dir("Retained");
+        let revoked = scratch.dir("Revoked");
+        add_to(&file, &retained, &[]).unwrap();
+        add_to(&file, &revoked, &[]).unwrap();
+        let after = remove_with(&file, &revoked, |_| panic!("stored paths need no probe")).unwrap();
+        assert_eq!(after, vec![retained]);
     }
 
     #[test]

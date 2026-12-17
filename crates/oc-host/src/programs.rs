@@ -110,6 +110,21 @@ pub fn capability(format: PluginFormat) -> FormatProgramCapability {
         })
 }
 
+/// External formats with a renderer in this desktop build. No inventory
+/// refresh, device open or plug-in activation is needed to answer this.
+pub fn hosted_formats() -> impl Iterator<Item = &'static str> {
+    PROGRAM_CAPABILITIES.iter().filter_map(|entry| {
+        let enabled = match entry.format {
+            PluginFormat::Internal => false,
+            PluginFormat::Au => cfg!(target_os = "macos"),
+            PluginFormat::Vst3 | PluginFormat::Clap | PluginFormat::Vst2 | PluginFormat::Lv2 => {
+                cfg!(any(unix, windows))
+            }
+        };
+        enabled.then(|| format_label(entry.format))
+    })
+}
+
 /// Stable lowercase label used on the wire and in diagnostics.
 pub fn format_label(format: PluginFormat) -> &'static str {
     match format {
@@ -136,6 +151,19 @@ pub struct NativeProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_formats_report_renderers_without_inventory_or_builtin_entries() {
+        let formats: Vec<_> = hosted_formats().collect();
+        assert_eq!(formats.contains(&"au"), cfg!(target_os = "macos"));
+        assert!(!formats.contains(&"internal"));
+        for label in ["vst3", "clap", "vst2", "lv2"] {
+            assert_eq!(
+                formats.iter().filter(|&&item| item == label).count(),
+                usize::from(cfg!(any(unix, windows)))
+            );
+        }
+    }
 
     #[test]
     fn every_hosted_format_has_a_row() {

@@ -38,23 +38,40 @@ pub struct KnownFolder {
 
 /// Every extra plugin folder that exists on this machine, without duplicates.
 pub fn plugin_folders() -> Vec<KnownFolder> {
-    let mut folders = Vec::new();
-    let mut push = |path: PathBuf, source: KnownSource| {
-        if path.is_absolute()
-            && path.is_dir()
-            && !folders.iter().any(|known: &KnownFolder| known.path == path)
-        {
+    plugin_folder_candidates()
+        .into_iter()
+        .filter(|folder| folder.path.is_dir())
+        .collect()
+}
+
+/// Discover named search roots without probing the root directories.
+/// The directory walker owns access, absence and timeout classification.
+pub(crate) fn plugin_folder_candidates() -> Vec<KnownFolder> {
+    collect_plugin_candidates(
+        environment_folders()
+            .into_iter()
+            .map(|path| (path, KnownSource::Environment))
+            .chain(
+                convention_folders()
+                    .into_iter()
+                    .map(|path| (path, KnownSource::Convention)),
+            )
+            .chain(
+                host_settings_folders()
+                    .into_iter()
+                    .map(|path| (path, KnownSource::HostSettings)),
+            ),
+    )
+}
+
+fn collect_plugin_candidates(
+    candidates: impl IntoIterator<Item = (PathBuf, KnownSource)>,
+) -> Vec<KnownFolder> {
+    let mut folders = Vec::<KnownFolder>::new();
+    for (path, source) in candidates {
+        if path.is_absolute() && !folders.iter().any(|known| known.path == path) {
             folders.push(KnownFolder { path, source });
         }
-    };
-    for path in environment_folders() {
-        push(path, KnownSource::Environment);
-    }
-    for path in convention_folders() {
-        push(path, KnownSource::Convention);
-    }
-    for path in host_settings_folders() {
-        push(path, KnownSource::HostSettings);
     }
     folders
 }
@@ -509,6 +526,24 @@ mod tests {
             x86
         ));
         assert!(!is_within_windows_folder("C:\\VST", ""));
+    }
+
+    #[test]
+    fn named_plugin_candidates_are_kept_without_probing_their_existence() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("Not mounted");
+        let candidates = collect_plugin_candidates([
+            (path.clone(), KnownSource::Environment),
+            (path.clone(), KnownSource::HostSettings),
+            (PathBuf::from("relative"), KnownSource::Convention),
+        ]);
+        assert_eq!(
+            candidates,
+            vec![KnownFolder {
+                path,
+                source: KnownSource::Environment
+            }]
+        );
     }
 
     #[test]

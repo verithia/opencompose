@@ -4,8 +4,9 @@ use std::io::{Read, Seek};
 use std::path::Path;
 
 use super::{
-    AudioBuffer, CompareOptions, ComparisonShape, PreparedComparisonWav, check_comparison_budget,
-    check_comparison_input, check_listening_pair_budget, prepare_comparison_wav,
+    AudioBuffer, CompareOptions, ComparisonCancellation, ComparisonShape, PreparedComparisonWav,
+    check_comparison_budget, check_comparison_input, check_listening_pair_budget,
+    prepare_comparison_wav,
 };
 use crate::audio_clip;
 
@@ -49,10 +50,11 @@ impl<R: Read + Seek> Pending<'_, R> {
         }
     }
 
-    fn finish(self) -> Result<ComparisonInput, String> {
+    fn finish(self, cancel: ComparisonCancellation<'_>) -> Result<ComparisonInput, String> {
+        cancel.check()?;
         match self {
             Self::Wav(wav) => {
-                let (buffer, start_s) = wav.decode()?;
+                let (buffer, start_s) = wav.decode_cancellable(cancel)?;
                 Ok(ComparisonInput {
                     buffer,
                     start_s,
@@ -82,14 +84,16 @@ fn prepare<'a, R: Read + Seek>(
     path: &Path,
     window: Option<(f64, f64)>,
     other: Option<ComparisonShape>,
+    cancel: ComparisonCancellation<'_>,
 ) -> Result<Pending<'a, R>, String> {
+    cancel.check()?;
     if let Some(wav) = wav {
         return Ok(Pending::Wav(wav));
     }
     let (buffer, start_s) = if let Some((start, duration)) = window {
-        decode_window(path, start, duration, other)?
+        decode_window(path, start, duration, other, cancel)?
     } else {
-        (decode_stream(path, other)?, 0.0)
+        (decode_stream(path, other, cancel)?, 0.0)
     };
     Ok(Pending::Media(ComparisonInput {
         buffer,
@@ -103,29 +107,36 @@ fn decode_window(
     start: f64,
     duration: f64,
     other: Option<ComparisonShape>,
+    cancel: ComparisonCancellation<'_>,
 ) -> Result<(AudioBuffer, f64), String> {
     let mut channels = vec![Vec::new(), Vec::new()];
-    let extent = audio_clip::visit_passage(path, start, duration, |event| {
-        match event {
-            audio_clip::PassageEvent::Start { rate, frames } => {
-                admit_pcm(
-                    ComparisonShape {
-                        sample_rate: rate,
-                        channels: 2,
-                        frames,
-                    },
-                    other,
-                )?;
-                for channel in &mut channels {
-                    channel
-                        .try_reserve_exact(frames)
-                        .map_err(|_| "Cannot reserve comparison PCM")?;
+    let extent = audio_clip::visit_passage(
+        path,
+        start,
+        duration,
+        || cancel.check().map_err(Into::into),
+        |event| {
+            match event {
+                audio_clip::PassageEvent::Start { rate, frames } => {
+                    admit_pcm(
+                        ComparisonShape {
+                            sample_rate: rate,
+                            channels: 2,
+                            frames,
+                        },
+                        other,
+                    )?;
+                    for channel in &mut channels {
+                        channel
+                            .try_reserve_exact(frames)
+                            .map_err(|_| "Cannot reserve comparison PCM")?;
+                    }
                 }
+                audio_clip::PassageEvent::Samples(block) => append_stereo(&mut channels, block),
             }
-            audio_clip::PassageEvent::Samples(block) => append_stereo(&mut channels, block),
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     let rate = f64::from(extent.sample_rate);
     require_complete_passage(
         channels[0].len(),
@@ -204,36 +215,44 @@ fn append_stereo(channels: &mut [Vec<f64>], samples: &[f32]) {
 
 // Packet counts may be estimates. Charge each block before retaining its
 // samples, without holding a second interleaved copy of the entire stream.
-fn decode_stream(path: &Path, other: Option<ComparisonShape>) -> Result<AudioBuffer, String> {
+fn decode_stream(
+    path: &Path,
+    other: Option<ComparisonShape>,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<AudioBuffer, String> {
     let mut channels = vec![Vec::new(), Vec::new()];
     let max_frames = super::comparison_budget::remaining_stereo_frames(other);
     let mut first_rate = None;
-    let sample_rate = audio_clip::visit_native_packets(path, |block, rate| {
-        if *first_rate.get_or_insert(rate) != rate {
-            return Err("Comparison stream changes sample rate".into());
-        }
-        let frames = channels[0]
-            .len()
-            .checked_add(block.len() / 2)
-            .ok_or("Comparison frame count overflow")?;
-        let shape = ComparisonShape {
-            sample_rate: rate,
-            channels: 2,
-            frames,
-        };
-        admit_pcm(shape, other)?;
-        if frames > channels[0].capacity() {
-            // Bound geometric growth at the remaining joint allowance.
-            let capacity = frames.next_power_of_two().min(max_frames);
-            for channel in &mut channels {
-                channel
-                    .try_reserve_exact(capacity - channel.len())
-                    .map_err(|_| "Cannot reserve comparison PCM")?;
+    let sample_rate = audio_clip::visit_native_packets(
+        path,
+        || cancel.check().map_err(Into::into),
+        |block, rate| {
+            if *first_rate.get_or_insert(rate) != rate {
+                return Err("Comparison stream changes sample rate".into());
             }
-        }
-        append_stereo(&mut channels, block);
-        Ok(())
-    })?;
+            let frames = channels[0]
+                .len()
+                .checked_add(block.len() / 2)
+                .ok_or("Comparison frame count overflow")?;
+            let shape = ComparisonShape {
+                sample_rate: rate,
+                channels: 2,
+                frames,
+            };
+            admit_pcm(shape, other)?;
+            if frames > channels[0].capacity() {
+                // Bound geometric growth at the remaining joint allowance.
+                let capacity = frames.next_power_of_two().min(max_frames);
+                for channel in &mut channels {
+                    channel
+                        .try_reserve_exact(capacity - channel.len())
+                        .map_err(|_| "Cannot reserve comparison PCM")?;
+                }
+            }
+            append_stereo(&mut channels, block);
+            Ok(())
+        },
+    )?;
     // The next input can use the entire remaining budget.
     for channel in &mut channels {
         channel.shrink_to_fit();
@@ -252,22 +271,49 @@ pub fn read_comparison_pair(
     window: Option<ComparisonWindow>,
     mode: ComparisonMode,
 ) -> Result<ComparisonPair, String> {
+    read_comparison_pair_cancellable(
+        reference,
+        candidate,
+        window,
+        mode,
+        ComparisonCancellation::default(),
+    )
+}
+
+/// Admit and read a comparison pair on a worker that can be cancelled.
+pub fn read_comparison_pair_cancellable(
+    reference: &Path,
+    candidate: &Path,
+    window: Option<ComparisonWindow>,
+    mode: ComparisonMode,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<ComparisonPair, String> {
+    cancel.check()?;
     let reference_error = |error: String| format!("comparison reference failed: {error}");
     let candidate_error = |error: String| format!("comparison candidate failed: {error}");
     let reference_window = window.map(|w| (w.reference_start, w.duration));
     let candidate_window = window.map(|w| (w.candidate_start, w.duration));
     let reference_wav = stage_wav(reference, reference_window).map_err(reference_error)?;
+    cancel.check()?;
     let candidate_wav = stage_wav(candidate, candidate_window).map_err(candidate_error)?;
     let candidate_shape = candidate_wav.as_ref().map(PreparedComparisonWav::shape);
-    let reference = prepare(reference_wav, reference, reference_window, candidate_shape)
-        .map_err(reference_error)?;
+    let reference = prepare(
+        reference_wav,
+        reference,
+        reference_window,
+        candidate_shape,
+        cancel,
+    )
+    .map_err(reference_error)?;
     let candidate = prepare(
         candidate_wav,
         candidate,
         candidate_window,
         Some(reference.shape()),
+        cancel,
     )
     .map_err(candidate_error)?;
+    cancel.check()?;
     match mode {
         ComparisonMode::Metrics(options) => {
             check_comparison_budget(reference.shape(), candidate.shape(), options)
@@ -278,14 +324,45 @@ pub fn read_comparison_pair(
     }
     .map_err(|error| format!("comparison failed: {error}"))?;
     Ok(ComparisonPair {
-        reference: reference.finish().map_err(reference_error)?,
-        candidate: candidate.finish().map_err(candidate_error)?,
+        reference: reference.finish(cancel).map_err(reference_error)?,
+        candidate: candidate.finish(cancel).map_err(candidate_error)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_cancellation_stops_compressed_scan_during_lead_in() {
+        use std::cell::Cell;
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sf3-tone-22050.ogg");
+        let decoded = audio_clip::decode(&path).unwrap();
+        let duration = decoded.frames() as f64 / f64::from(decoded.sample_rate);
+        let started = Cell::new(false);
+        let error = audio_clip::visit_passage(
+            &path,
+            duration * 0.75,
+            duration * 0.1,
+            || {
+                ComparisonCancellation::new(&|| started.get())
+                    .check()
+                    .map_err(Into::into)
+            },
+            |event| {
+                match event {
+                    audio_clip::PassageEvent::Start { .. } => started.set(true),
+                    audio_clip::PassageEvent::Samples(_) => panic!("cancelled during lead-in"),
+                }
+                Ok(())
+            },
+        )
+        .err()
+        .unwrap();
+        assert!(started.get());
+        assert_eq!(error, "Audio comparison cancelled");
+    }
 
     #[test]
     fn unequal_rate_comparison_excerpts_match_direct_decoded_pcm() {

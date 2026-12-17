@@ -2362,16 +2362,28 @@ pub(crate) struct ListeningPair {
     candidate_audio: AuditionAudio,
 }
 
+#[cfg(test)]
 pub(crate) fn listening_pair(
     reference: &oc_engine::analysis::AudioBuffer,
     candidate: &oc_engine::analysis::AudioBuffer,
     channel: AuditionChannel,
     rate: u32,
 ) -> Result<ListeningPair, String> {
+    listening_pair_cancellable(reference, candidate, channel, rate, Default::default())
+}
+
+pub(crate) fn listening_pair_cancellable(
+    reference: &oc_engine::analysis::AudioBuffer,
+    candidate: &oc_engine::analysis::AudioBuffer,
+    channel: AuditionChannel,
+    rate: u32,
+    cancel: oc_engine::analysis::ComparisonCancellation<'_>,
+) -> Result<ListeningPair, String> {
     use base64::Engine as _;
     use oc_engine::analysis::{AudioBuffer, integrated_lufs};
 
     let prepare = |buffer: &AudioBuffer| {
+        cancel.check()?;
         let left = &buffer.channels[0];
         let right = buffer.channels.get(1).unwrap_or(left);
         let stereo: Vec<f32> = left
@@ -2408,6 +2420,7 @@ pub(crate) fn listening_pair(
     };
     // Gating can change after attenuation, so remeasure before another pass.
     for _ in 0..3 {
+        cancel.check()?;
         let (Some(a), Some(b)) = (measure(&takes[0]), measure(&takes[1])) else {
             break;
         };
@@ -2435,6 +2448,7 @@ pub(crate) fn listening_pair(
     }
 
     let encode = |samples: &[f32]| -> Result<(AuditionAudio, Option<f64>), String> {
+        cancel.check()?;
         let wav = oc_engine::wav::pcm_wav_bytes(samples, rate, channels)?;
         let mut reader =
             hound::WavReader::new(std::io::Cursor::new(&wav)).map_err(|error| error.to_string())?;

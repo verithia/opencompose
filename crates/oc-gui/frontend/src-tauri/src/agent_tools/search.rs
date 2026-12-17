@@ -19,11 +19,30 @@ pub enum ProjectSearchKind {
     Marker,
     Effect,
     Phrase,
+    Clip,
+    Placement,
+    Instrument,
 }
 
-impl From<ProjectSearchKind> for SearchKind {
-    fn from(kind: ProjectSearchKind) -> Self {
-        match kind {
+impl ProjectSearchKind {
+    pub(super) fn clip_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Clip => "clip",
+            Self::Placement => "placement",
+            Self::Instrument => "instrument",
+            Self::Track => "track",
+            Self::Bus => "bus",
+            Self::Preset => "preset",
+            Self::Effect => "effect",
+            _ => return None,
+        })
+    }
+}
+
+impl TryFrom<ProjectSearchKind> for SearchKind {
+    type Error = &'static str;
+    fn try_from(kind: ProjectSearchKind) -> Result<Self, Self::Error> {
+        Ok(match kind {
             ProjectSearchKind::Track => Self::Track,
             ProjectSearchKind::Preset => Self::Preset,
             ProjectSearchKind::Pattern => Self::Pattern,
@@ -32,12 +51,37 @@ impl From<ProjectSearchKind> for SearchKind {
             ProjectSearchKind::Marker => Self::Marker,
             ProjectSearchKind::Effect => Self::Effect,
             ProjectSearchKind::Phrase => Self::Phrase,
-        }
+            _ => return Err("Choose a score search kind."),
+        })
     }
 }
 
+/// The general catalog describes both readers. Bound sessions can advertise
+/// exactly the kinds the active reader resolves.
+pub(super) fn scope_schema(tool: &mut Value, clips: bool) {
+    let schema = &mut tool["inputSchema"];
+    if let Some(kinds) = schema["definitions"]["ProjectSearchKind"]["enum"].as_array_mut() {
+        kinds.retain(|kind| {
+            serde_json::from_value::<ProjectSearchKind>(kind.clone()).is_ok_and(|kind| {
+                if clips {
+                    kind.clip_name().is_some()
+                } else {
+                    SearchKind::try_from(kind).is_ok()
+                }
+            })
+        });
+    }
+    let description = if clips {
+        "Find clip project owners by name or typed path. Filter kinds by clip, placement, instrument, track, preset, bus or effect."
+    } else {
+        "Find tracks, presets, buses, effects, patterns, sections, markers and phrases by name, label or type."
+    };
+    schema["description"] = json!(description);
+    tool["description"] = json!(description);
+}
+
 typed_arguments! {
-    /// Search the open project for tracks, presets, patterns, buses, sections, markers, effects and phrases by name, label or type. Case-insensitive. Returns addressable paths.
+    /// Find addressable owners in the open project. Clips support clip, placement, instrument, track, preset, bus and effect. Scores support track, preset, bus, effect, pattern, section, marker and phrase.
     pub struct SearchArgs => ProjectSearch {
         #[schemars(length(min = 1, max = 200), description = "Case-insensitive tokens matched against names and labels")]
         pub query: String,
@@ -60,7 +104,13 @@ pub fn execute(state: &AppState, request: SearchArgs) -> Result<Value, String> {
         .clamp(1, MAX_LIMIT);
     let kinds: Option<Vec<SearchKind>> = request
         .kinds
-        .map(|kinds| kinds.into_iter().map(Into::into).collect());
+        .map(|kinds| {
+            kinds
+                .into_iter()
+                .map(SearchKind::try_from)
+                .collect::<Result<_, _>>()
+        })
+        .transpose()?;
     let inner = state.lock_inner();
     let hits = oc_dsl::search::search(
         &inner.project,

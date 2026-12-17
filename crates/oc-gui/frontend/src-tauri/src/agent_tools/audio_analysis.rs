@@ -5,6 +5,7 @@ use crate::tool_registry::arguments::{ArgumentError, ToolArguments, typed_argume
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 /// Mono-fold octave-loss measurement window.
@@ -161,17 +162,28 @@ impl Request {
 }
 
 /// Execute a decoded audio-analysis request.
-pub fn execute(request: Request) -> Result<Value, String> {
+fn execute(request: Request, cancel: Option<&AtomicBool>) -> Result<Value, String> {
     match request {
         Request::Analyze(args) => crate::agent_api::audio_analyze_request(args),
         Request::Notes(args) => crate::agent_api::analyze_notes_request(args),
-        Request::Compare(args) => crate::agent_api::audio_compare_request(args),
+        Request::Compare(args) => crate::agent_api::audio_compare_cancellable_request(args, cancel),
     }
 }
 
 /// Decode and execute one audio-analysis call.
 pub fn dispatch(id: ToolId, value: &Value) -> Result<Value, String> {
-    execute(Request::decode(id, value).map_err(|error| error.to_string())?)
+    dispatch_cancellable(id, value, None)
+}
+
+pub(crate) fn dispatch_cancellable(
+    id: ToolId,
+    value: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    execute(
+        Request::decode(id, value).map_err(|error| error.to_string())?,
+        cancel,
+    )
 }
 
 #[cfg(test)]
@@ -179,6 +191,23 @@ mod tests {
     use super::*;
     use crate::tool_registry::arguments::ArgumentErrorCode;
     use serde_json::json;
+
+    #[test]
+    fn audio_compare_cancellation_is_host_owned_before_input_access() {
+        let args = json!({"reference":"missing-reference.wav","candidate":"missing-candidate.wav"});
+        let flag = AtomicBool::new(true);
+        assert_eq!(
+            dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag)).unwrap_err(),
+            "Audio comparison cancelled"
+        );
+        flag.store(false, std::sync::atomic::Ordering::Release);
+        let active = dispatch_cancellable(ToolId::AudioCompare, &args, Some(&flag)).unwrap_err();
+        assert!(
+            active.starts_with("comparison reference failed:"),
+            "{active}"
+        );
+        assert_eq!(dispatch(ToolId::AudioCompare, &args).unwrap_err(), active);
+    }
 
     #[test]
     fn typed_audio_analysis_schemas_preserve_each_existing_provider_contract() {

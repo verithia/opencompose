@@ -2,7 +2,7 @@
 use super::{ClipDocument, ClipInput, DocumentBase, Issue, targets::TargetList};
 use crate::agent_api::session::MAX_RESULT_BYTES;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, ser::Formatter};
 use std::io::{self, Write};
 
 pub(crate) const TOO_LARGE: &str = "clip.result_too_large";
@@ -23,8 +23,8 @@ struct Inspection<'a> {
 
 pub(super) fn full(input: &ClipInput) -> Result<Value, Issue> {
     let inspection = Inspection {
-        content_epoch: input.epoch,
-        revision: input.revision,
+        content_epoch: input.stamp.epoch,
+        revision: input.stamp.revision,
         workspace: "clips",
         authored: &input.document,
         targets: TargetList(&input.document.project),
@@ -34,15 +34,44 @@ pub(super) fn full(input: &ClipInput) -> Result<Value, Issue> {
     };
     // The terminal envelope and receipt still need their own space.
     let mut json = BoundedJson::default();
-    serde_json::to_writer(&mut json, &inspection).map_err(|error| {
-        if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
-            Issue::refusal(TOO_LARGE, "This project exceeds the full inspection limit. Use project_search or project_extract.")
-        } else {
-            Issue::refusal("clip.refused", error.to_string())
-        }
-    })?;
+    inspection
+        .serialize(&mut serde_json::Serializer::with_formatter(&mut json, ExactIntegers))
+        .map_err(|error| match error.io_error_kind() {
+            Some(io::ErrorKind::FileTooLarge) => Issue::refusal(
+                TOO_LARGE,
+                "This project exceeds the full inspection limit. Read project_get with view summary, then request a page or extract an owner.",
+            ),
+            Some(io::ErrorKind::InvalidData) => Issue::refusal(
+                "clip.snapshot_range",
+                "A value cannot be represented exactly in the full JSON snapshot. Use summary and target pages or request project_dsl for exact text.",
+            ),
+            _ => Issue::refusal("clip.refused", error.to_string()),
+        })?;
     serde_json::from_slice(&json.0)
         .map_err(|error| Issue::refusal("clip.refused", error.to_string()))
+}
+
+// Value would read integers outside i64/u64 as floats. Reject them before
+// the streaming encoder commits a rounded value to the inspection result.
+struct ExactIntegers;
+
+impl Formatter for ExactIntegers {
+    fn write_i128<W: ?Sized + Write>(&mut self, writer: &mut W, value: i128) -> io::Result<()> {
+        if let Ok(value) = i64::try_from(value) {
+            self.write_i64(writer, value)
+        } else if let Ok(value) = u64::try_from(value) {
+            self.write_u64(writer, value)
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    fn write_u128<W: ?Sized + Write>(&mut self, writer: &mut W, value: u128) -> io::Result<()> {
+        self.write_u64(
+            writer,
+            value.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+        )
+    }
 }
 
 #[derive(Default)]

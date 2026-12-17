@@ -249,27 +249,15 @@ fn format_label(format: oc_audio::PluginFormat) -> &'static str {
     }
 }
 
-/// The bytes a discovered plugin occupies: its bundle directory when the path
-/// is inside one, otherwise the file itself. A bundle binary's own metadata is
-/// a few kilobytes, which is why per-format totals read 0.0 MB.
+/// Measure the discovered bundle directory or the stand-alone plugin file.
 fn plugin_bytes(path: &Path) -> u64 {
-    let bundles = ["vst3", "clap", "component", "vst", "lv2"];
-    let mut current = path;
-    while let Some(parent) = current.parent() {
-        let named = parent
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| bundles.contains(&ext.to_ascii_lowercase().as_str()));
-        if named {
-            let (_, bytes) = dir_usage(parent, 0);
-            return bytes;
+    std::fs::symlink_metadata(path).map_or(0, |metadata| {
+        if metadata.is_dir() {
+            dir_usage(path, 0).1
+        } else {
+            metadata.len()
         }
-        if parent.parent().is_none() {
-            break;
-        }
-        current = parent;
-    }
-    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+    })
 }
 
 /// Files and bytes under `dir`, following subdirectories to a fixed depth.
@@ -476,10 +464,28 @@ fn soundfonts_report() -> SoundfontStorage {
 static LAST_PLUGIN_REPORT: std::sync::Mutex<Option<PluginStorage>> = std::sync::Mutex::new(None);
 
 fn plugins_report() -> PluginStorage {
+    let previous = oc_host::published_scan_snapshot();
+    let observations = crate::plugin_inventory::observe_plugin_roots(previous.as_deref(), false);
+    plugins_report_for(&observations, plugin_bytes, |path| dir_usage(path, 0))
+}
+
+fn plugins_report_for(
+    roots: &[oc_host::RootObservation],
+    bundle_bytes: impl Fn(&Path) -> u64,
+    folder_usage: impl Fn(&Path) -> (usize, u64),
+) -> PluginStorage {
+    let complete = roots
+        .iter()
+        .filter(|root| root.access == oc_host::RootAccess::Complete);
+    let mut seen = std::collections::HashSet::new();
+    let bundles = complete
+        .clone()
+        .flat_map(|root| &root.bundles)
+        .filter(|bundle| seen.insert((bundle.path(), bundle.format)));
     let mut counts: Vec<FormatStorage> = Vec::new();
-    for (path, format) in oc_host::discover_plugin_files() {
-        let label = format_label(format);
-        let bytes = plugin_bytes(&path);
+    for bundle in bundles {
+        let label = format_label(bundle.format);
+        let bytes = bundle_bytes(bundle.path());
         match counts.iter_mut().find(|entry| entry.format == label) {
             Some(entry) => {
                 entry.count += 1;
@@ -493,13 +499,14 @@ fn plugins_report() -> PluginStorage {
         }
     }
     counts.sort_by(|a, b| a.format.cmp(&b.format));
-    let folders: Vec<PluginFolder> = oc_host::plugin_search_paths()
-        .into_iter()
-        .map(|path| {
-            let (count, bytes) = std::fs::metadata(&path)
-                .map(|_| dir_usage(Path::new(&path), 0))
-                .unwrap_or((0, 0));
-            PluginFolder { path, count, bytes }
+    let folders: Vec<PluginFolder> = complete
+        .map(|root| {
+            let (count, bytes) = folder_usage(Path::new(&root.path));
+            PluginFolder {
+                path: root.path.clone(),
+                count,
+                bytes,
+            }
         })
         .collect();
     PluginStorage {
@@ -900,6 +907,39 @@ mod tests {
         // The workspace path comes from the session, not its hash directory.
         assert_eq!(report.workspaces[0].path, "/songs");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn plugin_storage_never_measures_a_refused_root_or_its_bundles() {
+        let scratch = tempfile::tempdir().unwrap();
+        let readable = scratch.path().join("Available");
+        let refused = scratch.path().join("Revoked");
+        for path in [&readable, &refused] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("Mock.clap"), b"fixture").unwrap();
+        }
+        let folders = [&readable, &refused].map(|path| oc_host::PluginFolder {
+            path: path.display().to_string(),
+            origin: oc_host::FolderOrigin::User,
+        });
+        let mut observed =
+            oc_host::walk_plugin_roots(&folders, &mut oc_host::DirectDirectoryAccess);
+        assert_eq!(observed[1].bundles.len(), 1);
+        observed[1].access = oc_host::RootAccess::Incomplete;
+        let report = plugins_report_for(
+            &observed,
+            |path| {
+                assert!(path.starts_with(&readable));
+                7
+            },
+            |path| {
+                assert_eq!(path, readable);
+                (1, 7)
+            },
+        );
+        assert_eq!(report.folders.len(), 1);
+        assert_eq!(report.by_format[0].count, 1);
+        assert_eq!(report.bytes, 7);
     }
 
     #[test]

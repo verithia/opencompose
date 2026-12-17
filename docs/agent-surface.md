@@ -73,10 +73,16 @@ never retries under the other reader. In an external client set
 the current revision. A new clip project starts empty. The panel edits the
 open document.
 
-1. Read `project_get` for `workspace`, `revision`, `content_epoch`,
-   `authored.project`, `targets` and `authored.playback_gap`. Use
-   `project_dsl` for the exact source. IDs are local to this document and
-   structural text changes can assign fresh IDs. Refresh them after edits.
+1. Start with `project_get` using `{"view":"summary"}` for the revision,
+   content epoch, counts and playback gap. Pass the returned revision and epoch
+   as `expected_revision` and `expected_content_epoch` on every page. Start with
+   `view: "targets"` or narrow to a detail view, such as `events` with an
+   instrument's `owner_id`. Use `next_offset` as the next `offset` until it
+   becomes null. Pages return at most 50 rows and 8,000 encoded bytes. Start a
+   new summary if a page reports a stale read. A request with no fields still
+   returns the full snapshot when it fits the transport limit.
+   `project_dsl` returns exact source. IDs belong to the current document and
+   can change after structural edits.
 2. Choose a `path` from the targets. The supported kinds are `clip`,
    `placement`, `instrument`, `preset`, `effect`, `track` and `bus`.
    `project_extract` takes this path, for example `clip:2` when the current
@@ -94,7 +100,7 @@ open document.
    and the `base` returned by `project_extract`, `project_context`,
    `project_get`, or `project_dsl`. You can also send the full current
    source as `expected_dsl`. Choose one form per call. Check the receipt and
-   call `project_get` again when you need refreshed targets.
+   start a new summary when you need refreshed targets.
 5. A valid clip can still have a `playback_gap`. Resolve it before rendering.
    Compare the same window before and after the edit using distinct paths.
    Save the returned paths and `clip_evidence`. Check levels with
@@ -157,7 +163,7 @@ The panel excludes these tools:
 - Whole-subtree replacement through `project_edit`, which must go through the
   `edit_subtree` proposal.
 - `sessions_delete`, which removes a saved conversation.
-- Host capability queries: `system_capabilities`.
+- `system_capabilities` lists the external audio formats this host can render in `plugin_formats`. Use the plug-in inventory to check whether a particular device is installed. A format listing does not guarantee a working license, compatible architecture or editor.
 
 ## Toolsets
 

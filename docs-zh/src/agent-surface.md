@@ -51,13 +51,15 @@ AI 助手排除以下工具：
 - 不限长度的渲染：`render_offline` 和 `render_stems`。请改用 `render_range`；加上 `stems: true` 后，它能对一个时间窗口完成同样的工作。
 - 通过 `project_edit` 整体替换子树，这类操作必须走 `edit_subtree` 提议。
 - `sessions_delete`，它会删除已保存的对话。
-- 主机能力查询：`system_capabilities`。
+- `system_capabilities` 的 `plugin_formats` 列出当前宿主可渲染的外部插件格式。具体插件是否安装请查插件清单。支持某种格式不代表插件授权、架构或编辑器一定可用。
 
 ## 片段工程 {#clip-projects}
 
 片段工程和乐谱工程都使用 `.ocp`。桌面应用默认新建和打开片段工程。使用乐谱时，请选择“新建乐谱工程”或“打开乐谱工程”。读取失败时，应用不会自动切换读取器。外部客户端使用 `project_new` 或 `project_open` 时，需要指定 `clips: true`、绝对路径和当前修订号才能处理片段工程。
 
-使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，再调用 `project_get`。
+先调用 `project_get`，传入 `{"view":"summary"}`，获取修订号、内容版本号、对象数和回放限制。每次读取分页时，将这两个返回值分别作为 `expected_revision` 和 `expected_content_epoch` 传入。使用 `view: "targets"` 浏览目标，或缩小到具体对象，例如在 `events` 视图中用乐器的 `owner_id` 查阅事件。将返回的 `next_offset` 作为下一次查询的 `offset`，直到它为 null。每页最多返回 50 个条目，编码后不超过 8,000 字节。如果页面提示数据已过期，请重新读取摘要。空参数仍可获取完整快照，但快照必须符合传输上限。使用 `project_dsl` 获取准确的源码。对象编号只对当前文档有效，结构编辑后可能变化。
+
+使用 `project_edit` 替换片段中的一个子树时，传入路径、替换文本、当前修订号，以及 `project_extract`、`project_context`、`project_get` 或 `project_dsl` 返回的 `base`。也可以传入完整的当前源码 `expected_dsl`，每次调用只选一种形式。检查修改回执。需要刷新目标列表时，请重新读取摘要。
 
 编辑已获取的托管乐器自动化片段时，请保留原生参数编号和 `receiver:` 插件选择器。更改显示名称会保留同一个目标。如果接收插件已更换，`project_validate` 会返回 `authored.hosted_receiver_changed` 警告，`project_get.authored.dormant_hosted_automation` 会列出未生效的片段编号。仍可编辑源码，未生效的片段会暂停参数写入。
 

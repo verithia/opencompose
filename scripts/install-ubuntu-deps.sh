@@ -9,7 +9,7 @@ case "${1:-}" in
               libjavascriptcoregtk-4.1-dev libsoup-3.0-dev pkg-config)
     if [[ $1 == bundle ]]; then
       packages+=(build-essential libayatana-appindicator3-dev librsvg2-dev
-                 libxdo-dev libssl-dev libfuse2 patchelf file)
+                 libxdo-dev libssl-dev libfuse2 patchelf file xvfb xauth dbus)
     fi
     ;;
   lsp) packages=(pkg-config) ;;

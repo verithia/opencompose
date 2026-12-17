@@ -7,14 +7,15 @@
 //! so a held folder costs that folder, not the whole scan, and so the caller
 //! hears that a read is waiting while it waits.
 //!
-//! Nothing cancels a system call that is waiting on the operating system. A
-//! read that outlives its budget keeps one thread until the call returns; its
-//! answer goes to a dropped channel, and the reader carries on with a new
-//! thread.
+//! A read that outlives its budget keeps its answer channel until the system
+//! call returns. The reader can move on without starting another read of
+//! that same directory while the original call is still outstanding.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_PENDING_READS: usize = 8;
 
 /// How long the scans wait for one directory. Long enough for the user to
 /// find and answer a consent prompt, short enough that a folder nobody will
@@ -40,10 +41,17 @@ pub struct Wait<'a> {
 /// Reads directories on a thread of its own, so a caller can put a deadline
 /// on one listing call.
 pub struct DirectoryReader<T> {
+    pending: Vec<PendingRead<T>>,
     jobs: Option<mpsc::Sender<(PathBuf, usize)>>,
     answers: mpsc::Receiver<T>,
     read: Arc<ReadDirectory<T>>,
     name: &'static str,
+}
+
+struct PendingRead<T> {
+    path: PathBuf,
+    limit: usize,
+    answer: mpsc::Receiver<T>,
 }
 
 impl<T: Send + 'static> DirectoryReader<T> {
@@ -62,6 +70,7 @@ impl<T: Send + 'static> DirectoryReader<T> {
                 }
             });
         Self {
+            pending: Vec::new(),
             jobs: Some(jobs),
             answers: results,
             read,
@@ -69,36 +78,71 @@ impl<T: Send + 'static> DirectoryReader<T> {
         }
     }
 
-    /// List `directory`. `None` means the read is still outstanding after the
-    /// budget; the reader has already moved on to a fresh thread.
+    /// List `directory` within one wait budget. An unanswered earlier read
+    /// of the same path returns immediately and cannot launch another prompt.
     pub fn list(&mut self, directory: &Path, limit: usize, wait: &Wait<'_>) -> Option<T> {
+        if let Some(index) = self.pending.iter().position(|job| job.path == directory) {
+            let result = match self.pending[index].answer.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                result => result,
+            };
+            if self.pending.swap_remove(index).limit == limit
+                && let Ok(answer) = result
+            {
+                return Some(answer);
+            }
+        }
+        if self.pending.len() >= MAX_PENDING_READS {
+            self.pending
+                .retain(|job| matches!(job.answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            if self.pending.len() >= MAX_PENDING_READS {
+                return None;
+            }
+        }
         let sent = self
             .jobs
             .as_ref()
             .is_some_and(|jobs| jobs.send((directory.to_path_buf(), limit)).is_ok());
-        if !sent {
-            self.restart();
-            return None;
-        }
-        let first = wait.notice_after.min(wait.budget);
-        let answer = match self.answers.recv_timeout(first) {
-            Ok(answer) => Some(answer),
-            Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            Err(mpsc::RecvTimeoutError::Timeout) if first == wait.budget => None,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                (wait.notice)();
-                self.answers.recv_timeout(wait.budget - first).ok()
-            }
+        let result = if sent {
+            wait_for_answer(&self.answers, wait, Instant::now())
+        } else {
+            Err(mpsc::RecvTimeoutError::Disconnected)
         };
-        if answer.is_none() {
-            self.restart();
+        match result {
+            Ok(answer) => Some(answer),
+            Err(error) => {
+                let fresh = Self::new(self.name, Arc::clone(&self.read));
+                self.jobs = fresh.jobs;
+                let answer = std::mem::replace(&mut self.answers, fresh.answers);
+                if error == mpsc::RecvTimeoutError::Timeout {
+                    self.pending.push(PendingRead {
+                        path: directory.to_path_buf(),
+                        limit,
+                        answer,
+                    });
+                }
+                None
+            }
         }
-        answer
     }
+}
 
-    /// Read on with a fresh thread, keeping what one directory is read with.
-    fn restart(&mut self) {
-        *self = Self::new(self.name, Arc::clone(&self.read));
+fn wait_for_answer<T>(
+    answers: &mpsc::Receiver<T>,
+    wait: &Wait<'_>,
+    started: Instant,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let first = wait.notice_after.min(wait.budget);
+    match answers.recv_timeout(first.saturating_sub(started.elapsed())) {
+        Err(mpsc::RecvTimeoutError::Timeout) if first < wait.budget => {
+            // Deliver the notice even when the waiter wakes past its budget.
+            (wait.notice)();
+            match wait.budget.checked_sub(started.elapsed()) {
+                Some(remaining) => answers.recv_timeout(remaining),
+                None => Err(mpsc::RecvTimeoutError::Timeout),
+            }
+        }
+        result => result,
     }
 }
 
@@ -163,6 +207,59 @@ mod tests {
             Some(PathBuf::from("/prompted"))
         );
         assert_eq!(notices.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_waiter_woken_after_its_budget_reports_one_notice() {
+        let (_answer, pending) = mpsc::channel::<()>();
+        let notices = AtomicUsize::new(0);
+        let wait = Wait {
+            budget: Duration::from_millis(60),
+            notice_after: Duration::from_millis(20),
+            notice: &|| {
+                notices.fetch_add(1, Ordering::Relaxed);
+            },
+        };
+        let started = Instant::now() - Duration::from_millis(120);
+        assert_eq!(
+            wait_for_answer(&pending, &wait, started),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(notices.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn retry_does_not_start_another_read_while_the_first_prompt_is_open() {
+        let (answer, held) = mpsc::channel();
+        let held = std::sync::Mutex::new(held);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let calls = Arc::clone(&calls);
+            Arc::new(move |_directory: &Path, _limit: usize| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                held.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+            })
+        };
+        let mut reader = DirectoryReader::new("test-read", read);
+        let folder = tempfile::tempdir().unwrap();
+        let wait = quiet(Duration::from_millis(10));
+        assert_eq!(reader.list(folder.path(), 1, &wait), None);
+        assert_eq!(reader.list(folder.path(), 1, &wait), None);
+        assert_eq!(reader.pending.len(), 1);
+        answer.send(true).unwrap();
+        let poll_started = Instant::now();
+        let result = loop {
+            if let Some(result) = reader.list(folder.path(), 1, &wait) {
+                break result;
+            }
+            assert!(poll_started.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        };
+        assert!(result);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
