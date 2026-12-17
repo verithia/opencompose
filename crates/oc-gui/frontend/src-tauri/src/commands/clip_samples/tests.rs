@@ -55,6 +55,35 @@ fn submit(state: &AppState, request: SampleSettings) -> Result<ProjectSnapshot, 
 }
 
 #[test]
+fn definition_sample_settings_preserve_placement_count_and_undo() {
+    let source = SONG.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let change = {
+        let inner = state.lock_inner();
+        let clip = &inner.authored.as_ref().unwrap().project.clips[0];
+        serde_json::from_value(json!({
+            "base": {"document_start":inner.document_start, "revision":inner.revision,
+                "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+            "clip_id":clip.id, "scope":"definition", "changes":{"speed":1.5,"reverse":true}
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, change).unwrap().authored.unwrap().project;
+    assert!(project.tracks.is_empty());
+    assert_eq!(project.clips.len(), 1);
+    let mut inner = state.lock_inner();
+    let edited = inner.dsl_source.clone();
+    assert!(edited.contains("speed: 1.5 // time"));
+    assert!(edited.contains("gain: 80% // level"));
+    assert!(edited.contains("reverse: true"));
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, edited);
+}
+
+#[test]
 fn linked_settings_preserve_comments_and_unedited_units_through_undo_and_reopen() {
     let (_dir, state) = opened(SONG);
     let stale = request(&state, "linked", json!({"reverse": false}));

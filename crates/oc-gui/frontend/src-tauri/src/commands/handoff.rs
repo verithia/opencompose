@@ -25,11 +25,13 @@ static IMPORT_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize)]
 /// Result of importing aligned stems.
-pub struct HandoffOutcome {
-    snapshot: ProjectSnapshot,
+pub struct HandoffOutcome<S = ProjectSnapshot> {
+    snapshot: S,
     #[serde(flatten)]
     summary: HandoffSummary,
 }
+
+crate::commands::score_ipc::desktop_score_envelope!(HandoffOutcome { snapshot, summary });
 
 #[derive(Serialize)]
 pub(crate) struct HandoffSummary {
@@ -484,8 +486,8 @@ fn commit(
     })
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Import aligned stems into the project.
-#[tauri::command]
 pub async fn import_aligned_stems(
     paths: Vec<PathBuf>,
     expected_revision: u64,
@@ -500,6 +502,7 @@ pub async fn import_aligned_stems(
         snapshot: snapshot(&inner),
         summary,
     })
+}
 }
 
 /// The agent dispatcher already runs on a worker. Copy and validate without
@@ -670,6 +673,8 @@ mod tests {
 
     #[test]
     fn aligned_stems_import_keeps_origin_midi_clock_and_portable_media_in_one_edit() {
+        use crate::commands::score_ipc::DesktopScoreReply;
+
         let (root, mut inner) = destination_fixture();
         let drums = root.join("Drums.wav");
         let vocal = root.join("Vocal.wav");
@@ -680,6 +685,7 @@ mod tests {
         let drum_bytes = fs::read(&drums).unwrap();
         let vocal_bytes = fs::read(&vocal).unwrap();
         let before = inner.project.clone();
+        let revision = inner.revision;
 
         let destination = Destination::capture(&inner, inner.revision, None).unwrap();
         let prepared = prepare(destination, vec![drums.clone(), midi, vocal.clone()]).unwrap();
@@ -697,7 +703,21 @@ mod tests {
         assert_eq!(clock.meter_at_bar(2).unwrap().numerator, 4);
         assert_eq!(inner.project.properties.tempo_map.len(), 1);
         assert_eq!(inner.project.properties.tempo_map[0].bpm, 80.0);
-        assert_eq!(outcome.midi.unwrap().sustain_expanded_notes, 0);
+        assert_eq!(outcome.midi.as_ref().unwrap().sustain_expanded_notes, 0);
+        let reply = HandoffOutcome {
+            snapshot: snapshot(&inner),
+            summary: outcome,
+        };
+        let wire = serde_json::to_value(reply.desktop_reply()).unwrap();
+        assert_eq!(wire["stem_count"], 2);
+        assert_eq!(wire["snapshot"]["edit_patch"]["base"]["revision"], revision);
+        assert_eq!(
+            wire["snapshot"]["edit_patch"]["audio_clips"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         let midi_track = &inner.project.tracks[0];
         let hit = &midi_track.phrases[0].events[0];
         assert_eq!(hit.duration.to_beats(), 1.0);

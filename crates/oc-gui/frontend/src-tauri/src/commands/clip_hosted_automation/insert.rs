@@ -1,14 +1,16 @@
 //! Bind the shared host picker to labelled authored output and channel inserts.
 use super::{
     Address, AppState, AppStateInner, Candidate, Capture, Control, ControlTarget, Issue,
-    LaneTarget, Project, ProjectSnapshot, TimeRange, instrument, label, parse_document,
-    publication, run_blocking, stage_automation, unavailable, unique_name,
+    LaneTarget, Project, TimeRange, instrument, label, publication, run_blocking, stage_automation,
+    unavailable, unique_name,
 };
-use crate::commands::{clip_scoped::Base, plugin_host::NativeControl};
+use crate::commands::{clip_scoped::Base, plugin_host::NativeControl, shared::ProjectSnapshot};
 use oc_dsl::{
     address::{EffectSelector, OutputSelector},
     ast::{self, EffectType},
-    authored::{BusId, Effect, EffectId, PresetId, lowering::insert_for_inspection},
+    authored::{
+        BusId, Effect, EffectId, PresetId, lowering::insert_for_inspection, parse_document,
+    },
 };
 
 #[derive(Clone, Copy, serde::Deserialize)]

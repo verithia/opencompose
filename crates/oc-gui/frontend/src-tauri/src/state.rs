@@ -1484,6 +1484,8 @@ pub struct AppStateInner {
     pub(crate) saved_clip: clip_document::SavedClip,
     pub project: Project,
     pub dsl_source: String,
+    pub(crate) score_edit_reply:
+        std::cell::RefCell<Option<crate::commands::shared::ScoreEditReceipt>>,
     pub file_path: Option<PathBuf>,
     /// Installation revision, stable through saves and edits.
     pub(crate) document_start: u64,
@@ -1706,6 +1708,7 @@ impl AppState {
                 saved_clip: Default::default(),
                 project,
                 dsl_source,
+                score_edit_reply: Default::default(),
                 file_path: None,
                 document_start: 0,
                 save_epoch: 0,
@@ -1837,6 +1840,9 @@ impl AppStateInner {
     /// document it was given for, not the one this edit makes.
     pub fn bump_revision(&mut self) {
         self.retire_authored_audition();
+        // Once a publication installs this score, a pending touch's saved
+        // score no longer names its document stamp.
+        self.mixer_touch = None;
         self.discard_pending = false;
         self.audition.advance_epoch();
         self.content_epoch = self.content_epoch.wrapping_add(1);
@@ -1985,6 +1991,28 @@ impl AppStateInner {
             .map(|transaction| &transaction.project)
     }
 
+    /// The desktop has not seen the intermediate states of an external transaction.
+    pub(crate) fn transaction_base_snapshot(
+        &self,
+    ) -> Option<crate::commands::shared::ProjectSnapshot> {
+        let transaction = self.transaction.as_ref()?;
+        let mut snapshot = crate::commands::shared::snapshot_view(
+            self,
+            &transaction.project,
+            transaction.authored.as_ref(),
+            &transaction.dsl_source,
+        );
+        snapshot.revision = transaction.base_revision;
+        snapshot.content_epoch = transaction.base_epoch;
+        snapshot.transaction_id = None;
+        snapshot.dirty = transaction.dirty;
+        snapshot.file_path = transaction
+            .file_path
+            .as_deref()
+            .map(|path| path.display().to_string());
+        Some(snapshot)
+    }
+
     /// Claim the newest render slot; an older render must not publish over it.
     pub fn begin_offline_render(&mut self) -> u64 {
         self.render_generation = self.render_generation.wrapping_add(1);
@@ -2026,9 +2054,9 @@ impl AppStateInner {
             .transaction
             .take()
             .ok_or_else(|| "no active project transaction".to_string())?;
-        if self.authored.is_some() {
+        if let Some(document) = &self.authored {
             if let Some(entry) = transaction.clip_entry.take() {
-                self.undo.push_clip_entry(entry);
+                self.undo.push_clip_entry(entry, document, &self.dsl_source);
             }
         } else {
             self.undo.squash_since(

@@ -104,6 +104,40 @@ fn journal_appends_truncates_and_reopens_with_its_cursor_and_head() {
 }
 
 #[test]
+fn a_window_budgets_encoded_rows_and_keeps_oversize_adjacent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let mut journal = Journal::open(&path).unwrap();
+    let mut large = entry(3);
+    large.forward = vec![1; 8_192];
+    let small = serde_json::to_vec(&entry(1)).unwrap().len() as u64;
+    journal
+        .append(&[entry(1), entry(2), large, entry(4), entry(5)])
+        .unwrap();
+
+    assert_eq!(journal.cursor_window(2, 10, 10, small * 2), 0..3);
+    assert_eq!(journal.cursor_window(3, 10, 10, small * 2), 2..5);
+    assert_eq!(journal.cursor_window(3, 10, 10, 0), 2..4);
+}
+
+#[test]
+fn a_failed_stream_rewinds_rows_already_written_by_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let mut journal = Journal::open(&path).unwrap();
+    journal.append(&[entry(1)]).unwrap();
+    let entries = journal.dir().join("entries.jsonl");
+    let before = std::fs::metadata(&entries).unwrap().len();
+
+    let stream = [Ok(entry(2)), Err(std::io::Error::other("invalid stream"))];
+    assert!(journal.append_entries(stream).is_err());
+    assert_eq!(std::fs::metadata(&entries).unwrap().len(), before);
+    assert_eq!(journal.len(), 1);
+    journal.append(&[entry(3)]).unwrap();
+    assert_eq!(journal.read_range(0..2).unwrap(), [entry(1), entry(3)]);
+}
+
+#[test]
 fn a_captured_history_page_spans_the_journal_and_memory_window() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = Journal::open(&project_file(dir.path())).unwrap();

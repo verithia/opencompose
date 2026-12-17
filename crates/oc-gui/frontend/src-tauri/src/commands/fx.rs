@@ -122,8 +122,8 @@ pub(crate) fn add_effect_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add an effect to a track, bus or master chain.
-#[tauri::command]
 pub fn add_effect(
     target: String,
     effect_type: String,
@@ -132,6 +132,7 @@ pub fn add_effect(
     let mut inner = state.lock_inner();
     add_effect_inner(&mut inner, &target, &effect_type)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Resolve against the original chain. Labels and unique aliases survive
@@ -229,8 +230,8 @@ pub(crate) fn remove_effect_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove an effect from a chain.
-#[tauri::command]
 pub fn remove_effect(
     target: String,
     effect_index: usize,
@@ -239,6 +240,7 @@ pub fn remove_effect(
     let mut inner = state.lock_inner();
     remove_effect_inner(&mut inner, &target, effect_index)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Move one effect to another position in its chain.
@@ -287,8 +289,8 @@ pub(crate) fn move_effect_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Reorder an effect within its chain.
-#[tauri::command]
 pub fn move_effect(
     target: String,
     effect_index: usize,
@@ -298,6 +300,7 @@ pub fn move_effect(
     let mut inner = state.lock_inner();
     move_effect_inner(&mut inner, &target, effect_index, new_index)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Set the effect's own bypass field, the one control that works on every
@@ -328,8 +331,8 @@ pub(crate) fn set_effect_bypass_inner(
     Ok(effect_type)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Bypass or enable one effect.
-#[tauri::command]
 pub fn set_effect_bypass(
     target: String,
     effect_index: usize,
@@ -339,6 +342,7 @@ pub fn set_effect_bypass(
     let mut inner = state.lock_inner();
     set_effect_bypass_inner(&mut inner, &target, effect_index, bypass)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_effect_param_inner(
@@ -356,8 +360,8 @@ pub(crate) fn set_effect_param_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one effect parameter.
-#[tauri::command]
 pub fn set_effect_param(
     target: String,
     effect_index: usize,
@@ -368,6 +372,7 @@ pub fn set_effect_param(
     let mut inner = state.lock_inner();
     set_effect_param_inner(&mut inner, &target, effect_index, &param_name, &param_value)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Apply several parameters from one gesture so the edit lands as one undo entry.
@@ -481,8 +486,8 @@ fn normalize_dynamic_eq_mode(effect: &mut ast::Effect, name: &str) {
     }
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set several effect parameters in one edit.
-#[tauri::command]
 pub fn set_effect_params(
     target: String,
     effect_index: usize,
@@ -492,6 +497,7 @@ pub fn set_effect_params(
     let mut inner = state.lock_inner();
     set_effect_params_inner(&mut inner, &target, effect_index, &params)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn validate_builtin_effect_param(
@@ -719,8 +725,8 @@ fn query_sidechain_ports(
     })
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the source and optional hosted input in one undoable route edit.
-#[tauri::command]
 pub async fn set_effect_sidechain(
     target: String,
     effect_index: usize,
@@ -750,6 +756,7 @@ pub async fn set_effect_sidechain(
         .transpose()?;
     edit_sidechain(&mut inner, &target, effect_index, source, input_port)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Start or stop the spectrum analyser for one panel target.
@@ -1432,8 +1439,8 @@ pub(crate) fn set_automation_lane_mute_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set smoothing for an automation lane.
-#[tauri::command]
 pub fn set_automation_smoothing(
     target: String,
     lane_param: String,
@@ -1445,9 +1452,10 @@ pub fn set_automation_smoothing(
     set_automation_smoothing_inner(&mut inner, &target, &lane_param, lane_index, smoothing_ms)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the curve of one automation point.
-#[tauri::command]
 // These separate Tauri parameters preserve the frontend IPC field contract.
 #[allow(clippy::too_many_arguments)]
 pub fn set_automation_point_curve(
@@ -1471,9 +1479,10 @@ pub fn set_automation_point_curve(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set an automation lane mode.
-#[tauri::command]
 pub fn set_automation_mode(
     target: String,
     lane_param: String,
@@ -1485,9 +1494,10 @@ pub fn set_automation_mode(
     set_automation_mode_inner(&mut inner, &target, &lane_param, lane_index, &mode)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the LFO settings of an automation lane.
-#[tauri::command]
 pub fn set_automation_lfo(
     target: String,
     lane_param: String,
@@ -1499,11 +1509,12 @@ pub fn set_automation_lfo(
     set_automation_lfo_inner(&mut inner, &target, &lane_param, lane_index, lfo)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Add one point to a lane at a quarter-note position.
 ///
 /// `lane_index` keys the lane; without one `lane_param` must name one lane.
-#[tauri::command]
 pub fn add_automation_point(
     target: String,
     lane_param: String,
@@ -1523,9 +1534,10 @@ pub fn add_automation_point(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove one point from a lane.
-#[tauri::command]
 pub fn remove_automation_point(
     target: String,
     lane_param: String,
@@ -1537,9 +1549,10 @@ pub fn remove_automation_point(
     remove_automation_point_inner(&mut inner, &target, &lane_param, lane_index, point_index)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move one point in both axes; the index stays the grabbed point.
-#[tauri::command]
 pub fn move_automation_point(
     target: String,
     lane_param: String,
@@ -1561,9 +1574,10 @@ pub fn move_automation_point(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute one lane.
-#[tauri::command]
 pub fn set_automation_lane_mute(
     target: String,
     lane_param: String,
@@ -1574,6 +1588,7 @@ pub fn set_automation_lane_mute(
     let mut inner = state.lock_inner();
     set_automation_lane_mute_inner(&mut inner, &target, &lane_param, lane_index, muted)?;
     Ok(snapshot(&inner))
+}
 }
 
 // ============================================================================
@@ -1826,8 +1841,8 @@ pub fn begin_effect_param_write(
     begin_effect_param_write_inner(&mut inner, &target, effect_index, &param)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Write one point into the lane, creating the lane on the first write.
-#[tauri::command]
 pub fn update_effect_param_write(
     target: String,
     effect_index: usize,
@@ -1840,9 +1855,10 @@ pub fn update_effect_param_write(
     update_effect_param_write_inner(&mut inner, &target, effect_index, &param, position, &value)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Close the write: one drag is one undo entry.
-#[tauri::command]
 pub fn end_effect_param_write(
     target: String,
     effect_index: usize,
@@ -1852,4 +1868,5 @@ pub fn end_effect_param_write(
     let mut inner = state.lock_inner();
     end_effect_param_write_inner(&mut inner, &target, effect_index, &param)?;
     Ok(snapshot(&inner))
+}
 }

@@ -12,7 +12,7 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(crate) struct SampleSettings {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     scope: Scope,
     changes: Changes,
@@ -71,13 +71,9 @@ async fn apply(state: &AppState, request: SampleSettings) -> Result<ProjectSnaps
     clip_scoped::edit(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Edit sample settings",
-        move |project, id, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(target());
-            }
+        move |project, id, _, _| {
             let ClipContent::Sample(sample) = &mut definition(project, id)?.content else {
                 return Err(target());
             };

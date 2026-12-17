@@ -12,12 +12,14 @@ fn require_owner(inner: &AppStateInner, token: &UndoGestureToken) -> Result<(), 
 
 #[derive(serde::Serialize)]
 /// Result of ending an owned effect gesture.
-pub struct OwnedEffectGestureEnd {
+pub struct OwnedEffectGestureEnd<S = ProjectSnapshot> {
     pub closed: bool,
-    pub snapshot: ProjectSnapshot,
+    pub snapshot: S,
 }
 
-#[tauri::command]
+crate::commands::score_ipc::desktop_score_envelope!(OwnedEffectGestureEnd { snapshot, closed });
+
+crate::commands::score_ipc::score_command! {[]
 /// Set effect bypass under an owned gesture.
 pub fn set_effect_bypass_owned(
     target: String,
@@ -31,8 +33,9 @@ pub fn set_effect_bypass_owned(
     set_effect_bypass_inner(&mut inner, &target, effect_index, bypass)?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Set one effect parameter under an owned gesture.
 pub fn set_effect_param_owned(
     target: String,
@@ -52,8 +55,9 @@ pub fn set_effect_param_owned(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Set several effect parameters under an owned gesture.
 pub fn set_effect_params_owned(
     target: String,
@@ -65,6 +69,7 @@ pub fn set_effect_params_owned(
     let mut inner = state.lock_inner();
     set_effect_params_owned_inner(&mut inner, &target, effect_index, &params, &token)?;
     Ok(snapshot(&inner))
+}
 }
 
 fn set_effect_params_owned_inner(
@@ -138,7 +143,7 @@ fn begin_owned_effect_param_write_inner(
     Ok(token)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Update the live effect parameter value.
 pub fn update_owned_effect_param_write(
     target: String,
@@ -160,6 +165,7 @@ pub fn update_owned_effect_param_write(
         &token,
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 fn update_owned_effect_param_write_inner(
@@ -223,7 +229,7 @@ pub(super) fn publish_effect_write_point(
     Ok(())
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// End the effect write and close its undo entry.
 pub fn end_owned_effect_param_write(
     target: String,
@@ -239,6 +245,7 @@ pub fn end_owned_effect_param_write(
         &param,
         &token,
     )
+}
 }
 
 fn end_owned_effect_param_write_inner(

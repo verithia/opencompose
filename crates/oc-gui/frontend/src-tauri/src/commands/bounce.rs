@@ -56,8 +56,8 @@ pub enum BounceTail {
 
 /// What one bounce published, plus the line the status bar reads.
 #[derive(Debug, Serialize)]
-pub struct BounceResult {
-    pub project: ProjectSnapshot,
+pub struct BounceResult<S = ProjectSnapshot> {
+    pub project: S,
     pub report: String,
     pub clip: String,
     pub track: String,
@@ -74,10 +74,24 @@ pub struct BounceResult {
     pub baked: Vec<String>,
 }
 
+crate::commands::score_ipc::desktop_score_envelope!(BounceResult {
+    project,
+    report,
+    clip,
+    track,
+    target_track,
+    media,
+    path,
+    mode,
+    frames,
+    sample_rate,
+    baked
+});
+
 /// What one consolidate published, plus the line the status bar reads.
 #[derive(Debug, Serialize)]
-pub struct ConsolidateResult {
-    pub project: ProjectSnapshot,
+pub struct ConsolidateResult<S = ProjectSnapshot> {
+    pub project: S,
     pub report: String,
     pub clip: String,
     pub track: String,
@@ -88,6 +102,18 @@ pub struct ConsolidateResult {
     pub frames: usize,
     pub sample_rate: u32,
 }
+
+crate::commands::score_ipc::desktop_score_envelope!(ConsolidateResult {
+    project,
+    report,
+    clip,
+    track,
+    media,
+    path,
+    clips,
+    frames,
+    sample_rate
+});
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -208,8 +234,8 @@ pub(crate) struct RenderedConsolidate {
 // Commands
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 /// Render one track to an audio clip on a new track or in place.
-#[tauri::command]
 pub async fn bounce_track_to_audio(
     track: String,
     from: String,
@@ -227,6 +253,7 @@ pub async fn bounce_track_to_audio(
         tail.unwrap_or_default(),
     )
     .await
+}
 }
 
 /// The bounce runs off the project lock: snapshot, render, then publish.
@@ -246,14 +273,15 @@ pub(crate) async fn bounce_track_off_thread(
     publish_bounce(&mut inner, rendered)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Render the selected audio clips of one track into one clip.
-#[tauri::command]
 pub async fn consolidate_selection(
     track: String,
     clip_indices: Vec<usize>,
     state: State<'_, AppState>,
 ) -> Result<ConsolidateResult, String> {
     consolidate_selection_off_thread(state.inner(), track, clip_indices).await
+}
 }
 
 /// The consolidate runs off the project lock: snapshot, render, then publish.

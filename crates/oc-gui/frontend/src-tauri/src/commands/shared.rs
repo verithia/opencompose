@@ -20,6 +20,16 @@ pub struct DocumentBase {
 }
 
 impl DocumentBase {
+    pub(crate) fn from_snapshot(snap: &ProjectSnapshot) -> Self {
+        Self {
+            document_start: snap.document_start,
+            revision: snap.revision,
+            content_epoch: snap.content_epoch,
+            save_epoch: snap.save_epoch,
+            workspace_epoch: Some(snap.workspace_epoch),
+        }
+    }
+
     pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
         Self {
             document_start: inner.document_start,
@@ -184,6 +194,30 @@ where
 }
 
 pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
+    let mut snapshot = snapshot_for_publication(inner);
+    snapshot.edit_patch = inner
+        .score_edit_reply
+        .take()
+        .and_then(|receipt| receipt.publication.matches(inner).then_some(receipt.patch));
+    snapshot
+}
+
+/// A publication baseline does not consume a desktop command's edit receipt.
+pub(crate) fn snapshot_for_publication(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
+    snapshot_view(
+        inner,
+        published_score(inner, &inner.project),
+        inner.authored.as_ref(),
+        &inner.dsl_source,
+    )
+}
+
+pub(crate) fn snapshot_view(
+    inner: &crate::state::AppStateInner,
+    project: &Project,
+    authored: Option<&crate::state::clip_document::ClipDocument>,
+    source: &str,
+) -> ProjectSnapshot {
     ProjectSnapshot {
         edit_patch: None,
         document_start: inner.document_start,
@@ -192,24 +226,87 @@ pub(crate) fn snapshot(inner: &crate::state::AppStateInner) -> ProjectSnapshot {
         workspace_epoch: inner.workspace_epoch,
         workspace_scope: None,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
-        authored: inner.authored.clone(),
+        authored: authored.cloned(),
         clip_solo_tracks: inner
             .audio
             .clip_track_solo
             .as_ref()
             .map_or_else(Vec::new, |solo| solo.tracks.clone()),
-        track_count: inner.track_count(),
-        duration_seconds: crate::project_extent::arrangement_seconds(&inner.project).unwrap_or(0.0),
-        project: inner.project.clone(),
-        dsl_source: inner.dsl_source.clone(),
+        track_count: authored.map_or(project.tracks.len(), |doc| doc.project.tracks.len()),
+        duration_seconds: crate::project_extent::arrangement_seconds(project).unwrap_or(0.0),
+        project: project.clone(),
+        dsl_source: source.to_owned(),
         file_path: inner.file_path.as_ref().map(|p| p.display().to_string()),
         dirty: inner.dirty,
         revision: inner.revision,
         parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
         restored_from: None,
-        settled_transport: inner.audio.settled_transport(&inner.project),
+        settled_transport: inner.audio.settled_transport(project),
         build_generation: inner.audio.build_floor(),
     }
+}
+
+fn published_score<'a>(
+    inner: &'a crate::state::AppStateInner,
+    fallback: &'a Project,
+) -> &'a Project {
+    // A legacy mixer touch previews values in the live score. The document
+    // stamp and DSL still name the score the touch began from.
+    inner
+        .mixer_touch
+        .as_ref()
+        .map_or(fallback, |touch| &touch.old_project)
+}
+
+pub(crate) struct ScoreEditReceipt {
+    publication: DocumentBase,
+    patch: Box<super::clip_reply::Patch>,
+}
+
+pub(crate) struct StagedScoreEdit(Option<Box<super::clip_reply::Patch>>);
+
+pub(super) fn stage_score_edit_reply(
+    inner: &crate::state::AppStateInner,
+    old: &Project,
+    new: &Project,
+    source: &str,
+) -> StagedScoreEdit {
+    let patch = if inner.authored.is_none() && inner.transaction.is_none() {
+        super::clip_reply::Patch::score(
+            DocumentBase::capture(inner),
+            published_score(inner, old),
+            &inner.dsl_source,
+            new,
+            source,
+        )
+    } else {
+        None
+    };
+    StagedScoreEdit(patch)
+}
+
+/// Capture the exact previous publication before replacing its source. The
+/// history caller already owns the old score, so this makes no extra score copy.
+pub(crate) fn replace_score_edit_source(
+    inner: &mut crate::state::AppStateInner,
+    old: &Project,
+    source: String,
+) -> StagedScoreEdit {
+    let patch = stage_score_edit_reply(inner, old, &inner.project, &source);
+    inner.dsl_source = source;
+    patch
+}
+
+pub(crate) fn finish_score_edit_reply(
+    inner: &crate::state::AppStateInner,
+    staged: StagedScoreEdit,
+) {
+    inner
+        .score_edit_reply
+        .replace(staged.0.map(|patch| ScoreEditReceipt {
+            publication: DocumentBase::capture(inner),
+            patch,
+        }));
 }
 
 /// Which audio state the edit invalidates.
@@ -233,6 +330,7 @@ enum PresetValidation {
 struct ResyncOptions {
     audio: AudioSync,
     presets: PresetValidation,
+    source: Option<String>,
 }
 
 impl From<AudioSync> for ResyncOptions {
@@ -240,6 +338,7 @@ impl From<AudioSync> for ResyncOptions {
         Self {
             audio,
             presets: PresetValidation::Changed,
+            source: None,
         }
     }
 }
@@ -259,6 +358,7 @@ pub(crate) fn resync_restored_with_undo(
         ResyncOptions {
             audio: AudioSync::Full,
             presets: PresetValidation::Historical,
+            source: None,
         },
     )
 }
@@ -273,6 +373,23 @@ pub(crate) fn resync_with_undo(
     edit: crate::state::UndoEdit,
 ) -> Result<(), String> {
     resync(inner, old_project, edit, AudioSync::Full.into())
+}
+
+pub(crate) fn resync_score_source_with_undo(
+    inner: &mut crate::state::AppStateInner,
+    old_project: ast::Project,
+    source: Option<String>,
+    edit: crate::state::UndoEdit,
+) -> Result<(), String> {
+    resync(
+        inner,
+        old_project,
+        edit,
+        ResyncOptions {
+            source,
+            ..AudioSync::Full.into()
+        },
+    )
 }
 
 pub(crate) fn resync_preset_parameter_with_undo(
@@ -386,7 +503,10 @@ fn resync(
     inner
         .audio
         .invalidate_inherited_live_synth(&old_project, &inner.project);
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    let source = options
+        .source
+        .unwrap_or_else(|| oc_dsl::serialize(&inner.project));
+    let patch = replace_score_edit_source(inner, &old_project, source);
     inner.dirty = true;
     match options.audio {
         // Eagerly pre-load the updated project into the render thread so playback
@@ -413,6 +533,7 @@ fn resync(
         log::error!("edit applied but not recorded in the undo history: {reason}");
     }
     inner.bump_revision();
+    finish_score_edit_reply(inner, patch);
     Ok(())
 }
 

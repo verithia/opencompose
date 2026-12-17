@@ -1,18 +1,32 @@
 //! A desktop edit can reuse unchanged array slots in the exact snapshot it edited.
-//! Full snapshots remain the contract for history, sessions and document replacement.
+//! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
+use crate::state::clip_document::{same_clip, same_placement, source_edits};
 use crate::state::{AppStateInner, clip_document::Candidate};
-use oc_dsl::{ast::AudioClip, position::Position};
+use oc_dsl::ast::AudioClip;
 use serde::Serialize;
+use std::{collections::HashMap, hash::Hash};
+
+mod borrowed;
+mod children;
+mod coordinates;
+mod headers;
+mod transport;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Patch {
     base: DocumentBase,
-    authored: Columns,
+    authored: Option<Columns>,
+    // Patches are indexed by the destination track, before its outer slots are thinned.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    placements: Vec<(usize, Slots)>,
     score: Columns,
     audio: Slots,
     audio_clips: Vec<AudioClip>,
     // JS slices strings by UTF-16 code unit. Rust slices the new source by byte.
+    // Multiple nonadjacent changes use (retained units, removed units, inserted text).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    text_edits: Vec<(usize, usize, String)>,
     prefix: usize,
     suffix: usize,
     #[serde(skip)]
@@ -21,6 +35,8 @@ pub(super) struct Patch {
 
 #[derive(Debug, Clone, Serialize)]
 struct Columns {
+    #[serde(skip_serializing_if = "headers::Headers::is_empty")]
+    headers: headers::Headers,
     tracks: Slots,
     presets: Slots,
     buses: Slots,
@@ -31,22 +47,63 @@ struct Columns {
 struct Slots {
     length: usize,
     changed: Vec<usize>,
+    /// Contiguous runs (old start, new start, count) displaced by inserts or removals.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    shifted: Vec<(usize, usize, usize)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    edits: Vec<(usize, children::Change)>,
 }
 
 impl Slots {
-    fn between<T: PartialEq>(old: &[T], new: &[T], same_wire: impl Fn(&T, &T) -> bool) -> Self {
-        let changed = new
-            .iter()
-            .enumerate()
-            .filter_map(|(i, value)| {
-                old.get(i)
-                    .is_none_or(|before| before != value || !same_wire(before, value))
-                    .then_some(i)
-            })
-            .collect();
+    fn between<'a, T: PartialEq + Serialize, K: Eq + Hash>(
+        old: &'a [T],
+        new: &'a [T],
+        key: impl Fn(&'a T) -> K,
+        same_wire: impl Fn(&T, &T) -> bool,
+    ) -> Self {
+        let mut index = None;
+        let mut changed = Vec::new();
+        let mut shifted: Vec<(usize, usize, usize)> = Vec::new();
+        for (to, value) in new.iter().enumerate() {
+            let matches = |before: &T| before == value && same_wire(before, value);
+            if old.get(to).is_some_and(matches) {
+                continue;
+            }
+            // The key only locates a candidate. Even with collisions we never
+            // reuse a slot without comparing the entire value and its spelling.
+            if old.get(to).is_some_and(|before| key(before) == key(value)) {
+                changed.push(to);
+                continue;
+            }
+            let positions = index.get_or_insert_with(|| {
+                old.iter()
+                    .enumerate()
+                    .map(|(i, v)| (key(v), i))
+                    .collect::<HashMap<_, _>>()
+            });
+            let Some(&from) = positions.get(&key(value)).filter(|&&i| {
+                // Internal clip pool ordinals may move while the visible score
+                // track is identical. Audio is a separate column on the wire.
+                matches(&old[i])
+                    || old[i] != *value
+                        && matches!(
+                            (serde_json::to_value(&old[i]), serde_json::to_value(value)),
+                            (Ok(a), Ok(b)) if a == b
+                        )
+            }) else {
+                changed.push(to);
+                continue;
+            };
+            match shifted.last_mut() {
+                Some((src, dst, n)) if *src + *n == from && *dst + *n == to => *n += 1,
+                _ => shifted.push((from, to, 1)),
+            }
+        }
         Self {
             length: new.len(),
             changed,
+            shifted,
+            edits: Vec::new(),
         }
     }
 
@@ -61,105 +118,254 @@ impl Slots {
     }
 }
 
-fn common(a: &str, b: &str) -> usize {
-    let mut len = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
-    while !a.is_char_boundary(len) {
-        len -= 1;
-    }
-    len
+struct View<'a> {
+    authored: Option<&'a oc_dsl::authored::Project>,
+    score: &'a oc_dsl::ast::Project,
+    source: &'a str,
 }
 
-// Musical equivalence can hide a changed spelling or an anchored position
-// in a different meter. The editor must see the actual coordinates.
-fn same_position(a: &Position, b: &Position) -> bool {
-    a.bar == b.bar
-        && a.beat == b.beat
-        && a.subdivision == b.subdivision
-        && a.exact == b.exact
-        && a.authored == b.authored
+impl<'a> From<&'a ProjectSnapshot> for View<'a> {
+    fn from(snapshot: &'a ProjectSnapshot) -> Self {
+        Self {
+            authored: snapshot.authored.as_ref().map(|doc| &doc.project),
+            score: &snapshot.project,
+            source: &snapshot.dsl_source,
+        }
+    }
 }
 
 impl Patch {
+    pub(super) fn score(
+        base: DocumentBase,
+        old: &oc_dsl::ast::Project,
+        old_source: &str,
+        new: &oc_dsl::ast::Project,
+        new_source: &str,
+    ) -> Option<Box<Self>> {
+        Some(Self::diff(
+            base,
+            View {
+                authored: None,
+                score: old,
+                source: old_source,
+            },
+            View {
+                authored: None,
+                score: new,
+                source: new_source,
+            },
+        ))
+    }
+
+    pub(super) fn unchanged(inner: &AppStateInner) -> Box<Self> {
+        let view = || View {
+            authored: inner.authored.as_ref().map(|doc| &doc.project),
+            score: &inner.project,
+            source: &inner.dsl_source,
+        };
+        Self::diff(DocumentBase::capture(inner), view(), view())
+    }
+
     pub(super) fn capture(inner: &AppStateInner, next: &Candidate) -> Option<Box<Self>> {
-        let old = &inner.authored.as_ref()?.project;
-        if next.source == inner.dsl_source || inner.transaction.is_some() {
+        if inner.transaction.is_some() {
             return None;
         }
-        let new = &next.document.project;
-        let authored = Columns {
-            tracks: Slots::between(&old.tracks, &new.tracks, |a, b| {
-                a.placements.iter().zip(&b.placements).all(|(a, b)| {
-                    same_position(&a.pass.start, &b.pass.start)
-                        && same_position(&a.pass.end, &b.pass.end)
-                })
-            }),
-            presets: Slots::between(&old.presets, &new.presets, |_, _| true),
-            buses: Slots::between(&old.buses, &new.buses, |_, _| true),
-            definitions: Slots::between(&old.clips, &new.clips, |_, _| true),
+        let before = View {
+            authored: Some(&inner.authored.as_ref()?.project),
+            score: &inner.project,
+            source: &inner.dsl_source,
         };
-        let (a, b) = (&inner.project, &next.score);
+        let after = View {
+            authored: Some(&next.document.project),
+            score: &next.score,
+            source: &next.source,
+        };
+        Some(Self::diff(DocumentBase::capture(inner), before, after))
+    }
+
+    pub(super) fn between(
+        base: DocumentBase,
+        before: &ProjectSnapshot,
+        after: &ProjectSnapshot,
+    ) -> Option<Box<Self>> {
+        if base != DocumentBase::from_snapshot(before)
+            || before.document_start != after.document_start
+            || before.workspace_epoch != after.workspace_epoch
+            || before.authored.is_some() != after.authored.is_some()
+        {
+            return None;
+        }
+        Some(Self::diff(base, before.into(), after.into()))
+    }
+
+    fn diff(base: DocumentBase, before: View<'_>, after: View<'_>) -> Box<Self> {
+        let (authored, placements) = if let Some((old, new)) = before.authored.zip(after.authored) {
+            let authored = Columns {
+                headers: headers::Headers::authored(old, new),
+                tracks: Slots::between(
+                    &old.tracks,
+                    &new.tracks,
+                    |x| x.id,
+                    |a, b| {
+                        a.placements
+                            .iter()
+                            .zip(&b.placements)
+                            .all(|(a, b)| same_placement(a, b))
+                    },
+                ),
+                presets: Slots::nested(&old.presets, &new.presets, |x| x.id, |_, _| true),
+                buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
+                definitions: Slots::nested(&old.clips, &new.clips, |x| x.id, same_clip),
+            };
+            let placements = authored
+                .tracks
+                .changed
+                .iter()
+                .filter_map(|&i| {
+                    let before = old.tracks.get(i)?;
+                    let after = &new.tracks[i];
+                    if before.id != after.id || before.placements.is_empty() {
+                        return None;
+                    }
+                    let slots = Slots::nested(
+                        &before.placements,
+                        &after.placements,
+                        |p| p.id,
+                        same_placement,
+                    );
+                    (slots.changed.len() < slots.length).then_some((i, slots))
+                })
+                .collect();
+            (Some(authored), placements)
+        } else {
+            (None, Vec::new())
+        };
+        let (a, b) = (before.score, after.score);
         // ProjectWire collects audio globally, independently of track order.
         let audio_after = b.audio_clips();
-        let audio = Slots::between(&a.audio_clips(), &audio_after, |a, b| {
-            same_position(&a.time_range.start, &b.time_range.start)
-                && same_position(&a.time_range.end, &b.time_range.end)
-        });
+        let audio = Slots::nested(
+            &a.audio_clips(),
+            &audio_after,
+            |x| x.name.as_str(),
+            |a, b| coordinates::audio(a, b),
+        );
         let audio_clips = audio
             .changed
             .iter()
             .map(|&i| audio_after[i].clone())
             .collect();
         let score = Columns {
-            tracks: Slots::between(&a.tracks, &b.tracks, |_, _| true),
-            presets: Slots::between(&a.presets, &b.presets, |_, _| true),
-            buses: Slots::between(&a.buses, &b.buses, |a, b| {
-                a.routes_explicit == b.routes_explicit
-            }),
-            definitions: Slots::between(&a.patterns, &b.patterns, |_, _| true),
+            headers: headers::Headers::score(a, b),
+            tracks: Slots::nested(
+                &a.tracks,
+                &b.tracks,
+                |x| x.name.as_str(),
+                coordinates::track,
+            ),
+            presets: Slots::nested(&a.presets, &b.presets, |x| x.name.as_str(), |_, _| true),
+            buses: Slots::nested(&a.buses, &b.buses, |x| x.name.as_str(), coordinates::bus),
+            definitions: Slots::nested(
+                &a.patterns,
+                &b.patterns,
+                |x| x.name.as_str(),
+                coordinates::pattern,
+            ),
         };
-        let (a, b) = (inner.dsl_source.as_str(), next.source.as_str());
-        let start = common(a, b);
-        let mut tail = a[start..]
-            .bytes()
-            .rev()
-            .zip(b[start..].bytes().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
-        while !b.is_char_boundary(b.len() - tail) || !a.is_char_boundary(a.len() - tail) {
-            tail -= 1;
-        }
-        let end = b.len() - tail;
-        Some(Box::new(Self {
-            base: DocumentBase::capture(inner),
+        let (a, b) = (before.source, after.source);
+        let edits = source_edits(a, b);
+        let mut text_edits = Vec::new();
+        let source = match edits.as_slice() {
+            [] => b.len()..b.len(),
+            [(_, added)] => added.clone(),
+            _ => {
+                let mut prev = 0;
+                for (old, new) in edits {
+                    text_edits.push((
+                        a[prev..old.start].encode_utf16().count(),
+                        a[old.clone()].encode_utf16().count(),
+                        b[new].to_owned(),
+                    ));
+                    prev = old.end;
+                }
+                0..0
+            }
+        };
+        Box::new(Self {
+            base,
             authored,
+            placements,
             score,
             audio,
             audio_clips,
-            prefix: b[..start].encode_utf16().count(),
-            suffix: b[end..].encode_utf16().count(),
-            source: start..end,
-        }))
+            prefix: b[..source.start].encode_utf16().count(),
+            suffix: if text_edits.is_empty() {
+                b[source.end..].encode_utf16().count()
+            } else {
+                0
+            },
+            source,
+            text_edits,
+        })
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone)]
 pub struct EditReply {
-    #[serde(flatten)]
     snapshot: ProjectSnapshot,
-    #[serde(skip_serializing_if = "Option::is_none")]
     edit_patch: Option<Box<Patch>>,
+}
+
+#[derive(Serialize)]
+struct PlainEditReply<'a> {
+    #[serde(flatten)]
+    snapshot: &'a ProjectSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edit_patch: Option<&'a Patch>,
+}
+
+impl Serialize for EditReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(patch) = self.edit_patch.as_deref()
+            && let Some(packed) = transport::pack(&self.snapshot, patch)
+        {
+            return packed.serialize(serializer);
+        }
+        PlainEditReply {
+            snapshot: &self.snapshot,
+            edit_patch: self.edit_patch.as_deref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl EditReply {
+    pub(crate) fn between(
+        base: DocumentBase,
+        before: &ProjectSnapshot,
+        mut after: ProjectSnapshot,
+    ) -> Self {
+        after.edit_patch = Patch::between(base, before, &after);
+        after.into()
+    }
 }
 
 impl From<ProjectSnapshot> for EditReply {
     fn from(mut snapshot: ProjectSnapshot) -> Self {
         let patch = snapshot.edit_patch.take();
-        if let (Some(p), Some(document)) = (&patch, &mut snapshot.authored) {
-            let authored = &mut document.project;
-            p.authored.tracks.take(&mut authored.tracks);
-            p.authored.presets.take(&mut authored.presets);
-            p.authored.buses.take(&mut authored.buses);
-            p.authored.definitions.take(&mut authored.clips);
+        if let Some(p) = &patch {
+            if let (Some(columns), Some(document)) = (&p.authored, &mut snapshot.authored) {
+                let authored = &mut document.project;
+                for (row, slots) in &p.placements {
+                    slots.take(&mut authored.tracks[*row].placements);
+                }
+                columns.headers.omit_authored(authored);
+                columns.tracks.take(&mut authored.tracks);
+                columns.presets.take(&mut authored.presets);
+                columns.buses.take(&mut authored.buses);
+                columns.definitions.take(&mut authored.clips);
+            }
             let score = &mut snapshot.project;
+            p.score.headers.omit_score(score);
             p.score.tracks.take(&mut score.tracks);
             score.clear_audio_clips();
             p.score.presets.take(&mut score.presets);
@@ -171,5 +377,30 @@ impl From<ProjectSnapshot> for EditReply {
             snapshot,
             edit_patch: patch,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_runs_move_without_resending_payloads() {
+        let old = [(1, 7), (2, 8), (3, 9), (4, 10), (5, 11)];
+        let new = [(2, 8), (3, 9), (4, 12), (5, 11), (1, 7)];
+        let slots = Slots::between(&old, &new, |x| x.0, |_, _| true);
+        assert_eq!(slots.shifted, [(1, 0, 2), (4, 3, 1), (0, 4, 1)]);
+        let mut payloads = new.to_vec();
+        slots.take(&mut payloads);
+        assert_eq!(payloads, [(4, 12)]);
+    }
+
+    #[test]
+    fn a_key_match_alone_never_substitutes_for_a_wire_comparison() {
+        let old = [(0, 0), (1, 2), (1, 3), (3, 3)];
+        let new = [(1, 2), (3, 3)];
+        let slots = Slots::between(&old, &new, |x| x.0, |_, b| b.0 != 3);
+        assert_eq!(slots.changed, [0, 1]);
+        assert!(slots.shifted.is_empty());
     }
 }

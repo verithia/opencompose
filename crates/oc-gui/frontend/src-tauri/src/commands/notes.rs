@@ -97,7 +97,7 @@ pub(crate) fn placed_note(
     }
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Insert one note into a track phrase.
@@ -203,9 +203,10 @@ pub fn add_note(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Extend a phrase range to cover its content.
-#[tauri::command]
 pub fn extend_phrase_range(
     track_index: usize,
     phrase_index: usize,
@@ -241,9 +242,10 @@ pub fn extend_phrase_range(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Add an empty phrase to a track.
-#[tauri::command]
 pub fn add_phrase(
     track_index: usize,
     start_bar: u32,
@@ -292,17 +294,19 @@ pub fn add_phrase(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Paste a copied phrase at a new start, keeping its notes intact. One undo step.
-#[tauri::command]
 pub fn insert_phrase(
     track_index: usize,
-    mut phrase: ast::Phrase,
+    phrase: ast::Phrase,
     start_bar: u32,
     start_beat: u32,
     start_sub: u32,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
+    let mut phrase = phrase;
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
     let clock = ProjectClock::new(&inner.project.properties)?;
@@ -334,17 +338,19 @@ pub fn insert_phrase(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Paste a copied inline drum pattern at a new start. One undo step.
-#[tauri::command]
 pub fn insert_inline_pattern(
     track_index: usize,
-    mut pattern: ast::Pattern,
+    pattern: ast::Pattern,
     start_bar: u32,
     start_beat: u32,
     start_sub: u32,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
+    let mut pattern = pattern;
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
     let clock = ProjectClock::new(&inner.project.properties)?;
@@ -379,9 +385,10 @@ pub fn insert_inline_pattern(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove one note from a track phrase.
-#[tauri::command]
 pub fn remove_note(
     track_index: usize,
     phrase_index: usize,
@@ -409,6 +416,7 @@ pub fn remove_note(
         UndoEdit::new("note remove", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 // ============================================================================
@@ -466,14 +474,15 @@ fn apply_velocity(note: &mut NoteEvent, target: &NoteVelocity) -> bool {
     true
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move every selected note by its own target; one undo entry per gesture.
-#[tauri::command]
 pub fn move_notes(
     scope: NoteScope,
     moves: Vec<NoteMove>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     move_notes_at(&state, scope, &moves)
+}
 }
 
 pub(crate) fn move_notes_at(
@@ -549,14 +558,15 @@ pub(crate) fn move_notes_labelled_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove every selected note; one undo entry restores all of them.
-#[tauri::command]
 pub fn remove_notes(
     scope: NoteScope,
     notes: Vec<NoteRef>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     remove_notes_at(&state, scope, &notes)
+}
 }
 
 pub(crate) fn remove_notes_at(
@@ -652,14 +662,15 @@ fn inserted_note(insert: &NoteInsert) -> NoteEvent {
     event
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Paste every copied note into one container; one undo entry per paste.
-#[tauri::command]
 pub fn add_notes(
     scope: NoteScope,
     notes: Vec<NoteInsert>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     add_notes_at(&state, scope, &notes)
+}
 }
 
 pub(crate) fn add_notes_at(
@@ -733,8 +744,8 @@ pub(crate) fn add_notes_labelled_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Duplicate every selected note by the same offset; one undo entry.
-#[tauri::command]
 pub fn duplicate_notes(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -742,6 +753,7 @@ pub fn duplicate_notes(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     duplicate_notes_at(&state, scope, &notes, offset_beats)
+}
 }
 
 pub(crate) fn duplicate_notes_at(
@@ -818,14 +830,15 @@ pub(crate) fn duplicate_notes_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Write an exact velocity on every selected note; one undo entry per gesture.
-#[tauri::command]
 pub fn set_note_velocities(
     scope: NoteScope,
     values: Vec<NoteVelocity>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_note_velocities_at(&state, scope, &values)
+}
 }
 
 pub(crate) fn set_note_velocities_at(
@@ -890,8 +903,8 @@ pub(crate) fn set_note_velocities_at(
 // Note editing (move, resize, properties)
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 /// Move or resize one note in a track phrase.
-#[tauri::command]
 pub fn move_note(
     track_index: usize,
     phrase_index: usize,
@@ -936,8 +949,9 @@ pub fn move_note(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Set one note duration from a base value or explicit beats.
@@ -974,9 +988,10 @@ pub fn set_note_duration(
         |note| note.duration = duration,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one note exact velocity.
-#[tauri::command]
 pub fn set_note_velocity(
     track_index: usize,
     phrase_index: usize,
@@ -995,12 +1010,13 @@ pub fn set_note_velocity(
         |note| note.velocity = Some(velocity),
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Drop a note's exact velocity so its written dynamic is what plays again.
 ///
 /// A note that already follows its dynamic is left alone and records no undo
 /// entry; the caller disables the control in that case.
-#[tauri::command]
 pub fn clear_note_velocity(
     track_index: usize,
     phrase_index: usize,
@@ -1008,6 +1024,7 @@ pub fn clear_note_velocity(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     clear_note_velocity_at(&state, track_index, phrase_index, note_index)
+}
 }
 
 pub(crate) fn clear_note_velocity_at(
@@ -1034,9 +1051,9 @@ pub(crate) fn clear_note_velocity_at(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set or clear a note's dynamics token. Clearing an exact velocity in the same
 /// edit keeps the token audible: `velocity` overrides `dynamics` everywhere.
-#[tauri::command]
 pub fn set_note_dynamics(
     track_index: usize,
     phrase_index: usize,
@@ -1061,9 +1078,10 @@ pub fn set_note_dynamics(
         },
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set or clear a note's articulation, named by its DSL token.
-#[tauri::command]
 pub fn set_note_articulation(
     track_index: usize,
     phrase_index: usize,
@@ -1089,9 +1107,10 @@ pub fn set_note_articulation(
         |note| note.articulation = parsed,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute one note.
-#[tauri::command]
 pub fn set_note_muted(
     track_index: usize,
     phrase_index: usize,
@@ -1110,9 +1129,10 @@ pub fn set_note_muted(
         |note| note.muted = muted,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mark one note as a grace note.
-#[tauri::command]
 pub fn set_note_grace(
     track_index: usize,
     phrase_index: usize,
@@ -1130,6 +1150,7 @@ pub fn set_note_grace(
         "note grace",
         |note| note.grace = grace,
     )
+}
 }
 
 /// Edit one note addressed by scope, recording undo only when `edit` reports a
@@ -1190,7 +1211,7 @@ fn edit_note_at(
 }
 
 // Pattern note editing
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Insert one note into a named pattern.
@@ -1218,6 +1239,7 @@ pub fn add_pattern_note(
     )?;
     let inner = state.lock_inner();
     Ok(snapshot(&inner))
+}
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1285,8 +1307,8 @@ pub(crate) fn add_pattern_note_at(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove one note from a named pattern.
-#[tauri::command]
 pub fn remove_pattern_note(
     pattern_name: String,
     note_index: usize,
@@ -1302,9 +1324,10 @@ pub fn remove_pattern_note(
         "pattern note remove",
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move or resize one note in a named pattern.
-#[tauri::command]
 pub fn move_pattern_note(
     pattern_name: String,
     note_index: usize,
@@ -1324,9 +1347,10 @@ pub fn move_pattern_note(
         "pattern note move",
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one pattern note exact velocity.
-#[tauri::command]
 pub fn set_pattern_note_velocity(
     pattern_name: String,
     note_index: usize,
@@ -1344,15 +1368,17 @@ pub fn set_pattern_note_velocity(
         |note| note.velocity = Some(velocity),
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Drop a pattern note's exact velocity so its written dynamic applies again.
-#[tauri::command]
 pub fn clear_pattern_note_velocity(
     pattern_name: String,
     note_index: usize,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     clear_pattern_note_velocity_at(&state, &pattern_name, note_index)
+}
 }
 
 pub(crate) fn clear_pattern_note_velocity_at(
@@ -1380,9 +1406,9 @@ pub(crate) fn clear_pattern_note_velocity_at(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern hit's exact velocity: the drum lane's counterpart of the note
 /// command.
-#[tauri::command]
 pub fn set_pattern_hit_velocity(
     pattern_name: String,
     hit_index: usize,
@@ -1390,6 +1416,7 @@ pub fn set_pattern_hit_velocity(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_pattern_hit_velocity_at(&state, &pattern_name, hit_index, velocity)
+}
 }
 
 pub(crate) fn set_pattern_hit_velocity_at(
@@ -1425,14 +1452,15 @@ pub(crate) fn set_pattern_hit_velocity_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Drop a pattern hit's exact velocity so its written dynamic applies again.
-#[tauri::command]
 pub fn clear_pattern_hit_velocity(
     pattern_name: String,
     hit_index: usize,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     clear_pattern_hit_velocity_at(&state, &pattern_name, hit_index)
+}
 }
 
 pub(crate) fn clear_pattern_hit_velocity_at(
@@ -1464,8 +1492,8 @@ pub(crate) fn clear_pattern_hit_velocity_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one pattern note dynamics token.
-#[tauri::command]
 pub fn set_pattern_note_dynamics(
     pattern_name: String,
     note_index: usize,
@@ -1489,9 +1517,10 @@ pub fn set_pattern_note_dynamics(
         },
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one pattern note articulation.
-#[tauri::command]
 pub fn set_pattern_note_articulation(
     pattern_name: String,
     note_index: usize,
@@ -1516,9 +1545,10 @@ pub fn set_pattern_note_articulation(
         |note| note.articulation = parsed,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute one pattern note.
-#[tauri::command]
 pub fn set_pattern_note_muted(
     pattern_name: String,
     note_index: usize,
@@ -1536,9 +1566,10 @@ pub fn set_pattern_note_muted(
         |note| note.muted = muted,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mark one pattern note as a grace note.
-#[tauri::command]
 pub fn set_pattern_note_grace(
     pattern_name: String,
     note_index: usize,
@@ -1556,9 +1587,10 @@ pub fn set_pattern_note_grace(
         |note| note.grace = grace,
     )
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set one pattern note duration.
-#[tauri::command]
 pub fn set_pattern_note_duration(
     pattern_name: String,
     note_index: usize,
@@ -1590,6 +1622,7 @@ pub fn set_pattern_note_duration(
         "pattern note duration",
         |note| note.duration = duration,
     )
+}
 }
 
 // ============================================================================
@@ -1915,8 +1948,8 @@ fn legato_list(
     changed
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Snap starts toward the grid by `strength_percent`; one undo entry per call.
-#[tauri::command]
 pub fn quantise_notes(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -1925,6 +1958,7 @@ pub fn quantise_notes(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     quantise_notes_at(&state, scope, &notes, grid_quarters, strength_percent)
+}
 }
 
 pub(crate) fn quantise_notes_at(
@@ -1998,8 +2032,8 @@ pub(crate) fn quantise_notes_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Nudge starts and velocities by a seeded per-note amount; one undo entry.
-#[tauri::command]
 pub fn humanise_notes(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -2009,6 +2043,7 @@ pub fn humanise_notes(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     humanise_notes_at(&state, scope, &notes, timing_ticks, velocity_spread, seed)
+}
 }
 
 pub(crate) fn humanise_notes_at(
@@ -2079,8 +2114,8 @@ pub(crate) fn humanise_notes_at(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Extend selected notes to their next start, or by `amount_beats`; one undo entry.
-#[tauri::command]
 pub fn legato_notes(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -2088,6 +2123,7 @@ pub fn legato_notes(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     legato_notes_at(&state, scope, &notes, amount_beats)
+}
 }
 
 pub(crate) fn legato_notes_at(
@@ -2363,14 +2399,15 @@ fn write_velocity_gesture(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Ramp the selection from its first velocity to its last, in time order.
-#[tauri::command]
 pub fn ramp_note_velocity(
     scope: NoteScope,
     notes: Vec<NoteRef>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     ramp_note_velocity_at(&state, scope, &notes)
+}
 }
 
 pub(crate) fn ramp_note_velocity_at(
@@ -2381,8 +2418,8 @@ pub(crate) fn ramp_note_velocity_at(
     write_velocity_gesture(state, scope, notes, ramp_targets, "ramp note velocity")
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Scale every selected velocity by a percentage.
-#[tauri::command]
 pub fn scale_note_velocity(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -2390,6 +2427,7 @@ pub fn scale_note_velocity(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     scale_note_velocity_at(&state, scope, &notes, percent)
+}
 }
 
 pub(crate) fn scale_note_velocity_at(
@@ -2407,8 +2445,8 @@ pub(crate) fn scale_note_velocity_at(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move every selected velocity halfway toward `target`.
-#[tauri::command]
 pub fn compress_note_velocity(
     scope: NoteScope,
     notes: Vec<NoteRef>,
@@ -2416,6 +2454,7 @@ pub fn compress_note_velocity(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     compress_note_velocity_at(&state, scope, &notes, target)
+}
 }
 
 pub(crate) fn compress_note_velocity_at(
@@ -2437,8 +2476,8 @@ pub(crate) fn compress_note_velocity_at(
 // Pattern management
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a named pattern.
-#[tauri::command]
 pub fn add_pattern(
     name: String,
     instrument_category: String,
@@ -2485,9 +2524,10 @@ pub fn add_pattern(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a named pattern.
-#[tauri::command]
 pub fn remove_pattern(
     pattern_name: String,
     state: State<AppState>,
@@ -2511,15 +2551,17 @@ pub fn remove_pattern(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Rename a top-level pattern and every clip that references it, in one edit.
-#[tauri::command]
 pub fn rename_pattern(
     pattern_name: String,
     new_name: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     rename_pattern_blocking(&state, &pattern_name, &new_name)
+}
 }
 
 pub(crate) fn rename_pattern_blocking(
@@ -2571,8 +2613,8 @@ pub(crate) fn rename_pattern_in(
 // Pattern property editing
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern transpose.
-#[tauri::command]
 pub fn set_pattern_transpose(
     pattern_name: String,
     transpose: i8,
@@ -2594,9 +2636,10 @@ pub fn set_pattern_transpose(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern swing amount.
-#[tauri::command]
 pub fn set_pattern_swing(
     pattern_name: String,
     swing: Option<f64>,
@@ -2605,6 +2648,7 @@ pub fn set_pattern_swing(
     let mut inner = state.lock_inner();
     set_pattern_swing_inner(&mut inner, &pattern_name, swing)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_pattern_swing_inner(
@@ -2631,8 +2675,8 @@ pub(crate) fn set_pattern_swing_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set the grid the project swing percentage moves.
-#[tauri::command]
 pub fn set_project_swing_subdivision(
     subdivision: String,
     state: State<AppState>,
@@ -2640,6 +2684,7 @@ pub fn set_project_swing_subdivision(
     let mut inner = state.lock_inner();
     set_project_swing_subdivision_inner(&mut inner, &subdivision)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_project_swing_subdivision_inner(
@@ -2664,8 +2709,8 @@ pub(crate) fn set_project_swing_subdivision_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern display color.
-#[tauri::command]
 pub fn set_pattern_color(
     pattern_name: String,
     color: String,
@@ -2687,13 +2732,14 @@ pub fn set_pattern_color(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
 // ============================================================================
 // Pattern length
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern length in bars.
-#[tauri::command]
 pub fn set_pattern_bars(
     pattern_name: String,
     bars: Option<f64>,
@@ -2702,6 +2748,7 @@ pub fn set_pattern_bars(
     set_pattern_bars_at(&state, &pattern_name, bars)?;
     let inner = state.lock_inner();
     Ok(snapshot(&inner))
+}
 }
 
 /// Declare a pattern's length without touching its written content. Notes past
@@ -2732,8 +2779,8 @@ pub(crate) fn set_pattern_bars_at(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Trim pattern content to its bar length.
-#[tauri::command]
 pub fn trim_pattern_to_bars(
     pattern_name: String,
     bars: f64,
@@ -2742,6 +2789,7 @@ pub fn trim_pattern_to_bars(
     trim_pattern_to_bars_at(&state, &pattern_name, bars)?;
     let inner = state.lock_inner();
     Ok(snapshot(&inner))
+}
 }
 
 /// Declare a shorter length and cut what it no longer covers, in one undo entry.
@@ -2798,12 +2846,12 @@ pub(crate) fn trim_pattern_to_bars_at(
 // Pattern hit editing
 // ============================================================================
 
+crate::commands::score_ipc::score_command! {[]
 #[expect(
     clippy::too_many_arguments,
     reason = "Tauri preserves the flat IPC argument keys consumed by existing clients"
 )]
 /// Add one hit to a pattern drum lane.
-#[tauri::command]
 pub fn add_pattern_hit(
     pattern_name: String,
     drum: String,
@@ -2830,6 +2878,7 @@ pub fn add_pattern_hit(
     )?;
     let inner = state.lock_inner();
     Ok(snapshot(&inner))
+}
 }
 
 /// The values a new hit writes beside its `beat:subdivision` position.
@@ -2931,8 +2980,8 @@ fn is_drum_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove one hit from a pattern drum lane.
-#[tauri::command]
 pub fn remove_pattern_hit(
     pattern_name: String,
     hit_index: usize,
@@ -2941,6 +2990,7 @@ pub fn remove_pattern_hit(
     remove_pattern_hit_at(&state, &pattern_name, hit_index)?;
     let inner = state.lock_inner();
     Ok(snapshot(&inner))
+}
 }
 
 /// Remove the hit at `hit_index` — the index the pattern holds, not the index
@@ -2970,8 +3020,8 @@ pub(crate) fn remove_pattern_hit_at(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move one hit in a pattern drum lane.
-#[tauri::command]
 pub fn move_pattern_hit(
     pattern_name: String,
     hit_index: usize,
@@ -2998,4 +3048,5 @@ pub fn move_pattern_hit(
         UndoEdit::new("drum hit move", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }

@@ -2,7 +2,7 @@
  * The record store: arming, the take, refusals and the recording clock.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
+import { invokeMock, makeSnapshot, makeTrack, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { recordStore, type RecordState } from "../../stores/record";
 
@@ -90,6 +90,59 @@ describe("recordStore", () => {
     expect(recordStore.report()).toBe("Recorded vox take 1");
     expect(recordStore.recording()).toBe(false);
     expect(store.transport().record?.recording).toBe(false);
+  });
+
+  it("expands a take receipt on the exact loaded score without a project read", async () => {
+    const before = {
+      ...makeSnapshot({ tracks: [makeTrack("vox", 0), makeTrack("Keys", 1)] }),
+      document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0,
+    };
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    invokeMock.mockClear();
+    const keys = store.project.tracks[1];
+    const empty = { length: 0, changed: [] };
+    const project = {
+      ...before, revision: 2, content_epoch: 2, dsl_source: "recorded notes",
+      project: { ...before.project, tracks: [makeTrack("Recorded vox", 0)], presets: [] },
+      edit_patch: {
+        base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0 },
+        prefix: 0, suffix: 0, audio: empty, audio_clips: [],
+        score: { tracks: { length: 2, changed: [0] }, definitions: empty,
+          presets: { length: 1, changed: [] }, buses: empty },
+      },
+    };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "stop_recording") return { ...TRANSPORT_STOPPED(), project };
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await recordStore.stop();
+    expect(store.documentRevision()).toBe(2);
+    expect(store.project.tracks[0].name).toBe("Recorded vox");
+    expect(store.project.tracks[1]).toBe(keys);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+  });
+
+  it("reports a stopped take when its project reply has already been superseded", async () => {
+    const current = {
+      ...makeSnapshot({ name: "Current" }), document_start: 1, revision: 3, content_epoch: 3, save_epoch: 0,
+    };
+    invokeMock.mockResolvedValueOnce(current);
+    await store.initProject();
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "stop_recording") return {
+        ...TRANSPORT_STOPPED(), record: state({ report: "Recorded vox take 1" }),
+        project: { ...current, project: makeSnapshot({ name: "Stale" }).project, revision: 2, content_epoch: 2 },
+      };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await recordStore.stop();
+    expect(store.documentRevision()).toBe(3);
+    expect(store.project.name).toBe("Current");
+    expect(recordStore.report()).toBe("Recorded vox take 1");
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
   });
 
   it("formats the recording clock past a minute", () => {

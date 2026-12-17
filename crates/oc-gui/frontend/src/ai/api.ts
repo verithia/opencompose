@@ -1,3 +1,4 @@
+import type { EditReply } from "../stores/clipReply";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
@@ -141,8 +142,8 @@ export function listenTurn(handler: (event: TurnEnvelope) => void) {
 }
 
 /** The document a turn this panel runs just changed. */
-export function listenTurnProject(handler: (snapshot: ProjectSnapshot) => void) {
-  return listen<ProjectSnapshot>("ai_turn_project", (event) => handler(event.payload));
+export function listenTurnProject(handler: (snapshot: EditReply) => void) {
+  return listen<EditReply>("ai_turn_project", (event) => handler(event.payload));
 }
 
 /** Why a recall did not run; the panel localizes each reason. */

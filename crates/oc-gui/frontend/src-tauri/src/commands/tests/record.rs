@@ -137,10 +137,13 @@ fn device_changes_cannot_replace_a_take_but_monitor_controls_still_work() {
 
 #[test]
 fn an_unexpected_capture_layout_preserves_only_valid_frames_and_reopens() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+
     let dir = TempDir::new("record-layout-change");
     let (state, backend) = state(&dir);
     let mut inner = state.lock_inner();
     inner.audio.recorder.armed = Some("vox".into());
+    let revision = inner.revision;
     record::start_inner(&mut inner, RATE).unwrap();
     backend.push_input(&[0.25; 512], 1);
     backend.push_input(&[0.75; 512], 2);
@@ -151,6 +154,21 @@ fn an_unexpected_capture_layout_preserves_only_valid_frames_and_reopens() {
         snapshot.project.is_some(),
         "the timeline receives the recovered take"
     );
+    let desktop = serde_json::to_value(snapshot.desktop_reply()).unwrap();
+    assert_eq!(
+        desktop["project"]["edit_patch"]["base"]["revision"],
+        revision
+    );
+    assert_eq!(
+        desktop["project"]["edit_patch"]["audio_clips"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let next = crate::commands::transport::transport_state_inner(&state).unwrap();
+    let desktop = serde_json::to_value(next.desktop_reply()).unwrap();
+    assert!(desktop.get("project").is_none());
 
     let mut inner = state.lock_inner();
     assert!(!inner.audio.recorder.recording());
@@ -176,6 +194,35 @@ fn an_unexpected_capture_layout_preserves_only_valid_frames_and_reopens() {
     record::start_inner(&mut inner, RATE).unwrap();
     assert!(inner.audio.input_view().open);
     record::stop_inner(&mut inner).unwrap();
+}
+
+#[test]
+fn recording_poll_captures_the_publication_base_only_before_finalizing() {
+    let dir = TempDir::new("record-lazy-publication");
+    let (state, backend) = state(&dir);
+    let mut inner = state.lock_inner();
+    inner.audio.recorder.armed = Some("vox".into());
+    let revision = inner.revision;
+    record::start_inner(&mut inner, RATE).unwrap();
+
+    backend.push_input(&[0.25; 512], 1);
+    record::poll_before_failure(&mut inner, |_| {
+        panic!("normal polling should not capture the project")
+    })
+    .unwrap();
+    assert!(inner.audio.recorder.recording());
+    assert_eq!(inner.revision, revision);
+
+    backend.push_input(&[0.75; 512], 2);
+    backend.push_input(&[0.75; 512], 1);
+    let mut captured = None;
+    record::poll_before_failure(&mut inner, |current| {
+        captured = Some((current.revision, current.project.audio_clip_count()));
+    })
+    .unwrap();
+    assert_eq!(captured, Some((revision, 0)));
+    assert_eq!(inner.revision, revision + 1);
+    assert_eq!(inner.project.audio_clip_count(), 1);
 }
 
 #[test]

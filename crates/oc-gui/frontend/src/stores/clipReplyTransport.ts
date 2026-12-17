@@ -1,0 +1,73 @@
+import { gunzipSync } from "fflate";
+import type { ProjectSnapshot } from "../types/project";
+import type { EditReply, PlainEditReply } from "./clipReply";
+
+const THRESHOLD = 32 * 1024;
+const MAX_RAW_BYTES = 32 * 1024 * 1024;
+const MAX_PACKED_BYTES = 8 * 1024 * 1024;
+const MAX_BASE64_BYTES = Math.ceil(MAX_PACKED_BYTES / 3) * 4;
+
+export type PackedEditReply = Omit<ProjectSnapshot, "project" | "authored" | "dsl_source"> & {
+  packed_edit: { codec: "gzip"; raw_bytes: number; data: string };
+  project?: never;
+  authored?: never;
+  dsl_source?: never;
+  edit_patch?: never;
+};
+
+export function isPackedEditReply(reply: EditReply): reply is PackedEditReply {
+  return "packed_edit" in reply;
+}
+
+let crcTable: Uint32Array | undefined;
+
+function crc32(bytes: Uint8Array) {
+  const table = crcTable ??= Uint32Array.from({ length: 256 }, (_, byte) => {
+    let entry = byte;
+    for (let bit = 0; bit < 8; bit++) entry = (entry >>> 1) ^ (entry & 1 ? 0xedb88320 : 0);
+    return entry;
+  });
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = (crc >>> 8) ^ table[(crc ^ bytes[i]) & 0xff];
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validPayload(value: unknown): value is Pick<PlainEditReply, "project" | "authored" | "dsl_source" | "edit_patch"> {
+  if (!object(value) || typeof value.dsl_source !== "string" || !object(value.project) ||
+      !object(value.project.properties) || !object(value.edit_patch) ||
+      !object(value.edit_patch.base) || !object(value.edit_patch.score)) return false;
+  return value.authored === undefined || object(value.authored) && object(value.authored.project);
+}
+
+/** Decode only the body. Admission stamps stay outside the compressed payload. */
+export function unpackEditReply(reply: EditReply): PlainEditReply | undefined {
+  if (!isPackedEditReply(reply)) return reply;
+  const { packed_edit: packed, ...header } = reply;
+  if (!object(packed) || packed.codec !== "gzip" || typeof packed.data !== "string" ||
+      !Number.isSafeInteger(packed.raw_bytes) || packed.raw_bytes < THRESHOLD || packed.raw_bytes > MAX_RAW_BYTES ||
+      packed.data.length > MAX_BASE64_BYTES || packed.data.length % 4 !== 0 ||
+      /[^A-Za-z0-9+/=]/.test(packed.data) || typeof atob !== "function") return;
+  try {
+    const decoded = atob(packed.data);
+    if (decoded.length < 18 || decoded.length > MAX_PACKED_BYTES) return;
+    const bytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
+    // The desktop encoder emits a single member with no optional gzip headers.
+    if (bytes[0] !== 31 || bytes[1] !== 139 || bytes[2] !== 8 || bytes[3] !== 0) return;
+    const trailer = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 8, 8);
+    if (trailer.getUint32(4, true) !== packed.raw_bytes) return;
+    // One extra byte distinguishes an exact result from an overflowing fixed buffer.
+    const raw = gunzipSync(bytes, { out: new Uint8Array(packed.raw_bytes + 1) });
+    if (raw.length !== packed.raw_bytes || crc32(raw) !== trailer.getUint32(0, true)) return;
+    const payload: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+    if (!validPayload(payload)) return;
+    const { project, authored, dsl_source, edit_patch } = payload;
+    return { ...header, project, authored, dsl_source, edit_patch };
+  } catch {
+    return undefined;
+  }
+}

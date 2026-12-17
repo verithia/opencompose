@@ -1155,7 +1155,7 @@ pub async fn restore_recovery(
             inner
                 .authored
                 .as_ref()
-                .map(|_| inner.undo.clip_predecessor()),
+                .map(|document| inner.undo.clip_predecessor(document, &inner.dsl_source)),
         )
     };
     if let Some(predecessor) = clips {

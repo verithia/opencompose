@@ -27,7 +27,7 @@ mod detector;
 pub(crate) struct OutputEdit {
     base: Base,
     scope: Scope,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     instrument_id: InstrumentId,
     output_id: Option<OutputConfigurationId>,
@@ -333,7 +333,7 @@ fn detector_target(action: &Action) -> Option<(detector::Receiver, u32)> {
 pub(crate) struct OptionsRequest {
     base: Base,
     scope: Scope,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     instrument_id: InstrumentId,
     output_id: Option<OutputConfigurationId>,
@@ -394,10 +394,10 @@ fn inspect(
 ) -> Result<OutputRouteOptions, Issue> {
     let source = body(&mut project, request.clip_id)?;
     let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
-    let prepared = clip_scoped::prepare(project, request.placement_id, request.scope)?;
-    if prepared.ids.original != request.clip_id {
-        return Err(target());
-    }
+    let prepared = clip_scoped::prepare(
+        project,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
+    )?;
     let project = prepared.project;
     let clip = project
         .definitions()
@@ -497,13 +497,9 @@ async fn apply_with_ports(
     clip_scoped::edit_if(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         label,
         move |project, clip, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(target());
-            }
             if let Some((DetectorRouteReceiver::Clip { clip_id, .. }, _)) = selected
                 && clip_id == ids.original
                 && ids.original != clip

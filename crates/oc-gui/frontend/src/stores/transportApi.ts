@@ -1,3 +1,4 @@
+import { scoreEdit, scoreEditTransport } from "./scoreEditApi";
 /**
  * Transport, audition, export and picture-clock commands.
  *
@@ -14,7 +15,6 @@ import type {
   ExportSettings,
   PictureClock,
   PictureRate,
-  ProjectSnapshot,
 } from "../types/project";
 import type {
   ExportCapabilities,
@@ -60,8 +60,8 @@ export const projectBuildProgress = () =>
   invoke<BuildSnapshot | null>("project_build_progress");
 export const previewPattern = (patternName: string, startPaused?: boolean) => startNativeAudio(() => invoke<void>("preview_pattern", { patternName, startPaused }));
 export const stopAudition = () => invoke<void>("stop_audition");
-export const pauseAudition = () => invoke<TransportSnapshot>("pause_audition");
-export const resumeAudition = () => startNativeAudio(() => invoke<TransportSnapshot>("resume_audition"));
+export const pauseAudition = () => scoreEditTransport("pause_audition");
+export const resumeAudition = () => startNativeAudio(() => scoreEditTransport("resume_audition"));
 // The first press can open a native device. Keep its release and any retrigger
 // behind it while allowing other notes in a chord to start independently.
 const pendingSynthKeys = new Map<string, Promise<unknown>>();
@@ -131,17 +131,17 @@ export const exportTargetExists = (path: string) =>
 export const exportCapabilities = () => invoke<ExportCapabilities>("export_capabilities");
 export const revealExport = (path: string) => invoke<void>("reveal_export", { path });
 export const setExportSettings = (settings: ExportSettings) =>
-  invoke<ProjectSnapshot>("set_export_settings", { settings });
+  scoreEdit("set_export_settings", { settings });
 export const transportPlay = () => startNativeAudio(() => invoke<TransportSnapshot>("transport_play"));
 export const transportPause = () => invoke<TransportSnapshot>("transport_pause");
 export const transportStop = () => {
   pauseWebAudio();
-  return invoke<TransportSnapshot>("transport_stop");
+  return scoreEditTransport("transport_stop");
 };
 export type { PictureRate } from "../types/project";
 
 export const setPictureClock = (clock: PictureClock | null, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("set_picture_clock", { clock, expectedRevision });
+  scoreEdit("set_picture_clock", { clock, expectedRevision });
 
 export interface PicturePoint {
   timecode: string;
@@ -175,7 +175,7 @@ export async function nativePlaybackBlocker(): Promise<NativeAudioBlocker | null
   return state.live_synth_sounding ? "synth" : null;
 }
 
-export const getTransportState = () => invoke<TransportSnapshot>("get_transport_state");
+export const getTransportState = () => scoreEditTransport("get_transport_state");
 export const setLoopRegion = (startBeats: number | null, endBeats: number | null, enabled: boolean) =>
   invoke<LoopState>("set_loop_region", { startBeats, endBeats, enabled });
 export const setPunchRegion = (
@@ -189,10 +189,10 @@ export const setMidiRecordSettings = (quantise: Quantise | null, overdub: boolea
     { quantise, overdub },
   );
 export const addMarker = (name: string, position: BarBeat) =>
-  invoke<ProjectSnapshot>("add_marker", { name, position });
+  scoreEdit("add_marker", { name, position });
 export const moveMarker = (name: string, position: BarBeat) =>
-  invoke<ProjectSnapshot>("move_marker", { name, position });
+  scoreEdit("move_marker", { name, position });
 export const renameMarker = (name: string, newName: string) =>
-  invoke<ProjectSnapshot>("rename_marker", { name, newName });
+  scoreEdit("rename_marker", { name, newName });
 export const removeMarker = (name: string) =>
-  invoke<ProjectSnapshot>("remove_marker", { name });
+  scoreEdit("remove_marker", { name });

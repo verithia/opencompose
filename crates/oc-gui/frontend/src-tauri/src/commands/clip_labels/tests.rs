@@ -36,6 +36,31 @@ fn oversized_label_input_is_refused_before_staging() {
 }
 
 #[test]
+fn track_metadata_keeps_property_lines_at_the_header_length_limit() {
+    let song = Candidate::parse(SONG.replace('\n', "\r\n")).unwrap();
+    let id = song.document.project.tracks[0].id;
+    let name = "a".repeat(oc_dsl::authored::MAX_LINE_BYTES - "@track ".len());
+    let edited = staged(
+        &song,
+        LabelEdit::TrackName {
+            id,
+            name: name.clone(),
+        },
+    );
+    let track = &edited.document.project.tracks[0];
+    assert_eq!(track.id, id);
+    assert_eq!(track.name, name);
+    assert_eq!(track.color.as_deref(), Some("#112233"));
+    assert!(track.muted);
+    assert!(edited.source.contains("// details\r\n"));
+    assert!(
+        edited
+            .source
+            .contains("  clip: song [1 - 2], name: second // two\r\n")
+    );
+}
+
+#[test]
 fn label_changes_keep_groups_uses_comments_and_inline_colors() {
     let song = Candidate::parse(SONG.replace('\n', "\r\n")).unwrap();
     let track = &song.document.project.tracks[0];

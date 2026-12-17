@@ -1,3 +1,4 @@
+import { scoreEdit } from "./scoreEditApi";
 /**
  * Control-link editor state: project fan-outs, the learn arm, and the
  * last-tweaked parameter the shortcut remembers.
@@ -6,14 +7,12 @@
  * transient UI state, so the undo entry always comes from the backend.
  */
 import { createSignal } from "solid-js";
-import { invoke } from "@tauri-apps/api/core";
 
 import type {
   ControlLink,
   ControlLinkSource,
   ControlLinkTarget,
   LinkFormula,
-  ProjectSnapshot,
 } from "../types/project";
 import type { MidiActivityEvent } from "./midiLive";
 import { store } from "./project";
@@ -74,7 +73,7 @@ export async function addControlTarget(
   source: ControlLinkSource,
   target: ControlLinkTarget,
 ): Promise<void> {
-  const snapshot = await invoke<ProjectSnapshot>("add_control_link_target", { source, target });
+  const snapshot = await scoreEdit("add_control_link_target", { source, target });
   store.applyAiSnapshot(snapshot);
 }
 
@@ -83,7 +82,7 @@ export async function removeControlTarget(
   track: string,
   param: string,
 ): Promise<void> {
-  const snapshot = await invoke<ProjectSnapshot>("remove_control_link_target", {
+  const snapshot = await scoreEdit("remove_control_link_target", {
     source,
     track,
     param,
@@ -97,7 +96,7 @@ export async function updateControlTarget(
   formula: LinkFormula,
   smoothing_ms: number,
 ): Promise<void> {
-  const snapshot = await invoke<ProjectSnapshot>("update_control_link_target", {
+  const snapshot = await scoreEdit("update_control_link_target", {
     source,
     track: target.track,
     param: target.param,

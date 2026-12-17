@@ -16,6 +16,7 @@ use oc_dsl::{
 use oc_sample::store::SampleReceipt;
 use serde_json::{Value, json};
 
+use super::clip_reply::EditReply;
 use super::sample_market::{
     SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
     unique_name,
@@ -302,7 +303,7 @@ impl Ticket {
                 let track = track.name.clone();
                 project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
                 let next = Candidate::from_edit(project, |canonical| {
-                    crate::agent_tools::clips::append_placement(&source, &canonical, row)
+                    crate::agent_tools::clips::append_placement(&source, canonical, row)
                 })?;
                 Ok((Placement::Authored(Box::new(next)), track))
             }
@@ -521,6 +522,7 @@ fn publish(
         copy.keep();
         changed
     };
+    let snapshot = EditReply::from(snapshot);
     Ok(match input {
         Input::Local(_) => {
             json!({ "status": "ok", "track": track, "file": file, "snapshot": snapshot })

@@ -1,3 +1,4 @@
+import { scoreEdit, scoreEditEnvelope } from "./scoreEditApi";
 /**
  * Track, preset, synth-patch and library commands, plus project properties.
  *
@@ -18,10 +19,10 @@ import type { UndoGestureToken } from "./api";
 // ============================================================================
 
 export const setMasterVolume = (volumeDb: number) =>
-  invoke<ProjectSnapshot>("set_master_volume", { volumeDb });
+  scoreEdit("set_master_volume", { volumeDb });
 
 export const updateTrackMix = (trackIndex: number, volumeDb?: number, pan?: number) =>
-  invoke<ProjectSnapshot>("update_track_mix", {
+  scoreEdit("update_track_mix", {
     trackIndex, volumeDb: volumeDb ?? null, pan: pan ?? null,
   });
 
@@ -70,17 +71,17 @@ export const trackLatencyReadout = (trackIndex: number) =>
   invoke<TrackLatencyReadoutResponse>("track_latency_readout", { trackIndex });
 
 export const setTrackMute = (trackIndex: number, mute: boolean) =>
-  invoke<ProjectSnapshot>("set_track_mute", { trackIndex, mute });
+  scoreEdit("set_track_mute", { trackIndex, mute });
 
 export const setTrackSolo = (trackIndex: number, solo: boolean) =>
-  invoke<ProjectSnapshot>("set_track_solo", { trackIndex, solo });
+  scoreEdit("set_track_solo", { trackIndex, solo });
 
 export const addTrack = (
   name: string,
   instrumentCategory: string,
   instrumentName: string,
   preset: string | null = null,
-) => invoke<ProjectSnapshot>("add_track", { name, instrumentCategory, instrumentName, preset });
+) => scoreEdit("add_track", { name, instrumentCategory, instrumentName, preset });
 
 /** Add a plugin preset and the track that plays it in one document edit. */
 export const addInstrumentTrack = (
@@ -92,7 +93,7 @@ export const addInstrumentTrack = (
   instrumentCategory: string,
   instrumentName: string,
 ) =>
-  invoke<ProjectSnapshot>("add_instrument_track", {
+  scoreEdit("add_instrument_track", {
     presetName,
     source,
     plugin,
@@ -104,36 +105,36 @@ export const addInstrumentTrack = (
 
 /** Duplicate a track and give the copy its own preset in one undo entry. */
 export const duplicateTrack = (trackIndex: number, name: string) =>
-  invoke<ProjectSnapshot>("duplicate_track", { trackIndex, name });
+  scoreEdit("duplicate_track", { trackIndex, name });
 
 export const removeTrack = (trackIndex: number) =>
-  invoke<ProjectSnapshot>("remove_track", { trackIndex });
+  scoreEdit("remove_track", { trackIndex });
 
 export const renameTrack = (trackIndex: number, newName: string) =>
-  invoke<ProjectSnapshot>("rename_track", { trackIndex, newName });
+  scoreEdit("rename_track", { trackIndex, newName });
 
 export const setTrackPreset = (trackIndex: number, presetName: string | null) =>
-  invoke<ProjectSnapshot>("set_track_preset", { trackIndex, presetName });
+  scoreEdit("set_track_preset", { trackIndex, presetName });
 
 /** Give a pattern its own preset; its clips play it instead of the host track's. */
 export const setPatternPreset = (patternName: string, preset: string | null) =>
-  invoke<ProjectSnapshot>("set_pattern_preset", { patternName, preset });
+  scoreEdit("set_pattern_preset", { patternName, preset });
 
 /** Fork this track's preset; only this track moves to the copy. */
 export const saveTrackPresetAsNew = (trackIndex: number) =>
-  invoke<ProjectSnapshot>("save_track_preset_as_new", { trackIndex });
+  scoreEdit("save_track_preset_as_new", { trackIndex });
 
 export const editPerformanceEvent = (
   trackIndex: number, trackName: string, eventIndex: number,
   expected: import("../types/project").PerformanceEvent,
   replacement: import("../types/project").PerformanceEvent,
-) => invoke<ProjectSnapshot>("edit_performance_event", { trackIndex, trackName, eventIndex, expected, replacement });
+) => scoreEdit("edit_performance_event", { trackIndex, trackName, eventIndex, expected, replacement });
 
 export const addPreset = (
   name: string, source: string,
   opts?: { program?: number; plugin?: string; patch?: string; file?: string },
 ) =>
-  invoke<ProjectSnapshot>("add_preset", {
+  scoreEdit("add_preset", {
     name, source,
     program: opts?.program ?? null,
     plugin: opts?.plugin ?? null,
@@ -142,13 +143,13 @@ export const addPreset = (
   });
 
 export const removePreset = (name: string) =>
-  invoke<ProjectSnapshot>("remove_preset", { name });
+  scoreEdit("remove_preset", { name });
 
 export const setPresetProgram = (name: string, program: number) =>
-  invoke<ProjectSnapshot>("set_preset_program", { name, program });
+  scoreEdit("set_preset_program", { name, program });
 
 export const setPresetParam = (name: string, paramName: string, paramValue: string | null) =>
-  invoke<ProjectSnapshot>("set_preset_param", { name, paramName, paramValue });
+  scoreEdit("set_preset_param", { name, paramName, paramValue });
 
 export const setPresetParams = (
   name: string,
@@ -156,7 +157,7 @@ export const setPresetParams = (
   replaceSynth = false,
   effects?: Effect[],
   patchLabel?: string | null,
-) => invoke<ProjectSnapshot>("set_preset_params", {
+) => scoreEdit("set_preset_params", {
   name,
   params,
   ...(replaceSynth ? { replaceSynth: true } : {}),
@@ -167,7 +168,7 @@ export const setPresetParams = (
 /** Owner-scoped writes reject a gesture from another or replaced document. */
 export const setPresetParamOwned = (
   token: UndoGestureToken, name: string, paramName: string, paramValue: string | null,
-) => invoke<ProjectSnapshot>("set_preset_param_owned", { name, paramName, paramValue, token });
+) => scoreEdit("set_preset_param_owned", { name, paramName, paramValue, token });
 
 export const setPresetParamsOwned = (
   token: UndoGestureToken,
@@ -176,7 +177,7 @@ export const setPresetParamsOwned = (
   replaceSynth = false,
   effects?: Effect[],
   patchLabel?: string | null,
-) => invoke<ProjectSnapshot>("set_preset_params_owned", {
+) => scoreEdit("set_preset_params_owned", {
   name, params, token,
   ...(replaceSynth ? { replaceSynth: true } : {}),
   ...(effects ? { effects } : {}),
@@ -239,23 +240,23 @@ export const synthWaveformPreview = (
 ) => invoke<WaveformPreview>("synth_waveform_preview", { params, oscillator, samples });
 
 export const synthMacroLearn = (name: string, macroIndex: number, control: string) =>
-  invoke<MacroLearnResponse>("synth_macro_learn", { name, macroIndex, control });
+  scoreEditEnvelope<MacroLearnResponse, "snapshot">("snapshot", "synth_macro_learn", { name, macroIndex, control });
 
 export const synthMacroLearnOwned = (token: UndoGestureToken, name: string, macroIndex: number, control: string) =>
-  invoke<MacroLearnResponse>("synth_macro_learn_owned", { name, macroIndex, control, token });
+  scoreEditEnvelope<MacroLearnResponse, "snapshot">("snapshot", "synth_macro_learn_owned", { name, macroIndex, control, token });
 
 export const duplicatePreset = (name: string, newName: string, reassign = true) =>
-  invoke<ProjectSnapshot>("duplicate_preset", { name, newName, reassign });
+  scoreEdit("duplicate_preset", { name, newName, reassign });
 
 export const renamePreset = (name: string, newName: string) =>
-  invoke<ProjectSnapshot>("rename_preset", { name, newName });
+  scoreEdit("rename_preset", { name, newName });
 
 /** Replace a preset's parameters with a seeded, safety-bounded variation. */
 export const randomizePreset = (name: string, seed: number) =>
-  invoke<ProjectSnapshot>("randomize_preset", { name, seed });
+  scoreEdit("randomize_preset", { name, seed });
 
 export const randomizePresetOwned = (token: UndoGestureToken, name: string, seed: number) =>
-  invoke<ProjectSnapshot>("randomize_preset_owned", { name, seed, token });
+  scoreEdit("randomize_preset_owned", { name, seed, token });
 
 /** One entry of the on-disk user library, as listed by the backend. */
 export interface LibraryPatch {
@@ -319,9 +320,9 @@ export const removeLibraryPatch = (name: string) =>
 // Project properties
 // ============================================================================
 
-export const setTempo = (tempo: number) => invoke<ProjectSnapshot>("set_tempo", { tempo });
+export const setTempo = (tempo: number) => scoreEdit("set_tempo", { tempo });
 export const setTempoMap = (points: TempoPoint[]) =>
-  invoke<ProjectSnapshot>("set_tempo_map", { points });
+  scoreEdit("set_tempo_map", { points });
 export const setTimeSigMap = (points: TimeSigPoint[]) =>
-  invoke<ProjectSnapshot>("set_time_sig_map", { points });
-export const setProjectName = (name: string) => invoke<ProjectSnapshot>("set_project_name", { name });
+  scoreEdit("set_time_sig_map", { points });
+export const setProjectName = (name: string) => scoreEdit("set_project_name", { name });

@@ -30,7 +30,8 @@ fn run(
     change: Value,
 ) -> Result<Option<Candidate>, Issue> {
     let request = NoteRequest {
-        placement_id: project.tracks[0].placements[0].id,
+        placement_id: Some(project.tracks[0].placements[0].id),
+        clip_id: None,
         instrument_id: first(&project).id,
         scope,
         change: serde_json::from_value(change).unwrap(),
@@ -38,10 +39,53 @@ fn run(
     clip_scoped::stage(
         project,
         source,
-        request.placement_id,
-        scope,
+        clip_scoped::Target::request(request.placement_id, request.clip_id, scope)?,
         move |doc, id, ids| request.apply(doc, id, ids),
     )
+}
+
+#[test]
+fn definition_note_edit_preserves_an_unplaced_source_and_other_clips() {
+    let source = "@clip other | length: 1q\n".to_owned() + SONG.split("@track").next().unwrap();
+    let project = authored::parse(&source).unwrap();
+    let other = project.clips[0].clone();
+    let clip = project.clips[1].id;
+    let ClipContent::Instrument(score) = &project.clips[1].content else {
+        panic!()
+    };
+    let instrument = &score.instruments[0];
+    let request: NoteRequest = serde_json::from_value(json!({
+        "clip_id": clip, "scope":"definition", "instrument_id":instrument.id,
+        "change":{"action":"update", "member":1, "event_id":instrument.events[0].id, "pitch":65}
+    }))
+    .unwrap();
+    let event = instrument.events[0].id;
+    let updated = clip_scoped::stage(
+        project,
+        &source,
+        clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope).unwrap(),
+        |doc, id, ids| request.apply(doc, id, ids),
+    )
+    .unwrap()
+    .unwrap();
+    let doc = updated.document.project;
+    assert!(doc.tracks.is_empty());
+    assert_eq!(doc.clips.len(), 2);
+    assert_eq!(doc.clips[0], other);
+    assert_eq!(doc.clips[1].id, clip);
+    let ClipContent::Instrument(score) = &doc.clips[1].content else {
+        panic!()
+    };
+    assert_eq!(score.instruments[0].events[0].id, event);
+    let EventKind::Notes { pitches, .. } = &score.instruments[0].events[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        pitches.iter().map(Pitch::to_midi).collect::<Vec<_>>(),
+        [60, 65]
+    );
+    assert!(updated.source.contains("// chord"));
+    assert!(updated.source.contains("cc1 32 // controller"));
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! A label edit preserves declaration order. Pair the original and canonical
 //! owners by ordinal, using each parser's IDs only in its own source map.
-use super::{ClipContent, Issue, Line, Patch, apply, dependencies, line, missing, parse_document};
-use oc_dsl::authored::PlacedContent;
+use super::{
+    ClipContent, Issue, Line, Patch, apply, dependencies, insert, line, missing, parse_document,
+    track_block,
+};
+use oc_dsl::authored::{Document, PlacedContent, scan_source};
 
 fn property(a: &Line<'_>, b: &Line<'_>, key: &str, canonical: &str) -> Result<Patch, Issue> {
     let from = a.property_range(key).ok_or_else(missing)?;
@@ -14,24 +17,43 @@ fn blocks<'a>(rows: &'a [Line<'a>], key: &'static str) -> impl Iterator<Item = &
         .filter(move |row| row.text.split_whitespace().next() == Some(key))
 }
 
-pub(crate) fn labels(source: &str, canonical: &str) -> Result<String, Issue> {
+pub(crate) fn track_metadata(
+    source: &str,
+    track: &oc_dsl::authored::TrackRow,
+    index: usize,
+) -> Result<String, Issue> {
+    let old = scan_source(source)?;
+    let row = track_block(&old, index).ok_or_else(missing)?;
+    let header = oc_dsl::authored::serialize_track_header(track)?;
+    let tree = scan_source(&header)?;
+    let next = track_block(&tree, 0).ok_or_else(missing)?;
+    let mut changes = vec![(row.span.start()..row.span.end(), next.text.to_owned())];
+    let is_field =
+        |field: &&Line<'_>| !field.text.starts_with('@') && !field.text.starts_with("clip:");
+    // Preserve the old comments while replacing the metadata lines. Long
+    // canonical headers can reserve separate lines for their properties.
+    for field in row.children.iter().filter(is_field) {
+        changes.push((field.span.start()..field.span.end(), String::new()));
+    }
+    let fields = next
+        .children
+        .iter()
+        .filter(is_field)
+        .map(|field| field.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !fields.is_empty() {
+        changes.push(insert(source, row, &fields, 0)?);
+    }
+    apply(source, changes)
+}
+
+pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> {
     let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
+    let canonical = new.source.text;
     let mut changes = Vec::new();
     let mut renamed_placement = None;
     for (before, after) in old.project.tracks.iter().zip(&new.project.tracks) {
-        if before.name != after.name || before.color != after.color || before.muted != after.muted {
-            let row = line(&old, before.id.0)?;
-            let next = line(&new, after.id.0)?;
-            // The canonical track header contains both optional properties.
-            // Remove only the old property tokens, keeping their comments.
-            changes.push((row.span.start()..row.span.end(), next.text.to_owned()));
-            for field in &row.children {
-                if !field.text.starts_with('@') && !field.text.starts_with("clip:") {
-                    changes.push((field.span.start()..field.span.end(), String::new()));
-                }
-            }
-        }
         for (p, q) in before.placements.iter().zip(&after.placements) {
             if p.name != q.name {
                 renamed_placement = Some(p.id);
@@ -42,7 +64,7 @@ pub(crate) fn labels(source: &str, canonical: &str) -> Result<String, Issue> {
                 continue;
             }
             let a = line(&old, p.id.0)?;
-            let b = line(&new, q.id.0)?;
+            let b = line(new, q.id.0)?;
             if renamed {
                 let (symbol, _) = a.placement_tokens().ok_or_else(missing)?;
                 let (next, _) = b.placement_tokens().ok_or_else(missing)?;
@@ -68,7 +90,7 @@ pub(crate) fn labels(source: &str, canonical: &str) -> Result<String, Issue> {
     }
     for (c, d) in old.project.definitions().zip(new.project.definitions()) {
         let a = line(&old, c.id.0)?;
-        let b = line(&new, d.id.0)?;
+        let b = line(new, d.id.0)?;
         if c.name != d.name {
             let name = |row: &Line<'_>| {
                 row.placement_tokens()
@@ -117,7 +139,7 @@ pub(crate) fn labels(source: &str, canonical: &str) -> Result<String, Issue> {
     {
         if renamed_placement.is_some_and(|id| g.members.contains(&id)) {
             let a = line(&old, g.id.0)?;
-            let b = line(&new, h.id.0)?;
+            let b = line(new, h.id.0)?;
             changes.push(property(a, b, "members", canonical)?);
         }
     }
@@ -164,6 +186,6 @@ pub(crate) fn labels(source: &str, canonical: &str) -> Result<String, Issue> {
             }
         }
     }
-    dependencies(&old, &new, &mut changes)?;
+    dependencies(&old, new, &mut changes)?;
     apply(source, changes)
 }

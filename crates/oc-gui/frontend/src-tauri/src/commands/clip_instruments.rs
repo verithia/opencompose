@@ -2,6 +2,7 @@
 mod replace;
 
 use super::{
+    clip_reply::EditReply,
     clip_scoped::{self, Base, Ids, Scope, body},
     shared::{ProjectSnapshot, run_blocking},
 };
@@ -21,7 +22,7 @@ use std::{collections::HashSet, path::Path};
 #[serde(deny_unknown_fields)]
 pub(crate) struct AddInstrument {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     scope: Scope,
     source: Source,
@@ -368,16 +369,16 @@ fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) ->
 pub(crate) async fn clip_replace_preset(
     request: replace::Request,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
-    replace::apply(&state, request).await
+) -> Result<EditReply, Issue> {
+    replace::apply(&state, request).await.map(Into::into)
 }
 
 #[tauri::command]
 pub(crate) async fn clip_add_instrument(
     request: AddInstrument,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
-    apply(&state, request).await
+) -> Result<EditReply, Issue> {
+    apply(&state, request).await.map(Into::into)
 }
 
 async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
@@ -386,15 +387,9 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapsh
     clip_scoped::edit_if(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Add instrument",
-        move |project, clip, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(clip_scoped::target());
-            }
-            add(project, clip, ids, request.source, font.as_deref())
-        },
+        move |project, clip, ids, _| add(project, clip, ids, request.source, font.as_deref()),
         move |_| {
             stamp
                 .map(|stamp| {

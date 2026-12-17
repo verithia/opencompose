@@ -36,16 +36,20 @@ mod tests {
             let definition = text
                 .find(&format!("pub fn {name}("))
                 .unwrap_or_else(|| panic!("{name} is not defined in {file}"));
-            let attribute = text[..definition]
-                .rfind("#[tauri::command")
+            let attribute = ["#[tauri::command", "score_command! {"]
+                .into_iter()
+                .filter_map(|marker| text[..definition].rfind(marker))
+                .max()
                 .unwrap_or_else(|| panic!("{name} is not a command"));
             let between = &text[attribute..definition];
             assert!(
-                between.starts_with("#[tauri::command(async)]"),
+                between.starts_with("#[tauri::command(async)]")
+                    || between.starts_with("score_command! {[(async)]"),
                 "{name} in {file} runs on the main thread: {between}"
             );
             assert!(
-                !between[1..].contains("#[tauri::command"),
+                !between[1..].contains("#[tauri::command")
+                    && !between[1..].contains("score_command! {"),
                 "{name}: the attribute found belongs to another command"
             );
         }

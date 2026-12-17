@@ -1,7 +1,7 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
-//! playback projection reaches the engine. History stores the typed document
-//! alongside the exact source because parsing fresh text assigns fresh IDs.
-use super::{AppStateInner, UndoEdit, UndoEntry, UndoStack, fresh_entry_id};
+//! playback projection reaches the engine. History pairs authored changes
+//! with exact source changes so reopening keeps session identities.
+use super::{AppStateInner, UndoEdit};
 use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
@@ -14,10 +14,16 @@ use oc_dsl::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
-    time::SystemTime,
+};
+
+mod delta;
+mod history;
+pub(crate) use delta::{same_clip, same_placement, same_position, source_edits};
+use history::{apply_history, decode, prepare_history};
+pub(super) use history::{
+    entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
 };
 
 pub(crate) const SCORE_ONLY: &str =
@@ -294,6 +300,10 @@ impl Candidate {
     fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
         let input = authored::parse_bytes(source.as_bytes(), Default::default())
             .map_err(|error| Issue::from(error).located(source))?;
+        Self::validate(input)
+    }
+
+    fn validate(input: authored::Document<'_>) -> Result<(authored::Project, Vec<Issue>), Issue> {
         let report = authored::validation::diagnostics(&input);
         let mut warnings: Vec<_> = report
             .hints
@@ -309,7 +319,7 @@ impl Candidate {
             .collect();
         for finding in report.findings {
             if finding.severity() == Severity::Error {
-                return Err(Issue::from(finding).located(source));
+                return Err(Issue::from(finding).located(input.source.text));
             }
             warnings.push(finding.into());
         }
@@ -332,17 +342,39 @@ impl Candidate {
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
-        Self::from_edit(project, Ok)
+        Self::from_edit(project, |document| Ok(document.source.text.to_owned()))
     }
 
     /// Accept an editor's source-preserving change only if reopening produces
     /// the same canonical document as the typed edit with its session IDs.
     pub(crate) fn from_edit(
         project: authored::Project,
-        edit: impl FnOnce(String) -> Result<String, Issue>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
-        let canonical = authored::serialize_checked(&project)?;
-        Self::from_checked_edit(project, &canonical, |text| edit(text.to_owned()))
+        let (source, warnings) =
+            authored::with_serialized_document(&project, Default::default(), |document| {
+                let source = edit(&document)?;
+                let canonical = document.source.text;
+                let (parsed, warnings) = if source == canonical {
+                    Self::validate(document)?
+                } else {
+                    // Only the canonical text is needed for comparison.
+                    drop(document);
+                    Self::read(&source)?
+                };
+                Self::check_roundtrip(&parsed, canonical)?;
+                Ok::<_, Issue>((source, warnings))
+            })??;
+        Ok(Self::prepare(project, source, warnings))
+    }
+
+    /// A source splice has already used the bounded writer for its owner.
+    /// Reopen the final text exactly once and check the complete readback
+    /// before preserving identities from the edited tree.
+    pub(crate) fn from_splice(project: authored::Project, source: String) -> Result<Self, Issue> {
+        let (parsed, warnings) = Self::read(&source)?;
+        Self::check_roundtrip(&parsed, &authored::serialize(&project))?;
+        Ok(Self::prepare(project, source, warnings))
     }
 
     pub(crate) fn from_preview(
@@ -350,23 +382,20 @@ impl Candidate {
         edit: impl FnOnce(&str) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
         let (project, canonical) = preview.into_parts();
-        Self::from_checked_edit(project, &canonical, edit)
+        let source = edit(&canonical)?;
+        let (parsed, warnings) = Self::read(&source)?;
+        Self::check_roundtrip(&parsed, &canonical)?;
+        Ok(Self::prepare(project, source, warnings))
     }
 
-    fn from_checked_edit(
-        project: authored::Project,
-        canonical: &str,
-        edit: impl FnOnce(&str) -> Result<String, Issue>,
-    ) -> Result<Self, Issue> {
-        let source = edit(canonical)?;
-        let (parsed, warnings) = Self::read(&source)?;
-        if authored::serialize(&parsed) != canonical {
+    fn check_roundtrip(parsed: &authored::Project, canonical: &str) -> Result<(), Issue> {
+        if authored::serialize(parsed) != canonical {
             return Err(Issue::refusal(
                 "authored.roundtrip",
                 "Cannot reopen this edit without changing the document",
             ));
         }
-        Ok(Self::prepare(project, source, warnings))
+        Ok(())
     }
 
     fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
@@ -420,89 +449,6 @@ impl Candidate {
             warnings,
         }
     }
-}
-
-const HEADER: &[u8] = b"OC-CLIP\x01";
-
-fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
-    let mut output = flate2::write::ZlibEncoder::new(HEADER.to_vec(), flate2::Compression::fast());
-    let bytes = serde_json::to_vec(&(project, source)).map_err(|e| e.to_string())?;
-    let limits = SourceLimits::default().document;
-    if bytes.len() > limits.max_decoded_bytes {
-        return Err("Clip history entry exceeds the document limit".into());
-    }
-    output.write_all(&bytes).map_err(|e| e.to_string())?;
-    let result = output.finish().map_err(|e| e.to_string())?;
-    if result.len() > limits.max_encoded_bytes {
-        return Err("Compressed history entry exceeds the document limit".into());
-    }
-    Ok(result)
-}
-
-pub(super) const HEAD_PREFIX: &str = "oc-clip-history-v1:";
-pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
-    use base64::Engine;
-    let data = encode(&doc.project, source)?;
-    Ok(format!(
-        "{HEAD_PREFIX}{}",
-        base64::engine::general_purpose::STANDARD.encode(data)
-    ))
-}
-
-pub(super) fn decode_head(head: &str) -> Result<Candidate, String> {
-    use base64::Engine;
-    let raw = head
-        .strip_prefix(HEAD_PREFIX)
-        .ok_or("Incompatible history")?;
-    if raw.len() > SourceLimits::default().document.max_encoded_bytes * 2 {
-        return Err("Clip history exceeds size limit".into());
-    }
-    let data = base64::engine::general_purpose::STANDARD
-        .decode(raw)
-        .map_err(|error| error.to_string())?;
-    decode(&data)
-}
-
-fn decode_payload<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-    let limits = SourceLimits::default().document;
-    let data = bytes
-        .strip_prefix(HEADER)
-        .ok_or("Expected a clip history entry")?;
-    if bytes.len() > limits.max_encoded_bytes {
-        return Err("Clip history entry is too large".into());
-    }
-    let mut plain = vec![];
-    flate2::read::ZlibDecoder::new(data)
-        .take(limits.max_decoded_bytes as u64 + 1)
-        .read_to_end(&mut plain)
-        .map_err(|e| e.to_string())?;
-    if plain.len() > limits.max_decoded_bytes {
-        return Err("Clip history entry is too large".into());
-    }
-    serde_json::from_slice(&plain).map_err(|e| e.to_string())
-}
-
-fn decode(bytes: &[u8]) -> Result<Candidate, String> {
-    let (project, source): (authored::Project, String) = decode_payload(bytes)?;
-    let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
-    if authored::serialize_checked(&project).map_err(|e| e.to_string())?
-        != authored::serialize(&parsed)
-    {
-        return Err("Clip history source and document disagree".into());
-    }
-    Ok(Candidate::prepare(project, source, warnings))
-}
-
-pub(super) fn entry_changes(forward: &[u8], inverse: &[u8]) -> Option<oc_dsl::change::ChangeSet> {
-    if !forward.starts_with(HEADER) {
-        return None;
-    }
-    // A description only reads the stored edit. Installing a history entry
-    // still checks the parallel source and prepares the restored project.
-    type Description = (authored::Project, serde::de::IgnoredAny);
-    let (after, _): Description = decode_payload(forward).ok()?;
-    let (before, _): Description = decode_payload(inverse).ok()?;
-    Some(changes(&before, &after))
 }
 
 /// Use authored owners for history, including projects that cannot lower.
@@ -582,88 +528,6 @@ pub(crate) fn changes(
     ChangeSet { changes, more }
 }
 
-impl UndoStack {
-    pub(super) fn clip_entry(
-        &self,
-        before: (&ClipDocument, &str),
-        after: (&ClipDocument, &str),
-        edit: UndoEdit,
-    ) -> Result<UndoEntry, String> {
-        #[cfg(test)]
-        if self.fail_encode {
-            return Err("History encoding failed".into());
-        }
-        let forward = encode(&after.0.project, after.1)?;
-        let inverse = encode(&before.0.project, before.1)?;
-        Ok(UndoEntry {
-            id: fresh_entry_id(),
-            author: edit.author.unwrap_or_else(crate::edit_history::acting),
-            cause: edit.cause,
-            forward,
-            inverse,
-            tag: edit.tag,
-            scopes: edit.scopes,
-            timestamp: SystemTime::now(),
-        })
-    }
-
-    pub(super) fn push_clip_entry(&mut self, entry: UndoEntry) {
-        self.invalidate_gestures();
-        self.merge_base = None;
-        self.undo.push(entry);
-        self.cap_unjournaled();
-        self.drop_redo();
-    }
-
-    pub(crate) fn clip_predecessor(&self) -> Option<Vec<u8>> {
-        self.undo.last().map(|entry| entry.inverse.clone())
-    }
-
-    pub(super) fn clip_head(&self) -> Result<Option<Candidate>, String> {
-        self.undo
-            .last()
-            .or_else(|| self.redo.last())
-            .map(|entry| decode(&entry.forward))
-            .transpose()
-    }
-
-    fn clip_level(&mut self, level: usize) -> Result<Candidate, String> {
-        if level > self.total_levels() || level == self.applied_level() {
-            return Err("No such history step".into());
-        }
-        let end = self.below + self.undo.len() + self.redo.len();
-        if level < self.below || level > end {
-            if self.is_dirty() {
-                return Err("History is not synchronized".into());
-            }
-            let journal = self.journal.as_ref().ok_or("No history journal")?;
-            let index = level.saturating_sub(1);
-            let row = journal
-                .read_range(index..index + 1)
-                .map_err(|e| e.to_string())?
-                .pop()
-                .ok_or("Missing history entry")?;
-            let candidate = decode(if level == 0 {
-                &row.inverse
-            } else {
-                &row.forward
-            })?;
-            self.reload_window(level).map_err(|e| e.to_string())?;
-            self.dirty = true;
-            return Ok(candidate);
-        }
-        let local = level - self.below;
-        let entry = if local < self.undo.len() {
-            &self.undo[local]
-        } else {
-            &self.redo[self.redo.len() - (local - self.undo.len())]
-        };
-        let candidate = decode(&entry.inverse)?;
-        self.move_cursor(local);
-        Ok(candidate)
-    }
-}
-
 impl AppStateInner {
     pub(crate) fn require_score(&self) -> Result<(), String> {
         if self.authored.is_some() {
@@ -738,8 +602,17 @@ impl AppStateInner {
         if self.dsl_source == next.source {
             return Ok(());
         }
-        // Comments and formatting never replace the established identities.
-        if authored::serialize(&current.project) == authored::serialize(&next.document.project) {
+        // When a turn returns to its base, both the entry and its provisional
+        // inverse must name the same identities that installation restores.
+        if let Some(batch) = &self.transaction
+            && batch.dsl_source == next.source
+        {
+            next.document = batch.authored.as_ref().ok_or("Workspace changed")?.clone();
+            next.score = batch.project.clone();
+        } else if authored::serialize(&current.project)
+            == authored::serialize(&next.document.project)
+        {
+            // Comments and formatting never replace the established identities.
             next.document = current.clone();
             next.score = self.project.clone();
         }
@@ -755,16 +628,16 @@ impl AppStateInner {
             ),
             None => (current, self.dsl_source.as_str()),
         };
-        // Encode both sides first. Even inside a turn the latest candidate
-        // always has a complete, publishable undo entry.
+        // A turn retains its base-to-tip edit and a separate inverse for
+        // each provisional step. Prepare both before updating the workspace.
         let entry = self
             .undo
             .clip_entry(before, (&next.document, &next.source), edit)?;
         if let Some(batch) = &mut self.transaction {
-            let step = batch.clip_entry.as_ref().map_or_else(
-                || entry.inverse.clone(),
-                |previous| previous.forward.clone(),
-            );
+            let step = delta::inverse(
+                (&next.document.project, &next.source),
+                (&current.project, &self.dsl_source),
+            )?;
             let budget = SourceLimits::default().document.max_decoded_bytes;
             if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
                 return Err("Finish this transaction before making more edits.".into());
@@ -772,7 +645,8 @@ impl AppStateInner {
             batch.clip_steps.push(step);
             batch.clip_entry = Some(entry);
         } else {
-            self.undo.push_clip_entry(entry);
+            self.undo
+                .push_clip_entry(entry, &next.document, &next.source);
         }
         self.install_clip(next);
         Ok(())
@@ -785,7 +659,15 @@ impl AppStateInner {
         let bytes = previous
             .or_else(|| base.map(|entry| &entry.inverse))
             .ok_or("Nothing to undo")?;
-        let candidate = decode(bytes)?;
+        let mut project = self
+            .authored
+            .as_ref()
+            .ok_or("Workspace changed")?
+            .project
+            .clone();
+        let mut source = self.dsl_source.clone();
+        apply_history(bytes, &mut project, &mut source)?;
+        let candidate = prepare_history(project, source)?;
         let entry = self.undo.clip_entry(
             (
                 batch.authored.as_ref().ok_or("Workspace changed")?,
@@ -841,7 +723,11 @@ impl AppStateInner {
         if level == self.undo.applied_level() {
             return Ok(());
         }
-        let candidate = self.undo.clip_level(level)?;
+        let candidate = self.undo.clip_level(
+            level,
+            self.authored.as_ref().ok_or("Workspace changed")?,
+            &self.dsl_source,
+        )?;
         self.install_clip(candidate);
         // Only committed history restores may clear the edit's dirty flag.
         // Transactions, recovery and discard have their own policy.

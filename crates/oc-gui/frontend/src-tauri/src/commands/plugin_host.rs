@@ -1243,9 +1243,9 @@ pub(crate) fn vst3_preview_params(
     Some(params)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Apply a `.ffp` preset to a loaded VST3 instance and persist the
 /// resulting normalised values on the project preset so renders re-apply them.
-#[tauri::command]
 pub fn import_ffp_preset(
     preset_name: String,
     path: String,
@@ -1298,6 +1298,7 @@ pub fn import_ffp_preset(
         UndoEdit::new("preset import", UndoScope::Preset),
     )?;
     Ok((snapshot(&inner), report))
+}
 }
 
 fn plugin_gesture_key(preset_name: &str, param_name: &str) -> String {
@@ -1392,9 +1393,9 @@ pub(crate) fn begin_plugin_param_gesture_inner(
     owned_gestures::begin_legacy_plugin_session(inner, preset_name, track_index, param_name)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Append/replace a point in an active automation gesture. `value` uses the
 /// plugin's exposed range; the recorded OCP lane stores a normalized value.
-#[tauri::command]
 pub fn update_plugin_param_gesture(
     preset_name: String,
     param_name: String,
@@ -1404,6 +1405,7 @@ pub fn update_plugin_param_gesture(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     update_plugin_param_gesture_inner(&mut inner, &preset_name, &param_name, value, position)
+}
 }
 
 pub(crate) fn update_plugin_param_gesture_inner(
@@ -1499,7 +1501,7 @@ fn has_plugin_instance(inner: &crate::state::AppStateInner, preset_name: &str) -
     hosted
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn end_plugin_param_gesture(
     preset_name: String,
     param_name: String,
@@ -1507,6 +1509,7 @@ pub fn end_plugin_param_gesture(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     end_plugin_param_gesture_inner(&mut inner, &preset_name, &param_name)
+}
 }
 
 pub(crate) fn end_plugin_param_gesture_inner(
@@ -1518,14 +1521,15 @@ pub(crate) fn end_plugin_param_gesture_inner(
     Ok(snapshot(inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Save the current state of a loaded CLAP plugin instance and store the path on the preset.
-#[tauri::command]
 pub fn save_plugin_state_file(
     preset_name: String,
     path: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     save_plugin_state_file_inner(&state, &preset_name, &path)
+}
 }
 
 /// [`save_plugin_state_file`] without the Tauri state wrapper, for callers that
@@ -1547,13 +1551,14 @@ pub(crate) fn save_plugin_state_file_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Capture the current CLAP plugin state into the project for repeatable renders without sidecars.
-#[tauri::command]
 pub fn save_plugin_state_embedded(
     preset_name: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     save_plugin_state_embedded_inner(&state, &preset_name)
+}
 }
 
 /// [`save_plugin_state_embedded`] without the Tauri state wrapper.
@@ -1566,8 +1571,8 @@ pub(crate) fn save_plugin_state_embedded_inner(
     embed_plugin_state_and_update_preset(&mut inner, preset_name, &format, &plugin_id, bytes)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Apply an inline plugin state value to a preset.
-#[tauri::command]
 pub async fn apply_plugin_state(
     preset_name: String,
     state_hex: String,
@@ -1583,6 +1588,7 @@ pub async fn apply_plugin_state(
         )
     })
     .await
+}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1999,14 +2005,23 @@ pub struct PluginStateReadout {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginStateApplied {
+pub struct PluginStateApplied<S = ProjectSnapshot> {
     pub preset: String,
     pub format: String,
     pub param: String,
     pub bytes: usize,
     pub sha256: String,
-    pub snapshot: ProjectSnapshot,
+    pub snapshot: S,
 }
+
+crate::commands::score_ipc::desktop_score_envelope!(PluginStateApplied {
+    snapshot,
+    preset,
+    format,
+    param,
+    bytes,
+    sha256
+});
 
 /// Capture a preset's current plugin state as an inline value. Never changes
 /// the project; a truncated read returns no fragment.
@@ -2991,10 +3006,10 @@ pub struct Vst2ToVst3MigrationReport {
     pub skipped: Vec<oc_host::plugin_state::Vst2ToVst3Skip>,
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Explicit opt-in replacement for VST2 presets without saved state.
 /// A dry run reports eligible replacements and stateful presets that need
 /// verified conversion without touching the project.
-#[tauri::command]
 pub fn migrate_vst2_presets_to_vst3(
     dry_run: bool,
     state: State<AppState>,
@@ -3012,6 +3027,7 @@ pub fn migrate_vst2_presets_to_vst3(
         .collect();
     let mut inner = state.lock_inner();
     migrate_vst2_presets_to_vst3_inner(&mut inner, &vst2, &vst3, dry_run)
+}
 }
 
 pub(crate) fn migrate_vst2_presets_to_vst3_inner(
@@ -3067,7 +3083,7 @@ pub struct PluginProgramListing {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginProgramSelection {
+pub struct PluginProgramSelection<S = ProjectSnapshot> {
     pub preset: String,
     pub format: String,
     /// `native_program_data` or `state_injection`.
@@ -3077,8 +3093,19 @@ pub struct PluginProgramSelection {
     pub state_param: String,
     pub state_bytes: usize,
     pub state_file: Option<String>,
-    pub snapshot: ProjectSnapshot,
+    pub snapshot: S,
 }
+
+crate::commands::score_ipc::desktop_score_envelope!(PluginProgramSelection {
+    snapshot,
+    preset,
+    format,
+    mechanism,
+    program,
+    state_param,
+    state_bytes,
+    state_file
+});
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramCapabilityEntry {
@@ -3526,8 +3553,8 @@ pub fn get_plugin_programs(
     plugin_program_listing(&state, &preset_name)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Tauri entry point for program selection.
-#[tauri::command]
 pub fn select_plugin_program(
     preset_name: String,
     index: Option<u32>,
@@ -3548,4 +3575,5 @@ pub fn select_plugin_program(
             path,
         },
     )
+}
 }

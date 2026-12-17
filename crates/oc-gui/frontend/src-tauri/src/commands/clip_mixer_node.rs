@@ -178,7 +178,7 @@ fn stage(
         .checked_add(1)
         .ok_or_else(|| Issue::refusal("clip.limit", "The clip revision limit was reached."))?;
     Candidate::from_edit(project, |canonical| {
-        mix_property(text, &canonical, owner, key)
+        mix_property(text, canonical, owner, key)
     })
     .map(Some)
 }

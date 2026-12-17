@@ -102,8 +102,8 @@ pub(crate) fn listed_automation_parameters(
     })
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Create the same scoped lane from a host-readable parameter panel.
-#[tauri::command]
 pub async fn create_listed_plugin_automation_clip(
     request: ListedAutomationClipRequest,
     app: tauri::AppHandle,
@@ -113,6 +113,7 @@ pub async fn create_listed_plugin_automation_clip(
         let panel = super::plugin_panel(state, &request.preset)?;
         create_listed_clip(state, request, panel.surface.parameters())
     })
+}
 }
 
 fn create_listed_clip(
@@ -141,7 +142,7 @@ fn create_listed_clip(
     Ok(snapshot(&inner))
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub async fn create_native_plugin_automation_clip(
     request: NativeAutomationClipRequest,
     app: tauri::AppHandle,
@@ -158,6 +159,7 @@ pub async fn create_native_plugin_automation_clip(
         )?;
         Ok(snapshot(&inner))
     })
+}
 }
 
 pub(crate) struct NativeControl {

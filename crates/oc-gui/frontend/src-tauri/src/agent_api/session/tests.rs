@@ -100,6 +100,7 @@ impl Rig {
             &|id, args, owner| self.dispatch(id, args, owner),
             ready,
             &|event| {
+                let event = json!(event);
                 assert_eq!(event["snapshot"]["revision"], self.revision());
                 assert_eq!(event["replaces_document"], false);
                 self.events.fetch_add(1, Ordering::SeqCst);
@@ -117,16 +118,16 @@ impl Rig {
         if let Some(reply) = super::super::dispatch_skill(id, args) {
             return reply.map_err(|_| Error::ToolFailed);
         }
-        use crate::agent_tools::project_mutation::{Request, execute};
+        use crate::agent_tools::project_mutation::{Request, execute_compact};
         let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
-        execute(self.app.state(), request).map_err(|_| Error::ToolFailed)
+        execute_compact(self.app.state(), request).map_err(|_| Error::ToolFailed)
     }
 
     fn client<'a>(
         &'a self,
         dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
         ready: &'a dyn Fn(permit::Preflight) -> bool,
-        notify: &'a dyn Fn(Value) -> bool,
+        notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
     ) -> Client<'a> {
         Client {
             host: &self.host,
@@ -903,7 +904,7 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
             &|id, args, owner| rig.dispatch(id, args, owner),
             &|_| true,
             &|event| {
-                events.borrow_mut().push(event);
+                events.borrow_mut().push(json!(event));
                 true
             },
         )
@@ -920,7 +921,11 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["replaces_document"], false);
     let snap = &events[0]["snapshot"];
-    assert_eq!(snap["dsl_source"], source);
+    let patch = &snap["edit_patch"];
+    assert_eq!(patch["base"]["content_epoch"], before["content_epoch"]);
+    assert_eq!(patch["prefix"], source.encode_utf16().count() as u64);
+    assert_eq!(patch["suffix"], 0);
+    assert_eq!(snap["dsl_source"], "");
     assert!(snap["transaction_id"].is_null());
     let current = json!({"document_start":snap["document_start"], "revision":snap["revision"],
         "content_epoch":snap["content_epoch"], "save_epoch":snap["save_epoch"]});
@@ -946,8 +951,57 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
         apply(before),
         Err(crate::commands::ClipClockError::Stale)
     ));
-    assert_eq!(apply(current).unwrap().revision, rig.revision());
+    let reply = serde_json::to_value(apply(current).unwrap()).unwrap();
+    assert_eq!(reply["revision"], rig.revision());
+    assert!(reply["edit_patch"].is_object());
     assert_ne!(rig.source(), source);
+}
+
+#[test]
+fn desktop_terminal_edit_and_undo_publish_exact_base_patches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let initial = rig.source();
+    let events = std::cell::RefCell::new(Vec::new());
+    let run = |request: Value| {
+        let source = rig.source();
+        let revision = rig.revision();
+        let reply = rig
+            .client(
+                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|_| true,
+                &|event| {
+                    events.borrow_mut().push(json!(event));
+                    true
+                },
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(reply["ok"], true, "{reply}");
+        let event = events.borrow_mut().pop().unwrap();
+        let snapshot = &event["snapshot"];
+        let patch = &snapshot["edit_patch"];
+        assert_eq!(patch["base"]["revision"], revision);
+        assert_eq!(snapshot["authored"]["project"]["clips"], json!([]));
+        let prefix = patch["prefix"].as_u64().unwrap() as usize;
+        let suffix = patch["suffix"].as_u64().unwrap() as usize;
+        let mut source = source.encode_utf16().collect::<Vec<_>>();
+        source.splice(
+            prefix..source.len() - suffix,
+            snapshot["dsl_source"].as_str().unwrap().encode_utf16(),
+        );
+        assert_eq!(String::from_utf16(&source).unwrap(), rig.source());
+    };
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"move",
+        "calls":[placement_move(&rig,"2:1")]
+    }));
+    assert_ne!(rig.source(), initial);
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"undo",
+        "calls":[{"tool":"undo","args":{"expected_revision":rig.revision()}}]
+    }));
+    assert_eq!(rig.source(), initial);
 }
 
 #[test]

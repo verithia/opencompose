@@ -27,7 +27,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::agent_tools::project_query::validation_value;
 use crate::agent_tools::separation::{SeparateStemsArgs, SeparateStemsMode};
 use crate::ai_service::AiError;
-use crate::commands;
+use crate::commands::{
+    self,
+    clip_reply::EditReply,
+    shared::{DocumentBase, ProjectSnapshot},
+};
 use crate::midi_commands;
 use crate::state::{AppState, HTTP_BATCH_OWNER};
 use crate::tool_registry::arguments::ToolArguments;
@@ -1631,18 +1635,21 @@ fn baseline_project<'a>(
 /// The document and revision a tool call starts from.
 struct ChangeBaseline {
     project: oc_dsl::ast::Project,
-    revision: u64,
+    stamp: DocumentBase,
 }
 
 /// The revision a tool's result reports publishing, read at the JSON boundary.
 #[derive(Clone, Copy)]
-struct PublishedRevision(u64);
+struct PublishedRevision {
+    revision: u64,
+    epoch: Option<u64>,
+}
 
 fn published_revision(result: &Value) -> Option<PublishedRevision> {
-    let revision = result.get("revision")?;
-    serde_json::from_value::<u64>(revision.clone())
-        .ok()
-        .map(PublishedRevision)
+    Some(PublishedRevision {
+        revision: result.get("revision")?.as_u64()?,
+        epoch: result.get("content_epoch").and_then(Value::as_u64),
+    })
 }
 
 fn changes_baseline(state: &AppState, tool: &str, attach_changes: bool) -> Option<ChangeBaseline> {
@@ -1655,7 +1662,7 @@ fn changes_baseline(state: &AppState, tool: &str, attach_changes: bool) -> Optio
     let project = baseline_project(&inner, tool)?.clone();
     Some(ChangeBaseline {
         project,
-        revision: inner.revision,
+        stamp: DocumentBase::capture(&inner),
     })
 }
 
@@ -1672,7 +1679,14 @@ fn tool_changes(
     // A document that moved after the tool reported it is no longer the tool's
     // result, so its edit would be attributed to the wrong caller. A result
     // without a typed revision fails closed instead of skipping the check.
-    if inner.revision != published.0 || published.0 < baseline.revision {
+    let current = DocumentBase::capture(&inner);
+    if inner.revision != published.revision
+        || published.revision < baseline.stamp.revision
+        || published
+            .epoch
+            .is_some_and(|epoch| epoch != inner.content_epoch)
+        || current == baseline.stamp
+    {
         return None;
     }
     describe_edit(&baseline.project, &inner.project)
@@ -1705,6 +1719,25 @@ fn dispatch_with_policy(
     let state = state(app);
     guard_mutation(&state, &tool, args, caller)?;
     let baseline = changes_baseline(&state, &tool, options.attach_changes);
+    let desktop = may_publish_project(&tool)
+        && tool != "transaction_begin"
+        && publishes_to_desktop(app)
+        && crate::state::is_external_caller(caller);
+    let replaces_document = matches!(tool.as_str(), "project_new" | "project_open");
+    let before = (desktop && !replaces_document)
+        .then(|| {
+            let inner = state.lock_inner();
+            if matches!(tool.as_str(), "transaction_commit" | "transaction_rollback") {
+                inner
+                    .transaction_base_snapshot()
+                    .map(DesktopProjectBase::from_snapshot)
+            } else if inner.transaction.is_none() {
+                Some(DesktopProjectBase::capture(&inner))
+            } else {
+                None
+            }
+        })
+        .flatten();
     let acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(caller));
     let mut result = dispatch_tool(
         app,
@@ -1725,9 +1758,17 @@ fn dispatch_with_policy(
     // file is the durable record the next process reads. A write that failed is
     // put into the result, so the model does not report a save that did not happen.
     crate::project_persist::after_tool(&state, &tool, &mut result);
-    let notification = external_project_notification(&state.lock_inner(), &tool, caller, &result);
-    if let Some(notification) = notification
-        && let Err(error) = app.emit("agent_project_changed", notification)
+    let update = if desktop {
+        let inner = state.lock_inner();
+        capture_external_project_update(&inner, &tool, caller, &result, before.as_ref())
+    } else {
+        None
+    };
+    if let Some(update) = update
+        && let Err(error) = app.emit(
+            "agent_project_changed",
+            &update.into_notification(before.as_ref()),
+        )
     {
         log::warn!("External project edit could not notify the GUI: {error}");
         if let Some(object) = result.as_object_mut() {
@@ -1740,14 +1781,96 @@ fn dispatch_with_policy(
     })
 }
 
-/// External batches publish one committed snapshot; the panel publishes its
-/// own snapshots after each tool and must not race a duplicate event.
-fn external_project_notification(
+pub(crate) fn publishes_to_desktop(app: &AppHandle) -> bool {
+    app.try_state::<crate::startup::RunMode>()
+        .is_none_or(|mode| mode.is_desktop())
+}
+
+pub(crate) fn may_publish_project(tool: &str) -> bool {
+    is_mutation_tool(tool)
+        || matches!(
+            tool,
+            "transaction_commit" | "transaction_rollback" | "project_save"
+        )
+}
+
+/// The state the editor can reconcile an ordinary agent notification against.
+pub(crate) struct DesktopProjectBase {
+    stamp: DocumentBase,
+    snapshot: ProjectSnapshot,
+}
+
+impl DesktopProjectBase {
+    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
+        Self::from_snapshot(commands::shared::snapshot_for_publication(inner))
+    }
+
+    fn from_snapshot(snapshot: ProjectSnapshot) -> Self {
+        Self {
+            stamp: DocumentBase::from_snapshot(&snapshot),
+            snapshot,
+        }
+    }
+
+    pub(crate) fn is_current(&self, inner: &crate::state::AppStateInner) -> bool {
+        self.stamp == DocumentBase::capture(inner)
+            && self.snapshot.transaction_id
+                == inner.transaction.as_ref().map(|transaction| transaction.id)
+            && self.snapshot.dirty == inner.dirty
+    }
+
+    pub(crate) fn into_reply(self, before: Option<&Self>) -> EditReply {
+        if let Some(before) = before {
+            EditReply::between(before.stamp, &before.snapshot, self.snapshot)
+        } else {
+            self.snapshot.into()
+        }
+    }
+
+    pub(crate) fn reply_since(&self, before: Option<&Self>) -> EditReply {
+        if let Some(before) = before {
+            EditReply::between_borrowed(before.stamp, &before.snapshot, &self.snapshot)
+        } else {
+            self.snapshot.clone().into()
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct DesktopProjectNotification {
+    pub(crate) snapshot: EditReply,
+    pub(crate) replaces_document: bool,
+}
+
+struct ExternalProjectUpdate {
+    after: DesktopProjectBase,
+    replaces_document: bool,
+}
+
+impl ExternalProjectUpdate {
+    fn source(&self) -> &str {
+        &self.after.snapshot.dsl_source
+    }
+
+    fn into_notification(self, before: Option<&DesktopProjectBase>) -> DesktopProjectNotification {
+        DesktopProjectNotification {
+            snapshot: self
+                .after
+                .into_reply(before.filter(|_| !self.replaces_document)),
+            replaces_document: self.replaces_document,
+        }
+    }
+}
+
+/// External batches publish one committed edit; the panel publishes its own
+/// provisional edits after each tool and must not race a duplicate event.
+fn capture_external_project_update(
     inner: &crate::state::AppStateInner,
     tool: &str,
     caller: &str,
     result: &Value,
-) -> Option<Value> {
+    before: Option<&DesktopProjectBase>,
+) -> Option<ExternalProjectUpdate> {
     let saved = tool == "project_save"
         && result["path"]["published"] == true
         && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
@@ -1755,16 +1878,21 @@ fn external_project_notification(
             .as_u64()
             .is_some_and(|revision| revision >= inner.document_start);
     if !crate::state::is_external_caller(caller)
-        || !(is_mutation_tool(tool) || saved)
+        || !may_publish_project(tool)
+        || (tool == "project_save" && !saved)
         || inner.transaction.is_some()
         || result.get("ok").and_then(Value::as_bool) == Some(false)
     {
         return None;
     }
-    Some(json!({
-        "snapshot": commands::shared::snapshot(inner),
-        "replaces_document": matches!(tool, "project_new" | "project_open"),
-    }))
+    let replaces_document = matches!(tool, "project_new" | "project_open");
+    if !replaces_document && before.is_some_and(|base| base.is_current(inner)) {
+        return None;
+    }
+    Some(ExternalProjectUpdate {
+        after: DesktopProjectBase::capture(inner),
+        replaces_document,
+    })
 }
 
 /// Reject a mutation planned against an older project version, or one a caller
@@ -3450,8 +3578,15 @@ fn dispatch_tool(
         | ToolId::Redo => {
             let request = crate::agent_tools::project_mutation::Request::decode(id, args)
                 .map_err(|error| error.to_string())?;
-            crate::agent_tools::project_mutation::execute(state(app), request)
-                .map_err(ToolError::from)
+            match reply_projection {
+                ReplyProjection::Snapshot => {
+                    crate::agent_tools::project_mutation::execute(state(app), request)
+                }
+                ReplyProjection::AgentReceipt => {
+                    crate::agent_tools::project_mutation::execute_compact(state(app), request)
+                }
+            }
+            .map_err(ToolError::from)
         }
         ToolId::TempoMapSet => {
             tempo_map_set_request(state(app).inner(), args).map_err(ToolError::from)
@@ -6666,7 +6801,9 @@ providers:
     #[test]
     fn a_mutating_tool_result_carries_typed_changes_and_a_read_only_one_does_not() {
         let state = panel_state(PRODUCER_PROJECT);
-        let before = state.lock_inner().project.clone();
+        let baseline = changes_baseline(&state, "project_set_tempo", true).unwrap();
+        let unchanged = published_revision(&json!({"revision":0,"content_epoch":0}));
+        assert!(tool_changes(&state, Some(&baseline), unchanged).is_none());
         {
             let mut inner = state.lock_inner();
             let old = inner.project.clone();
@@ -6678,10 +6815,6 @@ providers:
             )
             .unwrap();
         }
-        let baseline = ChangeBaseline {
-            project: before.clone(),
-            revision: 0,
-        };
         let changed = json!({"revision": 1});
         let published = published_revision(&changed);
         let changes = tool_changes(&state, Some(&baseline), published).unwrap();
@@ -8349,7 +8482,8 @@ providers:
         let result = project_save_result(saved).unwrap();
         let mut inner = state.lock_inner();
         let notify = |inner: &crate::state::AppStateInner| {
-            external_project_notification(inner, "project_save", HTTP_BATCH_OWNER, &result)
+            capture_external_project_update(inner, "project_save", HTTP_BATCH_OWNER, &result, None)
+                .map(|update| json!(update.into_notification(None)))
         };
         let event = notify(&inner).unwrap();
         assert_eq!(event["replaces_document"], false);
@@ -8374,36 +8508,106 @@ providers:
         let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
         let mut inner = state.lock_inner();
         let ok = json!({"revision":inner.revision});
-        assert!(external_project_notification(&inner, "tracks_mix", "panel:test", &ok).is_none());
         assert!(
-            external_project_notification(&inner, "project_get", HTTP_BATCH_OWNER, &ok).is_none()
+            capture_external_project_update(&inner, "tracks_mix", "panel:test", &ok, None)
+                .is_none()
         );
         assert!(
-            external_project_notification(
+            capture_external_project_update(&inner, "project_get", HTTP_BATCH_OWNER, &ok, None)
+                .is_none()
+        );
+        assert!(
+            capture_external_project_update(
                 &inner,
                 "tracks_mix",
                 HTTP_BATCH_OWNER,
-                &json!({"ok":false})
+                &json!({"ok":false}),
+                None,
             )
             .is_none()
         );
-        let edit =
-            external_project_notification(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok).unwrap();
+        let update =
+            capture_external_project_update(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok, None)
+                .unwrap();
+        let edit = json!(update.into_notification(None));
         assert_eq!(edit["snapshot"]["revision"], inner.revision);
         assert_eq!(edit["replaces_document"], false);
         // A client bound to a saved conversation is still external to the panel.
         let bound = crate::state::http_session_owner("abc123");
-        assert!(external_project_notification(&inner, "tracks_mix", &bound, &ok).is_some());
-        assert_eq!(
-            external_project_notification(&inner, "project_open", HTTP_BATCH_OWNER, &ok).unwrap()["replaces_document"],
-            true
+        assert!(capture_external_project_update(&inner, "tracks_mix", &bound, &ok, None).is_some());
+        assert!(
+            capture_external_project_update(&inner, "project_open", HTTP_BATCH_OWNER, &ok, None)
+                .unwrap()
+                .replaces_document
         );
         inner
             .begin_transaction("batch".into(), HTTP_BATCH_OWNER.into())
             .unwrap();
         assert!(
-            external_project_notification(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok).is_none()
+            capture_external_project_update(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok, None)
+                .is_none()
         );
+    }
+
+    #[test]
+    fn agent_baseline_does_not_consume_the_desktop_score_receipt() {
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        let mut inner = state.lock_inner();
+        commands::set_tempo_inner(&mut inner, 132.0).unwrap();
+        let baseline = DesktopProjectBase::capture(&inner).into_reply(None);
+        assert!(json!(baseline).get("edit_patch").is_none());
+        let command_reply = EditReply::from(commands::shared::snapshot(&inner));
+        assert!(json!(command_reply).get("edit_patch").is_some());
+    }
+
+    #[test]
+    fn external_no_op_stays_quiet_and_batch_close_publishes_against_its_start() {
+        let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
+        let mut inner = state.lock_inner();
+        let base = DesktopProjectBase::capture(&inner);
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                HTTP_BATCH_OWNER,
+                &json!({"revision":inner.revision}),
+                Some(&base),
+            )
+            .is_none()
+        );
+
+        for tool in ["transaction_commit", "transaction_rollback"] {
+            inner
+                .begin_transaction("test edit".into(), HTTP_BATCH_OWNER.into())
+                .unwrap();
+            let base = inner
+                .transaction_base_snapshot()
+                .map(DesktopProjectBase::from_snapshot)
+                .unwrap();
+            inner.project.properties.tempo += 5.0;
+            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.bump_revision();
+            if tool == "transaction_commit" {
+                inner.commit_transaction().unwrap();
+            } else {
+                inner.rollback_transaction().unwrap();
+            }
+            let update = capture_external_project_update(
+                &inner,
+                tool,
+                HTTP_BATCH_OWNER,
+                &json!({"revision":inner.revision}),
+                Some(&base),
+            )
+            .unwrap();
+            let reply = json!(update.into_notification(Some(&base)));
+            assert_eq!(
+                reply["snapshot"]["edit_patch"]["base"]["revision"],
+                base.snapshot.revision
+            );
+            assert_eq!(reply["snapshot"]["revision"], inner.revision);
+            assert_eq!(reply["snapshot"]["project"]["tracks"], json!([]));
+        }
     }
 
     #[test]

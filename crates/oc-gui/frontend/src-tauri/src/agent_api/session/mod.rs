@@ -1,6 +1,9 @@
 //! A capability-scoped adapter on the existing listener. A terminal operation
 //! never starts a provider turn or adopts a transaction it found open.
-use super::{AppHandle, AppState, Emitter, Manager, VERSION, Value, json, make_token};
+use super::{
+    AppHandle, AppState, DesktopProjectNotification, Emitter, Manager, VERSION, Value, json,
+    make_token,
+};
 use crate::project_ownership::ProjectLease;
 use crate::{
     ai::sessions::{BoundProject, SessionMeta, Store},
@@ -452,7 +455,7 @@ struct Client<'a> {
     requests: &'a Requests,
     dispatch: &'a dyn Fn(crate::tool_registry::ToolId, &Value, &str) -> Result<Value>,
     ready: &'a dyn Fn(permit::Preflight) -> bool,
-    notify: &'a dyn Fn(Value) -> bool,
+    notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
 }
 
 impl Client<'_> {

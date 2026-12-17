@@ -26,8 +26,8 @@ pub struct LibraryListing {
     pub replaced: bool,
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Duplicate a project preset.
-#[tauri::command]
 pub fn duplicate_preset(
     name: String,
     new_name: String,
@@ -40,6 +40,7 @@ pub fn duplicate_preset(
         &new_name,
         reassign.unwrap_or(true),
     )
+}
 }
 
 pub(crate) fn duplicate_preset_inner(
@@ -58,8 +59,8 @@ pub(crate) fn duplicate_preset_inner(
     Ok(snapshot(inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Save one track's patch as a new preset and point that track at it.
-#[tauri::command]
 pub fn save_track_preset_as_new(
     track_index: usize,
     state: State<AppState>,
@@ -74,15 +75,17 @@ pub fn save_track_preset_as_new(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Rename a project preset.
-#[tauri::command]
 pub fn rename_preset(
     name: String,
     new_name: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     rename_preset_inner(&mut state.lock_inner(), &name, &new_name)
+}
 }
 
 pub(crate) fn rename_preset_inner(

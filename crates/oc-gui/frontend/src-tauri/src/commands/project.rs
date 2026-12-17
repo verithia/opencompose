@@ -17,9 +17,15 @@ use crate::state::{AppState, AppStateInner};
 use crate::state::{UndoEdit, UndoScope};
 use oc_audio::bounded_file::ReadError;
 
+use super::clip_reply::{EditReply, Patch};
 use super::patch::clone_track_preset;
 use super::plugin_host::warm_transport_plugins;
-use super::shared::{ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot};
+use super::shared::{
+    DocumentBase, ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot,
+};
+
+mod source_edit;
+use source_edit::SourcePatch;
 
 fn has_active_take(inner: &AppStateInner) -> bool {
     inner.audio.recorder.recording() || inner.audio.midi_recorder.recording()
@@ -427,35 +433,55 @@ pub(crate) fn install_clip_project_leased(
 
 #[tauri::command]
 pub async fn update_clip_source(
-    source: String,
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
     expected_revision: u64,
     state: State<'_, AppState>,
+) -> Result<EditReply, String> {
+    apply_clip_source(source, source_patch, expected_revision, &state)
+        .await
+        .map(Into::into)
+}
+
+async fn apply_clip_source(
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
+    expected_revision: u64,
+    state: &AppState,
 ) -> Result<ProjectSnapshot, String> {
-    let previous = {
+    let (base, previous, source) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         if inner.revision != expected_revision {
-            return Err("The document changed. Reload before applying.".into());
+            return Err(source_edit::STALE.into());
         }
-        inner
+        let previous = &inner
             .authored
             .as_ref()
             .ok_or("Open a clip project first.")?
-            .project
-            .clone()
+            .project;
+        let source = source_edit::resolve(&inner, source, source_patch)?;
+        (DocumentBase::capture(&inner), previous.clone(), source)
     };
     let next = run_blocking(move || {
         crate::state::clip_document::Candidate::parse_edit(source, &previous).map_err(|e| e.message)
     })
     .await?;
     let mut inner = state.lock_inner();
+    if !base.matches(&inner) {
+        return Err(source_edit::STALE.into());
+    }
+    let patch = Patch::capture(&inner, &next);
     inner.commit_clip(
         next,
         UndoEdit::new("Clip source", UndoScope::Project),
         expected_revision,
         None,
     )?;
-    Ok(snapshot(&inner))
+    Ok(ProjectSnapshot {
+        edit_patch: patch,
+        ..snapshot(&inner)
+    })
 }
 
 #[tauri::command]
@@ -1618,6 +1644,8 @@ fn save_with_retirement(
     let revision = request
         .revision
         .saturating_add(u64::from(request.relocated && published.is_some()));
+    // Relocation can rewrite media throughout the document against a new
+    // resource root. Hydrate that publication only while the save still owns it.
     let saved_snapshot = if request.relocated && published.is_some() {
         let inner = state.lock_inner();
         (inner.revision == revision
@@ -1859,10 +1887,14 @@ pub fn parse_dsl(source: String) -> Result<ast::Project, String> {
 }
 
 #[tauri::command]
-pub fn update_dsl(source: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
+pub fn update_dsl(
+    source: Option<String>,
+    source_patch: Option<SourcePatch>,
+    state: State<AppState>,
+) -> Result<EditReply, String> {
     let mut inner = state.lock_inner();
-    let (snapshot, _) = update_dsl_inner(source, &mut inner)?;
-    Ok(snapshot)
+    let source = source_edit::resolve(&inner, source, source_patch)?;
+    update_dsl_inner(source, &mut inner).map(|(after, _)| after.into())
 }
 
 /// Replaces the whole document with saved DSL as one labelled undo entry,
@@ -1913,23 +1945,20 @@ pub(crate) fn update_dsl_inner(
     inner.require_score()?;
     let mut new_project = oc_dsl::parse(&source).map_err(|e| format!("{}", e))?;
     oc_dsl::instruments::apply_defaults(&mut new_project);
-    let old_project = std::mem::replace(&mut inner.project, new_project);
-    // resync_with_undo will re-serialize, but we want the user's exact source text
-    resync_with_undo(
-        inner,
-        old_project,
-        UndoEdit::new("DSL edit", UndoScope::Project),
-    )?;
-    // Override the serialized DSL with the user's exact input (preserves
+    // Keep the user's exact input (preserves
     // formatting), unless parsing injected a default instrument preset: that
     // choice must stay visible in the DSL the user and the model read back.
-    let injected = inner.project.presets.iter().any(|preset| {
+    let injected = new_project.presets.iter().any(|preset| {
         !source.contains(&format!("@preset {}", preset.name))
             && !source.contains(&format!("@kit {}", preset.name))
     });
-    if !injected {
-        inner.dsl_source = source;
-    }
+    let old_project = std::mem::replace(&mut inner.project, new_project);
+    super::shared::resync_score_source_with_undo(
+        inner,
+        old_project,
+        (!injected).then_some(source),
+        UndoEdit::new("DSL edit", UndoScope::Project),
+    )?;
     let root = inner
         .file_path
         .as_deref()
@@ -1938,7 +1967,7 @@ pub(crate) fn update_dsl_inner(
     let snapshot = snapshot(&*inner);
     Ok((snapshot, root))
 }
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn add_track(
     name: String,
     instrument_category: String,
@@ -1964,7 +1993,9 @@ pub fn add_track(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a plugin preset and the track that plays it as one document edit.
 ///
 /// Saving the preset, adding the track and assigning the preset as separate
@@ -1974,7 +2005,6 @@ pub fn add_track(
 /// The arguments mirror the panel's request fields; grouping them would change
 /// the IPC payload.
 #[allow(clippy::too_many_arguments)]
-#[tauri::command]
 pub fn add_instrument_track(
     preset_name: String,
     source: String,
@@ -1995,6 +2025,7 @@ pub fn add_instrument_track(
         instrument_category,
         instrument_name,
     )
+}
 }
 
 /// The command body without the Tauri wrapper. Shared with tests; the
@@ -2167,14 +2198,15 @@ pub fn create_track_checked(
     Ok(snapshot(inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Duplicate a track; the copy gets its own preset so later edits stay local.
-#[tauri::command]
 pub fn duplicate_track(
     track_index: usize,
     name: String,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     duplicate_track_inner(&mut state.lock_inner(), track_index, &name)
+}
 }
 
 /// The track and its preset copy land in one undo entry.
@@ -2233,7 +2265,7 @@ pub(crate) fn duplicate_track_in_project(
     Ok(project.tracks.len() - 1)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn remove_track(track_index: usize, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
@@ -2248,28 +2280,34 @@ pub fn remove_track(track_index: usize, state: State<AppState>) -> Result<Projec
     )?;
     Ok(snapshot(&inner))
 }
-#[tauri::command]
+}
+crate::commands::score_ipc::score_command! {[]
 pub fn set_tempo(tempo: f64, state: State<AppState>) -> Result<ProjectSnapshot, String> {
+    let mut inner = state.lock_inner();
+    set_tempo_inner(&mut inner, tempo)?;
+    Ok(snapshot(&inner))
+}
+}
+
+pub(crate) fn set_tempo_inner(inner: &mut AppStateInner, tempo: f64) -> Result<(), String> {
     if tempo < SCORE_TEMPO_EDIT_MIN_BPM || !valid_tempo(tempo) {
         return Err(format!(
             "Tempo must be {SCORE_TEMPO_EDIT_MIN_BPM}-{} BPM",
             PROJECT_TEMPO_BPM.end()
         ));
     }
-    let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
     inner.project.properties.tempo = tempo;
     resync_with_undo(
-        &mut inner,
+        inner,
         old_project,
         UndoEdit::new("tempo", UndoScope::Transport),
-    )?;
-    Ok(snapshot(&inner))
+    )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the project's export choices as one undoable edit, so the `export:`
 /// block shows the format the dialog last wrote and a reload keeps it.
-#[tauri::command]
 pub fn set_export_settings(
     settings: ExportSettings,
     state: State<AppState>,
@@ -2305,15 +2343,17 @@ pub fn set_export_settings(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the whole tempo map as one undoable edit. An empty map returns to
 /// the project BPM.
-#[tauri::command]
 pub fn set_tempo_map(
     points: Vec<TempoPoint>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_tempo_map_inner(&mut state.lock_inner(), points)
+}
 }
 
 pub(crate) fn set_tempo_map_inner(
@@ -2344,14 +2384,15 @@ pub(crate) fn apply_tempo_map(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the whole meter map as one undoable edit. Arranged content keeps
 /// its absolute musical time, as it does for a base-meter change.
-#[tauri::command]
 pub fn set_time_sig_map(
     points: Vec<TimeSigPoint>,
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     set_time_sig_map_inner(&mut state.lock_inner(), points)
+}
 }
 
 pub(crate) fn set_time_sig_map_inner(
@@ -2383,7 +2424,7 @@ pub(crate) fn apply_time_sig_map(
     Ok(())
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn set_time_signature(
     numerator: u8,
     denominator: u8,
@@ -2401,6 +2442,7 @@ pub fn set_time_signature(
         UndoEdit::new("time signature", UndoScope::Transport),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Set the project's base meter. A bar-1 meter-map point shadows the base meter,
@@ -2534,17 +2576,25 @@ fn remap_gain_automation(
     Ok(())
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn set_project_name(name: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
+    set_project_name_inner(&mut inner, name)?;
+    Ok(snapshot(&inner))
+}
+}
+
+pub(crate) fn set_project_name_inner(
+    inner: &mut AppStateInner,
+    name: String,
+) -> Result<(), String> {
     let old_project = inner.project.clone();
-    inner.project.name = Some(name.clone());
+    inner.project.name = Some(name);
     resync_with_undo(
-        &mut inner,
+        inner,
         old_project,
         UndoEdit::new("project name", UndoScope::Project),
-    )?;
-    Ok(snapshot(&inner))
+    )
 }
 /// Undo state sent to frontend for display.
 #[derive(Debug, Clone, Serialize)]
@@ -2556,19 +2606,27 @@ pub struct UndoState {
 /// Undo for the agent's `undo` tool, which may step back inside its own batch.
 pub fn undo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
-    let label = inner.undo_step()?;
-    log::info!("Undo: {}", label);
-    inner.sync_history();
+    step_agent_history(&mut inner, true)?;
     Ok(snapshot(&inner))
 }
 
 /// Redo for the agent's `redo` tool.
 pub fn redo(state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
-    let label = inner.redo_step()?;
-    log::info!("Redo: {}", label);
-    inner.sync_history();
+    step_agent_history(&mut inner, false)?;
     Ok(snapshot(&inner))
+}
+
+pub(crate) fn step_agent_history(inner: &mut AppStateInner, undo: bool) -> Result<(), String> {
+    if undo {
+        let label = inner.undo_step()?;
+        log::info!("Undo: {label}");
+    } else {
+        let label = inner.redo_step()?;
+        log::info!("Redo: {label}");
+    }
+    inner.sync_history();
+    Ok(())
 }
 
 /// Why a history step from the GUI did not run.
@@ -2586,7 +2644,7 @@ pub enum HistoryRefusal {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum HistoryStep {
     Applied {
-        snapshot: Box<ProjectSnapshot>,
+        snapshot: Box<EditReply>,
         /// The entry the step undid or redid; absent for a jump.
         #[serde(skip_serializing_if = "Option::is_none")]
         brief: Option<crate::edit_history::Brief>,
@@ -2634,21 +2692,23 @@ fn history_step(
     // A queued shortcut must still target the revision the person saw.
     // The mutation and this check share the same document lock.
     inner.check_revision(Some(expected_revision))?;
+    let refusal = match kind {
+        StepKind::Undo if !inner.undo.can_undo() => Some(HistoryRefusal::NothingToUndo),
+        StepKind::Redo if !inner.undo.can_redo() => Some(HistoryRefusal::NothingToRedo),
+        _ => None,
+    };
+    if let Some(reason) = refusal {
+        return Ok(HistoryStep::Refused { reason });
+    }
+    if let StepKind::Jump { total, .. } = kind {
+        check_history_page(&inner, total)?;
+    }
+    let base = DocumentBase::capture(&inner);
+    let before = snapshot(&inner);
     let brief = match kind {
-        StepKind::Jump { level, total } => {
-            check_history_page(&inner, total)?;
+        StepKind::Jump { level, .. } => {
             inner.restore_level(level)?;
             None
-        }
-        StepKind::Undo if !inner.undo.can_undo() => {
-            return Ok(HistoryStep::Refused {
-                reason: HistoryRefusal::NothingToUndo,
-            });
-        }
-        StepKind::Redo if !inner.undo.can_redo() => {
-            return Ok(HistoryStep::Refused {
-                reason: HistoryRefusal::NothingToRedo,
-            });
         }
         StepKind::Undo => {
             inner.undo_step()?;
@@ -2660,8 +2720,10 @@ fn history_step(
         }
     };
     inner.sync_history();
+    let after = snapshot(&inner);
+    drop(inner);
     Ok(HistoryStep::Applied {
-        snapshot: Box::new(snapshot(&inner)),
+        snapshot: Box::new(EditReply::between(base, &before, after)),
         brief,
     })
 }
@@ -2978,6 +3040,129 @@ mod history_step_tests {
     }
 
     #[test]
+    fn clip_source_and_history_send_sparse_publications_with_the_previous_base() {
+        let source = r#"// 🎛 Opening
+@clip a | length: 1q
+@clip b | length: 1q
+@track row
+  clip: a [0 - 1]
+  clip: b [1 - 2]
+"#;
+        let edited = source.replace("Opening", "Closing");
+        let temporary = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                temporary.path().join("History.ocp"),
+                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let base = DocumentBase::capture(&state.lock_inner());
+        let patch = serde_json::from_value(serde_json::json!({
+            "base": base,
+            "source_units": source.encode_utf16().count(),
+            "edits": [["// 🎛 ".encode_utf16().count(), 4, "Clos"]],
+        }))
+        .unwrap();
+        let publication = tauri::async_runtime::block_on(apply_clip_source(
+            None,
+            Some(patch),
+            base.revision,
+            &state,
+        ))
+        .unwrap();
+        let wire = serde_json::to_value(EditReply::from(publication)).unwrap();
+        assert_eq!(
+            wire["edit_patch"]["base"],
+            serde_json::to_value(base).unwrap()
+        );
+        assert_eq!(wire["authored"]["project"]["clips"], serde_json::json!([]));
+        assert_eq!(wire["authored"]["project"]["tracks"], serde_json::json!([]));
+        assert_eq!(wire["edit_patch"]["prefix"], "// 🎛 ".encode_utf16().count());
+        assert_eq!(wire["dsl_source"], "Clos");
+        let requests = crate::ai_service::Requests::default();
+        for (kind, expected) in [
+            (StepKind::Undo, source),
+            (StepKind::Redo, edited.as_str()),
+            (StepKind::Jump { level: 0, total: 1 }, source),
+        ] {
+            let base = DocumentBase::capture(&state.lock_inner());
+            let reply = history_step(&state, &requests, kind, base.revision).unwrap();
+            let wire = serde_json::to_value(reply).unwrap();
+            assert_eq!(wire["status"], "applied");
+            let after = &wire["snapshot"];
+            assert_eq!(
+                after["edit_patch"]["base"],
+                serde_json::to_value(base).unwrap()
+            );
+            assert_eq!(after["authored"]["project"]["clips"], serde_json::json!([]));
+            assert_eq!(
+                after["authored"]["project"]["tracks"],
+                serde_json::json!([])
+            );
+            assert_eq!(state.lock_inner().dsl_source, expected);
+        }
+    }
+
+    #[test]
+    fn score_source_and_history_omit_the_unchanged_score_columns() {
+        let state = AppState::new();
+        let source = r#"@project "Tempo"
+  tempo: 131
+@preset keys
+  source: soundfont
+  program: 0
+@track keys | preset: keys, instrument: piano/acoustic_grand
+"#;
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        update_dsl_inner(source.into(), &mut inner).unwrap();
+        let before = DocumentBase::capture(&inner);
+        let edited = source.replace("131", "132");
+        let (after, _) = update_dsl_inner(edited.clone(), &mut inner).unwrap();
+        assert_eq!(inner.dsl_source, edited);
+        let wire = serde_json::to_value(EditReply::from(after)).unwrap();
+        assert!(wire.get("authored").is_none());
+        assert_eq!(
+            wire["edit_patch"]["base"],
+            serde_json::to_value(before).unwrap()
+        );
+        let check_tempo = |wire: &serde_json::Value, tempo: f64| {
+            let headers = wire["edit_patch"]["score"]["headers"].as_array().unwrap();
+            let field = headers.iter().find(|pair| pair[0] == "properties").unwrap();
+            assert_eq!(
+                field[1]["Fields"]["put"],
+                serde_json::json!([["tempo", {"Set": tempo}]])
+            );
+        };
+        check_tempo(&wire, 132.0);
+        assert_eq!(wire["edit_patch"]["score"]["tracks"]["length"], 1);
+        assert_eq!(wire["project"]["tracks"], serde_json::json!([]));
+        assert_eq!(wire["project"]["presets"], serde_json::json!([]));
+        assert_eq!(wire["dsl_source"], "2");
+        let before = DocumentBase::capture(&inner);
+        drop(inner);
+        let answer = history_step(
+            &state,
+            &crate::ai_service::Requests::default(),
+            StepKind::Undo,
+            before.revision,
+        )
+        .unwrap();
+        let wire = serde_json::to_value(answer).unwrap();
+        assert_eq!(
+            wire["snapshot"]["edit_patch"]["base"],
+            serde_json::to_value(before).unwrap()
+        );
+        check_tempo(&wire["snapshot"], 131.0);
+    }
+
+    #[test]
     fn a_stale_gui_step_never_moves_the_current_history_cursor() {
         let state = edited();
         let requests = crate::ai_service::Requests::default();
@@ -3079,10 +3264,10 @@ mod history_step_tests {
         assert_eq!(state.lock_inner().project.properties.tempo, 133.0);
         state.rollback_transaction().unwrap();
         let step = current_step(&state, &requests, StepKind::Undo).unwrap();
-        let HistoryStep::Applied { brief, snapshot } = step else {
+        let HistoryStep::Applied { brief, .. } = step else {
             panic!("the undo runs once the batch is gone");
         };
-        assert_eq!(snapshot.project.properties.tempo, 120.0);
+        assert_eq!(state.lock_inner().project.properties.tempo, 120.0);
         let brief = brief.unwrap();
         assert_eq!(
             brief.changes.changes,

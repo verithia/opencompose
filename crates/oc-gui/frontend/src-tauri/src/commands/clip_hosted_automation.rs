@@ -1,10 +1,11 @@
 //! Capture a live hosted control and insert one source-preserving authored edit.
 use super::{
+    clip_reply::EditReply,
     clip_scoped::{Base, Ids, publication},
     plugin_host::{
         NativePluginTouch, load_plugin_for_preset_blocking, on_main, read_native_control,
     },
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::state::{
     AppState, AppStateInner,
@@ -16,9 +17,8 @@ use oc_dsl::{
     ast::{Curve, TimeRange},
     authored::{
         AutomationClip, AutomationPoint, BoundaryFades, ClipContent, ClipDefinition, ClipId,
-        HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId, PointId, Project,
-        ProjectRange, StepMode, TrackId, TrackRow, Value, lowering::performance_key,
-        parse_document,
+        Document, HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId, PointId,
+        Project, ProjectRange, StepMode, TrackId, TrackRow, Value, lowering::performance_key,
     },
     position::Position,
     units::Rational,
@@ -343,7 +343,7 @@ pub(crate) async fn create_clip_hosted_automation(
     request: CaptureRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     let owner = request.target;
     let parameter = request.parameter_id;
     let touch = request.touch;
@@ -382,11 +382,14 @@ pub(crate) async fn create_clip_hosted_automation(
     let next = run_blocking(move || Ok(stage(project, &source, owner, request.range, capture)))
         .await
         .map_err(publication)??;
-    owner.base.publish(
-        &mut state.lock_inner(),
-        Some(next),
-        "create hosted automation clip",
-    )
+    owner
+        .base
+        .publish(
+            &mut state.lock_inner(),
+            Some(next),
+            "create hosted automation clip",
+        )
+        .map(Into::into)
 }
 
 fn stage(
@@ -532,7 +535,7 @@ fn stage_automation(
             muted: false,
         }],
     });
-    Candidate::from_edit(project, |canonical| append_row(source, &canonical))
+    Candidate::from_edit(project, |canonical| append_row(source, canonical))
 }
 
 fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String {
@@ -546,8 +549,7 @@ fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String 
         .expect("a finite set leaves a free suffix")
 }
 
-fn append_row(source: &str, canonical: &str) -> Result<String, Issue> {
-    let document = parse_document(canonical)?;
+fn append_row(source: &str, document: &Document<'_>) -> Result<String, Issue> {
     let row = document.project.tracks.last().ok_or_else(unavailable)?;
     let span = document
         .lines
@@ -563,7 +565,7 @@ fn append_row(source: &str, canonical: &str) -> Result<String, Issue> {
     while let Some(child) = last.children.last() {
         last = child;
     }
-    let row = &canonical[block.span.start()..last.span.end()];
+    let row = &document.source.text[block.span.start()..last.span.end()];
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {

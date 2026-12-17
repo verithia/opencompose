@@ -14,8 +14,8 @@ use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope};
 
 const MAX_SMOOTHING_MS: u32 = 60_000;
 
+crate::commands::score_ipc::score_command! {[]
 /// Add one target row to the link for `source`, creating the link on first use.
-#[tauri::command]
 pub fn add_control_link_target(
     source: ControlLinkSource,
     target: ControlLinkTarget,
@@ -24,6 +24,7 @@ pub fn add_control_link_target(
     let mut inner = state.lock_inner();
     add_control_link_target_inner(&mut inner, source, target)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn add_control_link_target_inner(
@@ -59,8 +60,8 @@ pub(crate) fn add_control_link_target_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Retune one existing row; the target pair identifies the row.
-#[tauri::command]
 pub fn update_control_link_target(
     source: ControlLinkSource,
     track: String,
@@ -72,6 +73,7 @@ pub fn update_control_link_target(
     let mut inner = state.lock_inner();
     update_control_link_target_inner(&mut inner, source, &track, &param, formula, smoothing_ms)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn update_control_link_target_inner(
@@ -114,8 +116,8 @@ pub(crate) fn update_control_link_target_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Drop one row; an empty link is removed with its last row.
-#[tauri::command]
 pub fn remove_control_link_target(
     source: ControlLinkSource,
     track: String,
@@ -125,6 +127,7 @@ pub fn remove_control_link_target(
     let mut inner = state.lock_inner();
     remove_control_link_target_inner(&mut inner, &source, &track, &param)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn remove_control_link_target_inner(

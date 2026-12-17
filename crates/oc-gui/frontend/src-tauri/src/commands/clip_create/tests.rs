@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::shared::ProjectSnapshot;
 use serde_json::{Value, json};
 
 fn request(
@@ -70,8 +71,24 @@ fn instrument_creation_and_first_track_commit_as_one_edit_and_keep_source() {
     let next = base.publish(&mut inner, Some(next), "Add clip").unwrap();
     assert_eq!(inner.undo.applied_level(), 1);
     assert!(!base.matches(&inner));
-    let reference = &next.authored.unwrap().project.tracks[0].placements[0].content;
+    let reference = &next.authored.as_ref().unwrap().project.tracks[0].placements[0].content;
     assert!(matches!(reference, PlacedContent::Shared(_)));
+    let reply = serde_json::to_value(Created {
+        snapshot: next.into(),
+        track_id: track,
+        placement_id: Some(placed),
+    })
+    .unwrap();
+    assert_eq!(reply["track_id"], track.0);
+    assert_eq!(reply["placement_id"], placed.0);
+    assert_eq!(
+        reply["snapshot"]["edit_patch"]["authored"]["tracks"]["changed"],
+        json!([0])
+    );
+    assert_eq!(
+        reply["snapshot"]["edit_patch"]["authored"]["definitions"]["changed"],
+        json!([0])
+    );
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
 }

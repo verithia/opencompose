@@ -1,10 +1,11 @@
 //! Place authored content and its new definitions in one document edit.
 use super::{
     clip_instruments,
+    clip_reply::EditReply,
     clip_scoped::{Base, Ids, publication, target},
     clip_tracks::{self, TrackPosition},
     sample_market::unique_name,
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::{
     agent_tools::clips::{append_definitions, append_placement},
@@ -59,7 +60,7 @@ enum Source {
 
 #[derive(Serialize)]
 pub(crate) struct Created {
-    snapshot: ProjectSnapshot,
+    snapshot: EditReply,
     track_id: TrackId,
     placement_id: Option<PlacementId>,
 }
@@ -315,9 +316,9 @@ fn stage(
         .checked_add(1)
         .ok_or_else(|| Issue::refusal("clip.limit", "The clip revision limit was reached."))?;
     let next = Candidate::from_edit(project, |canonical| {
-        let placed = append_placement(text, &canonical, row)?;
+        let placed = append_placement(text, canonical, row)?;
         if append_new {
-            append_definitions(placed, &canonical, presets, clips, add_master)
+            append_definitions(placed, canonical, presets, clips, add_master)
         } else {
             Ok(placed)
         }
@@ -359,7 +360,7 @@ pub(crate) async fn clip_create(
                 .ok_or_else(clip_instruments::stale_inventory)
         })
         .transpose()?;
-    let snapshot = base.publish(&mut inner, Some(next), label)?;
+    let snapshot = base.publish(&mut inner, Some(next), label)?.into();
     Ok(Created {
         snapshot,
         track_id,

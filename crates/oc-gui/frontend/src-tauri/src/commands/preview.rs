@@ -12,7 +12,8 @@ use crate::audio::PlaybackState;
 use crate::preview::{PreviewSession, PreviewSide, PreviewState};
 use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope};
 
-use super::shared::{ProjectSnapshot, snapshot};
+use super::score_ipc::{desktop_score_envelope, score_command};
+use super::shared::{ProjectSnapshot, finish_score_edit_reply, snapshot, stage_score_edit_reply};
 
 /// Refusal when the document moved under an open preview.
 const MOVED: &str = "The document changed while the edit preview was open. Decline the preview and ask for a new proposal.";
@@ -22,13 +23,14 @@ const STALE: &str = "The document changed since this proposal was made, so the p
 
 /// A project snapshot with the preview the panel paints beside it.
 #[derive(Debug, Clone, Serialize)]
-pub struct PreviewSnapshot {
+pub struct PreviewSnapshot<S = ProjectSnapshot> {
     #[serde(flatten)]
-    pub snapshot: ProjectSnapshot,
+    pub snapshot: S,
     pub preview: PreviewState,
 }
+desktop_score_envelope!(PreviewSnapshot { snapshot, preview });
 
-#[tauri::command]
+score_command! {[]
 /// Begin an A/B preview session.
 pub fn preview_begin(
     new_dsl: String,
@@ -39,27 +41,31 @@ pub fn preview_begin(
     let mut inner = state.lock_inner();
     begin_inner(&mut inner, new_dsl, target_path, expected_dsl)
 }
+}
 
-#[tauri::command]
+score_command! {[]
 /// Switch the preview to one side.
 pub fn preview_show(side: String, state: State<AppState>) -> Result<PreviewSnapshot, String> {
     let side = PreviewSide::parse(&side)?;
     let mut inner = state.lock_inner();
     show_inner(&mut inner, side)
 }
+}
 
-#[tauri::command]
+score_command! {[]
 /// Accept the previewed side as the project.
 pub fn preview_accept(state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     accept_inner(&mut inner)
 }
+}
 
-#[tauri::command]
+score_command! {[]
 /// Cancel the preview.
 pub fn preview_cancel(state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     cancel_inner(&mut inner)
+}
 }
 
 #[tauri::command]
@@ -83,6 +89,7 @@ pub fn begin_inner(
             && inner.dsl_source == open.dsl()
         {
             let preview = open.view();
+            retain_visible_side(inner);
             return Ok(PreviewSnapshot {
                 snapshot: snapshot(inner),
                 preview,
@@ -153,6 +160,7 @@ pub fn show_inner(inner: &mut AppStateInner, side: PreviewSide) -> Result<Previe
     if session.side == side {
         // The requested side is already on screen: nothing to install.
         let preview = session.view();
+        retain_visible_side(inner);
         return Ok(PreviewSnapshot {
             snapshot: snapshot(inner),
             preview,
@@ -199,6 +207,10 @@ pub fn accept_inner(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String
     inner.preview = None;
     if !showing_proposal {
         install_preview_side(inner, proposal_project.clone(), proposal_dsl.clone());
+    } else {
+        // The score is already on screen. Acceptance still publishes its
+        // committed status and history without resending unchanged data.
+        retain_visible_side(inner);
     }
     inner.dsl_source = proposal_dsl;
     if let Err(reason) = inner.undo.push(
@@ -229,14 +241,23 @@ pub fn cancel_inner(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String
     };
     if inner.dsl_source != session.base_dsl {
         install_preview_side(inner, session.base_project, session.base_dsl);
+    } else {
+        retain_visible_side(inner);
     }
     inner.dirty = session.base_dirty;
     Ok(snapshot(inner))
 }
 
+fn retain_visible_side(inner: &AppStateInner) {
+    let staged = stage_score_edit_reply(inner, &inner.project, &inner.project, &inner.dsl_source);
+    finish_score_edit_reply(inner, staged);
+}
+
 fn install_preview_side(inner: &mut AppStateInner, project: oc_dsl::ast::Project, dsl: String) {
+    let staged = stage_score_edit_reply(inner, &inner.project, &project, &dsl);
     inner.audio.mark_dirty();
     super::project::install_document(inner, project, dsl);
+    finish_score_edit_reply(inner, staged);
     // A side the worker does not take now (a headless instance loads only on
     // Play) is parked, so the previous side cannot keep sounding under it.
     if inner.audio.render_dirty && inner.audio.playback_state == PlaybackState::Playing {

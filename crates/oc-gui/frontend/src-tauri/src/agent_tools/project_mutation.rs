@@ -9,7 +9,7 @@ use tauri::State;
 
 use super::project_query::validation_value;
 use crate::commands;
-use crate::state::AppState;
+use crate::state::{AppState, AppStateInner};
 use crate::tool_registry::ToolId;
 use crate::tool_registry::arguments::{
     ArgumentError, ProjectRevision, ToolArguments, empty_arguments, typed_arguments,
@@ -163,28 +163,75 @@ pub fn execute(state: State<'_, AppState>, request: Request) -> Result<Value, St
         Request::SetName(args) => commands::set_project_name(args.name, state)?,
         Request::Undo(_) => commands::undo(state)?,
         Request::Redo(_) => commands::redo(state)?,
-        Request::Edit(args) => {
-            if args.base.is_some() {
-                return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
-            }
-            let before = commands::get_dsl_source(state.clone())?;
-            let expected = args.expected_dsl.unwrap_or_else(|| before.clone());
-            let check =
-                commands::ai_validate_edit(args.dsl.clone(), args.path.clone(), state.clone())?;
-            if !check.valid {
-                return Ok(validation_value(check));
-            }
-            let warnings = check.warnings.clone();
-            let snapshot = commands::ai_apply_edit(args.dsl, args.path, expected, state)?;
-            let diff = commands::diff_dsl(before, snapshot.dsl_source.clone());
-            let mut payload = json!({"snapshot":snapshot, "diff":diff});
-            if !warnings.is_empty() {
-                payload["warnings"] = json!(warnings);
-            }
-            return Ok(payload);
-        }
+        Request::Edit(args) => return execute_edit(state, args, false),
     };
     serde_json::to_value(snapshot).map_err(|error| error.to_string())
+}
+
+/// Provider and attached terminal callers receive edit facts. The desktop
+/// receives its own revision-bound publication, and machine tool callers keep
+/// the full result through `execute`.
+pub(crate) fn execute_compact(
+    state: State<'_, AppState>,
+    request: Request,
+) -> Result<Value, String> {
+    if let Request::Edit(args) = request {
+        return execute_edit(state, args, true);
+    }
+    let mut inner = state.lock_inner();
+    match request {
+        Request::SetTempo(args) => commands::set_tempo_inner(&mut inner, args.tempo)?,
+        Request::SetName(args) => commands::set_project_name_inner(&mut inner, args.name)?,
+        Request::Undo(_) => commands::step_agent_history(&mut inner, true)?,
+        Request::Redo(_) => commands::step_agent_history(&mut inner, false)?,
+        Request::Edit(_) => unreachable!(),
+    }
+    Ok(receipt(&inner))
+}
+
+fn receipt(inner: &AppStateInner) -> Value {
+    json!({
+        "ok": true,
+        "revision": inner.revision,
+        "content_epoch": inner.content_epoch,
+        "dirty": inner.dirty,
+        "track_count": inner.track_count(),
+        "name": inner.project.name,
+        "tempo": inner.project.properties.tempo,
+    })
+}
+
+fn execute_edit(
+    state: State<'_, AppState>,
+    args: EditArgs,
+    compact: bool,
+) -> Result<Value, String> {
+    if args.base.is_some() {
+        return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
+    }
+    let before = if compact && args.expected_dsl.is_some() {
+        String::new()
+    } else {
+        commands::get_dsl_source(state.clone())?
+    };
+    let expected = args.expected_dsl.unwrap_or_else(|| before.clone());
+    let check = commands::ai_validate_edit(args.dsl.clone(), args.path.clone(), state.clone())?;
+    if !check.valid {
+        return Ok(validation_value(check));
+    }
+    let mut payload = if compact {
+        let mut inner = state.lock_inner();
+        commands::apply_agent_score_edit(&mut inner, args.dsl, args.path, expected)?;
+        receipt(&inner)
+    } else {
+        let snapshot = commands::ai_apply_edit(args.dsl, args.path, expected, state)?;
+        let diff = commands::diff_dsl(before, snapshot.dsl_source.clone());
+        json!({"snapshot":snapshot, "diff":diff})
+    };
+    if !check.warnings.is_empty() {
+        payload["warnings"] = json!(check.warnings);
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -264,6 +311,45 @@ mod tests {
             assert!(run(&app, ToolId::ProjectSetTempo, json!({"tempo": tempo})).is_err());
         }
         assert_eq!(snapshot(&app), stable);
+    }
+
+    #[test]
+    fn compact_score_edits_return_only_the_publication_stamp_and_edit_facts() {
+        let app = app();
+        let initial_name = snapshot(&app)["project"]["name"].clone();
+        let check = |id, args, tempo, name| {
+            let request = Request::decode(id, &args).unwrap();
+            let reply = execute_compact(app.state::<AppState>(), request).unwrap();
+            let state = app.state::<AppState>();
+            let inner = state.lock_inner();
+            assert_eq!(reply["revision"], inner.revision);
+            assert_eq!(reply["content_epoch"], inner.content_epoch);
+            assert_eq!(reply["tempo"], tempo);
+            assert_eq!(reply["name"], name);
+            for field in ["snapshot", "project", "dsl_source", "diff"] {
+                assert!(reply.get(field).is_none(), "{reply}");
+            }
+        };
+        check(
+            ToolId::ProjectSetTempo,
+            json!({"tempo":132}),
+            132.0,
+            initial_name.clone(),
+        );
+        check(
+            ToolId::ProjectSetName,
+            json!({"name":"Score"}),
+            132.0,
+            json!("Score"),
+        );
+        check(ToolId::Undo, json!({}), 132.0, initial_name);
+        check(ToolId::Redo, json!({}), 132.0, json!("Score"));
+        check(
+            ToolId::ProjectEdit,
+            json!({"path":"project.properties", "dsl":"tempo: 148"}),
+            148.0,
+            json!("Score"),
+        );
     }
 
     #[test]

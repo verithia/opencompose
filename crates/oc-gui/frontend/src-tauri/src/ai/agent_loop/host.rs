@@ -18,6 +18,9 @@ use super::{
     ApprovalRequest, AudioShape, Cancel, Decision, Dispatched, Document, Edited, Host, Reply,
     TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
 };
+use crate::agent_api::{
+    DesktopProjectBase, DesktopProjectNotification, may_publish_project, publishes_to_desktop,
+};
 use crate::ai::sessions::{SessionPermission, Store};
 use crate::ai::timing::TurnStatsHandle;
 use crate::ai_service::{AiError, Requests, TurnChannels, TurnRequest};
@@ -236,6 +239,7 @@ pub struct AppHost {
     channels: TurnChannels,
     /// Whether a person is there to ask; headless has nobody.
     attended: bool,
+    project_publication: Mutex<Option<DesktopProjectBase>>,
     allowed: Mutex<Vec<String>>,
 }
 
@@ -250,24 +254,46 @@ impl AppHost {
         Document::capture(&inner)
     }
 
+    fn prepare_publication(&self) {
+        if publishes_to_desktop(&self.app) {
+            lock(&self.project_publication)
+                .get_or_insert_with(|| DesktopProjectBase::capture(&self.state().lock_inner()));
+        }
+    }
+
     /// Publishes the document. The panel running the turn hears every change;
     /// for a headless turn the window hears the document once its batch
     /// is closed, as it does for any external edit.
     fn publish(&self) {
+        if !publishes_to_desktop(&self.app) {
+            return;
+        }
+        let mut previous = lock(&self.project_publication);
         let state = self.state();
         let inner = state.lock_inner();
-        if self.attended {
-            let _ = self
-                .app
-                .emit(PROJECT_EVENT, crate::commands::shared::snapshot(&inner));
-        } else if inner.transaction.is_none() {
-            let _ = self.app.emit(
+        if (!self.attended && inner.transaction.is_some())
+            || previous
+                .as_ref()
+                .is_some_and(|base| base.is_current(&inner))
+        {
+            return;
+        }
+        let next = DesktopProjectBase::capture(&inner);
+        drop(inner);
+        let reply = next.reply_since(previous.as_ref());
+        let published = if self.attended {
+            self.app.emit(PROJECT_EVENT, &reply)
+        } else {
+            self.app.emit(
                 "agent_project_changed",
-                json!({
-                    "snapshot": crate::commands::shared::snapshot(&inner),
-                    "replaces_document": false,
-                }),
-            );
+                &DesktopProjectNotification {
+                    snapshot: reply,
+                    replaces_document: false,
+                },
+            )
+        };
+        if published.is_ok() {
+            *previous = Some(next);
         }
     }
 
@@ -339,6 +365,7 @@ impl Host for AppHost {
     }
 
     async fn begin_batch(&self, label: &str) -> Result<(), String> {
+        self.prepare_publication();
         let owner = self.owner.clone();
         let label = label.to_owned();
         let session = self.session_id.clone();
@@ -389,6 +416,10 @@ impl Host for AppHost {
         if let Err(message) = checked {
             return Err(refusal(&message));
         }
+        let publishes = may_publish_project(tool);
+        if publishes {
+            self.prepare_publication();
+        }
         let (tool, args, owner) = (tool.to_owned(), args.clone(), self.owner.clone());
         let stop = cancel.flag();
         let toolsets = self.toolsets.clone();
@@ -420,7 +451,7 @@ impl Host for AppHost {
         let result = result
             .map_err(|error| refusal(&error))?
             .map_err(|error| refusal(&error));
-        if publishes_revision(&result) {
+        if publishes && publishes_revision(&result) {
             self.publish();
         }
         result
@@ -654,6 +685,7 @@ impl Host for AppHost {
         dsl: &str,
         expected: &Document,
     ) -> Result<Edited, String> {
+        self.prepare_publication();
         let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
         let owner = self.owner.clone();
         if expected.epoch.is_some() {
@@ -671,7 +703,7 @@ impl Host for AppHost {
             self.publish();
             return Ok(edited);
         }
-        let (snapshot, changes, warnings) = self
+        let (document, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
                     crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
@@ -686,22 +718,15 @@ impl Host for AppHost {
                     return Err("The document changed during approval.".into());
                 }
                 let before = inner.project.clone();
-                let snapshot =
-                    crate::commands::apply_edit_to_project(&mut inner, dsl, path, expected.dsl)?;
+                crate::commands::apply_agent_score_edit(&mut inner, dsl, path, expected.dsl)?;
                 let changes = crate::agent_api::describe_edit(&before, &inner.project);
                 let warnings = oc_dsl::ai::introduced_authoring_warnings(&before, &inner.project);
-                Ok::<_, String>((snapshot, changes, warnings))
+                Ok::<_, String>((Document::capture(&inner), changes, warnings))
             })
             .await??;
         self.publish();
         Ok(Edited {
-            document: Document {
-                epoch: snapshot.authored.as_ref().map(|_| snapshot.content_epoch),
-                transaction_id: snapshot.authored.as_ref().and(snapshot.transaction_id),
-                dsl: snapshot.dsl_source,
-                revision: snapshot.revision,
-                track_count: snapshot.track_count,
-            },
+            document,
             changes,
             warnings,
         })
@@ -738,6 +763,7 @@ impl Host for AppHost {
     }
 
     async fn undo(&self, written: u64) -> Result<(), String> {
+        self.prepare_publication();
         let result = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
@@ -973,6 +999,7 @@ async fn run_claimed(
         round_stats: Mutex::new(Some(stats)),
         channels,
         attended,
+        project_publication: Mutex::new(None),
         allowed: Mutex::new(start.allowed.clone()),
     };
     let spec = TurnSpec {

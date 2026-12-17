@@ -26,7 +26,9 @@ pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 mod splice;
 mod targets;
 pub(crate) use splice::{MixOwner, mix_property};
-pub(crate) use splice::{append_definitions, append_placement, insert_track, isolate, labels};
+pub(crate) use splice::{
+    append_definitions, append_placement, insert_track, isolate, labels, track_metadata,
+};
 pub(crate) use targets::TargetIndex;
 pub(crate) use targets::replacement;
 #[cfg(test)]
@@ -210,7 +212,11 @@ impl ClipOperation {
         Candidate::from_preview(next, |canonical| match self.action {
             Action::Move => splice::move_placement(source, canonical, before, after),
             Action::Trim => splice::trim_placement(source, canonical, before),
-            Action::MakeUnique => isolate(source, canonical, before),
+            Action::MakeUnique => isolate(
+                &authored::parse_document(source)?,
+                &authored::parse_document(canonical)?,
+                before,
+            ),
             Action::Mute | Action::Unmute => Err(splice::missing()),
         })
     }

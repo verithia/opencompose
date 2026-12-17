@@ -7,8 +7,8 @@ use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Curve,
     authored::{
-        AutomationClip, AutomationPoint, Bezier, ClipContent, ClipId, PlacementId, PointId,
-        Project, Value,
+        AutomationClip, AutomationPoint, Bezier, ClipContent, ClipId, PlacedContent, PlacementId,
+        PointId, Project, Value,
     },
     position::{Position, PositionContext, parse_position},
 };
@@ -18,7 +18,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(crate) struct AutomationPointsRequest {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
+    timing_placement_id: Option<PlacementId>,
     clip_id: ClipId,
     scope: Scope,
     change: Change,
@@ -91,7 +92,9 @@ fn pin_successor(lane: &mut AutomationClip, index: usize) -> Result<(), Issue> {
 
 impl AutomationPointsRequest {
     fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
-        if self.clip_id != ids.original {
+        if self.timing_placement_id.is_some()
+            && (self.placement_id.is_some() || !matches!(&self.change, Change::Insert { .. }))
+        {
             return Err(target());
         }
         let original = project
@@ -112,15 +115,25 @@ impl AutomationPointsRequest {
             Change::Update { point_id, .. } | Change::Delete { point_id } => existing(*point_id)?,
             Change::Insert { position: text, .. } => {
                 let position = position(text)?;
-                let placement = project
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.placements)
-                    .find(|p| p.id == self.placement_id)
-                    .ok_or_else(target)?;
-                let at = lane
-                    .insertion_index(project, placement, &position)
-                    .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
+                let at = if let Some(id) = self.placement_id.or(self.timing_placement_id) {
+                    let placement = project
+                        .tracks
+                        .iter()
+                        .flat_map(|t| &t.placements)
+                        .find(|p| p.id == id)
+                        .ok_or_else(target)?;
+                    // A reference clock cannot redirect a definition edit or borrow
+                    // timing from a placement of another clip.
+                    if self.timing_placement_id.is_some()
+                        && !matches!(&placement.content, PlacedContent::Shared(clip) if clip.id == Some(ids.original))
+                    {
+                        return Err(target());
+                    }
+                    lane.insertion_index(project, placement, &position)
+                } else {
+                    lane.source_insertion_index(project, &position)
+                }
+                .map_err(|e| Issue::refusal("clip.position", e.to_string()))?;
                 inserted = Some(position);
                 at
             }
@@ -193,8 +206,7 @@ async fn apply(
     clip_scoped::edit(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         label,
         move |project, id, ids, _| request.apply(project, id, ids),
     )

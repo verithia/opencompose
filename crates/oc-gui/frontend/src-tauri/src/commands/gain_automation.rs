@@ -83,7 +83,7 @@ pub(crate) fn replace_gain_automation_inner(
     .map_err(|message| GainAutomationEditError::Refused { message })
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub fn replace_gain_automation(
     request: GainAutomationEdit,
     state: State<AppState>,
@@ -91,4 +91,5 @@ pub fn replace_gain_automation(
     let mut inner = state.lock_inner();
     replace_gain_automation_inner(&mut inner, request)?;
     Ok(snapshot(&inner))
+}
 }

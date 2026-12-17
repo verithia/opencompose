@@ -210,7 +210,47 @@ fn a_preview_swaps_sides_and_a_decline_restores_the_base_byte_for_byte() {
 }
 
 #[test]
+fn accepting_from_base_transmits_the_proposal_against_the_visible_score() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+
+    let (state, _dir) = fixture("preview-accept-from-base");
+    let mut inner = state.lock_inner();
+    let base = inner.dsl_source.clone();
+    let opened = begin_inner(&mut inner, RIFF_BUMPER.into(), "pattern:riff".into(), base).unwrap();
+    let wire = serde_json::to_value(opened.desktop_reply()).unwrap();
+    assert_eq!(wire["preview"]["side"], "proposal");
+    assert!(wire.get("edit_patch").is_some());
+    show_inner(&mut inner, PreviewSide::Base).unwrap();
+    let revision = inner.revision;
+    let visible_source = inner.dsl_source.clone();
+
+    let accepted = accept_inner(&mut inner).unwrap();
+    assert!(accepted.dsl_source.contains("A4"));
+    let source = accepted.dsl_source.clone();
+    let wire = serde_json::to_value(accepted.desktop_reply()).unwrap();
+    assert_eq!(wire["edit_patch"]["base"]["revision"], revision);
+    assert_eq!(
+        wire["edit_patch"]["score"]["definitions"]["changed"],
+        serde_json::json!([0])
+    );
+    let prefix = wire["edit_patch"]["prefix"].as_u64().unwrap() as usize;
+    let suffix = wire["edit_patch"]["suffix"].as_u64().unwrap() as usize;
+    assert_eq!(
+        format!(
+            "{}{}{}",
+            &visible_source[..prefix],
+            wire["dsl_source"].as_str().unwrap(),
+            &visible_source[visible_source.len() - suffix..]
+        ),
+        source
+    );
+    assert_eq!(inner.undo.undo_entries().len(), 1);
+}
+
+#[test]
 fn a_preview_accept_leaves_exactly_one_undo_entry() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+
     let (state, _dir) = fixture("preview-accept");
     let base_dsl = state.lock_inner().dsl_source.clone();
     let base_project = state.lock_inner().project.clone();
@@ -235,6 +275,13 @@ fn a_preview_accept_leaves_exactly_one_undo_entry() {
         accept_inner(&mut inner).expect("accept commits the proposal")
     };
     assert!(accepted.dsl_source.contains("A4"));
+    let desktop = serde_json::to_value(accepted.clone().desktop_reply()).unwrap();
+    assert_eq!(desktop["dsl_source"], "");
+    assert_eq!(desktop["edit_patch"]["base"]["revision"], accepted.revision);
+    assert_eq!(
+        desktop["edit_patch"]["score"]["definitions"]["changed"],
+        serde_json::json!([])
+    );
     {
         let inner = state.lock_inner();
         assert_eq!(inner.undo.undo_entries().len(), 1, "accept is one edit");

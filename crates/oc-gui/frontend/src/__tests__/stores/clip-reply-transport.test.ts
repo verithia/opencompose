@@ -1,0 +1,178 @@
+import { gzipSync, strToU8 } from "fflate";
+import { expect, it } from "vitest";
+import { associateEditAuthored, expandClipReply, type PlainEditReply } from "../../stores/clipReply";
+import { unpackEditReply, type PackedEditReply } from "../../stores/clipReplyTransport";
+import { store } from "../../stores/project";
+import { invokeMock, makeSnapshot } from "../setup";
+
+const empty = { length: 0, changed: [] };
+const retain = { length: 1, changed: [] };
+const source = '@project "Demo"\n';
+const addition = "// Preserve ♪ while decoding the history payload.\n".repeat(1_024);
+const base = { document_start: 4, revision: 10, save_epoch: 2, content_epoch: 15, workspace_epoch: 9 };
+
+function old() {
+  return { ...makeSnapshot(), ...base, file_path: "/music/demo.ocp", dsl_source: source };
+}
+
+function reply(): PlainEditReply {
+  const before = old();
+  return {
+    ...before,
+    revision: 11, content_epoch: 16, dsl_source: addition,
+    project: { ...before.project, name: "Edited", presets: [] },
+    edit_patch: {
+      base, audio: empty, audio_clips: [], prefix: source.length, suffix: 0, authored: null,
+      score: { tracks: empty, definitions: empty, presets: retain, buses: empty },
+    },
+  };
+}
+
+function pack(reply: PlainEditReply): PackedEditReply {
+  const { project, authored, dsl_source, edit_patch, packed_edit: _, ...header } = reply;
+  const raw = strToU8(JSON.stringify({ project, authored, dsl_source, edit_patch }));
+  const bytes = gzipSync(raw);
+  return {
+    ...header,
+    packed_edit: {
+      codec: "gzip",
+      raw_bytes: raw.length,
+      data: btoa(String.fromCharCode(...bytes)),
+    },
+  };
+}
+
+it("decodes the compressed body before expanding score slots and preserves the outer stamps", () => {
+  const before = old();
+  const patch = reply();
+  const packed = pack(patch);
+  expect(unpackEditReply(packed)).toEqual(patch);
+  const decoded = expandClipReply(packed, base, undefined, before.project, before.dsl_source);
+  expect(decoded?.project.presets).toBe(before.project.presets);
+  expect(decoded?.project.name).toBe("Edited");
+  expect(decoded?.workspace_epoch).toBe(base.workspace_epoch);
+  expect(decoded?.dsl_source).toBe(source + addition);
+});
+
+it("refuses inconsistent declared lengths, corrupt gzip trailers, and bytes beyond the cap", () => {
+  const packed = pack(reply());
+  const zip = packed.packed_edit;
+  expect(unpackEditReply({ ...packed, packed_edit: { ...zip, raw_bytes: zip.raw_bytes + 1 } })).toBeUndefined();
+  expect(unpackEditReply({ ...packed, packed_edit: { ...zip, raw_bytes: 32 * 1024 * 1024 + 1 } })).toBeUndefined();
+
+  const bad = Uint8Array.from(atob(zip.data), byte => byte.charCodeAt(0));
+  bad[bad.length - 8] ^= 1;
+  expect(unpackEditReply({ ...packed, packed_edit: { ...zip, data: btoa(String.fromCharCode(...bad)) } })).toBeUndefined();
+  expect(unpackEditReply({ ...packed, packed_edit: { ...zip, data: "AAAA." } })).toBeUndefined();
+});
+
+it("associates an authored receipt after expansion against its exact base", () => {
+  const before = { ...old(), authored: { playback_gap: null, project: { tracks: [], buses: [], clips: [], presets: [] } } };
+  const changed = reply();
+  changed.authored = { ...before.authored, project: { ...before.authored.project } };
+  const scoreOnly = changed.edit_patch!;
+  changed.edit_patch = { ...scoreOnly, authored: { tracks: empty, definitions: empty, presets: empty, buses: empty } };
+  const packed = pack(changed);
+  let marked: PlainEditReply["authored"];
+  associateEditAuthored(packed, authored => { marked = authored; });
+
+  expect(expandClipReply(packed, { ...base, revision: 9 }, before.authored, before.project, source)).toBeUndefined();
+  expect(marked).toBeUndefined();
+  // A refused packet cannot annotate a future recovery snapshot.
+  const accepted = pack(changed);
+  associateEditAuthored(accepted, authored => { marked = authored; });
+  const decoded = expandClipReply(accepted, base, before.authored, before.project, source);
+  expect(decoded?.authored).toBeDefined();
+  expect(marked).toBe(decoded?.authored);
+});
+
+it.each(["undo", "agent"] as const)("adopts a compressed %s reply without a project read", async delivery => {
+  const before = old();
+  const packed = pack(reply());
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(async command => {
+    if (command === "get_project") return before;
+    if (command === "history_undo") return { status: "applied", snapshot: packed };
+    if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+    throw new Error(String(command));
+  });
+  await store.initProject();
+  invokeMock.mockClear();
+  if (delivery === "undo") await store.undo();
+  else expect(store.applyAgentEditReply(packed)).toBe(true);
+  expect(store.dslSource()).toBe(source + addition);
+  expect(store.project.name).toBe("Edited");
+  expect(invokeMock.mock.calls.filter(([command]) => command === "get_project")).toHaveLength(0);
+  expect(invokeMock.mock.calls.filter(([command]) => command === "history_undo"))
+    .toHaveLength(delivery === "undo" ? 1 : 0);
+});
+
+it("reads once after receiving an invalid packed agent edit", async () => {
+  const before = old();
+  const after = { ...before, revision: 11, content_epoch: 16, dsl_source: source + addition };
+  const broken = pack(reply());
+  broken.packed_edit.raw_bytes += 1;
+  let current = before;
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(async command => {
+    if (command === "get_project") return current;
+    if (command === "get_undo_state") return { can_undo: true, can_redo: false };
+    throw new Error(String(command));
+  });
+  await store.initProject();
+  invokeMock.mockClear();
+  current = after;
+  expect(await store.applyAgentEditReply(broken)).toBe(true);
+  expect(store.dslSource()).toBe(after.dsl_source);
+  expect(invokeMock.mock.calls.filter(([command]) => command === "get_project")).toHaveLength(1);
+});
+
+it.each([true, false])("applies only edited descendants and disjoint text spans, packed=%s", compressed => {
+  const prev = old().project;
+  const untouched = { pitch: 64 };
+  Object.assign(prev.presets[0], { name: "one", test: [{ pitch: 60 }, untouched], color: "red" });
+  const patch = reply();
+  patch.dsl_source = "";
+  if (compressed) patch.project.name = addition;
+  Object.assign(patch.edit_patch!, { prefix: 0, text_edits: [[2, 1, "a"], [3, 1, "b"]] });
+  patch.edit_patch!.score.presets = { ...retain, edits: [[0, { Fields: {
+    remove: ["color"], put: [["test", { Items: { len: 2, put: [[0, { Fields: {
+      remove: [], put: [["pitch", { Set: 61 }]],
+    } }]] } }]],
+  } }]] };
+  const result = expandClipReply(compressed ? pack(patch) : patch, base, undefined, prev, "🎹0123456");
+  expect(result?.dsl_source).toBe("🎹a123b56");
+  const next = result!.project.presets[0];
+  expect(next).not.toHaveProperty("color");
+  expect(next).toHaveProperty("test.0.pitch", 61);
+  expect(Reflect.get(next, "test")[1]).toBe(untouched);
+  expect(prev.presets[0]).toHaveProperty("test.0.pitch", 60);
+});
+
+it("rejects malformed plain and packed subtrees and UTF-16 splits", () => {
+  const prev = old().project;
+  const patch = reply();
+  patch.edit_patch!.score.presets = { ...retain, edits: [[0, { Splice: { len: 1, start: 0, remove: 1, insert: [] } }]] };
+  for (const receipt of [patch, pack(patch)]) {
+    expect(expandClipReply(receipt, base, undefined, prev, source)).toBeUndefined();
+  }
+  const broken = reply();
+  broken.edit_patch!.prefix = 1;
+  expect(expandClipReply(broken, base, undefined, prev, "🎹")).toBeUndefined();
+});
+
+it("resolves a tempo leaf without replacing other properties or the separate audio column", () => {
+  const prev = old().project;
+  const audio = [{ name: "keep" }];
+  Object.assign(prev.properties, { tempo: 131, audio_clips: audio });
+  const frame = reply();
+  frame.edit_patch!.score.headers = [["properties", { Fields: { remove: [], put: [["tempo", { Set: 132 }]] } }]];
+  frame.edit_patch!.audio = retain;
+  const result = expandClipReply(frame, base, undefined, prev, source);
+  expect(result?.project.properties.tempo).toBe(132);
+  expect(result?.project.properties.audio_clips).toBe(audio);
+  expect(prev.properties.tempo).toBe(131);
+  const invalid = reply();
+  invalid.edit_patch!.score.headers = [["tracks", null]];
+  expect(expandClipReply(invalid, base, undefined, prev, source)).toBeUndefined();
+});

@@ -12,7 +12,7 @@ use crate::ai::project_instructions::{self, ProjectInstructions};
 use crate::state::AppState;
 use crate::state::{UndoEdit, UndoScope};
 
-use super::shared::{ProjectSnapshot, resync_with_undo, snapshot};
+use super::shared::{ProjectSnapshot, snapshot};
 
 /// Build AI context for editing a subtree.
 #[tauri::command]
@@ -177,9 +177,9 @@ pub(crate) fn clip_errors(after: String) -> Vec<String> {
         .collect()
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Apply a validated AI edit to the project.
 /// The edit is recorded in the undo stack as a patch with a descriptive label.
-#[tauri::command]
 pub fn ai_apply_edit(
     new_dsl: String,
     target_path: String,
@@ -189,6 +189,7 @@ pub fn ai_apply_edit(
     let mut inner = state.lock_inner();
     apply_edit_to_project(&mut inner, new_dsl, target_path, expected_dsl)
 }
+}
 
 /// Apply an edit atomically: nothing changes when it fails validation.
 pub fn apply_edit_to_project(
@@ -197,6 +198,16 @@ pub fn apply_edit_to_project(
     target_path: String,
     expected_dsl: String,
 ) -> Result<ProjectSnapshot, String> {
+    apply_agent_score_edit(inner, new_dsl, target_path, expected_dsl)?;
+    Ok(snapshot(inner))
+}
+
+pub(crate) fn apply_agent_score_edit(
+    inner: &mut crate::state::AppStateInner,
+    new_dsl: String,
+    target_path: String,
+    expected_dsl: String,
+) -> Result<(), String> {
     // Applying straight from a proposal would land on whichever preview side is
     // on screen; the preview must be accepted or declined first.
     inner.require_score()?;
@@ -217,14 +228,12 @@ pub fn apply_edit_to_project(
     let result = oc_dsl::ai::apply_edit_in(&mut candidate, &edit, root.as_deref())?;
     inner.project = candidate;
 
-    // Use resync_with_undo for standard undo push + audio preload
-    resync_with_undo(
+    super::shared::resync_score_source_with_undo(
         inner,
         old_project,
+        Some(result.dsl_text),
         UndoEdit::new("AI edit", UndoScope::Project),
     )?;
-    // Override DSL with AI result text (preserves subtree formatting)
-    inner.dsl_source = result.dsl_text;
     // Keep a recovery copy of every applied edit: a process killed between
     // timer ticks must not lose the turn's work.
     crate::autosave::flush_dirty(inner);
@@ -235,7 +244,7 @@ pub fn apply_edit_to_project(
     if let Err(reason) = crate::project_persist::flush(inner) {
         log::error!("[ai] applied edit not written to the project file: {reason}");
     }
-    Ok(snapshot(inner))
+    Ok(())
 }
 
 /// What a recovery committed, and whether the file took it.
@@ -257,6 +266,8 @@ pub struct RecoveredBatch {
 /// conversation; committing it only keeps edits that already landed. A batch
 /// an external client opened is that client's to finish, so it is left alone.
 /// Calling this with no open batch and calling it twice are both no-ops.
+/// A remounted panel may have missed the provisional edits, so the recovery
+/// supplies the complete committed publication for hydration.
 pub fn recover_panel_batch(state: &AppState) -> Result<Option<RecoveredBatch>, String> {
     let Some(saved) = crate::ai::agent_loop::host::commit_stranded(state)? else {
         return Ok(None);

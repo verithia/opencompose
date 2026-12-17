@@ -172,8 +172,8 @@ pub(crate) fn apply_remove_marker(project: &mut ast::Project, name: &str) -> Res
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a project marker.
-#[tauri::command]
 pub fn add_marker(
     name: String,
     position: ast::BarBeat,
@@ -189,9 +189,10 @@ pub fn add_marker(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move a project marker.
-#[tauri::command]
 pub fn move_marker(
     name: String,
     position: ast::BarBeat,
@@ -208,9 +209,10 @@ pub fn move_marker(
     }
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Rename a project marker.
-#[tauri::command]
 pub fn rename_marker(
     name: String,
     new_name: String,
@@ -227,9 +229,10 @@ pub fn rename_marker(
     }
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a project marker.
-#[tauri::command]
 pub fn remove_marker(name: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
@@ -240,4 +243,5 @@ pub fn remove_marker(name: String, state: State<AppState>) -> Result<ProjectSnap
         UndoEdit::new("delete marker", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }

@@ -426,7 +426,7 @@ fn owned_synth_topology_actual_preset_remove_and_readd_expire_old_owners() {
     )
     .unwrap();
     // Restore the same name and assignment through the ordinary DSL command.
-    crate::commands::update_dsl(source("First", 0.9), app.state()).unwrap();
+    crate::commands::update_dsl(Some(source("First", 0.9)), None, app.state()).unwrap();
     let mut inner = state.lock_inner();
     assert_topology_refuses_stale_owners(&mut inner, &mutation, &automation);
     let current = begin(&mut inner);

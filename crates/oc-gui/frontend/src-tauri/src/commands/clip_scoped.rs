@@ -18,6 +18,35 @@ mod splice;
 pub(super) enum Scope {
     Linked,
     Occurrence,
+    Definition,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Placement {
+        id: PlacementId,
+        clip: Option<ClipId>,
+        isolate: bool,
+    },
+    Definition(ClipId),
+}
+
+impl Target {
+    pub(super) fn request(
+        placement: Option<PlacementId>,
+        clip: Option<ClipId>,
+        scope: Scope,
+    ) -> Result<Self, Issue> {
+        match (placement, clip, scope) {
+            (None, Some(id), Scope::Definition) => Ok(Self::Definition(id)),
+            (Some(id), clip, Scope::Linked | Scope::Occurrence) => Ok(Self::Placement {
+                id,
+                clip,
+                isolate: matches!(scope, Scope::Occurrence),
+            }),
+            _ => Err(target()),
+        }
+    }
 }
 
 pub(super) use super::shared::DocumentBase as Base;
@@ -70,9 +99,10 @@ impl Base {
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
     ) -> Result<ProjectSnapshot, Issue> {
         self.check(inner)?;
-        let patch = next
-            .as_ref()
-            .and_then(|n| super::clip_reply::Patch::capture(inner, n));
+        let patch = match &next {
+            Some(candidate) => super::clip_reply::Patch::capture(inner, candidate),
+            None => Some(super::clip_reply::Patch::unchanged(inner)),
+        };
         if let Some(next) = next {
             inner.commit_playable_clip(
                 next,
@@ -141,14 +171,33 @@ pub(super) struct Prepared {
     pub project: Project,
     pub selected: ClipId,
     pub ids: Ids,
-    index: usize,
+    source: Source,
 }
 
-pub(super) fn prepare(
-    mut project: Project,
-    id: PlacementId,
-    scope: Scope,
-) -> Result<Prepared, Issue> {
+#[derive(Clone, Copy)]
+enum Source {
+    Placement(usize),
+    Definition(usize),
+}
+
+pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepared, Issue> {
+    let (id, clip, isolate) = match selection {
+        Target::Placement { id, clip, isolate } => (id, clip, isolate),
+        Target::Definition(id) => {
+            let index = project
+                .clips
+                .iter()
+                .position(|c| c.id == id)
+                .ok_or_else(target)?;
+            let ids = Ids::for_project(&project, id)?;
+            return Ok(Prepared {
+                project,
+                selected: id,
+                ids,
+                source: Source::Definition(index),
+            });
+        }
+    };
     let index = project
         .tracks
         .iter()
@@ -161,8 +210,11 @@ pub(super) fn prepare(
         PlacedContent::Inline(c) => c.id,
         PlacedContent::Shared(r) => r.id.ok_or_else(target)?,
     };
+    if clip.is_some_and(|clip| clip != original) {
+        return Err(target());
+    }
     let mut selected = original;
-    if matches!(scope, Scope::Occurrence)
+    if isolate
         && let PlacedContent::Shared(r) = &placement.content
         && project.tracks.iter().flat_map(|t| &t.placements).any(|p| {
             p.id != id && matches!(&p.content, PlacedContent::Shared(other) if other.id == r.id)
@@ -193,23 +245,22 @@ pub(super) fn prepare(
         project,
         selected,
         ids,
-        index,
+        source: Source::Placement(index),
     })
 }
 
 pub(super) fn stage(
     project: Project,
     source: &str,
-    id: PlacementId,
-    scope: Scope,
+    target: Target,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
 ) -> Result<Option<Candidate>, Issue> {
     let Prepared {
         mut project,
         selected,
         mut ids,
-        index,
-    } = prepare(project, id, scope)?;
+        source: selection,
+    } = prepare(project, target)?;
     let before = definition(&mut project, selected)?.content.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
@@ -220,7 +271,7 @@ pub(super) fn stage(
     }
     let changes = splice::Changes::between(&before, after)?;
     Candidate::from_edit(project, |canonical| {
-        changes.merge(source, &canonical, index)
+        changes.merge(source, canonical, selection)
     })
     .map(Some)
 }
@@ -228,21 +279,19 @@ pub(super) fn stage(
 pub(super) async fn edit(
     state: &AppState,
     base: Base,
-    id: PlacementId,
-    scope: Scope,
+    target: Target,
     label: &'static str,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
     + Send
     + 'static,
 ) -> Result<ProjectSnapshot, Issue> {
-    edit_if(state, base, id, scope, label, apply, |_| Ok(())).await
+    edit_if(state, base, target, label, apply, |_| Ok(())).await
 }
 
 pub(super) async fn edit_if<Permit>(
     state: &AppState,
     base: Base,
-    id: PlacementId,
-    scope: Scope,
+    selection: Target,
     label: &'static str,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids, Option<&Path>) -> Result<(), Issue>
     + Send
@@ -259,7 +308,7 @@ pub(super) async fn edit_if<Permit>(
         )
     };
     let next = run_blocking(move || {
-        Ok(stage(project, &source, id, scope, |doc, clip, ids| {
+        Ok(stage(project, &source, selection, |doc, clip, ids| {
             apply(doc, clip, ids, root.as_deref())
         }))
     })

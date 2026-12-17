@@ -354,7 +354,11 @@ impl Client<'_> {
             }
         }
         let writing = edit.then(|| self.state.terminal_edit());
-        drop(self.checked_document(binding, version, meta, false)?);
+        let desktop = !self.host.standalone();
+        let mut before = {
+            let inner = self.checked_document(binding, version, meta, false)?;
+            (history && desktop).then(|| super::super::DesktopProjectBase::capture(&inner))
+        };
         if edit && self.host.standalone() {
             drop(self.checked_destination(binding)?);
         }
@@ -436,7 +440,15 @@ impl Client<'_> {
         // keep the final validation lock until their revision and content
         // epoch are captured, so a later edit cannot stamp an older result.
         let inner = if let Some(batch) = batch {
-            drop(self.checked_document(binding, version, meta, true)?);
+            let inner = self.checked_document(binding, version, meta, true)?;
+            // The batch owns the GUI's base until it commits. A no-op does
+            // not need to materialize an additional copy of the project.
+            if desktop && inner.content_epoch != version.epoch {
+                before = inner
+                    .transaction_base_snapshot()
+                    .map(super::super::DesktopProjectBase::from_snapshot);
+            }
+            drop(inner);
             receipt.start()?;
             batch.commit()?;
             self.state.lock_inner()
@@ -465,7 +477,6 @@ impl Client<'_> {
         let changed = edit && inner.revision != revision;
         let current = Version::of(&inner);
         let destination = inner.file_path.clone().ok_or(Error::Binding)?;
-        let saved_source = changed.then(|| inner.dsl_source.clone());
         let history = changed
             .then(|| state::HistoryCursor::captured(&inner.undo))
             .flatten();
@@ -473,15 +484,22 @@ impl Client<'_> {
         // epoch. The desktop still needs the committed base for its next edit.
         let refresh_base = edit && inner.authored.is_some() && current.epoch != version.epoch;
         // Standalone edits never need to materialize a desktop snapshot.
-        let notification = (!self.host.standalone() && (changed || refresh_base))
+        let update = (desktop && (changed || refresh_base))
             .then(|| {
-                super::super::external_project_notification(&inner, first.name(), &owner, &result)
+                super::super::capture_external_project_update(
+                    &inner,
+                    first.name(),
+                    &owner,
+                    &result,
+                    before.as_ref(),
+                )
             })
             .flatten();
+        let saved_source = (changed && update.is_none()).then(|| inner.dsl_source.clone());
         drop(inner);
         let mut reply = json!({
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
-            "content_epoch":current.epoch, "changed":changed, "ui_synced":notification.is_none()
+            "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()
         });
         if let Some(code) = playback_gap_code {
             reply["playback_gap_code"] = Value::String(code);
@@ -505,7 +523,11 @@ impl Client<'_> {
         } else {
             Stage::Skipped
         };
-        let document = saved_source.and_then(|source| {
+        let source = update
+            .as_ref()
+            .map(|update| update.source())
+            .or(saved_source.as_deref());
+        let document = source.filter(|_| changed).and_then(|source| {
             crate::project_data::content_sha256_bytes(source.as_bytes()).map(|source_sha256| {
                 DocumentEvidence {
                     source_sha256,
@@ -539,8 +561,9 @@ impl Client<'_> {
         if edit {
             self.settle_document(binding, &mut commit);
         }
+        let notification = update.map(|update| update.into_notification(before.as_ref()));
         drop(writing);
-        commit.reply["ui_synced"] = json!(notification.is_none_or(self.notify));
+        commit.reply["ui_synced"] = json!(notification.as_ref().is_none_or(self.notify));
         self.settle_archive(
             binding,
             &receipt.operation(),

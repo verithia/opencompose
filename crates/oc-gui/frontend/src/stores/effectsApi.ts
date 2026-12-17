@@ -1,10 +1,11 @@
+import { scoreEdit, scoreEditEnvelope } from "./scoreEditApi";
 /**
  * Effect parameters, device presets, buses, meters and sidechains.
  *
  * `api.ts` re-exports this module for the existing call surface.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { BarBeat, ParameterTargetStamp, PluginPortInfo, ProjectSnapshot } from "../types/project";
+import type { BarBeat, ParameterTargetStamp, PluginPortInfo } from "../types/project";
 import type { DevicesCatalog, DevicePresetListing, DevicePresetParams } from "../types/devices";
 import type { MeterSnapshot, MonoCheck } from "../types/meters";
 import type { UndoGestureToken } from "./api";
@@ -14,33 +15,33 @@ import type { UndoGestureToken } from "./api";
 // ============================================================================
 
 export const addEffect = (target: string, effectType: string) =>
-  invoke<ProjectSnapshot>("add_effect", { target, effectType });
+  scoreEdit("add_effect", { target, effectType });
 
 export const removeEffect = (target: string, effectIndex: number) =>
-  invoke<ProjectSnapshot>("remove_effect", { target, effectIndex });
+  scoreEdit("remove_effect", { target, effectIndex });
 
 export const moveEffect = (target: string, effectIndex: number, newIndex: number) =>
-  invoke<ProjectSnapshot>("move_effect", { target, effectIndex, newIndex });
+  scoreEdit("move_effect", { target, effectIndex, newIndex });
 
 /** Set the effect's own bypass field, which every device honours. */
 export const setEffectBypass = (target: string, effectIndex: number, bypass: boolean) =>
-  invoke<ProjectSnapshot>("set_effect_bypass", { target, effectIndex, bypass });
+  scoreEdit("set_effect_bypass", { target, effectIndex, bypass });
 
 export const setEffectParam = (target: string, effectIndex: number, paramName: string, paramValue: string) =>
-  invoke<ProjectSnapshot>("set_effect_param", { target, effectIndex, paramName, paramValue });
+  scoreEdit("set_effect_param", { target, effectIndex, paramName, paramValue });
 
 /** One mutation for a whole gesture, so undo records a single entry. */
 export const setEffectParams = (target: string, effectIndex: number, params: [string, string][]) =>
-  invoke<ProjectSnapshot>("set_effect_params", { target, effectIndex, params });
+  scoreEdit("set_effect_params", { target, effectIndex, params });
 
 export const setEffectBypassOwned = (token: UndoGestureToken, target: string, effectIndex: number, bypass: boolean) =>
-  invoke<ProjectSnapshot>("set_effect_bypass_owned", { target, effectIndex, bypass, token });
+  scoreEdit("set_effect_bypass_owned", { target, effectIndex, bypass, token });
 
 export const setEffectParamOwned = (token: UndoGestureToken, target: string, effectIndex: number, paramName: string, paramValue: string) =>
-  invoke<ProjectSnapshot>("set_effect_param_owned", { target, effectIndex, paramName, paramValue, token });
+  scoreEdit("set_effect_param_owned", { target, effectIndex, paramName, paramValue, token });
 
 export const setEffectParamsOwned = (token: UndoGestureToken, target: string, effectIndex: number, params: [string, string][]) =>
-  invoke<ProjectSnapshot>("set_effect_params_owned", { target, effectIndex, params, token });
+  scoreEdit("set_effect_params_owned", { target, effectIndex, params, token });
 
 import type { EffectTouchToken, OwnedParameterGestureEnd } from "../types/gesture";
 export type { EffectTouchToken, OwnedParameterGestureEnd } from "../types/gesture";
@@ -51,10 +52,10 @@ export const beginOwnedEffectParamWrite = (target: string, effectIndex: number, 
   invoke<UndoGestureToken>("begin_owned_effect_param_write", { target, effectIndex, param });
 
 export const updateOwnedEffectParamWrite = (token: UndoGestureToken, target: string, effectIndex: number, param: string, position: BarBeat, value: string) =>
-  invoke<ProjectSnapshot>("update_owned_effect_param_write", { target, effectIndex, param, position, value, token });
+  scoreEdit("update_owned_effect_param_write", { target, effectIndex, param, position, value, token });
 
 export const endOwnedEffectParamWrite = (token: UndoGestureToken, target: string, effectIndex: number, param: string) =>
-  invoke<OwnedParameterGestureEnd>("end_owned_effect_param_write", { target, effectIndex, param, token });
+  scoreEditEnvelope<OwnedParameterGestureEnd, "snapshot">("snapshot", "end_owned_effect_param_write", { target, effectIndex, param, token });
 
 /** The factory and user device presets, merged with their source and shadowing. */
 export const devicePresets = () => invoke<DevicePresetListing>("device_presets");
@@ -77,7 +78,7 @@ export const applyDevicePreset = (
   target: string,
   effectIndex: number,
   device: string,
-) => invoke<ProjectSnapshot>("apply_device_preset", { id, target, effectIndex, device });
+) => scoreEdit("apply_device_preset", { id, target, effectIndex, device });
 
 
 export interface DetectorInventory {
@@ -93,7 +94,7 @@ export const setEffectSidechain = (
   expectedRevision?: number,
   inputPort?: number,
   expectedPorts?: DetectorInventory,
-) => invoke<ProjectSnapshot>("set_effect_sidechain", {
+) => scoreEdit("set_effect_sidechain", {
   target, effectIndex, source, ...(expectedRevision === undefined ? {} : { expectedRevision }),
   ...(inputPort === undefined ? {} : { inputPort }),
   ...(expectedPorts ? { expectedPorts } : {}),
@@ -119,7 +120,7 @@ export const updateEffectParamWrite = (
   position: BarBeat,
   value: string,
 ) =>
-  invoke<ProjectSnapshot>("update_effect_param_write", {
+  scoreEdit("update_effect_param_write", {
     target,
     effectIndex,
     param,
@@ -128,7 +129,7 @@ export const updateEffectParamWrite = (
   });
 
 export const endEffectParamWrite = (target: string, effectIndex: number, param: string) =>
-  invoke<ProjectSnapshot>("end_effect_param_write", { target, effectIndex, param });
+  scoreEdit("end_effect_param_write", { target, effectIndex, param });
 
 /**
  * Take over an automated effect parameter while the hand holds it. Resolves
@@ -189,23 +190,23 @@ export const setMonitorMono = (enabled: boolean) =>
 export const resetMeterClip = () => invoke<void>("reset_meter_clip");
 
 export const addBus = (name: string, routes: string[]) =>
-  invoke<ProjectSnapshot>("add_bus", { name, routes });
+  scoreEdit("add_bus", { name, routes });
 
 export const setBusRoutes = (name: string, routes: string[]) =>
-  invoke<ProjectSnapshot>("set_bus_routes", { name, routes });
+  scoreEdit("set_bus_routes", { name, routes });
 
 export const updateBusMix = (
   name: string,
   volumeDb: number | null,
   mute: boolean | null,
   solo: boolean | null,
-) => invoke<ProjectSnapshot>("update_bus_mix", { name, volumeDb, mute, solo });
+) => scoreEdit("update_bus_mix", { name, volumeDb, mute, solo });
 
 export const setBusMute = (name: string, mute: boolean) =>
-  invoke<ProjectSnapshot>("set_bus_mute", { name, mute });
+  scoreEdit("set_bus_mute", { name, mute });
 
 export const setBusSolo = (name: string, solo: boolean) =>
-  invoke<ProjectSnapshot>("set_bus_solo", { name, solo });
+  scoreEdit("set_bus_solo", { name, solo });
 
 export const presetOutputPairs = (presetName: string, load = true) =>
   invoke<number>("preset_output_pairs", { presetName, load });
@@ -216,4 +217,4 @@ export const presetOutputPorts = (presetName: string, load = false) =>
 
 /** Delete a bus. A referenced bus is rejected unless `reroute` is true. */
 export const removeBus = (name: string, reroute = false) =>
-  invoke<ProjectSnapshot>("remove_bus", { name, reroute });
+  scoreEdit("remove_bus", { name, reroute });

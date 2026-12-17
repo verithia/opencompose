@@ -1,6 +1,6 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
-use super::{ClipContent, InstrumentClip, Issue, PlacedContent, target};
+use super::{ClipContent, InstrumentClip, Issue, PlacedContent, Source, target};
 use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
 use std::{collections::HashSet, ops::Range};
 
@@ -132,11 +132,11 @@ impl Changes {
     pub(super) fn merge(
         self,
         source: &str,
-        canonical: &str,
-        index: usize,
+        new: &Document<'_>,
+        selection: Source,
     ) -> Result<String, Issue> {
         let old = parse_document(source)?;
-        let new = parse_document(canonical)?;
+        let canonical = new.source.text;
         let newline = if source.contains("\r\n") {
             "\r\n"
         } else {
@@ -146,13 +146,14 @@ impl Changes {
         // Put newly declared buses on both sides of that comparison. Appending
         // also leaves all original source spans and comments in place.
         let mut extended;
-        let source = if new.project.buses.len() > old.project.buses.len() {
+        let added_buses = new.project.buses.len() > old.project.buses.len();
+        let source = if added_buses {
             extended = source.to_owned();
             if !extended.ends_with('\n') {
                 extended.push_str(newline);
             }
             for bus in new.project.buses.iter().skip(old.project.buses.len()) {
-                extended.push_str(&block(canonical, line(&new, bus.id.0)?).replace('\n', newline));
+                extended.push_str(&block(canonical, line(new, bus.id.0)?).replace('\n', newline));
                 extended.push_str(newline);
             }
             extended.as_str()
@@ -162,14 +163,21 @@ impl Changes {
         let mut edits = Vec::new();
         let mut append = String::new();
         for p in new.project.presets.iter().skip(old.project.presets.len()) {
-            append.push_str(&block(canonical, line(&new, p.id.0)?).replace('\n', newline));
+            append.push_str(&block(canonical, line(new, p.id.0)?).replace('\n', newline));
             append.push_str(newline);
         }
         let mut output = if old.project.clips.len() < new.project.clips.len() {
-            crate::agent_tools::clips::isolate(source, canonical, index)?
+            let Source::Placement(index) = selection else {
+                return Err(target());
+            };
+            if added_buses {
+                crate::agent_tools::clips::isolate(&parse_document(source)?, new, index)?
+            } else {
+                crate::agent_tools::clips::isolate(&old, new, index)?
+            }
         } else {
-            let (original, before) = selected(&old, index)?;
-            let (new_line, after) = selected(&new, index)?;
+            let (original, before) = selected(&old, selection)?;
+            let (new_line, after) = selected(new, selection)?;
             if let Self::Sample(keys) = self {
                 let mut additions = Vec::new();
                 for key in keys {
@@ -194,7 +202,7 @@ impl Changes {
                 for change in changes {
                     let patch = match change {
                         AnchorChange::Insert(index) => {
-                            let next = line(&new, after.points[index].id.0)?;
+                            let next = line(new, after.points[index].id.0)?;
                             if let Some(anchor) = before.points.get(index) {
                                 let following = line(&old, anchor.id.0)?;
                                 insert_before(source, following, next.text, newline)
@@ -208,7 +216,7 @@ impl Changes {
                         }
                         AnchorChange::Replace(i, j) => {
                             let previous = line(&old, before.points[i].id.0)?;
-                            let next = line(&new, after.points[j].id.0)?;
+                            let next = line(new, after.points[j].id.0)?;
                             (span(previous), next.text.to_owned())
                         }
                     };
@@ -227,22 +235,22 @@ impl Changes {
             for change in changes {
                 let patch = match change {
                     Change::Instrument(i) => {
-                        let child = line(&new, after.instruments[i].id.0)?;
+                        let child = line(new, after.instruments[i].id.0)?;
                         insert(source, original, block(canonical, child), newline)
                     }
                     Change::Append(i, k) => {
                         let parent = line(&old, before.instruments[i].id.0)?;
-                        let child = line(&new, after.instruments[i].events[k].id.0)?;
+                        let child = line(new, after.instruments[i].events[k].id.0)?;
                         insert(source, parent, child.text, newline)
                     }
                     Change::Insert(i, j, k) => {
                         let following = line(&old, before.instruments[i].events[j].id.0)?;
-                        let child = line(&new, after.instruments[i].events[k].id.0)?;
+                        let child = line(new, after.instruments[i].events[k].id.0)?;
                         insert_before(source, following, child.text, newline)
                     }
                     Change::Replace(i, j, k) => {
                         let prev = line(&old, before.instruments[i].events[j].id.0)?;
-                        let next = line(&new, after.instruments[i].events[k].id.0)?;
+                        let next = line(new, after.instruments[i].events[k].id.0)?;
                         (span(prev), next.text.to_owned())
                     }
                     Change::Remove(i, j) => {
@@ -251,7 +259,7 @@ impl Changes {
                     }
                     Change::Preset(i) => {
                         let prev = line(&old, before.instruments[i].id.0)?;
-                        let next = line(&new, after.instruments[i].id.0)?;
+                        let next = line(new, after.instruments[i].id.0)?;
                         let from = prev.property_range("preset").ok_or_else(target)?;
                         let to = next.property_range("preset").ok_or_else(target)?;
                         (from, canonical[to].to_owned())
@@ -265,7 +273,7 @@ impl Changes {
                             }
                         };
                         let prev = line(&old, id(before))?;
-                        let next = line(&new, id(after))?;
+                        let next = line(new, id(after))?;
                         // Canonical headers inline properties originally written
                         // on separate lines. Keep any trailing comments there.
                         for child in &prev.children {
@@ -307,23 +315,28 @@ fn patched(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
 
 fn selected<'a>(
     doc: &'a Document<'_>,
-    index: usize,
+    selection: Source,
 ) -> Result<(&'a Line<'a>, &'a ClipContent), Issue> {
-    let placement = doc
-        .project
-        .tracks
-        .iter()
-        .flat_map(|row| &row.placements)
-        .nth(index)
-        .ok_or_else(target)?;
-    let clip = match &placement.content {
-        PlacedContent::Inline(c) => c.as_ref(),
-        PlacedContent::Shared(r) => doc
-            .project
-            .clips
-            .iter()
-            .find(|c| Some(c.id) == r.id)
-            .ok_or_else(target)?,
+    let clip = match selection {
+        Source::Definition(index) => doc.project.clips.get(index).ok_or_else(target)?,
+        Source::Placement(index) => {
+            let placement = doc
+                .project
+                .tracks
+                .iter()
+                .flat_map(|row| &row.placements)
+                .nth(index)
+                .ok_or_else(target)?;
+            match &placement.content {
+                PlacedContent::Inline(c) => c.as_ref(),
+                PlacedContent::Shared(r) => doc
+                    .project
+                    .clips
+                    .iter()
+                    .find(|c| Some(c.id) == r.id)
+                    .ok_or_else(target)?,
+            }
+        }
     };
     Ok((line(doc, clip.id.0)?, &clip.content))
 }

@@ -18,7 +18,8 @@ mod batch;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoteRequest {
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
+    clip_id: Option<ClipId>,
     instrument_id: InstrumentId,
     scope: Scope,
     change: Change,
@@ -286,8 +287,7 @@ pub async fn clip_notes(
     clip_scoped::edit(
         &state,
         base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope)?,
         label,
         move |project, id, ids, _| request.apply(project, id, ids),
     )

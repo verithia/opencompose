@@ -282,6 +282,43 @@ fn change(state: &AppState, request: Value) -> Result<Project, Issue> {
 }
 
 #[test]
+fn unplaced_definition_accepts_an_instrument_and_a_preset_change() {
+    let source = CHANGE.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let add = {
+        let inner = state.lock_inner();
+        let doc = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base":Base::capture(&inner), "scope":"definition", "clip_id":doc.clips[0].id,
+            "source":{"kind":"reuse", "preset_id":doc.presets[0].id}
+        }))
+        .unwrap()
+    };
+    let added = submit(&state, add).unwrap().authored.unwrap().project;
+    let part = &performance(&added, 0).instruments[2];
+    let swap = {
+        let inner = state.lock_inner();
+        json!({
+            "base":Base::capture(&inner), "scope":"definition", "clip_id":added.clips[0].id,
+            "instrument_id":part.id, "from_preset_id":added.presets[0].id, "preset_id":added.presets[1].id
+        })
+    };
+    let updated = change(&state, swap).unwrap();
+    assert!(updated.tracks.is_empty());
+    assert_eq!(updated.clips.len(), 1);
+    assert_eq!(updated.clips[0].id, added.clips[0].id);
+    let updated = &performance(&updated, 0).instruments[2];
+    assert_eq!(updated.id, part.id);
+    assert_eq!(updated.preset, "new");
+    let mut inner = state.lock_inner();
+    assert!(inner.dsl_source.contains("// keep performance"));
+    assert_eq!(inner.undo.applied_level(), 2);
+    inner.undo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
 fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
     let source = CHANGE.replace('\n', "\r\n");
     let (_dir, state) = opened(&source);

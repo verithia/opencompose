@@ -3,6 +3,8 @@ import type { ProjectSnapshot } from "../types/project";
 import type { HistoryBrief, HistoryStep, UndoHistoryEntry } from "../types/undo";
 import { measureHistory } from "../utils/historyTiming";
 import * as api from "./api";
+import type { EditReply } from "./clipReply";
+import { isPackedEditReply } from "./clipReplyTransport";
 
 /** How long the footer keeps an undo's line. */
 export const HISTORY_NOTICE_MS = 4000;
@@ -28,6 +30,8 @@ export function createUndoStore(
   context: () => string | number = () => 0,
   currentRevision: () => number | null = () => 0,
   reserveStep?: () => (() => void) | null | undefined,
+  resolveReply: (reply: EditReply) => ProjectSnapshot | Promise<ProjectSnapshot> = reply =>
+    isPackedEditReply(reply) || reply.edit_patch ? api.getProject() : reply,
 ) {
   const [undoState, setUndoState] = createSignal<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
@@ -154,7 +158,7 @@ export function createUndoStore(
   let sequence: Sequence | undefined;
 
   async function step(
-    run: (revision: number) => Promise<HistoryStep<ProjectSnapshot>>,
+    run: (revision: number) => Promise<HistoryStep<EditReply>>,
     kind: "undid" | "redid" | "jumped",
   ) {
     if (currentRevision() === null) return;
@@ -179,8 +183,19 @@ export function createUndoStore(
           }
           return;
         }
-        if (applySnapshot(answer.snapshot) === false) {
+        const resolved = resolveReply(answer.snapshot);
+        const snapshot = resolved instanceof Promise ? await resolved : resolved;
+        if (!current()) return;
+        if (applySnapshot(snapshot) === false) {
           if (sequence === group) sequence = undefined;
+          return;
+        }
+        if (snapshot.document_start !== answer.snapshot.document_start || snapshot.revision !== answer.snapshot.revision ||
+          snapshot.content_epoch !== answer.snapshot.content_epoch) {
+          // Recovery may have caught up to an independent edit. Queued steps
+          // still belong to the older history cursor.
+          if (sequence === group) sequence = undefined;
+          refresh = refreshUndoState();
           return;
         }
         group.owner = context();

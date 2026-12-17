@@ -1,8 +1,10 @@
+use super::history::{CHECKPOINT_DISTANCE, ancestor_level, checkpoint, encode, seek_anchor};
 use super::*;
 use crate::{
     commands,
     state::{AppState, UndoScope},
 };
+use crate::{edit_history::journal::Journal, state::UndoStack};
 use std::fs;
 
 const SONG: &str = "// étude\n@project \"Duet\"\n@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n@clip line\n  - voice | preset: keys\n    C4 q\n@track row\n  clip: line [0 - 1], name: first\n  clip: line [1 - 2], name: second\n";
@@ -46,6 +48,33 @@ fn checked_editor_preview_still_validates_and_compares_its_final_source() {
     .unwrap();
     assert!(preserved.source.starts_with("// Preserved comment\n"));
     assert_eq!(preserved.document.project.tracks, project.tracks);
+}
+
+#[test]
+fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids() {
+    let mut project = authored::parse(SONG).unwrap();
+    project.tracks[0].id = authored::TrackId(1000);
+    let same = Candidate::from_edit(project.clone(), |document| {
+        let track = &document.project.tracks[0];
+        let span = document.lines[track.id.0 as usize - 1];
+        assert_eq!(span.text(document.source.text), Some("@track \"row\""));
+        assert_ne!(track.id, authored::TrackId(1000));
+        Ok(document.source.text.to_owned())
+    })
+    .unwrap();
+    assert_eq!(same.document.project.tracks[0].id, authored::TrackId(1000));
+
+    let changed = Candidate::from_edit(project.clone(), |document| {
+        Ok(document.source.text.replace("C4", "D4"))
+    });
+    assert_eq!(changed.unwrap_err().code, "authored.roundtrip");
+
+    let authored::ClipContent::Instrument(clip) = &mut project.clips[0].content else {
+        panic!("Expected an instrument clip");
+    };
+    clip.instruments[0].preset = "absent".into();
+    let rejected = Candidate::from_edit(project, |document| Ok(document.source.text.to_owned()));
+    assert_eq!(rejected.unwrap_err().code, "authored.missing_preset");
 }
 
 #[test]
@@ -153,6 +182,278 @@ fn clip_history_description_can_read_a_stored_edit_without_preparing_the_source(
     assert_eq!(described, changes(&before, &after));
     assert!(!described.changes.is_empty());
     assert!(decode(&impossible_source).is_err());
+}
+
+#[test]
+fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
+    let source = SONG.replace("    C4 q", &format!("{}    C4 q", "    A4 q\n".repeat(256)));
+    let before = Candidate::parse(source).unwrap();
+    let changed = before.source.replace("C4 q", "D4 q // réglage 🎵");
+    let mut after = Candidate::parse_edit(changed, &before.document.project).unwrap();
+    after.document.project.identity_high_water += 19;
+    let entry = UndoStack::new()
+        .clip_entry(
+            (&before.document, &before.source),
+            (&after.document, &after.source),
+            edit(),
+        )
+        .unwrap();
+    assert!(entry.forward.starts_with(delta::HEADER));
+    let whole = encode(&after.document.project, &after.source).unwrap();
+    assert!(entry.forward.len() * 2 < whole.len());
+    assert_eq!(
+        entry_changes(&entry.forward, &entry.inverse),
+        Some(changes(&before.document.project, &after.document.project))
+    );
+
+    let mut project = before.document.project.clone();
+    let mut source = before.source.clone();
+    apply_history(&entry.forward, &mut project, &mut source).unwrap();
+    assert_eq!(source, after.source);
+    assert_eq!(
+        serde_json::to_vec(&project).unwrap(),
+        serde_json::to_vec(&after.document.project).unwrap()
+    );
+    apply_history(&entry.inverse, &mut project, &mut source).unwrap();
+    assert_eq!(source, before.source);
+    assert_eq!(
+        serde_json::to_vec(&project).unwrap(),
+        serde_json::to_vec(&before.document.project).unwrap()
+    );
+    project.tracks[0].id = authored::TrackId(9999);
+    assert_eq!(
+        apply_history(&entry.forward, &mut project, &mut source).unwrap_err(),
+        "Clip history base changed"
+    );
+    assert_eq!(source, before.source);
+}
+
+#[test]
+fn malformed_authored_delta_leaves_document_and_history_cursor_unchanged() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let source = SONG.replace("C4 q", "D4 q");
+    edit_source(&mut inner, source.clone());
+    let revision = inner.revision;
+    inner
+        .undo
+        .undo
+        .last_mut()
+        .unwrap()
+        .inverse
+        .truncate(delta::HEADER.len() + 4);
+    assert!(inner.undo_step().is_err());
+    assert_eq!(inner.dsl_source, source);
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert_eq!(inner.undo.total_levels(), 1);
+}
+
+#[test]
+fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entries() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = format!("// first\n{SONG}");
+    let next =
+        Candidate::parse_edit(first.clone(), &inner.authored.as_ref().unwrap().project).unwrap();
+    let mut legacy = inner
+        .undo
+        .clip_entry(
+            (inner.authored.as_ref().unwrap(), SONG),
+            (&next.document, &first),
+            edit(),
+        )
+        .unwrap();
+    legacy.inverse = encode(&inner.authored.as_ref().unwrap().project, SONG).unwrap();
+    legacy.forward = encode(&next.document.project, &first).unwrap();
+    inner
+        .undo
+        .push_clip_entry(legacy, &next.document, &next.source);
+    inner.install_clip(next);
+    inner.try_sync_history().unwrap();
+    let (anchor, _) = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap()).unwrap();
+    assert!(inner.undo.journal.as_ref().unwrap().head().unwrap().len() < 100);
+
+    let second = format!("// second\n{SONG}");
+    edit_source(&mut inner, second.clone());
+    inner.try_sync_history().unwrap();
+    assert_eq!(
+        checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap())
+            .unwrap()
+            .0,
+        anchor
+    );
+    let opened = Journal::open(&path).unwrap();
+    let restored = journal_head(&opened, opened.head().unwrap()).unwrap();
+    assert_eq!(restored.source, second);
+
+    let end = super::super::MAX_UNDO + 8;
+    for level in 3..=end {
+        edit_source(&mut inner, format!("// history entry {level}\n{SONG}"));
+    }
+    let tip = inner.dsl_source.clone();
+    inner.try_sync_history().unwrap();
+    assert!(inner.undo.below > 0);
+    let mut past_project = inner.authored.as_ref().unwrap().project.clone();
+    let mut past_source = tip.clone();
+    let anchor = seek_anchor(
+        inner.undo.journal.as_ref().unwrap(),
+        end,
+        2,
+        &mut past_project,
+        &mut past_source,
+    )
+    .unwrap();
+    assert!(anchor.abs_diff(2) <= CHECKPOINT_DISTANCE);
+    assert_ne!(past_source, tip);
+    inner.restore_level(0).unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.restore_level(end).unwrap();
+    assert_eq!(inner.dsl_source, tip);
+    inner.try_sync_history().unwrap();
+    assert_eq!(inner.undo.clear_older(2).unwrap(), end - 2);
+    let trimmed = Journal::open(&path).unwrap();
+    assert_eq!(
+        journal_head(&trimmed, trimmed.head().unwrap())
+            .unwrap()
+            .source,
+        tip
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(
+        inner.dsl_source,
+        format!("// history entry {}\n{SONG}", end - 1)
+    );
+}
+
+#[test]
+fn clip_journal_branches_keep_an_ancestor_checkpoint_durable_before_truncation() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    for level in 1..=CHECKPOINT_DISTANCE + 1 {
+        edit_source(&mut inner, format!("// level {level}\n{SONG}"));
+    }
+    inner.try_sync_history().unwrap();
+    let old_anchor = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap())
+        .unwrap()
+        .0;
+    assert_eq!(
+        inner
+            .undo
+            .journal
+            .as_ref()
+            .unwrap()
+            .id_at(CHECKPOINT_DISTANCE - 1),
+        Some(old_anchor)
+    );
+
+    let retained = CHECKPOINT_DISTANCE - 1;
+    inner.restore_level(retained).unwrap();
+    let expected = inner.dsl_source.clone();
+    let old_journal = inner.undo.journal.as_ref().unwrap();
+    let planned = inner
+        .undo
+        .clip_checkpoint(
+            inner.authored.as_ref().unwrap(),
+            &inner.dsl_source,
+            |index| old_journal.id_at(index),
+        )
+        .unwrap();
+    let (retained_anchor, _) = checkpoint(&planned).unwrap();
+    assert_ne!(old_anchor, retained_anchor);
+    assert!(ancestor_level(retained, retained_anchor, |index| old_journal.id_at(index)).is_some());
+
+    // Stop after truncation, before the new branch's index and state write.
+    let mut interrupted = Journal::open(&path).unwrap();
+    protect_clip_branch(&mut interrupted, retained).unwrap();
+    interrupted.truncate(retained).unwrap();
+    drop(interrupted);
+    let recovered = Journal::open(&path).unwrap();
+    assert_eq!(recovered.applied(), retained);
+    assert_eq!(
+        checkpoint(recovered.head().unwrap()).unwrap().0,
+        retained_anchor
+    );
+    assert_eq!(
+        journal_head(&recovered, recovered.head().unwrap())
+            .unwrap()
+            .source,
+        expected
+    );
+}
+
+#[test]
+fn clip_journal_refuses_a_snapshot_that_disagrees_with_its_delta() {
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let mut inner = state.lock_inner();
+    let old = inner.authored.as_ref().unwrap().clone();
+    let source = SONG.replace("// étude", "// chorus");
+    let next = Candidate::parse_edit(source.clone(), &old.project).unwrap();
+    let entry = inner
+        .undo
+        .clip_entry((&old, SONG), (&next.document, &source), edit())
+        .unwrap();
+    inner.undo.push_clip_entry(entry, &old, SONG);
+    inner.install_clip(next);
+    inner.try_sync_history().unwrap();
+
+    let journal = Journal::open(&path).unwrap();
+    let error = journal_head(&journal, journal.head().unwrap()).unwrap_err();
+    assert_eq!(error, "Clip history checkpoint disagrees with its edit");
+}
+
+#[test]
+fn clip_journal_refuses_an_exhausted_identity_watermark_in_state() {
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let mut inner = state.lock_inner();
+    edit_source(&mut inner, format!("// authored edit\n{SONG}"));
+    inner.try_sync_history().unwrap();
+
+    let mut journal = Journal::open(&path).unwrap();
+    let (anchor, _) = checkpoint(journal.head().unwrap()).unwrap();
+    let head = format!("oc-clip-history-v3:{anchor}:{}", u64::MAX);
+    journal.write_state(1, &head).unwrap();
+    let error = journal_head(&journal, journal.head().unwrap()).unwrap_err();
+    assert_eq!(error, "Invalid clip history identity watermark");
+}
+
+#[test]
+fn clip_journal_reanchors_an_older_inline_checkpoint_in_redo() {
+    use base64::Engine;
+
+    let (dir, state) = opened();
+    let path = dir.path().join("Clip.ocp");
+    let mut inner = state.lock_inner();
+    for level in 1..=CHECKPOINT_DISTANCE {
+        edit_source(&mut inner, format!("// level {level}\n{SONG}"));
+    }
+    inner.try_sync_history().unwrap();
+    let project = &inner.authored.as_ref().unwrap().project;
+    let snapshot = encode(project, &inner.dsl_source).unwrap();
+    let watermark = project.identity_high_water;
+    let retained = CHECKPOINT_DISTANCE - 1;
+    let mut journal = Journal::open(&path).unwrap();
+    let future = journal.id_at(retained).unwrap();
+    let snapshot = base64::engine::general_purpose::STANDARD.encode(snapshot);
+    let legacy = format!("oc-clip-history-v2:{future}:{watermark}:oc-clip-history-v1:{snapshot}");
+    journal.write_state(retained, &legacy).unwrap();
+
+    protect_clip_branch(&mut journal, retained).unwrap();
+    journal.truncate(retained).unwrap();
+    let journal = Journal::open(&path).unwrap();
+    let (ancestor, _) = checkpoint(journal.head().unwrap()).unwrap();
+    assert_ne!(ancestor, future);
+    assert_eq!(journal.applied(), retained);
+    assert_eq!(
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source,
+        format!("// level {retained}\n{SONG}")
+    );
 }
 
 #[test]
@@ -980,7 +1281,10 @@ fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
     inner.commit_transaction().unwrap();
     assert_eq!(inner.revision, rev + 1);
     assert_eq!(inner.undo.applied_level(), 2);
-    let predecessor = inner.undo.clip_predecessor().unwrap();
+    let predecessor = inner
+        .undo
+        .clip_predecessor(inner.authored.as_ref().unwrap(), &inner.dsl_source)
+        .unwrap();
     drop(inner);
     let recovered = Candidate::recover(base.clone(), Some(&predecessor)).unwrap();
     assert_eq!(recovered.document.project, typed);

@@ -1,14 +1,89 @@
 //! Playback transport, previews, audio devices, and audio configuration.
 
 use oc_dsl::ast::BarBeat;
+use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
 
 use crate::audio::{self, AudioConfig, AudioDeviceInfo, PlayDispatch, TransportSnapshot};
-use crate::state::AppState;
+use crate::state::{AppState, AppStateInner};
 
+use super::clip_reply::{EditReply, Patch};
 use super::plugin_host::{collect_plugin_render_warnings, prepare_clap_playback};
-use super::shared::run_blocking;
+use super::score_ipc::{DesktopScoreReply, score_command};
+use super::shared::{DocumentBase, ProjectSnapshot, run_blocking, snapshot};
+
+pub(crate) struct DesktopTransportSnapshot {
+    transport: TransportSnapshot,
+    project: Option<EditReply>,
+}
+
+impl Serialize for DesktopTransportSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WithTake<'a> {
+            #[serde(flatten)]
+            transport: &'a TransportSnapshot,
+            project: &'a EditReply,
+        }
+
+        match &self.project {
+            None => self.transport.serialize(serializer),
+            Some(project) => WithTake {
+                transport: &self.transport,
+                project,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl DesktopScoreReply for TransportSnapshot {
+    type Wire = DesktopTransportSnapshot;
+
+    fn desktop_reply(mut self) -> Self::Wire {
+        let project = self.project.take().map(EditReply::from);
+        DesktopTransportSnapshot {
+            transport: self,
+            project,
+        }
+    }
+}
+
+struct TakePublication {
+    base: DocumentBase,
+    before_both: Option<ProjectSnapshot>,
+}
+
+impl TakePublication {
+    fn capture(inner: &AppStateInner) -> Self {
+        Self {
+            base: DocumentBase::capture(inner),
+            before_both: None,
+        }
+    }
+
+    fn before_audio_finalizes(&mut self, inner: &AppStateInner) {
+        // A single take stages its own receipt. When audio finishes first,
+        // a second take can still publish against that intermediate score.
+        if inner.audio.recorder.recording() && inner.audio.midi_recorder.recording() {
+            self.before_both = Some(snapshot(inner));
+        }
+    }
+
+    fn finish(self, inner: &AppStateInner) -> Option<ProjectSnapshot> {
+        if self.base.matches(inner) {
+            return None;
+        }
+        let mut next = snapshot(inner);
+        if let Some(before) = self.before_both
+            && !inner.audio.midi_recorder.recording()
+        {
+            next.edit_patch = Patch::between(self.base, &before, &next);
+        }
+        Some(next)
+    }
+}
 
 /// The record fields a snapshot reports: armed track, take, arm chip and punch.
 fn with_record(
@@ -261,7 +336,7 @@ fn resume_track_preview_inner(
     inner.audio.transport_snapshot(&clock)
 }
 
-#[tauri::command]
+score_command! {[]
 pub fn pause_audition(state: State<AppState>) -> Result<TransportSnapshot, String> {
     state.preview_focus.cancel_pending_start();
     {
@@ -271,11 +346,12 @@ pub fn pause_audition(state: State<AppState>) -> Result<TransportSnapshot, Strin
     }
     get_transport_state(state)
 }
+}
 
 #[tauri::command]
 pub async fn resume_audition<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-) -> Result<TransportSnapshot, String> {
+) -> Result<DesktopTransportSnapshot, String> {
     with_native_start(app, |state| {
         {
             let mut inner = state.lock_inner();
@@ -285,6 +361,7 @@ pub async fn resume_audition<R: tauri::Runtime>(
         transport_state_inner(state)
     })
     .await
+    .map(DesktopScoreReply::desktop_reply)
 }
 
 /// Preview a single track (solo render). Returns transport state with start position.
@@ -779,12 +856,13 @@ pub(super) fn pause_inner(state: &AppState) -> Result<TransportSnapshot, String>
     Ok(with_record(snapshot, &inner))
 }
 
+score_command! {[]
 /// Stop — finalise any take, then pause and reset to the beginning.
-#[tauri::command]
 pub fn transport_stop(state: State<AppState>) -> Result<TransportSnapshot, String> {
     state.preview_focus.cancel_pending_start();
     state.transport_pause_intent.store(true, Ordering::Release);
     stop_inner(state.inner())
+}
 }
 
 /// Finish every take, then stop the transport.
@@ -796,7 +874,8 @@ pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> 
     state.audition.cancel_all();
     state.audition_pause_intent.store(false, Ordering::Release);
 
-    let committed = inner.audio.recorder.recording() || inner.audio.midi_recorder.recording();
+    let mut take = TakePublication::capture(&inner);
+    take.before_audio_finalizes(&inner);
     let mut failure = None;
     if inner.audio.recorder.recording()
         && let Err(error) = crate::record::stop_inner(&mut inner)
@@ -816,9 +895,7 @@ pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> 
     let mut snapshot = with_record(inner.audio.transport_snapshot(&clock)?, &inner);
     // A take that wrote a clip or notes must reach the editors now, not on the
     // next project load.
-    if committed {
-        snapshot.project = Some(super::shared::snapshot(&inner));
-    }
+    snapshot.project = take.finish(&inner);
     Ok(snapshot)
 }
 
@@ -923,10 +1000,11 @@ pub(crate) fn cancel_press(inner: &mut crate::state::AppStateInner, midi: bool) 
     }
 }
 
+score_command! {[]
 /// Stop the take and keep it as an audio clip.
-#[tauri::command]
 pub fn stop_recording(state: State<AppState>) -> Result<TransportSnapshot, String> {
     stop_inner(state.inner())
+}
 }
 
 /// Seek to a beat position
@@ -992,26 +1070,25 @@ pub fn project_build_progress(
 }
 
 // Off the main thread: see `crate::status_polls`.
-#[tauri::command(async)]
+score_command! {[(async)]
 pub fn get_transport_state(state: State<AppState>) -> Result<TransportSnapshot, String> {
     transport_state_inner(state.inner())
+}
 }
 
 pub(super) fn transport_state_inner(state: &AppState) -> Result<TransportSnapshot, String> {
     let mut inner = state.lock_inner();
-    let revision = inner.revision;
+    let mut take = TakePublication::capture(&inner);
     // The take is drained here: this is the 20 Hz poll the transport already
     // runs, and a capture error finalises the take instead of losing it.
-    crate::record::poll_inner(&mut inner)?;
+    crate::record::poll_before_failure(&mut inner, |inner| take.before_audio_finalizes(inner))?;
     crate::midi_record::poll_inner(&mut inner)?;
     let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
     let mut snapshot = inner.audio.transport_snapshot(&clock)?;
     let mut audition = state.audition.snapshot();
     inner.audio.fill_audition_snapshot(&mut audition);
     snapshot.audition = Some(audition);
-    if inner.revision != revision {
-        snapshot.project = Some(super::shared::snapshot(&inner));
-    }
+    snapshot.project = take.finish(&inner);
     let snapshot = with_record(snapshot, &inner);
     Ok(snapshot)
 }

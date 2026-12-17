@@ -50,6 +50,14 @@ pub(crate) fn import_curve_inner(
     state: &AppState,
     request: &CurveImportRequest,
 ) -> Result<CurveImportReceipt, String> {
+    import_curve(state, request, |_, receipt| receipt)
+}
+
+fn import_curve<T>(
+    state: &AppState,
+    request: &CurveImportRequest,
+    reply: impl FnOnce(&crate::state::AppStateInner, CurveImportReceipt) -> T,
+) -> Result<T, String> {
     let (stamp, path) = {
         let inner = state.lock_inner();
         inner.refuse_in_preview()?;
@@ -91,21 +99,46 @@ pub(crate) fn import_curve_inner(
         return Err("Project revision changed during curve import".into());
     }
     set_effect_param_inner(&mut inner, &request.target, request.index, "curve", &text)?;
-    Ok(CurveImportReceipt {
+    let receipt = CurveImportReceipt {
         revision: inner.revision,
         source_path: path.to_string_lossy().into_owned(),
         sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
         samples: curve.samples.len(),
         domain: curve.domain,
-    })
+    };
+    Ok(reply(&inner, receipt))
 }
 
-#[tauri::command]
 pub fn import_effect_curve(
     request: CurveImportRequest,
     state: State<AppState>,
 ) -> Result<CurveImportReceipt, String> {
     import_curve_inner(state.inner(), &request)
+}
+
+pub(crate) mod import_effect_curve {
+    use super::*;
+    use crate::commands::clip_reply::EditReply;
+
+    #[derive(Serialize)]
+    pub(crate) struct DesktopCurveImport {
+        #[serde(flatten)]
+        receipt: CurveImportReceipt,
+        snapshot: EditReply,
+    }
+
+    #[tauri::command]
+    pub fn import_effect_curve(
+        request: CurveImportRequest,
+        state: State<AppState>,
+    ) -> Result<DesktopCurveImport, String> {
+        import_curve(state.inner(), &request, |inner, receipt| {
+            DesktopCurveImport {
+                receipt,
+                snapshot: snapshot(inner).into(),
+            }
+        })
+    }
 }
 
 #[cfg(test)]

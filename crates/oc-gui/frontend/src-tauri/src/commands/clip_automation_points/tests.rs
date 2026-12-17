@@ -65,6 +65,101 @@ fn points(project: &Project, index: usize) -> &[AutomationPoint] {
 }
 
 #[test]
+fn definition_automation_inserts_without_a_placement_and_pins_the_successor() {
+    let source = SOURCE.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let change = {
+        let inner = state.lock_inner();
+        let clip = &inner.authored.as_ref().unwrap().project.clips[0];
+        serde_json::from_value(json!({
+            "base": {"document_start":inner.document_start, "revision":inner.revision,
+                "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+            "clip_id":clip.id, "scope":"definition",
+            "change":{"action":"insert", "position":"1/2q", "value":{"Number":0.4}}
+        }))
+        .unwrap()
+    };
+    let project = submit(&state, change).unwrap().authored.unwrap().project;
+    assert!(project.tracks.is_empty());
+    assert_eq!(project.clips.len(), 1);
+    let points = points(&project, 0);
+    assert_eq!(points.len(), 4);
+    assert_eq!(points[1].value, Value::Number(0.4));
+    assert_eq!(
+        points[2].position,
+        Some(Position::from_quarters(Rational::from_i128(1)))
+    );
+    let mut inner = state.lock_inner();
+    assert!(inner.dsl_source.contains("// Fixed-step anchor."));
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
+fn definition_automation_uses_only_a_placement_of_that_definition_as_its_clock() {
+    let source = r#"@project
+  tempo: 120
+    @2 60
+@bus aux
+  effects:
+    - amp | gain: factor=1
+@clip fade | automation: bus(aux).fx(amp).factor, mapping(linear)
+  @1s 0.1 // Keep elapsed time.
+  @1.5q 0.8
+@track controls
+  @clip another [0q - 4q] | automation: bus(aux).fx(amp).factor, mapping(linear)
+    @0q 0.5
+    @1q 0.7
+  clip: fade [4q - 8q]
+  clip: fade [8q - 12q]
+"#;
+    let (_dir, state) = opened(source);
+    let (original, clip, first, reference) = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let placements = &project.tracks[0].placements;
+        (
+            project.clone(),
+            project.clips[0].id,
+            placements[0].id,
+            placements[2].id,
+        )
+    };
+    let request = |timing| {
+        let inner = state.lock_inner();
+        serde_json::from_value(json!({
+            "base": {"document_start":inner.document_start, "revision":inner.revision,
+                "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+            "clip_id":clip, "scope":"definition", "timing_placement_id":timing,
+            "change":{"action":"insert", "position":"5/4q", "value":{"Number":0.4}}
+        }))
+        .unwrap()
+    };
+    let unrelated = submit(&state, request(first)).unwrap_err();
+    assert_eq!(unrelated.code, "clip.target");
+    assert_eq!(state.lock_inner().dsl_source, source);
+
+    let edited = submit(&state, request(reference))
+        .unwrap()
+        .authored
+        .unwrap()
+        .project;
+    assert_eq!(edited.tracks, original.tracks);
+    assert_eq!(edited.clips.len(), 1);
+    let points = points(&edited, 0);
+    assert_eq!(
+        points[0].position.as_ref().unwrap().authored.as_deref(),
+        Some("1s")
+    );
+    assert_eq!(points[1].value, Value::Number(0.4));
+    assert_eq!(points[2].value, Value::Number(0.8));
+    let inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    assert!(inner.dsl_source.contains("// Keep elapsed time."));
+}
+
+#[test]
 fn linked_edits_preserve_identity_comments_and_implicit_onsets_through_reopen_and_undo() {
     let (_dir, state) = opened(SOURCE);
     let ids: Vec<_> = points(&state.lock_inner().authored.as_ref().unwrap().project, 0)

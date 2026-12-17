@@ -28,13 +28,13 @@ fn owner<'a>(doc: &'a Document<'_>, target: MixOwner) -> Result<Option<&'a Line<
 
 pub(crate) fn mix_property(
     source: &str,
-    canonical: &str,
+    after: &Document<'_>,
     target: MixOwner,
     key: &str,
 ) -> Result<String, Issue> {
     let before = parse_document(source)?;
-    let after = parse_document(canonical)?;
-    let updated = owner(&after, target)?.ok_or_else(missing)?;
+    let canonical = after.source.text;
+    let updated = owner(after, target)?.ok_or_else(missing)?;
     let nl = newline(source);
     let Some(original) = owner(&before, target)? else {
         let mut output = source.to_owned();

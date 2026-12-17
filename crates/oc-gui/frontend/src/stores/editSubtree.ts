@@ -1,0 +1,149 @@
+// These tags mirror commands/clip_reply/children.rs. Only the path being
+// replaced loses its identity. A bad path invalidates the entire receipt.
+export type Change =
+  | { Set: unknown }
+  | { Fields: { remove: string[]; put: [string, Change][] } }
+  | { Items: { len: number; put: [number, Change][] } }
+  | { Splice: { len: number; start: number; remove: number; insert: unknown[] } };
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Invalid edit subtree");
+}
+
+export function applyChange(before: unknown, change: Change, depth = 0): unknown {
+  check(depth < 128 && Object.keys(change).length === 1);
+  if ("Set" in change) return change.Set;
+  if ("Fields" in change) {
+    check(before && typeof before === "object" && !Array.isArray(before));
+    const result: Record<string, unknown> = { ...before };
+    const { remove, put } = change.Fields;
+    check(Array.isArray(remove) && Array.isArray(put));
+    const seen = new Set<string>();
+    for (const key of remove) {
+      check(typeof key === "string" && Object.hasOwn(result, key));
+      delete result[key];
+      seen.add(key);
+    }
+    for (const [key, edit] of put) {
+      check(typeof key === "string" && !seen.has(key));
+      seen.add(key);
+      const exists = Object.hasOwn(result, key);
+      check(exists || "Set" in edit);
+      Object.defineProperty(result, key, {
+        value: applyChange(exists ? result[key] : undefined, edit, depth + 1),
+        enumerable: true, writable: true, configurable: true,
+      });
+    }
+    return result;
+  }
+  check(Array.isArray(before));
+  if ("Items" in change) {
+    const { len, put } = change.Items;
+    check(len === before.length && Array.isArray(put));
+    const result = before.slice();
+    let last = -1;
+    for (const [i, edit] of put) {
+      check(Number.isSafeInteger(i) && i > last && i < len);
+      result[i] = applyChange(before[i], edit, depth + 1);
+      last = i;
+    }
+    return result;
+  }
+  const { len, start, remove, insert } = change.Splice;
+  check(len === before.length && Array.isArray(insert) && Number.isSafeInteger(start) &&
+    Number.isSafeInteger(remove) && start >= 0 && remove >= 0 && start + remove <= len);
+  return before.slice(0, start).concat(insert, before.slice(start + remove));
+}
+
+export type TextEdit = [retain: number, remove: number, insert: string];
+
+function boundary(text: string, pos: number) {
+  const code = text.charCodeAt(pos);
+  return !(code >= 0xdc00 && code <= 0xdfff);
+}
+
+function changedSpan(before: string, after: string): [start: number, oldEnd: number, newEnd: number] {
+  let start = 0;
+  while (start < Math.min(before.length, after.length) && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  if (start > 0 && (!boundary(before, start) || !boundary(after, start))) start--;
+  let oldEnd = before.length, newEnd = after.length;
+  while (oldEnd > start && newEnd > start && before.charCodeAt(oldEnd - 1) === after.charCodeAt(newEnd - 1)) {
+    oldEnd--;
+    newEnd--;
+  }
+  if (!boundary(before, oldEnd) || !boundary(after, newEnd)) {
+    oldEnd++;
+    newEnd++;
+  }
+  return [start, oldEnd, newEnd];
+}
+
+function lineEnd(text: string, from: number, limit: number) {
+  if (from >= limit) return limit;
+  const end = text.indexOf("\n", from);
+  return end === -1 ? limit : Math.min(end + 1, limit);
+}
+
+function matchingLine(text: string, from: number, limit: number, line: string) {
+  if (!line) return 0;
+  let cursor = lineEnd(text, from, limit);
+  for (let skipped = 0; skipped < 16 && cursor < limit; skipped++) {
+    const end = lineEnd(text, cursor, limit);
+    if (end - cursor === line.length && text.startsWith(line, cursor)) return cursor - from;
+    cursor = end;
+  }
+  return 0;
+}
+
+/** Compact edits for a source publication, expressed in the editor's UTF-16 offsets. */
+export function sourceSplices(before: string, after: string): TextEdit[] {
+  const [start, oldEnd, newEnd] = changedSpan(before, after);
+  const broadCost = oldEnd + newEnd - 2 * start;
+  if (!broadCost) return [];
+  const broad = (): TextEdit[] => [[start, oldEnd - start, after.slice(start, newEnd)]];
+  if (broadCost <= 64 || oldEnd === start || newEnd === start) return broad();
+  const sharedEnd = lineEnd(before, oldEnd, before.length) - oldEnd;
+  const oldLimit = oldEnd + sharedEnd, newLimit = newEnd + sharedEnd;
+  let from = start === 0 ? 0 : before.lastIndexOf("\n", start - 1) + 1;
+  let to = from, prev = 0, cost = 0;
+  const edits: TextEdit[] = [];
+  while (from < oldLimit || to < newLimit) {
+    let a = before.slice(from, lineEnd(before, from, oldLimit));
+    let b = after.slice(to, lineEnd(after, to, newLimit));
+    if (a === b) {
+      from += a.length;
+      to += b.length;
+      continue;
+    }
+    const skipOld = matchingLine(before, from, oldLimit, b);
+    const skipNew = skipOld ? 0 : matchingLine(after, to, newLimit, a);
+    if (skipOld) { a = before.slice(from, from + skipOld); b = ""; }
+    else if (skipNew) { a = ""; b = after.slice(to, to + skipNew); }
+    else if (!a || !b) { a = before.slice(from, oldLimit); b = after.slice(to, newLimit); }
+    const [shared, removeEnd, insertEnd] = changedSpan(a, b);
+    cost += removeEnd + insertEnd - 2 * shared + 64;
+    if (cost >= broadCost || edits.length === 64) return broad();
+    edits.push([from + shared - prev, removeEnd - shared, b.slice(shared, insertEnd)]);
+    prev = from + removeEnd;
+    from += a.length;
+    to += b.length;
+  }
+  return edits;
+}
+
+export function editText(text: string, prefix: number, suffix: number, body: string, edits?: TextEdit[]) {
+  if (!edits) {
+    check(boundary(text, prefix) && boundary(text, text.length - suffix));
+    return text.slice(0, prefix) + body + text.slice(text.length - suffix);
+  }
+  check(!prefix && !suffix && body === "" && Array.isArray(edits) && edits.length >= 2 && edits.length <= 64);
+  let cursor = 0, result = "";
+  for (const [retain, remove, insert] of edits) {
+    const start = cursor + retain, end = start + remove;
+    check(Number.isSafeInteger(retain) && retain >= 0 && Number.isSafeInteger(remove) && remove >= 0 &&
+      typeof insert === "string" && end <= text.length && boundary(text, start) && boundary(text, end));
+    result += text.slice(cursor, start) + insert;
+    cursor = end;
+  }
+  return result + text.slice(cursor);
+}

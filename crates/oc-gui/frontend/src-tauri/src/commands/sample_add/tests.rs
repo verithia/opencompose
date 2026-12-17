@@ -52,6 +52,9 @@ fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
     std::fs::remove_file(&source).unwrap();
     let outcome = complete(&state, &prepared).unwrap();
     assert_eq!(outcome["track"], "Paper");
+    let patch = &outcome["snapshot"]["edit_patch"];
+    assert_eq!(patch["authored"]["tracks"]["changed"], json!([0]));
+    assert_eq!(patch["audio"]["changed"], json!([0]));
     assert_eq!(
         complete(&state, &prepared).unwrap_err().code,
         Some("sample_add_stale")

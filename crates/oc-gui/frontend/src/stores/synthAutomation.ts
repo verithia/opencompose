@@ -1,3 +1,4 @@
+import { scoreEdit, scoreEditEnvelope } from "./scoreEditApi";
 /**
  * Built-in synth automation transactions.
  *
@@ -31,7 +32,7 @@ export const updateSynthParamGesture = (
   normalized: number,
   physical: number | null,
   position: AutomationPosition,
-) => invoke<ProjectSnapshot>("update_synth_param_gesture", {
+) => scoreEdit("update_synth_param_gesture", {
   presetName,
   paramKey,
   normalized,
@@ -40,7 +41,7 @@ export const updateSynthParamGesture = (
 });
 
 export const endSynthParamGesture = async (presetName: string, paramKey: string) => {
-  store.applyAiSnapshot(await invoke<ProjectSnapshot>("end_synth_param_gesture", {
+  store.applyAiSnapshot(await scoreEdit("end_synth_param_gesture", {
     presetName,
     paramKey,
   }));
@@ -58,7 +59,7 @@ export const beginOwnedSynthParamGesture = (
 export const updateOwnedSynthParamGesture = (
   token: UndoGestureToken, presetName: string, paramKey: string,
   normalized: number, physical: number | null, position: AutomationPosition,
-) => invoke<ProjectSnapshot>("update_owned_synth_param_gesture", {
+) => scoreEdit("update_owned_synth_param_gesture", {
   presetName, paramKey, normalized, physical, position, token,
 });
 
@@ -70,10 +71,10 @@ export interface OwnedSynthGestureEnd {
 /** The caller owns generation-aware snapshot admission; a stale close is false. */
 export const endOwnedSynthParamGesture = (
   token: UndoGestureToken, presetName: string, paramKey: string,
-) => invoke<OwnedSynthGestureEnd>("end_owned_synth_param_gesture", { presetName, paramKey, token });
+) => scoreEditEnvelope<OwnedSynthGestureEnd, "snapshot">("snapshot", "end_owned_synth_param_gesture", { presetName, paramKey, token });
 
 export const removeSynthParamAutomation = async (trackIndex: number, paramKey: string) => {
-  store.applyAiSnapshot(await invoke<ProjectSnapshot>("remove_synth_param_automation", {
+  store.applyAiSnapshot(await scoreEdit("remove_synth_param_automation", {
     trackIndex,
     paramKey,
   }));

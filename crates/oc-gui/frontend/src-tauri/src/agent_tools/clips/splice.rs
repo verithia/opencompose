@@ -3,12 +3,13 @@
 //! so the bridge between snapshots is the placement's current ordinal.
 use super::Issue;
 use oc_dsl::authored::{
-    ClipContent, Document, Line, OutputMix, Placement, Project, parse_document,
+    ClipContent, Document, Line, OutputMix, Placement, Project, SourceTree, parse_document,
+    scan_source,
 };
 use std::ops::Range;
 
 mod labels;
-pub(crate) use labels::labels;
+pub(crate) use labels::{labels, track_metadata};
 mod mixer;
 pub(crate) use mixer::{MixOwner, mix_property};
 
@@ -42,6 +43,13 @@ fn master_line<'a>(doc: &'a Document<'_>) -> Option<&'a Line<'a>> {
         line.header_range()
             .is_some_and(|range| &doc.source.text[range] == "@master")
     })
+}
+
+fn track_block<'a>(tree: &'a SourceTree<'a>, index: usize) -> Option<&'a Line<'a>> {
+    tree.blocks
+        .iter()
+        .filter(|row| row.text.split_whitespace().next() == Some("@track"))
+        .nth(index)
 }
 
 fn placed<'a>(doc: &'a Document<'_>, mut index: usize) -> Result<(usize, &'a Placement), Issue> {
@@ -163,29 +171,33 @@ fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result
 
 /// Add the canonical row or its final inline placement while preserving
 /// comments and spelling in all existing source blocks.
-pub(crate) fn append_placement(source: &str, canonical: &str, row: usize) -> Result<String, Issue> {
-    let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
+pub(crate) fn append_placement(
+    source: &str,
+    new: &Document<'_>,
+    row: usize,
+) -> Result<String, Issue> {
+    let old = scan_source(source)?;
+    let canonical = new.source.text;
     let track = new.project.tracks.get(row).ok_or_else(missing)?;
-    if let Some(previous) = old.project.tracks.get(row) {
+    if let Some(previous) = track_block(&old, row) {
         let placement = track.placements.last().ok_or_else(missing)?;
-        let child = line(&new, placement.id.0)?;
+        let child = line(new, placement.id.0)?;
         let indent = margin(canonical, child).len();
         let block = &canonical[child.span.start() - indent..end(child)];
-        let patch = insert(source, line(&old, previous.id.0)?, block, indent)?;
+        let patch = insert(source, previous, block, indent)?;
         return apply(source, vec![patch]);
     }
-    splice_track(source, canonical, &old, &new, row)
+    splice_track(source, &old, new, row)
 }
 
 pub(crate) fn append_definitions(
     mut source: String,
-    canonical: &str,
+    document: &Document<'_>,
     presets: usize,
     clips: usize,
     add_master: bool,
 ) -> Result<String, Issue> {
-    let document = parse_document(canonical)?;
+    let canonical = document.source.text;
     let ids = document
         .project
         .presets
@@ -194,13 +206,13 @@ pub(crate) fn append_definitions(
         .map(|p| p.id.0)
         .chain(document.project.clips.iter().skip(clips).map(|c| c.id.0));
     let master = if add_master {
-        Some(master_line(&document).ok_or_else(missing)?)
+        Some(master_line(document).ok_or_else(missing)?)
     } else {
         None
     };
     let nl = newline(&source);
     for block in ids
-        .map(|id| line(&document, id))
+        .map(|id| line(document, id))
         .chain(master.into_iter().map(Ok))
     {
         let block = block?;
@@ -213,23 +225,22 @@ pub(crate) fn append_definitions(
     Ok(source)
 }
 
-pub(crate) fn insert_track(source: &str, canonical: &str, row: usize) -> Result<String, Issue> {
-    let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
-    splice_track(source, canonical, &old, &new, row)
+pub(crate) fn insert_track(source: &str, new: &Document<'_>, row: usize) -> Result<String, Issue> {
+    let old = scan_source(source)?;
+    splice_track(source, &old, new, row)
 }
 
 fn splice_track(
     source: &str,
-    canonical: &str,
-    old: &Document<'_>,
+    old: &SourceTree<'_>,
     new: &Document<'_>,
     row: usize,
 ) -> Result<String, Issue> {
+    let canonical = new.source.text;
     let track = new.project.tracks.get(row).ok_or_else(missing)?;
     let block = line(new, track.id.0)?;
-    let at = if let Some(next) = old.project.tracks.get(row) {
-        owned(source, line(old, next.id.0)?).start
+    let at = if let Some(next) = track_block(old, row) {
+        owned(source, next).start
     } else {
         source.len()
     };
@@ -370,17 +381,21 @@ fn dependencies(
 
 /// Splice a private definition and the reassigned reference. Existing
 /// definition comments stay on the original and are never duplicated.
-pub(crate) fn isolate(source: &str, canonical: &str, index: usize) -> Result<String, Issue> {
-    let old = parse_document(source)?;
-    let new = parse_document(canonical)?;
-    let (_, original) = selected(&old, index)?;
-    let (_, updated) = selected(&new, index)?;
+pub(crate) fn isolate(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    index: usize,
+) -> Result<String, Issue> {
+    let source = old.source.text;
+    let canonical = new.source.text;
+    let (_, original) = selected(old, index)?;
+    let (_, updated) = selected(new, index)?;
     let (name, _) = original.placement_tokens().ok_or_else(missing)?;
     let (replacement, _) = updated.placement_tokens().ok_or_else(missing)?;
     let mut changes = vec![(name, canonical[replacement].to_owned())];
-    dependencies(&old, &new, &mut changes)?;
+    dependencies(old, new, &mut changes)?;
     let mut output = apply(source, changes)?;
-    let clip = line(&new, new.project.clips.last().ok_or_else(missing)?.id.0)?;
+    let clip = line(new, new.project.clips.last().ok_or_else(missing)?.id.0)?;
     let nl = newline(source);
     if !output.ends_with('\n') {
         output.push_str(nl);

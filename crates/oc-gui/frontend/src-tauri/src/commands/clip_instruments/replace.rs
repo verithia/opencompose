@@ -11,7 +11,7 @@ use oc_dsl::{
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     instrument_id: InstrumentId,
     from_preset_id: PresetId,
@@ -150,12 +150,8 @@ fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, 
     clip_scoped::stage(
         project,
         source,
-        request.placement_id,
-        request.scope,
-        |project, selected, ids| {
-            if ids.original != request.clip_id {
-                return Err(target());
-            }
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
+        |project, selected, _| {
             // Isolation assigns new IDs and retains declaration order.
             body(project, selected)?
                 .instruments

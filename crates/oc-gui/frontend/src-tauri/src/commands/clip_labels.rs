@@ -85,18 +85,21 @@ impl LabelEdit {
         use LabelEdit::*;
         let track = |id| p.tracks.iter().position(|t| t.id == id).ok_or_else(target);
         let revision = p.revision;
-        let changed = match self {
+        let (changed, track_index) = match self {
             TrackName { id, name } => {
                 let i = track(*id)?;
-                replace(&mut p.tracks[i].name, name.clone())
+                (replace(&mut p.tracks[i].name, name.clone()), Some(i))
             }
             TrackColor { id, color } => {
                 let i = track(*id)?;
-                replace(&mut p.tracks[i].color, Some(color.clone()))
+                (
+                    replace(&mut p.tracks[i].color, Some(color.clone())),
+                    Some(i),
+                )
             }
             TrackMute { id, muted } => {
                 let i = track(*id)?;
-                replace(&mut p.tracks[i].muted, *muted)
+                (replace(&mut p.tracks[i].muted, *muted), Some(i))
             }
             PlacementMute { id, muted } => {
                 let placement = p
@@ -105,19 +108,19 @@ impl LabelEdit {
                     .flat_map(|t| &mut t.placements)
                     .find(|item| item.id == *id)
                     .ok_or_else(target)?;
-                replace(&mut placement.muted, *muted)
+                (replace(&mut placement.muted, *muted), None)
             }
             ClipColor { id, color } => {
                 let clip = definition(&mut p, *id)?;
-                replace(&mut clip.color, Some(color.clone()))
+                (replace(&mut clip.color, Some(color.clone())), None)
             }
             PlacementName { id, name } => {
                 p.rename_placement(*id, name).map_err(rename)?;
-                p.revision != revision
+                (p.revision != revision, None)
             }
             ClipName { id, name } => {
                 p.rename_clip(*id, name).map_err(rename)?;
-                p.revision != revision
+                (p.revision != revision, None)
             }
         };
         if !changed {
@@ -126,10 +129,15 @@ impl LabelEdit {
         p.revision = revision
             .checked_add(1)
             .ok_or_else(|| rename(RenameError::Revision))?;
-        Candidate::from_edit(p, |canonical| {
-            crate::agent_tools::clips::labels(source, &canonical)
-        })
-        .map(Some)
+        let candidate = if let Some(index) = track_index {
+            let text = crate::agent_tools::clips::track_metadata(source, &p.tracks[index], index)?;
+            Candidate::from_splice(p, text)?
+        } else {
+            Candidate::from_edit(p, |canonical| {
+                crate::agent_tools::clips::labels(source, canonical)
+            })?
+        };
+        Ok(Some(candidate))
     }
 }
 

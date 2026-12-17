@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { ProjectSnapshot, TimeRange } from "../types/project";
+import type { TimeRange } from "../types/project";
+import type { EditReply } from "./clipReply";
 import type { InsertAutomationControls, NativePluginTouch } from "./pluginApi";
 import type { ClipBase } from "./projectApi";
 
@@ -34,4 +35,4 @@ export const clipHostedAutomationControls = (target: ClipHostedControlTarget) =>
 
 export const createClipHostedAutomation = (target: ClipHostedControlTarget, parameter_id: number, range: TimeRange,
   touch?: NativePluginTouch, expected_label?: string) =>
-  invoke<ProjectSnapshot>("create_clip_hosted_automation", { request: { target, parameter_id, range, touch, ...(expected_label === undefined ? {} : { expected_label }) } });
+  invoke<EditReply>("create_clip_hosted_automation", { request: { target, parameter_id, range, touch, ...(expected_label === undefined ? {} : { expected_label }) } });

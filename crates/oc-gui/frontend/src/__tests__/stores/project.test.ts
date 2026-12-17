@@ -2,14 +2,19 @@
  * Store tests — project state mutations, undo/redo, transport.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { store } from "../../stores/project";
+import { captureScoreEditReply, store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { log } from "../../stores/log";
 import { createRoot } from "solid-js";
 import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
-import type { Project } from "../../types/project";
+import { updateOwnedEffectParamWrite } from "../../stores/effectsApi";
+import { previewBegin } from "../../stores/projectApi";
+import { editText } from "../../stores/editSubtree";
+import type { SourcePatch } from "../../stores/projectApi";
+import type { Project, ProjectSnapshot } from "../../types/project";
+import type { UndoGestureToken } from "../../types/undo";
 import {
-  invokeMock, makeSavedFile, makeSnapshot, makeTrack, makePattern, makeNote, makeEffect, createOwnedUndoFixture,
+  invokeMock, makeAudioClip, makeSavedFile, makeSnapshot, makeTrack, makePattern, makeNote, makeEffect, createOwnedUndoFixture,
   TRANSPORT_STOPPED, TRANSPORT_PLAYING,
   expectInvoked, getLastCallArgs,
 } from "../setup";
@@ -73,6 +78,181 @@ describe("initProject", () => {
   });
 });
 
+describe("score edit replies", () => {
+  const before = {
+    ...makeSnapshot({ tracks: [makeTrack("Edited", 0), makeTrack("Retained", 1)] }),
+    document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0,
+  };
+
+  function reply(revision: number, volume: number) {
+    const empty = { length: 0, changed: [] };
+    const track = makeTrack("Edited", 0);
+    track.mix.volume_db = volume;
+    return {
+      ...before, revision, content_epoch: revision, dsl_source: `mix ${volume}`,
+      project: { ...before.project, tracks: [track], presets: [] },
+      edit_patch: {
+        base: { document_start: 1, revision: revision - 1, content_epoch: revision - 1, save_epoch: 0 },
+        prefix: 0, suffix: 0, audio: empty, audio_clips: [],
+        score: { tracks: { length: 2, changed: [0] }, definitions: empty,
+          presets: { length: 1, changed: [] }, buses: empty },
+      },
+    };
+  }
+
+  beforeEach(async () => {
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    invokeMock.mockClear();
+  });
+
+  it("publishes a mixer edit while retaining the untouched score track", async () => {
+    const retained = store.project.tracks[1];
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "update_track_mix") return reply(2, -8);
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await store.updateTrackMix(0, -8);
+    expect(store.project.tracks[0].mix.volume_db).toBe(-8);
+    expect(store.project.tracks[1]).toBe(retained);
+    expect(store.documentRevision()).toBe(2);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+  });
+
+  it("expands a gesture chain even when the caller skips painting intermediate points", async () => {
+    invokeMock.mockResolvedValueOnce(reply(2, -8)).mockResolvedValueOnce(reply(3, -11));
+    const token = "gesture" as UndoGestureToken;
+    const position = { bar: 1, beat: 1, subdivision: 0 };
+    await updateOwnedEffectParamWrite(token, "track:0", 0, "gain", position, "-8");
+    expect(store.documentRevision()).toBe(1);
+    const final = await updateOwnedEffectParamWrite(token, "track:0", 0, "gain", position, "-11");
+    expect(final.revision).toBe(3);
+    expect(final.project.tracks[0].mix.volume_db).toBe(-11);
+    expect(final.project.tracks[1]).toBe(store.project.tracks[1]);
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual([
+      "update_owned_effect_param_write", "update_owned_effect_param_write",
+    ]);
+  });
+
+  it("expands the proposed score and preserves the flattened preview state", async () => {
+    const preview = {
+      side: "proposal", target_path: "track:Edited",
+      highlight: { tracks: ["Edited"], clips: [], patterns: [], inline_patterns: [], presets: [], effects: [], notes: [] },
+    };
+    invokeMock.mockResolvedValueOnce({ ...reply(2, -8), preview });
+    const proposed = await previewBegin("mix -8", preview.target_path, before.dsl_source);
+    expect(proposed.preview).toEqual(preview);
+    expect(proposed.project.tracks[0].mix.volume_db).toBe(-8);
+    expect(proposed.project.tracks[1]).toBe(store.project.tracks[1]);
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["preview_begin"]);
+  });
+
+  it("leaves provisional transaction contents out of a missing-base recovery", async () => {
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "update_track_mix") return reply(3, -8);
+      if (cmd === "get_project") return {
+        ...before, revision: 3, content_epoch: 4, transaction_id: 12,
+        project: { ...before.project, name: "Provisional" },
+      };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await store.updateTrackMix(0, -8);
+    expect(store.documentRevision()).toBe(1);
+    expect(store.project.name).toBe(before.project.name);
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["update_track_mix", "get_project"]);
+  });
+
+  it("adopts a complete committed recovery of the command's exact result", async () => {
+    const volume = -8;
+    const changed = { ...before.project.tracks[0], mix: { ...before.project.tracks[0].mix, volume_db: volume } };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "update_track_mix") return reply(3, volume);
+      if (cmd === "get_project") return {
+        ...before, revision: 3, content_epoch: 3,
+        project: { ...before.project, tracks: [changed, before.project.tracks[1]] },
+      };
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await store.updateTrackMix(0, volume);
+    expect(store.documentRevision()).toBe(3);
+    expect(store.project.tracks[0].mix.volume_db).toBe(volume);
+    expect(store.error()).toBeNull();
+  });
+
+  it("keeps the newer track and editor picks when a removal reply arrives late", async () => {
+    let finishRemoval!: (snapshot: ProjectSnapshot) => void;
+    const removal = new Promise<ProjectSnapshot>(resolve => { finishRemoval = resolve; });
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "remove_track") return removal;
+      if (cmd === "update_track_mix") return { ...before, revision: 3, content_epoch: 3 };
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    store.setSelectedTrackIndex(1);
+    const pending = store.removeTrack(0);
+    await store.updateTrackMix(0, -8);
+    const pick = { trackIndex: 1, startBeat: 0, patternName: null };
+    store.setSelectedTrackIndex(1);
+    store.setEditorSelection(pick);
+    finishRemoval({
+      ...before, revision: 2, content_epoch: 2,
+      project: { ...before.project, tracks: [before.project.tracks[1]] },
+    });
+    await pending;
+    expect(store.documentRevision()).toBe(3);
+    expect(store.selectedTrackIndex()).toBe(1);
+    expect(store.editorSelection()).toEqual(pick);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+  });
+
+  it("checks the document again when a resolved score reply is applied after Open", async () => {
+    const expanded = await captureScoreEditReply()({
+      ...before, document_start: undefined, project: makeSnapshot({ name: "Old edit" }).project,
+    });
+    invokeMock.mockResolvedValueOnce({
+      ...before, document_start: 2, project: makeSnapshot({ name: "New document" }).project,
+    });
+    await store.initProject();
+    expect(store.applyAiSnapshot(expanded)).toBe(false);
+    expect(store.project.name).toBe("New document");
+  });
+});
+
+describe("DSL source submissions", () => {
+  it.each(["update_dsl", "update_clip_source"])("sends only exact UTF-16 edits through %s", async command => {
+    const middle = "// retained material å\r\n".repeat(20_000);
+    const source = `// 🎹 Opening\r\n${middle}// closing 🔙\r\n`;
+    const next = source.replace("🎹", "🎻").replace("🔙", "🔚");
+    const base = { document_start: 6, revision: 10, content_epoch: 21, save_epoch: 3, workspace_epoch: 9 };
+    const before = {
+      ...makeSnapshot(), ...base, dsl_source: source,
+      authored: command === "update_clip_source"
+        ? { playback_gap: null, project: { tracks: [], clips: [], buses: [], presets: [] } }
+        : undefined,
+    };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "get_project") return before;
+      if (cmd === command) return { ...before, revision: 11, content_epoch: 22, dsl_source: next, dirty: true };
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      throw new Error(`Unexpected command ${cmd}`);
+    });
+    await store.initProject();
+    store.editDraft(next);
+    await store.applyDraft();
+
+    const args = getLastCallArgs(command) as { source?: string; sourcePatch: SourcePatch; expectedRevision?: number };
+    expect(args.source).toBeUndefined();
+    expect(args.sourcePatch.base).toEqual(base);
+    expect(args.sourcePatch.source_units).toBe(source.length);
+    expect(args.sourcePatch.edits.map(([, remove, insert]) => [remove, insert])).toEqual([[2, "🎻"], [2, "🔚"]]);
+    expect(editText(source, 0, 0, "", args.sourcePatch.edits)).toBe(next);
+    expect(JSON.stringify(args).length).toBeLessThan(300);
+    expect(store.dslSource()).toBe(next);
+  });
+});
+
 describe("opened clips", () => {
   const uses = [{ clip: 10, placement: 101 }, { clip: 20, placement: 201 },
     { clip: 30, placement: 301 }, { clip: 10, placement: 102 }];
@@ -91,6 +271,160 @@ describe("opened clips", () => {
   beforeEach(async () => {
     invokeMock.mockImplementationOnce(async () => clipProject(1));
     await store.initProject();
+  });
+
+  it.each(["history_undo", "history_redo", "history_jump", "update_clip_source", "update_dsl"] as const)(
+    "expands the exact subtree reply from %s and retains unchanged document objects", async command => {
+      const before = clipProject(1);
+      before.dsl_source = "// 🎛 Before\n";
+      before.project.tracks = [makeTrack("Keep score track", 0)];
+      Object.assign(before.authored.project, { presets: [] });
+      const isScore = command === "update_dsl";
+      const initial = isScore ? { ...before, authored: undefined } : before;
+      const retain = (length: number) => ({ length, changed: [] });
+      const empty = retain(0);
+      const authored = isScore ? undefined : {
+        ...before.authored, project: { tracks: [], clips: [], buses: [], presets: [] },
+      };
+      const reply = {
+        ...initial, authored, revision: 2, content_epoch: 2, dsl_source: "After",
+        edit_patch: {
+          base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0 },
+          prefix: "// 🎛 ".length, suffix: 1, audio: empty, audio_clips: [],
+          ...(isScore ? {} : { authored: { tracks: retain(1), definitions: retain(3), presets: empty, buses: empty } }),
+          score: { tracks: retain(1), definitions: empty, presets: retain(1), buses: empty },
+        },
+        project: { ...before.project, tracks: [], presets: [] },
+      };
+      invokeMock.mockImplementation(async cmd => {
+        if (cmd === "get_project") return initial;
+        if (cmd === "get_undo_state") return { can_undo: true, can_redo: true };
+        if (cmd === "history_page") return { entries: [], applied: 1, total: 2, journaled: true };
+        if (cmd === command) return command.startsWith("history_") ? { status: "applied", snapshot: reply } : reply;
+        throw new Error("Unexpected command " + cmd);
+      });
+      await store.initProject();
+      invokeMock.mockClear();
+      const tracks = store.authored()?.project.tracks;
+      const scoreTrack = store.project.tracks[0];
+      if (command === "history_undo") await store.undo();
+      else if (command === "history_redo") await store.redo();
+      else if (command === "history_jump") {
+        await store.refreshHistory();
+        await store.restoreUndoLevel(0);
+      } else {
+        store.editDraft("// 🎛 After\n");
+        await store.applyDraft();
+        expect(store.dslDraft()).toBeNull();
+      }
+      expect(store.documentRevision()).toBe(2);
+      expect(store.dslSource()).toBe("// 🎛 After\n");
+      expect(store.authored()?.project.tracks).toBe(tracks);
+      expect(store.project.tracks[0]).toBe(scoreTrack);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === command)).toHaveLength(1);
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+    },
+  );
+
+  it("recovers a missed history delta once and drops queued steps after an independent edit", async () => {
+    const before = clipProject(1);
+    const current = { ...clipProject(3), dsl_source: "Independent edit" };
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === "get_project") return current;
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      if (cmd === "history_undo") return { status: "applied", snapshot: { ...clipProject(2), edit_patch: {
+        base: { document_start: 1, revision: 1, content_epoch: 999, save_epoch: 0 },
+      } } };
+      throw new Error("Unexpected command " + cmd);
+    });
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    invokeMock.mockClear();
+    await Promise.all([store.undo(), store.undo()]);
+    const calls = invokeMock.mock.calls.map(([cmd]) => cmd);
+    expect(calls.filter(cmd => cmd === "history_undo")).toHaveLength(1);
+    expect(calls.filter(cmd => cmd === "get_project")).toHaveLength(1);
+    expect(store.documentRevision()).toBe(3);
+    expect(store.dslSource()).toBe("Independent edit");
+  });
+
+  it.each(["retained", "removed"])("publishes score slots by reference with audio %s", async audio => {
+    const inspected = vi.fn();
+    const track = new Proxy(makeTrack("Large retained score", 1), {
+      ownKeys(target) {
+        inspected();
+        return Reflect.ownKeys(target);
+      },
+    });
+    const snapshot = clipProject(1);
+    Object.assign(snapshot.authored.project, { presets: [] });
+    snapshot.project.tracks = [track];
+    snapshot.project.properties.audio_clips = [makeAudioClip()];
+    snapshot.project.groups = [{ id: "group", members: ["clip-101"] }];
+    snapshot.project.markers = [{ name: "Mark", position: { bar: 1, beat: 1, subdivision: 0 } }];
+    invokeMock.mockImplementationOnce(async () => snapshot);
+    await store.initProject();
+    inspected.mockClear();
+    const beforeProperties = store.project.properties;
+    const beforeDefinitions = store.authoredClipDefinitions();
+    const beforeUses = store.authoredClipUses().byClip.get(20);
+
+    const reply = clipProject(2);
+    Object.assign(reply.authored.project.tracks[0].placements[0], { name: "Renamed" });
+    Object.assign(reply.authored.project, { clips: [], presets: [] });
+    const empty = { length: 0, changed: [] };
+    const retain = (length: number) => ({ length, changed: [] });
+    invokeMock.mockImplementation(async cmd => cmd === "clip_operation" ? {
+      ...reply,
+      edit_patch: {
+        base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 0 },
+        prefix: 0, suffix: 0, audio: audio === "retained" ? retain(1) : empty, audio_clips: [],
+        authored: { tracks: { length: 1, changed: [0] }, definitions: retain(3), presets: empty, buses: empty },
+        score: { tracks: retain(1), definitions: empty, presets: retain(1), buses: empty },
+      },
+      project: { ...reply.project, presets: [] },
+    } : { can_undo: true, can_redo: false });
+    expect(await store.movePlacement(101, 1, "0q", 1)).toBe(true);
+    expect(inspected).not.toHaveBeenCalled();
+    expect(store.project.tracks[0]).toBe(track);
+    if (audio === "retained") expect(store.project.properties).toBe(beforeProperties);
+    else expect(store.project.properties).not.toHaveProperty("audio_clips");
+    expect(store.project.properties.time_sig_map).toBe(beforeProperties.time_sig_map);
+    expect(store.authoredClipDefinitions()).toBe(beforeDefinitions);
+    expect(store.authoredClipUses().byClip.get(20)?.[0].item).toBe(beforeUses?.[0].item);
+    expect(store.project.groups).toEqual([]);
+    expect(store.project.markers).toEqual([]);
+  });
+
+  it("indexes a placement that moves between tracks and retains arrangement order", async () => {
+    const before = clipProject(1);
+    const first = before.authored.project.tracks[0];
+    const second = { id: 2, name: "Second", placements: first.placements.splice(2) };
+    before.authored.project.tracks.push(second);
+    invokeMock.mockImplementationOnce(async () => before);
+    await store.initProject();
+    const source = store.authoredClipUses().byPlacement.get(101);
+    const other = store.authoredClipUses().byPlacement.get(201);
+
+    const moved = { ...second, placements: [...second.placements, first.placements[0]] };
+    const cleared = { ...first, placements: [first.placements[1]] };
+    const authored = { ...before.authored, project: { ...before.authored.project, tracks: [cleared, moved] } };
+    expect(store.applyExternalSnapshot({ ...before, authored, revision: 2, content_epoch: 2 })).toBe(true);
+    const uses = store.authoredClipUses();
+    expect(uses.byPlacement.get(101)?.row.id).toBe(2);
+    expect(uses.byPlacement.get(101)?.item).toMatchObject({ id: source?.item.id });
+    expect(uses.byPlacement.get(201)?.item).toBe(other?.item);
+    expect(uses.byClip.get(10)?.map(use => use.item.id)).toEqual([102, 101]);
+  });
+
+  it("retains a raw source selection while its placement cannot be projected", () => {
+    const snapshot = clipProject(2);
+    snapshot.authored.project.clips = snapshot.authored.project.clips.filter(clip => clip.id !== 10);
+    expect(store.applyExternalSnapshot(snapshot)).toBe(true);
+    expect(store.authoredClipUses().byPlacement.has(101)).toBe(false);
+    expect(store.selectedPlacementId()).toBe(101);
+    expect(store.applyExternalSnapshot(clipProject(3, uses.filter(use => use.placement !== 101)))).toBe(true);
+    expect(store.selectedPlacementId()).toBeNull();
   });
 
   it("keeps opening order, remembers each occurrence, and closes by focus history", () => {
@@ -194,8 +528,12 @@ describe("opened clips", () => {
     expect(invokeMock).not.toHaveBeenCalled();
 
     expect(store.applyExternalSnapshot(clipProject(2, [{ clip: 40, placement: 401 }]))).toBe(true);
-    expect(store.openedClips()).toEqual([{ clipId: 40, placement: 401 }]);
-    expect(store.selectedPlacementId()).toBe(401);
+    expect(store.openedClips()).toEqual([{ clipId: 40, placement: null }]);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.selectPlacement(401)).toBe(true);
+    expect(store.openClipDefinition(40)).toBe(true);
+    expect(store.selectedPlacementId()).toBeNull();
+    expect(store.preferredClipUse(40)?.item.id).toBe(401);
     expect(store.applyExternalSnapshot(unplaced(3))).toBe(true);
     expect(store.openedClips()).toEqual([{ clipId: 40, placement: null }]);
     expect(store.selectedPlacementId()).toBeNull();

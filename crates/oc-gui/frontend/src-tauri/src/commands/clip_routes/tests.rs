@@ -77,6 +77,53 @@ fn sends(project: &Project) -> &[Route] {
 }
 
 #[test]
+fn definition_route_options_and_edits_work_without_a_timeline_occurrence() {
+    let source = SONG.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let edit: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base":Base::capture(&inner), "clip_id":project.clips[0].id, "scope":"definition",
+            "instrument_id":score(project, 0).instruments[0].id,
+            "action":{"kind":"add", "to":{"kind":"bus", "bus_id":project.buses[0].id}}
+        }))
+        .unwrap()
+    };
+    let choices = tauri::async_runtime::block_on(options(
+        &state,
+        options_request(
+            OutputEdit {
+                action: Action::Gain { db: 0.0 },
+                ..edit
+            },
+            Scope::Definition,
+            None,
+        ),
+    ))
+    .unwrap()
+    .routes;
+    assert!(
+        choices
+            .choices
+            .iter()
+            .any(|choice| choice.refusal.is_none())
+    );
+    let project = submit(&state, edit).unwrap();
+    assert!(project.tracks.is_empty());
+    assert_eq!(project.clips.len(), 1);
+    assert_eq!(
+        sends(&project)[1].destination,
+        RouteDestination::Bus("room".into())
+    );
+    let mut inner = state.lock_inner();
+    assert!(inner.dsl_source.contains("C4 q // retain the note"));
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
 fn an_implicit_instrument_main_send_materializes_with_its_own_level() {
     let (_dir, state) = opened(SONG);
     let project = submit(
@@ -622,6 +669,7 @@ fn sibling_key_retarget_replaces_one_logical_send_even_when_the_receiver_is_copi
                 assert_eq!(doc.clips.len(), 1);
                 assert_eq!(sends(&doc), hall);
             }
+            Scope::Definition => unreachable!(),
         }
         let mut inner = state.lock_inner();
         assert_eq!(inner.undo.applied_level(), 1);

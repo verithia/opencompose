@@ -9,9 +9,10 @@ use oc_dsl::ast::{AutomationLane, AutomationPoint, Curve, ParamValue, TimeRange}
 use oc_engine::dsp::HostedInsert;
 use oc_host::params::ParamDescriptor;
 
-use super::{ProjectSnapshot, UndoEdit, UndoScope, parse_target, resync_with_undo, snapshot};
+use super::{UndoEdit, UndoScope, parse_target, resync_with_undo, snapshot};
 use crate::commands::{
     clip_hosted_automation::{InsertTarget, authored_insert, publish_insert},
+    clip_reply::EditReply,
     clip_scoped::Base,
     plugin_host::{NativeControl, NativePluginTouch, listed_automation_parameters, on_main},
 };
@@ -431,7 +432,7 @@ pub async fn create_insert_automation_clip(
     request: InsertClipRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::state::AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<EditReply, String> {
     let InsertClipRequest {
         session,
         parameter,
@@ -477,7 +478,7 @@ pub async fn create_insert_automation_clip(
                     index,
                 };
             }
-            Ok(snapshot(&inner))
+            Ok(snapshot(&inner).into())
         }
         InsertOwner::Authored(target) => {
             let result = publish_insert(&state, target, session, range, parameter, control)
@@ -486,7 +487,7 @@ pub async fn create_insert_automation_clip(
             if let Err(error) = close_insert_automation_editor(session, app).await {
                 log::warn!("Could not close the hosted insert editor after capture: {error}");
             }
-            Ok(result)
+            Ok(result.into())
         }
     }
 }
