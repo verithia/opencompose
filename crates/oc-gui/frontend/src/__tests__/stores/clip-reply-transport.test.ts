@@ -29,8 +29,8 @@ function reply(): PlainEditReply {
 }
 
 function pack(reply: PlainEditReply): PackedEditReply {
-  const { project, authored, dsl_source, edit_patch, packed_edit: _, ...header } = reply;
-  const raw = strToU8(JSON.stringify({ project, authored, dsl_source, edit_patch }));
+  const { project, authored, dsl_source, edit_patch, clip_solo_tracks, packed_edit: _, ...header } = reply;
+  const raw = strToU8(JSON.stringify({ project, authored, dsl_source, edit_patch, clip_solo_tracks }));
   const bytes = gzipSync(raw);
   return {
     ...header,
@@ -71,7 +71,10 @@ it("associates an authored receipt after expansion against its exact base", () =
   const changed = reply();
   changed.authored = { ...before.authored, project: { ...before.authored.project } };
   const scoreOnly = changed.edit_patch!;
-  changed.edit_patch = { ...scoreOnly, authored: { tracks: empty, definitions: empty, presets: empty, buses: empty } };
+  const ids = [23, 31];
+  Object.assign(before.authored, { dormant_hosted_automation: ids });
+  changed.clip_solo_tracks = [42];
+  changed.edit_patch = { ...scoreOnly, reuse_dormant: true, authored: { tracks: empty, definitions: empty, presets: empty, buses: empty } };
   const packed = pack(changed);
   let marked: PlainEditReply["authored"];
   associateEditAuthored(packed, authored => { marked = authored; });
@@ -84,6 +87,8 @@ it("associates an authored receipt after expansion against its exact base", () =
   const decoded = expandClipReply(accepted, base, before.authored, before.project, source);
   expect(decoded?.authored).toBeDefined();
   expect(marked).toBe(decoded?.authored);
+  expect(decoded?.authored?.dormant_hosted_automation).toBe(ids);
+  expect(decoded?.clip_solo_tracks).toEqual([42]);
 });
 
 it.each(["undo", "agent"] as const)("adopts a compressed %s reply without a project read", async delivery => {

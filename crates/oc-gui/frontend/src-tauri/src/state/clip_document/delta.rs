@@ -15,7 +15,8 @@ pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
 pub(super) const HEADER: &[u8] = b"OC-CLIP\x02";
 const INVALID: &str = "Invalid clip history delta";
-const MAX_TEXT_EDITS: usize = 64;
+// Bound sparse rename and reference edits without joining distant lines.
+pub(crate) const MAX_TEXT_EDITS: usize = 4096;
 
 type Result<T> = std::result::Result<T, String>;
 type Stamp = [u8; 32];
@@ -360,6 +361,22 @@ pub(super) fn verify_result(bytes: &[u8], project: &Project, source: &str) -> Re
         return Err("Clip history checkpoint disagrees with its edit".into());
     }
     Ok(())
+}
+
+#[test]
+fn renaming_shared_references_keeps_intervening_source_out_of_history() {
+    let before = format!("clip: short [0 - 1]\n// {}\n", "x".repeat(512)).repeat(512);
+    let after = before.replace("short", "longer");
+    let ranges = source_edits(&before, &after);
+    assert_eq!(ranges.len(), 512);
+    assert!(ranges.iter().all(|(a, b)| a.len() <= 5 && b.len() <= 6));
+    let edits = ranges
+        .into_iter()
+        .map(|(a, b)| TextEdit::from_ranges(a, b, &after))
+        .collect();
+    let mut text = before;
+    apply_text(edits, &mut text).unwrap();
+    assert_eq!(text, after);
 }
 
 #[test]

@@ -20,7 +20,7 @@ use std::{
 
 mod delta;
 mod history;
-pub(crate) use delta::{same_clip, same_placement, same_position, source_edits};
+pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
 use history::{apply_history, decode, prepare_history};
 pub(super) use history::{
     entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,

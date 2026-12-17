@@ -17,6 +17,8 @@ mod transport;
 pub(super) struct Patch {
     base: DocumentBase,
     authored: Option<Columns>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reuse_dormant: bool,
     // Patches are indexed by the destination track, before its outer slots are thinned.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     placements: Vec<(usize, Slots)>,
@@ -119,7 +121,7 @@ impl Slots {
 }
 
 struct View<'a> {
-    authored: Option<&'a oc_dsl::authored::Project>,
+    authored: Option<&'a crate::state::clip_document::ClipDocument>,
     score: &'a oc_dsl::ast::Project,
     source: &'a str,
 }
@@ -127,7 +129,7 @@ struct View<'a> {
 impl<'a> From<&'a ProjectSnapshot> for View<'a> {
     fn from(snapshot: &'a ProjectSnapshot) -> Self {
         Self {
-            authored: snapshot.authored.as_ref().map(|doc| &doc.project),
+            authored: snapshot.authored.as_ref(),
             score: &snapshot.project,
             source: &snapshot.dsl_source,
         }
@@ -159,7 +161,7 @@ impl Patch {
 
     pub(super) fn unchanged(inner: &AppStateInner) -> Box<Self> {
         let view = || View {
-            authored: inner.authored.as_ref().map(|doc| &doc.project),
+            authored: inner.authored.as_ref(),
             score: &inner.project,
             source: &inner.dsl_source,
         };
@@ -171,12 +173,12 @@ impl Patch {
             return None;
         }
         let before = View {
-            authored: Some(&inner.authored.as_ref()?.project),
+            authored: Some(inner.authored.as_ref()?),
             score: &inner.project,
             source: &inner.dsl_source,
         };
         let after = View {
-            authored: Some(&next.document.project),
+            authored: Some(&next.document),
             score: &next.score,
             source: &next.source,
         };
@@ -199,7 +201,13 @@ impl Patch {
     }
 
     fn diff(base: DocumentBase, before: View<'_>, after: View<'_>) -> Box<Self> {
-        let (authored, placements) = if let Some((old, new)) = before.authored.zip(after.authored) {
+        let documents = before.authored.zip(after.authored);
+        let reuse_dormant = documents.is_some_and(|(old, new)| {
+            !old.dormant_hosted_automation.is_empty()
+                && old.dormant_hosted_automation == new.dormant_hosted_automation
+        });
+        let (authored, placements) = if let Some((old, new)) = documents {
+            let (old, new) = (&old.project, &new.project);
             let authored = Columns {
                 headers: headers::Headers::authored(old, new),
                 tracks: Slots::between(
@@ -293,6 +301,7 @@ impl Patch {
         Box::new(Self {
             base,
             authored,
+            reuse_dormant,
             placements,
             score,
             audio,
@@ -354,6 +363,9 @@ impl From<ProjectSnapshot> for EditReply {
         let patch = snapshot.edit_patch.take();
         if let Some(p) = &patch {
             if let (Some(columns), Some(document)) = (&p.authored, &mut snapshot.authored) {
+                if p.reuse_dormant {
+                    document.dormant_hosted_automation.clear();
+                }
                 let authored = &mut document.project;
                 for (row, slots) in &p.placements {
                     slots.take(&mut authored.tracks[*row].placements);

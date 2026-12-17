@@ -36,10 +36,12 @@ function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function validPayload(value: unknown): value is Pick<PlainEditReply, "project" | "authored" | "dsl_source" | "edit_patch"> {
+function validPayload(value: unknown): value is Pick<PlainEditReply, "project" | "authored" | "dsl_source" | "edit_patch" | "clip_solo_tracks"> {
   if (!object(value) || typeof value.dsl_source !== "string" || !object(value.project) ||
       !object(value.project.properties) || !object(value.edit_patch) ||
       !object(value.edit_patch.base) || !object(value.edit_patch.score)) return false;
+  if (value.clip_solo_tracks !== undefined && (!Array.isArray(value.clip_solo_tracks) ||
+      !value.clip_solo_tracks.every(id => Number.isSafeInteger(id) && id >= 0))) return false;
   return value.authored === undefined || object(value.authored) && object(value.authored.project);
 }
 
@@ -66,7 +68,8 @@ export function unpackEditReply(reply: EditReply): PlainEditReply | undefined {
     const payload: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
     if (!validPayload(payload)) return;
     const { project, authored, dsl_source, edit_patch } = payload;
-    return { ...header, project, authored, dsl_source, edit_patch };
+    return { ...header, project, authored, dsl_source, edit_patch,
+      ...(payload.clip_solo_tracks && { clip_solo_tracks: payload.clip_solo_tracks }) };
   } catch {
     return undefined;
   }

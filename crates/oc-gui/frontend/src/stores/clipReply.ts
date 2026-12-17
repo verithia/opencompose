@@ -17,6 +17,7 @@ type EditPatch = {
   audio_clips: NonNullable<Project["properties"]["audio_clips"]>;
   base: ClipBase;
   authored: Columns | null;
+  reuse_dormant?: boolean;
   placements?: [row: number, slots: Slots][];
   score: Columns;
   text_edits?: TextEdit[];
@@ -164,6 +165,10 @@ function expandPlainReply(reply: PlainEditReply, base: ClipBase | undefined, doc
   if (!audio || !scoreTracks || !patterns || !scoreBuses || !scorePresets) return;
   // Preserve the receipt identity used to identify isolated edits.
   if (doc && reply.authored && !expandAuthored(doc.project as Authored, reply.authored.project as Authored, p)) return;
+  if (p.reuse_dormant) {
+    if (!doc?.dormant_hosted_automation?.length || !reply.authored || reply.authored.dormant_hosted_automation) return;
+    reply.authored.dormant_hosted_automation = doc.dormant_hosted_automation;
+  }
   if (audio.length) projected.properties.audio_clips = audio;
   else delete projected.properties.audio_clips;
   projected.properties = reuseProperties(score.properties, projected.properties);

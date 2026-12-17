@@ -81,7 +81,13 @@ impl Slots {
     ) -> Self {
         let mut slots = Self::between(old, new, &key, same_wire);
         slots.changed.retain(|&i| {
-            let Some(previous) = old.get(i).filter(|x| key(x) == key(&new[i])) else {
+            // A rename changes generated keys but leaves the notes and device
+            // state intact. A positional diff is exact against the stamped base.
+            // When the row count changes, keep inserted owners self-contained.
+            let Some(previous) = old
+                .get(i)
+                .filter(|x| old.len() == new.len() || key(x) == key(&new[i]))
+            else {
                 return true;
             };
             let (Ok(a), Ok(b)) = (
@@ -103,6 +109,22 @@ impl Slots {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn renaming_a_lowered_row_does_not_copy_its_performance() {
+        let before = json!({"name":"a", "parts": [{"events": vec![42; 4000]}]});
+        let mut after = before.clone();
+        after["name"] = json!("b");
+        let slots = Slots::nested(
+            &[before],
+            &[after],
+            |v| v["name"].as_str().unwrap(),
+            |_, _| true,
+        );
+        assert!(slots.changed.is_empty());
+        let bytes = serde_json::to_string(&slots).unwrap();
+        assert!(bytes.contains("name") && bytes.len() < 200);
+    }
 
     #[test]
     fn edits_descend_to_the_changed_event_and_remove_absent_fields() {

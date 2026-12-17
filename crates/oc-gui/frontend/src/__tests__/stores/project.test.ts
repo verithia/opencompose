@@ -9,7 +9,7 @@ import { createRoot } from "solid-js";
 import { holdDocumentWrite, useDocumentDraft } from "../../stores/documentAdmission";
 import { updateOwnedEffectParamWrite } from "../../stores/effectsApi";
 import { previewBegin } from "../../stores/projectApi";
-import { editText } from "../../stores/editSubtree";
+import { editText, sourceSplices } from "../../stores/editSubtree";
 import type { SourcePatch } from "../../stores/projectApi";
 import type { Project, ProjectSnapshot } from "../../types/project";
 import type { UndoGestureToken } from "../../types/undo";
@@ -2718,4 +2718,13 @@ describe("parameter target stamp admission", () => {
     expect(store.parameterRequestOwner()()).toBe(false);
     expect(invokeMock.mock.calls.some(([command]) => command === "begin_parameter_gesture" || command === "set_effect_param_owned")).toBe(false);
   });
+});
+
+it("keeps distant references sparse on a widely shared clip rename", () => {
+  const before = ("clip: short [0 - 1]\n// " + "x".repeat(512) + "\n").repeat(512);
+  const after = before.replaceAll("short", "longer");
+  const edits = sourceSplices(before, after);
+  expect(edits).toHaveLength(512);
+  expect(JSON.stringify(edits).length).toBeLessThan(12_000);
+  expect(editText(before, 0, 0, "", edits)).toBe(after);
 });

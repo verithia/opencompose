@@ -4,7 +4,7 @@ use super::{AppStateInner, DocumentBase};
 use crate::project_ownership::project_source_limit;
 use serde::Deserialize;
 
-const MAX_EDITS: usize = 64;
+use crate::state::clip_document::MAX_TEXT_EDITS;
 const INVALID: &str = "Invalid source edit";
 pub(super) const STALE: &str = "The document changed. Reload before applying.";
 
@@ -38,7 +38,7 @@ pub(super) fn resolve(
 
 impl SourcePatch {
     fn apply(self, before: &str) -> Result<String, String> {
-        if self.edits.len() > MAX_EDITS {
+        if self.edits.len() > MAX_TEXT_EDITS {
             return Err(INVALID.into());
         }
         let limit = project_source_limit();

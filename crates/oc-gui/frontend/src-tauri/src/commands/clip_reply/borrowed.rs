@@ -54,7 +54,11 @@ impl Patch {
             },
             inspection_targets: Default::default(),
             playback_gap: doc.playback_gap.clone(),
-            dormant_hosted_automation: doc.dormant_hosted_automation.clone(),
+            dormant_hosted_automation: if self.reuse_dormant {
+                vec![]
+            } else {
+                doc.dormant_hosted_automation.clone()
+            },
         };
         columns.headers.omit_authored(&mut result.project);
         result

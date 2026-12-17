@@ -50,6 +50,8 @@ struct Payload<'a> {
     authored: Option<&'a crate::state::clip_document::ClipDocument>,
     dsl_source: &'a str,
     edit_patch: &'a Patch,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clip_solo_tracks: &'a [oc_dsl::authored::TrackId],
 }
 
 #[derive(Serialize)]
@@ -75,7 +77,7 @@ impl Serialize for PackedReply<'_> {
             workspace_scope,
             transaction_id,
             authored: _,
-            clip_solo_tracks,
+            clip_solo_tracks: _,
             project: _,
             dsl_source: _,
             file_path,
@@ -97,9 +99,6 @@ impl Serialize for PackedReply<'_> {
             map.serialize_entry("workspace_scope", scope)?;
         }
         map.serialize_entry("transaction_id", transaction_id)?;
-        if !clip_solo_tracks.is_empty() {
-            map.serialize_entry("clip_solo_tracks", clip_solo_tracks)?;
-        }
         map.serialize_entry("file_path", file_path)?;
         map.serialize_entry("dirty", dirty)?;
         map.serialize_entry("track_count", track_count)?;
@@ -120,6 +119,7 @@ pub(super) fn pack<'a>(snapshot: &'a ProjectSnapshot, patch: &Patch) -> Option<P
         authored: snapshot.authored.as_ref(),
         dsl_source: &snapshot.dsl_source,
         edit_patch: patch,
+        clip_solo_tracks: &snapshot.clip_solo_tracks,
     };
     // Test the actual sparse representation, including disjoint source
     // spans and nested edits. Stop at the threshold without allocating.
@@ -198,7 +198,10 @@ mod tests {
         assert!(small["edit_patch"].is_object());
 
         inner.undo_step().unwrap();
-        let restored = snapshot(&inner);
+        let mut restored = snapshot(&inner);
+        restored
+            .clip_solo_tracks
+            .push(oc_dsl::authored::TrackId(42));
         let history = HistoryStep::Applied {
             snapshot: Box::new(super::super::EditReply::between(
                 DocumentBase::from_snapshot(&before),
@@ -226,6 +229,8 @@ mod tests {
         assert!(armored.len() + 128 < raw.len());
         let unpacked: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert!(unpacked.get("document_start").is_none());
+        assert!(reply.get("clip_solo_tracks").is_none());
+        assert_eq!(unpacked["clip_solo_tracks"][0], 42);
         assert!(unpacked.get("revision").is_none());
         let patch = &unpacked["edit_patch"];
         assert_eq!(patch["base"]["revision"], before.revision);

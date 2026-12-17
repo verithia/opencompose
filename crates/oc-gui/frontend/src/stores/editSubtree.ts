@@ -95,6 +95,8 @@ function matchingLine(text: string, from: number, limit: number, line: string) {
   return 0;
 }
 
+const MAX_TEXT_EDITS = 4096;
+
 /** Compact edits for a source publication, expressed in the editor's UTF-16 offsets. */
 export function sourceSplices(before: string, after: string): TextEdit[] {
   const [start, oldEnd, newEnd] = changedSpan(before, after);
@@ -122,7 +124,7 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
     else if (!a || !b) { a = before.slice(from, oldLimit); b = after.slice(to, newLimit); }
     const [shared, removeEnd, insertEnd] = changedSpan(a, b);
     cost += removeEnd + insertEnd - 2 * shared + 64;
-    if (cost >= broadCost || edits.length === 64) return broad();
+    if (cost >= broadCost || edits.length === MAX_TEXT_EDITS) return broad();
     edits.push([from + shared - prev, removeEnd - shared, b.slice(shared, insertEnd)]);
     prev = from + removeEnd;
     from += a.length;
@@ -136,7 +138,7 @@ export function editText(text: string, prefix: number, suffix: number, body: str
     check(boundary(text, prefix) && boundary(text, text.length - suffix));
     return text.slice(0, prefix) + body + text.slice(text.length - suffix);
   }
-  check(!prefix && !suffix && body === "" && Array.isArray(edits) && edits.length >= 2 && edits.length <= 64);
+  check(!prefix && !suffix && body === "" && Array.isArray(edits) && edits.length >= 2 && edits.length <= MAX_TEXT_EDITS);
   let cursor = 0, result = "";
   for (const [retain, remove, insert] of edits) {
     const start = cursor + retain, end = start + remove;
