@@ -1317,7 +1317,8 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Check out one graph without evicting the other during an A/B comparison.
+    /// Check out a matching graph. A competing request replaces an existing
+    /// graph only after it publishes and fits the cache budget.
     pub fn take_range_cache(
         &self,
         epoch: u64,
@@ -1334,30 +1335,15 @@ impl AppState {
         }
         let cached = match rows {
             None => entry.master.take(),
-            Some(rows) => entry
-                .selection
-                .take()
-                .filter(|(key, _)| key == rows)
-                .map(|(_, cache)| cache),
+            Some(rows) if entry.selection.as_ref().is_some_and(|(key, _)| key == rows) => {
+                entry.selection.take().map(|(_, cache)| cache)
+            }
+            Some(_) => None,
         };
         if entry.master.is_none() && entry.selection.is_none() {
             *slot = None;
         }
         cached.map(|cache| *cache).unwrap_or_default()
-    }
-
-    /// Keep a render for later windows only while the project is unchanged.
-    pub fn store_range_cache(
-        &self,
-        epoch: u64,
-        sample_rate: u32,
-        rows: Option<Vec<usize>>,
-        cache: RenderCache,
-    ) {
-        if self.lock_inner().content_epoch != epoch {
-            return;
-        }
-        self.store_range_cache_locked(epoch, sample_rate, rows, cache);
     }
 
     /// Store under a publish decision the caller already made with `inner` held.

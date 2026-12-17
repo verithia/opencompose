@@ -1502,6 +1502,7 @@ impl StagedWindow<'_> {
             Ok(None)
         };
 
+        let cache_ready = !self.cache.is_dirty() || self.cache.has_bounded_range();
         let inner = self.state.lock_inner();
         if self.native_job.cancel_token().is_cancelled() {
             return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
@@ -1520,15 +1521,15 @@ impl StagedWindow<'_> {
                 source.and_then(|source| source.map(|scratch| scratch.publish(true)).transpose())
             }
         };
-        drop(inner);
-        if !self.cache.is_dirty() || self.cache.has_bounded_range() {
-            self.state.store_range_cache(
+        if cache_ready {
+            self.state.store_range_cache_locked(
                 self.epoch,
                 self.rendered.sample_rate,
                 self.row_key,
                 self.cache,
             );
         }
+        drop(inner);
         let (source_render, source_render_unavailable) = match retained {
             Ok(path) => (path.map(|path| path.display().to_string()), false),
             Err(error) => {
@@ -1696,9 +1697,7 @@ fn stage_window<'a>(
     cache.set_worker_options(crate::gui_settings::load().worker_options());
     cache.set_resource_root(resource_root.for_score(&project)?.map(Path::to_owned));
     cache.set_cancel_token(cancel.clone());
-    if let Some(pre_roll) = request.pre_roll {
-        cache.set_pre_roll_seconds(pre_roll)?;
-    }
+    cache.set_pre_roll_seconds(request.pre_roll.unwrap_or(0.0))?;
     let mut rendered = cache.render_range(
         &project,
         &soundfont_path,
