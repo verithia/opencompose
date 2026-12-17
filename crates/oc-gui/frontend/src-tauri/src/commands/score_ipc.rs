@@ -1,6 +1,22 @@
 //! Desktop adapters for score edits shared by the UI and other hosts.
 
-use super::{clip_reply::EditReply, shared::ProjectSnapshot};
+use super::{
+    clip_reply::EditReply,
+    shared::{DocumentBase, ProjectSnapshot},
+};
+use crate::state::AppStateInner;
+
+/// The point updates have already published their changes. A close confirms
+/// that exact revision, so a client missing a point must request recovery.
+pub(super) fn parameter_gesture_close(inner: &AppStateInner) -> EditReply {
+    EditReply::published(DocumentBase::capture(inner), None, inner)
+}
+
+#[derive(serde::Serialize)]
+pub struct ParameterGestureEnd {
+    pub closed: bool,
+    pub snapshot: EditReply,
+}
 
 pub(crate) trait DesktopScoreReply {
     type Wire: serde::Serialize;

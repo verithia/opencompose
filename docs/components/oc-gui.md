@@ -125,6 +125,17 @@ only selected rows and header fields into the reply. A live mixer gesture
 uses its last published score as the base. History still validates the
 restored text and prepares the playback score before publishing it.
 
+A score automation drag publishes its changes with the point updates. Closing
+the gesture confirms the latest revision with an empty edit. A client missing
+a point cannot apply that confirmation to an older revision.
+
+A move publishes a path and save epoch using the same edit protocol. Save As
+usually needs only a save acknowledgement. When it collects a library patch
+and rewrites its path, the editor expands the changed fields and source text
+against the previous save epoch before adopting the new one. The backend
+captures that reply before unlocking for history relocation. Concurrent edits
+retain their own source and dirty state.
+
 Deleting several groups of events in one gesture can leave long stretches
 untouched. For a pure deletion or insertion, the desktop can describe up to
 4,096 disjoint ranges in the original array. Undo uses the same coordinates

@@ -1141,16 +1141,15 @@ pub(crate) fn update_synth_param_gesture_inner(
     )
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 pub fn end_synth_param_gesture(
     preset_name: String,
     param_key: String,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     end_synth_param_gesture_inner(&mut inner, &preset_name, &param_key)?;
-    Ok(snapshot(&inner))
-}
+    Ok(super::score_ipc::parameter_gesture_close(&inner))
 }
 
 pub(crate) fn end_synth_param_gesture_inner(

@@ -1021,7 +1021,9 @@ async function moveProject(to: string, base = captureDocumentBase()): Promise<bo
   const release = holdProjectWrite(authored() ? "clip" : undefined);
   const epoch = projectLoadEpoch;
   try {
-    const snap = await api.moveProject(to, base);
+    const reply = await api.moveProject(to, base);
+    if (epoch !== projectLoadEpoch) return false;
+    const snap = await resolvePathEdit(reply, to);
     if (epoch !== projectLoadEpoch) return false;
     if (!applySnapshot(snap)) return false;
     void refreshUndoState();
@@ -1209,6 +1211,11 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
       if (current() && sequence === saveSequence) setError(i18n.t("project.saveCopyOnly"));
       return false;
     }
+    // Expand against the pre-save epoch. Resolving a missed receipt can
+    // await recovery, so perform all publication checks after that read.
+    const relocated = saved.snapshot && generation === documentIdentity().generation &&
+      sequence >= publishedSave && snapshotEpoch === epochAtStart
+      ? await resolvePathEdit(saved.snapshot, saved.path) : undefined;
     while (documentLoadPending !== null && generation === documentIdentity().generation) {
       await new Promise<void>(resolve => pendingSaveReplies.push(resolve));
     }
@@ -1216,6 +1223,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     // A newer request may fail, so only another publication supersedes an
     // accepted path. A later edit owns its text and dirty flag independently.
     if (saved.revision < revision || saved.save_epoch <= expectedSaveEpoch || saved.save_epoch < appliedSaveEpoch) return false;
+    if (relocated && (relocated.revision < saved.revision || relocated.save_epoch !== saved.save_epoch)) return false;
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
     const advanceDecision = owner?.current();
@@ -1223,7 +1231,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
     if (snapshotEpoch === epochAtStart) {
-      if (saved.snapshot) applySnapshot(saved.snapshot);
+      if (relocated) applySnapshot(relocated);
       else if (saved.revision === appliedRevision) setDirty(false);
     }
     const from = currentPath === saved.path ? previousPath : currentPath;
@@ -1611,6 +1619,16 @@ function scorePublicationAtLeast(candidate: ScorePublication, floor: ScorePublic
     (candidate.revision > floor.revision ||
       (candidate.revision === floor.revision && atLeast(candidate.content_epoch, floor.content_epoch))) &&
     atLeast(candidate.save_epoch, floor.save_epoch) && atLeast(candidate.workspace_epoch, floor.workspace_epoch);
+}
+
+/** A missed move can recover a later committed edit at the same destination. */
+async function resolvePathEdit(reply: EditReply, path: string) {
+  const snap = await resolveEditReply(reply);
+  if (snap.transaction_id != null || snap.file_path !== path || !scorePublicationAtLeast(snap, reply) ||
+      snap.document_start !== reply.document_start || snap.save_epoch !== reply.save_epoch) {
+    throw new StaleScoreEditReply();
+  }
+  return snap;
 }
 
 export class StaleScoreEditReply extends Error {

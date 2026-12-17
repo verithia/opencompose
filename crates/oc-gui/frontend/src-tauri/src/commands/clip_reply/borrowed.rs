@@ -86,6 +86,28 @@ impl Patch {
 }
 
 impl EditReply {
+    pub(in crate::commands) fn revision(&self) -> u64 {
+        self.snapshot.revision
+    }
+
+    pub(in crate::commands) fn relocated_score(
+        base: DocumentBase,
+        score: &ast::Project,
+        source: &str,
+        inner: &crate::state::AppStateInner,
+    ) -> Self {
+        debug_assert!(inner.authored.is_none());
+        Self::project(
+            base,
+            Some(super::View {
+                authored: None,
+                score,
+                source,
+            }),
+            inner,
+        )
+    }
+
     pub(crate) fn published(
         base: DocumentBase,
         previous: Option<&crate::state::PreviousDocument>,

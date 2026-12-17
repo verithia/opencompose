@@ -282,14 +282,7 @@ pub async fn set_preset_params_owned(
 }
 }
 
-#[derive(Serialize)]
-/// Result of ending an owned synth gesture.
-pub struct OwnedSynthGestureEnd<S = ProjectSnapshot> {
-    pub closed: bool,
-    pub snapshot: S,
-}
-
-crate::commands::score_ipc::desktop_score_envelope!(OwnedSynthGestureEnd { snapshot, closed });
+use crate::commands::score_ipc::ParameterGestureEnd as OwnedSynthGestureEnd;
 
 fn require_mutation_owner(inner: &AppStateInner, token: &UndoGestureToken) -> Result<(), String> {
     require_owner(inner, token)?;
@@ -514,7 +507,7 @@ pub(super) fn publish_synth_recording_point(
     Ok(())
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 /// End the gesture and close its undo entry.
 pub fn end_owned_synth_param_gesture(
     preset_name: String,
@@ -523,7 +516,6 @@ pub fn end_owned_synth_param_gesture(
     state: State<AppState>,
 ) -> Result<OwnedSynthGestureEnd, String> {
     end_owned_synth_param_gesture_inner(&mut state.lock_inner(), &preset_name, &param_key, &token)
-}
 }
 
 fn end_owned_synth_param_gesture_inner(
@@ -535,7 +527,7 @@ fn end_owned_synth_param_gesture_inner(
     let closed = finish_synth_recording(inner, preset_name, param_key, Some(token))?;
     Ok(OwnedSynthGestureEnd {
         closed,
-        snapshot: snapshot(inner),
+        snapshot: crate::commands::score_ipc::parameter_gesture_close(inner),
     })
 }
 pub(super) fn finish_synth_recording(

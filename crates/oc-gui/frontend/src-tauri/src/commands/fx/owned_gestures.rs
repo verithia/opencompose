@@ -10,14 +10,7 @@ fn require_owner(inner: &AppStateInner, token: &UndoGestureToken) -> Result<(), 
     inner.refuse_in_preview()
 }
 
-#[derive(serde::Serialize)]
-/// Result of ending an owned effect gesture.
-pub struct OwnedEffectGestureEnd<S = ProjectSnapshot> {
-    pub closed: bool,
-    pub snapshot: S,
-}
-
-crate::commands::score_ipc::desktop_score_envelope!(OwnedEffectGestureEnd { snapshot, closed });
+use crate::commands::score_ipc::ParameterGestureEnd as OwnedEffectGestureEnd;
 
 crate::commands::score_ipc::score_command! {[]
 /// Set effect bypass under an owned gesture.
@@ -229,7 +222,7 @@ pub(super) fn publish_effect_write_point(
     Ok(())
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 /// End the effect write and close its undo entry.
 pub fn end_owned_effect_param_write(
     target: String,
@@ -246,7 +239,6 @@ pub fn end_owned_effect_param_write(
         &token,
     )
 }
-}
 
 fn end_owned_effect_param_write_inner(
     inner: &mut AppStateInner,
@@ -258,7 +250,7 @@ fn end_owned_effect_param_write_inner(
     let closed = finish_effect_write(inner, target, effect_index, parameter, Some(token))?;
     Ok(OwnedEffectGestureEnd {
         closed,
-        snapshot: snapshot(inner),
+        snapshot: crate::commands::score_ipc::parameter_gesture_close(inner),
     })
 }
 pub(super) fn finish_effect_write(

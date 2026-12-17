@@ -1253,7 +1253,7 @@ pub struct SavedFile {
     #[serde(skip)]
     pub(crate) repointed: bool,
     pub(crate) revision: u64,
-    snapshot: Option<ProjectSnapshot>,
+    snapshot: Option<EditReply>,
 }
 
 /// Take everything a save needs from the document in one lock scope.
@@ -1448,7 +1448,7 @@ pub(crate) fn publish_save(state: &AppState, request: &mut SaveRequest) -> Optio
     if !can_publish(&inner, request) || inner.pending_flush.retire().is_err() {
         return None;
     }
-    let result = publish_locked(&mut inner, request);
+    let result = publish_locked(&mut inner, request).map(|(repointed, _)| repointed);
     drop(inner);
     finish_relocation(request, state, || {});
     result
@@ -1467,14 +1467,23 @@ fn can_publish(inner: &AppStateInner, request: &SaveRequest) -> bool {
             || inner.file_path.as_deref().and_then(Path::parent) == request.save_path.parent())
 }
 
-fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Option<bool> {
+fn publish_locked(
+    inner: &mut AppStateInner,
+    request: &mut SaveRequest,
+) -> Option<(bool, Option<EditReply>)> {
     if !can_publish(inner, request) {
         return None;
     }
+    let base = DocumentBase::capture(inner);
     inner.save_epoch = inner.save_epoch.saturating_add(1);
     if request.relocated {
-        inner.project = request.project.clone();
-        inner.dsl_source = request.dsl_source.clone();
+        // The staged save now owns the displaced publication. Keep the last
+        // published mixer state as the diff base, never a pending touch.
+        std::mem::swap(&mut inner.project, &mut request.project);
+        std::mem::swap(&mut inner.dsl_source, &mut request.dsl_source);
+        if let Some(touch) = inner.mixer_touch.take() {
+            request.project = touch.old_project;
+        }
         inner.bump_revision();
     }
     if request.changes_path() || inner.project_origin.is_none() {
@@ -1526,7 +1535,21 @@ fn publish_locked(inner: &mut AppStateInner, request: &mut SaveRequest) -> Optio
         // already target the copied media, even with a graph ready to resume.
         inner.audio.mark_dirty();
     }
-    Some(repointed)
+    // Capture the exact publication before unlocking for history retirement.
+    // A later edit must never be described as part of this move.
+    let receipt = if request.relocated {
+        Some(EditReply::relocated_score(
+            base,
+            &request.project,
+            &request.dsl_source,
+            inner,
+        ))
+    } else {
+        request
+            .move_base
+            .map(|_| EditReply::published(base, None, inner))
+    };
+    Some((repointed, receipt))
 }
 
 /// Whether playback has to follow a save into another resource directory.
@@ -1550,7 +1573,7 @@ pub(crate) fn save_captured(
     request: SaveRequest,
     state: &AppState,
 ) -> Result<SavedFile, ProjectError> {
-    save_with_retirement(request, state, || {})
+    save_with_retirement(request, state, super::patch::preset_library().dir(), || {})
 }
 
 fn finish_relocation(request: &mut SaveRequest, state: &AppState, finish_move: impl FnOnce()) {
@@ -1564,17 +1587,17 @@ fn finish_relocation(request: &mut SaveRequest, state: &AppState, finish_move: i
     }
 }
 
-fn save_with_retirement(
+pub(super) fn save_with_retirement(
     mut request: SaveRequest,
     state: &AppState,
+    library: &Path,
     finish_move: impl FnOnce(),
 ) -> Result<SavedFile, ProjectError> {
     let (published, save_epoch) = {
         // Prepare and sync the project and its media off-lock. Only the
         // atomic replacement shares the publication check with the live
         // document.
-        let staged = stage_save(&mut request, super::patch::preset_library().dir())
-            .map_err(ProjectError::other)?;
+        let staged = stage_save(&mut request, library).map_err(ProjectError::other)?;
         let mut inner = state.lock_inner();
         // Even a distinct stale copy must respect a later Don't Save.
         if inner.history_move.is_some()
@@ -1622,37 +1645,26 @@ fn save_with_retirement(
         {
             log::warn!("autosave: {error}");
         }
-        (
-            published,
-            if published.is_some() {
-                inner.save_epoch
-            } else {
-                request.save_epoch
-            },
-        )
+        let epoch = if published.is_some() {
+            inner.save_epoch
+        } else {
+            request.save_epoch
+        };
+        (published, epoch)
     };
     finish_relocation(&mut request, state, finish_move);
     let revision = request
         .revision
         .saturating_add(u64::from(request.relocated && published.is_some()));
-    // Relocation can rewrite media throughout the document against a new
-    // resource root. Hydrate that publication only while the save still owns it.
-    let saved_snapshot = if request.relocated && published.is_some() {
-        let inner = state.lock_inner();
-        (inner.revision == revision
-            && inner.save_epoch == save_epoch
-            && inner.file_path.as_ref() == Some(&request.save_path))
-        .then(|| snapshot(&inner))
-    } else {
-        None
-    };
+    let accepted = published.is_some();
+    let (repointed, saved_snapshot) = published.unwrap_or_default();
     // The file is on disk either way; an edit that landed meanwhile only keeps
     // its own dirty flag, never a lower revision marked clean.
     Ok(SavedFile {
         path: request.save_path.display().to_string(),
-        published: published.is_some(),
+        published: accepted,
         save_epoch,
-        repointed: published.unwrap_or(false),
+        repointed,
         revision,
         snapshot: saved_snapshot,
     })
@@ -1685,7 +1697,7 @@ pub async fn move_project(
     to: String,
     base: super::shared::DocumentBase,
     app: tauri::AppHandle,
-) -> Result<ProjectSnapshot, ProjectError> {
+) -> Result<EditReply, ProjectError> {
     let handle = app.clone();
     let (snapshot, repointed) = tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
@@ -1694,18 +1706,18 @@ pub async fn move_project(
     .await
     .map_err(|error| ProjectError::other(format!("Background task failed: {error}")))??;
     if repointed {
-        warm_preload_later(&app, snapshot.revision);
+        warm_preload_later(&app, snapshot.revision());
     }
     Ok(snapshot)
 }
 
-/// The move without the app handle; returns the snapshot and whether
+/// The move without the app handle; returns the edit and whether
 /// playback has to follow the media to another folder.
 #[cfg(test)]
 pub(crate) fn move_project_inner(
     state: &AppState,
     to: PathBuf,
-) -> Result<(ProjectSnapshot, bool), ProjectError> {
+) -> Result<(EditReply, bool), ProjectError> {
     let base = super::shared::DocumentBase::capture(&state.lock_inner());
     move_project_at(state, to, base)
 }
@@ -1714,7 +1726,7 @@ pub(crate) fn move_project_at(
     state: &AppState,
     to: PathBuf,
     base: super::shared::DocumentBase,
-) -> Result<(ProjectSnapshot, bool), ProjectError> {
+) -> Result<(EditReply, bool), ProjectError> {
     use crate::project_ownership::{FileExpectation, capture_expectation, withdraw_owned_file};
     let check_source = |inner: &AppStateInner| {
         if !base.matches(inner) || inner.discard_pending || inner.history_move.is_some() {
@@ -1740,11 +1752,11 @@ pub(crate) fn move_project_at(
             .file_path
             .clone()
             .ok_or_else(|| ProjectError::other("Save the project before moving it."))?;
+        if to == path {
+            return Ok((EditReply::published(base, None, &inner), false));
+        }
         (path, inner.project_origin.clone())
     };
-    if to == from {
-        return Ok((snapshot(&state.lock_inner()), false));
-    }
     if !crate::project_data::is_gone(&to) {
         return Err(ProjectError::other(format!(
             "{} already exists; choose a name that is free.",
@@ -1799,7 +1811,7 @@ pub(crate) fn move_project_at(
         // process holds leaves the project where it is.
         let next_lock = acquire_project_lock(&to)?;
         let next_origin = crate::project_ownership::ProjectOrigin::capture(&to);
-        let pending = {
+        let (pending, receipt) = {
             let mut inner = state.lock_inner();
             check_move(&inner)?;
             // A rename moves the saved bytes only. Retiring a dirty Exit
@@ -1832,12 +1844,12 @@ pub(crate) fn move_project_at(
                 how: crate::project_data::Relocation::Move,
             };
             inner.begin_history_move(pending.clone());
-            pending
+            (pending, EditReply::published(base, None, &inner))
         };
         let report = pending.run();
         move_backup();
         state.lock_inner().finish_history_move(report, file_sha);
-        return Ok((snapshot(&state.lock_inner()), false));
+        return Ok((receipt, false));
     }
     let mut request = {
         let mut inner = state.lock_inner();
@@ -1849,15 +1861,12 @@ pub(crate) fn move_project_at(
     };
     request.relocation = crate::project_data::Relocation::Move;
     request.expected_target = Some(crate::project_ownership::FileExpectation::Absent);
-    let saved = save_with_retirement(request, state, || {
+    let saved = save_with_retirement(request, state, super::patch::preset_library().dir(), || {
         retire(&from, &source);
         move_backup();
     })?;
-    if !saved.published {
-        return Err(ProjectError::save_changed());
-    }
-    let inner = state.lock_inner();
-    Ok((snapshot(&inner), saved.repointed))
+    let reply = saved.snapshot.ok_or_else(ProjectError::save_changed)?;
+    Ok((reply, saved.repointed))
 }
 
 #[tauri::command]

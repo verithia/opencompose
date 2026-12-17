@@ -56,12 +56,25 @@ struct Slots {
 }
 
 impl Slots {
+    fn unchanged(length: usize) -> Self {
+        Self {
+            length,
+            changed: vec![],
+            shifted: vec![],
+            edits: vec![],
+        }
+    }
+
     fn between<'a, T: PartialEq + Serialize, K: Eq + Hash>(
         old: &'a [T],
         new: &'a [T],
         key: impl Fn(&'a T) -> K,
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
+        // Metadata-only replies borrow both sides from one publication.
+        if std::ptr::eq(old, new) {
+            return Self::unchanged(new.len());
+        }
         let mut index = None;
         let mut changed = Vec::new();
         let mut shifted: Vec<(usize, usize, usize)> = Vec::new();
@@ -223,18 +236,23 @@ impl Patch {
         };
         let (a, b) = (before.score, after.score);
         // ProjectWire collects audio globally, independently of track order.
-        let audio_after = b.audio_clips();
-        let audio = Slots::nested(
-            &a.audio_clips(),
-            &audio_after,
-            |x| x.name.as_str(),
-            |a, b| coordinates::audio(a, b),
-        );
-        let audio_clips = audio
-            .changed
-            .iter()
-            .map(|&i| audio_after[i].clone())
-            .collect();
+        let (audio, audio_clips) = if std::ptr::eq(a, b) {
+            (Slots::unchanged(b.audio_clip_count()), Vec::new())
+        } else {
+            let audio_after = b.audio_clips();
+            let audio = Slots::nested(
+                &a.audio_clips(),
+                &audio_after,
+                |x| x.name.as_str(),
+                |a, b| coordinates::audio(a, b),
+            );
+            let audio_clips = audio
+                .changed
+                .iter()
+                .map(|&i| audio_after[i].clone())
+                .collect();
+            (audio, audio_clips)
+        };
         let score = Columns {
             headers: headers::Headers::score(a, b),
             tracks: Slots::nested(

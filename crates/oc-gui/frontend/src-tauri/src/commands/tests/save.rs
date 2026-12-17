@@ -9,7 +9,7 @@ use super::support::{TempDir, state_with_project};
 
 use crate::commands::project::{
     SaveSource, needs_repoint, publish_save, save_captured, save_document, save_file_inner,
-    snapshot_for_save, warm_preload_if_current, write_save, write_save_with_library,
+    save_with_retirement, snapshot_for_save, warm_preload_if_current, write_save,
 };
 
 const SONG: &str = "@project \"Save\"\n  tempo: 120\n";
@@ -460,9 +460,20 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     let moved = dir.path().join("portable");
     std::fs::create_dir(&moved).unwrap();
     let target = moved.join("song.ocp");
-    let mut request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
-    write_save_with_library(&mut request, library.path()).unwrap();
-    assert_eq!(publish_save(&state, &mut request), Some(true));
+    let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+    let base = crate::commands::shared::DocumentBase::capture(&state.lock_inner());
+    let written = save_with_retirement(request, &state, library.path(), || {}).unwrap();
+    assert!(written.published && written.repointed);
+    let wire = serde_json::to_value(&written).unwrap();
+    let receipt = &wire["snapshot"];
+    assert_eq!(
+        receipt["edit_patch"]["base"],
+        serde_json::to_value(base).unwrap()
+    );
+    assert_eq!(receipt["save_epoch"], written.save_epoch);
+    assert_eq!(receipt["revision"], written.revision);
+    assert!(!receipt["dsl_source"].as_str().unwrap().contains("@project"));
+    assert!(receipt["edit_patch"]["score"]["presets"]["edits"].is_array());
     drop(library);
     let save_again = save_document(None, &state, None).unwrap();
     assert_eq!(save_again.path, target.display().to_string());
@@ -954,8 +965,12 @@ fn stale_copy_after_same_directory_move_cannot_replace_the_moved_file() {
     let target = dir.path().join("moved.ocp");
     let old = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
     let (moved, _) = crate::commands::move_project_inner(&state, target.clone()).unwrap();
-    assert_eq!(moved.revision, old.revision);
-    assert_eq!(moved.save_epoch, 1);
+    let reply = serde_json::to_value(moved).unwrap();
+    assert_eq!(reply["revision"], old.revision);
+    assert_eq!(reply["save_epoch"], 1);
+    assert_eq!(reply["edit_patch"]["base"]["save_epoch"], 0);
+    assert_eq!(reply["dsl_source"], "");
+    assert_eq!(reply["project"]["tracks"], serde_json::json!([]));
     let next = dir.path().join("next.ocp");
     std::fs::write(&next, SONG).unwrap();
     crate::commands::open_project(&mut state.lock_inner(), SONG, Some(next.clone())).unwrap();

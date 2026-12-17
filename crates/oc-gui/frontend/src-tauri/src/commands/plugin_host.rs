@@ -1501,24 +1501,23 @@ fn has_plugin_instance(inner: &crate::state::AppStateInner, preset_name: &str) -
     hosted
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 pub fn end_plugin_param_gesture(
     preset_name: String,
     param_name: String,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     end_plugin_param_gesture_inner(&mut inner, &preset_name, &param_name)
-}
 }
 
 pub(crate) fn end_plugin_param_gesture_inner(
     inner: &mut crate::state::AppStateInner,
     preset_name: &str,
     param_name: &str,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     owned_gestures::finish_plugin_recording(inner, preset_name, param_name, None)?;
-    Ok(snapshot(inner))
+    Ok(super::score_ipc::parameter_gesture_close(inner))
 }
 
 crate::commands::score_ipc::score_command! {[]

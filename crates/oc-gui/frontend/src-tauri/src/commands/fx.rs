@@ -1857,16 +1857,15 @@ pub fn update_effect_param_write(
 }
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 /// Close the write: one drag is one undo entry.
 pub fn end_effect_param_write(
     target: String,
     effect_index: usize,
     param: String,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     end_effect_param_write_inner(&mut inner, &target, effect_index, &param)?;
-    Ok(snapshot(&inner))
-}
+    Ok(super::score_ipc::parameter_gesture_close(&inner))
 }

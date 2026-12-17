@@ -3,14 +3,7 @@
 use super::*;
 use crate::state::{AppStateInner, PluginAutomationGesture, UndoGestureToken};
 
-#[derive(Serialize)]
-/// Result of ending an owned plugin parameter gesture.
-pub struct OwnedPluginGestureEnd<S = ProjectSnapshot> {
-    pub closed: bool,
-    pub snapshot: S,
-}
-
-crate::commands::score_ipc::desktop_score_envelope!(OwnedPluginGestureEnd { snapshot, closed });
+use crate::commands::score_ipc::ParameterGestureEnd as OwnedPluginGestureEnd;
 
 fn require_owner(inner: &AppStateInner, token: &UndoGestureToken) -> Result<(), String> {
     if !inner.undo.is_owned_gesture_active(token) {
@@ -213,7 +206,7 @@ where
     Ok(snapshot(inner))
 }
 
-crate::commands::score_ipc::score_command! {[]
+#[tauri::command]
 /// End an owned plugin parameter gesture.
 pub fn end_owned_plugin_param_gesture(
     preset_name: String,
@@ -222,7 +215,6 @@ pub fn end_owned_plugin_param_gesture(
     state: State<AppState>,
 ) -> Result<OwnedPluginGestureEnd, String> {
     end_owned_plugin_session(&mut state.lock_inner(), &preset_name, &param_name, &token)
-}
 }
 
 fn end_owned_plugin_session(
@@ -234,7 +226,7 @@ fn end_owned_plugin_session(
     let closed = finish_plugin_recording(inner, preset_name, param_name, Some(token))?;
     Ok(OwnedPluginGestureEnd {
         closed,
-        snapshot: snapshot(inner),
+        snapshot: crate::commands::score_ipc::parameter_gesture_close(inner),
     })
 }
 pub(super) fn finish_plugin_recording(

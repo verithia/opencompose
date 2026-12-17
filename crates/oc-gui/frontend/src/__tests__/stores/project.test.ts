@@ -106,6 +106,46 @@ describe("score edit replies", () => {
     invokeMock.mockClear();
   });
 
+  it.each(["save_file", "move_project"])("expands %s media changes against the old save epoch", async command => {
+    const path = "/portable/song.ocp";
+    const patch = { ...reply(2, -8), save_epoch: 1, file_path: path };
+    const retained = store.project.tracks[1];
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === command) return cmd === "save_file" ? makeSavedFile(path, patch) : patch;
+      if (cmd === "get_undo_state") return { can_undo: true, can_redo: false };
+      return TRANSPORT_STOPPED();
+    });
+    expect(await (command === "move_project" ? store.moveProject(path) : store.saveFile(path))).toBe(true);
+    expect(store.filePath()).toBe(path);
+    expect(store.dslSource()).toBe(patch.dsl_source);
+    expect(store.project.tracks[1]).toBe(retained);
+    expect(store.project.tracks[0].mix.volume_db).toBe(-8);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+  });
+
+  it.each(["save_file", "move_project"])("recovers only committed %s changes at the destination", async command => {
+    const path = "/collected/song.ocp";
+    const missed = { ...reply(3, -8), save_epoch: 1, file_path: path };
+    const later = { ...before, save_epoch: 1, file_path: path, revision: 4, content_epoch: 4,
+      dirty: true, dsl_source: "newer source" };
+    let transaction: number | null = 5;
+    invokeMock.mockImplementation(async cmd => {
+      if (cmd === command) return cmd === "save_file" ? makeSavedFile(path, missed) : missed;
+      if (cmd === "get_project") return { ...later, transaction_id: transaction };
+      return TRANSPORT_STOPPED();
+    });
+    const write = () => command === "move_project" ? store.moveProject(path) : store.saveFile(path);
+    expect(await write()).toBe(false);
+    expect(store.documentRevision()).toBe(1);
+    expect(store.dslSource()).toBe(before.dsl_source);
+    transaction = null;
+    expect(await write()).toBe(true);
+    expect(store.filePath()).toBe(path);
+    expect(store.documentRevision()).toBe(4);
+    expect(store.dslSource()).toBe(later.dsl_source);
+    expect(store.dirty()).toBe(true);
+  });
+
   it("publishes a mixer edit while retaining the untouched score track", async () => {
     const retained = store.project.tracks[1];
     invokeMock.mockImplementation(async cmd => {
@@ -1062,6 +1102,7 @@ describe("document identity", () => {
     const snapshot = {
       ...documentAt("/b.ocp"),
       revision: opened.revision + 1,
+      save_epoch: 1,
       dsl_source: "@project \"Portable\"\n// Collected patch path",
     };
     invokeMock.mockImplementation(async (cmd: string) => {
