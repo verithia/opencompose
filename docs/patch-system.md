@@ -346,9 +346,8 @@ Merge state (`merge_base`, the open gesture) is cleared on:
 
 ### Undo
 
-```rust
-pub fn undo(&mut self, project: &mut Project) -> Result<String, String>
-```
+The desktop stages the score with `UndoStack::undo_candidate` and retains the
+displaced document until it has built the reply.
 
 1. Read the newest `UndoEntry` without removing it
 2. Decode inverse patch: `decode_patch(entry.inverse)` → decompress → JSON → `ProjectPatch`

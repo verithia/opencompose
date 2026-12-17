@@ -588,6 +588,7 @@ impl UndoStack {
     ///
     /// A corrupt entry stays on the undo stack and the project is untouched, so
     /// the caller can report that nothing was undone.
+    #[cfg(test)]
     pub fn undo(&mut self, project: &mut Project) -> Result<String, String> {
         let (tag, candidate) = self.undo_candidate(project)?;
         *project = candidate;
@@ -626,6 +627,7 @@ impl UndoStack {
     }
 
     /// Redo: apply the forward patch (which is stored as inverse in redo entry).
+    #[cfg(test)]
     pub fn redo(&mut self, project: &mut Project) -> Result<String, String> {
         let (tag, candidate) = self.redo_candidate(project)?;
         *project = candidate;
@@ -663,6 +665,7 @@ impl UndoStack {
 
     /// Move the cursor to `level` applied edits (0 = state before the first
     /// entry), using the stored patches. Returns the name now on top.
+    #[cfg(test)]
     pub fn restore_undo_level(
         &mut self,
         level: usize,
