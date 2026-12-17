@@ -278,7 +278,17 @@ fn offline_pcm_budget_rejects_non_spillable_fanout_and_keeps_short_auditions() {
         writeln!(document, "  clip: c [{start}q - {}q]", start + 1).unwrap();
     }
     let project = oc_dsl::authored::parse(&document).unwrap();
-    let (score, groups) = super::StemGroups::lower(&project, &Default::default()).unwrap();
+    let (mut score, groups) = super::StemGroups::lower(&project, &Default::default()).unwrap();
+    // Authored output inserts lower to mixer buses, which can run in blocks.
+    // Exercise a real track insert that requires the resident source pass.
+    let distortion = score
+        .buses
+        .iter()
+        .flat_map(|bus| &bus.effects)
+        .find(|fx| fx.effect_type == oc_dsl::ast::EffectType::Distortion)
+        .unwrap()
+        .clone();
+    score.tracks[0].effects.push(distortion);
     let unused = Path::new("unused.sf2");
     let sample_rate = 8000;
     let mut cache = crate::render_cache::RenderCache::new();
@@ -286,8 +296,11 @@ fn offline_pcm_budget_rejects_non_spillable_fanout_and_keeps_short_auditions() {
     for error in [
         cache
             .render_full(&score, unused, sample_rate, &mut plugins)
+            .map(|_| ())
             .unwrap_err(),
-        super::render_to_buffer_per_track(&score, unused, sample_rate).unwrap_err(),
+        super::render_to_buffer_per_track(&score, unused, sample_rate)
+            .map(|_| ())
+            .unwrap_err(),
         super::render_with_stem_groups(
             &score,
             unused,
@@ -296,6 +309,7 @@ fn offline_pcm_budget_rejects_non_spillable_fanout_and_keeps_short_auditions() {
             Default::default(),
             Some(&groups),
         )
+        .map(|_| ())
         .unwrap_err()
         .to_string(),
     ] {
