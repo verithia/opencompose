@@ -110,6 +110,15 @@ sources first and then runs the graph in stages. Use this same decision for
 new consumers. A second eligibility check in a caller can accidentally
 disable parallel work or advance a source twice.
 
+When the full source buffers exceed the offline memory budget, the renderer
+can spool source audio and feed the same graph in blocks. For a static mix
+that preserves silence, the spool records the first and last stored frames
+of each source. A delayed route receives every block from the first frame
+through the last frame plus its longest active compensation delay. This
+keeps gaps and delayed tails intact. One source supplies the block clock.
+Key taps and stem capture still receive explicit silence. Downstream effects
+on reached buses and the master continue processing through the end.
+
 ## 5. Loudness, limiting and the sample rate
 
 The mix stays 32-bit float until the WAV writer. If the project declares

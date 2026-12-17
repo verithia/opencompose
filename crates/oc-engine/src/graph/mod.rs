@@ -2809,15 +2809,24 @@ impl AudioGraph {
     /// An idle source must keep feeding silence while any direct or send
     /// route can still emit a delayed frame. Bus and master clocks run even
     /// when all of these source routes are empty.
-    pub(crate) fn has_track_route_delay(&self, index: usize) -> bool {
-        self.direct_delays
+    pub(crate) fn track_route_delay_frames(&self, index: usize) -> u32 {
+        let Some(route) = self.routing.get(index) else {
+            return 0;
+        };
+        let direct = self
+            .direct_delays
             .get(index)
-            .is_some_and(|delay| !delay.is_empty())
-            || self
-                .send_delays
-                .iter()
-                .chain(&self.aux_send_delays)
-                .any(|(&(track, _), delay)| track == index && !delay.is_empty())
+            .filter(|_| route.direct_to_master)
+            .map_or(0, StereoDelayCompensator::delay_frames);
+        // Delay slots are keyed by the position in each send list. Look up
+        // only this track's routes, even on a graph with many other senders.
+        (0..route.sends.len())
+            .filter_map(|slot| self.send_delays.get(&(index, slot)))
+            .chain(
+                (0..route.aux_sends.len())
+                    .filter_map(|slot| self.aux_send_delays.get(&(index, slot))),
+            )
+            .fold(direct, |longest, line| longest.max(line.delay_frames()))
     }
 
     /// Maximum latency before the common master chain. Offline renderers use

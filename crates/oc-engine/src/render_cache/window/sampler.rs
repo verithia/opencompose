@@ -554,7 +554,7 @@ impl SamplerPrefix {
                 let active = !events.is_empty() || sampler.is_active();
                 // With fixed track gains and no inserts or control sources,
                 // only a routing delay can contribute during a voice-free gap.
-                if !active && !graph.has_track_route_delay(index) {
+                if !active && graph.track_route_delay_frames(index) == 0 {
                     continue;
                 }
                 buffer.resize(samples, 0.0);
