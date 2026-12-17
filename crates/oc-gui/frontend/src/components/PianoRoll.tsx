@@ -1,3 +1,4 @@
+import { focusAfterZoom } from "../utils/editorFocus";
 import { For, Show, createSignal, createMemo, createEffect, onCleanup, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { recordStore } from "../stores/record";
@@ -3002,9 +3003,9 @@ function NotePianoRoll() {
           </select>
         </span>
         <div class="toolbar-separator" />
-        <button class="toolbar-btn" aria-label={i18n.t("timeline.zoomOut")} onClick={() => setZoom(Math.max(10, zoom() - 6))} {...useTooltip(() => i18n.t("timeline.zoomOut"))}>−</button>
+        <button class="toolbar-btn" aria-label={i18n.t("timeline.zoomOut")} onClick={e => { setZoom(Math.max(10, zoom() - 6)); focusAfterZoom(e, gridRef); }} {...useTooltip(() => i18n.t("timeline.zoomOut"))}>−</button>
         <span class="zoom-label">{i18n.t("timeline.pxPerBeat", { px: zoom() })}</span>
-        <button class="toolbar-btn" aria-label={i18n.t("timeline.zoomIn")} onClick={() => setZoom(Math.min(200, zoom() + 6))} {...useTooltip(() => i18n.t("timeline.zoomIn"))}>+</button>
+        <button class="toolbar-btn" aria-label={i18n.t("timeline.zoomIn")} onClick={e => { setZoom(Math.min(200, zoom() + 6)); focusAfterZoom(e, gridRef); }} {...useTooltip(() => i18n.t("timeline.zoomIn"))}>+</button>
       </div>
 
       {/* The one line the toolbar states a failed batch edit on. */}

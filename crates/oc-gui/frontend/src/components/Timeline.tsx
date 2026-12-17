@@ -1,3 +1,4 @@
+import { focusAfterZoom } from "../utils/editorFocus";
 import { gainEnvelopeWindow } from "../stores/gainEnvelopeWindow";
 import { For, Show, createSignal, createMemo, createEffect, on, onMount, onCleanup } from "solid-js";
 import { clipInfoUi, timelineInfoKey } from "../stores/clipInfo";
@@ -3778,7 +3779,7 @@ export function Timeline() {
       </div>
 
       {/* Zoom pill — floats at the bottom centre, same language as the grid pill. */}
-      <div class="timeline-zoom-center">
+      <div class="timeline-zoom-center" onClick={e => focusAfterZoom(e, timelineRef)}>
         <button
           class="zoom-step"
           aria-label={i18n.t("timeline.zoomOut")}
