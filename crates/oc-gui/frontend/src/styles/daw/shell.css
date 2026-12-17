@@ -1,3 +1,12 @@
+/* The body isolates its panels below the toolbar. Put just the leading
+   handle above the brand (100), without widening or cutting the corner. */
+.clip-cursor-layer {
+  position: absolute; grid-row: 2 / 3; top: 0; left: var(--track-header-width);
+  z-index: 101; width: 0; height: calc(var(--ruler-height) - 1px);
+  pointer-events: none;
+}
+.clip-cursor-layer .clip-cursor-head { pointer-events: auto; }
+
 /* ── Product mark ── */
 .brand-block {
   position: absolute;
