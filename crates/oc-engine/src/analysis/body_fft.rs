@@ -1,7 +1,7 @@
 //! Exact-length body-band transforms. Planning and workspace admission
 //! share the same convolution geometry, including after alignment.
 
-use super::AudioBuffer;
+use super::{AudioBuffer, ComparisonCancellation};
 use rustfft::algorithm::{BluesteinsAlgorithm, Radix4};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftDirection, FftPlanner};
@@ -73,19 +73,32 @@ impl BodyFft {
     }
 
     /// Peak of a brick-wall FFT band split over all channels.
-    pub(super) fn band_peak(&mut self, buffer: &AudioBuffer, low_hz: f64, high_hz: f64) -> f64 {
+    pub(super) fn band_peak(
+        &mut self,
+        buffer: &AudioBuffer,
+        low_hz: f64,
+        high_hz: f64,
+        cancel: ComparisonCancellation<'_>,
+    ) -> Result<f64, &'static str> {
         let frames = buffer.frames();
         let bins = frames / 2 + 1;
         let bin_hz = f64::from(buffer.sample_rate) / frames as f64;
         let scale = 1.0 / frames as f64;
         let mut peak = 0.0_f64;
         for channel in &buffer.channels {
-            for (slot, &sample) in self.spectrum.iter_mut().zip(channel) {
+            for (index, (slot, &sample)) in self.spectrum.iter_mut().zip(channel).enumerate() {
+                if index.is_multiple_of(4_096) {
+                    cancel.check()?;
+                }
                 *slot = Complex::new(sample, 0.0);
             }
+            cancel.check()?;
             self.forward
                 .process_with_scratch(&mut self.spectrum, &mut self.scratch);
             for (bin, slot) in self.spectrum.iter_mut().enumerate() {
+                if bin.is_multiple_of(4_096) {
+                    cancel.check()?;
+                }
                 let hz = bin as f64 * bin_hz;
                 if bin >= bins || hz < low_hz || hz >= high_hz {
                     *slot = Complex::new(0.0, 0.0);
@@ -96,16 +109,23 @@ impl BodyFft {
             } else {
                 // Conjugation gives the inverse with the same Bluestein plan.
                 // The final conjugation leaves the measured real part intact.
-                for slot in &mut self.spectrum {
+                for (index, slot) in self.spectrum.iter_mut().enumerate() {
+                    if index.is_multiple_of(4_096) {
+                        cancel.check()?;
+                    }
                     *slot = slot.conj();
                 }
                 &self.forward
             };
+            cancel.check()?;
             inverse.process_with_scratch(&mut self.spectrum, &mut self.scratch);
-            for value in &self.spectrum {
+            for (index, value) in self.spectrum.iter().enumerate() {
+                if index.is_multiple_of(4_096) {
+                    cancel.check()?;
+                }
                 peak = peak.max((value.re * scale).abs());
             }
         }
-        peak
+        Ok(peak)
     }
 }

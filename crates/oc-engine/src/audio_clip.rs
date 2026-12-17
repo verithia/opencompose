@@ -58,16 +58,17 @@ pub(crate) fn decode_packets(
     path: &Path,
     mut emit: impl FnMut(&[f32]) -> Result<(), ClipPreparationError>,
 ) -> Result<u32, ClipPreparationError> {
-    visit_native_packets(path, |block, _| emit(block))
+    visit_native_packets(path, || Ok(()), |block, _| emit(block))
 }
 
 /// Expose the actual packet rate so bounded consumers can account for PCM
 /// even when a container has no trustworthy frame count.
 pub(crate) fn visit_native_packets(
     path: &Path,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     mut emit: impl FnMut(&[f32], u32) -> Result<(), ClipPreparationError>,
 ) -> Result<u32, ClipPreparationError> {
-    let progress = decode_until(path, |block, rate, _| {
+    let progress = decode_until(path, checkpoint, |block, rate, _| {
         emit(block, rate)?;
         Ok(true)
     })?;
@@ -187,12 +188,19 @@ fn decode_selected_passage(
     lead_frames: usize,
 ) -> Result<(DecodedPassage, PacketDecode), String> {
     let mut samples = Vec::new();
-    let (extent, progress) = visit_selected_passage(path, start, duration, lead_frames, |event| {
-        if let PassageEvent::Samples(block) = event {
-            samples.extend_from_slice(block);
-        }
-        Ok(())
-    })?;
+    let (extent, progress) = visit_selected_passage(
+        path,
+        start,
+        duration,
+        lead_frames,
+        || Ok(()),
+        |event| {
+            if let PassageEvent::Samples(block) = event {
+                samples.extend_from_slice(block);
+            }
+            Ok(())
+        },
+    )?;
     Ok((
         DecodedPassage {
             audio: DecodedAudio {
@@ -225,9 +233,10 @@ pub(crate) fn visit_passage(
     path: &Path,
     start: f64,
     duration: f64,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<PassageExtent, String> {
-    visit_selected_passage(path, start, duration, 0, emit).map(|(extent, _)| extent)
+    visit_selected_passage(path, start, duration, 0, checkpoint, emit).map(|(extent, _)| extent)
 }
 
 fn visit_selected_passage(
@@ -235,6 +244,7 @@ fn visit_selected_passage(
     start: f64,
     duration: f64,
     lead_frames: usize,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     mut emit: impl FnMut(PassageEvent<'_>) -> Result<(), ClipPreparationError>,
 ) -> Result<(PassageExtent, PacketDecode), String> {
     if !((0.0..MAX_CLIP_SECONDS as f64).contains(&start)
@@ -247,7 +257,7 @@ fn visit_selected_passage(
     }
     let mut selection = None;
     let mut selected_frames = 0;
-    let progress = decode_until(path, |block, rate, offset| {
+    let progress = decode_until(path, checkpoint, |block, rate, offset| {
         let first_packet = selection.is_none();
         let (first_rate, first, count, lead) = *selection.get_or_insert_with(|| {
             let first = (start * f64::from(rate)).round() as usize;
@@ -318,6 +328,7 @@ pub fn file_duration(path: &Path, file: std::fs::File) -> Result<f64, String> {
     let result = decode_reader(
         PacketReader::from_format(format)?,
         DecodeLimit::Clip,
+        || Ok(()),
         |_, _, _| Ok(true),
     )?;
     Ok(result.decoded_frames as f64 / f64::from(result.sample_rate))
@@ -381,6 +392,7 @@ pub(crate) fn visit_export_packets(
     let result = decode_reader(
         PacketReader::open(path)?,
         DecodeLimit::Export { rate, max_frames },
+        || Ok(()),
         |block, _, _| {
             emit(block);
             Ok(true)
@@ -406,14 +418,22 @@ struct PacketDecode {
 /// The packet callback returns whether more PCM is needed.
 fn decode_until(
     path: &Path,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
-    decode_reader(PacketReader::open(path)?, DecodeLimit::Clip, emit)
+    checkpoint()?;
+    decode_reader(
+        PacketReader::open(path)?,
+        DecodeLimit::Clip,
+        checkpoint,
+        emit,
+    )
 }
 
 fn decode_reader(
     mut reader: PacketReader,
     limit: DecodeLimit,
+    checkpoint: impl Fn() -> Result<(), ClipPreparationError>,
     mut emit: impl FnMut(&[f32], u32, usize) -> Result<bool, ClipPreparationError>,
 ) -> Result<PacketDecode, ClipPreparationError> {
     let codec_params = reader.decoder.codec_params().clone();
@@ -421,9 +441,10 @@ fn decode_reader(
     let mut stereo = Vec::new();
     let mut frames = 0_u64;
     let reached_eof = loop {
-        let Some(packet) = reader.next()? else {
+        let Some(packet) = reader.next(&checkpoint)? else {
             break true;
         };
+        checkpoint()?;
         let decoded = match reader.decoder.decode(&packet) {
             Ok(decoded) => decoded,
             Err(SymphoniaError::DecodeError(message)) => {
@@ -443,6 +464,7 @@ fn decode_reader(
         let offset = frames;
         frames += (stereo.len() / 2) as u64;
         limit.check(frames, sample_rate)?;
+        checkpoint()?;
         if !emit(&stereo, sample_rate, offset as usize)? {
             break false;
         }
@@ -1497,8 +1519,12 @@ impl PacketReader {
         })
     }
 
-    fn next(&mut self) -> Result<Option<Packet>, ClipPreparationError> {
+    fn next(
+        &mut self,
+        checkpoint: &impl Fn() -> Result<(), ClipPreparationError>,
+    ) -> Result<Option<Packet>, ClipPreparationError> {
         loop {
+            checkpoint()?;
             match self.format.next_packet() {
                 Ok(packet) if packet.track_id() == self.track_id => return Ok(Some(packet)),
                 Ok(_) => continue,
@@ -1543,10 +1569,12 @@ pub(crate) fn inspect_earlier_audio(
         // packet errors. Run the same decoder and downmix as playback,
         // discarding each packet before it enters a spool or peak cache.
         CODEC_TYPE_MP3 | CODEC_TYPE_VORBIS => {
-            let result = decode_reader(reader, DecodeLimit::Clip, |_, _, _| {
-                cancellation.check()?;
-                Ok(true)
-            })?;
+            let result = decode_reader(
+                reader,
+                DecodeLimit::Clip,
+                || cancellation.check().map_err(Into::into),
+                |_, _, _| Ok(true),
+            )?;
             return Ok(Some((result.sample_rate, result.decoded_frames)));
         }
         _ => return Ok(None),
@@ -1560,7 +1588,7 @@ pub(crate) fn inspect_earlier_audio(
     }
     let stride = width * spec.channels.count();
     let mut frames = 0_u64;
-    while let Some(packet) = reader.next()? {
+    while let Some(packet) = reader.next(&|| cancellation.check().map_err(Into::into))? {
         cancellation.check()?;
         let bytes = packet.buf().len();
         let count = bytes / stride;

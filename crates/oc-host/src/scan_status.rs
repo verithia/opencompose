@@ -76,7 +76,8 @@ pub struct ScannedBundle {
 }
 
 impl ScannedBundle {
-    pub(crate) fn path(&self) -> &std::path::Path {
+    /// The original filesystem path when this bundle came from a live walk.
+    pub fn path(&self) -> &std::path::Path {
         self.native_path
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new(&self.path))

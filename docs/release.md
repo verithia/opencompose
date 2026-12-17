@@ -165,9 +165,10 @@ nothing to ignore.
 
 ## 3. Three-platform packaging CI
 
-`.github/workflows/package.yml` builds the desktop bundles on macOS, Linux and
-Windows without creating a release. Run it from **Actions → Package → Run
-workflow**, or push a `v*` tag. Each job uploads one artifact:
+`.github/workflows/package.yml` builds the desktop bundles and matching CLI
+ZIPs on macOS, Linux and Windows without creating a release. Run it from
+**Actions → Package → Run workflow**, or push a `v*` tag. Each job uploads
+one artifact:
 
 | Runner | Target | Artifact |
 |---|---|---|
@@ -183,6 +184,33 @@ SoundFont library. The bundle includes the MIT-licensed
 budget (see [the size budget](#bundled-gm-bank-and-size-budget)). It does not
 create a GitHub release, sign the macOS bundle or publish the plugin index.
 
+### Verify the CLI downloads
+
+Each job includes an optional `OpenCompose-CLI-<version>-<platform>.zip`.
+The platform suffix is `macOS-universal`, `Linux-x86_64` or
+`Windows-x86_64`. CI checks startup, status and shutdown with the executable
+inside the macOS app bundle or extracted from the Linux deb or Windows MSI.
+The client build and the session check have separate deadlines. The check
+captures both reply streams, just as a terminal integration does. On Windows
+the launcher clears inheritance on its original redirected handles so the
+long-lived host cannot keep the caller waiting for the end of a reply.
+The log identifies each step without printing the session response.
+
+Before publishing, verify the downloads and test the installed app:
+
+- [ ] Verify one CLI ZIP per platform against the merged `SHA256SUMS.txt`.
+      Check that its root contains `ocp` (or `ocp.exe` on Windows),
+      `LICENSE` and `THIRD_PARTY_LICENSES.txt` as its only entries.
+- [ ] Extract each ZIP on its target platform and check that `ocp --version`
+      (or `ocp.exe --version`) matches the release and desktop version.
+      Confirm that the macOS CLI has both arm64 and x86_64 slices with
+      `lipo -archs ocp`.
+- [ ] With a fresh profile and a scratch project, use the extracted CLI and
+      `session start --host-bin` to start the installed native host, then check
+      discovery and shut it down. For the Linux check use the deb's native
+      executable. See [Get a matching CLI](terminal-sessions.md#get-a-matching-cli)
+      for the platform-specific host paths.
+
 ### Draft release
 
 `.github/workflows/release.yml` turns a tag into a draft GitHub release. Run it
@@ -192,10 +220,11 @@ from **Actions → Release → Run workflow** with the tag, for example `v0.1.0`
    equal the tagged copies. The app installs only what the signed index lists,
    so merge the index to `main` and let the docs deployment finish first.
 2. **Package.** It calls `package.yml` for the tag, so the release carries the
-   same bundles, size budgets and tag/version gate as the packaging workflow.
+   same bundles, CLI ZIPs, size budgets and tag/version gate as the packaging
+   workflow.
 3. **Draft.** It checks every artifact's `SHA256SUMS.txt`, merges them into one
-   file and creates a draft release with all bundles. Review the draft, then
-   publish it by hand; signing and notarisation stay in §5.
+   file and creates a draft release with the bundles and CLI ZIPs. Review the
+   draft before publishing by hand. See §5 for signing and notarisation.
 
 On Windows, your installer checks for the shared Microsoft WebView2 Runtime.
 When it is missing, the installer downloads Microsoft's bootstrapper and runs

@@ -46,7 +46,8 @@ pub fn estimate(buffer: &AudioBuffer, start_s: f64) -> BeatEvidence {
     }
 
     let rate = f64::from(buffer.sample_rate) / HOP;
-    let flux = onset_flux_floor(buffer, 1e-7);
+    let flux = onset_flux_floor(buffer, 1e-7, Default::default())
+        .expect("the default analysis signal never stops");
     if flux.iter().all(|&strength| strength <= f64::EPSILON) {
         return report;
     }

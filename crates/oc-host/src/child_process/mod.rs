@@ -14,7 +14,7 @@ pub use unix::Process;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::Process;
+pub use windows::{Process, prevent_stdio_inheritance};
 
 /// A command that explicitly inherits the caller's environment and directory.
 /// Standard handles belong to the process owner, not to command configuration.

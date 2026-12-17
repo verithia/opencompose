@@ -35,6 +35,31 @@ use windows_sys::Win32::System::Threading::{
     STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+/// Keep a one-shot command's redirected streams private before launching a
+/// host that will outlive it. This changes the current process's handles.
+/// Call only in the launching CLI, never in a shared desktop process.
+pub fn prevent_stdio_inheritance() -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: these are borrowed process standard handles. Neither call
+        // takes ownership. The CLI does not replace or close them during launch.
+        unsafe {
+            if matches!(GetFileType(handle), FILE_TYPE_PIPE | FILE_TYPE_DISK) {
+                checked(SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Owns the Job before creation and all parent pipe ends after successful admission.
 pub struct Process {
     process: OwnedHandle,

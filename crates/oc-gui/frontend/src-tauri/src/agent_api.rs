@@ -1583,6 +1583,7 @@ pub fn dispatch(
             toolsets: None,
             install_policy: InstallPolicy::External,
             attach_changes: false,
+            cancel: None,
             reply_projection: ReplyProjection::Snapshot,
         },
     )
@@ -1597,6 +1598,7 @@ pub(crate) fn dispatch_panel(
     args: &Value,
     caller: &str,
     toolsets: Option<&[String]>,
+    cancel: &AtomicBool,
 ) -> Result<crate::ai::agent_loop::Dispatched, String> {
     dispatch_with_policy(
         app,
@@ -1607,6 +1609,7 @@ pub(crate) fn dispatch_panel(
             toolsets,
             install_policy: InstallPolicy::Panel,
             attach_changes: true,
+            cancel: Some(cancel),
             reply_projection: ReplyProjection::AgentReceipt,
         },
     )
@@ -1710,6 +1713,7 @@ fn dispatch_with_policy(
         caller,
         options.install_policy,
         options.reply_projection,
+        options.cancel,
     )?;
     drop(acting);
     if tool == "read_skill" && state.lock_inner().authored.is_some() {
@@ -2005,13 +2009,28 @@ fn read_passage_input(
     Ok((buffer, true, actual))
 }
 
+#[cfg(test)]
 pub fn audio_compare_tool(args: &Value) -> Result<Value, String> {
     crate::agent_tools::audio_analysis::dispatch(ToolId::AudioCompare, args)
 }
 
+#[cfg(test)]
 pub(crate) fn audio_compare_request(
     args: crate::agent_tools::audio_analysis::CompareArgs,
 ) -> Result<Value, String> {
+    audio_compare_cancellable_request(args, None)
+}
+
+pub(crate) fn audio_compare_cancellable_request(
+    args: crate::agent_tools::audio_analysis::CompareArgs,
+    flag: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    use oc_engine::analysis::{
+        ComparisonCancellation, ComparisonMode, ComparisonWindow, read_comparison_pair_cancellable,
+    };
+    let stopped = || flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    let cancel = ComparisonCancellation::new(&stopped);
+    cancel.check()?;
     let reference = args.reference;
     let candidate = args.candidate;
     let options = oc_engine::analysis::CompareOptions {
@@ -2051,8 +2070,7 @@ pub(crate) fn audio_compare_request(
     {
         return Err("Comparison starts must be finite and nonnegative".into());
     }
-    use oc_engine::analysis::{ComparisonMode, ComparisonWindow, read_comparison_pair};
-    let pair = read_comparison_pair(
+    let pair = read_comparison_pair_cancellable(
         reference.as_ref(),
         candidate.as_ref(),
         duration.map(|duration| ComparisonWindow {
@@ -2065,18 +2083,20 @@ pub(crate) fn audio_compare_request(
         } else {
             ComparisonMode::Metrics(options)
         },
+        cancel,
     )?;
     let reference_buffer = &pair.reference.buffer;
     let candidate_buffer = &pair.candidate.buffer;
     let mut result = if listening_only {
         json!({"listening_only": true, "reference": {"path": reference}, "candidate": {"path": candidate}})
     } else {
-        let mut report = oc_engine::analysis::compare_buffers(
+        let mut report = oc_engine::analysis::compare_buffers_cancellable(
             &reference,
             reference_buffer,
             &candidate,
             candidate_buffer,
             options,
+            cancel,
         )
         .map_err(|error| format!("comparison failed: {error}"))?;
         for (role, decoded) in [
@@ -2098,13 +2118,15 @@ pub(crate) fn audio_compare_request(
         });
     }
     if let Some((channel, rate)) = listening_format {
-        result["listening"] = to_value(commands::listening_pair(
+        result["listening"] = to_value(commands::listening_pair_cancellable(
             reference_buffer,
             candidate_buffer,
             channel,
             rate,
+            cancel,
         )?)?;
     }
+    cancel.check()?;
     Ok(result)
 }
 
@@ -3144,6 +3166,7 @@ fn dispatch_tool(
     caller: &str,
     install_policy: InstallPolicy,
     reply_projection: ReplyProjection,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
     if let Some(result) = crate::agent_tools::clips::dispatch(&state(app), id, args, caller) {
@@ -3166,7 +3189,7 @@ fn dispatch_tool(
                 "version": VERSION,
                 "platform": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
-                "plugin_formats": ["clap", "vst3", "au (metadata only)"],
+                "plugin_formats": oc_host::programs::hosted_formats().collect::<Vec<_>>(),
                 "audio_devices": commands::list_audio_devices(state(app)),
             }))
 
@@ -4144,7 +4167,10 @@ fn dispatch_tool(
         ToolId::AudioAnalyze => audio_analyze_tool(args).map_err(ToolError::from),
         ToolId::AnalyzeNotes => analyze_notes_tool(args).map_err(ToolError::from),
         ToolId::SeparateStems => separate_stems_tool(args).map_err(ToolError::from),
-        ToolId::AudioCompare => audio_compare_tool(args).map_err(ToolError::from),
+        ToolId::AudioCompare => {
+            crate::agent_tools::audio_analysis::dispatch_cancellable(id, args, cancel)
+                .map_err(ToolError::from)
+        }
         ToolId::AudioDevices => {
             let _ = crate::agent_tools::misc::AudioDevicesArgs::decode(args)
                 .map_err(|error| error.to_string())?;
@@ -6022,7 +6048,27 @@ providers:
         for entry in tools() {
             let name = entry["name"].as_str().unwrap();
             let property = &entry["inputSchema"]["properties"]["expected_revision"];
-            if is_mutation_tool(name) || guarded_exports.contains(&name) || name == "project_save" {
+            if name == "project_get" {
+                // Summary starts a read. Only subsequent pages require the pair.
+                assert!(!is_mutation_tool(name));
+                assert_eq!(property["type"], "integer");
+                assert_eq!(
+                    entry["inputSchema"]["properties"]["expected_content_epoch"]["type"],
+                    "integer"
+                );
+                assert!(
+                    entry["inputSchema"]["required"]
+                        .as_array()
+                        .is_none_or(|fields| {
+                            !fields.iter().any(|field| {
+                                field == "expected_revision" || field == "expected_content_epoch"
+                            })
+                        })
+                );
+            } else if is_mutation_tool(name)
+                || guarded_exports.contains(&name)
+                || name == "project_save"
+            {
                 assert_eq!(property["type"], "integer", "{name}");
             } else {
                 assert!(
