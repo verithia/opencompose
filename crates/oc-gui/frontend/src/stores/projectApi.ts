@@ -147,6 +147,16 @@ export type OutputEdit = {
   placement_id: number; clip_id: number; instrument_id: number; output_id?: number; scope: ClipScope; action: OutputAction;
 };
 
+export type SampleSettingNumber = "gain_db" | "speed" | "stretch" | "pitch_st" | "source_tempo" | "formant";
+export type SampleSettingFlag = "reverse" | "keep_pitch" | "preserve_formants" | "tempo_follow" | "invert" | "bypass_processing";
+export type SampleSettingChanges = Partial<Record<SampleSettingNumber, number> & Record<SampleSettingFlag, boolean>>;
+export type SampleSettingsEdit = {
+  placement_id: number; clip_id: number; scope: ClipScope; changes: SampleSettingChanges;
+};
+
+export const editSampleSettings = (base: ClipBase, request: SampleSettingsEdit) =>
+  invoke<ProjectSnapshot>("clip_sample_settings", { request: { base, ...request } });
+
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
   invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
 

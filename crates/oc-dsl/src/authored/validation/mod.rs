@@ -600,6 +600,30 @@ impl Project {
     }
 }
 
+/// Coarse receiver ownership for preview admission. A retained clip is
+/// treated as a whole receiver even when only one of its outputs is audible.
+#[derive(Default)]
+pub(super) struct ControlReceivers {
+    pub clips: HashSet<ClipId>,
+    pub buses: HashSet<BusId>,
+    pub master: bool,
+    pub unresolved: bool,
+}
+
+pub(super) fn preview_receivers(
+    project: &Project,
+    caps: &Capabilities,
+) -> (Vec<Finding>, ControlReceivers) {
+    let mut report = Report::new(None, caps);
+    report.control_receivers = Some(ControlReceivers::default());
+    let result = check(project, caps, &mut report);
+    let receivers = report
+        .control_receivers
+        .take()
+        .expect("preview receiver collection");
+    (report.finish(result.map(|_| ())), receivers)
+}
+
 type Key<'a> = (&'a str, &'a str);
 
 struct Context<'a> {
@@ -654,11 +678,15 @@ fn run(
     if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
         return (report.finish(Err(Some(warning.span))), false);
     }
-    let mut context = Context::new(project, caps);
-    let result = context
-        .check(&mut report)
-        .and_then(|()| context.automation(&mut report))
-        .and_then(|()| context.routes(&mut report));
+    let result = check(project, caps, &mut report);
     let needs_output_facts = result == Ok(true);
     (report.finish(result.map(|_| ())), needs_output_facts)
+}
+
+fn check(project: &Project, caps: &Capabilities, report: &mut Report) -> Check<bool> {
+    let mut context = Context::new(project, caps);
+    context
+        .check(report)
+        .and_then(|()| context.automation(report))
+        .and_then(|()| context.routes(report))
 }

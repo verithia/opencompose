@@ -3,12 +3,10 @@
 use crate::project;
 use anyhow::{Result, anyhow, bail, ensure};
 use oc_dsl::{
-    ast::{self, VocalTune, VocalTuneNote},
+    ast,
     authored::{
-        self, ClipContent, ClipOffset, PlacedContent, Project, SampleClip,
-        lowering::{ScorePurpose, instance_key},
+        self, ClipContent, ClipOffset, PlacedContent, Project, SampleClip, lowering::instance_key,
     },
-    position::Position,
     units::ExactDecimal,
 };
 use oc_engine::{
@@ -26,23 +24,6 @@ fn window_error(name: &str) -> anyhow::Error {
         form: oc_dsl::error::PlaybackGap::ClipSource,
     })
     .context("Expected one untrimmed, unprocessed source window")
-}
-
-fn tune_window(name: &str, sample: &SampleClip, has_offset: bool) -> Result<()> {
-    if has_offset
-        || sample.stretch.unwrap_or(1.0) != 1.0
-        || sample.pitch.is_some()
-        || sample.formant.is_some()
-        || sample.invert == Some(true)
-        || sample.bypass_processing == Some(true)
-        || sample.source_range.is_some()
-        || sample.speed.is_some()
-        || sample.reverse == Some(true)
-        || !sample.warp.is_empty()
-    {
-        return Err(window_error(name));
-    }
-    Ok(())
 }
 
 /// Include muted takes during measurement. A tune is a pending decision
@@ -80,6 +61,7 @@ pub fn measurement(project: &Project) -> Result<ast::Project> {
                     return Err(window_error(&clip.name));
                 }
                 sample.tune = None;
+                sample.harmonies.clear();
             }
         }
     }
@@ -184,49 +166,6 @@ pub fn update_alignment(
     Ok(())
 }
 
-fn tune(name: &str, input: &authored::Tune) -> VocalTune {
-    let defaults = VocalTune::default();
-    VocalTune {
-        name: format!("{name}_tune"),
-        clip: Some(name.to_owned()),
-        track: None,
-        scale: match input.scale {
-            Some(authored::Scale::Key(key)) => Some(key),
-            _ => None,
-        },
-        snap: input.snap.unwrap_or(defaults.snap),
-        reference: input.reference.clone(),
-        snap_cap_cents: input.cap.unwrap_or(defaults.snap_cap_cents),
-        snap_window_cents: input.window.unwrap_or(defaults.snap_window_cents),
-        max_move_seconds: input
-            .max_move
-            .map_or(defaults.max_move_seconds, ExactDecimal::to_f64),
-        amount: input.settings.amount.unwrap_or(defaults.amount),
-        retune_seconds: input
-            .settings
-            .retune
-            .map_or(defaults.retune_seconds, ExactDecimal::to_f64),
-        formant_cents: input.settings.formant.unwrap_or(defaults.formant_cents),
-        vibrato: input.settings.vibrato.unwrap_or(defaults.vibrato),
-        notes: input
-            .notes
-            .iter()
-            .map(|n| VocalTuneNote {
-                at: n.at.to_f64(),
-                authored_position: Some(Box::new(Position::from_seconds(n.at))),
-                target: n.target,
-                amount: n.settings.amount,
-                retune_seconds: n.settings.retune.map(ExactDecimal::to_f64),
-                formant_cents: n.settings.formant,
-                start_seconds: n.start.map(ExactDecimal::to_f64),
-                length: n.length,
-                vibrato: n.settings.vibrato,
-                bypass: n.bypass.unwrap_or_default(),
-            })
-            .collect(),
-    }
-}
-
 fn directory(path: &Path) -> Result<PathBuf> {
     Ok(path
         .parent()
@@ -256,12 +195,14 @@ pub fn apply(
         .tune
         .take()
         .ok_or_else(|| anyhow!("Sample '{}' has no tune: block", clip.name))?;
-    tune_window(
-        &clip.name,
-        sample,
-        offset.is_some() || clip.stereo_offset_seconds != 0.0,
-    )?;
-    let tune = tune(&clip.name, &settings);
+    if offset.is_some()
+        || clip.stereo_offset_seconds != 0.0
+        || !sample.supports_vocal_window()
+        || !sample.harmonies.is_empty()
+    {
+        return Err(window_error(&clip.name));
+    }
+    let tune = settings.to_score_clip(&clip.name);
     let analyze = |clip: &ast::AudioClip| {
         vocal_analysis::analyze_clip(&score, clip, rate, Some(&root), &Default::default(), None)
             .map_err(anyhow::Error::msg)
@@ -378,111 +319,4 @@ pub fn apply(
     });
     result.project_out = Some(output.to_owned());
     Ok(result)
-}
-
-/// The engine's tune coordinates are relative to the measured window.
-/// Only a single untrimmed, unwarped placement shares original-file time.
-pub fn render(
-    project: &Project,
-    purpose: ScorePurpose,
-    capabilities: &oc_dsl::authored::validation::Capabilities,
-) -> Result<ast::Project> {
-    let (score, ()) = render_with_tuning(project, |project| {
-        Ok((project.lower_with_capabilities(purpose, capabilities)?, ()))
-    })?;
-    Ok(score)
-}
-
-pub fn render_stems(
-    project: &Project,
-    capabilities: &oc_dsl::authored::validation::Capabilities,
-) -> Result<(ast::Project, oc_engine::render::StemGroups)> {
-    render_with_tuning(project, |project| {
-        Ok(oc_engine::render::StemGroups::lower(project, capabilities)?)
-    })
-}
-
-fn render_with_tuning<T>(
-    project: &Project,
-    lower: impl FnOnce(&Project) -> Result<(ast::Project, T)>,
-) -> Result<(ast::Project, T)> {
-    if !project
-        .definitions()
-        .any(|c| matches!(&c.content,ClipContent::Sample(s) if s.tune.is_some()))
-    {
-        return lower(project);
-    }
-    let mut playback = project.clone();
-    let mut tunes = Vec::new();
-    let mut windows = HashMap::new();
-    for placement in project.tracks.iter().flat_map(|r| &r.placements) {
-        let name = match &placement.content {
-            PlacedContent::Shared(r) => &r.name,
-            PlacedContent::Inline(c) => &c.name,
-        };
-        let ambiguous = placement.loop_length.is_some()
-            || placement.offset.is_some()
-            || placement.stereo_offset.is_some();
-        windows
-            .entry(name.as_str())
-            .and_modify(|bad| *bad = true)
-            .or_insert(ambiguous);
-    }
-    let mut definitions = playback.clips.iter_mut().chain(
-        playback
-            .tracks
-            .iter_mut()
-            .flat_map(|r| &mut r.placements)
-            .filter_map(|p| match &mut p.content {
-                PlacedContent::Inline(c) => Some(c.as_mut()),
-                _ => None,
-            }),
-    );
-    for c in &mut definitions {
-        let ClipContent::Sample(s) = &mut c.content else {
-            continue;
-        };
-        let Some(settings) = s.tune.take() else {
-            continue;
-        };
-        let Some(ambiguous) = windows.get(c.name.as_str()) else {
-            continue;
-        };
-        tune_window(&c.name, s, *ambiguous)?;
-        if let Some(reference) = &settings.reference
-            && (reference == &c.name || windows.get(reference.as_str()) != Some(&false))
-        {
-            return Err(window_error(reference));
-        }
-        tunes.push((instance_key(&c.name, "sample"), tune(&c.name, &settings)));
-    }
-    let (mut score, metadata) = lower(&playback)?;
-    let mut clips = HashMap::new();
-    for clip in score.audio_clips_mut() {
-        clips
-            .entry(clip.track.clone())
-            .or_insert_with(Vec::new)
-            .push(clip.name.clone());
-    }
-    for (key, mut settings) in tunes {
-        let Some(names) = clips.get(&key) else {
-            continue;
-        };
-        let [name] = names.as_slice() else {
-            bail!("Tuning needs one playback window")
-        };
-        settings.clip = Some(name.clone());
-        if let Some(reference) = &mut settings.reference {
-            let Some([target]) = clips
-                .get(&instance_key(reference, "sample"))
-                .map(Vec::as_slice)
-            else {
-                bail!("Tuning needs a single reference window")
-            };
-            *reference = target.clone();
-        }
-        score.properties.vocal_tunes.push(settings);
-    }
-    oc_dsl::validate(&score).map_err(|errors| anyhow!("Invalid tuning: {errors:?}"))?;
-    Ok((score, metadata))
 }

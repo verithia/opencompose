@@ -1,5 +1,5 @@
 use super::*;
-use crate::address::{CanonicalOwner, CanonicalPoint, SidechainOwner};
+use crate::address::{CanonicalOwner, CanonicalParameter, CanonicalPoint, SidechainOwner};
 use FindingKind as F;
 use routing::{DetectorReceiver, DetectorRequest, OutputLookup, ReceiverExpansion, RouteIssue};
 
@@ -668,6 +668,43 @@ impl<'a> Context<'a> {
             _ => Err(bad()),
         }
     }
+    fn record_control_receivers(
+        &self,
+        impact: &mut ControlReceivers,
+        receivers: &[crate::address::CanonicalTarget],
+    ) {
+        impact.unresolved |= receivers.is_empty();
+        for receiver in receivers {
+            impact.unresolved |= match &receiver.point {
+                CanonicalPoint::EffectParameter { parameter, .. }
+                | CanonicalPoint::InstrumentParameter { parameter } => matches!(
+                    parameter,
+                    CanonicalParameter::Hosted(_) | CanonicalParameter::Legacy(_)
+                ),
+                CanonicalPoint::LegacyControlLane { .. } => true,
+                CanonicalPoint::Mix(_) | CanonicalPoint::MasterMix(_) => false,
+            };
+            match &receiver.owner {
+                CanonicalOwner::Clip { clip, .. } => {
+                    if let Some(clip) = self.clips.get(clip.as_str()) {
+                        impact.clips.insert(clip.id);
+                    } else {
+                        impact.unresolved = true;
+                    }
+                }
+                CanonicalOwner::Bus(bus) => {
+                    if let Some(bus) = self.buses.get(bus.as_str()) {
+                        impact.buses.insert(bus.id);
+                    } else {
+                        impact.unresolved = true;
+                    }
+                }
+                CanonicalOwner::Master => impact.master = true,
+                _ => impact.unresolved = true,
+            }
+        }
+    }
+
     fn controls(&self, graph: &mut Graph<'a>, r: &mut Report) -> Check {
         let mut sources = HashMap::new();
         let mut names = HashSet::new();
@@ -744,16 +781,25 @@ impl<'a> Context<'a> {
                     Ok(v) => v,
                     Err(e) => {
                         graph.needs_output_facts |= matches!(*e, F::OutputFacts { .. });
+                        if let Some(impact) = r.control_receivers.as_mut() {
+                            impact.unresolved = true;
+                        }
                         r.issue(at, *e)?;
                         continue;
                     }
                 };
-                let Some(from) = src else { continue };
+                if src.is_none() && r.control_receivers.is_none() {
+                    continue;
+                }
                 let receivers = if matches!(target.owner, CanonicalOwner::Preset(_)) {
                     self.receivers(target, at, r)?
                 } else {
                     vec![target]
                 };
+                if let Some(impact) = r.control_receivers.as_mut() {
+                    self.record_control_receivers(impact, &receivers);
+                }
+                let Some(from) = src else { continue };
                 for receiver in receivers {
                     let node = match &receiver.owner {
                         CanonicalOwner::Clip {

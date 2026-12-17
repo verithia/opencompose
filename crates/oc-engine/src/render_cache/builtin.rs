@@ -125,9 +125,20 @@ pub(super) fn render_builtin_tracks_parallel(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    // The largest jobs often share one patch. Schedule distinct cold probes
+    // first on these same workers, so a repeated clip cannot park the entire
+    // first wave on one OnceLock. Results still publish in lane order.
+    let trims = if workers > 1 {
+        crate::loudness::TrimQueue::new(order.iter().filter_map(|&i| jobs[i].trim_preset.as_ref()))
+    } else {
+        Default::default()
+    };
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                if trims.can_overlap_repeats() {
+                    trims.prepare(cancel);
+                }
                 loop {
                     if crate::render_cancel::stopped(cancel) {
                         break;

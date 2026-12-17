@@ -84,3 +84,9 @@ The values passed to a plugin follow one convention:
 The same snapshots feed CLAP transport events, the VST3 process context and
 AUv2 host callbacks. A tempo-synced delay, LFO or arpeggiator therefore computes
 the same time in every hosted format, offline and in streaming playback.
+
+## Listen to a selection
+
+Right-click a track to solo it or a clip to preview just that placement. The preview keeps the selected bus paths and their sidechain detectors. A detector alone adds no dry sound to the master. Editing ends the preview and leaves the arrangement cursor parked. For external instruments, plug-in effects or separate processing histories, play the project instead.
+
+Clip projects with control sources or control links cannot yet play or export the arrangement. The editor keeps those declarations when you save. You can audition a clip or track if none of the controls can affect its audible or sidechain paths. For a wider audition, remove the sources and links in a copy of the project. The copy will lack the modulation they would have supplied.

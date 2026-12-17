@@ -15,6 +15,7 @@ use oc_dsl::ast::{BaseDuration, Duration, NoteEvent, ParamValue, Pitch, PresetDe
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use md5::{Digest, Md5};
@@ -206,34 +207,72 @@ pub fn prepare_parallel_with_options<'a>(
     presets: impl IntoIterator<Item = &'a PresetDef>,
     worker_options: crate::render_parallel::RenderWorkerOptions,
 ) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let cached = TRIMS.lock().unwrap_or_else(|error| error.into_inner());
-    let mut keys = HashSet::new();
-    let pending: Vec<_> = presets
-        .into_iter()
-        .filter(|preset| can_prepare_in_parallel(preset))
-        .filter(|preset| {
-            let key = preset_key(preset);
-            !cached.contains_key(&key) && keys.insert(key)
-        })
-        .collect();
-    drop(cached);
-
-    let workers = worker_options.workers().min(4).min(pending.len());
+    let queue = TrimQueue::new(presets);
+    let workers = worker_options.workers().min(4).min(queue.pending.len());
     if workers < 2 {
         return;
     }
-    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
-                while let Some(preset) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    trim_db(preset);
-                }
-            });
+            scope.spawn(|| queue.prepare(None));
         }
     });
+}
+
+/// Use the same calibration identity and eligibility for live and offline
+/// preparation. Jobs keep the caller's priority order. A worker can start
+/// rendering as soon as all remaining probes have owners.
+#[derive(Default)]
+pub(crate) struct TrimQueue<'a> {
+    pending: Vec<&'a PresetDef>,
+    next: AtomicUsize,
+    repeated: bool,
+}
+
+impl<'a> TrimQueue<'a> {
+    pub(crate) fn new(presets: impl IntoIterator<Item = &'a PresetDef>) -> Self {
+        let mut keys = HashSet::new();
+        let mut queue = Self::default();
+        for preset in presets.into_iter().filter(|p| can_prepare_in_parallel(p)) {
+            let key = preset_key(preset);
+            if TRIMS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+            {
+                continue;
+            }
+            if !keys.insert(key) {
+                queue.repeated = true;
+            } else {
+                queue.pending.push(preset);
+            }
+        }
+        queue
+    }
+
+    /// Independent one-off jobs can measure their own gain without waiting
+    /// for another track. A single cold key cannot be split across workers.
+    pub(crate) fn can_overlap_repeats(&self) -> bool {
+        self.repeated && self.pending.len() > 1
+    }
+
+    // Cancellation prevents new claims. A measurement already in flight
+    // finishes normally so another renderer can use the same result.
+    fn claim(&self, cancel: Option<&crate::render_cancel::CancelToken>) -> Option<&'a PresetDef> {
+        if crate::render_cancel::stopped(cancel) {
+            return None;
+        }
+        self.pending
+            .get(self.next.fetch_add(1, Ordering::Relaxed))
+            .copied()
+    }
+
+    pub(crate) fn prepare(&self, cancel: Option<&crate::render_cancel::CancelToken>) {
+        while let Some(preset) = self.claim(cancel) {
+            trim_db(preset);
+        }
+    }
 }
 
 /// Whether the native probe can run without a project directory or hosted code.
@@ -493,6 +532,30 @@ mod tests {
             memoized_trim(&cache, key, || panic!("trim was not cached")),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn offline_probes_keep_priority_deduplicate_and_stop_before_claiming_more_work() {
+        let first = preset("osc.a.level: 0.3011, output.gain: 0.273");
+        let second = preset("osc.a.level: 0.8011, output.gain: 0.273");
+        let mut renamed = first.clone();
+        renamed.name = "copy".into();
+        let pinned = preset("output.loudness_trim_db: 1");
+        let queue = TrimQueue::new([&second, &renamed, &pinned, &first]);
+        assert!(queue.can_overlap_repeats());
+        assert_eq!(queue.pending, [&second, &renamed]);
+        assert!(!TrimQueue::new([&first, &renamed]).can_overlap_repeats());
+        assert!(!TrimQueue::new([&first, &second]).can_overlap_repeats());
+        let cancel = crate::render_cancel::CancelToken::new();
+        assert_eq!(queue.claim(Some(&cancel)), Some(&second));
+        cancel.cancel();
+        queue.prepare(Some(&cancel));
+        assert_eq!(queue.next.load(Ordering::Relaxed), 1);
+        let warm = preset("osc.a.level: 0.2211, output.gain: 0.173");
+        trim_db(&warm);
+        let queue = TrimQueue::new([&warm, &first, &second, &warm]);
+        assert_eq!(queue.pending, [&first, &second]);
+        assert!(!queue.can_overlap_repeats());
     }
 
     #[test]

@@ -24,8 +24,8 @@ pub(super) struct Plan<'a> {
 }
 
 /// Static, zero-preserving mixer inserts with partition-invariant processing.
-/// A fresh origin mix can skip silent bus inputs. Block replay still processes
-/// every block to drain tails. Track gain runs before the width measurement.
+/// A fresh origin mix can skip permanently unfed buses. Reached buses
+/// process every block to drain tails. Track gain precedes width measurement.
 pub(super) fn eligible(project: &Project) -> bool {
     let fixed_tempo = project.properties.tempo_map.is_empty();
     let spill_effect = |effect: &Effect| {
@@ -168,7 +168,7 @@ impl TrackPcm {
         Ok(Self {
             file_frame,
             timeline: start..end,
-            width: SourceWidth::of_buffer(samples),
+            width: SourceWidth::of_buffer(stereo[start..end].as_flattened()),
         })
     }
 
@@ -252,6 +252,7 @@ impl RenderCache {
                 self.sample_rate,
                 &mut plugins,
                 RenderPass {
+                    timeline: Some(expanded),
                     scope: RenderScope::SourceBatch {
                         tracks: &batch,
                         frames: plan.frames,
@@ -282,7 +283,14 @@ impl RenderCache {
             pcm: spool.finish()?,
             tracks,
         };
-        let master = self.mix_spilled_blocks(expanded, &layout, graph, sources, &mut capture)?;
+        let master = self.mix_spilled_blocks(
+            expanded,
+            &layout,
+            graph,
+            sources,
+            &mut capture,
+            plan.workers,
+        )?;
         self.refresh_clip_fingerprints(expanded, self.sample_rate);
         if self.track_clip_fingerprints != clip_fingerprints {
             return Err("Render clip media changed during the spill pass".into());
@@ -297,6 +305,7 @@ impl RenderCache {
         layout: &MixLayout,
         capture: &mut Option<crate::graph::StemCapture>,
         mut graph: AudioGraph,
+        workers: RenderWorkerOptions,
     ) -> Result<Vec<f32>, String> {
         let dir =
             tempfile::tempdir().map_err(|error| format!("Cannot stage render PCM: {error}"))?;
@@ -323,7 +332,7 @@ impl RenderCache {
         // The spool owns the source PCM during playback. Clear cache products
         // and keep the source slots dirty so the next request can refill them.
         self.discard_cached_pcm();
-        self.mix_spilled_blocks(project, layout, graph, sources, capture)
+        self.mix_spilled_blocks(project, layout, graph, sources, capture, workers)
     }
 
     fn mix_spilled_blocks(
@@ -333,6 +342,7 @@ impl RenderCache {
         mut graph: AudioGraph,
         sources: SpilledSources,
         capture: &mut Option<crate::graph::StemCapture>,
+        workers: RenderWorkerOptions,
     ) -> Result<Vec<f32>, String> {
         let SpilledSources { pcm, tracks } = sources;
         let cancel = self.cancel.clone();
@@ -349,19 +359,38 @@ impl RenderCache {
         graph
             .prepare(block_frames)
             .map_err(|error| error.to_string())?;
+        if capture.is_none() {
+            graph.skip_unfed_spill_buses(|index| !tracks[index].timeline.is_empty());
+        }
         let mut buffers = vec![Vec::new(); tracks.len()];
         let mut master = Vec::new();
         master
             .try_reserve_exact(layout.render_stereo())
             .map_err(|_| "Cannot allocate render mix")?;
         let aux = HashMap::new();
+        // Reuse the graph's bus workers across blocks. Capture owns separate
+        // taps and keeps its ordered, serial fallback. Never spawn per block.
+        let parallelism = workers.workers().min(graph.bus_chains.len());
+        let mut pool = (parallelism > 1 && capture.is_none())
+            .then(|| crate::block_workers::BlockWorkers::offline(parallelism, "spill-buses").ok())
+            .flatten();
+        // Spill admission excludes control feeds, auxiliary outs and
+        // non-static track effects. A delayed route still needs its silence
+        // to drain. Keep one buffer as the frame clock through empty blocks.
+        let sparse: Vec<_> = (0..tracks.len())
+            .map(|i| i != 0 && capture.is_none() && !graph.has_track_route_delay(i))
+            .collect();
         for start in (0..layout.render_total).step_by(block_frames) {
             if render_cancel::stopped(cancel) {
                 return Err(render_cancel::cancelled());
             }
             let end = layout.render_total.min(start + block_frames);
-            for (track, buffer) in tracks.iter().zip(&mut buffers) {
-                track.read(&pcm, start..end, buffer)?;
+            for ((track, buffer), &sparse) in tracks.iter().zip(&mut buffers).zip(&sparse) {
+                if sparse && (end <= track.timeline.start || start >= track.timeline.end) {
+                    buffer.clear();
+                } else {
+                    track.read(&pcm, start..end, buffer)?;
+                }
             }
             let transport = project_transport(project, start as u64, self.sample_rate);
             let block = graph.mix_processed_in_pool(
@@ -370,7 +399,7 @@ impl RenderCache {
                 capture.as_mut(),
                 &aux,
                 1,
-                None,
+                pool.as_mut(),
             );
             if block.len() != (end - start) * 2 {
                 return Err("The offline graph did not render a complete block".into());
@@ -394,13 +423,17 @@ impl RenderCache {
             return Err(render_cancel::cancelled());
         }
         crate::processing_failure::graph(&graph, cancel).map_err(|error| error.to_string())?;
-        if self
-            .native_state_stamps
-            .iter()
-            .any(|(path, stamp)| native_state_stamp(path).as_ref() != Ok(stamp))
-        {
+        if !native_states_current(&self.native_state_stamps) {
             return Err("Render source files changed during the spill pass".into());
         }
+        // The scratch mix can prove its pan law even after releasing source
+        // PCM. An empty stored span proves every sample was zero. An absent
+        // buffer by itself says nothing about the signal.
+        self.spilled_silence = tracks
+            .iter()
+            .map(|track| track.timeline.is_empty())
+            .collect();
+        self.full_mix_widths = widths;
         *capture = None;
         master.copy_within(layout.master_latency * 2.., 0);
         master.truncate(layout.output_total * 2);
@@ -413,7 +446,7 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
-    fn fixture(root: &Path) -> Project {
+    fn write_stereo_fixture(root: &Path) {
         let mut wav = hound::WavWriter::create(
             root.join("stereo.wav"),
             hound::WavSpec {
@@ -430,6 +463,10 @@ mod tests {
             wav.write_sample(2000_i16).unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    fn fixture(root: &Path) -> Project {
+        write_stereo_fixture(root);
         let mut score = oc_dsl::authored::parse(
             r#"@project
   tempo: 120
@@ -518,6 +555,100 @@ mod tests {
     }
 
     #[test]
+    fn spilled_stereo_subset_keeps_its_width_without_replaying_the_song() {
+        check_spilled_subset(false);
+    }
+
+    #[test]
+    fn spilled_silent_prefix_does_not_replay_a_future_stereo_clip() {
+        check_spilled_subset(true);
+    }
+
+    fn check_spilled_subset(starts_later: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = fixture(dir.path());
+        if starts_later {
+            let clip = project.audio_clips_mut().next().unwrap();
+            clip.time_range.start = oc_dsl::ast::BarBeat::new(3, 2, 0);
+            clip.time_range.end = oc_dsl::ast::BarBeat::new(3, 3, 0);
+        }
+        let mut scratch = cache(dir.path(), &project);
+        let mut resident = cache(dir.path(), &project);
+        scratch.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
+        let starts = Arc::new(Mutex::new(0));
+        let counter = Arc::clone(&starts);
+        scratch.set_progress(Box::new(move |event| {
+            if event.stage == RenderStage::Mixing && event.fraction == 0.0 {
+                *counter.lock().unwrap() += 1;
+            }
+        }));
+        let range = |cache: &mut RenderCache| {
+            cache
+                .render_range(
+                    &project,
+                    Path::new("unused.sf2"),
+                    8000,
+                    &mut HashMap::new(),
+                    RangeRenderRequest {
+                        start_sample: 11900,
+                        end_sample: 24000,
+                        tracks: Some(vec![1]),
+                        stems: false,
+                    },
+                )
+                .unwrap()
+                .audio
+        };
+        let expected = range(&mut resident);
+        let actual = range(&mut scratch);
+        assert_eq!(actual.iter().any(|sample| *sample != 0.0), !starts_later);
+        assert!(bits(&actual).eq(bits(&expected)));
+        assert_eq!(*starts.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn offline_spill_subset_matches_resident_audio_and_preserves_a_master_only_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let score = fixture(dir.path());
+        let unused = Path::new("unused.sf2");
+        let mut resident = cache(dir.path(), &score);
+        let mut bounded = cache(dir.path(), &score);
+        let range = |cache: &mut RenderCache, tracks| {
+            cache
+                .render_range(
+                    &score,
+                    unused,
+                    8000,
+                    &mut HashMap::new(),
+                    RangeRenderRequest {
+                        start_sample: 11900,
+                        end_sample: 40000,
+                        tracks,
+                        stems: false,
+                    },
+                )
+                .unwrap()
+        };
+        let expected = range(&mut resident, Some(vec![1]));
+        assert!(expected.audio.iter().any(|sample| *sample != 0.0));
+        let master = resident
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        bounded
+            .render_full(&score, unused, 8000, &mut HashMap::new())
+            .unwrap();
+        bounded.discard_cached_pcm();
+        bounded.retain_spilled_master(&master, RenderTarget::Cache);
+        bounded.mix_pcm_budget = PcmBudget::with_limit(1024 * 1024);
+        let actual = range(&mut bounded, Some(vec![1]));
+        assert!(bits(&actual.audio).eq(bits(&expected.audio)));
+        assert!(bounded.master_only());
+        assert_eq!(bounded.cached_count(), 0);
+        bounded.mark_track_dirty(1);
+        assert!(!bounded.master_only());
+    }
+
+    #[test]
     fn offline_spill_routes_an_oversized_standalone_mix_and_invalidates_cached_sources() {
         let dir = tempfile::tempdir().unwrap();
         let mut score = fixture(dir.path());
@@ -587,6 +718,76 @@ mod tests {
         assert_eq!(capture_frames(8192..16384, 9000), Some(8192..9000));
         assert_eq!(capture_frames(9000..9110, 9000), None);
         assert_eq!(capture_frames(16384..16500, 9000), None);
+    }
+
+    #[test]
+    fn offline_spill_keeps_a_downstream_echo_after_a_silent_block() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stereo_fixture(dir.path());
+        let score = oc_dsl::authored::parse(
+            r#"@project
+  tempo: 120
+@bus source
+  routes: [echo]
+@bus unused
+  routes: [echo, master]
+  effects:
+    - eq: mid_freq=650Hz, mid_gain=3dB, q=1.2
+@bus echo
+  routes: [master]
+  effects:
+    - delay: time_l=1950ms, time_r=1950ms, feedback=0%, mix=100%
+@clip stereo | sample: "stereo.wav", routes: [source]
+@track recorded
+  clip: stereo [3q - 4q]
+"#,
+        )
+        .unwrap()
+        .lower()
+        .unwrap();
+        assert!(eligible(&score));
+        let frames = BLOCK_FRAMES * 4;
+        let block_samples = BLOCK_FRAMES * 2;
+        let soundfont = Path::new("unused.sf2");
+        let mut resident = cache(dir.path(), &score);
+        resident
+            .set_minimum_duration(frames as f64 / 8000.0)
+            .unwrap();
+        let expected = resident
+            .render_full(&score, soundfont, 8000, &mut HashMap::new())
+            .unwrap();
+        // The clip starts at 1.5 s. Its first echo lands in the fourth
+        // block, after a whole block with neither input nor echo.
+        assert!(
+            expected[2 * block_samples..3 * block_samples]
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
+        assert!(
+            expected[3 * block_samples..4 * block_samples]
+                .iter()
+                .any(|sample| sample.abs() > 0.01)
+        );
+
+        let costs = vec![frames; score.tracks.len()];
+        for workers in [
+            std::num::NonZeroUsize::MIN,
+            std::num::NonZeroUsize::new(4).unwrap(),
+        ] {
+            let actual = cache(dir.path(), &score)
+                .render_spilled_mix(
+                    &score,
+                    &score,
+                    soundfont,
+                    Plan {
+                        frames: frames as u64,
+                        track_frames: &costs,
+                        workers: RenderWorkerOptions::new(workers),
+                    },
+                )
+                .unwrap();
+            assert!(bits(&actual).eq(bits(&expected)), "{workers} workers");
+        }
     }
 
     #[test]

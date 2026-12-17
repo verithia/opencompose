@@ -449,6 +449,7 @@ pub(super) struct Projection<'a> {
     pub lookup: &'a routing::OutputLookup<'a>,
     pub capabilities: &'a validation::Capabilities,
     pub purpose: ScorePurpose,
+    pub preview: Option<&'a projection::Scope<'a>>,
 }
 
 pub(super) fn project(
@@ -462,7 +463,11 @@ pub(super) fn project(
         lookup,
         capabilities,
         purpose,
+        preview,
     } = options;
+    let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
+        (scope.original, scope.omitted_end)
+    });
     let mut targets = Targets {
         tracks: BTreeMap::new(),
         nodes,
@@ -520,12 +525,12 @@ pub(super) fn project(
     // Check references, effect selectors and point domains before treating
     // an absent receiver as dormant. Do this at most once per lowering.
     let valid = std::cell::LazyCell::new(|| {
-        input
-            .validate_with(capabilities)
-            .iter()
-            .all(|finding| finding.severity() != validation::Severity::Error)
+        preview.is_some()
+            || input
+                .validate_with(capabilities)
+                .iter()
+                .all(|finding| finding.severity() != validation::Severity::Error)
     });
-    let mut horizon = Rational::zero();
     for pass in &plan.occurrences {
         horizon = horizon.max(pass.window.end);
         let ClipContent::Automation(c) = &pass.clip.content else {

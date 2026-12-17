@@ -336,10 +336,10 @@ fn the_same_project_bakes_the_same_bytes() {
         vocal_tune::tune_for_clip(&project, clip).unwrap(),
         None,
     );
-    let key = vocal_harmony::HarmonyKey::new(
-        lead_key,
-        vocal_harmony::harmony_for_clip(&project, clip).unwrap(),
-    );
+    let block = vocal_harmony::harmony_for_clip(&project, clip).unwrap();
+    let plan = vocal_harmony::resolve_harmony(&project, clip, block, &analysis_of(&project, &dir))
+        .unwrap();
+    let key = vocal_harmony::HarmonyKey::for_resolved(lead_key, block, &plan, None);
     let cached = vocal_analysis::default_cache_dir()
         .unwrap()
         .join("bake")
@@ -352,6 +352,54 @@ fn the_same_project_bakes_the_same_bytes() {
         assert_eq!(left.to_bits(), right.to_bits(), "sample {index} moved");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inherited_key_and_key_map_cannot_reuse_a_stale_harmony_bake() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_melody(dir, 0.0);
+    let text = project_text("@vocal_harmony third | clip: lead\n  interval: 2\n")
+        .replace("  scale: C major\n", "");
+    let original = parse(&text);
+    let minor = parse(&text.replace("key: C major", "key: C minor"));
+    let mut mapped = original.clone();
+    mapped.properties.key_map.push(oc_dsl::ast::KeyPoint {
+        position: oc_dsl::position::Position::from_quarters(oc_dsl::units::Rational::zero()),
+        key: minor.properties.key.unwrap(),
+    });
+    let major_samples = harmony_window(&original, dir);
+    let minor_samples = harmony_window(&minor, dir);
+    assert_ne!(major_samples, minor_samples);
+    assert_eq!(harmony_window(&mapped, dir), minor_samples);
+    assert_eq!(harmony_window(&original, dir), major_samples);
+}
+
+#[test]
+fn a_new_tuned_input_cannot_reuse_a_bake_for_the_old_pcm() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_melody(dir, 0.0);
+    let project = parse(&project_text(
+        "@vocal_harmony third | clip: lead\n  interval: 2\n",
+    ));
+    let clip = vocal_analysis::resolve_clip(&project, "lead").unwrap();
+    let (key, lead) =
+        vocal_analysis::clip_stereo_playback(&project, clip, RATE, Some(dir)).unwrap();
+    let render = |input: &[f32]| {
+        vocal_harmony::render_harmony_window(&project, clip, RATE, Some(dir), Some((&key, input)))
+            .unwrap()
+            .unwrap()
+    };
+    let original = render(&lead);
+    let quieter: Vec<f32> = lead.iter().map(|sample| sample * 0.5).collect();
+    let changed = render(&quieter);
+    assert_eq!(original.len(), changed.len());
+    let first_rms = span_rms(&original, 0.25, 0.5);
+    let changed_rms = span_rms(&changed, 0.25, 0.5);
+    assert!(first_rms > 0.01);
+    assert!((changed_rms / first_rms - 0.5).abs() < 0.01);
+    assert_eq!(render(&lead), original);
 }
 
 #[test]

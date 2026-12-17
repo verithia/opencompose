@@ -2,7 +2,7 @@
 //! that score. Rebuild the map after editing the document.
 use super::*;
 
-/// The full performance and its matching graph coordinates.
+/// A lowered performance and its matching graph coordinates.
 #[derive(Debug)]
 pub struct ExportScore {
     pub score: score::Project,

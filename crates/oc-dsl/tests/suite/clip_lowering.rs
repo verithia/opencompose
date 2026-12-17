@@ -405,7 +405,7 @@ fn hosted_extra_outputs_keep_their_source_and_exclude_implicit_main() {
 }
 
 #[test]
-fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
+fn unknown_routes_and_invalid_detectors_never_fall_through() {
     let doc = fixture("A4 q", "[0 - 1]");
     for route in [
         "missing",
@@ -426,15 +426,6 @@ fn unknown_routes_invalid_detectors_and_swing_never_fall_through() {
                 })
         ));
     }
-    let mut swung = doc;
-    swung.clock.swing = Some(66.0);
-    assert!(matches!(
-        swung.lower(),
-        Err(LowerError::NotYetPlayable {
-            form: PlaybackGap::PlacementProcessing,
-            ..
-        })
-    ));
 }
 #[test]
 fn local_automation_is_an_authored_switch_including_muted_bindings() {
@@ -523,6 +514,43 @@ fn pad_maps_use_the_preset_and_reject_missing_hits() {
             ..
         })
     ));
+}
+
+#[test]
+fn sample_lowering_refuses_out_of_range_effective_stretch() {
+    let lower = |settings: &str| {
+        parse(&format!(
+            "@project\n  tempo: 120\n@track row\n  @clip beat [0 - 2] | sample: \"beat.wav\", {settings}"
+        ))
+        .unwrap()
+        .lower()
+    };
+    for settings in [
+        "stretch: 0.5, speed: 4",
+        "stretch: 0.5, speed: 4, keep_pitch: false, pitch: 12st",
+        "speed: 4, tempo_follow: true, source_tempo: 60",
+    ] {
+        let err = lower(settings).unwrap_err();
+        assert!(matches!(
+            err,
+            LowerError::NotYetPlayable {
+                form: PlaybackGap::ClipSource,
+                ..
+            }
+        ));
+        assert!(
+            err.to_string()
+                .contains("stretch ratio 0.1250 is outside 0.25..=4")
+        );
+    }
+    for settings in [
+        "stretch: 0.5, speed: 2",
+        "stretch: 0.5, speed: 4, bypass_processing: true",
+        // Musical pitch compensation at normal render rates restores 0.25.
+        "stretch: 0.5, speed: 4, pitch: 12st",
+    ] {
+        assert!(lower(settings).is_ok(), "{settings}");
+    }
 }
 
 #[test]
@@ -1079,4 +1107,142 @@ fn hosted_detector_feeds_sum_only_within_one_selected_native_port() {
     );
     let split = source.replacen("sidechain2", "sidechain1", 1);
     assert!(parse(&split).unwrap().lower().is_err());
+}
+
+#[test]
+fn authored_vocal_decisions_bind_to_the_emitted_sample_and_reference() {
+    use oc_dsl::ast::{VocalSnapPolicy, VocalTarget, VocalVibratoMode};
+
+    let doc = parse(
+        r#"@project
+  key: D minor
+@clip "guide.one" | sample: "guide.wav"
+@clip lead | sample: "lead.wav"
+  tune: | scale: inherit, snap: reference, reference: "guide.one", cap: 50ct, window: 32ct, max_move: 90ms, amount: 70%, retune: 40ms, formant: 15ct, vibrato: scale
+    @0.480s +2st amount=65% retune=10ms formant=-20ct start=-30ms length=1.08 vibrato=flatten
+    @2s bypass=true
+  harmony: | interval: 2, vol: 50%, pan: -0.35
+@track voices
+  clip: lead [1q - 9q]
+  clip: "guide.one" [1q - 9q]
+"#,
+    )
+    .unwrap();
+    let score = doc.lower().unwrap();
+    let clips = score.audio_clips();
+    let lead = clips.iter().find(|clip| clip.file == "lead.wav").unwrap();
+    let guide = clips.iter().find(|clip| clip.file == "guide.wav").unwrap();
+    let [tune] = score.properties.vocal_tunes.as_slice() else {
+        panic!("expected one tuned playback window");
+    };
+    assert_eq!(tune.clip.as_deref(), Some(lead.name.as_str()));
+    assert_eq!(tune.reference.as_deref(), Some(guide.name.as_str()));
+    assert_eq!(tune.scale, None);
+    assert_eq!(tune.snap, VocalSnapPolicy::Reference);
+    assert_eq!(tune.snap_cap_cents, 50.0);
+    assert_eq!(tune.snap_window_cents, 32.0);
+    assert_eq!(tune.max_move_seconds, 0.09);
+    assert_eq!(tune.amount, 70.0);
+    assert_eq!(tune.retune_seconds, 0.04);
+    assert_eq!(tune.formant_cents, 15.0);
+    assert_eq!(tune.vibrato, VocalVibratoMode::Scale);
+    let [first, second] = tune.notes.as_slice() else {
+        panic!("expected two sparse decisions");
+    };
+    assert_eq!(first.at, 0.480);
+    assert!(first.authored_position.is_some());
+    assert_eq!(first.target, Some(VocalTarget::Semitones(2.0)));
+    assert_eq!(first.amount, Some(65.0));
+    assert_eq!(first.retune_seconds, Some(0.01));
+    assert_eq!(first.formant_cents, Some(-20.0));
+    assert_eq!(first.start_seconds, Some(-0.03));
+    assert_eq!(first.length, Some(1.08));
+    assert_eq!(first.vibrato, Some(VocalVibratoMode::Flatten));
+    assert!(!first.bypass && second.bypass);
+    let [harmony] = score.properties.vocal_harmonies.as_slice() else {
+        panic!("expected one harmony voice");
+    };
+    assert_eq!(harmony.clip.as_deref(), Some(lead.name.as_str()));
+    assert_eq!(harmony.interval, 2);
+    assert!((harmony.level_db - 20.0_f64 * 0.5_f64.log10()).abs() < 1e-12);
+    assert_eq!(harmony.pan, -0.35);
+}
+
+#[test]
+fn authored_vocal_projection_refuses_unclear_clocks_and_multiple_voices() {
+    let song = r#"@clip guide | sample: "guide.wav"
+@clip lead | sample: "lead.wav"
+  tune: | reference: guide
+    @0.4s A4
+  harmony: | interval: 2
+@track voices
+  clip: lead [1q - 5q]
+  clip: guide [1q - 5q]
+"#;
+    for (from, to, owner) in [
+        ("lead [1q - 5q]", "lead [1q - 5q], offset: 10ms", "lead"),
+        (
+            "lead [1q - 5q]",
+            "lead [1q - 5q], stereo_offset: 5ms",
+            "lead",
+        ),
+        ("lead [1q - 5q]", "lead [1q - 5q], x2", "lead"),
+        ("guide [1q - 5q]", "guide [1q - 5q], offset: 10ms", "guide"),
+        (
+            "guide [1q - 5q]",
+            "guide [1q - 5q]\n  clip: guide [5q - 9q]",
+            "guide",
+        ),
+        ("reference: guide", "reference: lead", "lead"),
+        ("reference: guide", "reference: absent", "absent"),
+        (
+            "sample: \"lead.wav\"",
+            "sample: \"lead.wav\", reverse: true",
+            "lead",
+        ),
+        (
+            "  harmony: | interval: 2",
+            "  harmony: | interval: 2\n  harmony: | interval: 3",
+            "lead",
+        ),
+    ] {
+        let doc = parse(&song.replace(from, to)).unwrap();
+        assert!(
+            matches!(
+                doc.lower(),
+                Err(LowerError::NotYetPlayable { owner: actual, form: PlaybackGap::VocalSourceWindow }) if actual == owner
+            ),
+            "expected a vocal window refusal for {to}",
+        );
+    }
+    let invalid = parse(&song.replace("interval: 2", "interval: 0")).unwrap();
+    assert!(matches!(invalid.lower(), Err(LowerError::Score(_))));
+    let bypassed = parse(&song.replace(
+        "sample: \"lead.wav\"",
+        "sample: \"lead.wav\", reverse: true, bypass_processing: true",
+    ))
+    .unwrap()
+    .lower()
+    .unwrap();
+    assert!(bypassed.properties.vocal_tunes.is_empty());
+    assert!(bypassed.properties.vocal_harmonies.is_empty());
+}
+
+#[test]
+fn authored_vocal_harmony_has_score_defaults_without_requiring_tuning() {
+    let doc = parse(
+        r#"@track row
+  @clip lead [1q - 5q] | sample: "lead.wav"
+    harmony: | interval: -2
+"#,
+    )
+    .unwrap();
+    let score = doc.lower().unwrap();
+    assert!(score.properties.vocal_tunes.is_empty());
+    let [harmony] = score.properties.vocal_harmonies.as_slice() else {
+        panic!("expected one harmony");
+    };
+    assert_eq!(harmony.interval, -2);
+    assert_eq!(harmony.level_db, -6.0);
+    assert_eq!(harmony.pan, 0.0);
 }

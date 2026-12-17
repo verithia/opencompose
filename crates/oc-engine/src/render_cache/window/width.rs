@@ -173,7 +173,10 @@ pub(super) fn cold_track_width_is_final(
             .track_buffers
             .get(index)
             .and_then(Option::as_deref)
-            .is_none_or(is_silent))
+            .map_or_else(
+                || scratch.spilled_silence.get(index) == Some(&true),
+                is_silent,
+            ))
 }
 
 fn preset_has_inserts<'a>(project: &'a Project, mut name: Option<&'a str>) -> bool {
@@ -195,6 +198,17 @@ fn preset_has_inserts<'a>(project: &'a Project, mut name: Option<&'a str>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_mono_pcm_is_not_a_silence_witness() {
+        let project = oc_dsl::parse("@project\n@track voice | instrument: synth/lead\n").unwrap();
+        let mut scratch = RenderCache::new();
+        scratch.full_mix_widths.push(SourceWidth::Mono);
+        scratch.track_buffers.push(None);
+        assert!(!cold_track_width_is_final(&scratch, &project, 0));
+        scratch.track_buffers[0] = Some(vec![0.0; 2]);
+        assert!(cold_track_width_is_final(&scratch, &project, 0));
+    }
 
     #[cfg(feature = "perf-tests")]
     #[test]

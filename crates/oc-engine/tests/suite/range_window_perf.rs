@@ -309,6 +309,19 @@ fn range_window_cost() {
             )
         });
         warm_second.push(elapsed);
+        if std::env::var_os("OCP_RANGE_PROJECT").is_none() {
+            assert!(again.cache_hit, "repeat lost the selected mix");
+            for served in [&first_window, &again] {
+                assert!(
+                    served
+                        .audio
+                        .iter()
+                        .map(|s| s.to_bits())
+                        .eq(output.audio.iter().map(|s| s.to_bits())),
+                    "warm selection differs from its cold reference"
+                );
+            }
+        }
         println!(
             "      window path {:?}, snapshot {} bytes",
             again.window,

@@ -2,6 +2,10 @@
 
 See [Audio clips](../audio-clip.md) for the project format and unsupported playback features. The renderer works on a score prepared from playable clips. A track in this chapter means an engine channel. One placement row can feed several channels.
 
+The timeline sample form sends a sparse patch to `clip_sample_settings`. The shared placement editor checks document identity and revision, optionally isolates one use, and patches scalar values in the original source. The canonical round trip, lowering and undo entry use the same publication as instrument edits. The editor never writes a rendered score back into a clip definition.
+
+After tempo following, the duration multiplier is stretch divided by speed times the source-to-project tempo ratio. Lowering checks the shared range of 0.25 to 4 for tape playback and unpitched musical playback. For transposed musical audio, the engine checks the compensated ratio with the actual integer resampler rate. Per-section limits depend on decoded media and warp anchors.
+
 The editing commands below describe the score editor's operations on its own clip records. An editor working directly on the authored project must retain its original definitions, placements and source-time envelopes.
 
 ## Decoding

@@ -8,7 +8,7 @@
 //! Threading: [`DrumKit::from_params`] decodes every sample once. Note-on,
 //! note-off, and [`DrumKit::next_stereo`] never allocate, lock, or spawn.
 
-use crate::sampler::{DecodedSample, decode_sample, read_stereo};
+use crate::sampler::{DecodedSample, SamplePool, decode_sample, read_stereo};
 use oc_dsl::ast::ParamValue;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -544,6 +544,11 @@ pub struct DrumKit {
 impl DrumKit {
     /// Build the playable kit from a document, reporting missing samples once.
     pub fn from_kit(kit: &Kit, sample_rate: u32) -> Result<Self, String> {
+        Self::from_kit_in(kit, sample_rate, &mut SamplePool::default())
+    }
+
+    /// Build independent pad and voice state using one graph's media pool.
+    pub fn from_kit_in(kit: &Kit, sample_rate: u32, pool: &mut SamplePool) -> Result<Self, String> {
         let sample_rate = sample_rate.max(1);
         let rate = f64::from(sample_rate);
         let max_voices = kit.max_voices.clamp(1, MAX_VOICES);
@@ -558,13 +563,8 @@ impl DrumKit {
                 let decoded = if layer.sample.as_os_str().is_empty() {
                     None
                 } else {
-                    match decode_sample(&layer.sample) {
-                        Ok(mut sample) => {
-                            if pad.reverse {
-                                sample.reverse_in_place();
-                            }
-                            Some(Arc::new(sample))
-                        }
+                    match pool.kit_layer(&layer.sample, pad.reverse) {
+                        Ok(sample) => Some(sample),
                         Err(error) => {
                             layer_warned = true;
                             if missing.insert(layer.sample.clone()) {
@@ -1291,8 +1291,9 @@ pub fn try_render_track_with_symmetry(
     let warnings = kit.warnings().to_vec();
     let mut output = vec![0.0; total_samples * 2];
     let mut event_index = 0usize;
-    for frame in 0..total_samples {
-        while event_index < events.len() && events[event_index].time_samples as usize <= frame {
+    let mut frame = 0;
+    while frame < total_samples {
+        while event_index < events.len() && events[event_index].time_samples <= frame as u64 {
             match &events[event_index].event {
                 crate::MidiMessage::NoteOn { note, velocity, .. } => {
                     kit.note_on(*note, *velocity);
@@ -1302,9 +1303,18 @@ pub fn try_render_track_with_symmetry(
             }
             event_index += 1;
         }
-        let [left, right] = kit.next_stereo(sample_rate);
-        output[frame * 2] = left;
-        output[frame * 2 + 1] = right;
+        // Only active voices advance between events. Leave pre-zeroed
+        // spans untouched, including the gap after a one-shot decays.
+        let next = events.get(event_index).map_or(total_samples, |event| {
+            event.time_samples.min(total_samples as u64) as usize
+        });
+        while frame < next && kit.is_active() {
+            let end = next.min(frame + 128);
+            kit.render_into(&mut output[frame * 2..end * 2], sample_rate)
+                .map_err(|error| error.to_string())?;
+            frame = end;
+        }
+        frame = next;
     }
     Ok((output, warnings, symmetry))
 }
@@ -1347,6 +1357,55 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn one_build_shares_pcm_without_sharing_pad_direction_or_voices() {
+        let temp = TempDir::new("shared-pcm");
+        let file = temp.join("ramp.wav");
+        write_ramp(&file, 800, 8000);
+        let mut pad = default_pad("kick");
+        pad.layers = vec![Layer {
+            sample: file.clone(),
+            ..default_layer()
+        }];
+        let mut reverse = pad.clone();
+        reverse.reverse = true;
+        reverse.note += 1;
+        let kit = Kit {
+            pads: vec![pad, reverse],
+            ..Kit::default()
+        };
+        let mut pool = SamplePool::default();
+        let mut first = DrumKit::from_kit_in(&kit, 8000, &mut pool).unwrap();
+        let bytes = pool.resident_bytes();
+        let mut second = DrumKit::from_kit_in(&kit, 8000, &mut pool).unwrap();
+        assert!(bytes > 0);
+        assert_eq!(bytes, pool.resident_bytes());
+        for index in 0..2 {
+            assert!(Arc::ptr_eq(
+                first.pads[index].layers[0].sample.as_ref().unwrap(),
+                second.pads[index].layers[0].sample.as_ref().unwrap()
+            ));
+        }
+        assert!(!Arc::ptr_eq(
+            first.pads[0].layers[0].sample.as_ref().unwrap(),
+            first.pads[1].layers[0].sample.as_ref().unwrap()
+        ));
+        first.note_on(kit.pads[0].note, 110);
+        assert!(
+            second
+                .render_interleaved(32, 8000)
+                .iter()
+                .all(|&x| x == 0.0)
+        );
+        second.note_on(kit.pads[1].note, 110);
+        assert_ne!(
+            first.render_interleaved(32, 8000),
+            second.render_interleaved(32, 8000)
+        );
+        std::fs::remove_file(file).unwrap();
+        assert!(!DrumKit::from_kit(&kit, 8000).unwrap().warnings().is_empty());
     }
 
     #[test]
@@ -1855,6 +1914,22 @@ mod tests {
 
     fn tail_ratio(samples: &[f32], from: usize, to: usize) -> f32 {
         peak(&samples[from * 2..to * 2]) / peak(samples)
+    }
+
+    #[test]
+    fn sparse_hits_keep_the_same_attack_and_tail_as_single_frame_playback() {
+        let pads = one_pad("kick", 36);
+        let at = [997, 98_513, 98_514];
+        let events = at.map(|frame| note_event(frame, 36, 107));
+        let actual = render_events(&pads, &events, 120_000);
+        let mut kit = DrumKit::from_params(&pads, None, 48_000).unwrap();
+        for (frame, pair) in actual.chunks_exact(2).enumerate() {
+            if at.contains(&(frame as u64)) {
+                kit.note_on(36, 107);
+            }
+            assert_eq!(pair, kit.next_stereo(48_000), "frame {frame}");
+        }
+        assert!(peak(&actual) > 0.0);
     }
 
     #[test]

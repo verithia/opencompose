@@ -14,14 +14,35 @@ pub(in crate::render_cache) enum BoundedRange {
 
 pub(in crate::render_cache) struct BoundedPrefix {
     project: Project,
-    source: Box<RenderCache>,
+    audio: PrefixAudio,
+    rate: u32,
     end: u64,
-    selected: Option<Vec<usize>>,
     soundfont: PathBuf,
     soundfont_stamp: Option<(u64, std::time::SystemTime)>,
     resource_root: Option<PathBuf>,
     pre_roll: f64,
     minimum_duration: f64,
+}
+
+/// Only a full prefix owns the source history needed for a different mix.
+/// A successful isolated selection can retain its master even when the
+/// mixer discarded the individual tracks to stay within its PCM budget.
+enum PrefixAudio {
+    Full(Box<RenderCache>),
+    Selection {
+        tracks: Vec<usize>,
+        master: Vec<f32>,
+        stamps: NativeStateStamps,
+    },
+}
+
+impl PrefixAudio {
+    fn current(&self) -> bool {
+        match self {
+            Self::Full(source) => !source.is_dirty(),
+            Self::Selection { stamps, .. } => native_states_current(stamps),
+        }
+    }
 }
 
 /// Limit metadata before taking its typed, exact-equality snapshot. Debug text
@@ -44,7 +65,22 @@ pub(super) fn same_project(saved: &Project, requested: &Project) -> bool {
             .is_ok_and(|wire| serde_json::to_vec(requested).is_ok_and(|other| wire == other))
 }
 
-fn eligible(project: &Project) -> bool {
+fn eligible(project: &Project, selected: Option<&[usize]>) -> bool {
+    let Ok(expanded) = render_timeline(project) else {
+        return false;
+    };
+    let project = expanded.as_ref();
+    // A selected master cannot answer any other selection. On an isolated
+    // mixer, excluded SF and kit lanes contribute neither audio nor control
+    // signals. Never reuse their resource identity to qualify a full mix.
+    let isolated = selected.filter(|_| {
+        spill::eligible(project)
+            && project
+                .presets
+                .iter()
+                .flat_map(|p| &p.effects)
+                .all(|effect| effect.sidechain_source.is_none())
+    });
     let known = |preset: &PresetDef| {
         preset.source.as_deref() == Some("builtin")
             && matches!(
@@ -58,11 +94,18 @@ fn eligible(project: &Project) -> bool {
                 .iter()
                 .any(|(_, value)| matches!(value, ParamValue::String(_)))
     };
-    // Unknown resource owners cannot be qualified from document equality alone.
-    if project
-        .presets
-        .iter()
-        .any(|preset| preset.extends.is_none() && !known(preset))
+    // Only the resolved lanes below can establish which preset is omitted.
+    // Other source kinds and hosted effects remain ineligible everywhere.
+    let allowed_owner = |preset: &PresetDef| {
+        known(preset)
+            || (isolated.is_some()
+                && matches!(
+                    (preset.source.as_deref(), preset.plugin.as_deref()),
+                    (Some("soundfont"), None)
+                        | (Some("builtin"), Some(oc_synth::drumkit::PLUGIN_ID))
+                ))
+    };
+    if !project.presets.iter().all(allowed_owner)
         || !project.audio_clips().is_empty()
         || project.tracks.iter().any(|track| {
             !track.input_routes.is_empty()
@@ -89,34 +132,43 @@ fn eligible(project: &Project) -> bool {
     {
         return false;
     }
-    let Ok(resolved) = oc_dsl::preset::resolve(project) else {
+    let Ok(lanes) = crate::source_lanes::plan(project) else {
         return false;
     };
-    let Ok(expanded) = oc_dsl::arrangement::expand(&resolved) else {
+    let presets: HashMap<_, _> = project
+        .presets
+        .iter()
+        .map(|preset| (preset.name.as_str(), preset))
+        .collect();
+    if presets.len() != project.presets.len() {
         return false;
-    };
-    let Ok(lanes) = crate::source_lanes::plan(&expanded) else {
-        return false;
-    };
-    lanes.tracks().tracks.iter().all(|track| {
-        let preset = track
-            .preset
-            .as_deref()
-            .and_then(|name| expanded.presets.iter().find(|preset| preset.name == name));
-        preset.is_some_and(known)
-            && preset.is_some_and(|preset| {
-                let params = crate::preset::builtin_track_params_untrimmed(
-                    lanes.tracks(),
-                    Some(preset),
-                    track,
-                );
-                oc_synth::native_performance::program_binding(&params).is_ok_and(|binding| {
-                    binding.program.is_none()
-                        && binding.bank_msb.is_none()
-                        && binding.bank_lsb.is_none()
-                })
+    }
+    lanes
+        .targets
+        .iter()
+        .zip(&lanes.tracks().tracks)
+        .all(|(target, track)| {
+            let Some(preset) = track
+                .preset
+                .as_deref()
+                .and_then(|name| presets.get(name).copied())
+            else {
+                return false;
+            };
+            if isolated.is_some_and(|indices| indices.binary_search(target).is_err()) {
+                return true;
+            }
+            if !known(preset) {
+                return false;
+            }
+            let params =
+                crate::preset::builtin_track_params_untrimmed(lanes.tracks(), Some(preset), track);
+            oc_synth::native_performance::program_binding(&params).is_ok_and(|binding| {
+                binding.program.is_none()
+                    && binding.bank_msb.is_none()
+                    && binding.bank_lsb.is_none()
             })
-    })
+        })
 }
 
 fn audio_bytes(source: &RenderCache) -> Option<usize> {
@@ -140,11 +192,25 @@ fn audio_bytes(source: &RenderCache) -> Option<usize> {
 }
 
 impl RenderCache {
+    /// The UI can retain one alternate projection alongside a master. Do not
+    /// keep another whole-song allocation beyond the window PCM budget.
+    pub fn fits_selection_cache(&self) -> bool {
+        self.stem_capture.is_none()
+            && audio_bytes(self).is_some_and(|bytes| {
+                if self.bounded_range.is_some() {
+                    // The nested range already owns its own allowance.
+                    bytes == 0
+                } else {
+                    bytes <= AUDIO_BUDGET
+                }
+            })
+    }
+
     /// A bounded result can survive an application cache handoff while the
     /// complete project remains dirty. It cannot answer a full-render request.
     pub fn has_bounded_range(&self) -> bool {
         match self.bounded_range.as_ref() {
-            Some(BoundedRange::Rendered(entry)) => !entry.source.is_dirty(),
+            Some(BoundedRange::Rendered(entry)) => entry.audio.current(),
             Some(BoundedRange::Sampler(_)) => true,
             None => false,
         }
@@ -158,21 +224,47 @@ impl RenderCache {
         selected: Option<Vec<usize>>,
         mut source: RenderCache,
     ) {
-        if source.is_dirty()
-            || source.stem_capture.is_some()
-            || source.master_buffer.is_none()
-            || audio_bytes(&source).is_none_or(|bytes| bytes > AUDIO_BUDGET)
-            || write!(&mut MetadataBudget(PROJECT_TEXT_BUDGET), "{project:?}").is_err()
-            || !eligible(project)
+        if source.stem_capture.is_some() || source.master_buffer.is_none() {
+            return;
+        }
+        let rate = source.sample_rate;
+        // Spend part of the existing PCM allowance on larger lowered clip
+        // documents when no per-track buffers need to be retained.
+        let metadata = if selected.is_some() {
+            4 * PROJECT_TEXT_BUDGET
+        } else {
+            PROJECT_TEXT_BUDGET
+        };
+        if write!(&mut MetadataBudget(metadata), "{project:?}").is_err()
+            || !eligible(project, selected.as_deref())
         {
             return;
         }
-        source.bounded_range = None;
+        let audio = if let Some(tracks) = selected {
+            let master = source.master_buffer.take().expect("checked master");
+            if master.is_empty()
+                || !native_states_current(&source.native_state_stamps)
+                || master.capacity() > (AUDIO_BUDGET - metadata) / size_of::<f32>()
+            {
+                return;
+            }
+            PrefixAudio::Selection {
+                tracks,
+                master,
+                stamps: source.native_state_stamps,
+            }
+        } else {
+            if source.is_dirty() || audio_bytes(&source).is_none_or(|bytes| bytes > AUDIO_BUDGET) {
+                return;
+            }
+            source.bounded_range = None;
+            PrefixAudio::Full(Box::new(source))
+        };
         self.bounded_range = Some(BoundedRange::Rendered(Box::new(BoundedPrefix {
             project: project.clone(),
-            source: Box::new(source),
+            audio,
+            rate,
             end,
-            selected,
             soundfont: soundfont.to_path_buf(),
             soundfont_stamp: native_state_stamp(soundfont).ok(),
             resource_root: self.resource_root.clone(),
@@ -216,45 +308,48 @@ impl RenderCache {
         {
             selected = None;
         }
-        if !same_project(&entry.project, project)
-            || entry.source.sample_rate != rate
+        if entry.rate != rate
+            || matches!(&entry.audio, PrefixAudio::Selection { tracks, .. }
+                if Some(tracks) != selected.as_ref())
             || entry.soundfont != soundfont
             || entry.soundfont_stamp != native_state_stamp(soundfont).ok()
             || entry.resource_root != self.resource_root
             || entry.pre_roll != self.pre_roll_seconds
             || entry.minimum_duration != self.minimum_duration_seconds
-            || entry.source.is_dirty()
+            || !entry.audio.current()
             || pass.request.end_sample > entry.end
             || pass.request.stems
             || self.stem_capture.is_some()
-            || (entry.selected.is_some() && entry.selected != selected)
+            || !same_project(&entry.project, project)
         {
             return Ok(None);
         }
-        entry.source.cancel = self.cancel.clone();
-        let output = if selected == entry.selected {
-            RangeRenderOutput {
-                audio: slice_stereo_range(
-                    entry.source.master_buffer.as_deref().unwrap_or(&[]),
-                    pass.request.start_sample,
-                    pass.frames,
-                ),
-                stems: Vec::new(),
-                sample_rate: rate,
-                frames: pass.frames,
-                tracks: selected.unwrap_or_else(|| (0..project.tracks.len()).collect()),
-                cache_hit: true,
-                window: entry.selected.as_ref().map(|_| RangeWindowPath::Snapshot),
+        let output = match (&mut entry.audio, selected.as_ref()) {
+            (PrefixAudio::Full(source), Some(tracks)) => {
+                let timeline = render_timeline(project)?;
+                source.cancel = self.cancel.clone();
+                source.progress = self.progress.take();
+                let result = source.render_subset_window(&timeline, rate, tracks, pass);
+                self.progress = source.progress.take();
+                result?
             }
-        } else if let Some(selected) = selected {
-            entry.source.progress = self.progress.take();
-            let result = entry
-                .source
-                .render_subset_window(project, rate, &selected, pass);
-            self.progress = entry.source.progress.take();
-            result?
-        } else {
-            return Ok(None);
+            (audio, _) => {
+                let master = match audio {
+                    PrefixAudio::Full(source) => {
+                        source.master_buffer.as_deref().expect("admitted master")
+                    }
+                    PrefixAudio::Selection { master, .. } => master,
+                };
+                RangeRenderOutput {
+                    audio: slice_stereo_range(master, pass.request.start_sample, pass.frames),
+                    stems: Vec::new(),
+                    sample_rate: rate,
+                    frames: pass.frames,
+                    window: selected.as_ref().map(|_| RangeWindowPath::Snapshot),
+                    tracks: selected.unwrap_or_else(|| (0..project.tracks.len()).collect()),
+                    cache_hit: true,
+                }
+            }
         };
         if crate::render_cancel::stopped(self.cancel.as_ref()) {
             return Err(crate::render_cancel::cancelled());
@@ -365,6 +460,64 @@ mod tests {
         let both = range(&mut cache, &project, request(None));
         assert!(!both.cache_hit);
         assert_ne!(both.audio, first.audio);
+    }
+
+    #[test]
+    fn isolated_native_selection_can_repeat_beside_a_soundfont() {
+        let mut song = project();
+        let external = &mut song.presets[1];
+        external.source = Some("soundfont".into());
+        external.plugin = None;
+        external.params.clear();
+        assert!(!eligible(&song, None));
+        assert!(!eligible(&song, Some(&[1])));
+        let mut cache = RenderCache::new();
+        let sf = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal-test.sf2");
+        cache.set_pattern_previews(false);
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(1024 * 1024);
+        let full = cache
+            .render_full(&song, &sf, 8000, &mut HashMap::new())
+            .unwrap();
+        assert!(!cache.spilled_silence.is_empty());
+        // Match a source spill, which retains the completed master but
+        // deliberately has no clean per-track buffers for a remix.
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::default();
+        cache.retain_spilled_master(&full, RenderTarget::Cache);
+        assert!(cache.master_only());
+        let subset = |cache: &mut RenderCache, project: &Project, slice| {
+            cache
+                .render_range(project, &sf, 8000, &mut HashMap::new(), slice)
+                .unwrap()
+        };
+        let first = subset(&mut cache, &song, request(Some(vec![0])));
+        assert!(!first.cache_hit);
+        assert!(first.audio.iter().any(|sample| *sample != 0.0));
+        let mut inner = request(Some(vec![0, 0]));
+        inner.start_sample += 100;
+        let count = cache.render_counters().source_renders;
+        let second = subset(&mut cache, &song, inner);
+        assert!(second.cache_hit);
+        assert_eq!(second.window, Some(RangeWindowPath::Snapshot));
+        assert_eq!(second.audio, first.audio[200..]);
+        assert_eq!(cache.render_counters().source_renders, count);
+        assert_eq!(cache.master_buffer(), Some(full.as_slice()));
+        cache.set_resource_root(Some(sf.parent().unwrap().to_owned()));
+        assert!(!subset(&mut cache, &song, request(Some(vec![0]))).cache_hit);
+        song.tracks[0].mix.mute = true;
+        let muted = subset(&mut cache, &song, request(Some(vec![0])));
+        assert!(!muted.cache_hit);
+        assert!(muted.audio.iter().all(|sample| *sample == 0.0));
+        song.presets[0].effects.push(oc_dsl::ast::Effect {
+            label: None,
+            effect_type: oc_dsl::ast::EffectType::Compression,
+            params: Vec::new(),
+            bypass: false,
+            sidechain_source: Some(song.tracks[1].name.clone()),
+        });
+        assert!(
+            !eligible(&song, Some(&[0])),
+            "external detector is a dependency"
+        );
     }
 
     #[test]
@@ -486,15 +639,15 @@ mod tests {
     #[test]
     fn bounded_cache_refuses_unknown_resources_and_keeps_capture_requests_separate() {
         let mut project = project();
-        assert!(eligible(&project));
+        assert!(eligible(&project, None));
         project.presets[0].params.push((
             "wavetable.file".into(),
             ParamValue::String("missing.wav".into()),
         ));
-        assert!(!eligible(&project));
+        assert!(!eligible(&project, None));
         project.presets[0].params.pop();
         project.presets[0].source = Some("vst3".into());
-        assert!(!eligible(&project));
+        assert!(!eligible(&project, None));
         let project = self::project();
         let mut cache = RenderCache::new();
         range(&mut cache, &project, request(None));
@@ -526,11 +679,13 @@ mod tests {
         let mut source = RenderCache::new();
         source.mix_dirty = false;
         source.master_buffer = Some(Vec::with_capacity(AUDIO_BUDGET / 4 + 1));
+        assert!(!source.fits_selection_cache());
         owner.remember_bounded_prefix(&project, Path::new("unused.sf2"), 3000, None, source);
         assert!(!owner.has_bounded_range());
         let mut source = RenderCache::new();
         source.mix_dirty = false;
         source.master_buffer = Some(vec![0.0; 2]);
+        assert!(source.fits_selection_cache());
         let mut huge = project.clone();
         huge.name = Some("x".repeat(PROJECT_TEXT_BUDGET + 1));
         owner.remember_bounded_prefix(&huge, Path::new("unused.sf2"), 3000, None, source);

@@ -70,24 +70,14 @@ impl Base {
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
     ) -> Result<ProjectSnapshot, Issue> {
         self.check(inner)?;
-        let previous = inner.authored.as_ref().ok_or_else(target)?;
         if let Some(next) = next {
-            if let Some(gap) = &next.document.playback_gap
-                && !previous
-                    .playback_gap
-                    .as_ref()
-                    .is_some_and(|old| same_gap(old, gap))
-            {
-                return Err(Issue::refusal("clip.playback", gap.message.clone()));
-            }
-            inner
-                .commit_clip(
-                    next,
-                    UndoEdit::new(label, UndoScope::Project),
-                    self.revision,
-                    None,
-                )
-                .map_err(publication)?;
+            inner.commit_playable_clip(
+                next,
+                UndoEdit::new(label, UndoScope::Project),
+                self.revision,
+                None,
+                same_gap,
+            )?;
         }
         Ok(snapshot(inner))
     }
@@ -214,15 +204,15 @@ pub(super) fn stage(
         mut ids,
         index,
     } = prepare(project, id, scope)?;
-    let before = body(&mut project, selected)?.clone();
+    let before = definition(&mut project, selected)?.content.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
-    let after = body(&mut project, selected)?;
+    let after = &definition(&mut project, selected)?.content;
     if *after == before && same_presets {
         return Ok(None);
     }
-    let changes = splice::Changes::between(&before, after);
+    let changes = splice::Changes::between(&before, after)?;
     Candidate::from_edit(project, |canonical| {
         changes.merge(source, &canonical, index)
     })

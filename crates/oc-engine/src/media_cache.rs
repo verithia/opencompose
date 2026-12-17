@@ -535,6 +535,22 @@ impl MediaCache {
         self.convert_source(source, quality, cancellation)
     }
 
+    pub(crate) fn clip_playback_source(
+        &self,
+        path: &Path,
+        rate: u32,
+        clip: &oc_dsl::ast::AudioClip,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<PlaybackSource, ClipPreparationError> {
+        let source = self.playback_source(path, rate, clip.source_slice, cancellation)?;
+        crate::stretch::validate_source_anchors(
+            clip,
+            source.entry.sample_rate(),
+            source.entry.frames(),
+        )?;
+        Ok(source)
+    }
+
     pub(crate) fn playback_source(
         &self,
         path: &Path,

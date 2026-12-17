@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// Source buffers and window mixes share the resolved, played timeline.
+/// The usual clip document already has concrete presets and no score repeats.
+pub(super) fn render_timeline(project: &Project) -> Result<std::borrow::Cow<'_, Project>, String> {
+    use std::borrow::Cow;
+    let resolved = if project
+        .presets
+        .iter()
+        .any(|preset| preset.extends.is_some())
+    {
+        Cow::Owned(oc_dsl::preset::resolve(project)?)
+    } else {
+        Cow::Borrowed(project)
+    };
+    if project.sections.is_empty() {
+        Ok(resolved)
+    } else {
+        oc_dsl::arrangement::expand(&resolved).map(Cow::Owned)
+    }
+}
+
 pub fn bounded_tail_samples(reported: u32, sample_rate: u32) -> u64 {
     let cap = u64::from(sample_rate) * u64::from(MAX_DECLARED_PLUGIN_TAIL_SECONDS);
     u64::from(reported).min(cap)
@@ -218,33 +238,69 @@ pub(super) fn require_main_pair_only(
     .map(|_| ())
 }
 
-/// Stereo pair a track reads from its instrument's declared output ports.
-///
-/// Streaming playback plans lanes from this; offline rendering resolves the
-/// same way per shared group.
+/// One track's routing inputs for a playback graph build. Its lanes may
+/// have different port layouts, so only the profile is shared across lanes.
+pub struct TrackOutputPlan<'a> {
+    project: &'a Project,
+    index: usize,
+    sample_rate: u32,
+    vst2: bool,
+    profile: std::cell::OnceCell<Box<InstrumentProfile>>,
+}
+
+impl<'a> TrackOutputPlan<'a> {
+    /// Rebuild the plan after an edit. A plain VST2 selection need not load
+    /// the control profile or its external resources at all.
+    pub fn new(project: &'a Project, index: usize, sample_rate: u32) -> Self {
+        let preset = project.tracks[index].preset.as_deref().unwrap_or("");
+        let vst2 = project
+            .presets
+            .iter()
+            .any(|p| p.name == preset && p.source.as_deref() == Some("vst2"));
+        Self {
+            project,
+            index,
+            sample_rate,
+            vst2,
+            profile: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn profile(&self) -> &InstrumentProfile {
+        self.profile.get_or_init(|| {
+            Box::new(instrument_profile_for_track(
+                self.project,
+                self.index,
+                self.sample_rate,
+            ))
+        })
+    }
+
+    /// Only losing a later pair merits a warning on fallback to the main mix.
+    pub fn requests_non_main(&self) -> bool {
+        self.profile().requests_non_main_output()
+    }
+
+    /// Resolve against the particular lane's ports. As in offline rendering,
+    /// a VST2 parameter name never overrides first-class output selection.
+    pub fn pair(&self, ports: &[AudioPort]) -> Result<usize, String> {
+        let track = &self.project.tracks[self.index];
+        let preset = track.preset.as_deref().unwrap_or("");
+        if self.vst2 {
+            return resolve_vst2_output_pair(ports, preset, track);
+        }
+        resolve_output_pair(ports, self.profile(), "Plugin", preset, &track.name)
+    }
+}
+
+/// Resolve a single track without retaining a plan across calls.
 pub fn track_output_pair(
     project: &Project,
     track_index: usize,
     ports: &[AudioPort],
     sample_rate: u32,
 ) -> Result<usize, String> {
-    let track = &project.tracks[track_index];
-    let preset = track.preset.as_deref().unwrap_or("");
-    if project
-        .presets
-        .iter()
-        .any(|definition| definition.name == preset && definition.source.as_deref() == Some("vst2"))
-    {
-        return resolve_vst2_output_pair(ports, preset, track);
-    }
-    let profile = instrument_profile_for_track(project, track_index, sample_rate);
-    resolve_output_pair(
-        ports,
-        &profile,
-        "Plugin",
-        preset,
-        &project.tracks[track_index].name,
-    )
+    TrackOutputPlan::new(project, track_index, sample_rate).pair(ports)
 }
 
 pub(super) fn resolve_vst2_output_pair(
@@ -320,6 +376,14 @@ pub fn validate_aux_sends(project: &Project) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(super) type NativeStateStamps = HashMap<PathBuf, (u64, std::time::SystemTime)>;
+
+pub(super) fn native_states_current(stamps: &NativeStateStamps) -> bool {
+    stamps
+        .iter()
+        .all(|(path, stamp)| native_state_stamp(path).as_ref() == Ok(stamp))
 }
 
 pub(super) fn native_state_stamp(path: &Path) -> Result<(u64, std::time::SystemTime), String> {
@@ -443,11 +507,26 @@ pub(super) fn fingerprint_with_clips(
         );
     }
     let quality = crate::resample::render_quality(project);
+    let mut hashed_vocal_clock = false;
     for clip in clips {
         hash_audio_clip(&mut hash, clip, root);
         // A different rung is different audio for this clip.
         hash_u64(&mut hash, u64::from(quality.step()));
-        if let Some(tune) = crate::vocal_tune::tune_for_clip(project, clip) {
+        let tune = crate::vocal_tune::tune_for_clip(project, clip);
+        let harmony = crate::vocal_harmony::harmony_for_clip(project, clip);
+        if !hashed_vocal_clock && (tune.is_some() || harmony.is_some()) {
+            // A clock or key edit can change a note's resolved scale without
+            // changing the source window or its authored tune and voice.
+            let properties = &project.properties;
+            hash_source_value(&mut hash, &properties.key);
+            hash_source_value(&mut hash, &properties.key_map);
+            hash_source_value(&mut hash, &properties.tempo);
+            hash_source_value(&mut hash, &properties.tempo_map);
+            hash_source_value(&mut hash, &properties.time_signature);
+            hash_source_value(&mut hash, &properties.time_sig_map);
+            hashed_vocal_clock = true;
+        }
+        if let Some(tune) = tune {
             hash_bytes(
                 &mut hash,
                 crate::vocal_tune::decision_stamp(tune).as_bytes(),
@@ -459,7 +538,7 @@ pub(super) fn fingerprint_with_clips(
             }
         }
         // A harmony voice is part of this clip's audio, not a separate lane.
-        if let Some(harmony) = crate::vocal_harmony::harmony_for_clip(project, clip) {
+        if let Some(harmony) = harmony {
             hash_bytes(
                 &mut hash,
                 crate::vocal_harmony::voice_stamp(harmony).as_bytes(),
@@ -470,6 +549,27 @@ pub(super) fn fingerprint_with_clips(
         hash_u64(&mut hash, start);
         hash_u64(&mut hash, length);
     }
+    hash
+}
+
+/// Global note and automation timing, hashed once per refresh. Mixer-only
+/// changes must leave the instrument buffers reusable.
+pub(super) fn source_clock_fingerprint(project: &Project) -> u64 {
+    let p = &project.properties;
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash_source_value(
+        &mut hash,
+        &(
+            p.tempo,
+            &p.tempo_map,
+            p.time_signature,
+            &p.time_sig_map,
+            p.swing,
+            &p.swing_subdivision,
+            p.mpe,
+            p.automation_normalization,
+        ),
+    );
     hash
 }
 
@@ -786,6 +886,25 @@ mod tests {
             track_clip_fingerprint(&second, &second.tracks[0], 48_000, None),
             "a different reference take did not invalidate the take"
         );
+    }
+
+    #[test]
+    fn inherited_harmony_key_edits_invalidate_the_clip_fingerprint() {
+        let original = project("@vocal_harmony voice | clip: lead\n  interval: 2\n");
+        let minor = oc_dsl::ast::KeySignature {
+            root: oc_dsl::ast::NoteName::C,
+            accidental: oc_dsl::ast::Accidental::Natural,
+            mode: oc_dsl::ast::KeyMode::Minor,
+        };
+        let mut changed = original.clone();
+        changed.properties.key = Some(minor);
+        assert_ne!(fingerprint(&original, None), fingerprint(&changed, None));
+        let mut mapped = original.clone();
+        mapped.properties.key_map.push(oc_dsl::ast::KeyPoint {
+            position: oc_dsl::position::Position::from_quarters(oc_dsl::units::Rational::zero()),
+            key: minor,
+        });
+        assert_ne!(fingerprint(&original, None), fingerprint(&mapped, None));
     }
 
     #[test]

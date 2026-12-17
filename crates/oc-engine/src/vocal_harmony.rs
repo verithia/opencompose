@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use md5::{Digest, Md5};
 use oc_dsl::ast::{AudioClip, KeySignature, Project, VocalHarmony, VocalTune};
 use oc_dsl::timing::ProjectClock;
 use oc_dsp::vocal_analysis::VocalNote;
@@ -22,7 +23,7 @@ use crate::vocal_snap;
 ///
 /// The lead's [`crate::vocal_tune::BAKE_VERSION`] stays where it is: a harmony
 /// edit must not invalidate the lead's bake, and the tune bake did not change.
-pub const HARMONY_VERSION: u32 = 1;
+pub const HARMONY_VERSION: u32 = 2;
 /// A harmony this far from the lead note is refused: the shifter stops there.
 pub const MAX_INTERVAL_CENTS: f64 = vocal_shift::MAX_SHIFT_CENTS as f64;
 /// Glide into a note's shift when the clip has no `@vocal_tune` to inherit.
@@ -310,6 +311,38 @@ impl HarmonyKey {
         }
     }
 
+    /// Key the audible voice by its resolved targets and actual input.
+    pub fn for_resolved(
+        lead: crate::vocal_tune::BakeKey,
+        harmony: &VocalHarmony,
+        plan: &HarmonyPlan,
+        tuned_pcm: Option<&[f32]>,
+    ) -> Self {
+        let mut key = Self::new(lead, harmony);
+        let mut stamp = Md5::new();
+        stamp.update(key.voice.to_le_bytes());
+        stamp.update((plan.notes.len() as u64).to_le_bytes());
+        for note in &plan.notes {
+            for value in [note.start_s, note.end_s, note.shift_cents] {
+                stamp.update(value.to_bits().to_le_bytes());
+            }
+        }
+        // Reference-tuned or inherited lead decisions can change the input
+        // without changing its original analysis stamp.
+        stamp.update([u8::from(tuned_pcm.is_some())]);
+        if let Some(samples) = tuned_pcm {
+            if cfg!(target_endian = "little") {
+                stamp.update(bytemuck::cast_slice::<f32, u8>(samples));
+            } else {
+                for sample in samples {
+                    stamp.update(sample.to_bits().to_le_bytes());
+                }
+            }
+        }
+        key.voice = u64::from_le_bytes(stamp.finalize()[..8].try_into().expect("MD5 digest"));
+        key
+    }
+
     /// Stable key string.
     pub fn stamp(&self) -> String {
         format!("{}|{:016x}|{}", self.lead.stamp(), self.voice, self.version)
@@ -355,7 +388,7 @@ fn shared_path(key: &HarmonyKey, clip: &str) -> Option<PathBuf> {
 ///
 /// `lead` is the clip's tuned window and its analysis key when a `@vocal_tune`
 /// block already produced them: the voice follows the tuned lead and reuses its
-/// identity. A cache hit skips the analysis and the shift.
+/// identity. A cache hit skips the shift once the voice targets are resolved.
 pub fn render_harmony_window(
     project: &Project,
     clip: &AudioClip,
@@ -401,17 +434,6 @@ pub(crate) fn render_harmony_window_with_key(
             harmony.name, clip.name, harmony.interval
         ));
     }
-    let bake_key = HarmonyKey::new(
-        crate::vocal_tune::BakeKey::new(key.clone(), tune.unwrap_or(&VocalTune::default()), None),
-        harmony,
-    );
-    let frames = window.len() / 2;
-    let cached = shared_path(&bake_key, &clip.name);
-    if let Some(path) = &cached
-        && let Some(samples) = crate::vocal_tune::read_baked(path, frames, sample_rate)
-    {
-        return Ok(Some((key, samples)));
-    }
     let analysis = crate::vocal_analysis::analyze_clip(
         project,
         clip,
@@ -420,7 +442,25 @@ pub(crate) fn render_harmony_window_with_key(
         &oc_dsp::vocal_analysis::DetectorParams::default(),
         None,
     )?;
+    let mut input_analysis = key.clone();
+    input_analysis.detector = analysis.key.detector.clone();
+    if analysis.key.stamp() != input_analysis.stamp() {
+        return Err("The input changed during harmony analysis".into());
+    }
     let plan = resolve_harmony(project, clip, harmony, &analysis)?;
+    let bake_key = HarmonyKey::for_resolved(
+        crate::vocal_tune::BakeKey::new(key.clone(), tune.unwrap_or(&VocalTune::default()), None),
+        harmony,
+        &plan,
+        lead.map(|(_, samples)| samples),
+    );
+    let frames = window.len() / 2;
+    let cached = shared_path(&bake_key, &clip.name);
+    if let Some(path) = &cached
+        && let Some(samples) = crate::vocal_tune::read_baked(path, frames, sample_rate)
+    {
+        return Ok(Some((key, samples)));
+    }
     for warning in &plan.warnings {
         crate::render_warnings::push(format!("@vocal_harmony '{}': {warning}", harmony.name));
     }

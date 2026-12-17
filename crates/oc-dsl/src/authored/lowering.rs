@@ -168,19 +168,26 @@ impl Project {
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
-        self.schedule_for(None)
+        self.schedule_for(None, None, None)
     }
 
-    fn schedule_for(&self, contributions: Option<&mut ContributionMap>) -> Result<Schedule<'_>> {
+    fn schedule_for(
+        &self,
+        contributions: Option<&mut ContributionMap>,
+        preview: Option<&projection::Scope<'_>>,
+        swing: Option<swing::Grid>,
+    ) -> Result<Schedule<'_>> {
         self.check_session()
             .map_err(|_| LowerError::InvalidProject)?;
-        self.resolve_schedule(contributions)
+        self.resolve_schedule(contributions, preview.map(|scope| &scope.excluded), swing)
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
     pub(super) fn resolve_schedule(
         &self,
         mut contributions: Option<&mut ContributionMap>,
+        excluded_instruments: Option<&BTreeSet<InstrumentId>>,
+        swing: Option<swing::Grid>,
     ) -> Result<Schedule<'_>> {
         let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
@@ -275,6 +282,9 @@ impl Project {
                     };
                     if let ClipContent::Instrument(content) = &clip.content {
                         for entry in &content.instruments {
+                            if excluded_instruments.is_some_and(|ids| ids.contains(&entry.id)) {
+                                continue;
+                            }
                             plan.budget.charge(1)?;
                             let id = PerformanceId {
                                 placement: p.id,
@@ -301,7 +311,13 @@ impl Project {
                                     })
                                 }
                             };
-                            instance.append(&clock, content.step, &occurrence, &mut plan.budget)?;
+                            instance.append(
+                                &clock,
+                                content.step,
+                                &occurrence,
+                                &mut plan.budget,
+                                swing,
+                            )?;
                         }
                     }
                     if let Some(map) = contributions.as_deref_mut() {
@@ -347,10 +363,22 @@ impl<'a> Instance<'a> {
         step: StepMode,
         pass: &Occurrence<'a>,
         budget: &mut Budget,
+        swing: Option<swing::Grid>,
     ) -> Result<()> {
         let w = pass.window;
-        let mut cursor = w.origin;
         budget.charge(self.instrument.events.len())?;
+        let controller_ordered = swing.is_some()
+            && self
+                .instrument
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Controller(_)));
+        if swing.is_some() && w.start != w.origin {
+            // Slipping can discard an attack or release that swing would
+            // move back into the playable range.
+            return Err(gap(self.label(), PlaybackGap::SwingWindow));
+        }
+        let mut cursor = w.origin;
         for event in &self.instrument.events {
             let (start, end) = event_time(clock, w.origin, step, &mut cursor, event)?;
             if matches!(event.kind, EventKind::Rest { .. })
@@ -359,6 +387,10 @@ impl<'a> Instance<'a> {
             {
                 continue;
             }
+            let (start, end) = match swing {
+                Some(grid) => grid.shift(self, event, start, end, w, controller_ordered)?,
+                None => (start, end),
+            };
             self.events.push(ScheduledEvent {
                 placement: pass.placement.id,
                 pass: pass.index,
@@ -379,8 +411,11 @@ impl<'a> Instance<'a> {
 pub mod contributions;
 mod ownership;
 mod patch;
+mod projection;
 mod score_adapter;
+pub use projection::{PreviewLowerError, ResolvedPreview};
 mod sustain;
+pub(super) mod swing;
 
 mod mixer;
 /// Project an authored insert with the same attributes as the playback graph.
@@ -398,3 +433,4 @@ pub fn insert_for_inspection(effect: &Effect) -> Result<score::Effect> {
 mod lanes;
 
 mod media;
+mod vocal;

@@ -94,6 +94,21 @@ even when nothing structural changed.
   state. An edit to a playing CLAP project reloads from the cursor with the
   state its instruments were started with.
 
+### Repeated placements during preparation
+
+The streaming loader shares a sample pool for one graph build or one hot-add
+batch. Sampler regions and drum layers using the same path share decoded PCM.
+Reversed layers use separate storage. Each lane keeps its own voices, round
+robin counter, gain and effects. No pool survives the batch. Fresh lane preparation
+can pick up a replaced file and retry a failed decode. Reusing an existing
+lane does not reread its files.
+
+Output planning parses the instrument profile once per owning track within
+the pass. Each lane still resolves its own ports. A native source with no
+hosted ports supplies its main stereo signal directly. An unavailable later
+pair still warns and falls back during playback. A deferred instrument checks
+its actual ports when it joins the graph.
+
 ## Instruments that load behind the playhead
 
 A large project can hold dozens of hosted instruments, and each one loads its

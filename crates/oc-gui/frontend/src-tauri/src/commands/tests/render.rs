@@ -564,26 +564,45 @@ fn a_failed_stems_export_leaves_no_partial_set() {
 }
 
 #[test]
-fn a_stems_publish_failure_leaves_no_partial_set() {
+fn a_stems_publish_failure_preserves_existing_outputs() {
+    use crate::commands::render::{render_stems_off_thread, render_stems_snapshot};
+
     let state = render_state();
     let dir = output_dir("stems-publish-failed");
-    // The manifest moves last; a directory in its place fails that last move
-    // after every stem WAV already moved.
-    std::fs::create_dir(dir.join("stems.json")).unwrap();
-    let result = tauri::async_runtime::block_on(crate::commands::render::render_stems_off_thread(
-        &state,
-        dir.display().to_string(),
-        None,
-        crate::commands::render::render_stems_snapshot,
-    ));
-    let error = result.unwrap_err();
+    let export = || {
+        tauri::async_runtime::block_on(render_stems_off_thread(
+            &state,
+            dir.display().to_string(),
+            None,
+            render_stems_snapshot,
+        ))
+    };
+    export().expect("publish the original stem set");
+
+    let manifest = dir.join("stems.json");
+    std::fs::remove_file(&manifest).unwrap();
+    std::fs::create_dir(&manifest).unwrap();
+    let expected = stems_in(&dir);
+    let originals = expected
+        .iter()
+        .filter(|name| *name != "stems.json")
+        .map(|name| {
+            let path = dir.join(name);
+            let contents = format!("previous bytes for {name}").into_bytes();
+            std::fs::write(&path, &contents).unwrap();
+            (path, contents)
+        })
+        .collect::<Vec<_>>();
+    assert!(!originals.is_empty());
+
+    let error = export().unwrap_err();
     assert!(error.contains("failed to publish"), "{error}");
-    assert_eq!(
-        stems_in(&dir),
-        [String::from("stems.json")],
-        "a failed publish left a partial stem set"
-    );
-    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(stems_in(&dir), expected);
+    assert!(manifest.is_dir());
+    for (path, contents) in originals {
+        assert_eq!(std::fs::read(path).unwrap(), contents);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,6 +1235,400 @@ fn render_range_keeps_its_shape_and_gains_no_audio() {
 }
 
 #[test]
+fn authored_ranges_select_and_report_visible_track_rows() {
+    use crate::commands::{AUDITION_SAMPLE_RATE, AuditionChannel, RangeRequest};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project "Rows"
+  tempo: 120
+@preset lead | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 440, amplitude: 0.25}
+@preset bass | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 110, amplitude: 0.25}
+@clip melody
+  - lead | preset: lead
+    A4 q
+@track melody_row
+  clip: melody [0q - 1q]
+  clip: melody [2q - 3q]
+@track bass_row
+  @clip bassline [4q - 5q]
+    - bass | preset: bass
+      A2 q
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Rows.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    for audition in [false, true] {
+        for (selection, reported, audible) in [
+            (Some(vec![0]), vec![0], [true, true, false]),
+            (Some(vec![1]), vec![1], [false, false, true]),
+            (None, vec![0, 1], [true, true, true]),
+            (Some(vec![2]), vec![], [false; 3]),
+        ] {
+            let invalid = selection.as_deref() == Some(&[2]);
+            let path = dir
+                .path()
+                .join(format!("range-{audition}-{selection:?}.wav"));
+            let request = RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(3.0),
+                tracks: selection,
+                float_wav: true,
+                ..Default::default()
+            };
+            let output = path.display().to_string();
+            let tracks = if audition {
+                crate::commands::audition_range(
+                    Some(output),
+                    request,
+                    AuditionChannel::Mono,
+                    AUDITION_SAMPLE_RATE,
+                    &state,
+                )
+                .map(|result| result.tracks)
+            } else {
+                crate::commands::render_range(output, request, &state).map(|result| result.tracks)
+            };
+            if invalid {
+                assert!(tracks.is_err(), "visible row 2 does not exist");
+                assert!(!path.exists());
+                continue;
+            }
+            assert_eq!(tracks.unwrap(), reported);
+            assert_audible_seconds(&path, &audible);
+        }
+    }
+    // Switching to one row must not displace the reusable master.
+    for (i, tracks) in [None, Some(vec![0]), None].into_iter().enumerate() {
+        let rendered = crate::commands::render_range(
+            dir.path()
+                .join(format!("compare-{i}.wav"))
+                .display()
+                .to_string(),
+            RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.4),
+                tracks,
+                ..Default::default()
+            },
+            &state,
+        )
+        .unwrap();
+        if i == 2 {
+            assert!(rendered.cache_hit, "repeated master was cold");
+        }
+    }
+    let path = dir.path().join("visible-stems.wav");
+    let result = crate::commands::render_range(
+        path.display().to_string(),
+        RangeRequest {
+            start_s: Some(0.0),
+            end_s: Some(3.0),
+            stems: true,
+            float_wav: true,
+            ..Default::default()
+        },
+        &state,
+    )
+    .unwrap();
+    assert_eq!(result.tracks, [0, 1]);
+    let [melody, bass] = result.stems.as_slice() else {
+        panic!("expected one stem per visible row: {:?}", result.stems);
+    };
+    assert_eq!(
+        (melody.track_index, melody.name.as_str()),
+        (0, "melody_row")
+    );
+    assert_eq!((bass.track_index, bass.name.as_str()), (1, "bass_row"));
+    assert_audible_seconds(std::path::Path::new(&melody.path), &[true, true, false]);
+    assert_audible_seconds(std::path::Path::new(&bass.path), &[false, false, true]);
+}
+
+fn assert_audible_seconds(path: &std::path::Path, audible: &[bool]) {
+    let mut wav = hound::WavReader::open(path).unwrap();
+    let spec = wav.spec();
+    let stride = spec.sample_rate as usize * spec.channels as usize;
+    let pcm = wav.samples::<f32>().map(Result::unwrap).collect::<Vec<_>>();
+    for (second, expected) in audible.iter().copied().enumerate() {
+        let start = second * stride + stride / 8;
+        let end = second * stride + stride / 4;
+        let heard = pcm[start..end].iter().any(|sample| sample.abs() > 0.01);
+        assert_eq!(heard, expected, "{path:?} at second {second}");
+    }
+}
+
+#[test]
+fn authored_range_keeps_shared_sample_uses_in_their_own_rows() {
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project "Shared sample"
+  tempo: 120
+@clip hit | sample: "hit.wav"
+@track first
+  clip: hit [0q - 1q]
+@track second
+  clip: hit [2q - 3q]
+@track muted | mute
+  clip: hit [0q - 1q]
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let mut sample = hound::WavWriter::create(
+        dir.path().join("hit.wav"),
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for frame in 0..24_000 {
+        let value = if frame % 240 < 120 {
+            8000_i16
+        } else {
+            -8000_i16
+        };
+        sample.write_sample(value).unwrap();
+    }
+    sample.finalize().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Shared.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let refused = dir.path().join("ambiguous");
+    std::fs::create_dir(&refused).unwrap();
+    let request = |tracks| crate::commands::RangeRequest {
+        start_s: Some(0.0),
+        end_s: Some(2.0),
+        tracks,
+        stems: true,
+        float_wav: true,
+        ..Default::default()
+    };
+    let error = crate::commands::render_range(
+        refused.join("full.wav").display().to_string(),
+        request(None),
+        &state,
+    )
+    .unwrap_err();
+    assert!(error.contains("shared across rows"), "{error}");
+    assert_eq!(std::fs::read_dir(refused).unwrap().count(), 0);
+
+    for (row, name, audible) in [(0, "first", [true, false]), (1, "second", [false, true])] {
+        let path = dir.path().join(format!("row-{row}.wav"));
+        let result = crate::commands::render_range(
+            path.display().to_string(),
+            request(Some(vec![row])),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(result.tracks, vec![row]);
+        assert_audible_seconds(&path, &audible);
+        let [stem] = result.stems.as_slice() else {
+            panic!("expected one stem for row {row}: {:?}", result.stems);
+        };
+        assert_eq!((stem.track_index, stem.name.as_str()), (row, name));
+        assert_audible_seconds(std::path::Path::new(&stem.path), &audible);
+    }
+
+    let path = dir.path().join("muted-row.wav");
+    let result =
+        crate::commands::render_range(path.display().to_string(), request(Some(vec![2])), &state)
+            .unwrap();
+    assert_eq!(result.tracks, [2]);
+    assert!(result.stems.is_empty());
+    assert_audible_seconds(&path, &[false, false]);
+}
+
+#[test]
+fn authored_range_keeps_the_detector_without_rendering_its_dry_signal_or_stem() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let render = |case: &str, lead: &str, amount: &str| {
+        let source = format!(
+            r#"@project
+  tempo: 120
+@preset p | source: builtin, plugin: "builtin.open_synth"
+  params: {{osc.a.waveform: 0, osc.a.unison: 1, osc.a.detune: 0, osc.a.level: 1, osc.b.level: 0, osc.c.level: 0, amp.attack: 0.005s, amp.sustain: 1, amp.release: 0.005s, filter.cutoff: 6000Hz, output.loudness_trim_db: 0}}
+@bus sum
+  effects:
+    - duck | compression: threshold=-40dB, ratio=10:1, attack=0.1ms, release=100ms, knee=0dB, makeup=0dB, mix=100%
+@track selected
+  @clip lead [0 - 1]
+    - x | preset: p, routes: [sum]
+      {lead} q
+@track detector
+  @clip key [0 - 1]
+    - kick | preset: p, routes: [master, bus(sum).fx(duck).sidechain1: {amount}]
+      D3 q"#
+        );
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join(format!("{case}.ocp")),
+                Candidate::parse(source).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let path = dir.path().join(format!("{case}.wav"));
+        let result = crate::commands::render_range(
+            path.display().to_string(),
+            crate::commands::RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.5),
+                tracks: Some(vec![0]),
+                stems: true,
+                float_wav: true,
+                ..Default::default()
+            },
+            &state,
+        )
+        .unwrap();
+        assert_eq!(result.tracks, [0]);
+        assert!(result.stems.iter().all(|stem| stem.track_index == 0));
+        if lead != "rest" {
+            let [stem] = result.stems.as_slice() else {
+                panic!("expected one selected-row stem: {:?}", result.stems);
+            };
+            assert_eq!(stem.name, "selected");
+        }
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .map(|sample| f64::from(sample.unwrap()).powi(2))
+            .sum::<f64>()
+    };
+    assert_eq!(render("detector-only", "rest", "100%"), 0.0);
+    let dry = render("no-detector-feed", "A4", "0%");
+    let ducked = render("with-detector-feed", "A4", "100%");
+    assert!(
+        dry > 0.01 && ducked > 0.0 && ducked < dry * 0.5,
+        "{dry} {ducked}"
+    );
+}
+
+#[test]
+fn authored_ranges_probe_named_hosted_outputs_only_when_they_can_affect_the_selection() {
+    use crate::commands::{AUDITION_SAMPLE_RATE, AuditionChannel, RangeRequest};
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, route: &str, controls: &str| {
+        let source = format!(
+            r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {{frequency: 440, amplitude: 0.25}}
+@preset hosted | source: clap, plugin: "test.unavailable"
+  create_from: native("Room")
+@bus sum
+  effects:
+    - duck | compression: ratio=4:1
+@track melody
+  @clip melody_clip [0 - 1]
+    - lead | preset: tone, routes: [sum]
+      A4 q
+@track hosted_row
+  @clip hosted_clip [0 - 1]
+    - key | preset: hosted
+      D3 q
+    - key.room | routes: [{route}]
+{controls}"#
+        );
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join(format!("{name}.ocp")),
+                Candidate::parse(source).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        state
+    };
+    let disconnected = open("unrelated", "master", "");
+    let detector = open("required-detector", "bus(sum).fx(duck).sidechain1", "");
+    let request = |tracks| RangeRequest {
+        start_s: Some(0.0),
+        end_s: Some(1.0),
+        tracks,
+        float_wav: true,
+        ..Default::default()
+    };
+
+    let heard = dir.path().join("built-in.wav");
+    let result = crate::commands::audition_range(
+        Some(heard.display().to_string()),
+        request(Some(vec![0])),
+        AuditionChannel::Mono,
+        AUDITION_SAMPLE_RATE,
+        &disconnected,
+    )
+    .unwrap();
+    assert_eq!(result.tracks, [0]);
+    assert_audible_seconds(&heard, &[true]);
+
+    for (case, state, tracks) in [
+        ("hosted-row", &disconnected, Some(vec![1])),
+        ("full", &disconnected, None),
+        ("detector", &detector, Some(vec![0])),
+    ] {
+        let output = dir.path().join(format!("{case}.wav"));
+        // The native-state selector must be refused before the host opens or
+        // scans a plug-in, making a required-device failure deterministic.
+        let error =
+            crate::commands::render_range(output.display().to_string(), request(tracks), state)
+                .unwrap_err();
+        assert!(error.contains("native state selector"), "{case}: {error}");
+        assert!(!output.exists(), "{case}");
+    }
+    let controlled = open(
+        "master-control",
+        "master",
+        "@control_link volume | from: cc(74)\n  -> target: master.vol, formula: midi_unit",
+    );
+    let output = dir.path().join("controlled.wav");
+    let error = crate::commands::render_range(
+        output.display().to_string(),
+        request(Some(vec![0])),
+        &controlled,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        oc_dsl::authored::preview::PreviewError::Control.to_string()
+    );
+    assert!(!output.exists());
+}
+
+#[test]
 fn render_range_reports_actual_wav_stems_with_a_flac_master() {
     let state = render_state();
     state.lock_inner().project.properties.export = Some(oc_dsl::ast::ExportSettings {
@@ -1810,6 +2223,89 @@ fn an_mp3_export_writes_an_mp3_file_at_the_chosen_bitrate() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn conflicting_mp3_rate_options_refuse_before_replacing_the_mix() {
+    use crate::commands::render::{ExportError, ExportOverrides, ExportScope, RenderAudioRequest};
+    use oc_dsl::ast::ExportContainer;
+
+    let state = render_state();
+    let dir = output_dir("mp3-conflict");
+    let output = dir.join("mix.mp3");
+    std::fs::write(&output, b"previous mix").unwrap();
+    let result = tauri::async_runtime::block_on(crate::commands::render::render_mix_off_thread(
+        &state,
+        RenderAudioRequest {
+            scope: ExportScope::Mix,
+            output_path: Some(output.display().to_string()),
+            directory: None,
+            stem_name: None,
+            pre_roll: None,
+            options: ExportOverrides {
+                container: Some(ExportContainer::Mp3),
+                mp3_bitrate: Some(192),
+                mp3_vbr: Some(2),
+                ..Default::default()
+            },
+        },
+        None,
+    ));
+    assert!(
+        matches!(result, Err(ExportError::Failed(message)) if message.contains("either MP3 bitrate or VBR quality"))
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous mix");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn export_cancelled_text_only_reports_failure_when_the_engine_did_not_cancel() {
+    use crate::commands::render::ExportError;
+    use oc_engine::render_cancel::RenderError;
+
+    let diagnostic = "Failed to decode cancelled.wav".to_string();
+    let outcome = ExportError::from(RenderError::Message(diagnostic.clone()));
+    assert_eq!(
+        serde_json::to_value(outcome).unwrap(),
+        serde_json::json!({ "code": "failed", "message": diagnostic })
+    );
+    assert_eq!(
+        serde_json::to_value(ExportError::from(RenderError::Cancelled)).unwrap()["code"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn cancellation_before_stem_publication_preserves_the_previous_set() {
+    use crate::commands::render::{render_stems_off_thread, render_stems_snapshot};
+
+    let state = render_state();
+    let dir = output_dir("cancel-existing-stems");
+    let prior_manifest = dir.join("stems.json");
+    let prior_mix = dir.join("previous-mix.wav");
+    std::fs::write(&prior_manifest, b"previous manifest").unwrap();
+    std::fs::write(&prior_mix, b"previous mix").unwrap();
+    let result = tauri::async_runtime::block_on(render_stems_off_thread(
+        &state,
+        dir.display().to_string(),
+        None,
+        |snapshot, staging| {
+            let token = snapshot.cancel.clone().unwrap();
+            let summary = render_stems_snapshot(snapshot, staging)?;
+            token.cancel();
+            Ok(summary)
+        },
+    ));
+    assert!(
+        result
+            .unwrap_err()
+            .contains("cancelled at the publishing checkpoint")
+    );
+    assert_eq!(std::fs::read(prior_manifest).unwrap(), b"previous manifest");
+    assert_eq!(std::fs::read(prior_mix).unwrap(), b"previous mix");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The MP3 options belong to MP3: another container refuses them, and MP3
 /// refuses the WAV-only ones.
 #[test]
@@ -1927,11 +2423,20 @@ fn a_cancelled_flac_export_leaves_no_file() {
     state.request_export_cancel();
     let checkpoint = crate::commands::render::cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::commands::render::ExportError::Cancelled(_)
+    ));
     assert!(
-        error.contains("cancelled at the publishing checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the publishing checkpoint"),
         "{error}"
     );
-    drop(staged);
+    assert!(matches!(
+        staged.publish(&state),
+        Err(crate::commands::render::ExportError::Cancelled(_))
+    ));
     assert!(!output.exists(), "a cancelled FLAC export must not publish");
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
@@ -2012,7 +2517,10 @@ fn a_cancelled_render_keeps_the_previous_export_and_the_cache_clean() {
         Ok(_) => panic!("a cancelled render staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        matches!(error, crate::commands::render::ExportError::Cancelled(_)),
+        "{error}"
+    );
     assert_eq!(
         std::fs::read(&output).unwrap(),
         b"previous export",
@@ -2060,7 +2568,7 @@ fn a_destination_under_a_file_fails_before_rendering() {
         Ok(_) => panic!("an impossible destination staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cannot write"), "{error}");
+    assert!(error.to_string().contains("cannot write"), "{error}");
     assert_eq!(std::fs::read(&parent).unwrap(), b"file");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -2094,7 +2602,7 @@ fn a_read_only_destination_fails_before_rendering() {
         Ok(_) => panic!("a read-only destination staged a file"),
         Err(error) => error,
     };
-    assert!(error.contains("cannot write"), "{error}");
+    assert!(error.to_string().contains("cannot write"), "{error}");
     // Leave the temp directory removable.
     std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o755)).unwrap();
     let _ = std::fs::remove_dir_all(dir);
@@ -2128,7 +2636,7 @@ fn a_failed_publish_keeps_the_target_and_removes_the_staged_file() {
     std::fs::create_dir(&output).unwrap();
     std::fs::write(output.join("keep.txt"), b"keep").unwrap();
     let error = staged.publish(&state).unwrap_err();
-    assert!(error.contains("failed to publish"), "{error}");
+    assert!(error.to_string().contains("failed to publish"), "{error}");
     assert!(output.is_dir(), "the target is untouched");
     assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"keep");
     let staged_names: Vec<_> = std::fs::read_dir(&dir)
@@ -2173,7 +2681,9 @@ fn a_cancelled_export_leaves_no_file_at_all() {
         Err(error) => error,
     };
     assert!(
-        error.contains("cancelled at the start checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the start checkpoint"),
         "{error}"
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -2215,8 +2725,14 @@ fn a_cancelled_export_leaves_no_file_at_all() {
     state.request_export_cancel();
     let checkpoint = cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
+    assert!(matches!(
+        &error,
+        crate::commands::render::ExportError::Cancelled(_)
+    ));
     assert!(
-        error.contains("cancelled at the publishing checkpoint"),
+        error
+            .to_string()
+            .contains("cancelled at the publishing checkpoint"),
         "{error}"
     );
     drop(staged);
@@ -2434,7 +2950,10 @@ fn gui_export_worker_override_preserves_cancellation() {
         Ok(_) => panic!("cancelled GUI export must not publish audio"),
         Err(error) => error,
     };
-    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        matches!(error, crate::commands::render::ExportError::Cancelled(_)),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2500,6 +3019,21 @@ fn audio_requests_never_adopt_a_replacement_project_directory() {
         let error = worker
             .wait_project_loaded(Duration::from_secs(5))
             .unwrap_err();
+        assert!(error.contains("original project folder"), "{error}");
+    }
+    {
+        use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+        let (base, placement) = {
+            let inner = state.lock_inner();
+            let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+            (
+                crate::commands::shared::DocumentBase::capture(&inner),
+                row.placements[0].id,
+            )
+        };
+        let error =
+            preview_authored_inner(AuthoredPreview::Placement(placement), base, true, &state)
+                .expect_err("clip preview must refuse the replacement sample");
         assert!(error.contains("original project folder"), "{error}");
     }
     assert!(render().is_err(), "range published the other song's sample");

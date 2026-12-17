@@ -41,27 +41,7 @@ pub(crate) fn transpose_pattern_note(note: u8, transpose: Option<i8>) -> u8 {
     }
 }
 
-/// 50% is straight; the off-beat position of the chosen grid is delayed by
-/// `(swing/100 - 0.5)` quarters on the eighth grid, and half that on the
-/// sixteenth grid. Triplets are never on either grid and stay untouched.
-pub(crate) fn swing_offset_quarters(
-    position: f64,
-    swing: Option<f64>,
-    subdivision: oc_dsl::ast::SwingSubdivision,
-) -> f64 {
-    let Some(percent) = swing else {
-        return 0.0;
-    };
-    let (step, scale) = match subdivision {
-        oc_dsl::ast::SwingSubdivision::Eighth => (0.5, 1.0),
-        oc_dsl::ast::SwingSubdivision::Sixteenth => (0.25, 0.5),
-    };
-    let grid = position / step;
-    if (grid - grid.round()).abs() > 1e-9 || grid.round() as i64 % 2 == 0 {
-        return 0.0;
-    }
-    (percent / 100.0 - 0.5) * scale
-}
+pub(crate) use oc_dsl::timing::swing_offset_quarters;
 
 // Two different musical boundaries can floor to the same frame. Keep
 // construction order for true ties and leave unrelated events in place.

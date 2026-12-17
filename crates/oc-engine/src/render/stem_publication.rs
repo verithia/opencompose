@@ -5,7 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::{TempDir, TempPath};
 
-pub(super) struct StagedStemExport {
+/// A staged file set whose publication restores colliding files on failure.
+pub struct StagedStemExport {
     directory: TempDir,
     destination: PathBuf,
 }
@@ -29,7 +30,8 @@ fn existing_output(path: &Path) -> Result<bool, String> {
 }
 
 impl StagedStemExport {
-    pub(super) fn new(destination: &Path) -> Result<Self, String> {
+    /// Create a staging directory beside the final destination.
+    pub fn new(destination: &Path) -> Result<Self, String> {
         let destination = std::path::absolute(destination).map_err(|error| error.to_string())?;
         let parent = destination
             .parent()
@@ -64,11 +66,13 @@ impl StagedStemExport {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    /// The directory where the caller writes the complete staged set.
+    pub fn path(&self) -> &Path {
         self.directory.path()
     }
 
-    pub(super) fn publish(
+    /// Publish the files with the named manifest last, restoring prior files on failure.
+    pub fn publish(
         self,
         manifest: &str,
         mix_output: Option<(&str, &Path)>,

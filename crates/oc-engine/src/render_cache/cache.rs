@@ -112,6 +112,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope: RenderScope::Full,
                 target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),
@@ -125,6 +126,17 @@ impl RenderCache {
     /// even when no caller set a dirty flag, so a replaced media file re-renders
     /// and its cached post-FX snapshot is dropped.
     pub(super) fn refresh_clip_fingerprints(&mut self, project: &Project, sample_rate: u32) {
+        // A range can return a cached master or post-insert snapshot without
+        // entering the full renderer. Invalidate before either reuse decision.
+        let clock = helpers::source_clock_fingerprint(project);
+        if let Some(previous) = self.source_clock
+            && (self.sample_rate != sample_rate || previous != clock)
+        {
+            self.discard_cached_pcm();
+        }
+        self.source_clock = Some(clock);
+        self.sample_rate = sample_rate;
+
         let count = project.tracks.len();
         if self.track_clip_fingerprints.len() < count {
             self.track_clip_fingerprints.resize(count, 0);
@@ -182,6 +194,27 @@ impl RenderCache {
         result
     }
 
+    // No horizon means no reusable source buffers. Leave track_dirty
+    // untouched so a subset or a mixer edit always rebuilds its inputs.
+    pub(super) fn master_only(&self) -> bool {
+        !self.mix_dirty && self.render_horizon_samples == 0 && self.master_buffer.is_some()
+    }
+
+    pub(super) fn retain_spilled_master(&mut self, master: &[f32], target: RenderTarget) {
+        if matches!(target, RenderTarget::Cache)
+            && !self.consume_source_buffers
+            && self.stem_block_sink.is_none()
+            && self.stem_capture.is_none()
+            && {
+                let mut budget = self.mix_pcm_budget;
+                budget.stereo(master.len() / 2, 2).is_ok()
+            }
+        {
+            self.master_buffer = Some(master.to_vec());
+            self.mix_dirty = false;
+        }
+    }
+
     pub(super) fn discard_cached_pcm(&mut self) {
         self.render_horizon_samples = 0;
         self.duration_seconds = 0.0;
@@ -214,15 +247,19 @@ impl RenderCache {
             .checked_automation_normalization()
             .map_err(|error| error.to_string())?;
         let RenderPass {
+            timeline,
             scope,
             target,
             workers: worker_options,
         } = pass;
         let requested_project = project;
         let authored_presets = &project.presets;
-        let resolved = oc_dsl::preset::resolve(project)?;
-        let expanded = oc_dsl::arrangement::expand(&resolved)?;
-        let project = &expanded;
+        let timeline = match timeline {
+            Some(prepared) => std::borrow::Cow::Borrowed(prepared),
+            None => render_timeline(project)?,
+        };
+        let project = timeline.as_ref();
+        let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         // Clone the flag once: every loop below can then poll it without
         // borrowing the cache field it is also mutating.
         let cancel = self.cancel.clone();
@@ -269,11 +306,6 @@ impl RenderCache {
             self.mark_all_dirty();
             self.aux_buffers.clear();
         }
-        if self.sample_rate != sample_rate {
-            self.mark_all_dirty();
-        }
-        self.sample_rate = sample_rate;
-
         let mut stamps = HashMap::new();
         for file in oc_dsl::media::insert_state_files(project) {
             let path = self.resource_root.as_deref().map_or_else(
@@ -437,12 +469,11 @@ impl RenderCache {
         while self.track_ramp_fingerprints.len() < num_tracks {
             self.track_ramp_fingerprints.push(0);
         }
-        let clock = oc_dsl::timing::ProjectClock::new(&project.properties)?;
         for (index, track) in project.tracks.iter().enumerate() {
             let fingerprint = track_ramp_fingerprint(project, track, &clock)?;
             if self.track_ramp_fingerprints[index] != fingerprint {
                 self.track_ramp_fingerprints[index] = fingerprint;
-                self.track_dirty[index] = true;
+                self.mark_track_dirty(index);
             }
         }
 
@@ -655,10 +686,19 @@ impl RenderCache {
         // Source lanes and cached track PCM can coexist while their outputs
         // are folded. Include each independently captured auxiliary pair.
         let selected = scope.tracks();
+        // A cold subset has no source history for unrelated tracks. Retain
+        // their graph slots (routing and latency) but never allocate or
+        // charge a whole silent timeline for each one. Only use the sparse
+        // path when no omitted insert or control feed can generate audio.
+        let sparse_subset = matches!(scope, RenderScope::Window(_) | RenderScope::Tracks(_))
+            && selected.is_some_and(|tracks| !tracks.is_empty() && tracks.len() < num_tracks)
+            && self.stem_capture.is_none()
+            && self.aux_pairs.iter().all(Vec::is_empty)
+            && spill::eligible(project);
         let included = |track| selected.is_none_or(|tracks| tracks.contains(&track));
         let mut track_frames = vec![0usize; num_tracks];
         for (track, frames) in track_frames.iter_mut().enumerate() {
-            if !scope.retains_selected_sources_only() || included(track) {
+            if !(scope.retains_selected_sources_only() || sparse_subset) || included(track) {
                 *frames = total_samples;
             }
         }
@@ -705,18 +745,24 @@ impl RenderCache {
                 && (self.stem_capture.is_none() || self.stem_block_sink.is_some())
                 && spill::eligible(project)
             {
-                return self
-                    .render_spilled_mix(
-                        requested_project,
-                        project,
-                        soundfont_path,
-                        spill::Plan {
-                            frames: total_frames,
-                            track_frames: &track_frames,
-                            workers: worker_options,
-                        },
-                    )
-                    .map_err(Into::into);
+                // A source spill discards the stems and individual tracks. Only
+                // the final stereo mix can serve another full-mix request.
+                // Revalidate media, rates and state above before reusing it.
+                if self.master_only() {
+                    return Ok(self.master_buffer.clone().expect("checked master"));
+                }
+                let master = self.render_spilled_mix(
+                    requested_project,
+                    project,
+                    soundfont_path,
+                    spill::Plan {
+                        frames: total_frames,
+                        track_frames: &track_frames,
+                        workers: worker_options,
+                    },
+                )?;
+                self.retain_spilled_master(&master, target);
+                return Ok(master);
             }
             return Err(ScopedRenderError::PcmBudget(error));
         }
@@ -782,6 +828,8 @@ impl RenderCache {
                 } else {
                     self.track_buffers[index] = if scope.retains_selected_sources_only() {
                         None
+                    } else if sparse_subset {
+                        Some(Vec::new())
                     } else {
                         Some(vec![0.0; total_samples * 2])
                     };
@@ -1855,6 +1903,8 @@ impl RenderCache {
                 GraphMixOptions {
                     purpose: if scope.widths_only() {
                         GraphMixPurpose::TrackWidths
+                    } else if sparse_subset {
+                        GraphMixPurpose::SparseSubset
                     } else if sparse {
                         GraphMixPurpose::SparsePrefix
                     } else if scope.is_full() {
@@ -2072,9 +2122,12 @@ impl RenderCache {
         if crate::render_cancel::stopped(cancel.as_ref()) {
             return Err(ScopedRenderError::Cancelled);
         }
-        let sparse = |samples: &Option<Vec<f32>>| {
-            purpose == GraphMixPurpose::SparsePrefix && samples.as_ref().is_some_and(Vec::is_empty)
-        };
+        let sparse_mix = matches!(
+            purpose,
+            GraphMixPurpose::SparsePrefix | GraphMixPurpose::SparseSubset
+        );
+        let sparse =
+            |samples: &Option<Vec<f32>>| sparse_mix && samples.as_ref().is_some_and(Vec::is_empty);
         let admit = || -> Result<PcmBudget, String> {
             let mut mix_memory = self.mix_pcm_budget;
             let selected_tracks = selection.map_or_else(
@@ -2101,11 +2154,14 @@ impl RenderCache {
         let mix_memory = match admit() {
             Ok(memory) => memory,
             Err(_)
-                if purpose == GraphMixPurpose::FullAudio
-                    && (stems.is_none() || self.stem_block_sink.is_some())
+                if matches!(
+                    purpose,
+                    GraphMixPurpose::FullAudio | GraphMixPurpose::SparseSubset
+                ) && (stems.is_none() || self.stem_block_sink.is_some())
                     && spill::eligible(project) =>
             {
-                let master = self.spill_cached_mix(project, &layout, stems, graph)?;
+                let master =
+                    self.spill_cached_mix(project, &layout, stems, graph, worker_options)?;
                 return Ok(GraphMixOutput {
                     master,
                     layout,
@@ -2321,9 +2377,7 @@ impl RenderCache {
         let mut master_buf = if let Some(master) = scheduled {
             master
         } else {
-            let mut pool = (purpose == GraphMixPurpose::SparsePrefix
-                && workers > 1
-                && graph.bus_chains.len() > 1)
+            let mut pool = (sparse_mix && workers > 1 && graph.bus_chains.len() > 1)
                 .then(|| BlockWorkers::offline(workers, "offline-buses").ok())
                 .flatten();
             graph.mix_processed_once(
@@ -2405,9 +2459,14 @@ impl RenderCache {
                 return Err(error);
             }
         }
+        // Use the same timing, inherited presets and media stamps as the
+        // source pass before checking either master or subset readiness.
+        let timeline = render_timeline(project).inspect_err(|_| self.discard_cached_pcm())?;
+        self.refresh_clip_fingerprints(&timeline, sample_rate);
         let Some(tracks) = request.tracks.clone() else {
             return self.render_full_window(
                 project,
+                &timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,
@@ -2417,26 +2476,23 @@ impl RenderCache {
         let mut selected = tracks;
         selected.sort_unstable();
         selected.dedup();
-        expand_shared_output_groups(project, &mut selected);
+        expand_shared_output_groups(&timeline, &mut selected);
         // Keeping every track is the full-mix path: only it may fill the cache.
         if selected.len() == project.tracks.len() {
             return self.render_full_window(
                 project,
+                &timeline,
                 soundfont_path,
                 sample_rate,
                 plugin_instances,
                 pass,
             );
         }
-        // A subset window reuses the source and post-FX snapshots instead of
-        // re-running the source pass, so check the clip identity — including
-        // each media file's stamp — before deciding the cache is clean.
-        self.refresh_clip_fingerprints(project, sample_rate);
         let ready =
             !self.is_dirty() && self.master_buffer.is_some() && self.render_horizon_samples > 0;
         if ready {
             if self.vst_state_files.current(self.cancel.as_ref()) {
-                return self.render_subset_window(project, sample_rate, &selected, pass);
+                return self.render_subset_window(&timeline, sample_rate, &selected, pass);
             }
             self.mark_all_dirty();
         }
@@ -2455,6 +2511,7 @@ impl RenderCache {
     fn render_full_window(
         &mut self,
         project: &Project,
+        timeline: &Project,
         soundfont_path: &Path,
         sample_rate: u32,
         plugin_instances: &mut HashMap<String, ClapInstance>,
@@ -2465,12 +2522,11 @@ impl RenderCache {
             frames,
             workers,
         } = pass;
-        self.refresh_clip_fingerprints(project, sample_rate);
-        let clean = !self.is_dirty() && self.master_buffer.is_some();
+        let clean = (!self.is_dirty() && self.master_buffer.is_some()) || self.master_only();
         if request.stems {
             self.capture_stems(true);
         }
-        let cache_hit = clean && !self.is_dirty();
+        let cache_hit = clean && (!self.is_dirty() || self.master_only());
         let previous_files = cache_hit.then(|| self.vst_state_files.clone());
         if !cache_hit {
             match self.try_cold_full_window(
@@ -2494,6 +2550,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: Some(timeline),
                 scope: RenderScope::Full,
                 target: RenderTarget::Cache,
                 workers,
@@ -2558,6 +2615,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope: RenderScope::Window(&request),
                 target: RenderTarget::Cache,
                 workers: self.worker_options.unwrap_or_default(),

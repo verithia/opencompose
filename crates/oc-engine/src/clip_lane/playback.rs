@@ -467,6 +467,7 @@ mod tests {
             },
             playback_pin: None,
             media: None,
+            vocal_reference: None,
         };
         (ClipLanes::with_lanes(vec![lane], None, None), file)
     }

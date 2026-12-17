@@ -1,19 +1,21 @@
 //! Stretch planning for audio clips.
 //! Runs at load or offline render time, outside the audio callback.
 
-use oc_dsl::ast::{AudioClip, MAX_PITCH_SEMITONES, Project, StretchMode};
+use oc_dsl::ast::{AUDIO_CLIP_STRETCH_RATIO, AudioClip, MAX_PITCH_SEMITONES, Project, StretchMode};
 
 use crate::clip_pcm::ClipCancellation;
 use crate::resample::ResampleQuality;
 
 mod linked;
+mod rate;
+pub use rate::check_transposition_changes;
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
 pub const ALGO_VERSION: u32 = 9;
 /// Accepted ratios. Outside this range the render refuses instead of allocating.
-pub const MIN_RATIO: f64 = 0.25;
+pub const MIN_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.start();
 /// Largest accepted stretch ratio.
-pub const MAX_RATIO: f64 = 4.0;
+pub const MAX_RATIO: f64 = *AUDIO_CLIP_STRETCH_RATIO.end();
 /// Slowest accepted playback speed: the reciprocal of [`MAX_RATIO`].
 ///
 /// Speed is how fast the media plays and the ratio is how long the output lasts,
@@ -393,53 +395,11 @@ pub fn resolve(
     } else {
         clip.stretch
     };
-    let (pitch_rate, pitch_ratio) = pitch_step(sample_rate, clip.pitch);
-    // A varispeed plan's pitch step is not part of its ratio: the ratio is the
-    // tape speed, and the pitch step is applied section by section afterwards.
-    let linked = clip.stretch_mode == StretchMode::Varispeed;
-    let ratio = if linked {
-        stretch
-    } else {
-        stretch * pitch_ratio
-    };
-    if !ratio.is_finite() || !(MIN_RATIO..=MAX_RATIO).contains(&ratio) {
-        return Err(format!(
-            "audio clip '{}': stretch ratio {ratio:.4} is outside {MIN_RATIO}..={MAX_RATIO}",
-            clip.name
-        ));
-    }
-    // A linked plan compensates each section's own tape shift, so only the
-    // clip's stated displacement is bounded here; the sections are checked once
-    // the plan knows its lengths. Any other plan corrects for its pitch step,
-    // which is the same for every frame.
-    let correction = clip.formant
-        - if clip.preserve_formants && !linked {
-            12.0 * pitch_ratio.log2()
-        } else {
-            0.0
-        };
-    let formant_cents = (correction * 100.0) as f32;
-    let formant_limit = oc_dsp::vocal_shift::MAX_FORMANT_CENTS + 0.1;
-    if !formant_cents.is_finite() || formant_cents.abs() > formant_limit {
-        return Err(format!(
-            "audio clip '{}': formant correction must be within ±{} semitones",
-            clip.name,
-            oc_dsl::ast::MAX_FORMANT_SEMITONES
-        ));
-    }
-    let mut plan = StretchPlan {
-        ratio,
-        mode: clip.stretch_mode,
-        pitch_rate,
-        pitch_ratio,
-        formant_cents,
-        preserve_formants: linked && clip.preserve_formants,
-        warp: Vec::new(),
-    };
+    let mut plan = rate::plan(clip, sample_rate, stretch)?;
     if !clip.warp_markers.is_empty() {
         plan.warp = warp_boundaries(clip, &plan, sample_rate, media_frames)?;
     }
-    if linked {
+    if plan.is_linked() {
         plan.validate_formants(media_frames)
             .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;
     }
@@ -449,17 +409,73 @@ pub fn resolve(
     Ok(plan)
 }
 
-/// Resample rate and its actual multiplier for a transposition in semitones.
-///
-/// The rate is rounded to a whole number, so the multiplier is the ratio the
-/// resampler really applies; `(0, 1.0)` means no pitch step.
-fn pitch_step(sample_rate: u32, semitones: f64) -> (u32, f64) {
-    if semitones == 0.0 || sample_rate == 0 {
-        return (0, 1.0);
+/// Check warp anchors against the original file before projecting a crop.
+pub(crate) fn validate_source_anchors(
+    clip: &AudioClip,
+    native_rate: u32,
+    native_frames: usize,
+) -> Result<(), String> {
+    let exceeds_source = |marker: &oc_dsl::ast::AudioWarpMarker| {
+        marker.source_seconds > (native_frames as f64 + 0.5) / f64::from(native_rate)
+    };
+    if !clip.bypass_processing && clip.warp_markers.iter().any(exceeds_source) {
+        return Err(format!(
+            "audio clip '{}': warp marker exceeds the source length",
+            clip.name
+        ));
     }
-    let nominal = 2.0_f64.powf(semitones / 12.0);
-    let rate = (f64::from(sample_rate) / nominal).round().max(1.0) as u32;
-    (rate, f64::from(sample_rate) / f64::from(rate))
+    Ok(())
+}
+
+/// Read the authored forward grid at each crop boundary before mirroring.
+/// Retain anchors outside the crop for interpolation. The final segment has
+/// the ordinary speed/tempo slope when there is no anchor to its right.
+fn cropped_grid(
+    clip: &AudioClip,
+    duration: f64,
+) -> std::borrow::Cow<'_, [oc_dsl::ast::AudioWarpMarker]> {
+    use oc_dsl::ast::AudioWarpMarker;
+    let points = &clip.warp_markers;
+    let Some(slice) = clip.source_slice else {
+        return points.as_slice().into();
+    };
+    let (a, b) = slice
+        .range
+        .map_or((0.0, duration), |r| (r.start.to_f64(), r.end.to_f64()));
+    let at = |t: f64| {
+        let i = points.partition_point(|p| p.source_seconds < t);
+        let (x, y) = i.checked_sub(1).map_or((0., 0.), |j| {
+            (points[j].source_seconds, points[j].target_seconds)
+        });
+        let slope = points.get(i).map_or(clip.stretch, |p| {
+            (p.target_seconds - y) / (p.source_seconds - x)
+        });
+        y + (t - x) * slope
+    };
+    let (start, end) = (at(a), at(b));
+    let mut grid = Vec::with_capacity(points.len() + 1);
+    for p in points
+        .iter()
+        .filter(|p| a < p.source_seconds && p.source_seconds < b)
+    {
+        let (source_seconds, target_seconds) = if slice.reverse {
+            (b - p.source_seconds, end - p.target_seconds)
+        } else {
+            (p.source_seconds - a, p.target_seconds - start)
+        };
+        grid.push(AudioWarpMarker {
+            source_seconds,
+            target_seconds,
+        });
+    }
+    if slice.reverse {
+        grid.reverse();
+    }
+    grid.push(AudioWarpMarker {
+        source_seconds: duration,
+        target_seconds: end - start,
+    });
+    grid.into()
 }
 
 fn warp_boundaries(
@@ -478,9 +494,13 @@ fn warp_boundaries(
     } else {
         plan.pitch_ratio
     };
-    let mut boundaries = Vec::with_capacity(clip.warp_markers.len() + 1);
+    if clip.source_slice.is_some_and(|slice| slice.range.is_none()) {
+        validate_source_anchors(clip, sample_rate, media_frames)?;
+    }
+    let grid = cropped_grid(clip, media_frames as f64 / rate);
+    let mut boundaries = Vec::with_capacity(grid.len() + 1);
     let (mut from, mut out_from) = (0, 0);
-    for marker in &clip.warp_markers {
+    for marker in grid.iter() {
         if marker.source_seconds > media_frames as f64 / rate + 0.5 / rate {
             return Err(error("warp marker exceeds the source length"));
         }

@@ -1132,7 +1132,7 @@ pub struct AppState {
     /// Coalesces rapid patch clicks so only the newest one mutates the project.
     pub patch_load: PatchLoadGate,
     /// Off-thread preset audition, its instance cache and readiness status.
-    pub audition: crate::audition::AuditionController,
+    pub audition: Arc<crate::audition::AuditionController>,
     /// Level-matched A/B pair rendered from two candidate patches.
     pub ab: crate::ab_audition::AbController,
     /// Serialises agent range renders without blocking the editor or UI render.
@@ -1174,11 +1174,13 @@ impl AppStateInner {
     }
 }
 
+/// The master and at most one row selection travel together across rollback.
+/// They share a revision and rate but have different source and bus graphs.
 pub struct RangeCacheEntry {
-    /// Content epoch of the project state this render was made from.
-    pub epoch: u64,
-    pub sample_rate: u32,
-    pub cache: RenderCache,
+    epoch: u64,
+    sample_rate: u32,
+    master: Option<Box<RenderCache>>,
+    selection: Option<(Vec<usize>, Box<RenderCache>)>,
 }
 
 /// Facts captured under the same lock as the transaction transition.
@@ -1315,29 +1317,77 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Remove the cached full render when it matches the requested state.
-    pub fn take_range_cache(&self, epoch: u64, sample_rate: u32) -> RenderCache {
-        match self.lock_range_cache().take() {
-            Some(entry) if entry.epoch == epoch && entry.sample_rate == sample_rate => entry.cache,
-            _ => RenderCache::new(),
+    /// Check out one graph without evicting the other during an A/B comparison.
+    pub fn take_range_cache(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<&[usize]>,
+    ) -> RenderCache {
+        let mut slot = self.lock_range_cache();
+        let Some(entry) = slot.as_mut() else {
+            return RenderCache::new();
+        };
+        if entry.epoch != epoch || entry.sample_rate != sample_rate {
+            *slot = None;
+            return RenderCache::new();
         }
+        let cached = match rows {
+            None => entry.master.take(),
+            Some(rows) => entry
+                .selection
+                .take()
+                .filter(|(key, _)| key == rows)
+                .map(|(_, cache)| cache),
+        };
+        if entry.master.is_none() && entry.selection.is_none() {
+            *slot = None;
+        }
+        cached.map(|cache| *cache).unwrap_or_default()
     }
 
     /// Keep a render for later windows only while the project is unchanged.
-    pub fn store_range_cache(&self, epoch: u64, sample_rate: u32, cache: RenderCache) {
+    pub fn store_range_cache(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<Vec<usize>>,
+        cache: RenderCache,
+    ) {
         if self.lock_inner().content_epoch != epoch {
             return;
         }
-        self.store_range_cache_locked(epoch, sample_rate, cache);
+        self.store_range_cache_locked(epoch, sample_rate, rows, cache);
     }
 
     /// Store under a publish decision the caller already made with `inner` held.
-    pub fn store_range_cache_locked(&self, epoch: u64, sample_rate: u32, cache: RenderCache) {
-        *self.lock_range_cache() = Some(RangeCacheEntry {
+    pub fn store_range_cache_locked(
+        &self,
+        epoch: u64,
+        sample_rate: u32,
+        rows: Option<Vec<usize>>,
+        cache: RenderCache,
+    ) {
+        if rows.is_some() && !cache.fits_selection_cache() {
+            return;
+        }
+        let mut slot = self.lock_range_cache();
+        if slot
+            .as_ref()
+            .is_some_and(|entry| entry.epoch != epoch || entry.sample_rate != sample_rate)
+        {
+            *slot = None;
+        }
+        let entry = slot.get_or_insert(RangeCacheEntry {
             epoch,
             sample_rate,
-            cache,
+            master: None,
+            selection: None,
         });
+        match rows {
+            None => entry.master = Some(Box::new(cache)),
+            Some(rows) => entry.selection = Some((rows, Box::new(cache))),
+        }
     }
 
     /// Open a batch and keep its pre-transaction render aside for a rollback.
@@ -1545,7 +1595,7 @@ pub struct AppStateInner {
     /// Live MIDI selection plus the polling thread (not part of audio config).
     pub midi_live: MidiLive,
     /// Shared with the audition cache; every revision bump invalidates it.
-    audition_epoch: Arc<AtomicU64>,
+    audition: Arc<crate::audition::AuditionController>,
 }
 
 /// The conversation the panel has open, and the lock that keeps another
@@ -1631,7 +1681,8 @@ impl AppState {
     pub fn new() -> Self {
         let project = default_project();
         let dsl_source = oc_dsl::serialize(&project);
-        let (audition, audition_epoch) = crate::audition::AuditionController::new();
+        let (audition, _) = crate::audition::AuditionController::new();
+        let audition = Arc::new(audition);
         let mut presets = PresetRegistry::new();
 
         let plugins = Vec::new();
@@ -1659,7 +1710,7 @@ impl AppState {
             window_guard: Mutex::new(crate::window_guard::WindowGuard::default()),
             export_cancel: Mutex::new(None),
             native_jobs: Arc::new(crate::native_jobs::NativeJobs::default()),
-            audition,
+            audition: Arc::clone(&audition),
             ab: crate::ab_audition::AbController::new(),
             published: std::sync::Condvar::new(),
             inner: Mutex::new(AppStateInner {
@@ -1716,7 +1767,7 @@ impl AppState {
                 history_move: None,
                 preview: None,
                 midi_live,
-                audition_epoch,
+                audition,
             }),
         }
     }
@@ -1760,14 +1811,48 @@ impl AppStateInner {
         }
     }
 
+    pub(crate) fn begin_authored_audition(
+        &mut self,
+        label: &str,
+        start_paused: bool,
+    ) -> Result<(u64, oc_engine::render_cancel::CancelToken), String> {
+        self.audio.replace_authored_audition(start_paused)?;
+        Ok(self.audition.begin_cancellable(label))
+    }
+
+    pub(crate) fn retire_authored_audition(&mut self) {
+        if self.audio.retire_authored_audition() {
+            self.audition.cancel_all();
+        }
+    }
+
+    /// A device sweep can clear the audio slot itself. Capture the authored
+    /// owner before changing output so its generation is still retired.
+    pub(crate) fn change_audio_output<T>(
+        &mut self,
+        change: impl FnOnce(&mut AudioState) -> T,
+    ) -> T {
+        let authored_output = self
+            .audio
+            .has_authored_audition()
+            .then(|| self.audio.authored_preview_output());
+        let result = change(&mut self.audio);
+        if authored_output.is_some_and(|old| old != self.audio.authored_preview_output()) {
+            self.audio.clear_authored_audition();
+            self.audition.cancel_all();
+        }
+        result
+    }
+
     /// Bump the project revision after a mutation or a rollback. Inside an
     /// agent batch the first edit marks the batch and the commit bumps once.
     ///
     /// A mutation is also a new answer on the quit prompt: a discard covers the
     /// document it was given for, not the one this edit makes.
     pub fn bump_revision(&mut self) {
+        self.retire_authored_audition();
         self.discard_pending = false;
-        self.audition_epoch.fetch_add(1, Ordering::SeqCst);
+        self.audition.advance_epoch();
         self.content_epoch = self.content_epoch.wrapping_add(1);
         if let Some(transaction) = &mut self.transaction {
             if let Some(doc) = &mut self.authored {
@@ -1816,6 +1901,7 @@ impl AppStateInner {
         if self.require_playback().is_err() {
             // An edit outside the playback subset must never leave the old
             // arrangement audible or resumable.
+            self.retire_authored_audition();
             self.audio.reset_project();
         } else if self.authored.is_some() {
             self.audio.refresh_clip_graph(&self.project);
@@ -1965,7 +2051,7 @@ impl AppStateInner {
         }
         if transaction.changed {
             self.revision = self.revision.saturating_add(1);
-            self.audition_epoch.fetch_add(1, Ordering::SeqCst);
+            self.audition.advance_epoch();
             if let Some(doc) = &mut self.authored {
                 doc.project.revision = self.revision;
             }
@@ -2102,7 +2188,7 @@ impl AppStateInner {
     }
 }
 
-fn default_project() -> Project {
+pub(crate) fn default_project() -> Project {
     Project {
         name: Some("Untitled".to_string()),
         ocp_version: Some(oc_dsl::DSL_VERSION.to_string()),

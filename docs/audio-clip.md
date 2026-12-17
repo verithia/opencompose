@@ -17,6 +17,14 @@ Use a sample clip to place a recording, an effect or a stem. Keep the media file
 
 Here, both uses share the same gain. Only the first skips the first quarter-second and fades at the edges. Only the second has a quieter trim. The alternate take stays silent until you unmute it.
 
+## Edit a sample in the timeline
+
+Double-click the sample and open **Sample playback** in the clip editor. When several placements share a clip, the default edit affects all of them. Choose **This occurrence** to change a single hit. Set gain, polarity, reverse, speed, pitch or formants, then choose **Apply**. One undo restores the previous settings and any shared link. **Cancel** discards the pending values.
+
+For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
+
+With **Keep Pitch** on, raising pitch by an octave doubles the stretch the engine needs. For example, at normal speed, a stretch of 3 and a pitch shift of +12 semitones require a ratio of 6. The maximum is 4. Lower the stretch or the pitch, then apply again. The editor checks the playback rate and export checks the chosen output rate.
+
 ## Three time origins
 
 | To change | Write | Time origin |
@@ -49,7 +57,13 @@ Playback reads the original file from the start of `source_range:` up to, but ex
 
 For example, `source_range: [1s - 6s]`, `reverse: true` and `speed: 2` give 2.5 seconds of playback. A placement with `offset: 250ms` skips the first quarter-second of this result on every pass. A shortened final pass plays from the same point. With `bypass_processing: true`, the crop and placement still apply, while source gain, polarity, reversal, speed, stretch and pitch processing are bypassed.
 
-**Playback limits.** The second example shows editable source data. The CLI supports [vocal tuning](vocal-tune.md) for a single untrimmed, unwarped take. Playback preparation rejects gain envelopes, warp anchors, tempo following, source tempo and harmony. Render unsupported processing into a separate media file before adding it to the arrangement.
+## Align beats and transients
+
+Set `tempo_follow: true, source_tempo: 90` on the sample definition. At 120 BPM the take plays in 75% of its original time. A source tempo alone is informational. If the tempo changes within a playback window, use separate constant-tempo sections or print the processed take first.
+
+Write `warp: 2s -> 3s` to move a transient at file second 2 to second 3. Both sets of times must increase. The engine interpolates on the forward grid, rebases or mirrors it at the crop boundaries and then applies speed and tempo following. Gain points follow the original sound. Placement offsets always address the processed result. Bypass also skips warp, envelope and tempo processing.
+
+[Vocal tuning and harmony](vocal-tune.md) require one untrimmed take at its original speed. Print the result into a new media file before repeating or stretching it.
 
 ## Import aligned stems
 

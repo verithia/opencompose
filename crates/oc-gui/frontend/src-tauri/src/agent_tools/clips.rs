@@ -287,6 +287,7 @@ impl ClipInput {
         inner: &mut AppStateInner,
         next: Candidate,
         owner: &str,
+        mode: CommitMode,
     ) -> Result<(), Issue> {
         self.current(inner)?;
         if self.source != inner.dsl_source {
@@ -295,10 +296,27 @@ impl ClipInput {
                 "The source changed. Read the current document and retry.",
             ));
         }
+        if matches!(mode, CommitMode::Structured) {
+            // current() above verified the live revision and content epoch
+            // under the same lock. Keep source replacement available for repair.
+            return inner.commit_playable_clip(
+                next,
+                edit(),
+                inner.revision,
+                Some(owner),
+                PartialEq::eq,
+            );
+        }
         inner
             .commit_clip(next, edit(), self.stamp.revision, Some(owner))
             .map_err(|message| Issue::refusal("clip.refused", message))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CommitMode {
+    Source,
+    Structured,
 }
 
 pub(crate) fn panel_tools(selection: Option<&[String]>, clips: bool) -> Vec<Value> {
@@ -553,7 +571,12 @@ fn execute(
     let mut inner = state.lock_inner();
     let changed = inner.dsl_source != next.source;
     let warnings = next.warnings.clone();
-    input.commit(&mut inner, next, caller)?;
+    let mode = if id == ToolId::ClipOperation {
+        CommitMode::Structured
+    } else {
+        CommitMode::Source
+    };
+    input.commit(&mut inner, next, caller, mode)?;
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
     receipt.publish = changed && inner.transaction.is_none();
@@ -630,7 +653,7 @@ pub(crate) fn apply_proposal(
         crate::state::clip_document::changes(&input.document.project, &next.document.project);
     let mut inner = state.lock_inner();
     input
-        .commit(&mut inner, next, owner)
+        .commit(&mut inner, next, owner, CommitMode::Source)
         .map_err(|error| error.message)?;
     Ok(Edited {
         document: Document::capture(&inner),

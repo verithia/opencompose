@@ -655,6 +655,7 @@ impl RenderCache {
             sample_rate,
             plugin_instances,
             RenderPass {
+                timeline: None,
                 scope,
                 target: RenderTarget::Scratch,
                 workers,
@@ -744,6 +745,61 @@ const COLD_WINDOW_GUARD_SECONDS: f64 = 1.0;
 #[cfg(test)]
 mod worker_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn cold_subset_preserves_graph_indices_without_allocating_unselected_timelines() {
+        let mut project = oc_dsl::parse(
+            r#"@project
+  tempo: 120
+@preset tone
+  source: builtin
+  plugin: "builtin.test_tone"
+@track lead | preset: tone, instrument: synth/lead_square
+  @phrase body [1:1 - 2:1]
+    C4 q
+"#,
+        )
+        .unwrap();
+        let mut cache = RenderCache::new();
+        let mut plugins = HashMap::new();
+        let font = Path::new("");
+        let full = cache
+            .render_full(&project, font, 8000, &mut plugins)
+            .unwrap();
+        let lead = project.tracks[0].clone();
+        for i in 1..24 {
+            let mut copy = lead.clone();
+            copy.name = format!("pad{i}");
+            project.tracks.push(copy);
+        }
+        // Too small for dense timelines even at the early window.
+        cache.mix_pcm_budget = crate::render_memory::PcmBudget::with_limit(1024 * 1024);
+        for window_end in [Some(8000), None] {
+            let (scratch, audio) = cache
+                .render_selection_scratch(
+                    &project,
+                    font,
+                    8000,
+                    &mut plugins,
+                    ScratchRenderPass {
+                        purpose: ScratchPurpose::Audio,
+                        selected: &[23],
+                        stems: false,
+                        window_end,
+                        control_only: &[],
+                        workers: Default::default(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(&audio[..8000], &full[..8000]);
+            assert!(audio.iter().any(|value| *value != 0.0));
+            assert!(
+                scratch.track_buffers[..23]
+                    .iter()
+                    .all(|slot| slot.as_ref().is_some_and(Vec::is_empty))
+            );
+        }
+    }
 
     #[test]
     fn scratch_pass_retains_request_workers_and_cancellation() {

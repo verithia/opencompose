@@ -225,7 +225,7 @@ impl InstrumentProfile {
         for (name, value) in params {
             let normalized = normalize_key(name);
             let keys = ProfileKeys::new(&normalized);
-            if is_profile_manifest_key(&normalized) {
+            if !keys.is_recognized() || keys.contains(ProfileKeyKind::Manifest) {
                 continue;
             }
 

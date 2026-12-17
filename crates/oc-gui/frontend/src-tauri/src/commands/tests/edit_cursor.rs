@@ -725,3 +725,258 @@ fn pending_restart_ignores_the_ready_buffer_of_the_previous_document() {
             .is_some()
     );
 }
+
+#[test]
+fn preview_authored_stream_starts_paused_and_refuses_a_stale_base() {
+    let source = r#"@project
+  tempo: 120
+@preset tone | source: builtin, plugin: "builtin.test_tone"
+  params: {frequency: 200, amplitude: 0.25}
+@track row
+  @clip earlier [0 - 1]
+    - lead | preset: tone
+      E4 q
+  @clip later [1 - 2]
+    - lead | preset: tone
+      C4 q
+"#;
+    for controls in [
+        "",
+        "@control_link volume | from: cc(74)\n  -> target: clip(earlier).lead.mix.vol, formula: linear\n",
+    ] {
+        check_preview_stream(&format!("{source}{controls}"), !controls.is_empty());
+    }
+}
+
+fn check_preview_stream(source: &str, controls_earlier: bool) {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let (base, track, later) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Preview.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        (DocumentBase::capture(&inner), row.id, row.placements[1].id)
+    };
+    if controls_earlier {
+        // The whole track contains the controlled clip. The second placement
+        // can still stream, even after the track request was refused.
+        let error = preview_authored_inner(AuthoredPreview::Track(track), base, true, &state)
+            .expect_err("a control link affects the first placement");
+        assert!(error.contains("affected by control links"), "{error}");
+    }
+    // The first load can finish after the user has chosen the next clip
+    // without an intervening document edit.
+    let (old, token) = state
+        .lock_inner()
+        .begin_authored_audition("earlier", true)
+        .unwrap();
+    preview_authored_inner(AuthoredPreview::Placement(later), base, true, &state).unwrap();
+    assert!(token.is_cancelled());
+    crate::commands::transport::fail_authored_preview(&state, old, "Late failure".into());
+    assert_eq!(state.audition.snapshot().preset.as_deref(), Some("later"));
+    let starting = transport_state_inner(&state).unwrap();
+    assert!(!starting.playing);
+    assert_eq!(starting.position_seconds, 0.0);
+    assert!(starting.audition.unwrap().paused);
+    assert_eq!(state.lock_inner().audio.heard_audition_blocks(), 0);
+
+    state.lock_inner().audio.resume_private_audition().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.lock_inner().audio.heard_audition_peak() < 0.01 {
+        assert!(
+            Instant::now() < deadline,
+            "the selected placement never reached the simulated output"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(transport_state_inner(&state).unwrap().position_seconds, 0.0);
+
+    state.lock_inner().bump_revision();
+    assert!(!transport_state_inner(&state).unwrap().audition_active);
+    assert!(preview_authored_inner(AuthoredPreview::Track(track), base, true, &state).is_err());
+    assert!(state.audition.snapshot().preset.is_none());
+}
+
+#[test]
+fn editing_retires_a_pending_authored_preview_without_affecting_its_replacement() {
+    use crate::commands::transport::fail_authored_preview;
+
+    let state = AppState::new();
+    let (generation, cancel) = state
+        .lock_inner()
+        .begin_authored_audition("Old", true)
+        .unwrap();
+    assert_eq!(state.audition.snapshot().status, crate::audition::LOADING);
+    assert!(state.lock_inner().audio.audition_blocks_recording());
+
+    state.lock_inner().bump_revision();
+    assert!(cancel.is_cancelled());
+    assert!(!state.audition.is_current(generation));
+    assert!(state.audition.snapshot().preset.is_none());
+    let inner = state.lock_inner();
+    assert!(!inner.audio.audition_blocks_recording());
+    assert!(
+        !inner
+            .audio
+            .audition_pause_intent
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+    drop(inner);
+
+    let (replacement, replacement_token) = state
+        .lock_inner()
+        .begin_authored_audition("New", true)
+        .unwrap();
+    fail_authored_preview(&state, generation, "Late failure".into());
+    assert!(state.audition.is_current(replacement));
+    assert!(!replacement_token.is_cancelled());
+    assert_eq!(state.audition.snapshot().preset.as_deref(), Some("New"));
+    assert!(state.lock_inner().audio.audition_blocks_recording());
+}
+
+#[test]
+fn a_refused_paused_authored_preview_releases_recording_admission() {
+    use crate::commands::DocumentBase;
+    use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+    use crate::state::clip_document::Candidate;
+
+    let source = r#"@project
+@preset hosted | source: clap, plugin: "never-open-this-plugin"
+@track row
+  @clip block [0 - 1]
+    - lead | preset: hosted
+      C4 q
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let (base, track) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Preview.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        (
+            DocumentBase::capture(&inner),
+            inner.authored.as_ref().unwrap().project.tracks[0].id,
+        )
+    };
+    let error = preview_authored_inner(AuthoredPreview::Track(track), base, true, &state)
+        .expect_err("a hosted instrument cannot audition on the private built-in worker");
+    assert!(
+        error.contains("outside the built-in preview path"),
+        "{error}"
+    );
+    let status = state.audition.snapshot();
+    assert_eq!(status.error.as_deref(), Some(error.as_str()));
+    assert_ne!(status.status, crate::audition::LOADING);
+    let inner = state.lock_inner();
+    assert!(!inner.audio.audition_blocks_recording());
+    assert!(
+        !inner
+            .audio
+            .audition_pause_intent
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+}
+
+#[test]
+fn replacing_a_project_retires_its_pending_authored_preview_before_resetting_audio() {
+    use crate::state::clip_document::Candidate;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let (generation, cancel) = inner.begin_authored_audition("Old", true).unwrap();
+    crate::commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Replacement.ocp"),
+        Candidate::parse("@project".into()).unwrap(),
+        true,
+    )
+    .unwrap();
+
+    assert!(cancel.is_cancelled());
+    assert!(!state.audition.is_current(generation));
+    assert!(state.audition.snapshot().preset.is_none());
+    assert!(!inner.audio.audition_blocks_recording());
+    assert!(
+        !inner
+            .audio
+            .audition_pause_intent
+            .load(std::sync::atomic::Ordering::Acquire)
+    );
+}
+
+#[test]
+fn changing_output_retires_only_the_preview_for_the_previous_spec() {
+    use crate::commands::transport::fail_authored_preview;
+    use oc_audio::audio_io::{AudioSelection, FakeBackend, OutputDevice};
+
+    let backend = std::sync::Arc::new(FakeBackend::new(
+        vec![OutputDevice {
+            key: "preview-test".into(),
+            name: "Preview test device".into(),
+            is_default: true,
+            channels: 2,
+            sample_rates: vec![8_000, 16_000],
+            default_rate: 8_000,
+            buffer_frames: None,
+        }],
+        Some("preview-test".into()),
+    ));
+    let state = AppState::with_audio_backend(backend);
+    let selection = |rate| AudioSelection {
+        sample_rate: Some(rate),
+        ..AudioSelection::default()
+    };
+
+    let (old, new) = {
+        let mut inner = state.lock_inner();
+        inner.change_audio_output(|audio| audio.set_audio_io(selection(8_000)));
+        let revision = inner.revision;
+        let (old, token) = inner.begin_authored_audition("Old output", true).unwrap();
+        let captured = inner.audio.authored_preview_output();
+        inner.change_audio_output(|audio| audio.set_audio_io(selection(8_000)));
+        assert!(state.audition.is_current(old));
+        assert!(!token.is_cancelled());
+
+        inner.change_audio_output(|audio| audio.set_audio_io(selection(16_000)));
+        assert_eq!(inner.revision, revision);
+        assert_ne!(inner.audio.authored_preview_output(), captured);
+        assert!(token.is_cancelled());
+        assert!(!state.audition.is_current(old));
+        assert!(!inner.audio.audition_blocks_recording());
+        assert!(
+            !inner
+                .audio
+                .audition_pause_intent
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(state.audition.snapshot().preset.is_none());
+        let (new, _) = inner.begin_authored_audition("New output", false).unwrap();
+        (old, new)
+    };
+
+    fail_authored_preview(&state, old, "Old output finished late".into());
+    assert!(state.audition.is_current(new));
+    assert_eq!(
+        state.audition.snapshot().preset.as_deref(),
+        Some("New output")
+    );
+}

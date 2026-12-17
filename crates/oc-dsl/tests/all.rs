@@ -89,3 +89,6 @@ mod validate_authored;
 
 #[path = "suite/source_identity.rs"]
 mod source_identity;
+
+#[path = "suite/clip_performance_timing.rs"]
+mod clip_performance_timing;

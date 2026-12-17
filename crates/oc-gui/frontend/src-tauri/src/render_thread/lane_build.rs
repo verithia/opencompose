@@ -17,6 +17,7 @@ use super::LaneSpec;
 
 /// What one lane is built from.
 pub(crate) struct LaneInput<'a> {
+    pub samples: &'a mut oc_synth::sampler::SamplePool,
     /// The resolved project the lane belongs to.
     pub project: &'a Project,
     pub preset_definitions: &'a [PresetDef],
@@ -46,6 +47,7 @@ pub(crate) struct Lane {
 /// Build one lane's effect chain and instrument.
 pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
     let LaneInput {
+        samples,
         project,
         preset_definitions,
         track,
@@ -113,7 +115,11 @@ pub(crate) fn build_lane(input: LaneInput<'_>) -> Result<Lane, String> {
                 sample_rate,
                 project.properties.tempo,
                 root,
-                oc_engine::block_source::StreamingSourcePreparation { events, workers },
+                oc_engine::block_source::StreamingSourcePreparation {
+                    events,
+                    workers,
+                    samples,
+                },
             ),
         }
         .map_err(|error| format!("Failed to create source for {}: {error}", track.name))?

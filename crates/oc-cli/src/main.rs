@@ -2966,25 +2966,18 @@ fn resolve_encode_spec(
         }
         spec.flac.level = level;
     }
-    if (flags.mp3_bitrate.is_some() || flags.mp3_vbr.is_some())
-        && container != oc_dsl::ast::ExportContainer::Mp3
-    {
-        let flag = if flags.mp3_bitrate.is_some() {
-            "--mp3-bitrate"
-        } else {
-            "--mp3-vbr"
-        };
-        return Err(format!(
-            "{flag} is an MP3 option; --format is {container}. Add --format mp3 or drop the flag"
-        ));
-    }
-    if let Some(bitrate) = flags.mp3_bitrate {
-        spec.mp3.bitrate = bitrate;
-        spec.mp3.vbr_quality = None;
-    }
-    if let Some(quality) = flags.mp3_vbr {
-        spec.mp3.vbr_quality = Some(quality);
-    }
+    use oc_engine::encode::{Mp3Rate, Mp3RateOverrideError};
+    spec.apply_mp3_rate_override(flags.mp3_bitrate, flags.mp3_vbr)
+        .map_err(|error| match error {
+            Mp3RateOverrideError::ConflictingOptions => error.to_string(),
+            Mp3RateOverrideError::WrongContainer(rate) => {
+                let flag = match rate {
+                    Mp3Rate::Bitrate(_) => "--mp3-bitrate",
+                    Mp3Rate::VbrQuality(_) => "--mp3-vbr",
+                };
+                format!("{flag} is an MP3 option; --format is {container}. Add --format mp3 or drop the flag")
+            }
+        })?;
     if flags.dither && container != oc_dsl::ast::ExportContainer::Wav {
         return Err(match container {
             oc_dsl::ast::ExportContainer::Mp3 => {
@@ -3871,6 +3864,22 @@ mod tests {
         .unwrap();
         assert_eq!(vbr.mp3.vbr_quality, Some(2));
         assert_eq!(super::describe_mp3_rate(&vbr), "VBR quality 2");
+
+        let conflicting = super::resolve_encode_spec(
+            &project,
+            ExportContainer::Mp3,
+            44_100,
+            super::EncodeFlags {
+                mp3_bitrate: Some(192),
+                mp3_vbr: Some(2),
+                ..Default::default()
+            },
+        );
+        assert!(
+            conflicting
+                .unwrap_err()
+                .contains("either MP3 bitrate or VBR quality")
+        );
 
         // The project block fills in what the flags leave out.
         let declared = playback_project(

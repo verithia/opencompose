@@ -33,6 +33,7 @@ use crate::graph::AudioGraph;
 use crate::interpret::{self, InterpretSettings};
 use crate::soundfont::SoundFontRenderer;
 use oc_host::clap_instance::ClapInstance;
+pub use stem_publication::StagedStemExport;
 
 /// Request-owned configuration shared by mix, stem, and track-tap renders.
 /// The worker count is resolved before rendering and stays fixed across stages.

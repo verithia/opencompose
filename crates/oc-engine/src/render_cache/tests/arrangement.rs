@@ -81,6 +81,44 @@ fn two_bar_section_repeated_twice_is_the_body_twice() {
 }
 
 #[test]
+fn warm_ranges_reuse_the_rendered_clock_of_a_repeated_section() {
+    let mut score = oc_dsl::parse(&BODY.replace(
+        "@track tone",
+        "@section body [1:1 - 3:1]\n  repeat: 2\n\n@track tone",
+    ))
+    .unwrap();
+    score.properties.tempo_map.push(oc_dsl::ast::TempoPoint {
+        position: oc_dsl::ast::BarBeat::new(1, 2, 0),
+        offset_quarters: 0.0,
+        bpm: 90.0,
+    });
+    let mut cache = RenderCache::new();
+    let mut plugins = HashMap::new();
+    let font = Path::new("unused.sf2");
+    let full = cache.render_full(&score, font, 8000, &mut plugins).unwrap();
+    let request = || RangeRenderRequest {
+        start_sample: 41000,
+        end_sample: 43000,
+        tracks: None,
+        stems: false,
+    };
+    let renders = cache.render_counters().source_renders;
+    let hit = cache
+        .render_range(&score, font, 8000, &mut plugins, request())
+        .unwrap();
+    assert!(hit.cache_hit);
+    assert_eq!(cache.render_counters().source_renders, renders);
+    assert!(hit.audio.iter().any(|v| v.abs() > 0.01));
+    assert!(hit.audio == full[82000..86000]);
+    score.properties.tempo_map[0].bpm = 120.0;
+    let changed = cache
+        .render_range(&score, font, 8000, &mut plugins, request())
+        .unwrap();
+    assert!(!changed.cache_hit);
+    assert!(changed.audio.iter().all(|v| *v == 0.0));
+}
+
+#[test]
 fn swing_moves_the_off_beat_onset_and_leaves_the_written_prefix_silent() {
     let project = oc_dsl::parse(
         r#"@ocp "0.2.0"

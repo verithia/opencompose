@@ -227,9 +227,9 @@ fn validate_performance_preparation(
     Ok(())
 }
 
-/// Immutable control-plane preparation for one streaming score lane.
-#[derive(Clone, Copy)]
+/// Control-plane preparation for one lane in a streaming graph build.
 pub struct StreamingSourcePreparation<'a> {
+    pub samples: &'a mut oc_synth::sampler::SamplePool,
     pub events: &'a [&'a MidiMessage],
     pub workers: crate::render_parallel::RenderWorkerOptions,
 }
@@ -297,6 +297,7 @@ impl BlockSource {
                 tempo,
                 root,
                 StreamingSourcePreparation {
+                    samples: &mut Default::default(),
                     events: &events,
                     workers,
                 },
@@ -620,11 +621,23 @@ impl BlockSource {
                 })
             }
             Some(oc_synth::sampler::PLUGIN_ID) => {
-                let sampler = oc_synth::sampler::Sampler::from_params(params, root)?;
+                let patch = oc_synth::sampler::patch_from_params(params, root)?;
+                let sampler = match preparation {
+                    Some(prep) => oc_synth::sampler::Sampler::from_patch_in(&patch, prep.samples)?,
+                    None => oc_synth::sampler::Sampler::from_patch(&patch)?,
+                };
                 Ok(Self::Sampler(Box::new(sampler)))
             }
             Some(oc_synth::drumkit::PLUGIN_ID) => {
-                let kit = oc_synth::drumkit::DrumKit::from_params(params, root, sample_rate)?;
+                let definition = oc_synth::drumkit::kit_from_params(params, root)?;
+                let kit = match preparation {
+                    Some(prep) => oc_synth::drumkit::DrumKit::from_kit_in(
+                        &definition,
+                        sample_rate,
+                        prep.samples,
+                    )?,
+                    None => oc_synth::drumkit::DrumKit::from_kit(&definition, sample_rate)?,
+                };
                 // A pad that cannot sound is a document mistake, not a render step.
                 for warning in kit.warnings() {
                     crate::render_warnings::push(warning.clone());

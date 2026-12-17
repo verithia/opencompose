@@ -724,6 +724,136 @@ fn cold_and_warm_subset_windows_match_the_selected_timeline() {
     assert_eq!(snapshot.audio, reference);
 }
 
+fn compare_after_window_edit(rate: u32, edit: impl FnOnce(&mut Project, &mut RenderCache)) {
+    let mut project = window_project();
+    let mut cache = RenderCache::new();
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    let window = || window_request(0, 12000, Some(vec![0]));
+    cache
+        .render_full(&project, font, 8000, &mut plugins)
+        .unwrap();
+    cache
+        .render_range(&project, font, 8000, &mut plugins, window())
+        .unwrap();
+    assert!(cache.post_fx_snapshot_bytes() > 0);
+    edit(&mut project, &mut cache);
+    let actual = cache
+        .render_range(&project, font, rate, &mut plugins, window())
+        .unwrap();
+    let reference = selected_timeline(&project, rate, &[0], 0, 12000);
+    assert!(
+        actual.audio == reference,
+        "stale subset from {:?}",
+        actual.window
+    );
+    let full = cache
+        .render_full(&project, font, rate, &mut plugins)
+        .unwrap();
+    assert!(
+        full == render_full(&project, rate),
+        "stale master after subset"
+    );
+}
+
+#[test]
+fn invalid_range_timeline_retires_previous_master_and_stems() {
+    let mut project = window_project();
+    let mut cache = RenderCache::new();
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    cache.capture_stems(true);
+    cache
+        .render_full(&project, font, 8000, &mut plugins)
+        .unwrap();
+    assert!(cache.stems().is_some());
+    project.presets[0].extends = Some("missing".into());
+    let result = cache.render_range(
+        &project,
+        font,
+        8000,
+        &mut plugins,
+        window_request(0, 12000, None),
+    );
+    assert!(result.is_err());
+    assert!(cache.is_dirty());
+    assert!(cache.master_buffer().is_none());
+    assert!(cache.stems().is_none());
+}
+
+#[test]
+fn warm_master_window_rechecks_timing_before_reporting_a_hit() {
+    let mut project = window_project();
+    let mut cache = RenderCache::new();
+    let font = Path::new("unused.sf2");
+    let mut plugins = HashMap::new();
+    cache
+        .render_full(&project, font, 8000, &mut plugins)
+        .unwrap();
+    project.properties.tempo = 75.0;
+    let expected = render_full(&project, 8000);
+    let actual = cache
+        .render_range(
+            &project,
+            font,
+            8000,
+            &mut plugins,
+            window_request(0, 12000, None),
+        )
+        .unwrap();
+    assert!(!actual.cache_hit);
+    assert!(actual.audio == expected[..24000]);
+    assert!(
+        cache
+            .render_full(&project, font, 8000, &mut plugins)
+            .unwrap()
+            == expected
+    );
+    let hit = cache
+        .render_range(
+            &project,
+            font,
+            8000,
+            &mut plugins,
+            window_request(0, 12000, None),
+        )
+        .unwrap();
+    assert!(hit.cache_hit);
+    assert!(hit.audio == actual.audio);
+}
+
+#[test]
+fn warm_subset_after_rate_change() {
+    compare_after_window_edit(12000, |_, _| {});
+}
+
+#[test]
+fn warm_subset_after_clock_change() {
+    compare_after_window_edit(8000, |project, _| project.properties.tempo = 75.0);
+}
+
+#[test]
+fn warm_subset_after_tempo_map_change() {
+    compare_after_window_edit(8000, |project, _| {
+        project.properties.tempo_map.push(oc_dsl::ast::TempoPoint {
+            position: oc_dsl::ast::BarBeat::new(1, 2, 0),
+            offset_quarters: 0.0,
+            bpm: 60.0,
+        });
+    });
+}
+
+#[test]
+fn warm_subset_after_insert_change() {
+    compare_after_window_edit(8000, |project, cache| {
+        project.tracks[0].effects.clear();
+        cache.mark_mix_dirty();
+        cache
+            .render_full(project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+            .unwrap();
+    });
+}
+
 #[test]
 fn cold_subset_window_sources_only_the_selected_tracks() {
     let rate = 8_000;

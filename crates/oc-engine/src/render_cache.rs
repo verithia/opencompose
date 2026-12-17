@@ -97,7 +97,8 @@ use self::builtin::*;
 use self::event_sink::*;
 use self::helpers::*;
 pub use self::helpers::{
-    aux_pairs_by_track, track_output_pair, track_requests_non_main_output, validate_aux_sends,
+    TrackOutputPlan, aux_pairs_by_track, track_output_pair, track_requests_non_main_output,
+    validate_aux_sends,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use self::plugin_tracks::queue_au_performance_command;
@@ -284,6 +285,8 @@ enum RenderTarget {
 /// One source-render pass, carrying the request's worker snapshot through any
 /// scratch caches without consulting process configuration again.
 struct RenderPass<'a> {
+    /// Played timeline already prepared for this request by a range or spill pass.
+    timeline: Option<&'a Project>,
     scope: RenderScope<'a>,
     target: RenderTarget,
     workers: crate::render_parallel::RenderWorkerOptions,
@@ -294,6 +297,7 @@ struct RenderPass<'a> {
 enum GraphMixPurpose {
     FullAudio,
     SparsePrefix,
+    SparseSubset,
     Audio,
     TrackWidths,
 }
@@ -373,6 +377,7 @@ pub struct RenderCache {
     render_horizon_samples: usize,
     minimum_duration_seconds: f64,
     sample_rate: u32,
+    source_clock: Option<u64>,
     mix_dirty: bool,
     master_buffer: Option<Vec<f32>>,
     stem_capture: Option<crate::graph::StemCapture>,
@@ -384,7 +389,7 @@ pub struct RenderCache {
     resource_root: Option<PathBuf>,
     /// Wall-clock warm-up per plugin instance before the project starts.
     pre_roll_seconds: f64,
-    native_state_stamps: HashMap<PathBuf, (u64, std::time::SystemTime)>,
+    native_state_stamps: NativeStateStamps,
     vst_state_files: VstStateFiles,
     /// Pattern preview buffers are only for the GUI browser, not offline export.
     pattern_previews: bool,
@@ -397,6 +402,8 @@ pub struct RenderCache {
     /// Widths classified by the last full mix; a window reuses them so its pan
     /// law cannot depend on what the window happens to contain.
     full_mix_widths: Vec<SourceWidth>,
+    /// Exact zero spans observed when the offline mixer released track PCM.
+    spilled_silence: Vec<bool>,
     direct_widths: Vec<Option<direct_audio::Evidence>>,
     track_channel_symmetry: Vec<oc_audio::ChannelSymmetry>,
     width_reference: Option<WidthReference>,
@@ -477,6 +484,7 @@ impl RenderCache {
             render_horizon_samples: 0,
             minimum_duration_seconds: 0.0,
             sample_rate: 44100,
+            source_clock: None,
             mix_dirty: true,
             master_buffer: None,
             stem_capture: None,
@@ -495,6 +503,7 @@ impl RenderCache {
             post_fx_bytes: 0,
             post_fx_clock: 0,
             full_mix_widths: Vec::new(),
+            spilled_silence: Vec::new(),
             direct_widths: Vec::new(),
             track_channel_symmetry: Vec::new(),
             width_reference: None,
@@ -852,6 +861,7 @@ impl RenderCache {
 
     /// Mark all tracks as dirty (full re-render needed).
     pub fn mark_all_dirty(&mut self) {
+        self.spilled_silence.clear();
         self.direct_widths.clear();
         self.bounded_range = None;
         for d in &mut self.track_dirty {
@@ -873,10 +883,7 @@ impl RenderCache {
     pub fn is_dirty(&self) -> bool {
         self.mix_dirty
             || self.track_dirty.iter().any(|&d| d)
-            || self
-                .native_state_stamps
-                .iter()
-                .any(|(path, stamp)| native_state_stamp(path).as_ref() != Ok(stamp))
+            || !native_states_current(&self.native_state_stamps)
     }
 
     /// Get the cached master buffer (may be stale if dirty).

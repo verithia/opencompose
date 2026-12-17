@@ -47,6 +47,8 @@ pub(crate) struct ProjectMedia {
 }
 
 impl ProjectMedia {
+    pub(super) const MISSING_FOLDER: &'static str = "The original project folder changed or is inaccessible. Restore it or grant access before playing or rendering relative media.";
+
     pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
         Self {
             path: inner.file_path.clone(),
@@ -85,7 +87,7 @@ impl ProjectMedia {
                         .is_some_and(|parent| asset.starts_with(nonempty_root(parent)))
             })
         {
-            return Err("The original project folder changed or is inaccessible. Restore it or grant access before playing or rendering relative media.".into());
+            return Err(Self::MISSING_FOLDER.into());
         }
         Ok(root)
     }

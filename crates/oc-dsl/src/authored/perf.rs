@@ -56,7 +56,7 @@ fn measure(name: &str, text: &str) {
         "unexpected semantic findings: {findings:?}"
     );
     let semantic = median(|| validate(black_box(&doc)));
-    let resolve = median(|| black_box(p).resolve_schedule(None).unwrap());
+    let resolve = median(|| black_box(p).resolve_schedule(None, None, None).unwrap());
     let format = median(|| serialize(black_box(p)));
     let checked = median(|| serialize_checked(black_box(p)).unwrap());
     println!(

@@ -16,6 +16,10 @@ export type Sample = {
   mix?: Mix;
   stretch?: number;
   speed?: number;
+  source_tempo?: number;
+  formant?: number;
+  preserve_formants?: boolean;
+  invert?: boolean;
   reverse?: boolean;
   bypass_processing?: boolean;
 };

@@ -281,3 +281,92 @@ fn preview_keeps_automation_independent_and_identifies_clip_detectors() {
     assert_eq!(performance.placement, receiver.tracks[0].placements[0].id);
     assert_eq!(key.route.to, Node::Placement(performance.placement));
 }
+
+#[test]
+fn preview_lowering_preserves_native_output_facts_and_selected_provenance() {
+    use oc_dsl::{
+        address::OutputPortDeclaration,
+        authored::{
+            lowering::{ResolvedPreview, contributions::Performance},
+            validation::Capabilities,
+        },
+    };
+
+    let project = parse(
+        r#"@preset hosted | source: clap, plugin: "example.instrument"
+@clip phrase
+  - voice | preset: hosted
+    C4 q
+  - voice.room | routes: [master]
+@track selected
+  clip: phrase [0 - 1]
+  @clip hit [0 - 1] | sample: "hit.wav"
+@track omitted
+  clip: phrase [0 - 1]
+  @clip other [0 - 1] | sample: "other.wav""#,
+    )
+    .unwrap();
+    let selected = &project.tracks[0];
+    let omitted = &project.tracks[1];
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        project.presets[0].id,
+        vec![
+            OutputPortDeclaration {
+                number: 1,
+                name: None,
+            },
+            OutputPortDeclaration {
+                number: 2,
+                name: Some("room".into()),
+            },
+        ],
+    );
+    let resolve = || {
+        ResolvedPreview::resolve_with(&project, &[selected.id], &[], &caps)
+            .unwrap()
+            .unwrap()
+    };
+    let plain = resolve().lower().unwrap().1.unwrap();
+    let (plan, projected) = resolve().lower_with_contributions().unwrap();
+    let projected = projected.unwrap();
+    assert_eq!(plain, projected.score);
+    assert_eq!(
+        plan.roots,
+        selected.placements.iter().map(|p| p.id).collect()
+    );
+
+    let mut retained = Vec::new();
+    assert_eq!(
+        projected.score.tracks.len(),
+        projected.contributions.sources().len()
+    );
+    for source in projected.contributions.sources() {
+        match &source.performance {
+            Performance::Instrument { placement, .. } => retained.push(*placement),
+            Performance::Sample { clips } => {
+                retained.extend(clips.iter().map(|pass| pass.placement));
+            }
+        }
+    }
+    retained.sort_unstable();
+    let mut expected = selected.placements.iter().map(|p| p.id).collect::<Vec<_>>();
+    expected.sort_unstable();
+    assert_eq!(retained, expected);
+    assert_eq!(projected.score.audio_clips()[0].file, "hit.wav");
+    assert!(
+        projected.contributions.rows()[&omitted.id]
+            .placements
+            .iter()
+            .all(|id| {
+                let origin = &projected.contributions.placements()[id];
+                origin.muted && origin.passes.is_empty()
+            })
+    );
+    assert!(
+        ResolvedPreview::resolve(&project, &[selected.id], &[])
+            .map(|selection| selection.is_some_and(|selection| selection.lower().is_err()))
+            .unwrap_or(true),
+        "the named output cannot be lowered without native facts"
+    );
+}

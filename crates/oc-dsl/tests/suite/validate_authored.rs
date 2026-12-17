@@ -634,6 +634,22 @@ fn shared_payload_budget_covers_typed_and_located_receivers() {
             assert_eq!(findings[0].code(), "authored.limit");
             assert_eq!(findings[0].span.is_some(), located);
         }
+        if binding.contains("@control_link") {
+            // CC links have no audio-source edge. Preview still has to expand
+            // the preset receivers within the same allocation limit.
+            let cc = source.replace("from: sensor", "from: cc(74)");
+            let cc = parse_document(&cc).unwrap();
+            assert!(cc.project.validate_with(&caps).is_empty());
+            let tracks = [cc.project.tracks[0].id];
+            assert!(matches!(
+                preview::resolve_with(&cc.project, &tracks, &[], &caps),
+                Err(preview::PreviewError::Invalid)
+            ));
+            assert!(matches!(
+                preview::resolve(&cc.project, &tracks, &[]),
+                Err(preview::PreviewError::Control)
+            ));
+        }
         let short = source.replace(&key, "small");
         let d = parse_document(&short).unwrap();
         assert!(validate_with(&d, &caps).is_empty());

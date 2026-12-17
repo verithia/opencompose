@@ -162,8 +162,12 @@ export function DslEditor() {
             event.stopPropagation();
             cancelMove();
           }}>
-          <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying()}
-            onChange={event => store.setSelectedPlacementId(Number(event.currentTarget.value))}>
+          <select aria-label={i18n.t("dsl.placement")} disabled={dirty() || applying() || !store.canSelectPlacement()}
+            onChange={event => {
+              if (!store.selectPlacement(Number(event.currentTarget.value))) {
+                event.currentTarget.value = selected()?.toString() ?? "";
+              }
+            }}>
             <option value="" disabled hidden selected={selected() === null}>{i18n.t("dsl.placement")}</option>
             <For each={placements()}>{item => <option value={item.id} selected={selected() === item.id}>{item.label}</option>}</For>
           </select>

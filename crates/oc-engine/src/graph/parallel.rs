@@ -831,6 +831,7 @@ impl AudioGraph {
                 plan,
                 scratch: &scratch,
                 sparse,
+                silent_spill_buses: &prepared.silent_spill_buses,
                 flow: None,
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -1204,6 +1205,7 @@ impl AudioGraph {
                 plan,
                 scratch: &scratch,
                 sparse: false,
+                silent_spill_buses: &[],
                 flow: Some(&flow),
                 taps: &prepared.taps,
                 controls: &prepared.controls,
@@ -1329,6 +1331,7 @@ impl BusPlan {
 /// What every job of one block shares.
 struct BusJobs<'a> {
     sparse: bool,
+    silent_spill_buses: &'a [bool],
     plan: &'a BusPlan,
     scratch: &'a DisjointSlice<'a, Vec<f32>>,
     flow: Option<&'a FlowBlock<'a>>,
@@ -1436,6 +1439,9 @@ impl BusJobs<'_> {
     /// Runs once per block for `target`, after every track and bus it hears
     /// or reads a key of.
     unsafe fn run_bus(&self, target: usize) {
+        if self.silent_spill_buses.get(target) == Some(&true) {
+            return;
+        }
         let plan = self.plan;
         let node: *mut BusNode = plan.nodes.0[target];
         // SAFETY: guaranteed by the caller: only this job touches the node,

@@ -251,6 +251,13 @@ superseded the pending commit, its remaining work is reported as
 `superseded`. Both outcomes use `retry: "inspect"` and leave the live
 document unchanged.
 
+Both `render_range` and `audition_range` accept zero-based `tracks` positions
+in project order. In clip projects, count the visible rows in
+`project_get`’s `authored.project.tracks` array. A selected row includes all
+its placements and instruments. Other rows stay out of the mix while needed
+sidechain detector feeds remain active. `render_range` combines source taps
+into one stem per visible track and refuses ambiguous shared-sample stems.
+
 Omit the output path for `audition_range`. It uses the offline render
 service. The session stores the listening clip and an optional full render
 under its audio settings and archive budget. `artifact ID` returns the
@@ -272,7 +279,9 @@ archive settings for note analysis. The `content_libraries` and
 only. They skip directory scans, alternate catalogs, SoundFont inspection
 and index lookup. Use the desktop for those tasks.
 
-A successful edit can leave a valid clip document that cannot play. In that
+A structured clip operation that introduces a playback gap fails with
+`clip.playback`. The host rolls back the batch, including earlier steps.
+Explicit source edits can leave a valid clip document that cannot play. In that
 case the receipt includes `playback_gap_code` for the final revision. Read
 `project_get` for details. The code does not describe intermediate batch
 steps. Absence of a gap does not guarantee that media or plug-ins are available.

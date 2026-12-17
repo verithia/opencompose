@@ -16,7 +16,7 @@ import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
-import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
+import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasSampleDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
@@ -193,6 +193,7 @@ const {
   toggleTrackPreview,
   previewTrack,
   previewBlock,
+  previewAuthored: startAuthoredPreview,
   endPlaybackForProjectReplacement,
   resetExternalPlayback,
   resetPosition,
@@ -1167,6 +1168,18 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
 const clipMenuPending = () => documentWritePending("clip");
 const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasClipDraft(owner);
 
+// A user selection must not unmount a sample form with unapplied input.
+// Snapshot adoption still sets the selection directly.
+function canSelectPlacement(id?: number) {
+  return id === selectedPlacementId() || !hasSampleDraft();
+}
+
+function selectPlacement(id: number) {
+  if (!canSelectPlacement(id)) return false;
+  setSelectedPlacementId(id);
+  return true;
+}
+
 function clipEditRefusal(hasDraft = hasClipDraft): string | null {
   if (clipMenuPending()) return i18n.t("project.waitForEdit");
   return hasDraft() ? i18n.t("project.finishDraft") : null;
@@ -1230,6 +1243,12 @@ function documentBase(expected: number): api.ClipBase | undefined {
   if (documentStart === undefined || contentEpoch === undefined) return undefined;
   return { document_start: documentStart, revision: expected,
     content_epoch: contentEpoch, save_epoch: appliedSaveEpoch };
+}
+
+function previewAuthored(selection: api.AuthoredPreviewSelection, origin: number, label: string) {
+  const base = documentBase(documentRevision());
+  if (!base || !authored() || documentLoadPending !== null || documentDecisionActive()) return;
+  return startAuthoredPreview(selection, base, origin, label);
 }
 
 function replacementBase(expected: number): api.ClipBase | undefined {
@@ -2622,6 +2641,7 @@ export const store = {
   auditionArrangementBeats,
   auditionAction,
   previewBlock,
+  previewAuthored,
   play,
   pause,
   stop,
@@ -2663,6 +2683,8 @@ export const store = {
   restoreFromRecovery,
   setSelectedTrackIndex,
   setSelectedPlacementId,
+  canSelectPlacement,
+  selectPlacement,
   setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,

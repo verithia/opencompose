@@ -84,12 +84,12 @@ export function ClipTimeline() {
     row.placements.reduce((v, p) => Math.max(v, p.end), end), 16));
   const [available, setAvailable] = createSignal(1024);
   const [customZoom, setCustomZoom] = createSignal<number>();
-  // Leave half a cursor on either end so the first and last beats can
-  // both sit under a complete triangle, clear of the sticky track header.
-  const cursorRoom = 6;
-  const fitScale = () => Math.max(1, available() - cursorRoom) / total();
+  // Only the trailing wing needs space inside the sheet. At beat zero the
+  // leading wing extends over the divider.
+  const cursorWing = 6;
+  const fitScale = () => Math.max(1, available() - cursorWing) / total();
   const scale = () => customZoom() ?? Math.min(28, fitScale());
-  const width = () => Math.max(available(), Math.ceil(total() * scale()) + cursorRoom);
+  const width = () => Math.max(available(), Math.ceil(total() * scale()) + cursorWing);
   const [scrollLeft, setScrollLeft] = createSignal(0);
   const [dragging, setDragging] = createSignal(false);
   const [heldByRow, setHeldByRow] = createStore<Record<number, number | undefined>>({});
@@ -132,6 +132,7 @@ export function ClipTimeline() {
   const [seeking, setSeeking] = createSignal<number>();
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
   const playheadX = () => (seeking() ?? cursor()) * scale();
+  const cursorOffset = () => playheadX() - scrollLeft();
   const uses = createMemo(() => {
     const counts = new Map<number, number>();
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
@@ -140,10 +141,10 @@ export function ClipTimeline() {
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
-    !store.documentLoadPending && (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
+    !store.documentLoadPending && store.canSelectPlacement(id) &&
+    (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
   function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
-    if (!canSelectPlacement(p.id)) return;
-    store.setSelectedPlacementId(p.id);
+    if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
     const x = p.start * scale();
     if (x < viewport.scrollLeft || x >= viewport.scrollLeft + available())
       viewport.scrollLeft = Math.max(0, x - available() / 4);
@@ -188,7 +189,7 @@ export function ClipTimeline() {
     measure();
   }
   function measure() {
-    const size = viewport.clientWidth - gutter.offsetWidth - cursorRoom;
+    const size = viewport.clientWidth - gutter.offsetWidth;
     const widthChanged = size > 0 && size !== available();
     batch(() => {
       if (widthChanged) setAvailable(size);
@@ -293,8 +294,7 @@ export function ClipTimeline() {
   function gesture(e: PointerEvent & { currentTarget: Element }, row?: ClipRow, p?: ClipRowPlacement) {
     if (e.button !== 0 || isSecondaryClick(e) || store.documentLoadPending) return;
     // Selecting a different placement can drop the active editor fields.
-    if (p && blocked()) return;
-    if (p) store.setSelectedPlacementId(p.id);
+    if (p && (blocked() || !store.selectPlacement(p.id))) return;
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const start = at(e.clientX);
@@ -312,8 +312,11 @@ export function ClipTimeline() {
     };
     let owner: number | undefined;
     cancel?.();
-    if (!p) setSeeking(start);
-    else if (row) batch(() => {
+    if (!p) {
+      e.preventDefault();
+      viewport.focus({ preventScroll: true });
+      setSeeking(start);
+    } else if (row) batch(() => {
       setHeldByRow(row.id, p.id);
       setDragging(true);
     });
@@ -358,7 +361,7 @@ export function ClipTimeline() {
     const opener = e.currentTarget as HTMLElement;
     opener.focus({ preventScroll: true });
     // Opening another menu must not unmount the form before checking its draft.
-    if (p && canSelectPlacement(p.id)) store.setSelectedPlacementId(p.id);
+    if (p && canSelectPlacement(p.id)) store.selectPlacement(p.id);
     const revision = store.documentRevision();
     const generation = store.documentIdentity().generation;
     const current = () => generation === store.documentIdentity().generation &&
@@ -372,9 +375,22 @@ export function ClipTimeline() {
       current: owner => current() && !blocked(owner), disabled: blocked(), rename: setRename,
       edit: (submit, owner) => edit(p?.id ?? { track: row.id }, submit, owner),
     });
+    // Normal menu dismissal returns focus to the opener. For a preview,
+    // let Space operate the transport instead of clicking that button again.
+    const preview = (selection: Parameters<typeof store.previewAuthored>[0], origin: number, label: string) => {
+      if (!current()) return;
+      viewport.focus({ preventScroll: true });
+      void store.previewAuthored(selection, origin, label);
+    };
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
     if (!p) {
-      openContextMenu({ ...menu, items: [{ type: "heading", label: row.name }, ...labels] });
+      const origin = row.placements.reduce((start, placement) =>
+        placement.muted || placement.kind === "automation" ? start : Math.min(start, placement.start), Infinity);
+      openContextMenu({ ...menu, items: [
+        { type: "heading", label: row.name }, ...labels,
+        { label: t("menu.track.solo"), disabled: row.muted || !Number.isFinite(origin),
+          onSelect: () => preview({ kind: "track", id: row.id }, origin, row.name) },
+      ] });
       return;
     }
     const sameTime = row.placements.filter(v => keyboard ? v.start < p.end && v.end > p.start
@@ -383,6 +399,8 @@ export function ClipTimeline() {
       { type: "heading", label: p.label }, ...labels, { type: "separator" },
       { label: t("clipEditor.open"), disabled: !canSelectPlacement(p.id),
         onSelect: () => { if (current() && canSelectPlacement(p.id)) showClipEditor(p.id); } },
+      { label: t("menu.clip.preview"), disabled: row.muted || p.muted || p.kind === "automation",
+        onSelect: () => preview({ kind: "placement", id: p.id }, p.start, p.label) },
       { label: t("arrangement.seek"), onSelect: () => { if (current()) void store.seek(p.start); } },
       { label: t("dsl.move"), disabled: blocked(), onSelect: () => {
         if (current()) setPrompt({ placement: p, track: row.id, unique: false });
@@ -457,12 +475,12 @@ export function ClipTimeline() {
   });
   return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <div class="clip-scroll" ref={viewport} onWheel={e => {
+    <div class="clip-scroll" ref={viewport} tabIndex={-1} onWheel={e => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
     }}>
-      <div class="clip-sheet" style={{ "--sheet-width": px(width()), "--cursor-room": px(cursorRoom) }}>
+      <div class="clip-sheet" style={{ "--sheet-width": px(width()), "--clip-cursor-wing": px(cursorWing) }}>
         <div class="clip-axis">
           <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
             <button aria-label={t("command.view.followPlayhead")} aria-pressed={follow()}
@@ -482,12 +500,14 @@ export function ClipTimeline() {
             <div class="clip-ticks">
               <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
             </div>
-            <i class="clip-cursor-head" aria-hidden="true" style={{ left: px(playheadX()) }} />
+            <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
+              data-divider={cursorOffset() >= 0 && cursorOffset() < cursorWing ? "" : undefined}
+              style={{ left: px(playheadX()) }} />
           </div>
         </div>
         <div class="clip-lines">
           <For each={marks().bars}>{bar => <i style={{ left: barLeft(bar) }} />}</For>
-          <b style={{ left: px(playheadX()) }} />
+          <b hidden={cursorOffset() < 0} style={{ left: px(playheadX()) }} />
         </div>
         <For each={rows()}>{(row, index) => {
           const [nearby, setNearby] = createSignal(false);
@@ -547,9 +567,8 @@ export function ClipTimeline() {
                   onFocus={() => setFocused(p)}
                   onPointerDown={e => gesture(e, row, p)}
                   onClick={e => {
-                    if (!canSelectPlacement(p.id)) return;
+                    if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
                     tabOpener = undefined;
-                    store.setSelectedPlacementId(p.id);
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
                     e.currentTarget.focus({ preventScroll: true });
@@ -642,7 +661,7 @@ export function ClipTimeline() {
 }
 
 function showClipEditor(id: number) {
-  store.setSelectedPlacementId(id);
+  if (!store.selectPlacement(id)) return;
   const floating = panelStore.getFloating("clips");
   if (floating) {
     if (floating.minimized) panelStore.toggleMinimize("clips");

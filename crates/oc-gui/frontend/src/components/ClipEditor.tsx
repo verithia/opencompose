@@ -12,6 +12,7 @@ import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipHostedControls } from "./ClipHostedControls";
 import { ClipRoutes } from "./ClipRoutes";
+import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
@@ -67,6 +68,12 @@ export function ClipEditor() {
   const current = createMemo(() => catalogue().placements.get(store.selectedPlacementId()!));
   const item = () => current()?.item;
   const uses = () => catalogue().clips.get(item()?.clipId!) ?? [];
+  const sampleTarget = createMemo(() => {
+    const placement = item();
+    const generation = store.documentIdentity().generation;
+    const revision = store.documentRevision();
+    return placement?.kind === "sample" ? { placement, generation, revision } : undefined;
+  });
   const score = createMemo(() => item()?.kind === "notes" ? item()!.data as Score : undefined);
   const instruments = createMemo(() => (score()?.instruments ?? []).map(part => ({
     part, preset: presets().get(part.preset), ports: outputs(score()!, part),
@@ -120,8 +127,9 @@ export function ClipEditor() {
       part: part.id, name: part.name, output: output && portKey(output.selector) });
   }
   function show(id: number) {
-    store.setSelectedPlacementId(id);
+    if (!store.selectPlacement(id)) return false;
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
+    return true;
   }
   function addInstrument(opener: HTMLButtonElement) {
     // WebKit does not focus a button on pointer activation.
@@ -164,11 +172,14 @@ export function ClipEditor() {
               uses();
               select.value = String(p().id);
             })}
-            onChange={e => show(Number(e.currentTarget.value))}>
+            disabled={!store.canSelectPlacement()}
+            onChange={e => {
+              if (!show(Number(e.currentTarget.value))) e.currentTarget.value = String(p().id);
+            }}>
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>
-        <Show when={uses().length > 1 && selected()}>
+        <Show when={uses().length > 1 && (selected() || sampleTarget())}>
           <select aria-label={t("clipEditor.scope")} value={scope()}
             onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
             <option value="occurrence">{t("clipEditor.single")}</option>
@@ -194,7 +205,8 @@ export function ClipEditor() {
           <For each={catalogue().ids}>{(id, index) => {
             const use = () => catalogue().clips.get(id)![0];
             const active = () => item()?.clipId === id;
-            return <button type="button" aria-pressed={active()} tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
+            return <button type="button" aria-pressed={active()} disabled={!store.canSelectPlacement(active() ? item()!.id : use().item.id)}
+              tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
               style={{ "--ce-ink": use().color }} onClick={() => show(active() ? item()!.id : use().item.id)}
               {...useTooltip(() => use().item.clipName + " · " + useLabel(active() ? current()! : use()))}>
               {use().item.clipName}
@@ -207,6 +219,9 @@ export function ClipEditor() {
           <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
             <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
           </Show>
+          <Show when={sampleTarget()} keyed>{target =>
+            <ClipSampleSettings placement={target.placement} revision={target.revision} scope={scope()} />
+          }</Show>
           <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
             <div><strong>{detail.label}</strong> {detail.value}</div>
           }</For>

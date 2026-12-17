@@ -37,10 +37,10 @@ impl Saturator {
 
 impl AudioEffect for Saturator {
     fn process(&mut self, buffer: &mut [f32], _: u32) {
+        let gain = self.gain;
+        let norm = gain.tanh();
         for frame in buffer.as_chunks_mut::<2>().0 {
             let input = [frame[0] as f64, frame[1] as f64];
-            let gain = self.gain;
-            let norm = gain.tanh();
             let wet = self.oversampler.process(input, |up| {
                 [(gain * up[0]).tanh() / norm, (gain * up[1]).tanh() / norm]
             });

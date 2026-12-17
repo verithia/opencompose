@@ -478,17 +478,28 @@ pub async fn clip_operation(
             .map_err(|error| error.message)
     })
     .await?;
-    let mut inner = state.lock_inner();
+    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch)
+}
+
+pub(crate) fn publish_clip_operation(
+    inner: &mut AppStateInner,
+    next: crate::state::clip_document::Candidate,
+    revision: u64,
+    epoch: u64,
+) -> Result<ProjectSnapshot, String> {
     if epoch != inner.content_epoch {
         return Err("The document changed. Reload before applying.".into());
     }
-    inner.commit_clip(
-        next,
-        UndoEdit::new("Placement edit", UndoScope::Project),
-        revision,
-        None,
-    )?;
-    Ok(snapshot(&inner))
+    inner
+        .commit_playable_clip(
+            next,
+            UndoEdit::new("Placement edit", UndoScope::Project),
+            revision,
+            None,
+            PartialEq::eq,
+        )
+        .map_err(|issue| issue.message)?;
+    Ok(snapshot(inner))
 }
 
 /// Open a project file.
@@ -962,6 +973,7 @@ fn replace_project_unchecked_with_lease(
     for (_, instance) in retired_clap {
         instance.retire_deferred();
     }
+    inner.retire_authored_audition();
     inner.audio.reset_project();
     // A graph reset can also happen within a document. Only a replacement
     // retires the solo, even if the incoming track and take names match.

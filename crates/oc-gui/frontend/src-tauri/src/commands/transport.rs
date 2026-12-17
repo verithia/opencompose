@@ -526,6 +526,167 @@ fn preview_block_inner(
     result
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum AuthoredPreview {
+    Track(oc_dsl::authored::TrackId),
+    Placement(oc_dsl::authored::PlacementId),
+}
+
+/// Audition an exact authored selection on the private streaming worker.
+#[tauri::command]
+pub async fn preview_authored(
+    selection: AuthoredPreview,
+    base: super::shared::DocumentBase,
+    start_paused: Option<bool>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    with_native_start(app, move |state| {
+        preview_authored_inner(selection, base, start_paused.unwrap_or(false), state)
+    })
+    .await
+}
+
+pub(super) fn preview_authored_inner(
+    selection: AuthoredPreview,
+    base: super::shared::DocumentBase,
+    start_paused: bool,
+    state: &AppState,
+) -> Result<(), String> {
+    const STALE: &str = "The project changed during preview preparation. Select it again.";
+    let started = std::time::Instant::now();
+    let started_ns = crate::first_block::now_ns();
+    let (tracks, placements) = match selection {
+        AuthoredPreview::Track(id) => (Some(id), None),
+        AuthoredPreview::Placement(id) => (None, Some(id)),
+    };
+    let (input, media, output, io, generation, cancel, epoch) = {
+        let mut inner = state.lock_inner();
+        if !base.matches(&inner) || inner.transaction.is_some() {
+            return Err(STALE.into());
+        }
+        inner.refuse_in_preview()?;
+        inner.audio.refuse_during_take("starting an audition")?;
+        let document = inner.authored.as_ref().ok_or("Expected a clip document")?;
+        let label = match selection {
+            AuthoredPreview::Track(id) => document
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .map(|track| track.name.as_str()),
+            AuthoredPreview::Placement(id) => document
+                .project
+                .tracks
+                .iter()
+                .flat_map(|track| &track.placements)
+                .find(|placement| placement.id == id)
+                .map(|placement| {
+                    use oc_dsl::authored::PlacedContent;
+                    placement
+                        .name
+                        .as_deref()
+                        .unwrap_or(match &placement.content {
+                            PlacedContent::Inline(clip) => clip.name.as_str(),
+                            PlacedContent::Shared(reference) => reference.name.as_str(),
+                        })
+                }),
+        }
+        .ok_or(STALE)?
+        .to_owned();
+        let input = document.project.clone();
+        let (generation, cancel) = inner.begin_authored_audition(&label, start_paused)?;
+        (
+            input,
+            super::shared::ProjectMedia::capture(&inner),
+            inner.audio.authored_preview_output(),
+            inner.audio.audio_io.clone(),
+            generation,
+            cancel,
+            state.audition.epoch(),
+        )
+    };
+    let spec = &output.0;
+    let current = || state.audition.is_current(generation) && state.audition.epoch() == epoch;
+    let result: Result<(), String> = (|| {
+        let prepared = oc_engine::clip_preview::prepare(
+            &input,
+            tracks.as_slice(),
+            placements.as_slice(),
+            media.root(),
+            Some(&cancel),
+        )
+        .map_err(|error| match error {
+            oc_engine::clip_preview::Error::ResourceRoot if media.path.is_some() => {
+                super::shared::ProjectMedia::MISSING_FOLDER.to_owned()
+            }
+            other => other.to_string(),
+        })?
+        .ok_or("Expected a preview selection")?;
+        if !current() {
+            return Err(STALE.into());
+        }
+        let score = prepared.score.ok_or("The selection has no audible route")?;
+        let (start, end) = prepared
+            .window_seconds
+            .ok_or("The selection has no playback range")?;
+        let frames = |seconds: f64| (seconds * f64::from(spec.sample_rate)).round();
+        let (start, end) = (frames(start), frames(end));
+        if !start.is_finite()
+            || !end.is_finite()
+            || start < 0.0
+            || end >= u64::MAX as f64
+            || start >= end
+        {
+            return Err("The selection has an invalid playback range".into());
+        }
+        let score = oc_engine::block_source::prepare_project(&score, media.for_score(&score)?)?;
+        if !current() {
+            return Err(STALE.into());
+        }
+        #[cfg(test)]
+        let simulated = state.audio_simulated();
+        #[cfg(not(test))]
+        let simulated = false;
+        let stream = audio::AudioState::open_audition_render_window(
+            &io,
+            spec,
+            Default::default(),
+            score,
+            simulated,
+            started_ns,
+            crate::first_block::StartPath::ClipPreview,
+            start as u64,
+            Some(end as u64),
+        )?;
+        let mut inner = state.lock_inner();
+        if !current() || !base.matches(&inner) || inner.transaction.is_some() {
+            return Err(STALE.into());
+        }
+        if inner.audio.authored_preview_output() != output {
+            return Err("The audio output changed during preview preparation. Try again.".into());
+        }
+        inner.refuse_in_preview()?;
+        inner.audio.install_authored_audition(stream)?;
+        state.audition.complete(generation, started);
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        fail_authored_preview(state, generation, error.clone());
+    }
+    result
+}
+
+pub(super) fn fail_authored_preview(state: &AppState, generation: u64, error: String) {
+    let mut inner = state.lock_inner();
+    // The document and audition generation can change independently. An
+    // obsolete worker may report an error only for its own request.
+    if state.audition.is_current(generation) {
+        inner.audio.retire_authored_audition();
+        state.audition.fail(generation, error);
+    }
+}
+
 /// Play from current position (renders if needed, then starts streaming)
 #[tauri::command]
 pub async fn transport_play<R: tauri::Runtime>(
@@ -884,7 +1045,7 @@ pub async fn list_audio_io(app: tauri::AppHandle) -> Result<audio::AudioIoView, 
         // Viewing the choices enumerates devices; it must not open the capture
         // stream, because that asks the OS for microphone access. Capture opens
         // on an explicit input choice, on monitoring, or when a take is armed.
-        inner.audio.refresh_audio_io();
+        inner.change_audio_output(audio::AudioState::refresh_audio_io);
         Ok(inner.audio.audio_io_view())
     })
     .await
@@ -913,7 +1074,9 @@ pub async fn set_audio_io(
 ) -> Result<audio::AudioIoView, String> {
     run_blocking(move || {
         let state = app.state::<AppState>();
-        Ok(state.lock_inner().audio.set_audio_io(selection))
+        Ok(state
+            .lock_inner()
+            .change_audio_output(|audio| audio.set_audio_io(selection)))
     })
     .await
 }

@@ -4297,6 +4297,8 @@ fn unison_voice_weights(count: usize) -> [f64; MAX_UNISON_VOICES] {
 /// chaotic generator's two most recent map values.
 #[derive(Debug, Clone, Copy, Default)]
 struct LfoRuntime {
+    /// Refreshed with the modulation increments after live patch edits.
+    triangle: bool,
     output: f64,
     /// One-pole state for the per-LFO `Smooth` parameter.
     smooth_state: f64,
@@ -6473,12 +6475,14 @@ impl OpenSynth {
     fn rebuild_lfo_runtime(&mut self, sample_rate: u32) {
         let sr = sample_rate.max(1) as f64;
         for index in 0..10 {
-            let smooth = if index == 0 {
-                self.patch.lfo_smooth
+            let (smooth, shape) = if index == 0 {
+                (self.patch.lfo_smooth, &self.patch.lfo_shape)
             } else {
-                self.patch.extra_lfos[index - 1].smooth
+                let settings = &self.patch.extra_lfos[index - 1];
+                (settings.smooth, &settings.shape)
             };
             let runtime = &mut self.lfo_runtime[index];
+            runtime.triangle = shape.is_triangle();
             runtime.smooth_coeff = smoothing_coefficient(smooth, MAX_LFO_SMOOTH_SECONDS, sr);
         }
     }
@@ -6746,7 +6750,7 @@ impl OpenSynth {
     /// Shape every LFO for the current sample; the voice loop only reads outputs.
     fn update_lfo_runtime(&mut self, inv_sample_rate: f64) {
         for index in 0..10 {
-            let (shape_type, phase, hold, rise, delay, bend, rate) = if index == 0 {
+            let (shape_type, phase, hold, rise, delay, bend) = if index == 0 {
                 (
                     self.patch.lfo_shape_type,
                     self.lfo_phase,
@@ -6754,7 +6758,6 @@ impl OpenSynth {
                     self.patch.lfo_rise,
                     self.patch.lfo_delay,
                     self.patch.lfo_bend,
-                    self.lfo_rate(),
                 )
             } else {
                 let settings = &self.patch.extra_lfos[index - 1];
@@ -6765,7 +6768,6 @@ impl OpenSynth {
                     settings.rise,
                     settings.delay,
                     settings.bend,
-                    self.extra_lfo_rate(index - 1),
                 )
             };
             let shape = if index == 0 {
@@ -6773,18 +6775,29 @@ impl OpenSynth {
             } else {
                 &self.patch.extra_lfos[index - 1].shape
             };
-            let runtime = &mut self.lfo_runtime[index];
-            runtime.age += inv_sample_rate;
+            self.lfo_runtime[index].age += inv_sample_rate;
             let phase = warp_lfo_phase(phase, bend);
             let shaped = match shape_type {
+                // A three-point path uses the same linear segments as a
+                // straight curve. Keep the exact interpolation order at 0.5.
+                LfoShapeType::Curve | LfoShapeType::Path if self.lfo_runtime[index].triangle => {
+                    triangle_value(phase)
+                }
                 LfoShapeType::Curve => curve_shape_value(shape, phase),
                 LfoShapeType::Path => path_shape_value(shape, phase),
                 LfoShapeType::ChaosA | LfoShapeType::ChaosB => {
+                    let rate = if index == 0 {
+                        self.lfo_rate()
+                    } else {
+                        self.extra_lfo_rate(index - 1)
+                    };
+                    let runtime = &mut self.lfo_runtime[index];
                     runtime.advance_chaos(shape_type, rate, inv_sample_rate);
                     runtime.chaos_output()
                 }
                 LfoShapeType::RandomHold => hold.clamp(0.0, 1.0),
             };
+            let runtime = &mut self.lfo_runtime[index];
             // Fade around the midpoint, so a starting LFO sits at neutral 0.5.
             let fade = lfo_fade(runtime.age, delay, rise);
             let faded = if fade >= 1.0 {
@@ -7828,12 +7841,23 @@ fn sine_lookup_unit(phase: f64) -> f64 {
     (table[index] + (table[index + 1] - table[index]) * mix as f32) as f64
 }
 
+#[inline]
+fn triangle_value(phase: f64) -> f64 {
+    let phase = wrap_unit(phase);
+    if phase < 0.5 {
+        // Preserve the interpolator’s positive zero even for phase -0.0.
+        0.0 + phase * 2.0
+    } else {
+        1.0 - (phase - 0.5) * 2.0
+    }
+}
+
 /// Locate the segment of a cyclic shape that contains `phase`. Returns the
 /// breakpoint indices and the local position in `[0, 1]`.
 #[inline]
 fn shape_segment(shape: &LfoShape, phase: f64) -> (usize, usize, f64) {
     let points = shape.points.clamp(2, LFO_SHAPE_POINTS);
-    let phase = phase.rem_euclid(1.0);
+    let phase = wrap_unit(phase);
     let first = shape.x[0] as f64;
     let last = shape.x[points - 1] as f64;
     if phase >= last || phase < first {

@@ -5,6 +5,8 @@
 
 use super::{Header, MediaCache, MediaKey, audio_clip, media_key, source_window};
 use crate::clip_pcm::{ClipCancellation, ClipPreparationError};
+use oc_dsl::ast::AudioClip;
+#[cfg(test)]
 use oc_dsl::ast::AudioSourceSlice;
 use std::{fs::File, path::Path};
 
@@ -27,6 +29,7 @@ impl MediaCache {
         Some((header.sample_rate, header.frames))
     }
 
+    #[cfg(test)]
     pub(crate) fn earlier_frames(
         &self,
         path: &Path,
@@ -34,20 +37,41 @@ impl MediaCache {
         slice: Option<AudioSourceSlice>,
         cancellation: ClipCancellation<'_>,
     ) -> Result<usize, ClipPreparationError> {
+        let (native_rate, frames) = self.earlier_shape(path, rate, cancellation)?;
+        Ok(source_window(native_rate, frames, slice, rate)?.1)
+    }
+
+    pub(crate) fn earlier_clip_frames(
+        &self,
+        path: &Path,
+        rate: u32,
+        clip: &AudioClip,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<usize, ClipPreparationError> {
+        let (native_rate, frames) = self.earlier_shape(path, rate, cancellation)?;
+        crate::stretch::validate_source_anchors(clip, native_rate, frames)?;
+        Ok(source_window(native_rate, frames, clip.source_slice, rate)?.1)
+    }
+
+    fn earlier_shape(
+        &self,
+        path: &Path,
+        rate: u32,
+        cancellation: ClipCancellation<'_>,
+    ) -> Result<(u32, usize), ClipPreparationError> {
         if rate == 0 {
             return Err("resample rates must be positive".into());
         }
         // A clear during the shortcut also retires a later full decode
         // for this request. It may still serve this caller.
         let generation = self.generation.current();
-        let (native_rate, frames) = match self.earlier_native(path, generation, cancellation)? {
-            Some(info) => info,
+        match self.earlier_native(path, generation, cancellation)? {
+            Some(info) => Ok(info),
             None => {
                 let entry = self.decode_at_generation(path, generation, cancellation)?;
-                (entry.sample_rate(), entry.frames())
+                Ok((entry.sample_rate(), entry.frames()))
             }
-        };
-        Ok(source_window(native_rate, frames, slice, rate)?.1)
+        }
     }
 
     fn earlier_native(

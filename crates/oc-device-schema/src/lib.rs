@@ -45,6 +45,9 @@ pub const PROJECT_TEMPO_BPM: std::ops::RangeInclusive<f64> = 1.0..=999.0;
 /// The score toolbar and tempo lane keep a higher entry floor.
 pub const SCORE_TEMPO_EDIT_MIN_BPM: f64 = 20.0;
 
+/// Effective audio clip stretch ratio, after composing playback settings.
+pub const AUDIO_CLIP_STRETCH_RATIO: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+
 /// Option labels shared by the tuner device and its parameter schema.
 pub const KEY_NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",

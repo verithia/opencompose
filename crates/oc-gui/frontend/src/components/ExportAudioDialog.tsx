@@ -1,3 +1,4 @@
+import { RenderAudioError } from "../stores/transportApi";
 /**
  * Audio export dialog — options, then progress, then the finished summary.
  *
@@ -58,7 +59,7 @@ const STEM_MANIFEST = "stems.json";
 /** The dialog's own failure sentence; a backend cancellation speaks for itself. */
 function describeFailure(cause: unknown, container: WritableContainer): string {
   const message = cause instanceof Error ? cause.message : String(cause);
-  if (message.includes("cancelled")) return message;
+  if (cause instanceof RenderAudioError && cause.code === "cancelled") return message;
   if (container === "flac" && /flac|encod/i.test(message)) {
     return i18n.t("export.audio.flacFailed", { error: message });
   }
@@ -386,7 +387,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
           depth: chosen.depth,
           dither: chosen.dither,
           flac_level: chosen.container === "flac" ? chosen.flacLevel : undefined,
-          mp3_bitrate: chosen.container === "mp3" ? chosen.mp3Bitrate : undefined,
+          mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
           mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
           sample_rate: chosen.sampleRate,
           resample: chosen.resample,
@@ -398,7 +399,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     } catch (cause) {
       const message = describeFailure(cause, container());
       setError(message);
-      setCancelled(message.toLowerCase().includes("cancelled"));
+      setCancelled(cause instanceof RenderAudioError && cause.code === "cancelled");
       setPage("options");
     } finally {
       setPhase(null);

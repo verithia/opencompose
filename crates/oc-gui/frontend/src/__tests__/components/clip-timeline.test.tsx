@@ -4,6 +4,7 @@ import { mountExternalProjectChanges } from "../../stores/externalProjectChanges
 import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
+import { dispatchKeydown } from "../../stores/keymap";
 import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -86,6 +87,42 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(panelStore.bottomMode()).toBe("clips");
   expect(store.selectedPlacementId()).toBe(4);
   expect(edits()).toEqual([]);
+});
+
+it("auditions stable authored placement and row IDs through the same paused handoff", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "preview_authored" || cmd === "stop_audition") return;
+    if (cmd === "pause_audition" || cmd === "resume_audition" || cmd === "get_transport_state" || cmd === "transport_stop") {
+      return TRANSPORT_STOPPED();
+    }
+    return regular(cmd, args);
+  });
+  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const pauseFromTimeline = async (count: number) => {
+    expect(document.activeElement).toBe(root.container.querySelector(".clip-scroll"));
+    const event = new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true });
+    expect(dispatchKeydown(event)).toBe(true);
+    expect(event.defaultPrevented).toBe(true);
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "pause_audition")).toHaveLength(count));
+    expect(screen.queryByRole("menu")).toBeNull();
+  };
+  try {
+    fireEvent.contextMenu(placement(6));
+    fireEvent.click(screen.getByText("Preview clip"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
+      selection: { kind: "placement", id: 6 }, base, startPaused: true,
+    }));
+    await pauseFromTimeline(1);
+    fireEvent.contextMenu(root.getByRole("button", { name: /Opening$/ }));
+    fireEvent.click(screen.getByText("Solo"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
+      selection: { kind: "track", id: 5 }, base, startPaused: true,
+    }));
+    await pauseFromTimeline(2);
+  } finally {
+    await store.stop();
+  }
 });
 
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {

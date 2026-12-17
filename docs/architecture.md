@@ -37,6 +37,10 @@ master limiter → 32-bit float mix
 
 `Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share one note history, controller state, and insert chain. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
 
+Clip preview starts with the authored route plan. Project the selected placements and their detector dependencies onto the original clock before lowering. Keep a detector's feed while removing its unrelated audible outputs. A shared definition that needs incompatible masks must be rejected. The desktop publishes a prepared stream only while the document, request and output device still match.
+
+Sample edits keep two clocks. A crop, warp anchor or gain point refers to the original recording. Validate anchors against the original frame count before projecting them onto a cropped or reversed slice. Placement time controls which part of that result plays. Use the shared media preparation path for live and offline audio. A vocal bake also depends on the resolved harmony plan and the tuned lead samples.
+
 `oc_engine::interpret` turns the score into a flat timeline. The tempo and meter maps convert musical positions to sample times. The output is a per-track event list at sample-accurate positions. Interpretation schedules events without producing audio. Its cost still depends on the event count and the placement windows.
 
 ## 3. Render the sources
@@ -132,12 +136,26 @@ the command line, and the same seed and length always produce the same bytes.
   An offline render may hold the entire mix. Streaming playback instead
   prepares blocks ahead of the device. When you change a cache key, check
   both reuse and invalidation against the inputs that change the audio.
+- `loudness` identifies a self-contained OpenSynth patch by its content,
+  including effects. Streaming and offline preparation share the trim queue.
+  When several lanes repeat a patch, offline workers can claim independent
+  measurements before rendering those lanes. The worker count and the order
+  in which the mixer receives the results stay fixed. Patches that need
+  external files or hosted effects keep their separate preparation path.
+
+A volume envelope can span long gaps between placements. For plain positive
+gain, a silent block advances the envelope clock without evaluating each
+sample. The next block looks up its segment at the new sample position. Live
+touch still advances its handoff during silence. Effects, delay lines and
+sidechain detectors still process their inputs and tails.
 
 For a full cache render, each instrument's declared release extends from that
 source lane's last event. A later note or audio clip on another lane does not
 restart that release. The render also preserves the normal fallback tail,
 the arrangement end and any requested minimum duration; graph effect tails
 extend the resulting source horizon.
+
+If the sources cannot all fit in memory, the offline renderer can stage eligible tracks in bounded batches and run the same bus graph with one worker pool for the whole pass. Empty inputs may be omitted only when no delayed route, tap or control feed needs their history. Bus tails continue through silent blocks. A retained stereo master can serve a subsequent full-mix window. Its missing track buffers stay dirty and cannot answer a subset request. A sparse subset keeps the original track indices and latency graph.
 
 ## Realtime rules
 

@@ -2,6 +2,7 @@
 //! The producer admits resident or pre-read disk-backed blocks before mixing.
 
 mod playback;
+mod vocal;
 pub use playback::PlaybackLane;
 
 use std::cell::Cell;
@@ -27,6 +28,7 @@ pub struct ClipLane {
     track: usize,
     playback_pin: Option<Arc<PlaybackPin>>,
     media: Option<MediaKey>,
+    vocal_reference: Option<vocal::ReferenceMedia>,
 }
 
 impl ClipLane {
@@ -45,6 +47,7 @@ impl ClipLane {
             track,
             playback_pin: None,
             media: Some(media),
+            vocal_reference: None,
         })
     }
 
@@ -67,6 +70,7 @@ impl ClipLane {
             track,
             playback_pin: None,
             media: None,
+            vocal_reference: None,
         }
     }
 
@@ -655,6 +659,7 @@ impl ClipLanes {
             pin: Option<Arc<PlaybackPin>>,
         }
         struct PreparedSource {
+            source_frames: usize,
             media: MediaKey,
             plan: stretch::StretchPlan,
             source: Option<Pinned>,
@@ -662,7 +667,7 @@ impl ClipLanes {
         let inspect = |clip: &AudioClip| {
             let path = crate::audio_clip::media_path(clip, root)?;
             cache
-                .playback_source(&path, sample_rate, clip.source_slice, cancellation)
+                .clip_playback_source(&path, sample_rate, clip, cancellation)
                 .map_err(|error| {
                     error.context(format!(
                         "audio clip '{}': cannot decode {}",
@@ -678,12 +683,14 @@ impl ClipLanes {
         for clip in clips {
             cancellation.check()?;
             let track = Self::destination(project, clip)?;
-            if clip.muted {
+            // Muted clips and dedicated vocal bakes need no stretch plan.
+            if clip.muted || vocal::is_bound(project, clip) {
                 prepared.push((track, None));
                 continue;
             }
             let source = inspect(clip)?;
-            let plan = stretch::resolve(project, clip, sample_rate, source.frames)?;
+            let source_frames = source.frames;
+            let plan = stretch::resolve(project, clip, sample_rate, source_frames)?;
             if plan.is_bypass() {
                 let (media, samples) = cache
                     .convert_source(source, quality, cancellation)
@@ -694,6 +701,7 @@ impl ClipLanes {
                 prepared.push((
                     track,
                     Some(PreparedSource {
+                        source_frames,
                         media,
                         plan,
                         source: Some(Pinned {
@@ -725,6 +733,7 @@ impl ClipLanes {
             prepared.push((
                 track,
                 Some(PreparedSource {
+                    source_frames,
                     media,
                     plan,
                     source: None,
@@ -746,14 +755,30 @@ impl ClipLanes {
         let mut lanes = Vec::with_capacity(clips.len());
         for (&clip, (track, source)) in clips.iter().zip(prepared) {
             cancellation.check()?;
-            let Some(PreparedSource {
+            let PreparedSource {
+                source_frames,
                 media,
                 plan,
                 source,
-            }) = source
-            else {
-                lanes.push(ClipLane::muted(clip, track));
-                continue;
+            } = match source {
+                None if clip.muted => {
+                    lanes.push(ClipLane::muted(clip, track));
+                    continue;
+                }
+                None => {
+                    lanes.push(vocal::prepare(
+                        cache,
+                        derived,
+                        project,
+                        clip,
+                        track,
+                        sample_rate,
+                        root,
+                        cancellation,
+                    )?);
+                    continue;
+                }
+                Some(source) => source,
             };
             let Pinned { samples, pin } = if let Some(input) = source {
                 input
@@ -811,7 +836,8 @@ impl ClipLanes {
                     pin,
                 }
             };
-            let clock = crate::audio_clip::SourceClock::from_plan(&plan, sample_rate);
+            let clock =
+                crate::audio_clip::SourceClock::from_plan(&plan, sample_rate, clip, source_frames);
             let mut lane =
                 ClipLane::from_samples(project, clip, track, sample_rate, media, samples, clock)?;
             lane.playback_pin = pin;
@@ -840,11 +866,15 @@ impl ClipLanes {
         let clips = project.audio_clips();
         clips.len() == self.lanes.len()
             && clips.iter().zip(&self.lanes).all(|(clip, lane)| {
-                lane.lane.media.as_ref().is_none_or(|prepared| {
-                    crate::audio_clip::media_path(clip, root)
-                        .and_then(|path| crate::media_cache::media_key(&path))
-                        .is_ok_and(|current| current == *prepared)
-                })
+                lane.lane
+                    .vocal_reference
+                    .as_ref()
+                    .is_none_or(vocal::ReferenceMedia::current)
+                    && lane.lane.media.as_ref().is_none_or(|prepared| {
+                        crate::audio_clip::media_path(clip, root)
+                            .and_then(|path| crate::media_cache::media_key(&path))
+                            .is_ok_and(|current| current == *prepared)
+                    })
             })
     }
 
