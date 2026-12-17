@@ -628,7 +628,12 @@ impl RenderCache {
             }
         }
         let arrangement_end =
-            oc_dsl::arrangement::rendered_end_sample(project, sample_rate)?.unwrap_or(0);
+            if scope.window().is_some() || matches!(scope, RenderScope::SourceBatch { .. }) {
+                // Explicit windows and spill batches already own their frame count.
+                0
+            } else {
+                oc_dsl::arrangement::playback_floor_sample(project, sample_rate)?
+            };
         if all_events.is_empty()
             && audio_end == 0
             && performance_end.is_none()

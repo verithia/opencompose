@@ -37,6 +37,8 @@ Choose one suffix. An explicit total stays fixed when you edit the pass length. 
 
 Name each placement you want to group. Selection always travels with the group. The default links are move and duplicate. Include `range` to link boundary edits. A group creates no audio connection. To repeat a section containing several placements, duplicate those placements together. To vary one use of a shared clip, give that placement its own copy of the definition.
 
+If the last instrument placement ends with a rest, playback and whole-project export keep that time. A longer release can still ring out. Rendering a selected range keeps its own endpoints.
+
 ## Split and trim without losing the source
 
 Suppose `walk` lasts 4q and its placement lasts 9q. The arrangement plays two full passes and one quarter of a third. To edit the second pass separately, split at 4q. The left use ends after 4q and the right starts from the same source position for 5q in total.

@@ -716,8 +716,7 @@ fn render_to_buffer_per_track_raw(
         (last_event_time + sample_rate as u64 * 2) as f64 / sample_rate as f64;
     let total_frames = (total_duration_seconds * sample_rate as f64).ceil() as usize;
     let total_frames = total_frames.max(
-        oc_dsl::arrangement::rendered_end_sample(project, sample_rate)?
-            .unwrap_or(0)
+        oc_dsl::arrangement::playback_floor_sample(project, sample_rate)?
             .try_into()
             .map_err(|_| "arrangement length exceeds platform size".to_string())?,
     );

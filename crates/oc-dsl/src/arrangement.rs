@@ -1173,6 +1173,18 @@ pub fn rendered_end_quarter(project: &Project) -> Result<Option<f64>, String> {
     Ok((!arrangement.is_empty()).then_some(arrangement.rendered_end()))
 }
 
+fn phrase_end_quarter(project: &Project, clock: &ProjectClock) -> Result<f64, String> {
+    let mut end = 0.0_f64;
+    for track in &project.tracks {
+        for phrase in &track.phrases {
+            if let Some(range) = &phrase.time_range {
+                end = end.max(clock.quarter_notes_at(&range.end)?);
+            }
+        }
+    }
+    Ok(end)
+}
+
 /// Rendered arrangement length in seconds, or None without sections.
 ///
 /// The clock is the one the arrangement plays: a map point repeated with its
@@ -1192,6 +1204,18 @@ pub fn rendered_end_sample(project: &Project, sample_rate: u32) -> Result<Option
     Ok(Some(
         rendered_clock(project)?.sample_at_quarter(quarter, sample_rate)?,
     ))
+}
+
+/// The written end of the played timeline in frames, before source or
+/// effect tails. Use the section schedule when present. Otherwise lowered
+/// instrument placements keep their pass end in the phrase range, including
+/// rests after the last note. Never expand a prepared timeline a second time.
+pub fn playback_floor_sample(project: &Project, sample_rate: u32) -> Result<u64, String> {
+    if !project.sections.is_empty() {
+        return Ok(rendered_end_sample(project, sample_rate)?.unwrap_or(0));
+    }
+    let clock = ProjectClock::new(&project.properties)?;
+    clock.sample_at_quarter(phrase_end_quarter(project, &clock)?, sample_rate)
 }
 
 /// The clock the arrangement plays: repeated tempo and meter map points move to
@@ -1218,12 +1242,8 @@ pub fn content_end_quarter(project: &Project) -> Result<f64, String> {
     let expanded = expand(project)?;
     let clock = ProjectClock::new(&expanded.properties)?;
     let mut end = rendered_end_quarter(&expanded)?.unwrap_or(0.0);
+    end = end.max(phrase_end_quarter(&expanded, &clock)?);
     for track in &expanded.tracks {
-        for phrase in &track.phrases {
-            if let Some(range) = &phrase.time_range {
-                end = end.max(clock.quarter_notes_at(&range.end)?);
-            }
-        }
         for clip in track.pattern_clips() {
             end = end.max(clock.quarter_notes_at(&clip.time_range.end)?);
         }
