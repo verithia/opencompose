@@ -272,6 +272,64 @@ mod tests {
     }
 
     #[test]
+    fn authored_range_reuses_a_stereo_prefix_after_full_prefix_admission_fails() {
+        // Notes beyond the excerpt exercise the project snapshot admission
+        // limits without requiring a large PCM render.
+        let source = format!(
+            r#"@project "Long score, short selection"
+  tempo: 120
+@preset low | source: builtin, plugin: "builtin.test_tone"
+  params: {{frequency: 220, amplitude: 0.25}}
+@preset high | source: builtin, plugin: "builtin.test_tone"
+  params: {{frequency: 440, amplitude: 0.25}}
+@clip later
+  - line | preset: low
+{}@track first
+  @clip head_a [0q - 1q]
+    - a | preset: low
+      C4 q
+  clip: later [2q - 34q]
+@track second
+  @clip head_b [0q - 1q]
+    - b | preset: high
+      C4 q
+  clip: later [2q - 34q]
+"#,
+            "    C4 1/128q\n".repeat(4096),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state = clip_state_from(&source);
+        let request = |row| RangeRequest {
+            tracks: Some(vec![row]),
+            float_wav: true,
+            ..excerpt()
+        };
+        let output = dir.path().join("selection.wav").display().to_string();
+        let render = |row, expected_hit| {
+            let staged =
+                stage_window(Some(output.clone()), request(row), None, &state, None).unwrap();
+            assert!(staged.cache.has_bounded_range());
+            assert!(staged.cache.fits_selection_cache());
+            assert!(staged.samples.iter().any(|sample| sample.abs() > 0.01));
+            let bits: Vec<_> = staged
+                .samples
+                .iter()
+                .map(|sample| sample.to_bits())
+                .collect();
+            let published = staged.publish(false).unwrap();
+            assert_eq!(published.rendered.tracks, [row]);
+            assert_eq!(published.rendered.cache_hit, expected_hit);
+            bits
+        };
+        let first = render(0, false);
+        assert_eq!(render(0, true), first);
+        let second = render(1, false);
+        assert_ne!(second, first);
+        assert_eq!(render(1, true), second);
+        assert_eq!(render(0, false), first);
+    }
+
+    #[test]
     fn range_publication_rechecks_revision_and_epoch_after_encoding() {
         for rollback in [false, true] {
             let dir = tempfile::tempdir().unwrap();
