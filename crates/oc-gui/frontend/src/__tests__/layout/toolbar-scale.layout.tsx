@@ -18,6 +18,7 @@ import { chromium, type Browser } from "@playwright/test";
 import { invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
+import { panelStore } from "../../stores/panels";
 import { Toolbar } from "../../components/Toolbar";
 import { ResourcesDock } from "../../components/ResourcesPanel";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -369,12 +370,15 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
       it(`${platform} at ${scale}x shares one divider with the authored clip ruler`, async () => {
         const page = await browser.newPage();
         const documentState = vi.spyOn(store, "authored");
+        const resources = vi.spyOn(panelStore, "resourcesOpen");
         const rows = mockStackRow();
         rows.mockReturnValue(store.authoredRows().map(row => ({
           ...row, name: "Main orchestral performance with an exceptionally long track name",
         })));
         try {
-          for (const width of [Math.round(WINDOW_WIDTH / scale), 640]) {
+          const wide = Math.round(WINDOW_WIDTH / scale);
+          for (const [width, open] of [[wide, false], [640, false], [wide, true], [640, true]] as const) {
+            resources.mockReturnValue(open);
             await page.setViewportSize({ width, height: Math.round(900 / scale) });
             documentState.mockReturnValue({
               project: { tracks: [], buses: [] },
@@ -388,7 +392,8 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
               const handle = document.querySelector(".clip-cursor-layer .clip-cursor-head")!;
               const head = handle.getBoundingClientRect();
               const line = document.querySelector(".clip-lines b")!.getBoundingClientRect();
-              const divider = brand.getBoundingClientRect().right;
+              const dock = document.querySelector(".clip-resources")?.getBoundingClientRect();
+              const divider = brand.getBoundingClientRect().right + (dock?.width ?? 0);
               const center = head.left + head.width / 2;
               const beatZero = axis.querySelector(".clip-bars")!.getBoundingClientRect().left;
               const axisButtons = [...document.querySelectorAll<HTMLButtonElement>(".clip-track-tools button")];
@@ -402,6 +407,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                   button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
               };
               return {
+                dockVisible: !!dock && dock.top >= brand.getBoundingClientRect().bottom - .5,
                 originOffsets: [
                   center, line.left + line.width / 2, beatZero,
                   axis.querySelector(".clip-ticks span")!.getBoundingClientRect().left,
@@ -429,8 +435,9 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             if (width === 640) expect(geometry.warningTop).toBeGreaterThanOrEqual(geometry.scrollBottom);
             else expect(geometry.warningTop).toBeUndefined();
             expect(geometry.rowHeights).toEqual([54, 54, 54]);
+            expect(geometry.dockVisible).toBe(open);
             expect(geometry.noSpacer).toBe(true);
-            expect(geometry.axisActions).toBe(true);
+            expect(geometry.axisActions, JSON.stringify({ width, open, geometry })).toBe(true);
             expect(geometry.rowActions).toBe(true);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
@@ -443,6 +450,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
           }
         } finally {
           rows.mockRestore();
+          resources.mockRestore();
           documentState.mockRestore();
           await page.close();
         }

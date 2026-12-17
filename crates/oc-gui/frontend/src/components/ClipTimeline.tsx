@@ -152,7 +152,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const cursorOffset = () => playheadX() - scrollLeft();
   // Only the handle straddling the divider needs to escape the isolated
   // document layer. Keep normal scrolling and dragging local to the ruler.
-  const overDivider = () => props.cursorLayer && !panelStore.resourcesOpen() && cursorOffset() >= 0 && cursorOffset() < cursorWing;
+  const overDivider = () => props.cursorLayer && cursorOffset() >= 0 && cursorOffset() < cursorWing;
   const uses = createMemo(() => {
     const counts = new Map<number, number>();
     for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);

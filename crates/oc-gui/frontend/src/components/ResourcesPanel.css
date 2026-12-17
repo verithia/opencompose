@@ -1,6 +1,8 @@
+.daw-root { --resources-width: var(--track-header-width); }
+
 .clip-resources {
   display: flex;
-  flex: 0 0 var(--track-header-width);
+  flex: 0 0 var(--resources-width);
   box-sizing: border-box;
   margin-top: var(--ruler-height);
   flex-direction: column;
@@ -84,7 +86,6 @@ button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
 .resource-list-row > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .resource-list-row.provider small { white-space: normal; }
 
-.resource-rail button:focus-visible,
 .clip-resources :is(button, input):focus-visible,
 .new-clip-dialog :is(button, input, select):focus-visible {
   outline: 2px solid var(--accent);
@@ -117,13 +118,3 @@ button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
 .new-clip-dialog form { display: grid; gap: 10px; }
 .new-clip-dialog label { display: grid; gap: 4px; }
 .new-clip-dialog footer { display: flex; justify-content: flex-end; gap: 8px; }
-
-@media (max-width: 740px) {
-  .clip-resources {
-    position: absolute;
-    inset: 0 auto 0 30px;
-    z-index: 2;
-    width: min(250px, calc(100% - 30px));
-    box-shadow: var(--shadow-elevated);
-  }
-}
