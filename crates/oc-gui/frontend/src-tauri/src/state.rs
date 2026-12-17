@@ -1507,6 +1507,7 @@ pub struct AppStateInner {
     /// published to. `None` for an untitled document and until a fresh
     /// expectation is captured.
     pub(crate) project_file: Option<crate::project_ownership::FileFingerprint>,
+    pub(crate) project_origin: Option<crate::project_ownership::ProjectOrigin>,
     /// Only overlapping captures need to remember a destination's last written revision.
     save_targets: HashMap<PathBuf, Weak<AtomicU64>>,
     pub(crate) pending_flush: crate::project_persist::PendingFlush,
@@ -1520,6 +1521,7 @@ pub struct AppStateInner {
     /// The workspace this run works in, once the operator has chosen one.
     pub workspace: Option<WorkspaceChoice>,
     pub(crate) workspace_epoch: u64,
+    pub(crate) workspace_forget_epoch: u64,
     pub dirty: bool,
     /// The operator answered Don't Save: the document must never reach the file.
     /// An edit or a project load clears it, because both are about a document
@@ -1722,6 +1724,7 @@ impl AppState {
                 document_start: 0,
                 save_epoch: 0,
                 project_file: None,
+                project_origin: None,
                 save_targets: HashMap::new(),
                 pending_flush: Default::default(),
                 project_lock: None,
@@ -1729,6 +1732,7 @@ impl AppState {
                 session_id: crate::autosave::new_session_id(),
                 workspace: None,
                 workspace_epoch: 0,
+                workspace_forget_epoch: 0,
                 dirty: false,
                 discard_pending: false,
                 discard_epoch: 0,

@@ -952,7 +952,7 @@ fn a_relative_clip_media_path_resolves_on_the_first_project_load() {
     handle.send(RenderCommand::ProjectChanged {
         project: Box::new(project),
         soundfont_path: PathBuf::new(),
-        root: Some(root.clone()),
+        root: Some(super::LoadRoot::Directory(root.clone())),
         warm: true,
     });
     handle
@@ -995,7 +995,7 @@ fn progressive_clip_playback_reports_a_missing_file_at_its_range() {
     handle.send(RenderCommand::ProjectChanged {
         project: Box::new(project),
         soundfont_path: PathBuf::new(),
-        root: Some(root.clone()),
+        root: Some(super::LoadRoot::Directory(root.clone())),
         warm: false,
     });
     let timeout = std::time::Duration::from_secs(5);
@@ -1148,7 +1148,7 @@ fn streaming_seeks_past_a_busy_warp_and_resumes_the_requested_samples() {
         handle.send(RenderCommand::ProjectChanged {
             project: Box::new(project),
             soundfont_path: PathBuf::new(),
-            root: Some(root.clone()),
+            root: Some(super::LoadRoot::Directory(root.clone())),
             warm: false,
         });
         handle.wait_project_loaded(timeout).unwrap();
@@ -1256,7 +1256,7 @@ fn recorded_drum_warp_matches_offline_after_streaming_seeks() {
     handle.send(RenderCommand::ProjectChanged {
         project: Box::new(project),
         soundfont_path: PathBuf::new(),
-        root: Some(root.to_path_buf()),
+        root: Some(super::LoadRoot::Directory(root.to_path_buf())),
         warm: false,
     });
     let timeout = Duration::from_secs(10);
@@ -1468,7 +1468,7 @@ fn a_missing_preset_asset_is_refused_with_the_path_it_tried() {
 
     let handle = RenderThreadHandle::spawn(48_000);
     handle.send(RenderCommand::ProjectChanged {
-        root: Some(root.clone()),
+        root: Some(super::LoadRoot::Directory(root.clone())),
         project: Box::new(project),
         soundfont_path: PathBuf::new(),
         warm: false,
@@ -2720,7 +2720,7 @@ fn measure_streamed_plugin_test_frames(
     let timeout = Duration::from_secs(15);
     let load_start = Instant::now();
     handle.send(RenderCommand::ProjectChanged {
-        root,
+        root: root.map(super::LoadRoot::Directory),
         project: Box::new(project),
         soundfont_path: PathBuf::new(),
         warm: false,
@@ -4852,7 +4852,7 @@ fn record_live_from(
 ) -> LiveRun {
     let handle = RenderThreadHandle::spawn(MEASURE_RATE);
     handle.send(RenderCommand::ProjectChanged {
-        root: root.map(std::path::Path::to_path_buf),
+        root: root.map(|path| super::LoadRoot::Directory(path.to_path_buf())),
         project: Box::new(project.clone()),
         soundfont_path: PathBuf::new(),
         warm: false,

@@ -72,6 +72,12 @@ the same rule: opening one that another process holds keeps the conversation
 the panel already shows. If the project file changes while OpenCompose is
 opening it, try opening it again to load the current file.
 
+If you open a clip project from your file manager or the command line,
+OpenCompose checks whether the file belongs to the workspace you selected
+earlier. A project in a subfolder can then use the same conversations as the
+workspace. Forgetting that folder removes it from consideration. A recent
+folder alone does not determine where your conversations live.
+
 ## Edit history
 
 Each project keeps its edit history in the app data folder, under
@@ -150,6 +156,17 @@ several instruments. The preview shows their notes on one pitch scale. Colours
 blend where parts play the same pitch together. Drum hits have separate rows.
 Dense previews sample notes from each part. Double-click the block and select
 an instrument in the clip editor to see all its notes.
+
+To change a sound, select the instrument and choose **Change preset** in
+the instrument header. Pick a compatible preset from this project. For a
+shared clip, choose **This occurrence** first to change only the selected
+block. The notes and routes stay in place. The replacement supplies its own
+sound and effects. Undo reverses the change in one step.
+
+Finish any pending note or route edit first. The picker supports main
+outputs and kits with matching pad names and notes. If automation, a
+control link or an incoming sidechain depends on the old sound, check its
+target in the source before changing the preset.
 
 Right-click a block or press **Shift+F10** on a focused block or track header.
 When blocks overlap, choose one in the menu, then press **Shift+F10** to edit it.

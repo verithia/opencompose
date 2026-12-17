@@ -2955,3 +2955,108 @@ fn gui_export_worker_override_preserves_cancellation() {
         "{error}"
     );
 }
+
+#[test]
+fn audio_requests_never_adopt_a_replacement_project_directory() {
+    use super::support::TempDir;
+    use crate::commands::{RangeRequest, capture_offline_snapshot, render_range_for_agent};
+    use crate::state::clip_document::Candidate;
+    let dir = TempDir::new("replacement-media");
+    let root = dir.path().join("song");
+    let moved = dir.path().join("moved");
+    let output = dir.path().join("window.wav");
+    let sample = root.join("hit.wav");
+    std::fs::create_dir_all(&root).unwrap();
+    let source = "@project\n@clip hit | sample: \"hit.wav\"\n@track drums\n  clip: hit [0 - 1]\n";
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        inner.audio.enable_simulated_output();
+        crate::commands::install_clip_project(
+            &mut inner,
+            root.join("Song.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    let render = || {
+        render_range_for_agent(
+            output.display().to_string(),
+            RangeRequest {
+                start_s: Some(0.0),
+                end_s: Some(0.1),
+                ..Default::default()
+            },
+            None,
+            &state,
+        )
+    };
+    oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.2; 48_000], 48_000).unwrap();
+    let queued = capture_offline_snapshot(&state, None, &Default::default()).unwrap();
+    let loaded = oc_engine::block_source::prepare_project(&queued.project, Some(&root)).unwrap();
+    let media = crate::commands::shared::ProjectMedia::capture(&state.lock_inner());
+    assert!(
+        loaded
+            .audio_clips()
+            .iter()
+            .any(|clip| std::path::Path::new(&clip.file) == sample)
+    );
+    std::fs::rename(&root, &moved).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    oc_engine::wav::write_stereo_f32_wav(&sample, &vec![0.8; 48_000], 48_000).unwrap();
+    // A Play queued before the rename already has absolute sample paths.
+    {
+        use crate::render_thread::{LoadRoot, RenderCommand, RenderThreadHandle};
+        let worker = RenderThreadHandle::spawn(48_000);
+        worker.send(RenderCommand::ProjectChanged {
+            project: Box::new(loaded),
+            soundfont_path: PathBuf::new(),
+            root: Some(LoadRoot::Document(media)),
+            warm: false,
+        });
+        let error = worker
+            .wait_project_loaded(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.contains("original project folder"), "{error}");
+    }
+    {
+        use crate::commands::transport::{AuthoredPreview, preview_authored_inner};
+        let (base, placement) = {
+            let inner = state.lock_inner();
+            let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+            (
+                crate::commands::shared::DocumentBase::capture(&inner),
+                row.placements[0].id,
+            )
+        };
+        let error =
+            preview_authored_inner(AuthoredPreview::Placement(placement), base, true, &state)
+                .expect_err("clip preview must refuse the replacement sample");
+        assert!(error.contains("original project folder"), "{error}");
+    }
+    assert!(render().is_err(), "range published the other song's sample");
+    assert!(!output.exists());
+    assert!(capture_offline_snapshot(&state, None, &Default::default()).is_err());
+    assert!(crate::commands::transport::play_inner(&state).is_err());
+    assert!(crate::commands::render::render_offline_snapshot(queued).is_err());
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(true);
+        let project = inner.project.clone();
+        inner.audio.preload_project(&project);
+        let worker = inner.audio.render_thread.as_ref().unwrap();
+        let error = worker
+            .wait_project_loaded(Duration::from_secs(5))
+            .unwrap_err();
+        assert!(error.contains("original project folder"), "{error}");
+    }
+    std::fs::remove_file(&sample).unwrap();
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&moved, &root).unwrap();
+    render().unwrap();
+    assert!(output.exists());
+    assert!(capture_offline_snapshot(&state, None, &Default::default()).is_ok());
+    crate::commands::plugin_host::prepare_clap_playback(&state).unwrap();
+}

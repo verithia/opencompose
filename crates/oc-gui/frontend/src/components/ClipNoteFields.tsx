@@ -2,14 +2,14 @@ import { createMemo, createSignal, For, onMount, Show } from "solid-js";
 import { type DraftReader, hasClipDraft, useDocumentDraft } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
-import { midiNoteName } from "../utils/keyswitches";
+import { authoredMidiNoteName, pitchLabel } from "../utils/keyswitches";
 
 const t = i18n.t;
 // An incomplete number and a cleared optional field both serialize as "".
 // Keep the browser's partial entry intact and distinguish it from a reset.
 const numberText = (field: HTMLInputElement) => field.validity.badInput ? null : field.value;
 export type NoteFields = {
-  pitch?: number; pad?: string; velocity?: number; startText: string; gate: string;
+  pitch?: number; spelling?: string; pad?: string; velocity?: number; startText: string; gate: string;
 };
 
 export function ClipNoteFields(props: {
@@ -26,7 +26,9 @@ export function ClipNoteFields(props: {
     const text = key();
     if (!text) return "";
     const pitch = Number(text);
-    return Number.isInteger(pitch) && pitch >= 0 && pitch <= 127 ? midiNoteName(pitch).replace("#", "♯") : "";
+    if (!Number.isInteger(pitch) || pitch < 0 || pitch > 127) return "";
+    const spelling = pitch === initial.pitch && initial.spelling;
+    return pitchLabel(spelling || authoredMidiNoteName(pitch));
   };
   const [start, setStart] = createSignal(initial.startText);
   const [gate, setGate] = createSignal(initial.gate);

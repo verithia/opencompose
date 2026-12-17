@@ -243,6 +243,70 @@ mod tests {
     }
 
     #[test]
+    fn comparison_cancellation_stops_an_active_wav_reader_before_the_missing_payload() {
+        use crate::analysis::{ComparisonCancellation, read_comparison_pair_cancellable};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("truncated.wav");
+        let mut wav = wav_header(&path, 48_000, 1, 24_000);
+        wav.write_all(&vec![0; 12_288 * size_of::<f32>()]).unwrap();
+        drop(wav);
+
+        let flag = AtomicBool::new(false);
+        let checks = AtomicUsize::new(0);
+        let checkpoint = || {
+            if checks.fetch_add(1, Ordering::Relaxed) == 9 {
+                flag.store(true, Ordering::Release);
+            }
+            flag.load(Ordering::Acquire)
+        };
+        let compare = |cancel| {
+            read_comparison_pair_cancellable(
+                &path,
+                &path,
+                None,
+                ComparisonMode::ListeningOnly,
+                cancel,
+            )
+        };
+        let error = compare(ComparisonCancellation::new(&checkpoint))
+            .err()
+            .unwrap();
+        assert!(error.contains("Audio comparison cancelled"), "{error}");
+        assert!(flag.load(Ordering::Acquire));
+        let error = compare(ComparisonCancellation::default()).err().unwrap();
+        assert!(!error.contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    fn comparison_cancellation_keeps_admission_ahead_of_an_unreadable_payload() {
+        use crate::analysis::{ComparisonCancellation, read_comparison_pair_cancellable};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oversized.wav");
+        let frames = (MAX_DECODED_BYTES / (size_of::<f64>() * 2) + 1) as u32;
+        wav_header(&path, 48_000, 1, frames);
+        let compare = |stop| {
+            read_comparison_pair_cancellable(
+                &path,
+                &path,
+                None,
+                ComparisonMode::ListeningOnly,
+                ComparisonCancellation::new(stop),
+            )
+            .err()
+            .unwrap()
+        };
+        let needed = compare(&|| false);
+        assert!(
+            needed.contains("pair exceeds the decoded PCM budget"),
+            "{needed}"
+        );
+        assert_eq!(compare(&|| true), "Audio comparison cancelled");
+    }
+
+    #[test]
     fn comparison_rejects_joint_header_claims_before_either_payload() {
         let directory = tempfile::tempdir().unwrap();
         let left = directory.path().join("left.wav");
@@ -317,12 +381,18 @@ mod tests {
             .iter()
             .fold(0.0_f64, |peak, sample| peak.max(sample.abs()))
             * 0.5;
-        let peak = fft.band_peak(&source, 20.0, 120.0);
+        let peak = fft
+            .band_peak(&source, 20.0, 120.0, Default::default())
+            .unwrap();
         assert!(
             (peak - expected_peak).abs() < 1e-12,
             "{peak} vs {expected_peak}"
         );
-        assert!(fft.band_peak(&source, 120.0, 2000.0) < 1e-12);
+        assert!(
+            fft.band_peak(&source, 120.0, 2000.0, Default::default())
+                .unwrap()
+                < 1e-12
+        );
     }
 
     #[test]

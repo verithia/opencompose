@@ -121,8 +121,10 @@ export const discardRecovery = (path: string) =>
   invoke<void>("discard_recovery", { path });
 export const getDslSource = () => invoke<string>("get_dsl_source");
 export const parseDsl = (source: string) => invoke<Project>("parse_dsl", { source });
-export const clipProject = (path: string, create: boolean, expectedRevision: number, base?: ClipBase) =>
-  invoke<ProjectSnapshot>("clip_project", { path, create, expectedRevision, ...(base && { base }) });
+export const clipProject = (path: string, create: boolean, expectedRevision: number, base?: ClipBase, restoreWorkspace = false) =>
+  invoke<ProjectSnapshot>("clip_project", {
+    path, create, expectedRevision, ...(base && { base }), ...(restoreWorkspace && { restoreWorkspace }),
+  });
 export const updateClipSource = (source: string, expectedRevision: number) =>
   invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
 export type ClockEdit =

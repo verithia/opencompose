@@ -239,10 +239,9 @@ export default function App() {
       const timer = window.setTimeout(() => setSplashDone(true), 1400);
       onCleanup(() => window.clearTimeout(timer));
     }
-    // The workspace is read after the startup project: a file passed on the
-    // command line already scopes the conversations to its directory.
+    // A launch file and its native workspace enter the UI together.
     let disposed = false;
-    const startupReady = store.initStartupProject().then(async supplied => {
+    const startupReady = store.initStartupProject(workspaceStore.publishScope).then(async supplied => {
       const direct = supplied || !!store.filePath()
         || ((onboardingStore.pending() || !languageChosen()) && await hasQueuedProject());
       if (!disposed) {
@@ -461,6 +460,7 @@ export default function App() {
   // Every shortcut is a command; Escape stays here because it belongs to the
   // surface that is open (a take, a dialog, the bottom panel), not to a command.
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (quitPrompt() || store.unsavedPrompt()) return;
     if (onboardingStore.pending() || !languageChosen()) {
       dispatchKeydown(e, setupCommands);
       return;

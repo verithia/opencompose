@@ -16,6 +16,7 @@ import { categoryLabel, deviceDescription, pluginFormatLabel } from "../devices/
 import type { DeviceCategory, DeviceDef } from "../types/devices";
 import { PluginStore } from "./PluginStore";
 import { SampleMarketPanel } from "./SampleMarketPanel";
+import { useDialogFocus } from "./dialogFocus";
 import { useTopmostEscape } from "./modalEscape";
 import "./ResourceBrowser.css";
 
@@ -38,7 +39,9 @@ export function ResourceBrowser(props: { open: boolean; onClose: () => void }) {
 function ResourceBrowserDialog(props: { onClose: () => void }) {
   const [tab, setTab] = createSignal<BrowseTab>("plugins");
 
-  useTopmostEscape(() => props.onClose());
+  let dialog: HTMLDivElement | undefined;
+  const isTopmost = useTopmostEscape(() => props.onClose());
+  useDialogFocus(() => dialog, isTopmost);
 
   return (
     <div
@@ -49,6 +52,8 @@ function ResourceBrowserDialog(props: { onClose: () => void }) {
       }}
     >
       <div
+        ref={dialog}
+        tabIndex={-1}
         class="resource-browser"
         role="dialog"
         aria-modal="true"

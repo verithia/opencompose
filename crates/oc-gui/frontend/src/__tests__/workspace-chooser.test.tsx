@@ -194,6 +194,27 @@ describe("the start surface", () => {
     expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path: "/Users/me/songs/b.ocp", folderOnly: false });
   });
 
+  it.each(["clip", "score"] as const)("only refreshes an active nested %s row, but adopts a picker result", async reader => {
+    const root = "/music";
+    const path = "/music/new/song.ocp";
+    backend.projectsIn[root] = [{ name: "new/song.ocp", path }];
+    await workspaceStore.init();
+    await store.openFile(path, reader);
+    await workspaceStore.open(root);
+    const view = render(() => <WorkspaceChooser />);
+    const selector = reader === "clip" ? ".workspace-project" : ".workspace-project-score";
+    fireEvent.click(view.container.querySelector(selector)!);
+    await waitFor(() => expect(backend.openedFiles).toEqual([path, path]));
+    await settled();
+    expect(workspaceStore.scopePath()).toBe(root);
+    expect(backend.opened).toEqual([root]);
+    // Even picking the same path is explicit file intent, unlike the row.
+    openDialogMock.mockResolvedValueOnce(path);
+    expect(await workspaceStore.openProjectFile(reader)).toBe(true);
+    expect(backend.opened).toEqual([root, path]);
+    expect(invokeMock).toHaveBeenCalledWith("workspace_open", { path, folderOnly: false });
+  });
+
   it("opens the folder the picker returns", async () => {
     openDialogMock.mockResolvedValueOnce("/Users/me/sketches");
     await workspaceStore.init();
@@ -583,6 +604,22 @@ describe("the start surface", () => {
 });
 
 describe("the scope conversations live in", () => {
+  it("keeps a newer folder choice when an OS-open workspace read arrives late", async () => {
+    await workspaceStore.init();
+    let finish!: () => void;
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ path: "/music", chosen: true, detached: false, projects: [] });
+    }));
+    const pending = workspaceStore.publishScope({
+      path: "/music", chosen: true, detached: false, selection_epoch: 1,
+    });
+    expect(workspaceStore.scopePath()).toBe("/music");
+    expect(await workspaceStore.open("/studio/songs")).toBe(true);
+    finish();
+    await pending;
+    expect(workspaceStore.scopePath()).toBe("/studio/songs");
+  });
+
   it("follows the open project while no folder was chosen", async () => {
     backend.path = "/Users/me/a";
     backend.projects = [];
@@ -627,11 +664,19 @@ describe("the app's start surface", () => {
       removeItem: (key: string) => storage.delete(key),
     });
     expect(i18n.hasStoredLocale()).toBe(false);
-    const path = "/music/arrival.ocp";
+    const path = "/music/new/arrival.ocp";
     const original = invokeMock.getMockImplementation()!;
     let pending = delivery === "queue";
     invokeMock.mockImplementation(async (command: string, args?: unknown) => {
       if (command === "take_startup_project") return delivery === "argument" ? path : null;
+      if (command === "clip_project") return {
+        ...await original(command, args) as object,
+        workspace_scope: { path: "/music", chosen: true, detached: false, selection_epoch: 1 },
+      };
+      if (command === "workspace_current" && backend.openedFiles.includes(path)) {
+        return { path: "/music", name: "music", chosen: true, detached: false, selection_epoch: 1,
+          projects: [{ name: "new/arrival.ocp", path }] };
+      }
       if (command === "peek_project_open_request") return pending ? { id: 1, path } : null;
       if (command === "acknowledge_project_open_request") { pending = false; return true; }
       return original(command, args);
@@ -641,6 +686,10 @@ describe("the app's start surface", () => {
     await waitFor(() => expect(store.filePath()).toBe(path));
     await waitFor(() => expect(onboardingStore.pending()).toBe(false));
     expect(backend.openedFiles).toEqual([path]);
+    expect(invokeMock).toHaveBeenCalledWith("clip_project", expect.objectContaining({ path, restoreWorkspace: true }));
+    await waitFor(() => expect(workspaceStore.scopePath()).toBe("/music"));
+    await waitFor(() => expect(workspaceStore.view()?.projects).toEqual([{ name: "new/arrival.ocp", path }]));
+    expect(backend.opened).toEqual([]);
     expect(view.container.querySelector(".language-prompt, .onboarding-card, .onboarding-splash")).toBeNull();
     expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("local_content_scan");
     expect(i18n.hasStoredLocale()).toBe(false);

@@ -3,6 +3,7 @@ import { createEffect, createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { store, type DocumentDecision } from "./project";
+import { workspaceStore } from "./workspace";
 
 interface ProjectOpenRequest { id: number; path: string }
 function request(value: unknown): ProjectOpenRequest | null {
@@ -62,7 +63,10 @@ export function mountOsProjectOpen(startupReady: Promise<unknown>, modal: () => 
             // Duplicate delivery of the current document is only a focus request.
             if ((pending.path !== store.filePath() || !store.authored()) &&
                 await store.confirmDiscardChanges(owner) && alive) {
-              await store.openFile(pending.path, "clip", owner);
+              await store.openFile(pending.path, "clip", owner, {
+                restoreWorkspace: true,
+                publishWorkspace: workspaceStore.publishScope,
+              });
             }
           } finally {
             try {

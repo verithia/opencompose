@@ -234,14 +234,18 @@ impl Store {
         })
     }
 
-    /// Give the note of `from` to `to`: moved for Move Project and a file
-    /// moved outside the app, copied for Save As. Answers whether a note went.
-    pub fn relocate(&self, from: &Path, to: &Path, copy: bool) -> Result<bool, String> {
-        let (from_key, to_key) = (key_for(from), key_for(to));
+    /// Move or copy a note using the source key captured for the document.
+    pub(crate) fn relocate_from_key(
+        &self,
+        from_key: &str,
+        to: &Path,
+        copy: bool,
+    ) -> Result<bool, String> {
+        let to_key = key_for(to);
         if from_key == to_key {
             return Ok(false);
         }
-        let Some(text) = self.read_note(&from_key)? else {
+        let Some(text) = self.read_note(from_key)? else {
             return Ok(false);
         };
         private_fs::write_atomic(&self.note_path(&to_key), text.as_bytes())
@@ -249,7 +253,7 @@ impl Store {
         let mut index = self.read_index();
         let updated = index
             .projects
-            .get(&from_key)
+            .get(from_key)
             .map(|entry| entry.updated.clone())
             .unwrap_or_else(crate::ai::sessions::now);
         index.projects.insert(
@@ -260,8 +264,8 @@ impl Store {
             },
         );
         if !copy {
-            index.projects.remove(&from_key);
-            let _ = std::fs::remove_file(self.note_path(&from_key));
+            index.projects.remove(from_key);
+            let _ = std::fs::remove_file(self.note_path(from_key));
         }
         self.record_index(&mut index);
         Ok(true)

@@ -26,6 +26,8 @@ pub(crate) const SCORE_ONLY: &str =
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClipDocument {
     pub project: authored::Project,
+    #[serde(skip)]
+    pub(crate) inspection_targets: crate::agent_tools::clips::TargetIndex,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
@@ -392,6 +394,7 @@ impl Candidate {
         };
         Self {
             document: ClipDocument {
+                inspection_targets: crate::agent_tools::clips::TargetIndex::new(&project),
                 project,
                 playback_gap,
                 dormant_hosted_automation,
@@ -910,6 +913,7 @@ fn clip_command(name: &str) -> bool {
                 | "clip_sample_settings"
                 | "clip_instrument_sources"
                 | "clip_add_instrument"
+                | "clip_replace_preset"
                 | "new_project_at"
                 | "open_file"
                 | "save_file"

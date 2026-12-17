@@ -3,7 +3,9 @@
 
 use oc_audio::audio_io::StreamSpec;
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -240,7 +242,7 @@ enum PreparedAudition {
 
 struct RequestSnapshot {
     project: Project,
-    root: Option<PathBuf>,
+    media: crate::commands::shared::ProjectMedia,
     revision: u64,
     epoch: u64,
     soundfont_path: Option<PathBuf>,
@@ -362,7 +364,7 @@ pub(crate) fn unique_factory_preset_name(project: &Project, base: &str) -> Strin
 /// ordinary audition uses, without touching the open project.
 pub(crate) struct CandidateRenderContext {
     pub project: Project,
-    pub root: Option<PathBuf>,
+    pub media: crate::commands::shared::ProjectMedia,
     /// Read by the test-only whole-candidate renderer.
     #[cfg(test)]
     pub sample_rate: u32,
@@ -375,11 +377,7 @@ pub(crate) fn candidate_render_context(state: &AppState) -> CandidateRenderConte
     let inner = state.lock_inner();
     CandidateRenderContext {
         project: inner.project.clone(),
-        root: inner
-            .file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf),
+        media: crate::commands::shared::ProjectMedia::capture(&inner),
         #[cfg(test)]
         sample_rate: inner.audio.sample_rate,
         soundfont_path: inner.audio.soundfont_path.clone(),
@@ -399,12 +397,12 @@ pub(crate) fn render_candidate(
 ) -> Result<Vec<f32>, String> {
     let mut project = context.project.clone();
     project.presets.push(factory_preset(name, params, effects));
-    let project = crate::audio::prepare_preset_audition(&project, name, context.root.as_deref())?;
+    let project = crate::audio::prepare_preset_audition(&project, name, context.media.root())?;
     crate::audio::AudioState::render_prepared_audition(
         &project,
         context.sample_rate,
         context.soundfont_path.as_deref(),
-        context.root.as_deref(),
+        context.media.root(),
     )
 }
 
@@ -428,7 +426,7 @@ fn prepare_factory(
     }
     let mut project = context.project.clone();
     project.presets.push(factory_preset(&name, params, effects));
-    let project = crate::audio::prepare_preset_audition(&project, &name, context.root.as_deref())?;
+    let project = crate::audio::prepare_preset_audition(&project, &name, context.media.root())?;
     if !state.audition.is_current(generation) || state.audition.epoch() != context.epoch {
         return Ok(None);
     }
@@ -531,11 +529,7 @@ fn snapshot(state: &AppState, _preset_name: &str) -> RequestSnapshot {
     let project = inner.project.clone();
     RequestSnapshot {
         project,
-        root: inner
-            .file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf),
+        media: crate::commands::shared::ProjectMedia::capture(&inner),
         revision: inner.revision,
         epoch: state.audition.epoch(),
         soundfont_path: inner.audio.soundfont_path.clone(),
@@ -583,7 +577,7 @@ fn prepare(
         }
     }
     let project =
-        crate::audio::prepare_preset_audition(&project, preset_name, request.root.as_deref())?;
+        crate::audio::prepare_preset_audition(&project, preset_name, request.media.root())?;
     if !state.audition.is_current(generation) || state.audition.epoch() != request.epoch {
         return Ok(None);
     }

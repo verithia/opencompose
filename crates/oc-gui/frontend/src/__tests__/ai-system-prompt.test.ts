@@ -32,6 +32,19 @@ const tools = (): ToolDef[] => [
 ];
 
 describe("panel system prompt", () => {
+  it("discovers large clip documents without embedding the source when paging is available", () => {
+    const projectDsl = "private marker" + "x".repeat(90_000);
+    const clips = { ...ctx, clips: true, projectDsl };
+    const prompt = buildSystemPrompt(clips, capabilities, [def("project_get", "project")]);
+    expect(prompt).toContain('project_get {"view":"summary"}');
+    expect(prompt).toContain("expected_content_epoch");
+    expect(prompt).toContain("next_offset");
+    expect(prompt).not.toContain("private marker");
+    expect(prompt).not.toContain("clip_operation");
+    expect(prompt).not.toContain("edit_subtree");
+    expect(buildSystemPrompt(clips, capabilities, [])).toContain(projectDsl);
+  });
+
   it("tells an audio-capable model it can hear, and says nothing about ears otherwise", () => {
     const hearing = { ...capabilities, audioIn: true };
     const heard = buildSystemPrompt(ctx, hearing, tools());

@@ -36,7 +36,7 @@ impl ArgumentError {
             ),
         }
     }
-    fn decode<A: ToolArguments>(value: &Value, source: serde_json::Error) -> Self {
+    pub(crate) fn decode<A: ToolArguments>(value: &Value, source: serde_json::Error) -> Self {
         let schema = schema::<A>();
         let required: Vec<_> = schema["required"]
             .as_array()

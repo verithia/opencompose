@@ -87,6 +87,9 @@ jobs:
           - **Linux**: download the \`.AppImage\` or the \`.deb\`
           - **Windows**: download the \`-setup.exe\` or the \`.msi\`
 
+          For terminal sessions, also download the matching \`OpenCompose-CLI-*.zip\` for your platform.
+          Follow the [terminal guide](https://github.com/${GITHUB_REPOSITORY}/blob/$TAG/docs/terminal-sessions.md) to select the desktop host.
+
           Verify a download with \`SHA256SUMS.txt\`.
           EOF
           gh release create "$TAG" dist/* \

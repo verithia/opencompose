@@ -2,6 +2,7 @@
 //! itself reach a protected folder or an offline volume, so only a requested
 //! scan compares the saved key with live directories, bundles and receipts.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -112,21 +113,63 @@ pub fn waiting_folder() -> Option<String> {
     lock(&WAITING).clone()
 }
 
-struct BudgetedDirectoryAccess(crate::directory_reader::DirectoryReader<DirectoryListing>);
+type PluginDirectoryReader = crate::directory_reader::DirectoryReader<DirectoryListing>;
 
-impl BudgetedDirectoryAccess {
-    fn new() -> Self {
-        Self(crate::directory_reader::DirectoryReader::new(
-            "plugin-directory-reader",
-            std::sync::Arc::new(|path, _| oc_host::DirectDirectoryAccess.list(path)),
-        ))
+fn plugin_directory_reader() -> PluginDirectoryReader {
+    PluginDirectoryReader::new(
+        "plugin-directory-reader",
+        std::sync::Arc::new(|path, _| oc_host::DirectDirectoryAccess.list(path)),
+    )
+}
+
+struct PluginDirectoryState {
+    reader: PluginDirectoryReader,
+    refused: HashSet<PathBuf>,
+}
+
+fn saved_directory_state() -> &'static Mutex<PluginDirectoryState> {
+    static STATE: OnceLock<Mutex<PluginDirectoryState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(PluginDirectoryState {
+            reader: plugin_directory_reader(),
+            refused: HashSet::new(),
+        })
+    })
+}
+
+struct BudgetedDirectoryAccess<'a> {
+    reader: &'a mut PluginDirectoryReader,
+    refused: HashSet<PathBuf>,
+}
+
+impl<'a> BudgetedDirectoryAccess<'a> {
+    fn new(
+        reader: &'a mut PluginDirectoryReader,
+        previous: Option<&InventorySnapshot>,
+        force: bool,
+    ) -> Self {
+        let refused = if force {
+            HashSet::new()
+        } else {
+            previous
+                .into_iter()
+                .flat_map(|snapshot| &snapshot.roots)
+                .flat_map(|root| &root.failures)
+                .filter(|failure| failure.kind == oc_host::RootFailureKind::PermissionDenied)
+                .map(|failure| PathBuf::from(&failure.path))
+                .collect()
+        };
+        Self { reader, refused }
     }
 }
 
-impl DirectoryAccess for BudgetedDirectoryAccess {
+impl DirectoryAccess for BudgetedDirectoryAccess<'_> {
     fn list(&mut self, path: &Path) -> DirectoryListing {
         use crate::directory_reader::{DIRECTORY_BUDGET, WAIT_NOTICE, Wait};
-        let listing = self.0.list(
+        if self.refused.contains(path) {
+            return DirectoryListing::failed(DirectoryOutcome::Refused);
+        }
+        let listing = self.reader.list(
             path,
             0,
             &Wait {
@@ -136,7 +179,12 @@ impl DirectoryAccess for BudgetedDirectoryAccess {
             },
         );
         *lock(&WAITING) = None;
-        listing.unwrap_or_else(|| DirectoryListing::failed(DirectoryOutcome::TimedOut))
+        let listing =
+            listing.unwrap_or_else(|| DirectoryListing::failed(DirectoryOutcome::TimedOut));
+        if listing.outcome == DirectoryOutcome::Refused {
+            self.refused.insert(path.to_path_buf());
+        }
+        listing
     }
 }
 
@@ -144,7 +192,7 @@ impl DirectoryAccess for BudgetedDirectoryAccess {
 fn key_now() -> InventoryKey {
     let observations = oc_host::walk_plugin_roots(
         &oc_host::plugin_scan_roots(),
-        &mut BudgetedDirectoryAccess::new(),
+        &mut BudgetedDirectoryAccess::new(&mut plugin_directory_reader(), None, false),
     );
     key_for(
         &observations,
@@ -162,6 +210,7 @@ fn key_for(
     tests::check_live_access();
     let paths: std::collections::BTreeSet<_> = observations
         .iter()
+        .filter(|root| root.access == RootAccess::Complete)
         .flat_map(|root| &root.bundles)
         .map(|bundle| &bundle.path)
         .collect();
@@ -339,6 +388,41 @@ pub fn rescan() -> Vec<oc_host::PluginInfo> {
     discover(true)
 }
 
+/// Read configured plugin roots through the same bounded folder owner for
+/// inventory and storage. Only an explicit inventory rescan retries refusals.
+pub(crate) fn observe_plugin_roots(
+    previous: Option<&InventorySnapshot>,
+    retry_denied: bool,
+) -> Vec<RootObservation> {
+    observe_roots(
+        &oc_host::plugin_scan_roots(),
+        &mut lock(saved_directory_state()),
+        previous,
+        retry_denied,
+    )
+}
+
+fn observe_roots(
+    roots: &[oc_host::PluginFolder],
+    state: &mut PluginDirectoryState,
+    previous: Option<&InventorySnapshot>,
+    retry_denied: bool,
+) -> Vec<RootObservation> {
+    let PluginDirectoryState { reader, refused } = state;
+    let mut access = BudgetedDirectoryAccess::new(reader, previous, retry_denied);
+    if !retry_denied {
+        access.refused.extend(refused.drain());
+    }
+    let observed = oc_host::walk_plugin_roots(roots, &mut access);
+    *refused = observed
+        .iter()
+        .flat_map(|root| &root.failures)
+        .filter(|failure| failure.kind == oc_host::RootFailureKind::PermissionDenied)
+        .map(|failure| PathBuf::from(&failure.path))
+        .collect();
+    observed
+}
+
 /// The normal scan honours quarantine and reuses an unchanged inventory.
 /// A concurrent full scan fulfils both requests. A normal scan cannot replace
 /// an explicit request to retry previously quarantined bundles.
@@ -349,10 +433,8 @@ pub fn discover(force: bool) -> Vec<oc_host::PluginInfo> {
         return plugins();
     }
     let generation = oc_host::published_scan_generation();
-    let observations = oc_host::walk_plugin_roots(
-        &oc_host::plugin_scan_roots(),
-        &mut BudgetedDirectoryAccess::new(),
-    );
+    let previous = oc_host::published_scan_snapshot();
+    let observations = observe_plugin_roots(previous.as_deref(), force);
     let receipt_file = plugin_store::receipts_path();
     let runtime_root = plugin_store::separator_runtime::root();
     let mut key = key_for(
@@ -380,7 +462,6 @@ pub fn discover(force: bool) -> Vec<oc_host::PluginInfo> {
         return plugins();
     }
     let scan = oc_host::scan_observed_plugins(observations, force);
-    let previous = oc_host::published_scan_snapshot();
     let snapshot =
         oc_host::merge_inventory(previous.as_deref(), &scan.roots, &scan.plugins, generation);
     let Some(published) = oc_host::install_plugin_inventory_snapshot(snapshot, generation) else {
@@ -428,6 +509,75 @@ fn store(key: InventoryKey, snapshot: InventorySnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_incomplete_plugin_walk_cannot_request_bundle_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("Uninspected.vst3"), b"fixture").unwrap();
+        let folders = [oc_host::PluginFolder {
+            path: directory.path().to_string_lossy().into_owned(),
+            origin: oc_host::FolderOrigin::User,
+        }];
+        let mut roots = oc_host::walk_plugin_roots(&folders, &mut oc_host::DirectDirectoryAccess);
+        assert_eq!(key_for(&roots, None, None).bundles.len(), 1);
+        roots[0].access = RootAccess::Incomplete;
+        assert!(key_for(&roots, None, None).bundles.is_empty());
+    }
+
+    #[test]
+    fn a_revoked_plugin_folder_stays_refused_until_an_explicit_retry() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let folder = tempfile::tempdir().unwrap();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let reads = Arc::new(AtomicU64::new(0));
+        let expected = folder.path().to_owned();
+        let reader = PluginDirectoryReader::new("test-plugin-reader", {
+            let allowed = Arc::clone(&allowed);
+            let reads = Arc::clone(&reads);
+            Arc::new(move |path, _| {
+                assert_eq!(path, expected);
+                reads.fetch_add(1, Ordering::Relaxed);
+                if allowed.load(Ordering::Relaxed) {
+                    oc_host::DirectDirectoryAccess.list(path)
+                } else {
+                    DirectoryListing::failed(DirectoryOutcome::Refused)
+                }
+            })
+        });
+        let roots = [oc_host::PluginFolder {
+            path: folder.path().to_string_lossy().into_owned(),
+            origin: oc_host::FolderOrigin::User,
+        }];
+        let mut state = PluginDirectoryState {
+            reader,
+            refused: HashSet::new(),
+        };
+        let mut walk = |previous: Option<&InventorySnapshot>, force| {
+            let observations = observe_roots(&roots, &mut state, previous, force);
+            oc_host::merge_inventory(previous, &observations, &[], 0)
+        };
+
+        let previous = walk(None, false);
+        assert_eq!(previous.roots[0].access, RootAccess::Complete);
+        allowed.store(false, Ordering::Relaxed);
+        let denied = walk(Some(&previous), false);
+        assert_eq!(denied.roots[0].access, RootAccess::Incomplete);
+        assert_eq!(
+            denied.roots[0].failures[0].kind,
+            oc_host::RootFailureKind::PermissionDenied
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        let still_denied = walk(None, false);
+        assert_eq!(still_denied.roots[0].failures, denied.roots[0].failures);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        allowed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            walk(Some(&still_denied), true).roots[0].access,
+            RootAccess::Complete
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+    }
 
     // Fail before probing any real plugin folders, even if the result would
     // merely mark the cache stale and return the same visible metadata.

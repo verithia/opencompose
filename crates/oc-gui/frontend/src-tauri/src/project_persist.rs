@@ -114,6 +114,7 @@ struct Publication {
     source: String,
     path: PathBuf,
     base: Option<FileFingerprint>,
+    origin: Option<crate::project_ownership::ProjectOrigin>,
 }
 
 /// What a publication left on disk, for the caller that records the marker.
@@ -271,6 +272,7 @@ fn snapshot_for_publish(inner: &AppStateInner) -> Result<Option<Publication>, St
         source: inner.dsl_source.clone(),
         path,
         base: inner.project_file.clone(),
+        origin: inner.project_origin.clone(),
     }))
 }
 
@@ -280,13 +282,7 @@ fn publish_captured(
     expected: Option<&str>,
     permit: Option<&Permit>,
 ) -> Result<Option<PublishResult>, String> {
-    let Some(Publication {
-        project,
-        source,
-        path,
-        base,
-    }) = publication
-    else {
+    let Some(publication) = publication else {
         return Ok(None);
     };
     let _publishing = PUBLISH_LOCK
@@ -294,7 +290,9 @@ fn publish_captured(
         .unwrap_or_else(|error| error.into_inner());
     // Captures may have been superseded before acquiring PUBLISH_LOCK.
     drop(admit(permit)?);
-    match publish(&project, &source, &path, base.as_ref(), expected, permit) {
+    let result = publish(&publication, expected, permit);
+    let path = publication.path;
+    match result {
         Ok(Published::Current(fingerprint)) => Ok(Some(PublishResult {
             bytes: None,
             path,
@@ -445,14 +443,26 @@ fn mark_stale(result: &mut serde_json::Value, reason: &str) {
 
 /// Write `source` to `path`, keeping the content it replaces in one backup.
 fn publish(
-    project: &Project,
-    source: &str,
-    path: &Path,
-    base: Option<&FileFingerprint>,
+    publication: &Publication,
     expected: Option<&str>,
     permit: Option<&Permit>,
 ) -> Result<Published, String> {
     use oc_audio::bounded_file::{FileAccess, ReadError};
+    let Publication {
+        project,
+        source,
+        path,
+        base,
+        origin,
+    } = publication;
+    if origin
+        .as_ref()
+        .is_some_and(|origin| !origin.recover_resource_directory(path))
+    {
+        return Err(
+            "The original project folder changed. Choose another folder for Save As.".into(),
+        );
+    }
     let (previous, observed) = match read_project_file(path) {
         Ok(read) => read,
         Err(ReadError::Io(FileAccess::Missing, _))
@@ -465,6 +475,7 @@ fn publish(
                 path,
                 None,
                 FileExpectation::Absent,
+                origin.as_ref(),
             )
             .map_err(|error| format!("could not write the project file: {error}"))?;
             let _commit = admit(permit)?;
@@ -478,7 +489,9 @@ fn publish(
             return Err(format!("could not read the previous project: {message}"));
         }
     };
-    if base.is_some_and(|base| &observed.fingerprint != base)
+    if base
+        .as_ref()
+        .is_some_and(|base| &observed.fingerprint != base)
         || expected.is_some_and(|expected| observed.fingerprint.hex_digest() != expected)
     {
         return Err("The project file changed before saving.".into());
@@ -493,6 +506,7 @@ fn publish(
         path,
         None,
         FileExpectation::Observed(Arc::new(observed)),
+        origin.as_ref(),
     )
     .map_err(|error| format!("could not stage the project file: {error}"))?;
     let fingerprint = with_backup(&backup_path(path), &previous, permit, || {

@@ -423,6 +423,12 @@ fn fixture_plugin_root() -> Option<std::path::PathBuf> {
 /// than one way is listed once, under its first origin: standard, then the
 /// extra locations of [`known_folders`], then the user's own.
 pub fn plugin_search_folders() -> Vec<PluginFolder> {
+    plugin_search_folders_with(known_folders::plugin_folders)
+}
+
+fn plugin_search_folders_with(
+    extra_folders: impl FnOnce() -> Vec<known_folders::KnownFolder>,
+) -> Vec<PluginFolder> {
     #[cfg(feature = "test-support")]
     if let Some(root) = fixture_plugin_root() {
         return vec![PluginFolder {
@@ -437,7 +443,7 @@ pub fn plugin_search_folders() -> Vec<PluginFolder> {
             origin: FolderOrigin::Standard,
         })
         .collect();
-    let known = known_folders::plugin_folders().into_iter().map(|folder| {
+    let known = extra_folders().into_iter().map(|folder| {
         let origin = match folder.source {
             known_folders::KnownSource::Convention => FolderOrigin::Convention,
             known_folders::KnownSource::Environment => FolderOrigin::Environment,
@@ -522,7 +528,7 @@ pub fn standard_plugin_search_paths() -> Vec<String> {
 
 /// The unified search roots, including LV2 embedder and architecture roots.
 pub fn plugin_scan_roots() -> Vec<PluginFolder> {
-    let mut roots = plugin_search_folders();
+    let mut roots = plugin_search_folders_with(known_folders::plugin_folder_candidates);
     for path in lv2::search_paths() {
         let path = display_path(&path);
         if !roots.iter().any(|root| root.path == path) {
@@ -552,8 +558,11 @@ pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> Pl
         if force {
             vst2_bridge::allow_setup_retry();
         }
+        // An incomplete root cannot authorize a new inventory entry. Do not
+        // probe the partial bundle list again after losing folder access.
         let files = roots
             .iter()
+            .filter(|root| root.access == RootAccess::Complete)
             .flat_map(|root| &root.bundles)
             .map(|bundle| (bundle.path().to_owned(), bundle.format))
             .collect();
@@ -562,7 +571,11 @@ pub fn scan_observed_plugins(mut roots: Vec<RootObservation>, force: bool) -> Pl
         report = isolated_report;
         plugins.extend(external);
         let mut metadata_outcomes = HashMap::new();
-        for bundle in roots.iter_mut().flat_map(|root| &mut root.bundles) {
+        for bundle in roots
+            .iter_mut()
+            .filter(|root| root.access == RootAccess::Complete)
+            .flat_map(|root| &mut root.bundles)
+        {
             if let Some(outcome) = native_outcomes.get(&bundle.path) {
                 bundle.outcome = *outcome;
                 continue;

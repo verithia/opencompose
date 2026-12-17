@@ -180,11 +180,7 @@ fn preview_pattern_inner(
         (
             generation,
             inner.project.clone(),
-            inner
-                .file_path
-                .as_deref()
-                .and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf),
+            super::shared::ProjectMedia::capture(&inner),
             inner.audio.audio_io.spec(),
             inner.audio.soundfont_path.clone().unwrap_or_default(),
             inner.audio.audio_io.clone(),
@@ -192,7 +188,8 @@ fn preview_pattern_inner(
     };
     let result: Result<(), String> = (|| {
         let audition = audio::pattern_audition_project(&project, &pattern_name)?;
-        let project = oc_engine::block_source::prepare_project(&audition, root.as_deref())?;
+        let project =
+            oc_engine::block_source::prepare_project(&audition, root.for_score(&audition)?)?;
         if !state.audition.is_current(generation) {
             return Ok(());
         }
@@ -317,6 +314,10 @@ pub(super) fn preview_track_inner(
     }
     state.lock_inner().require_playback()?;
     let prepared = prepare_clap_playback(state)?;
+    let resource_root = prepared
+        .media
+        .for_score(&prepared.project)?
+        .map(std::path::Path::to_owned);
     let mut inner = state.lock_inner();
     inner.require_playback()?;
     if !prepared.matches(&inner) {
@@ -330,11 +331,6 @@ pub(super) fn preview_track_inner(
 
     let project = prepared.project;
     let warnings = prepared.warnings;
-    let resource_root = inner
-        .file_path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf);
     // Native editor state is already embedded in this immutable project.
     let mut instances = std::collections::HashMap::new();
 
@@ -468,11 +464,7 @@ fn preview_block_inner(
             }
             Ok((
                 project,
-                inner
-                    .file_path
-                    .as_deref()
-                    .and_then(std::path::Path::parent)
-                    .map(std::path::Path::to_path_buf),
+                super::shared::ProjectMedia::capture(&inner),
                 inner.audio.audio_io.spec(),
                 inner.audio.soundfont_path.clone().unwrap_or_default(),
                 inner.audio.audio_io.clone(),
@@ -501,7 +493,7 @@ fn preview_block_inner(
             )?,
         };
         let prepared =
-            oc_engine::block_source::prepare_project(&project, resource_root.as_deref())?;
+            oc_engine::block_source::prepare_project(&project, resource_root.for_score(&project)?)?;
         if !state.audition.is_current(generation) {
             return Ok(warnings);
         }
@@ -568,7 +560,7 @@ pub(super) fn preview_authored_inner(
         AuthoredPreview::Track(id) => (Some(id), None),
         AuthoredPreview::Placement(id) => (None, Some(id)),
     };
-    let (input, root, output, io, generation, cancel, epoch) = {
+    let (input, media, output, io, generation, cancel, epoch) = {
         let mut inner = state.lock_inner();
         if !base.matches(&inner) || inner.transaction.is_some() {
             return Err(STALE.into());
@@ -606,7 +598,7 @@ pub(super) fn preview_authored_inner(
         let (generation, cancel) = inner.begin_authored_audition(&label, start_paused)?;
         (
             input,
-            super::shared::project_root(&inner),
+            super::shared::ProjectMedia::capture(&inner),
             inner.audio.authored_preview_output(),
             inner.audio.audio_io.clone(),
             generation,
@@ -621,10 +613,15 @@ pub(super) fn preview_authored_inner(
             &input,
             tracks.as_slice(),
             placements.as_slice(),
-            root.as_deref(),
+            media.root(),
             Some(&cancel),
         )
-        .map_err(|error| error.to_string())?
+        .map_err(|error| match error {
+            oc_engine::clip_preview::Error::ResourceRoot if media.path.is_some() => {
+                super::shared::ProjectMedia::MISSING_FOLDER.to_owned()
+            }
+            other => other.to_string(),
+        })?
         .ok_or("Expected a preview selection")?;
         if !current() {
             return Err(STALE.into());
@@ -643,7 +640,7 @@ pub(super) fn preview_authored_inner(
         {
             return Err("The selection has an invalid playback range".into());
         }
-        let score = oc_engine::block_source::prepare_project(&score, root.as_deref())?;
+        let score = oc_engine::block_source::prepare_project(&score, media.for_score(&score)?)?;
         if !current() {
             return Err(STALE.into());
         }
@@ -733,6 +730,10 @@ fn play_with_take_policy(
         }
     }
     let prepared = prepare_clap_playback(state)?;
+    let resource_root = prepared
+        .media
+        .for_score(&prepared.project)?
+        .map(std::path::Path::to_owned);
     let mut inner = state.lock_inner();
     if !prepared.matches(&inner) {
         return Err("The project changed during native playback preparation; retry".into());
@@ -744,11 +745,6 @@ fn play_with_take_policy(
     state.audition.cancel_all();
     let mut warnings = collect_plugin_render_warnings(&prepared.project);
     warnings.extend(prepared.warnings);
-    let resource_root = inner
-        .file_path
-        .as_deref()
-        .and_then(std::path::Path::parent)
-        .map(std::path::Path::to_path_buf);
     let project = &prepared.project;
     let audio = &mut inner.audio;
     let mut plugin_instances = std::collections::HashMap::new();

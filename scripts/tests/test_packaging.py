@@ -1,5 +1,6 @@
 """Keep the packaged bundles within their distribution and size policy."""
 
+import importlib.util
 import json
 import os
 import plistlib
@@ -8,7 +9,9 @@ import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TAURI = ROOT / "crates/oc-gui/frontend/src-tauri"
@@ -50,6 +53,173 @@ class ProjectFileAssociationTests(unittest.TestCase):
         template = (TAURI / self.bundle["linux"]["deb"]["desktopTemplate"]).read_text()
         self.assertIn("Exec={{exec}} %f", template.splitlines())
         self.assertIn("MimeType={{mime_type}};", template.splitlines())
+
+
+class TerminalPackageTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("package_cli", ROOT / "scripts/package-cli.py")
+        self.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.cli)
+        self.version = json.loads((TAURI.parent / "package.json").read_text())["version"]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.binary = self.root / "terminal fixture"
+        self.binary.write_bytes(b"client")
+        self.binary.chmod(0o755)
+        self.out = self.root / "downloads"
+
+    def test_distinct_downloads_verify_extracted_executable_and_include_notices(self):
+        def inspect(client, host, work, version):
+            self.assertEqual(client.parent, work)
+            self.assertNotEqual(client, self.binary)
+            self.assertEqual(client.read_bytes(), b"client")
+            self.assertEqual(version, self.version)
+
+        with (
+            mock.patch.object(subprocess, "check_output", return_value=f"ocp {self.version}"),
+            mock.patch.object(self.cli, "check_session", side_effect=inspect) as check,
+        ):
+            for platform in self.cli.PLATFORMS:
+                with self.subTest(platform=platform):
+                    archive = self.cli.package(self.binary, self.binary, platform, self.out)
+                    self.assertEqual(archive.name, f"OpenCompose-CLI-{self.version}-{platform}.zip")
+                    name = "ocp.exe" if platform == "Windows-x86_64" else "ocp"
+                    with zipfile.ZipFile(archive) as contents:
+                        self.assertCountEqual(contents.namelist(), [name, "LICENSE", "THIRD_PARTY_LICENSES.txt"])
+                        self.assertEqual(contents.read("LICENSE"), (ROOT / "LICENSE").read_bytes())
+                        self.assertTrue(contents.read("THIRD_PARTY_LICENSES.txt"))
+            self.assertEqual(check.call_count, 3)
+
+    def test_wrong_client_version_never_starts_host_or_publishes_zip(self):
+        with (
+            mock.patch.object(subprocess, "check_output", return_value="ocp incompatible"),
+            mock.patch.object(self.cli, "check_session") as launch,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "version"):
+                self.cli.package(self.binary, self.binary, "Linux-x86_64", self.out)
+            launch.assert_not_called()
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_extracts_and_selects_the_native_installer_payload(self):
+        for platform, directory, installer, relative_host, tool in (
+            ("Linux-x86_64", "deb", "OpenCompose.deb", "usr/bin/oc-gui", "dpkg-deb"),
+            ("Windows-x86_64", "msi", "OpenCompose.msi", "PFiles/OpenCompose/oc-gui.exe", "msiexec.exe"),
+        ):
+            with self.subTest(platform=platform):
+                bundles = self.root / directory
+                bundles.mkdir()
+                (bundles / installer).touch()
+                work = self.root / platform
+                work.mkdir()
+                host = work / "desktop" / relative_host
+
+                def extract(command, *, timeout):
+                    self.assertEqual(command[0], tool)
+                    self.assertIn((bundles / installer).resolve(), command)
+                    if directory == "msi":
+                        self.assertIn(f"TARGETDIR={work / 'desktop'}", command)
+                    else:
+                        self.assertEqual(command[-1], work / "desktop")
+                    host.parent.mkdir(parents=True)
+                    host.touch(mode=0o755)
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(subprocess, "run", side_effect=extract):
+                    self.assertEqual(self.cli.extract_host(self.root, platform, work), host)
+
+    def test_extraction_rejects_missing_installer_failed_command_and_missing_host(self):
+        bundles = self.root / "deb"
+        bundles.mkdir()
+        with mock.patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "one desktop installer"):
+                self.cli.extract_host(self.root, "Linux-x86_64", self.root)
+            run.assert_not_called()
+        (bundles / "OpenCompose.deb").touch()
+        work = self.root / "failed"
+        work.mkdir()
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2)):
+            with self.assertRaisesRegex(RuntimeError, "exit code 2"):
+                self.cli.extract_host(self.root, "Linux-x86_64", work)
+        work = self.root / "empty"
+        work.mkdir()
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            with self.assertRaisesRegex(RuntimeError, "one native desktop host"):
+                self.cli.extract_host(self.root, "Linux-x86_64", work)
+
+    def test_wait_for_host_exit_is_bounded(self):
+        endpoint = self.root / "agent.json"
+        endpoint.touch()
+        with mock.patch.object(self.cli.time, "monotonic", side_effect=[0, 16]):
+            with self.assertRaisesRegex(RuntimeError, "endpoint on exit"):
+                self.cli.wait_for_host_exit(endpoint)
+
+    def test_client_timeout_does_not_report_the_command_or_its_output(self):
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["private"], 55)):
+            with self.assertRaisesRegex(RuntimeError, "^Session start timed out$") as caught:
+                self.cli.check_session(self.binary, self.binary, self.root, self.version)
+            self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_malformed_client_output_stays_private(self):
+        def malformed(command, **options):
+            return subprocess.CompletedProcess(command, 0, b"\xffprivate")
+
+        with mock.patch.object(subprocess, "run", side_effect=malformed):
+            with self.assertRaisesRegex(RuntimeError, "^Session start returned invalid JSON$") as caught:
+                self.cli.check_session(self.binary, self.binary, self.root, self.version)
+            self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_restart_uses_the_conversation_and_binds_to_a_fresh_host(self):
+        def reply(host):
+            return {
+                "ok": True,
+                "mode": "standalone",
+                "clips": True,
+                "version": self.version,
+                "host": host,
+                "session": "conversation",
+            }
+
+        stop = {"ok": True, "shutdown": True}
+        replies = [reply("first"), {"ok": True}, stop, reply("second"), {"ok": True}, stop]
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=[subprocess.CompletedProcess([], 0, json.dumps(row).encode()) for row in replies],
+        ) as run:
+            self.cli.check_session(self.binary, self.binary, self.root, self.version)
+        restart = run.call_args_list[3].args[0]
+        self.assertNotIn("--host", restart)
+        self.assertNotIn("--title", restart)
+        self.assertEqual(restart[-2:], ["--session", "conversation"])
+        self.assertEqual(run.call_args.args[0][-5:], ["--host", "second", "--session", "conversation", "shutdown"])
+
+    def test_status_failure_still_shuts_down_only_the_bound_host(self):
+        replies = [
+            {
+                "ok": True,
+                "session": "conversation",
+                "host": "instance",
+                "version": self.version,
+                "mode": "standalone",
+                "clips": True,
+            },
+            {"ok": False},
+            {"ok": True, "shutdown": True},
+        ]
+
+        def invoke(command, **options):
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            self.assertTrue(options["capture_output"])
+            return subprocess.CompletedProcess(command, 0, json.dumps(replies.pop(0)).encode())
+
+        with mock.patch.object(subprocess, "run", side_effect=invoke) as run:
+            with self.assertRaisesRegex(RuntimeError, "status"):
+                self.cli.check_session(self.binary, self.binary, self.root, self.version)
+            self.assertEqual(
+                run.call_args.args[0][-5:], ["--host", "instance", "--session", "conversation", "shutdown"]
+            )
+            self.assertEqual(run.call_args.kwargs["env"]["OPENCOMPOSE_CONFIG_DIR"], str(self.root / "profile"))
 
 
 class WindowsPackagingTests(unittest.TestCase):

@@ -665,6 +665,7 @@ function showClipEditor(id: number) {
     panelStore.bringToFront("clips");
   } else panelStore.openBottom("clips");
   const editor = document.querySelector<HTMLElement>(".clip-editor");
+  editor?.dispatchEvent(new CustomEvent("oc:show-clip-roll"));
   editor?.focus({ preventScroll: true });
 }
 

@@ -4,14 +4,75 @@ Use `ocp session` to give a script or external model one workspace, project
 and conversation. You control the reasoning loop. Tool calls need no model,
 provider key, microphone or playback device.
 
-Use matching builds of `ocp` and the native host. In a checkout, build them
-with `cargo build -p oc-cli -p oc-gui` and put the build directory on
-`PATH`. By default `ocp` looks for `oc-gui` beside it. With a packaged app,
-give `start` the path of its trusted executable with `--host-bin PATH`.
+## Get a matching CLI
+
+Download `OpenCompose-CLI-<version>-<platform>.zip` from the same release as
+your installed desktop app. Choose `macOS-universal`, `Linux-x86_64` or
+`Windows-x86_64`. Verify the ZIP against the release's `SHA256SUMS.txt`.
+Extract it and run `ocp` (or `ocp.exe` on Windows) from that folder or by its
+full path. The ZIP contains the CLI, `LICENSE` and
+`THIRD_PARTY_LICENSES.txt` at its root. Install the desktop app separately.
+To run `ocp` by name from any directory, add the extracted folder to `PATH`
+yourself.
+
+For a standalone session, add `--host-bin PATH` to `ocp session start` and
+give it the path to the native desktop executable.
+
+- **macOS.** Use the executable inside `OpenCompose.app/Contents/MacOS/`.
+  Look up its filename in the `CFBundleExecutable` entry of
+  `OpenCompose.app/Contents/Info.plist`.
+- **Linux.** Use the executable installed by the `.deb` package. The AppImage
+  launcher may run the host as a different process, which prevents the CLI
+  from confirming that it started the host.
+- **Windows.** Use the installed desktop app's native `.exe`.
+
 The host uses the desktop runtime without creating a webview. On Linux it
 still needs a graphical session.
 
+## Try the installed app and CLI on macOS
+
+Save a clip project and quit OpenCompose to release the project lock.
+In Terminal, run this example in Bash.
+Set `project` to the saved `.ocp` file and `cli` to the extracted
+executable. The example assumes you installed the app in `/Applications`.
+It starts a read-only session with a separate profile and an automatically
+assigned loopback port. The subshell shuts the host down on exit. Your
+session data stays in the demo profile under Application Support. Let
+OpenCompose create the profile folder. It refuses to use an existing
+folder without its private profile marker.
+
+```sh
+(
+    set -e
+    project="$HOME/Documents/OpenCompose/Sketch.ocp"
+    cli="$HOME/Downloads/OpenCompose-CLI/ocp"
+    app="/Applications/OpenCompose.app"
+
+    executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
+    export OPENCOMPOSE_CONFIG_DIR="$HOME/Library/Application Support/OpenCompose-CLI-Demo"
+    mkdir -p "$HOME/Library/Application Support"
+    export OPENCOMPOSE_AGENT_PORT=0
+
+    scope=(--workspace "$(dirname "$project")" --project "$project")
+    ready=$("$cli" session "${scope[@]}" start \
+        --host-bin "$app/Contents/MacOS/$executable" --title Sketch) || {
+        plutil -extract code raw - <<<"$ready" >&2
+        exit 1
+    }
+    host=$(plutil -extract host raw - <<<"$ready")
+    conversation=$(plutil -extract session raw - <<<"$ready")
+    session() {
+        "$cli" session "${scope[@]}" --host "$host" --session "$conversation" "$@"
+    }
+    trap 'session shutdown' EXIT
+    session status
+)
+```
+
 ## Start and inspect a clip project
+
+Build both binaries with `cargo build -p oc-cli -p oc-gui` and put the build
+directory on `PATH`. By default `ocp` looks for `oc-gui` beside itself.
 
 Run this example from a checkout with Bash, Python 3 and jq. Use a new
 profile directory so your regular settings and conversations stay separate.
@@ -39,8 +100,34 @@ session tools | jq '.tools[] | select(.available) | .name'
 session schema clip_operation | jq .tool.inputSchema
 echo '{}' | session call list_skills --id skills
 echo '{"id":"dsl-subtree-paths"}' | session call read_skill --id paths
-echo '{}' | session call project_get --id inspect
+summary=$(echo '{"view":"summary"}' | session call project_get --id inspect)
+jq '.result | {view:"targets",expected_revision:.revision,expected_content_epoch:.content_epoch}' \
+    <<<"$summary" | session call project_get --id first-page
 ```
+
+For clip projects, repeat the page request with the returned `next_offset`
+as `offset` and a new request ID until `next_offset` is null. Keep the original
+revision and epoch throughout. On a stale read, restart with a new summary.
+Use fresh request IDs for that summary and the first page too. Reusing an ID
+replays its receipt. For large projects, search or narrow by owner first.
+Each page uses one of the conversation's 4,096 request IDs.
+Use `placements`, `instruments`, `outputs`, `routes`, `events`, `automation` and
+`points` for detail. For example, give `events` the instrument's `owner_id`.
+Match extra instrument outputs to their routes by `output_id`.
+Extract `clip:<clip_id>` for the exact output declaration, since
+the instrument's own subtree excludes its sibling declarations.
+Each page returns at most 50 items and fits in 8,000 encoded bytes. Labels
+may be abbreviated. Use `project_extract` on the owner for an `oversized`
+item. An empty `project_get` request still returns a full snapshot. Send an
+object with documented fields only. Unknown fields are refused to prevent a
+misspelled page request from unexpectedly returning the entire project.
+For a clip project, `project_search` matches full names but can abbreviate labels.
+If `truncated` is true, narrow the query or page through `targets`.
+Search and target pages use `null` for the placement count of buses and their effects,
+including master effects. Inspect the routes to see which placements feed each bus.
+For an effect on a preset output, these views count each placement selecting
+that output once. A named port that needs a device lookup can make the count
+unknown. Full snapshots retain the preset owner's count.
 
 Supply an existing project inside the workspace. By default, `session start`
 opens a clip project. Existing scripts can still specify `--clips`. For a
@@ -287,11 +374,15 @@ preserve the original host and revision and require current access.
   remain in memory. Correct the storage problem and check status before
   shutdown. Only the launching profile with the matching proof can stop a
   standalone host, and shutdown refuses an active job or failed final save.
-- If the project was moved or removed, use `discover` to recover the original
-  binding. A standalone host reports `project_available: false`. Pass the
-  original paths and identifiers to `shutdown`. The owner can stop a clean
-  host without recreating the file. If work remains unsaved, restore the
-  original file and contents before retrying.
+- After a successful shutdown request, the client waits up to ten seconds
+  for the old host to release its profile. If it returns `shutdown_pending`,
+  check discovery before restarting. If another host has already taken over,
+  use its new binding only after checking the project and conversation.
+- If the project moved or its folder redirects elsewhere, use `discover` to
+  recover the original binding. A standalone host reports
+  `project_available: false`. Pass the original paths and identifiers to
+  `shutdown`. The owner can stop a clean host without recreating the file.
+  If work remains unsaved, restore the original file and folder before retrying.
 
 OpenCompose instances share a project lock. Before saving, the standalone
 host checks that the file still matches the contents it opened or last

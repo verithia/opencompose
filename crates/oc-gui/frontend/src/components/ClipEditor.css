@@ -43,14 +43,43 @@
 .ce-switch, .ce-active { display: none; }
 .ce-body {
   display: grid;
-  grid-template-columns: minmax(10em, 14%) minmax(13em, 17%) minmax(14em, 18%) minmax(0, 1fr);
+  grid-template-columns: 9em 11.5em max(210px, 17.5em) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
   flex: 1;
 }
-.ce-body.ce-media { grid-template-columns: minmax(10em, 17%) minmax(0, 1fr); }
+.ce-body.ce-media { grid-template-columns: 9em minmax(0, 1fr); }
 .ce-body section { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
-.ce-body header { font-weight: 600; padding-block: 5px; }
+.ce-body header { font-weight: 600; min-height: 32px; padding: 3px 4px; gap: 4px; }
+.ce-body .ce-performance > header > button { padding: 2px 4px; min-width: 22px; min-height: 22px; }
+.ce-body :is(.ce-clips, .ce-parts) > header {
+  line-height: 1.1;
+  font-size: var(--font-size-xs);
+}
+.ce-clips > header {
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.ce-body .ce-parts > header { padding-inline: 4px; gap: 4px; }
+.ce-parts .ce-part-count { display: flex; min-width: 0; flex: 1; align-items: center; gap: 4px; }
+.ce-part-count > span { overflow: hidden; text-overflow: ellipsis; }
+.ce-part-count > b { flex: none; }
+.ce-body .ce-parts > header > button, .clip-editor .cr-heading [data-add-route] {
+  display: grid;
+  place-items: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+}
+.ce-body .ce-parts > header > button:hover:not(:disabled),
+.clip-editor .cr-heading [data-add-route]:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 23%, var(--bg-secondary));
+}
 .ce-list { overflow: auto; flex: 1; min-height: 0; }
 .ce-list button {
   display: flex;
@@ -59,8 +88,8 @@
   border: 0;
   border-bottom: 1px solid var(--border);
   border-radius: 0;
-  padding: 5px 8px;
-  min-height: 26px;
+  padding: 3px 5px;
+  min-height: 23px;
   background: var(--bg-primary);
 }
 .ce-list button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); }
@@ -71,7 +100,8 @@
 .ce-clips .ce-list button { display: block; border-left: 4px solid var(--ce-ink); }
 .ce-clips button, .ce-list button > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ce-parts button { flex-direction: column; gap: 2px; }
-.ce-parts button span, .ce-parts small { color: var(--text-secondary); font-size: 11px; }
+.ce-parts button span, .ce-parts small { color: var(--text-secondary); font-size: var(--font-size-xs); }
+.ce-parts button[aria-pressed=true] :is(span, small) { color: var(--text-primary); }
 .ce-hosted-controls {
   display: grid;
   gap: 4px;
@@ -110,6 +140,18 @@
   font-variant-numeric: tabular-nums;
 }
 .ce-lanes > .accidental { background: color-mix(in srgb, var(--text-primary) 6%, var(--bg-secondary)); }
+.ce-lanes > .ce-pitch { padding-inline: 4px 8px; }
+.ce-lanes > .ce-octave {
+  box-shadow: inset 0 1px var(--grid-beat);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.ce-lanes > .ce-current {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-secondary));
+  box-shadow: inset -3px 0 var(--accent);
+  color: var(--text-primary);
+}
+.ce-small-rows .ce-key-name { visibility: hidden; }
 .ce-grid {
   position: relative;
   background:

@@ -616,7 +616,11 @@ pub async fn run_with_activity(
 /// Tool specs handed to the provider, narrowed by the conversation's toolsets;
 /// `None` keeps the whole panel surface.
 pub fn tool_specs_for(selection: Option<&[String]>) -> Vec<ToolSpec> {
-    crate::tool_registry::panel_tools_for(selection)
+    specs_from_panel(crate::tool_registry::panel_tools_for(selection))
+}
+
+fn specs_from_panel(tools: Vec<Value>) -> Vec<ToolSpec> {
+    tools
         .into_iter()
         .map(|tool| ToolSpec {
             name: tool["name"].as_str().unwrap_or_default().to_string(),

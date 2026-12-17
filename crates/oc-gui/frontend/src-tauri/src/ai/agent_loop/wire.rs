@@ -567,10 +567,8 @@ pub fn offered_tool_specs(
     pager: bool,
     clips: bool,
 ) -> Vec<crate::ai::ToolSpec> {
-    let mut specs = crate::ai::tool_specs_for(toolsets);
-    if clips {
-        specs.retain(|tool| crate::agent_tools::clips::offers(&tool.name));
-    }
+    let mut specs =
+        crate::ai::specs_from_panel(crate::agent_tools::clips::panel_tools(toolsets, clips));
     if pager {
         specs.push(read_toolcall_spec());
     }

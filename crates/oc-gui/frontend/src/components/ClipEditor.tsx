@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
+import { fileName } from "../utils/clipContent";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
 import type { ClipScope } from "../stores/projectApi";
@@ -20,7 +21,7 @@ import "./ClipEditor.css";
 const t = i18n.t;
 type Use = { row: ClipRow; item: ClipRowPlacement; color: string };
 
-function sourceName(preset?: Preset) {
+function sourceName(preset?: Preset, compact = false) {
   if (preset?.source.Kit) return t("preset.drumkit");
   const device = preset?.source.Device;
   if (!device) return "";
@@ -28,7 +29,7 @@ function sourceName(preset?: Preset) {
     : device.kind === "Soundfont" ? "SoundFont" : pluginFormatLabel(device.kind);
   const source = device.plugin ?? device.file;
   const name = source === "builtin.open_synth" ? "OpenSynth" : source === "builtin.drumkit" ? t("preset.drumkit") : source;
-  return [format, name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
+  return [format, compact && name ? fileName(name) : name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
 }
 
 const portName = (output: Output) => portKey(output.selector) === "out1" ? t("clipEditor.main") : port(output.selector);
@@ -110,6 +111,13 @@ export function ClipEditor() {
     () => setScope(defaultScope())));
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
+  // WebKit can focus the panel on mouse down before delivering a button
+  // click. Switching columns then hides the very button being activated.
+  onMount(() => {
+    const reveal = () => { if (item()) setColumn("roll"); };
+    editor.addEventListener("oc:show-clip-roll", reveal);
+    onCleanup(() => editor.removeEventListener("oc:show-clip-roll", reveal));
+  });
   const picker = createInstrumentPicker(() => {
     setColumn("roll");
     editor.focus({ preventScroll: true });
@@ -150,8 +158,7 @@ export function ClipEditor() {
   });
 
   return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
-    data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}
-    onFocus={event => { if (event.target === editor && item()) setColumn("roll"); }}>
+    data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}>
     <picker.View />
     <div class="ce-heading">
       <Show when={item()} fallback={<span>{t("clipEditor.empty")}</span>}>{p => <>
@@ -201,7 +208,9 @@ export function ClipEditor() {
             return <button type="button" aria-pressed={active()} disabled={!store.canSelectPlacement(active() ? item()!.id : use().item.id)}
               tabIndex={active() || (!item() && index() === 0) ? 0 : -1}
               style={{ "--ce-ink": use().color }} onClick={() => show(active() ? item()!.id : use().item.id)}
-              title={use().item.clipName + " · " + useLabel(use())}>{use().item.clipName}</button>;
+              {...useTooltip(() => use().item.clipName + " · " + useLabel(active() ? current()! : use()))}>
+              {use().item.clipName}
+            </button>;
           }}</For>
         </div>
       </section>
@@ -218,11 +227,27 @@ export function ClipEditor() {
           }</For>
         </div>
       }>
-        <section class="ce-parts" aria-label={t("clipEditor.instrument")}>
+        <section class="ce-parts" aria-label={t("clipEditor.instrumentCount", { n: instruments().length })}>
           <header>
             <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
               disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
-            {t("clipEditor.instrumentCount", { n: instruments().length })}
+            <Show when={selected()}>{voice =>
+              <button type="button" aria-haspopup="dialog" disabled={picker.blocked() || voice().preset?.id == null}
+                title={t("clipEditor.changePreset")} aria-label={t("clipEditor.changePreset") + " · " + voice().part.name}
+                onClick={e => {
+                  e.currentTarget.focus({ preventScroll: true });
+                  selectPart(voice().part, output());
+                  picker.open(item()!.id, scope(), voice().part);
+                }}>
+                <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
+                  stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2 5h12l-3-3m3 9H2l3 3" />
+                </svg>
+              </button>
+            }</Show>
+            <span class="ce-part-count" aria-hidden="true" title={t("clipEditor.instrumentCount", { n: instruments().length })}>
+              <span>{t("clipEditor.instruments")}</span><b>{instruments().length}</b>
+            </span>
           </header>
           <div class="ce-list" onKeyDown={navigate}>
             {/* Local names survive isolation. Preserve focused buttons across refreshed snapshots. */}
@@ -236,7 +261,7 @@ export function ClipEditor() {
                   rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
                     outputEffects(voice().preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
                 <strong>{name}</strong>
-                <span>{[voice().part.preset, source()].filter(Boolean).join(" · ")}</span>
+                <span>{[voice().part.preset, sourceName(voice().preset, true)].filter(Boolean).join(" · ")}</span>
                 <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
               </button>;
             }}</For>
@@ -255,7 +280,7 @@ export function ClipEditor() {
                 const out = () => selected()!.ports[index()];
                 const active = () => portKey(output()!.selector) === key;
                 return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
-                  title={portName(out())} onClick={() => selectPart(selected()!.part, out())}>
+                  {...useTooltip(() => portName(out()))} onClick={() => selectPart(selected()!.part, out())}>
                   <span>{portName(out())}</span><span>{level(out().mix.gain)}</span>
                 </button>;
               }}</For>
