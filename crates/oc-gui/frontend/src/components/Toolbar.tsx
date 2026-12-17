@@ -368,8 +368,9 @@ export function Toolbar() {
           class="toolbar-btn transport-btn play"
           classList={{ active: playing() }}
           aria-label={i18n.t("toolbar.playPause")}
+          aria-busy={store.playbackLoading()}
           onClick={() => store.togglePlayPause()}
-          {...useTooltip(() => i18n.t("toolbar.playPause"))}
+          {...useTooltip(() => i18n.t(store.playbackLoading() ? "status.startingPlayback" : "toolbar.playPause"))}
         >
           {playing() ? (
             <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor">

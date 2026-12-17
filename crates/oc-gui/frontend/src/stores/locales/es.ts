@@ -730,6 +730,7 @@ export const es = {
   "status.noSelection": "sin selección",
   "status.unsaved": "sin guardar",
   "status.rendering": "renderizando...",
+  "status.startingPlayback": "Iniciando reproducción…",
   "build.stage.reading": "Leyendo el proyecto",
   "build.stage.instruments": "Preparando instrumentos",
   "build.stage.arrangement": "Colocando pistas",

@@ -881,6 +881,7 @@ export const zhHant = {
   "status.renameProject": "重新命名工程",
   "status.renameProjectHint": "雙擊重新命名",
   "status.rendering": "正在算製...",
+  "status.startingPlayback": "正在啟動播放…",
   "build.stage.reading": "讀取工程",
   "build.stage.instruments": "準備樂器",
   "build.stage.arrangement": "編排軌道",

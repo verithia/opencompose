@@ -465,13 +465,13 @@
 .record-report { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .transport-options-popover :is(input, select, button):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
-/* Keep the loop control's footprint stable while its request is in flight. */
-.transport-btn.loop[aria-busy="true"] {
+/* Keep transport controls in place while a request is in flight. */
+.transport-btn:is(.loop, .play)[aria-busy="true"] {
   position: relative;
   border-color: var(--accent);
   color: var(--accent);
 }
-.transport-btn.loop[aria-busy="true"]::after {
+.transport-btn:is(.loop, .play)[aria-busy="true"]::after {
   content: "";
   position: absolute;
   right: 2px;
@@ -480,6 +480,8 @@
   height: 4px;
   border-radius: 50%;
   background: var(--accent);
+}
+.transport-btn.loop[aria-busy="true"]::after {
   animation: transport-loop-pending 900ms ease-in-out infinite alternate;
 }
 @keyframes transport-loop-pending {

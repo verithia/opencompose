@@ -699,7 +699,9 @@ export default function App() {
               {/* While instruments load, the loading chip already says why
                   playback waits; a second chip would only take its room. */}
               <Show when={store.loading() && !buildProgress()}>
-                <span class="status-chip loading">{i18n.t("status.rendering")}</span>
+                <span class="status-chip loading" role="status">
+                  {i18n.t(store.playbackLoading() ? "status.startingPlayback" : "status.rendering")}
+                </span>
               </Show>
               <BuildProgressChip build={buildProgress()} />
             </div>

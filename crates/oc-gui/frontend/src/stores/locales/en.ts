@@ -860,6 +860,7 @@ export const en = {
   "status.renameProject": "Rename project",
   "status.renameProjectHint": "Double-click to rename",
   "status.rendering": "rendering...",
+  "status.startingPlayback": "Starting playback…",
   "build.stage.reading": "Reading the project",
   "build.stage.instruments": "Preparing instruments",
   "build.stage.arrangement": "Arranging tracks",
