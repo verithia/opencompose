@@ -231,6 +231,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     const beat = (viewport.scrollLeft + anchor) / previous;
     applyZoom(next, Math.min(widthAt(next) - available(), Math.max(0, beat * next - anchor)));
   }
+  function wheel(e: WheelEvent) {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
+  }
   function fit() {
     applyZoom(undefined, 0);
   }
@@ -492,11 +497,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   });
   return <div class="timeline-panel clip-arrangement" aria-busy={terminalEditing()} onPointerDown={() => panelStore.setActiveRegion("timeline")}>
     <picker.View />
-    <div class="clip-scroll" ref={viewport} tabIndex={-1} onWheel={e => {
-      if (!e.ctrlKey && !e.metaKey) return;
-      e.preventDefault();
-      zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2, Math.max(0, e.clientX - ruler.getBoundingClientRect().left - viewport.scrollLeft));
-    }}>
+    <div class="clip-scroll" ref={viewport} tabIndex={-1} onWheel={wheel}>
       <div class="clip-sheet" style={{ width: `calc(var(--track-header-width) + ${px(width())})`, "--clip-cursor-wing": px(cursorWing) }}>
         <div class="clip-axis">
           <div ref={gutter} class="clip-gutter"><span>{t("panel.clips")}</span>
@@ -522,7 +523,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                 style={{ left: px(playheadX()) }} />
             }>
               <Portal mount={props.cursorLayer}>
-                <i class="clip-cursor-head" aria-hidden="true"
+                <i class="clip-cursor-head" aria-hidden="true" onWheel={wheel}
                   style={{ left: px(cursorOffset()), "--clip-cursor-wing": px(cursorWing) }} />
               </Portal>
             </Show>

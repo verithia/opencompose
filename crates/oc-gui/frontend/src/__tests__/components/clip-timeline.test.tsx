@@ -377,6 +377,20 @@ it.each(["toolbar", "other placement", "new document"])("leaves focus with %s du
   if (target === "toolbar") expect(toolbar).toHaveFocus();
 });
 
+it("zooms over the playhead even when its left wing is above the track header", async () => {
+  await store.seek(0);
+  const layer = document.createElement("div");
+  document.body.append(layer);
+  onTestFinished(() => layer.remove());
+  const root = render(() => <ClipTimeline cursorLayer={layer} />);
+  const head = layer.querySelector<HTMLElement>(".clip-cursor-head")!;
+  const lane = placement(4)!.parentElement!;
+  const width = parseFloat(lane.style.width);
+  fireEvent.wheel(head, { ctrlKey: true, deltaY: -1, clientX: -3 });
+  expect(parseFloat(lane.style.width)).toBeCloseTo(width * 1.2);
+  expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBe(0);
+});
+
 it("bounds overscan, keeps zoom anchored and remounts the whole arrangement on fit", async () => {
   snapshot = fixture();
   const row = snapshot.authored.project.tracks[0];

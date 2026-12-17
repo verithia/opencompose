@@ -50,7 +50,7 @@
   box-shadow: 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 6px var(--accent-glow);
 }
 .clip-cursor-head {
-  position: absolute; bottom: 0; z-index: 11; height: 8px; cursor: ew-resize;
+  position: absolute; bottom: 0; z-index: 11; height: 8px; cursor: ew-resize; touch-action: none;
   width: calc(2 * var(--clip-cursor-wing)); transform: translateX(-50%); background: var(--accent);
   clip-path: polygon(0 0, 100% 0, 50% 100%);
 }
