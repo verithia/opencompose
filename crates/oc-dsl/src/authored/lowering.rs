@@ -164,22 +164,30 @@ impl Budget {
     }
 }
 
+/// A session check covers one immutable document, including its allocation
+/// watermark. No caller can reuse this proof after modifying a declaration.
+struct CheckedProject<'a> {
+    document: &'a Project,
+    last_id: u64,
+}
+
 impl Project {
+    fn checked_for_lowering(&self) -> Result<CheckedProject<'_>> {
+        let last_id = self
+            .checked_last_id()
+            .map_err(|_| LowerError::InvalidProject)?;
+        Ok(CheckedProject {
+            document: self,
+            last_id,
+        })
+    }
+
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
-        self.schedule_for(None, None, None)
-    }
-
-    fn schedule_for(
-        &self,
-        contributions: Option<&mut ContributionMap>,
-        preview: Option<&projection::Scope<'_>>,
-        swing: Option<swing::Grid>,
-    ) -> Result<Schedule<'_>> {
-        self.check_session()
-            .map_err(|_| LowerError::InvalidProject)?;
-        self.resolve_schedule(contributions, preview.map(|scope| &scope.excluded), swing)
+        self.checked_for_lowering()?
+            .document
+            .resolve_schedule(None, None, None)
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.

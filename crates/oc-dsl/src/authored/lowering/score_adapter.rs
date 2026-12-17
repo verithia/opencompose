@@ -28,7 +28,7 @@ impl Project {
     /// Build an ephemeral playback score. Never serialize this projection
     /// back into the authored document.
     pub fn lower(&self) -> Result<score::Project> {
-        self.lower_for(ScorePurpose::Playback)
+        self.checked_for_lowering()?.playback()
     }
     /// Keep disconnected voices when a consumer reads the source performance.
     pub fn lower_for(&self, purpose: ScorePurpose) -> Result<score::Project> {
@@ -40,7 +40,8 @@ impl Project {
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
     ) -> Result<score::Project> {
-        self.project_score(purpose, capabilities, None, None, None)
+        self.checked_for_lowering()?
+            .project_score(purpose, capabilities, None, None, None)
     }
     /// Build only the native presets needed to bind authored output names.
     /// Each reusable preset is inspected once for the current projection.
@@ -182,7 +183,7 @@ impl Project {
         capabilities: &validation::Capabilities,
     ) -> Result<ExportScore> {
         let mut contributions = ContributionMap::default();
-        let score = self.project_score(
+        let score = self.checked_for_lowering()?.project_score(
             ScorePurpose::FullPerformance,
             capabilities,
             None,
@@ -196,7 +197,7 @@ impl Project {
     }
     /// Supply a prepared receiver zone when the host allocates MPE notes.
     pub fn lower_with_mpe(&self, mpe: Option<score::MpeConfig>) -> Result<score::Project> {
-        self.project_score(
+        self.checked_for_lowering()?.project_score(
             ScorePurpose::Playback,
             &validation::Capabilities::default(),
             mpe,
@@ -204,6 +205,29 @@ impl Project {
             None,
         )
     }
+
+    /// Prepare an editor candidate and retain its validated identity watermark
+    /// even when the document contains an unsupported playback feature.
+    pub fn prepare_playback(&mut self) -> Result<score::Project> {
+        let checked = self.checked_for_lowering()?;
+        let last_id = checked.last_id;
+        let score = checked.playback();
+        self.identity_high_water = last_id;
+        score
+    }
+}
+
+impl CheckedProject<'_> {
+    fn playback(&self) -> Result<score::Project> {
+        self.project_score(
+            ScorePurpose::Playback,
+            &validation::Capabilities::default(),
+            None,
+            None,
+            None,
+        )
+    }
+
     pub(super) fn project_score(
         &self,
         purpose: ScorePurpose,
@@ -212,12 +236,17 @@ impl Project {
         mut contributions: Option<&mut ContributionMap>,
         preview: Option<&projection::Scope<'_>>,
     ) -> Result<score::Project> {
-        let properties = self.properties();
+        let project = self.document;
+        let properties = project.properties();
         let swing = swing::Grid::from_properties(&properties);
-        let mut plan = self.schedule_for(contributions.as_deref_mut(), preview, swing)?;
+        let mut plan = project.resolve_schedule(
+            contributions.as_deref_mut(),
+            preview.map(|scope| &scope.excluded),
+            swing,
+        )?;
         let mut output = score::Project {
-            name: self.name.clone(),
-            ocp_version: self.version.clone(),
+            name: project.name.clone(),
+            ocp_version: project.version.clone(),
             properties,
             presets: vec![],
             tracks: vec![],
@@ -234,10 +263,10 @@ impl Project {
             output.properties.swing = None;
         }
         if purpose != ScorePurpose::Midi {
-            if let Some(s) = self.controls.sources.first() {
+            if let Some(s) = project.controls.sources.first() {
                 return Err(gap(&s.name, PlaybackGap::ClipControlTap));
             }
-            if let Some(l) = self.controls.links.first() {
+            if let Some(l) = project.controls.links.first() {
                 return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
             }
         }
@@ -305,14 +334,14 @@ impl Project {
             }
             output.tracks.push(source);
         }
-        let catalog = routing::PortCatalog::new(self, capabilities);
-        let lookup = routing::OutputLookup::new(self, &catalog, capabilities);
+        let catalog = routing::PortCatalog::new(project, capabilities);
+        let lookup = routing::OutputLookup::new(project, &catalog, capabilities);
         let nodes = if purpose == ScorePurpose::Midi {
             mixer::Nodes::default()
         } else {
             let samples = media::samples(&mut plan, &mut output, contributions.as_deref_mut())?;
             mixer::project(
-                self,
+                project,
                 &mut plan,
                 &lookup,
                 &mut output,
@@ -322,7 +351,7 @@ impl Project {
             )?
         };
         lanes::project(
-            self,
+            project,
             &mut plan,
             &mut output,
             lanes::Projection {

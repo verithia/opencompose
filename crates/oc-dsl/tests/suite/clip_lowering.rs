@@ -13,6 +13,28 @@ fn q(i: i128) -> Rational {
 }
 
 #[test]
+fn editor_preparation_keeps_the_checked_watermark_across_playback_gaps() {
+    let mut doc = fixture("C4 q", "[0 - 1]");
+    doc.tracks[0].id = TrackId(900);
+    assert_eq!(doc.prepare_playback().unwrap(), doc.lower().unwrap());
+    assert_eq!(doc.identity_high_water, 900);
+    doc.tracks[0].id = TrackId(800);
+    doc.prepare_playback().unwrap();
+    assert_eq!(doc.identity_high_water, 900);
+    doc.tracks[0].id = TrackId(doc.tracks[0].placements[0].id.0);
+    assert!(matches!(
+        doc.prepare_playback(),
+        Err(LowerError::InvalidProject)
+    ));
+    assert_eq!(doc.identity_high_water, 900);
+
+    let mut blocked = fixture("C4 q", "[0 - 1], loop: 1000000q");
+    blocked.tracks[0].id = TrackId(901);
+    assert!(matches!(blocked.prepare_playback(), Err(LowerError::Limit)));
+    assert_eq!(blocked.identity_high_water, 901);
+}
+
+#[test]
 fn windows_intersect_crossing_notes_and_shorten_only_the_final_pass() {
     let doc = fixture(
         "@0 D4 q\n    @2 C4 w\n    @8 G4 h",

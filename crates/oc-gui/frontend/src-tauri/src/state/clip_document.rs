@@ -471,9 +471,6 @@ impl Candidate {
     }
 
     fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
-        if let Ok(high_water) = project.checked_last_id() {
-            project.identity_high_water = high_water;
-        }
         let dormant: std::collections::HashSet<_> = warnings
             .iter()
             .filter(|issue| issue.code == "authored.hosted_receiver_changed")
@@ -484,7 +481,7 @@ impl Candidate {
             .filter(|clip| dormant.contains(clip.name.as_str()))
             .map(|clip| clip.id)
             .collect();
-        let (score, playback_gap) = match project.lower() {
+        let (score, playback_gap) = match project.prepare_playback() {
             Ok(score) => (score, None),
             Err(error) => {
                 let (code, owner, form) = match &error {

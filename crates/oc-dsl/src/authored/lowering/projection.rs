@@ -319,7 +319,7 @@ impl<'a> ResolvedPreview<'a> {
                 mask.clip(clip, &mut scope.excluded);
             }
         }
-        Ok(project.project_score(
+        Ok(project.checked_for_lowering()?.project_score(
             ScorePurpose::Playback,
             &self.capabilities,
             None,
