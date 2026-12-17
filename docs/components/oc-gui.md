@@ -116,6 +116,20 @@ units and retain unchanged text, including comments. Project audio follows its
 own document order when a track moves. Eligible large replies use bounded gzip
 with the publication metadata outside the compressed body.
 
+When you undo, redo or jump to a history entry, the desktop retains the
+displaced document as the base. The reply copies only the selected rows and
+header fields from the new state. A live mixer gesture uses its last published
+score as the base. History still validates the restored text and prepares the
+playback score before publishing it.
+
+A terminal edit can deliver its acknowledgement before the window processes
+the change event. The editor keeps the write reservation until it sees the
+acknowledged version. After 100 ms without that version it requests recovery.
+A missing release stamp requires immediate reconciliation. An AI panel
+reattaching to a background turn sends its complete document base. A match
+outside a transaction returns no document. A missed edit, a different
+workspace or a new save can require the current publication.
+
 Placement moves and trims locate the original header by its track and placement
 order. They reuse the checked preview for the replacement ranges and validate
 the final text against the typed edit. When the writer has already produced

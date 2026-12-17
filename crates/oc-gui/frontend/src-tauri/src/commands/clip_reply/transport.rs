@@ -197,23 +197,26 @@ mod tests {
         assert!(small.get("packed_edit").is_none());
         assert!(small["edit_patch"].is_object());
 
-        inner.undo_step().unwrap();
-        let mut restored = snapshot(&inner);
-        restored
+        let source_ptr = inner.dsl_source.as_ptr();
+        let (_, previous) = inner.undo_with_previous().unwrap();
+        assert_eq!(source_ptr, previous.source.as_ptr());
+        let mut publication = super::super::EditReply::history(
+            DocumentBase::from_snapshot(&before),
+            Some(&previous),
+            &inner,
+        );
+        publication
+            .snapshot
             .clip_solo_tracks
             .push(oc_dsl::authored::TrackId(42));
         let history = HistoryStep::Applied {
-            snapshot: Box::new(super::super::EditReply::between(
-                DocumentBase::from_snapshot(&before),
-                &before,
-                restored.clone(),
-            )),
+            snapshot: Box::new(publication),
             brief: None,
         };
         let wire = serde_json::to_value(history).unwrap();
         let reply = &wire["snapshot"];
-        assert_eq!(reply["revision"], restored.revision);
-        assert_eq!(reply["document_start"], restored.document_start);
+        assert_eq!(reply["revision"], inner.revision);
+        assert_eq!(reply["document_start"], inner.document_start);
         assert!(reply.get("project").is_none());
         assert!(reply.get("dsl_source").is_none());
         assert!(reply.get("edit_patch").is_none());

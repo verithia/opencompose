@@ -1149,6 +1149,38 @@ fn stale_revision_cannot_edit_a_matching_source_after_undo() {
 }
 
 #[test]
+fn agent_subtree_replacement_checks_owner_before_semantic_diagnostics() {
+    use serde_json::json;
+    let (_dir, state) = opened();
+    let (revision, clip) = {
+        let inner = state.lock_inner();
+        (
+            inner.revision,
+            inner.authored.as_ref().unwrap().project.clips[0].id,
+        )
+    };
+    let path = format!("clip:{}", clip.0);
+    for (dsl, code) in [
+        ("@track replacement", "clip.scope"),
+        (
+            "@clip replacement\n  - voice | preset: keys\n    C4 q",
+            "authored.missing_clip",
+        ),
+    ] {
+        let refusal = clip_tool(
+            &state,
+            "project_edit",
+            json!({"path":path,"dsl":dsl,"expected_dsl":SONG,"expected_revision":revision}),
+        );
+        assert_eq!(refusal["code"], code, "{refusal}");
+    }
+    let inner = state.lock_inner();
+    assert_eq!(inner.revision, revision);
+    assert_eq!(inner.undo.applied_level(), 0);
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
 fn an_isolated_placement_keeps_ids_across_source_edits_history_trim_and_reopen() {
     use serde_json::json;
     let (dir, state) = opened();

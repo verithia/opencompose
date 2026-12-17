@@ -1870,9 +1870,24 @@ pub(crate) fn move_project_at(
 }
 
 #[tauri::command]
-pub fn get_project(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    let inner = state.lock_inner();
-    Ok(snapshot(&inner))
+pub fn get_project(
+    state: State<AppState>,
+    if_changed_since: Option<DocumentBase>,
+) -> Option<ProjectSnapshot> {
+    project_if_changed(&state.lock_inner(), if_changed_since)
+}
+
+/// A reattached view may already have applied every publication. Compare the
+/// entire stamp before cloning either tree. A read never consumes a pending
+/// command's patch, even when recovering a missed publication.
+fn project_if_changed(
+    inner: &AppStateInner,
+    base: Option<DocumentBase>,
+) -> Option<ProjectSnapshot> {
+    if inner.transaction.is_none() && base == Some(DocumentBase::capture(inner)) {
+        return None;
+    }
+    Some(super::shared::snapshot_for_publication(inner))
 }
 
 #[tauri::command]
@@ -2691,26 +2706,28 @@ fn history_step(
         check_history_page(&inner, total)?;
     }
     let base = DocumentBase::capture(&inner);
-    let before = snapshot(&inner);
-    let brief = match kind {
-        StepKind::Jump { level, .. } => {
-            inner.restore_level(level)?;
-            None
-        }
+    let (previous, brief) = match kind {
+        StepKind::Jump { level, .. } => (inner.restore_with_previous(level)?, None),
         StepKind::Undo => {
-            inner.undo_step()?;
-            inner.undo.undone_brief(&inner.project.properties)
+            let (_, previous) = inner.undo_with_previous()?;
+            (
+                Some(previous),
+                inner.undo.undone_brief(&inner.project.properties),
+            )
         }
         StepKind::Redo => {
-            inner.redo_step()?;
-            inner.undo.redone_brief(&inner.project.properties)
+            let (_, previous) = inner.redo_with_previous()?;
+            (
+                Some(previous),
+                inner.undo.redone_brief(&inner.project.properties),
+            )
         }
     };
     inner.sync_history();
-    let after = snapshot(&inner);
+    let reply = EditReply::history(base, previous.as_ref(), &inner);
     drop(inner);
     Ok(HistoryStep::Applied {
-        snapshot: Box::new(EditReply::between(base, &before, after)),
+        snapshot: Box::new(reply),
         brief,
     })
 }
@@ -3027,6 +3044,26 @@ mod history_step_tests {
     }
 
     #[test]
+    fn background_read_skips_only_the_exact_desktop_publication() {
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        let base = DocumentBase::capture(&inner);
+        assert!(project_if_changed(&inner, None).is_some());
+        assert!(project_if_changed(&inner, Some(base)).is_none());
+        inner.workspace_epoch += 1;
+        assert!(project_if_changed(&inner, Some(base)).is_some());
+        let saved = DocumentBase::capture(&inner);
+        inner.save_epoch += 1;
+        assert!(project_if_changed(&inner, Some(saved)).is_some());
+        let inverse = DocumentBase::capture(&inner);
+        inner.content_epoch += 1;
+        let recovery = project_if_changed(&inner, Some(inverse)).unwrap();
+        assert_eq!(recovery.revision, inverse.revision);
+        assert_eq!(recovery.content_epoch, inner.content_epoch);
+        assert!(recovery.edit_patch.is_none());
+    }
+
+    #[test]
     fn clip_source_and_history_send_sparse_publications_with_the_previous_base() {
         let source = r#"// 🎛 Opening
 @clip a | length: 1q
@@ -3147,6 +3184,36 @@ mod history_step_tests {
             serde_json::to_value(before).unwrap()
         );
         check_tempo(&wire["snapshot"], 131.0);
+    }
+
+    #[test]
+    fn history_uses_the_published_score_during_a_mixer_touch() {
+        let state = edited();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let old_project = inner.project.clone();
+        inner.project.properties.tempo = 141.0;
+        inner.mixer_touch = Some(crate::state::MixerTouch {
+            target: "channel".into(),
+            old_project,
+        });
+        let published = snapshot(&inner);
+        drop(inner);
+        let step = current_step(
+            &state,
+            &crate::ai_service::Requests::default(),
+            StepKind::Undo,
+        )
+        .unwrap();
+        let expected = EditReply::between(
+            DocumentBase::from_snapshot(&published),
+            &published,
+            snapshot(&state.lock_inner()),
+        );
+        assert_eq!(
+            serde_json::to_value(step).unwrap()["snapshot"],
+            serde_json::to_value(expected).unwrap()
+        );
     }
 
     #[test]

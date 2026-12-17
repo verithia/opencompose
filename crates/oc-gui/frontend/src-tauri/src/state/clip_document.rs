@@ -367,15 +367,29 @@ impl Candidate {
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        Self::parse_edit_with_anchor(source, previous, None)
+        let checked = Self::read(&source)?;
+        Self::reconcile_edit(source, previous, checked, None)
     }
 
+    /// Resolve the replacement owner from the same parse used for validation.
+    /// The scope check runs before semantic diagnostics for the replacement.
     pub(crate) fn parse_edit_with_anchor(
         source: String,
         previous: &authored::Project,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
+    ) -> Result<Self, Issue> {
+        let input = authored::parse_document(&source)?;
+        let anchor = locate(&input)?;
+        let checked = Self::validate(input)?;
+        Self::reconcile_edit(source, previous, checked, Some(anchor))
+    }
+
+    fn reconcile_edit(
+        source: String,
+        previous: &authored::Project,
+        (parsed, warnings): (authored::Project, Vec<Issue>),
         anchor: Option<authored::IdentityAnchor>,
     ) -> Result<Self, Issue> {
-        let (parsed, warnings) = Self::read(&source)?;
         let project = authored::reconcile_identity_with_anchor(previous, &parsed, anchor)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         Ok(Self::prepare(project, source, warnings))
@@ -708,7 +722,7 @@ impl AppStateInner {
         self.install_clip(next);
         Ok(())
     }
-    pub(super) fn undo_clip_step(&mut self) -> Result<String, String> {
+    pub(super) fn undo_clip_step(&mut self) -> Result<(String, super::PreviousDocument), String> {
         let batch = self.transaction.as_mut().ok_or("no active transaction")?;
         let previous = batch.clip_steps.last();
         let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
@@ -739,11 +753,19 @@ impl AppStateInner {
         }
         batch.clip_entry = Some(entry);
         let label = batch.label.clone();
-        self.install_clip(candidate);
-        Ok(label)
+        let previous = self.install_clip_with(candidate, std::convert::identity);
+        Ok((label, previous))
     }
 
     pub(super) fn install_clip(&mut self, next: Candidate) {
+        self.install_clip_with(next, drop);
+    }
+
+    fn install_clip_with<T>(
+        &mut self,
+        next: Candidate,
+        retain: impl FnOnce(super::PreviousDocument) -> T,
+    ) -> T {
         let high_water = self
             .authored
             .as_ref()
@@ -751,20 +773,19 @@ impl AppStateInner {
             .max(next.document.project.identity_high_water);
         // An inverse proposal and an undo can both return to the base. Preserve
         // its identities and leave earlier provisional steps available to undo.
-        if let Some(batch) = &mut self.transaction
+        let (authored, score) = if let Some(batch) = &mut self.transaction
             && next.source == batch.dsl_source
         {
-            self.authored = batch.authored.clone();
-            self.project = batch.project.clone();
             batch.clip_entry = None;
+            (batch.authored.clone(), batch.project.clone())
         } else {
-            self.authored = Some(next.document);
-            self.project = next.score;
-        }
+            (Some(next.document), next.score)
+        };
+        // Normal edits release the displaced trees before playback preparation.
+        let previous = retain(self.replace_document(authored, score, next.source));
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }
-        self.dsl_source = next.source;
         self.resync_after_history();
         if let Some(batch) = &mut self.transaction
             && batch.clip_entry.is_none()
@@ -772,26 +793,27 @@ impl AppStateInner {
             batch.changed = false;
             self.dirty = batch.dirty;
         }
+        previous
     }
-    pub(super) fn restore_clip_level(&mut self, level: usize) -> Result<(), String> {
+    pub(super) fn restore_clip_level(
+        &mut self,
+        level: usize,
+    ) -> Result<super::PreviousDocument, String> {
         if self.transaction.is_some() {
             return Err("Finish the clip transaction before moving history".into());
-        }
-        if level == self.undo.applied_level() {
-            return Ok(());
         }
         let candidate = self.undo.clip_level(
             level,
             self.authored.as_ref().ok_or("Workspace changed")?,
             &self.dsl_source,
         )?;
-        self.install_clip(candidate);
+        let previous = self.install_clip_with(candidate, std::convert::identity);
         // Only committed history restores may clear the edit's dirty flag.
         // Transactions, recovery and discard have their own policy.
         self.dirty = !self
             .saved_clip
             .matches(self.file_path.as_deref(), &self.dsl_source);
-        Ok(())
+        Ok(previous)
     }
 }
 

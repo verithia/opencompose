@@ -410,7 +410,16 @@ pub(crate) fn replacement(
     }
     let mut updated = source.to_owned();
     updated.replace_range(region.bytes, text);
-    let parsed = authored::parse_document(&updated)?;
+    Candidate::parse_edit_with_anchor(updated, project, |parsed| {
+        replacement_anchor(parsed, &owner, start)
+    })
+}
+
+fn replacement_anchor(
+    parsed: &authored::Document<'_>,
+    owner: &Hit,
+    start: usize,
+) -> Result<authored::IdentityAnchor, Issue> {
     let replacement = targets(&parsed.project)
         .into_iter()
         .find(|hit| hit.kind == owner.kind && parsed.lines[hit.id as usize - 1].start() == start)
@@ -456,5 +465,5 @@ pub(crate) fn replacement(
             ));
         }
     };
-    Candidate::parse_edit_with_anchor(updated, project, Some(anchor))
+    Ok(anchor)
 }

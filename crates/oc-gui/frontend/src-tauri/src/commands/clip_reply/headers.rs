@@ -20,10 +20,10 @@ impl Headers {
     }
 }
 
-// Use the same typed field list for computing and omitting metadata.
+// Use the same typed field list to compute, omit, and copy metadata.
 // The score properties' audio pool is always handled in its own column.
 macro_rules! headers {
-    ($compare:ident, $omit:ident, $ty:ty, $($field:ident if $test:expr),+ $(,)?) => {
+    ($compare:ident, $omit:ident, $copy:ident, $ty:ty, $($field:ident if $test:expr),+ $(,)?) => {
         impl Headers {
             pub(super) fn $compare(old: &$ty, new: &$ty) -> Self {
                 let mut headers = Self::default();
@@ -41,11 +41,17 @@ macro_rules! headers {
                     }
                 }
             }
+
+            pub(super) fn $copy(&self, project: &$ty, view: &mut $ty) {
+                $(if !self.0.iter().any(|(name, _)| *name == stringify!($field)) {
+                    view.$field = project.$field.clone();
+                })+
+            }
         }
     }
 }
 
-headers!(score, omit_score, ast::Project,
+headers!(score, omit_score, copy_score, ast::Project,
     sections if |p: &ast::Project| !p.sections.is_empty(),
     markers if |p: &ast::Project| !p.markers.is_empty(),
     groups if |p: &ast::Project| !p.groups.is_empty(),
@@ -53,7 +59,7 @@ headers!(score, omit_score, ast::Project,
     properties if |_: &ast::Project| true,
 );
 
-headers!(authored, omit_authored, authored::Project,
+headers!(authored, omit_authored, copy_authored, authored::Project,
     sections if |p: &authored::Project| !p.sections.is_empty(),
     markers if |p: &authored::Project| !p.markers.is_empty(),
     placement_groups if |p: &authored::Project| !p.placement_groups.is_empty(),

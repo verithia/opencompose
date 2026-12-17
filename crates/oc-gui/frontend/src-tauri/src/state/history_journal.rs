@@ -704,8 +704,8 @@ impl UndoStack {
     pub(super) fn restore_from_journal(
         &mut self,
         level: usize,
-        project: &mut Project,
-    ) -> Result<Option<String>, HistoryError> {
+        project: &Project,
+    ) -> Result<(Option<String>, Project), HistoryError> {
         if self.is_dirty() {
             return Err(HistoryError::NotSynced);
         }
@@ -738,7 +738,7 @@ impl UndoStack {
                     .rev()
                     .map(|entry| decode(&entry.map_err(io_text)?.inverse))
                     .collect::<Result<Vec<_>, _>>()?;
-                diff::apply_patches(&mut candidate, &patches).map_err(|reason| {
+                candidate = diff::apply_owned_patches(candidate, &patches).map_err(|reason| {
                     restore_text(format!("could not restore history: {reason}"))
                 })?;
                 end = start;
@@ -758,7 +758,7 @@ impl UndoStack {
                     .entries()
                     .map(|entry| decode(&entry.map_err(io_text)?.forward))
                     .collect::<Result<Vec<_>, _>>()?;
-                diff::apply_patches(&mut candidate, &patches).map_err(|reason| {
+                candidate = diff::apply_owned_patches(candidate, &patches).map_err(|reason| {
                     restore_text(format!("could not restore history: {reason}"))
                 })?;
                 start = end;
@@ -766,8 +766,7 @@ impl UndoStack {
         }
         self.reload_window(level)?;
         self.dirty = true;
-        *project = candidate;
-        Ok(self.undo.last().map(|entry| entry.tag.clone()))
+        Ok((self.undo.last().map(|entry| entry.tag.clone()), candidate))
     }
 
     /// Capture up to one page. New and merged entries come from the live

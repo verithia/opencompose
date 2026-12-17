@@ -282,8 +282,8 @@ export function listSkills() {
   return invoke<SkillRef[]>("ai_skills");
 }
 
-export function getProject() {
-  return invoke<ProjectSnapshot>("get_project");
+export function getProject(ifChangedSince?: ClipBase) {
+  return invoke<ProjectSnapshot | null>("get_project", { ifChangedSince });
 }
 
 export function validateEdit(newDsl: string, targetPath: string) {

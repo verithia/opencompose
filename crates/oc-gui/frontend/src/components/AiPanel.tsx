@@ -1245,8 +1245,8 @@ export function AiPanel(props: { onClose?: () => void }) {
   const refreshTurnProject = async (epoch: number) => {
     const file = store.filePath();
     try {
-      const snapshot = await aiApi.getProject();
-      if (!disposed && epoch === scopeEpoch && store.filePath() === file && snapshot.file_path === file) {
+      const snapshot = await aiApi.getProject(store.captureDocumentBase());
+      if (snapshot && !disposed && epoch === scopeEpoch && store.filePath() === file && snapshot.file_path === file) {
         store.applyAiSnapshot(snapshot);
       }
     } catch (error) {

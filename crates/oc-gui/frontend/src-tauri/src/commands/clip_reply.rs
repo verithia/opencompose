@@ -32,7 +32,7 @@ pub(super) struct Patch {
     prefix: usize,
     suffix: usize,
     #[serde(skip)]
-    source: std::ops::Range<usize>,
+    pub(super) source: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]

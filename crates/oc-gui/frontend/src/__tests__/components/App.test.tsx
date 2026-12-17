@@ -77,6 +77,8 @@ describe("App", () => {
       const end = { ...stamp, revision: 4, content_epoch: 5 };
       finish(end);
       await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveTextContent(i18n.t("status.terminalWriting"));
+      await vi.advanceTimersByTimeAsync(100);
       expect(status).toHaveTextContent(i18n.t("status.terminalRetry"));
       project = { ...project, ...end, project: { ...project.project, name: "Edited" } };
       fireEvent.click(status.querySelector("button")!);

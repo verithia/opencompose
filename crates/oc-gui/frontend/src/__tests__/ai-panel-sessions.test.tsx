@@ -192,7 +192,11 @@ function installBackend() {
       case "ai_turn_questions": return [];
       case "ai_cancel": cancelFakeTurn(String(typed.requestId ?? "")); return undefined;
       case "ai_tool_result": return null;
-      case "get_project": return { ...makeSnapshot(), ...backend.projectBase, file_path: backend.projectPath };
+      case "get_project":
+        if (backend.projectBase && typed.ifChangedSince && Object.entries(backend.projectBase)
+          .every(([k, value]) => (typed.ifChangedSince as Record<string, unknown>)[k] === value))
+          return null;
+        return { ...makeSnapshot(), ...backend.projectBase, file_path: backend.projectPath };
       case "workspace_current":
         return {
           path: backend.workspacePath,
@@ -2519,6 +2523,7 @@ describe("recalling a message", () => {
 
   it("withholds the recall while a turn is still writing the history", async () => {
     backend.conversations = { s1: conversation };
+    backend.projectBase = SNAPSHOT_BASE;
     // The conversation the inherited turn writes is the one on screen: while
     // the turn runs, the panel does not switch to another one.
     aiSession.setOpen("s1");
@@ -2528,6 +2533,7 @@ describe("recalling a message", () => {
     await waitFor(() => expect(messageRows()).toHaveLength(4));
     await waitFor(() => expect(document.querySelector(".ai-turn-orphan")).toBeTruthy());
 
+    expect(invokeMock).toHaveBeenCalledWith("get_project", { ifChangedSince: SNAPSHOT_BASE });
     fireEvent.contextMenu(messageRows()[2]);
     const item = plainItem();
     expect(item.getAttribute("aria-disabled")).toBe("true");

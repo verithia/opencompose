@@ -370,11 +370,20 @@ Mirror of undo:
 
 ### Jump to a level
 
-`restore_undo_level(level, project)` decodes the selected inverse (backwards) or
-forward (forwards) patches and applies the entire batch before moving history
-entries. A failure in a later patch cannot leave an earlier edit applied. Level `0` is the state before the first entry; `history()` returns every
-level with `{index, changes, cause, author, scopes, timestamp, applied}`. The
-frontend renders that list and calls the command from the history panel.
+Level zero precedes the first edit. Select a level in History to move backward
+through inverse patches or forward through the original patches. The panel
+loads descriptions one page at a time.
+
+For a score, the stack applies the selected patches to one staging tree.
+When the jump crosses the in-memory window, each journal page passes its
+result to the next page through `oc_dsl::diff::apply_owned_patches`.
+The desktop installs the result and moves the cursor only after every page
+succeeds. A malformed entry leaves the previous project and cursor intact.
+
+For an authored clip project, history replays reversible subtree changes and
+text splices. A distant jump can start at a nearby journal checkpoint.
+The [desktop reply](components/oc-gui.md#desktop-edit-publications) describes
+the change from the visible project to the destination in one publication.
 
 ---
 

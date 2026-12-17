@@ -11,7 +11,7 @@ impl Slots {
 }
 
 impl Patch {
-    fn authored_view(&self, doc: &ClipDocument) -> ClipDocument {
+    pub(in crate::commands) fn authored_view(&self, doc: &ClipDocument) -> ClipDocument {
         let columns = self.authored.as_ref().expect("matching document types");
         let project = &doc.project;
         let mut rows = self.placements.iter().peekable();
@@ -39,14 +39,14 @@ impl Patch {
                 revision: project.revision,
                 version: project.version.clone(),
                 name: project.name.clone(),
-                clock: project.clock.clone(),
+                clock: Default::default(),
                 export: project.export,
-                sections: project.sections.clone(),
-                markers: project.markers.clone(),
-                placement_groups: project.placement_groups.clone(),
-                master: project.master.clone(),
-                controls: project.controls.clone(),
-                length_spellings: project.length_spellings.clone(),
+                sections: Vec::new(),
+                markers: Vec::new(),
+                placement_groups: Vec::new(),
+                master: None,
+                controls: Default::default(),
+                length_spellings: Default::default(),
                 identity_high_water: project.identity_high_water,
                 tracks,
                 presets: columns.presets.selected(&project.presets),
@@ -61,31 +61,61 @@ impl Patch {
                 doc.dormant_hosted_automation.clone()
             },
         };
-        columns.headers.omit_authored(&mut result.project);
+        columns.headers.copy_authored(project, &mut result.project);
         result
     }
 
-    fn score_view(&self, project: &ast::Project) -> ast::Project {
+    pub(in crate::commands) fn score_view(&self, project: &ast::Project) -> ast::Project {
         let mut result = ast::Project {
             name: project.name.clone(),
             ocp_version: project.ocp_version.clone(),
-            properties: project.properties.clone(),
-            master: project.master.clone(),
-            sections: project.sections.clone(),
-            markers: project.markers.clone(),
-            groups: project.groups.clone(),
+            properties: Default::default(),
+            master: None,
+            sections: Vec::new(),
+            markers: Vec::new(),
+            groups: Vec::new(),
             tracks: self.score.tracks.selected(&project.tracks),
             presets: self.score.presets.selected(&project.presets),
             buses: self.score.buses.selected(&project.buses),
             patterns: self.score.definitions.selected(&project.patterns),
         };
-        self.score.headers.omit_score(&mut result);
+        self.score.headers.copy_score(project, &mut result);
         result.clear_audio_clips();
         result
     }
 }
 
 impl EditReply {
+    pub(in crate::commands) fn history(
+        base: DocumentBase,
+        previous: Option<&crate::state::PreviousDocument>,
+        inner: &crate::state::AppStateInner,
+    ) -> Self {
+        let score = crate::commands::shared::published_score(inner, &inner.project);
+        let current = || super::View {
+            authored: inner.authored.as_ref(),
+            score,
+            source: &inner.dsl_source,
+        };
+        let before = previous.map_or_else(current, |doc| super::View {
+            authored: doc.authored.as_ref(),
+            score: &doc.project,
+            source: &doc.source,
+        });
+        let patch = Patch::diff(base, before, current());
+        let snapshot = crate::commands::shared::snapshot_projection(
+            inner,
+            score,
+            inner.authored.as_ref(),
+            &inner.dsl_source,
+            Some(&patch),
+        );
+        Self {
+            snapshot,
+            edit_patch: Some(patch),
+        }
+    }
+
     pub(crate) fn between_borrowed(
         base: DocumentBase,
         before: &ProjectSnapshot,
@@ -119,6 +149,45 @@ impl EditReply {
         Self {
             snapshot,
             edit_patch: Some(patch),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::shared::snapshot_view;
+    use crate::state::{AppState, clip_document::Candidate};
+
+    #[test]
+    fn borrowed_reply_preserves_header_wire_values() {
+        let state = AppState::new();
+        let inner = state.lock_inner();
+        let snapshot = |source: &str| {
+            let candidate = Candidate::parse(source.into()).unwrap();
+            snapshot_view(
+                &inner,
+                &candidate.score,
+                Some(&candidate.document),
+                &candidate.source,
+            )
+        };
+        let empty = snapshot("@project \"Headers\"\n");
+        let marked = snapshot("@project \"Headers\"\n@marker Intro @2:1\n");
+        let renamed = snapshot("@project \"Headers\"\n@marker Verse @2:1\n");
+
+        for (before, after) in [
+            (&empty, &marked),
+            (&marked, &marked),
+            (&marked, &renamed),
+            (&marked, &empty),
+        ] {
+            let base = DocumentBase::from_snapshot(before);
+            let borrowed = EditReply::between_borrowed(base, before, after);
+            let owned = EditReply::between(base, before, after.clone());
+            let borrowed = serde_json::to_value(borrowed).unwrap();
+            assert!(borrowed["edit_patch"].is_object());
+            assert_eq!(borrowed, serde_json::to_value(owned).unwrap());
         }
     }
 }

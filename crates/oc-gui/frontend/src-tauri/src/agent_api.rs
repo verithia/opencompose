@@ -3930,13 +3930,19 @@ fn dispatch_tool(
                 let inner = state.lock_inner();
                 return preset_details(&inner.project, name).map_err(ToolError::from);
             }
-            let snapshot = commands::get_project(state(app))?;
+            let presets = {
+                let state = state(app);
+                let inner = state.lock_inner();
+                commands::shared::published_score(&inner, &inner.project)
+                    .presets
+                    .clone()
+            };
             // A pack is named by an absolute path, so the listing carries both
             // the rows and the folder they live in.
             let soundfonts = crate::soundfont_store::installed(&crate::soundfont_store::dir())
                 .unwrap_or_default();
             Ok(json!({
-                "presets": snapshot.project.presets,
+                "presets": presets,
                 "soundfonts": soundfonts,
                 "discovered_soundfonts": crate::soundfont_store::discover(&crate::soundfont_store::dir()),
                 "soundfonts_dir": crate::soundfont_store::dir().display().to_string(),

@@ -23,6 +23,7 @@ type Grant = { request: Check; released?: TerminalEditStamp | null; retry?: bool
 // A granted write survives listener and panel remounts. Only a replacement
 // document or its own completion can retire it, never another client's reply.
 const [grant, setGrant] = createSignal<Grant>();
+const PUBLICATION_GRACE_MS = 100;
 
 function validStamp(s: Partial<TerminalEditStamp>): s is TerminalEditStamp {
   return [s.document_start, s.content_epoch, s.revision].every(n =>
@@ -110,6 +111,12 @@ async function vote(owner: Grant, accept: boolean): Promise<void> {
   if (current() !== owner) return;
   const completed = { ...owner, released };
   setGrant(completed);
+  if (current() !== completed) return;
+  // The backend emits before releasing the permit, but the event and invoke
+  // reply can reach the webview in either order.
+  if (accept && released) {
+    await new Promise<void>(resolve => setTimeout(resolve, PUBLICATION_GRACE_MS));
+  }
   // A publication can retire this read and admit another writer in the same document.
   if (current() !== completed || await refresh(completed) === "superseded") return;
   if (!accept && store.clockTarget().document_start === owner.request.document_start)

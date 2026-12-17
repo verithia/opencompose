@@ -1088,6 +1088,35 @@ describe("terminal admission", () => {
     expect(calls("get_undo_state")).toHaveLength(1);
   });
 
+  it("applies a sparse notification that arrives after release without reading the project", async () => {
+    const before = authored(10, "Intro", 4);
+    const after = authored(11, "Theme", 5);
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    invokeMock.mockClear();
+    await mount();
+    const check = listenMock.mock.calls.find(call => call[0] === "terminal_edit_check")![1];
+    const unchanged = store.authoredRows()[0].placements[1];
+    vi.useFakeTimers();
+    try {
+      const release = delayAnswer();
+      check({ payload: { ...stamp, reply: token("a") } });
+      release(after);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(terminalEditing()).toBe(true);
+      expect(calls("get_project")).toHaveLength(0);
+
+      emit({ snapshot: trackPatch(before, after), replaces_document: false });
+      expect(terminalEditing()).toBe(false);
+      expect(store.authoredRows()[0].placements[0].label).toBe("Theme");
+      expect(store.authoredRows()[0].placements[1]).toBe(unchanged);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls("get_project")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets the notification win over a delayed project read without replaying it", async () => {
     const check = await desktop();
     const release = delayAnswer();

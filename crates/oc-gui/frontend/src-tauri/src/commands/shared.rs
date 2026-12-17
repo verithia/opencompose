@@ -218,6 +218,16 @@ pub(crate) fn snapshot_view(
     authored: Option<&crate::state::clip_document::ClipDocument>,
     source: &str,
 ) -> ProjectSnapshot {
+    snapshot_projection(inner, project, authored, source, None)
+}
+
+pub(super) fn snapshot_projection(
+    inner: &crate::state::AppStateInner,
+    project: &Project,
+    authored: Option<&crate::state::clip_document::ClipDocument>,
+    source: &str,
+    patch: Option<&super::clip_reply::Patch>,
+) -> ProjectSnapshot {
     ProjectSnapshot {
         edit_patch: None,
         document_start: inner.document_start,
@@ -226,7 +236,7 @@ pub(crate) fn snapshot_view(
         workspace_epoch: inner.workspace_epoch,
         workspace_scope: None,
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
-        authored: authored.cloned(),
+        authored: authored.map(|doc| patch.map_or_else(|| doc.clone(), |p| p.authored_view(doc))),
         clip_solo_tracks: inner
             .audio
             .clip_track_solo
@@ -234,8 +244,10 @@ pub(crate) fn snapshot_view(
             .map_or_else(Vec::new, |solo| solo.tracks.clone()),
         track_count: authored.map_or(project.tracks.len(), |doc| doc.project.tracks.len()),
         duration_seconds: crate::project_extent::arrangement_seconds(project).unwrap_or(0.0),
-        project: project.clone(),
-        dsl_source: source.to_owned(),
+        project: patch.map_or_else(|| project.clone(), |p| p.score_view(project)),
+        dsl_source: patch
+            .map_or(source, |p| &source[p.source.clone()])
+            .to_owned(),
         file_path: inner.file_path.as_ref().map(|p| p.display().to_string()),
         dirty: inner.dirty,
         revision: inner.revision,
@@ -246,7 +258,7 @@ pub(crate) fn snapshot_view(
     }
 }
 
-fn published_score<'a>(
+pub(crate) fn published_score<'a>(
     inner: &'a crate::state::AppStateInner,
     fallback: &'a Project,
 ) -> &'a Project {

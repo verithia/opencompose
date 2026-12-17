@@ -589,6 +589,12 @@ impl UndoStack {
     /// A corrupt entry stays on the undo stack and the project is untouched, so
     /// the caller can report that nothing was undone.
     pub fn undo(&mut self, project: &mut Project) -> Result<String, String> {
+        let (tag, candidate) = self.undo_candidate(project)?;
+        *project = candidate;
+        Ok(tag)
+    }
+
+    fn undo_candidate(&mut self, project: &Project) -> Result<(String, Project), String> {
         let Some(entry) = self.undo.last() else {
             return Err("Nothing to undo".to_string());
         };
@@ -599,7 +605,7 @@ impl UndoStack {
             );
             format!("could not undo \"{}\": {reason}", entry.tag)
         })?;
-        diff::apply_patch(project, &inverse)
+        let candidate = diff::apply_owned_patches(project.clone(), [&inverse])
             .map_err(|reason| format!("could not undo \"{}\": {reason}", entry.tag))?;
         let entry = self.undo.pop().expect("the entry was just read");
         let tag = entry.tag.clone();
@@ -616,18 +622,24 @@ impl UndoStack {
         self.invalidate_gestures();
         self.dirty = true;
 
-        Ok(tag)
+        Ok((tag, candidate))
     }
 
     /// Redo: apply the forward patch (which is stored as inverse in redo entry).
     pub fn redo(&mut self, project: &mut Project) -> Result<String, String> {
+        let (tag, candidate) = self.redo_candidate(project)?;
+        *project = candidate;
+        Ok(tag)
+    }
+
+    fn redo_candidate(&mut self, project: &Project) -> Result<(String, Project), String> {
         let entry = self
             .redo
             .last()
             .ok_or_else(|| "Nothing to redo".to_string())?;
         let forward = compressed::decode_patch(&entry.inverse)
             .map_err(|reason| format!("could not redo \"{}\": {reason}", entry.tag))?;
-        diff::apply_patch(project, &forward)
+        let candidate = diff::apply_owned_patches(project.clone(), [&forward])
             .map_err(|reason| format!("could not redo \"{}\": {reason}", entry.tag))?;
         let entry = self
             .redo
@@ -646,7 +658,7 @@ impl UndoStack {
         self.invalidate_gestures();
         self.dirty = true;
 
-        Ok(tag)
+        Ok((tag, candidate))
     }
 
     /// Move the cursor to `level` applied edits (0 = state before the first
@@ -656,6 +668,16 @@ impl UndoStack {
         level: usize,
         project: &mut Project,
     ) -> Result<Option<String>, String> {
+        let (tag, candidate) = self.restore_candidate(level, project)?;
+        *project = candidate;
+        Ok(tag)
+    }
+
+    fn restore_candidate(
+        &mut self,
+        level: usize,
+        project: &Project,
+    ) -> Result<(Option<String>, Project), String> {
         let total = self.total_levels();
         if level > total {
             return Err(format!(
@@ -691,10 +713,10 @@ impl UndoStack {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        diff::apply_patches(project, &patches)
+        let candidate = diff::apply_owned_patches(project.clone(), &patches)
             .map_err(|reason| format!("could not restore history: {reason}"))?;
         self.move_cursor(level);
-        Ok(self.undo.last().map(|entry| entry.tag.clone()))
+        Ok((self.undo.last().map(|entry| entry.tag.clone()), candidate))
     }
 
     fn move_cursor(&mut self, level: usize) {
@@ -1617,6 +1639,33 @@ pub struct MixerTouch {
     pub old_project: Project,
 }
 
+/// The document displaced by a successful history step. The desktop builds a
+/// delta against these owned trees without cloning a publication baseline.
+pub(crate) struct PreviousDocument {
+    pub(crate) authored: Option<clip_document::ClipDocument>,
+    pub(crate) project: Project,
+    pub(crate) source: String,
+}
+
+impl AppStateInner {
+    fn replace_document(
+        &mut self,
+        authored: Option<clip_document::ClipDocument>,
+        project: Project,
+        source: String,
+    ) -> PreviousDocument {
+        let previous = std::mem::replace(&mut self.project, project);
+        PreviousDocument {
+            authored: std::mem::replace(&mut self.authored, authored),
+            project: self
+                .mixer_touch
+                .take()
+                .map_or(previous, |touch| touch.old_project),
+            source: std::mem::replace(&mut self.dsl_source, source),
+        }
+    }
+}
+
 /// Pre-transaction snapshot. Rollback restores the project, DSL text, dirty
 /// flag, path and undo history; commit squashes the batch into one undo entry.
 pub struct ProjectTransaction {
@@ -1911,6 +1960,10 @@ impl AppStateInner {
     /// batch. Entries below the batch's mark are kept, so a rollback still
     /// restores the history the batch found.
     pub fn undo_step(&mut self) -> Result<String, String> {
+        self.undo_with_previous().map(|(label, _)| label)
+    }
+
+    pub(crate) fn undo_with_previous(&mut self) -> Result<(String, PreviousDocument), String> {
         self.refuse_in_preview()?;
         if self.authored.is_some() && self.transaction.is_some() {
             return self.undo_clip_step();
@@ -1918,27 +1971,30 @@ impl AppStateInner {
         self.ensure_history_window(true)?;
         if self.authored.is_some() {
             let label = self.undo.undo.last().ok_or("Nothing to undo")?.tag.clone();
-            self.restore_clip_level(self.undo.applied_level() - 1)?;
-            return Ok(label);
+            let previous = self.restore_clip_level(self.undo.applied_level() - 1)?;
+            return Ok((label, previous));
         }
         let below_mark = self
             .transaction
             .as_ref()
             .is_some_and(|transaction| self.undo.undo.len() <= transaction.undo_mark.undo);
         let base_entry = below_mark.then(|| self.undo.undo.last().cloned()).flatten();
-        let mut project = self.project.clone();
-        let label = self.undo.undo(&mut project)?;
+        let (label, project) = self.undo.undo_candidate(&self.project)?;
         if let (Some(entry), Some(transaction)) = (base_entry, self.transaction.as_mut()) {
             transaction.base_undos.push(entry);
         }
-        self.project = project;
+        let previous = self.replace_document(None, project, String::new());
         self.resync_after_history();
-        Ok(label)
+        Ok((label, previous))
     }
 
     /// Redo the newest undone edit. Refused inside a batch, whose history
     /// only ever moves back.
     pub fn redo_step(&mut self) -> Result<String, String> {
+        self.redo_with_previous().map(|(label, _)| label)
+    }
+
+    pub(crate) fn redo_with_previous(&mut self) -> Result<(String, PreviousDocument), String> {
         self.refuse_in_preview()?;
         if self.transaction.is_some() {
             return Err("commit or roll back the active transaction before redo".into());
@@ -1946,19 +2002,25 @@ impl AppStateInner {
         self.ensure_history_window(false)?;
         if self.authored.is_some() {
             let label = self.undo.redo.last().ok_or("Nothing to redo")?.tag.clone();
-            self.restore_clip_level(self.undo.applied_level() + 1)?;
-            return Ok(label);
+            let previous = self.restore_clip_level(self.undo.applied_level() + 1)?;
+            return Ok((label, previous));
         }
-        let mut project = self.project.clone();
-        let label = self.undo.redo(&mut project)?;
-        self.project = project;
+        let (label, project) = self.undo.redo_candidate(&self.project)?;
+        let previous = self.replace_document(None, project, String::new());
         self.resync_after_history();
-        Ok(label)
+        Ok((label, previous))
     }
 
     /// Move the history cursor to `level` applied entries, loading entries
     /// outside the window from disk. Refused inside a batch.
     pub fn restore_level(&mut self, level: usize) -> Result<(), String> {
+        self.restore_with_previous(level).map(drop)
+    }
+
+    pub(crate) fn restore_with_previous(
+        &mut self,
+        level: usize,
+    ) -> Result<Option<PreviousDocument>, String> {
         self.refuse_in_preview()?;
         if self.transaction.is_some() {
             return Err(
@@ -1967,13 +2029,15 @@ impl AppStateInner {
         }
         self.sync_history();
         if self.authored.is_some() {
-            return self.restore_clip_level(level);
+            if level == self.undo.applied_level() {
+                return Ok(None);
+            }
+            return self.restore_clip_level(level).map(Some);
         }
-        let mut project = self.project.clone();
-        self.undo.restore_undo_level(level, &mut project)?;
-        self.project = project;
+        let (_, project) = self.undo.restore_candidate(level, &self.project)?;
+        let previous = self.replace_document(None, project, String::new());
         self.resync_after_history();
-        Ok(())
+        Ok(Some(previous))
     }
 
     /// The project an open batch started from. The commit leaves the document
