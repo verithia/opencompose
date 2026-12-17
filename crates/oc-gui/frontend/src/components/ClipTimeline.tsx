@@ -1,4 +1,4 @@
-import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { createStore } from "solid-js/store";
 import { peaksMissing } from "../stores/audioPeaks";
@@ -93,6 +93,12 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const cursorWing = 6;
   const fitScale = () => Math.max(1, available() - cursorWing) / total();
   const scale = () => customZoom() ?? Math.min(28, fitScale());
+  const spanWidth = () => total() * scale();
+  // Equal-length placements cross these thresholds together. The selectors
+  // check one key per subscribed duration and only notify on a crossing.
+  const showsPicture = createSelector(scale, (duration: number, zoom) => duration * zoom >= 8);
+  const showsCaption = createSelector(scale, (duration: number, zoom) => duration * zoom >= 24);
+  const showsInstrumentCount = createSelector(scale, (duration: number, zoom) => duration * zoom > 105);
   const widthAt = (zoom: number) => Math.max(available(), Math.ceil(total() * zoom) + cursorWing);
   const width = () => widthAt(scale());
   const [scrollLeft, setScrollLeft] = createSignal(0);
@@ -254,7 +260,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     }
     return { bars, labels };
   });
-  const barLeft = (bar: number) => px(clock().barStartQuarter(bar) * scale());
+  // Resize the two grid layers without updating the position of each retained mark.
+  const barLeft = (bar: number) => `${clock().barStartQuarter(bar) * 100 / total()}%`;
   createEffect(on(() => store.documentIdentity().generation, () => {
     cancel?.();
     setRename(undefined);
@@ -516,7 +523,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
               if (next != null) { e.preventDefault(); e.stopPropagation(); void store.seek(next); }
             }}>
             <div class="clip-ticks">
-              <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
+              <div class="clip-grid-span" style={{ width: px(spanWidth()) }}>
+                <For each={marks().bars}>{bar => <span style={{ left: barLeft(bar) }}>{marks().labels.has(bar) ? bar : ""}</span>}</For>
+              </div>
             </div>
             <Show when={overDivider()} fallback={
               <i class="clip-cursor-head" aria-hidden="true" hidden={cursorOffset() < 0}
@@ -530,7 +539,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           </div>
         </div>
         <div class="clip-lines">
-          <For each={marks().bars}>{bar => <i style={{ left: barLeft(bar) }} />}</For>
+          <div class="clip-grid-span" style={{ width: px(spanWidth()) }}>
+            <For each={marks().bars}>{bar => <i style={{ left: barLeft(bar) }} />}</For>
+          </div>
           <b hidden={cursorOffset() < 0} style={{ left: px(playheadX()) }} />
         </div>
         <For each={rows()}>{(row, index) => {
@@ -577,9 +588,10 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
             <div class="clip-band" inert={terminalEditing()} onFocusOut={e => {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
             }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
-              <PlacementButtons placements={visible()} width={total() * scale()}>{p => {
-                const w = () => (p.end - p.start) * scale();
+              <PlacementButtons placements={visible()} width={spanWidth()}>{p => {
+                const duration = p.end - p.start;
                 const count = instrumentCount(p);
+                const badge = () => count > 1 && showsInstrumentCount(duration);
                 const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
                 const missing = () => !!p.file && peaksMissing(p.file);
                 return <button class="clip-use" classList={{ inactive: row.muted || p.muted || dormant().has(p.clipId) }}
@@ -621,14 +633,14 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                   onContextMenu={e => context(e, row, p)}
                   {...useTooltip(() => ({ title: title(), subtitle: missing() ? t("arrangement.noWave") : undefined,
                     rows: details(row, p) }))}>
-                  <Show when={w() >= 24}>
-                    <span>{caption(p, w() - (w() > 105 && count > 1 ? 29 : 0))}</span>
-                    <Show when={w() > 105 && count > 1}><small>♪ {count}</small></Show>
+                  <Show when={showsCaption(duration)}>
+                    <span>{caption(p, duration * scale() - (badge() ? 29 : 0))}</span>
+                    <Show when={badge()}><small>♪ {count}</small></Show>
                   </Show>
-                  <Show when={nearby() && w() >= 8}>
+                  <Show when={nearby() && showsPicture(duration)}>
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
                       <ClipThumbnail placement={p} kind={p.kind} file={p.file} data={p.data} start={p.start}
-                        stereoOffset={p.stereoOffset} duration={p.end - p.start} pass={p.pass} offset={p.offset} clock={clock()} />
+                        stereoOffset={p.stereoOffset} duration={duration} pass={p.pass} offset={p.offset} clock={clock()} />
                     </div>
                   </Show>
                 </button>;

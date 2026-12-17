@@ -346,7 +346,9 @@ impl RenderCache {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or("Incomplete render source batch")?;
-        graph.finish_source_latencies(&self.track_source_latencies);
+        graph
+            .finish_source_latencies(&self.track_source_latencies)
+            .map_err(|error| error.to_string())?;
         let layout = MixLayout::new(&graph, self.sample_rate, frames, &self.track_source_tails)?;
         let sources = SpilledSources {
             pcm: spool.finish()?,

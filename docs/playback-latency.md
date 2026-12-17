@@ -146,11 +146,14 @@ after the start, though.
   controller, bend and pressure values its score set before that point, then
   the notes held there. A lane that joins inside a held note therefore starts
   that note where it joins.
-- **Delay compensation is planned once.** The mixer is built with a latency
-  reserve for each pending lane. The reserve is what that lane reported the
+- **The mixer reserves latency for each lane.** The reserve
+  for a pending lane is the latency it reported the
   last time it loaded on this worker, or a 20 ms allowance. A lane that
   reports no more than its reserve joins through its own delay line, without
-  touching the graph. A lane that reports more rebuilds compensation once.
+  touching the graph. The producer reads the latency after preparing the
+  lane effects. If the source needs a longer delay, the mixer updates
+  compensation in place. Inserts keep their state and unchanged routes keep
+  their queued audio.
 - **Edits keep loading.** A note edit that reuses the built instruments keeps
   the pending lanes and the lane in flight. A load that replaces the
   instruments discards results built for the previous one.

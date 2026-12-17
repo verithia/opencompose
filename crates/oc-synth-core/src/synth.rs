@@ -4061,6 +4061,7 @@ fn unison_pan_side(position: f64, count: usize) -> f64 {
     -position.signum() * parity
 }
 
+#[cfg(test)]
 fn unison_pan(position: f64, count: usize, width: f64) -> f64 {
     unison_pan_side(position, count) * unison_pan_spread(width)
 }
@@ -4440,19 +4441,21 @@ pub struct OpenSynth {
     sub_free_phase: f64,
     last_sub_increment: f64,
     oscillator_c_ratio: f64,
-    unison_positions: [f64; MAX_UNISON_VOICES],
+    /// Fixed pan sides of the stack. The per-voice width can still modulate
+    /// their spread without reevaluating the geometry of the layout.
+    unison_pan_sides: [f64; MAX_UNISON_VOICES],
     unison_ratios: [f64; MAX_UNISON_VOICES],
     unison_voice_count: usize,
     /// Count-law gain shared by the stack's outer voices.
     unison_scale: f64,
     /// Per-voice share of the count law; the centre voice is lighter.
     unison_weights: [f64; MAX_UNISON_VOICES],
-    unison_b_positions: [f64; MAX_UNISON_VOICES],
+    unison_b_pan_sides: [f64; MAX_UNISON_VOICES],
     unison_b_ratios: [f64; MAX_UNISON_VOICES],
     unison_b_count: usize,
     unison_b_scale: f64,
     unison_b_weights: [f64; MAX_UNISON_VOICES],
-    unison_c_positions: [f64; MAX_UNISON_VOICES],
+    unison_c_pan_sides: [f64; MAX_UNISON_VOICES],
     unison_c_ratios: [f64; MAX_UNISON_VOICES],
     unison_c_count: usize,
     unison_c_scale: f64,
@@ -4994,17 +4997,17 @@ impl OpenSynth {
             sub_free_phase: 0.0,
             last_sub_increment: 0.0,
             oscillator_c_ratio: 1.0,
-            unison_positions: [0.0; MAX_UNISON_VOICES],
+            unison_pan_sides: [0.0; MAX_UNISON_VOICES],
             unison_ratios: [1.0; MAX_UNISON_VOICES],
             unison_voice_count: 1,
             unison_scale: 1.0,
             unison_weights: [1.0; MAX_UNISON_VOICES],
-            unison_b_positions: [0.0; MAX_UNISON_VOICES],
+            unison_b_pan_sides: [0.0; MAX_UNISON_VOICES],
             unison_b_ratios: [1.0; MAX_UNISON_VOICES],
             unison_b_count: 1,
             unison_b_scale: 1.0,
             unison_b_weights: [1.0; MAX_UNISON_VOICES],
-            unison_c_positions: [0.0; MAX_UNISON_VOICES],
+            unison_c_pan_sides: [0.0; MAX_UNISON_VOICES],
             unison_c_ratios: [1.0; MAX_UNISON_VOICES],
             unison_c_count: 1,
             unison_c_scale: 1.0,
@@ -6593,7 +6596,8 @@ impl OpenSynth {
             self.patch.detune_cents,
         );
         self.unison_voice_count = self.patch.unison_voices.clamp(1, MAX_UNISON_VOICES);
-        self.unison_positions = positions;
+        self.unison_pan_sides =
+            positions.map(|position| unison_pan_side(position, self.unison_voice_count));
         self.unison_ratios = ratios;
         self.unison_scale = scale;
         self.unison_weights = unison_voice_weights(self.unison_voice_count);
@@ -6602,7 +6606,8 @@ impl OpenSynth {
             self.patch.oscillator_b_detune_cents,
         );
         self.unison_b_count = self.patch.oscillator_b_unison.clamp(1, MAX_UNISON_VOICES);
-        self.unison_b_positions = positions;
+        self.unison_b_pan_sides =
+            positions.map(|position| unison_pan_side(position, self.unison_b_count));
         self.unison_b_ratios = ratios;
         self.unison_b_scale = scale;
         self.unison_b_weights = unison_voice_weights(self.unison_b_count);
@@ -6611,7 +6616,8 @@ impl OpenSynth {
             self.patch.oscillator_c_detune_cents,
         );
         self.unison_c_count = self.patch.oscillator_c_unison.clamp(1, MAX_UNISON_VOICES);
-        self.unison_c_positions = positions;
+        self.unison_c_pan_sides =
+            positions.map(|position| unison_pan_side(position, self.unison_c_count));
         self.unison_c_ratios = ratios;
         self.unison_c_scale = scale;
         self.unison_c_weights = unison_voice_weights(self.unison_c_count);
@@ -7246,8 +7252,8 @@ impl OpenSynth {
                 self.patch.oscillator_quality,
             );
             let inv_oversampling = 1.0 / oversampling as f64;
+            let spread = unison_pan_spread(stereo_width);
             for oscillator in 0..unison_voices {
-                let position = self.unison_positions[oscillator];
                 let detuned =
                     base * self.oscillator_a_ratio * self.unison_ratios[oscillator] * inv_sr;
                 // Every sync slot scales this shared increment.
@@ -7290,7 +7296,7 @@ impl OpenSynth {
                         capture.record_reset();
                     }
                 }
-                let pan = unison_pan(position, unison_voices, stereo_width);
+                let pan = self.unison_pan_sides[oscillator] * spread;
                 let (left_gain, right_gain) = unison_pan_gains(pan, stereo_width);
                 unison_left += sample * left_gain;
                 unison_right += sample * right_gain;
@@ -7326,8 +7332,8 @@ impl OpenSynth {
                     self.patch.oscillator_quality,
                 );
                 let inv_oversampling = 1.0 / oversampling as f64;
+                let spread = unison_pan_spread(b_width);
                 for unison in 0..b_count {
-                    let position = self.unison_b_positions[unison];
                     let detuned = base * oscillator_b_ratio * self.unison_b_ratios[unison] * inv_sr;
                     let increment = (detuned * warp_b_params.sync_factor()).min(1.0);
                     let step = increment * inv_oversampling;
@@ -7380,7 +7386,7 @@ impl OpenSynth {
                             capture.record_reset();
                         }
                     }
-                    let pan = unison_pan(position, b_count, b_width);
+                    let pan = self.unison_b_pan_sides[unison] * spread;
                     let (left_gain, right_gain) = unison_pan_gains(pan, b_width);
                     b_left += sample * left_gain;
                     b_right += sample * right_gain;
@@ -7420,8 +7426,8 @@ impl OpenSynth {
                     self.patch.oscillator_quality,
                 );
                 let inv_oversampling = 1.0 / oversampling as f64;
+                let spread = unison_pan_spread(c_width);
                 for unison in 0..c_count {
-                    let position = self.unison_c_positions[unison];
                     let detuned =
                         base * self.oscillator_c_ratio * self.unison_c_ratios[unison] * inv_sr;
                     let increment = (detuned * warp_c_params.sync_factor()).min(1.0);
@@ -7475,7 +7481,7 @@ impl OpenSynth {
                             capture.record_reset();
                         }
                     }
-                    let pan = unison_pan(position, c_count, c_width);
+                    let pan = self.unison_c_pan_sides[unison] * spread;
                     let (left_gain, right_gain) = unison_pan_gains(pan, c_width);
                     c_left += sample * left_gain;
                     c_right += sample * right_gain;

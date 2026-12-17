@@ -164,6 +164,15 @@ The device callback consumes queued frames. It cannot wait for a graph job
 or a cache miss. Keep allocation, locks, logging, file access and worker
 creation out of the callback, including during seeks and resets.
 
+A deferred instrument or a newly audible source joins the existing mixer.
+The producer prepares its source effects before reading their latency. A
+source that fits the reserved delay only updates its own lines. Otherwise
+the producer updates the graph's input latencies and block schedule in place.
+Main and auxiliary outputs use the same track reference. Unchanged delay
+lines retain queued audio, while changed lengths start with empty lines.
+Mixer inserts retain their state. Structural project edits still rebuild
+the graph.
+
 For a live OpenSynth audition, the producer checks a parameter against the
 voice and rack layout prepared for that stream. The audio callback applies
 compatible values to existing slots. The host prepares bypassed time effects
