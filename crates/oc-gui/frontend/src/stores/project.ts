@@ -1607,7 +1607,9 @@ function scorePublicationAtLeast(candidate: ScorePublication, floor: ScorePublic
     value === undefined || previous === undefined || value >= previous;
   return (candidate.document_start === undefined || floor.document_start === undefined ||
       candidate.document_start === floor.document_start) &&
-    atLeast(candidate.revision, floor.revision) && atLeast(candidate.content_epoch, floor.content_epoch) &&
+    // A rollback restores the pre-turn audio epoch at a newer revision.
+    (candidate.revision > floor.revision ||
+      (candidate.revision === floor.revision && atLeast(candidate.content_epoch, floor.content_epoch))) &&
     atLeast(candidate.save_epoch, floor.save_epoch) && atLeast(candidate.workspace_epoch, floor.workspace_epoch);
 }
 

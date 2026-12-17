@@ -176,3 +176,26 @@ it("resolves a tempo leaf without replacing other properties or the separate aud
   invalid.edit_patch!.score.headers = [["tracks", null]];
   expect(expandClipReply(invalid, base, undefined, prev, source)).toBeUndefined();
 });
+
+it("accepts an agent rollback to an earlier audio epoch only at a newer revision", async () => {
+  const initial = old();
+  invokeMock.mockReset();
+  invokeMock.mockImplementation(async cmd => cmd === "get_project" ? initial : {});
+  await store.initProject();
+  const temporary = { ...reply(), transaction_id: 17 };
+  expect(store.applyAgentEditReply(temporary, { provisional: true })).toBe(true);
+  expect(store.project.name).toBe("Edited");
+  const rollback = reply();
+  rollback.edit_patch!.base = { ...base, revision: 11, content_epoch: 16 };
+  rollback.edit_patch!.prefix = source.length;
+  rollback.project.name = initial.project.name;
+  rollback.dsl_source = "";
+  rollback.content_epoch = 15;
+  rollback.revision = 12;
+  invokeMock.mockClear();
+  expect(store.applyAgentEditReply(rollback)).toBe(true);
+  expect(store.dslSource()).toBe(source);
+  expect(store.project.name).toBe(initial.project.name);
+  expect(store.applyAgentEditReply({ ...initial, revision: 12, content_epoch: 14 }, { provisional: true })).toBe(false);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
+});
