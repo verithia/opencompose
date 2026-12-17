@@ -93,7 +93,7 @@ impl Store {
             super::turns::spend_started(&dir, &Default::default());
         }
         meta.tokens = written.kept_tokens(&view);
-        meta.updated = stamp;
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         Ok(TerminalArchive::Recorded)
     }

@@ -153,7 +153,7 @@ impl Store {
             if appended > 0 {
                 meta.turns += 1;
             }
-            meta.updated = now();
+            meta.updated = self.recency_stamp();
             write_meta(&dir, &meta)?;
         }
         Ok(Prepared {

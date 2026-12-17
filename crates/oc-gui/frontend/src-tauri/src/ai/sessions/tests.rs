@@ -317,40 +317,72 @@ fn a_pruned_conversation_takes_the_audio_only_it_named() {
 }
 
 #[test]
+fn a_reused_id_cannot_overwrite_an_existing_session() {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("abc");
+    std::fs::create_dir(&old).unwrap();
+    let data = old.join(META_FILE);
+    std::fs::write(&data, "original").unwrap();
+    let mut ids = ["abc", "def"].into_iter();
+    let (id, dir) = reserve_session_dir(root.path(), || ids.next().unwrap().into()).unwrap();
+    assert_eq!(id, "def");
+    assert!(dir.is_dir());
+    assert!(reserve_session_dir(root.path(), || "abc".into()).is_err());
+    assert_eq!(std::fs::read_to_string(data).unwrap(), "original");
+}
+
+#[test]
 fn sessions_list_is_newest_first_and_prunes_the_oldest() {
-    let (store, project) = fixture("prune");
+    let (mut store, project) = fixture("prune");
+    let start = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    store.set_recency_time(start);
+    let workspace = workspace(&project);
     let mut created = Vec::new();
-    for index in 0..=MAX_SESSIONS_PER_WORKSPACE {
+    for index in 0..MAX_SESSIONS_PER_WORKSPACE {
         created.push(
             store
                 .create(
-                    Some(&workspace(&project)),
+                    Some(&workspace),
                     Some(&project),
                     Some(&format!("session {index}")),
                     None,
                 )
                 .unwrap(),
         );
-        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let listed = store
-        .list(Scope::Workspace(Some(&workspace(&project))))
+    store.set_recency_time(start - std::time::Duration::from_secs(1));
+    let newest = store
+        .create(Some(&workspace), Some(&project), Some("newest"), None)
         .unwrap();
-    assert_eq!(listed.len(), MAX_SESSIONS_PER_WORKSPACE);
-    let ids: Vec<&str> = listed.iter().map(|meta| meta.id.as_str()).collect();
-    assert!(
-        !ids.contains(&created[0].id.as_str()),
-        "the least recently updated session is the one dropped"
+    let newest_millis = unix_millis(start) + MAX_SESSIONS_PER_WORKSPACE as u64;
+    assert_eq!(
+        newest.created,
+        oc_diag::time::format_unix_millis(newest_millis)
     );
-    assert_eq!(ids[0], created[created.len() - 1].id);
-    let mut sorted = listed.clone();
-    sorted.sort_by(|left, right| {
-        right
-            .updated
-            .cmp(&left.updated)
-            .then_with(|| right.id.cmp(&left.id))
-    });
-    assert_eq!(sorted, listed);
+    assert!(newest.id.starts_with(&format!("{newest_millis:013x}")));
+    let oldest_path = store.find(&created[1].id).unwrap().0;
+    let expected: Vec<_> = std::iter::once(newest.id.as_str())
+        .chain(created[1..].iter().rev().map(|meta| meta.id.as_str()))
+        .collect();
+    let listed = store.list(Scope::Workspace(Some(&workspace))).unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|meta| meta.id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert!(!oldest_path.with_file_name(&created[0].id).exists());
+
+    let renamed = store.rename(&created[1].id, "touched").unwrap();
+    let latest = store
+        .create(Some(&workspace), Some(&project), Some("latest"), None)
+        .unwrap();
+    let listed = store.list(Scope::Workspace(Some(&workspace))).unwrap();
+    assert_eq!(listed[0].id, latest.id);
+    assert_eq!(listed[1], renamed);
+    assert!(oldest_path.exists());
+    assert!(!oldest_path.with_file_name(&created[2].id).exists());
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }
 

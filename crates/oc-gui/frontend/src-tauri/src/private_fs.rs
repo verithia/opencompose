@@ -16,6 +16,17 @@ pub fn config_dir() -> std::path::PathBuf {
 
 use std::{io, path::Path};
 
+/// Atomically reserve a new private directory under an existing parent.
+pub(crate) fn create_new_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
 /// Whether a lock is shared by readers or excludes every other holder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LockMode {

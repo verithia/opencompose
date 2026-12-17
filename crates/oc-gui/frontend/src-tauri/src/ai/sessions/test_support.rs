@@ -10,10 +10,16 @@ impl Store {
         lookup: Arc<dyn lookup::Io>,
     ) -> Self {
         Self {
-            root: root.into(),
             lookup,
-            session_cap: MAX_SESSION_BYTES,
+            ..Self::new(root)
         }
+    }
+
+    pub(super) fn set_recency_time(&mut self, time: SystemTime) {
+        let (_, wall) = self
+            .recency_time
+            .get_or_insert_with(|| (RecencyClock::default(), time));
+        *wall = time;
     }
 
     pub(in crate::ai) fn with_session_cap(mut self, cap: u64) -> Self {
@@ -91,7 +97,7 @@ impl Store {
         };
         let dropped = records.len() - from;
         write_records(&dir, &kept)?;
-        meta.updated = now();
+        meta.updated = self.recency_stamp();
         write_meta(&dir, &meta)?;
         let removed = self.collect_unreferenced_locked();
         Ok(json!({
