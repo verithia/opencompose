@@ -183,15 +183,25 @@ fn record_diagnostic(
 }
 
 impl AudioGraph {
-    /// Offline prefixes and source batches can discover input latency after
-    /// constructing the mixer. Keep its chains and refresh the alignment plan.
+    /// Apply the actual input latencies after source preparation. A lane can
+    /// arrive after the mixer is built, both in a live load and an offline
+    /// batch. The track layout must still match. Prepare the next stream block
+    /// off the audio thread after changing the plan.
     #[cfg(feature = "plugin-host")]
-    pub(crate) fn finish_source_latencies(&mut self, latencies: &[u32]) {
+    pub fn finish_source_latencies(
+        &mut self,
+        latencies: &[u32],
+    ) -> Result<(), super::PreparationError> {
+        if self.source_latencies.len() != latencies.len() {
+            return Err(super::PreparationError::TopologyChanged);
+        }
         if self.source_latencies != latencies {
             self.source_latencies.copy_from_slice(latencies);
-            self.invalidate_latency_plan();
-            self.refresh_latency_compensation();
+            // The routing is unchanged. Only a different delay length needs
+            // a fresh line, exactly as for a live insert-chain patch.
+            self.rebuild_latency_compensation(true);
         }
+        Ok(())
     }
 
     /// Patch one track's latency-compensation policy into a live graph.

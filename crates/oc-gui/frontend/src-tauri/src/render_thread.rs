@@ -2085,7 +2085,11 @@ impl RenderState {
                 .tracks
                 .iter()
                 .zip(&lane_presets)
-                .filter_map(|(track, preset)| {
+                .enumerate()
+                .filter_map(|(lane, (track, preset))| {
+                    if reuse.keeps_dormant(lane) {
+                        return None;
+                    }
                     let pinned = track
                         .engine_params
                         .iter()
@@ -2227,15 +2231,14 @@ impl RenderState {
         // A fresh load holds no voices, and the set is sized once so marking a
         // note while rendering never allocates.
         self.sounding = vec![0; self.renderers.len() * SOUNDING_WORDS];
-        self.sync_aux_plan(project);
 
         #[cfg(test)]
         crate::profile_phase("build_sources", phase);
         #[cfg(test)]
         let phase = std::time::Instant::now();
-        self.rebuild_compensation_and_graph(
+        self.build_mixer(
             project,
-            Some(progress.graph_report(lane_units_done, effect_units)),
+            progress.graph_report(lane_units_done, effect_units),
         )?;
         #[cfg(test)]
         crate::profile_phase("build_graph", phase);
@@ -2275,14 +2278,13 @@ impl RenderState {
         Ok(())
     }
 
-    /// Recompute latency compensation and rebuild the mixer graph for the lanes.
-    /// `build_report` follows the hosted plugins the mixer loads; only a full
-    /// load reports, so a lane joining in the background keeps its own stage.
-    fn rebuild_compensation_and_graph(
-        &mut self,
-        project: &Project,
-        build_report: Option<oc_engine::graph::GraphBuildReport>,
-    ) -> Result<(), String> {
+    fn prepare_source_chain(chain: &mut oc_engine::graph::EffectChain) -> Result<(), String> {
+        chain
+            .prepare_block(CHUNK_FRAMES)
+            .map_err(|error| format!("Source chain preparation failed: {error:?}"))
+    }
+
+    fn plan_source_delays(&mut self, project: &Project) -> Result<(), String> {
         let mut track_latencies = self
             .preview_timing
             .as_ref()
@@ -2294,37 +2296,75 @@ impl RenderState {
         for (&target, &latency) in self.source_tracks.iter().zip(&source_latencies) {
             track_latencies[target] = track_latencies[target].max(latency);
         }
-        self.source_delays = self
-            .source_tracks
-            .iter()
+        // A later admission must not release another lane's reservation
+        // while it still has audio in flight.
+        for (next, &reserved) in track_latencies.iter_mut().zip(&self.track_latency_plan) {
+            *next = (*next).max(reserved);
+        }
+        self.source_delays
+            .resize_with(source_latencies.len(), || StereoDelayCompensator::new(0));
+        for ((delay, &target), latency) in self
+            .source_delays
+            .iter_mut()
+            .zip(&self.source_tracks)
             .zip(source_latencies)
-            .map(|(&target, latency)| {
-                StereoDelayCompensator::new(track_latencies[target] - latency)
-            })
-            .collect();
-        self.track_latency_plan.clone_from(&track_latencies);
+        {
+            delay
+                .try_set_frames(track_latencies[target] - latency)
+                .map_err(|e| e.to_string())?;
+        }
+        self.track_latency_plan = track_latencies;
+        self.sync_aux_plan(project)
+    }
+
+    fn build_mixer(
+        &mut self,
+        project: &Project,
+        build_report: oc_engine::graph::GraphBuildReport,
+    ) -> Result<(), String> {
+        for chain in &mut self.source_chains {
+            Self::prepare_source_chain(chain)?;
+        }
+        self.plan_source_delays(project)?;
         // Preset effects run on the pattern lanes; the graph's chains carry only
         // each track's own effects, exactly as an in-place chain patch does.
         let mixer_project = oc_engine::graph::graph_document(project);
         self.graph = Some(AudioGraph::try_from_project_with_live_inputs(
             &mixer_project,
             self.sample_rate,
-            &track_latencies,
+            &self.track_latency_plan,
             self.root.as_deref(),
             GraphLiveInputs {
                 touch: self.touch.clone(),
                 midi_cc: self.midi_cc.clone(),
                 preset_macros: self.preset_macros.clone(),
-                build_report,
+                build_report: Some(build_report),
             },
         )?);
         if let Some(graph) = &mut self.graph {
             graph.set_spectrum_target(self.spectrum_target.clone());
+        }
+        self.prepare_mixer()
+    }
+
+    /// A source joins an existing track. Its mixer settings are already live.
+    /// Keep insert instances, tails and automation cursors across the join.
+    fn refresh_source_plan(&mut self, project: &Project) -> Result<(), String> {
+        self.plan_source_delays(project)?;
+        self.graph
+            .as_mut()
+            .ok_or("No mixer for incoming sources")?
+            .finish_source_latencies(&self.track_latency_plan)
+            .map_err(|error| error.to_string())?;
+        self.prepare_mixer()
+    }
+
+    fn prepare_mixer(&mut self) -> Result<(), String> {
+        self.prepare_streaming()?;
+        if let Some(graph) = &self.graph {
             publish_chain_latency(&self.chain_latency_frames, graph);
         }
-        self.prepare_streaming()?;
         self.update_drain_frames();
-        self.rebuild_aux_delays();
         self.meter_input_peaks.clear();
         self.meter_input_peaks.resize(self.num_tracks, 0.0);
         if let Some(hub) = &self.meter_hub {
@@ -2412,11 +2452,6 @@ impl RenderState {
             // Lanes join the graph's block schedule where it can order them.
             graph.set_block_sources(Some(&self.source_tracks));
         }
-        for chain in &mut self.source_chains {
-            chain
-                .prepare_block(CHUNK_FRAMES)
-                .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
-        }
         self.track_chunks
             .resize_with(self.num_tracks, || Vec::with_capacity(CHUNK_FRAMES * 2));
         for buffer in &mut self.track_chunks {
@@ -2493,7 +2528,7 @@ impl RenderState {
         }
         self.project = Some(project.clone());
         // A send added or retargeted by the mixer changes what lanes capture.
-        self.sync_aux_plan(project);
+        self.sync_aux_plan(project)?;
         self.prepare_streaming()?;
         if missing.is_empty() {
             return Ok(MixerOutcome::Patched);
@@ -2575,16 +2610,17 @@ impl RenderState {
     ///
     /// A send the source cannot fan out keeps the main pair only and warns
     /// once per load; offline rendering rejects that project instead.
-    fn sync_aux_plan(&mut self, project: &Project) {
+    fn sync_aux_plan(&mut self, project: &Project) -> Result<(), String> {
         if self.source_outputs.len() != self.renderers.len() {
             self.source_outputs
                 .resize_with(self.renderers.len(), || SourceOutput::new(0, &[]));
         }
+        let mut changed = self.aux_delays.len() != self.renderers.len();
+        self.aux_delays.resize_with(self.renderers.len(), Vec::new);
         let requested = oc_engine::render_cache::aux_pairs_by_track(project);
         let mut plans = HashMap::new();
         let mut warned = std::mem::take(&mut self.warned_aux);
         let mut warned_ports = std::mem::take(&mut self.warned_ports);
-        let mut changed = false;
         for lane in 0..self.renderers.len() {
             let track = self.source_tracks[lane];
             let pairs = requested.get(track).map(Vec::as_slice).unwrap_or(&[]);
@@ -2602,15 +2638,25 @@ impl RenderState {
                 || main_pair != self.source_outputs[lane].main_pair()
             {
                 self.source_outputs[lane] = SourceOutput::new(main_pair, &wanted);
+                self.aux_delays[lane].clear();
                 changed = true;
+            }
+            // Returns bypass the lane chain but share the track's alignment.
+            let frames = self.track_latency_plan[track]
+                .saturating_sub(self.renderers[lane].latency_samples());
+            let lines = &mut self.aux_delays[lane];
+            lines.resize_with(wanted.len(), || StereoDelayCompensator::new(0));
+            for line in lines {
+                line.try_set_frames(frames)
+                    .map_err(|error| error.to_string())?;
             }
         }
         self.warned_aux = warned;
         self.warned_ports = warned_ports;
-        if changed || self.aux_delays.len() != self.renderers.len() {
+        if changed {
             self.rebuild_aux_buffers();
-            self.rebuild_aux_delays();
         }
+        Ok(())
     }
 
     /// Pair a lane reads as its main output. A routing error keeps pair 0;
@@ -2652,39 +2698,6 @@ impl RenderState {
         }
     }
 
-    /// Delay each lane's auxiliary pairs to the lane-aligned point the graph
-    /// assumes. Aux bypasses the lane chain, but the graph's PDC uses the
-    /// lane's full latency, so the difference is applied here.
-    fn rebuild_aux_delays(&mut self) {
-        let mut track_latencies = vec![0_u32; self.num_tracks];
-        let lane_latencies: Vec<u32> = (0..self.renderers.len())
-            .map(|lane| self.lane_latency(lane))
-            .collect();
-        for (&target, &latency) in self.source_tracks.iter().zip(&lane_latencies) {
-            track_latencies[target] = track_latencies[target].max(latency);
-        }
-        let mut delays = Vec::with_capacity(self.renderers.len());
-        for (lane, source) in self.renderers.iter().enumerate() {
-            let target = self.source_tracks[lane];
-            let delay = track_latencies
-                .get(target)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(source.latency_samples());
-            let pairs = self
-                .source_outputs
-                .get(lane)
-                .map_or(0, |output| output.aux_pairs().len());
-            delays.push(
-                (0..pairs)
-                    .map(|_| StereoDelayCompensator::new(delay))
-                    .collect(),
-            );
-        }
-        self.aux_delays = delays;
-    }
-
-    /// Key the per-chunk auxiliary buffers by the planned (track, pair) pairs.
     fn rebuild_aux_buffers(&mut self) {
         let keys: Vec<(usize, usize)> = self
             .source_outputs
@@ -2708,12 +2721,15 @@ impl RenderState {
     }
 
     /// Splice lanes built by the source worker into the live graph.
-    fn splice_sources(&mut self, lanes: Vec<BuiltLane>) -> Result<(), String> {
+    fn splice_sources(&mut self, mut lanes: Vec<BuiltLane>) -> Result<(), String> {
         let Some(project) = self.project.clone() else {
             return Ok(());
         };
         if lanes.is_empty() {
             return Ok(());
+        }
+        for lane in &mut lanes {
+            Self::prepare_source_chain(&mut lane.chain)?;
         }
         // New lanes append to the existing event schedule. A loop scan
         // continues at the first lane it has not prepared yet.
@@ -2754,15 +2770,7 @@ impl RenderState {
         }
         self.extend_instrument_horizon()?;
         self.num_tracks = project.tracks.len();
-        self.sync_aux_plan(&project);
-        self.rebuild_compensation_and_graph(&project, None)?;
-        if let Some(graph) = self.graph.as_mut() {
-            graph.apply_mixer_state(&project);
-            graph.apply_send_state(&project);
-            graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
-        }
-        self.prepare_streaming()?;
-        Ok(())
+        self.refresh_source_plan(&project)
     }
 
     /// Render `frames` frames (at most CHUNK_FRAMES) and return the mixed output.

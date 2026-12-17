@@ -2295,6 +2295,30 @@ fn bus_sidechain_dependency_runs_key_before_target_and_delivers_audio() {
     assert_eq!(*seen.lock().unwrap(), Some((0, 0)));
 }
 
+#[cfg(feature = "plugin-host")]
+#[test]
+fn a_late_input_keeps_audio_queued_on_unchanged_routes() {
+    let mut graph = staged_graph(
+        &["lead", "slow", "late"],
+        &[0, 2, 0],
+        HashMap::new(),
+        vec![master_route(), master_route(), master_route()],
+    );
+    graph.prepare(4).unwrap();
+    graph.direct_delays[0].process(&mut [1.0, 2.0]);
+    assert_eq!(
+        graph.finish_source_latencies(&[1]),
+        Err(PreparationError::TopologyChanged)
+    );
+    assert_eq!(graph.source_latencies(), &[0, 0, 0]);
+    graph.finish_source_latencies(&[0, 0, 1]).unwrap();
+    graph.prepare(4).unwrap();
+    assert_eq!(graph.direct_delays[2].delay_frames(), 1);
+    let mut tail = [0.0; 4];
+    graph.direct_delays[0].process(&mut tail);
+    assert_eq!(tail, [0.0, 0.0, 1.0, 2.0]);
+}
+
 #[test]
 fn stable_latency_plan_preserves_streaming_delay_history() {
     let latency = Arc::new(AtomicU32::new(2));

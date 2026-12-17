@@ -369,7 +369,7 @@ impl super::RenderState {
     pub(super) fn admit_lane(
         &mut self,
         lane: usize,
-        built: super::lane_build::Lane,
+        mut built: super::lane_build::Lane,
     ) -> Result<(), String> {
         let Some(deferred) = self.deferred.as_mut() else {
             return Ok(());
@@ -377,6 +377,7 @@ impl super::RenderState {
         if !deferred.is_pending(lane) {
             return Ok(());
         }
+        Self::prepare_source_chain(&mut built.chain)?;
         let key = deferred.keys[lane];
         deferred.admit(lane);
         if deferred.remaining() == 0 {
@@ -384,14 +385,11 @@ impl super::RenderState {
         }
         let super::lane_build::Lane {
             source,
-            mut chain,
+            chain,
             spec,
         } = built;
         let latency = source.latency_samples() + chain.latency_samples();
         self.lane_latencies.record(key, latency);
-        chain
-            .prepare_block(super::CHUNK_FRAMES)
-            .map_err(|error| format!("Source chain preparation failed: {error:?}"))?;
         self.renderers[lane] = source;
         self.sustain_history[lane] = self.sustain_for_lane(lane);
         self.source_chains[lane] = chain;
@@ -407,14 +405,7 @@ impl super::RenderState {
             log::info!(
                 "[render_thread] a lane reports {latency} frames of latency, more than the {planned} reserved; rebuilding delay compensation"
             );
-            self.sync_aux_plan(&project);
-            self.rebuild_compensation_and_graph(&project, None)?;
-            if let Some(graph) = self.graph.as_mut() {
-                graph.apply_mixer_state(&project);
-                graph.apply_send_state(&project);
-                graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
-            }
-            self.prepare_streaming()?;
+            self.refresh_source_plan(&project)?;
         } else {
             // The stand-in was silent, so the lane's delay lines start empty.
             self.source_delays[lane] = StereoDelayCompensator::new(planned - latency);

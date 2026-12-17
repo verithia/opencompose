@@ -2015,7 +2015,9 @@ impl RenderCache {
         prefix: Option<AudioGraph>,
     ) -> Result<GraphMixOutput, ScopedRenderError> {
         let graph = if let Some(mut graph) = prefix {
-            graph.finish_source_latencies(&self.track_source_latencies);
+            graph
+                .finish_source_latencies(&self.track_source_latencies)
+                .map_err(|error| error.to_string())?;
             graph
         } else {
             self.graph_for(

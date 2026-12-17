@@ -37,7 +37,8 @@ impl StereoDelayCompensator {
         }
     }
 
-    pub(super) fn try_set_frames(&mut self, frames: u32) -> Result<(), TryReserveError> {
+    /// Resize off the callback, retaining queued samples when the delay is unchanged.
+    pub fn try_set_frames(&mut self, frames: u32) -> Result<(), TryReserveError> {
         if self.delay_frames() != frames {
             let size = frames as usize * 2;
             let mut buffer = Vec::new();

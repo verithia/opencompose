@@ -251,3 +251,109 @@ fn a_later_lane_with_an_aux_return_keeps_the_block_scheduled() {
     assert!(aux[..first].iter().all(|&sample| sample == 0.0));
     assert_eq!(aux[first..first + 2], [2.0, 2.5]);
 }
+
+struct CountPreparations(Arc<AtomicU64>, u32);
+impl oc_audio::AudioEffect for CountPreparations {
+    fn prepare_block(&mut self, _: usize) -> Result<(), oc_audio::BlockPreparationError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn latency_samples(&self) -> u32 {
+        if self.0.load(Ordering::Relaxed) == 0 {
+            0
+        } else {
+            self.1
+        }
+    }
+    fn process(&mut self, _: &mut [f32], _: u32) {}
+    fn set_param(&mut self, _: &str, _: f64) {}
+    fn get_param(&self, _: &str) -> Option<f64> {
+        None
+    }
+    fn reset(&mut self) {}
+    fn name(&self) -> &str {
+        "Preparation counter"
+    }
+}
+
+#[test]
+fn deferred_latency_is_read_after_preparation_even_during_playback() {
+    let mut state = loaded(&later_lane_project(3), true);
+    render_until(&mut state, u64::from(RATE), &mut Vec::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.request_deferred_lane(&tx, None);
+    let SourceWork::Lane(request) = rx.try_recv().unwrap() else {
+        panic!("expected a deferred source");
+    };
+    let mut built = request.build().unwrap();
+    let latency = state.track_latency_plan[request.lane] + 128;
+    let calls = Arc::new(AtomicU64::new(0));
+    built
+        .chain
+        .effects
+        .push(Box::new(CountPreparations(calls.clone(), latency)));
+    state.admit_lane(request.lane, built).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.track_latency_plan[1], latency);
+    assert_eq!(
+        state.graph.as_ref().unwrap().source_latencies(),
+        &[0, latency]
+    );
+    assert_eq!(state.source_delays[1].delay_frames(), 0);
+}
+
+#[test]
+fn a_late_source_above_its_reservation_retimes_the_existing_mixer_once() {
+    let project = oc_dsl::parse(
+        r#"@project
+  tempo: 120
+@preset clean
+  source: vst3
+  plugin: "test.fake.note_gated"
+@preset late
+  source: vst3
+  plugin: "test.fake.note_gated"
+  effects:
+    - tuner: amount=100%
+@track lead | preset: clean, instrument: keys/kontakt
+  @phrase a [1:1 - 2:1]
+    C4 w
+@track pad | preset: late, instrument: synth/pad
+  @phrase b [3:1 - 4:1]
+    E4 w
+@master
+  effects:
+    - gain: factor=0.5
+"#,
+    )
+    .unwrap();
+    let mut state = loaded(&project, true);
+    let reserved = state.track_latency_plan[1];
+    let counter = Arc::new(AtomicU64::new(0));
+    state
+        .graph
+        .as_mut()
+        .unwrap()
+        .master_chain
+        .effects
+        .push(Box::new(CountPreparations(counter.clone(), 0)));
+    assert_eq!(load_next(&mut state), 1);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    let latency = state.track_latency_plan[1];
+    assert!(latency > reserved);
+    assert_eq!(
+        state.graph.as_ref().unwrap().source_latencies(),
+        &[0, latency]
+    );
+    let mut joined = Vec::new();
+    let mut expected = Vec::new();
+    let end = 5 * u64::from(RATE);
+    render_until(&mut state, end, &mut joined);
+    render_until(&mut loaded(&project, false), end, &mut expected);
+    assert!(joined[..latency as usize * 2].iter().all(|s| *s == 0.0));
+    assert!(expected.iter().any(|s| s.abs() > 0.01));
+    assert!(
+        joined == expected,
+        "latency refresh changed the aligned mix"
+    );
+}
