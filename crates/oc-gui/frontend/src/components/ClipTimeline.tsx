@@ -1,6 +1,6 @@
 import { musicalGrid } from "../utils/musicalGrid";
 import { focusAfterZoom, focusEditorSelection } from "../utils/editorFocus";
-import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { createStore } from "solid-js/store";
 import { peaksMissing } from "../stores/audioPeaks";
@@ -47,15 +47,47 @@ const caption = (p: ClipRowPlacement, width: number) => {
   const effect = path.at(-1)?.match(/^fx\(([^)]+)\)$/)?.[1];
   return effect ? effect + " · " + parameter : parameter;
 };
-const rank = (p: ClipRowPlacement) => p.muted ? -1 : p.kind === "automation" ? 0 : 1;
+const sameItems = <T,>(a: readonly T[], b: readonly T[]) => a.length === b.length && a.every((item, i) => item === b[i]);
+
+function placementLayout(placements: readonly ClipRowPlacement[]) {
+  // CSS groups the paint layers by kind and mute. Within each layer shorter
+  // placements paint above longer ones so they can still be reached.
+  const ordered = [...placements].sort((a, b) => (b.end - b.start) - (a.end - a.start));
+  const ids = ordered.map(p => p.id);
+  return {
+    ids,
+    spans: new ClipSpanIndex(ordered),
+    positions: new Map(ids.map((id, index) => [id, index])),
+    end: ordered.reduce((end, p) => Math.max(end, p.end), 0),
+  };
+}
+
+type RowLayout = { placements: ClipRowPlacement[]; layout: ReturnType<typeof placementLayout> };
+type PlacementPreview = { row: number; start: number; duration: number };
+
+function samePreview(a?: PlacementPreview, b?: PlacementPreview) {
+  return a === b || (!!a && !!b && a.row === b.row && a.start === b.start && a.duration === b.duration);
+}
+
+function sameSpans(a: readonly ClipRowPlacement[], b: readonly ClipRowPlacement[]) {
+  return a === b || (a.length === b.length && a.every((p, i) => {
+    const next = b[i];
+    return p.id === next.id && p.start === next.start && p.end === next.end;
+  }));
+}
+
+function sameThumbnail(a: ClipRowPlacement, b: ClipRowPlacement) {
+  return a.data === b.data && a.kind === b.kind && a.file === b.file && a.pass === b.pass &&
+    a.offset === b.offset && a.stereoOffset === b.stereoOffset && a.start === b.start && a.end === b.end;
+}
 
 // A keyed For may detach and reinsert a retained button as siblings enter
 // on both sides, dropping keyboard focus and pointer capture. The row's paint
 // order is immutable for a snapshot, so only newly mounted nodes need inserting.
 function PlacementButtons(props: {
-  placements: ClipRowPlacement[];
+  placements: readonly number[];
   width: number;
-  children: (p: ClipRowPlacement) => JSX.Element;
+  children: (id: number) => JSX.Element;
 }) {
   // Clip percentages are relative to the musical span, independent of the
   // remaining viewport space or the end playhead's trailing wing.
@@ -88,10 +120,28 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const visibility = createTimelineViewport(() => viewport);
   const clock = createMemo(() => projectClock(store.project.properties));
   const rows = store.authoredRows;
+  const rowIds = createMemo(() => rows().map(row => row.id), [], { equals: sameItems });
+  const rowsById = createMemo(() => new Map(rows().map(row => [row.id, row])));
+  const layouts = createMemo((previous: Map<number, RowLayout>) => {
+    const next = new Map<number, RowLayout>();
+    for (const { id, placements } of rows()) {
+      const old = previous.get(id);
+      const layout = old && sameSpans(old.placements, placements) ? old.layout : placementLayout(placements);
+      next.set(id, { placements, layout });
+    }
+    return next;
+  }, new Map());
   const isSelected = createSelector(store.selectedPlacementId);
+  const isolatedTracks = createMemo(() => new Set(store.clipSoloTracks()));
+  const hasIsolation = createMemo(() => isolatedTracks().size > 0);
+  const isIsolated = createSelector(isolatedTracks, (track: number, tracks) => tracks.has(track));
   const dormant = createMemo(() => new Set(store.authored()?.dormant_hosted_automation));
-  const total = createMemo(() => rows().reduce((end, row) =>
-    row.placements.reduce((v, p) => Math.max(v, p.end), end), 16));
+  const isDormant = createSelector(dormant, (id: number, ids) => ids.has(id));
+  const total = createMemo(() => {
+    let end = 16;
+    for (const { layout } of layouts().values()) end = Math.max(end, layout.end);
+    return end;
+  });
   const [available, setAvailable] = createSignal(1024);
   const [customZoom, setCustomZoom] = createSignal<number>();
   // Only the trailing wing needs space inside the sheet. At beat zero the
@@ -145,7 +195,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       });
     });
   });
-  const [ghost, setGhost] = createSignal<{ row: number; start: number; duration: number }>();
+  const [ghost, setGhost] = createSignal<PlacementPreview | undefined>(undefined, { equals: samePreview });
+  const showsGhost = createSelector(createMemo(() => ghost()?.row));
   const [seeking, setSeeking] = createSignal<number>();
   const cursor = () => store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats;
   const playheadX = () => (seeking() ?? cursor()) * scale();
@@ -153,11 +204,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   // Only the handle straddling the divider needs to escape the isolated
   // document layer. Keep normal scrolling and dragging local to the ruler.
   const overDivider = () => props.cursorLayer && cursorOffset() >= 0 && cursorOffset() < cursorWing;
-  const uses = createMemo(() => {
-    const counts = new Map<number, number>();
-    for (const row of rows()) for (const p of row.placements) counts.set(p.clipId, (counts.get(p.clipId) ?? 0) + 1);
-    return counts;
-  });
+  const uses = store.authoredClipUses;
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
@@ -274,9 +321,37 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     !!store.dslDraft() || store.clipEditBlocked(owner);
   const header = (track: number, control = ".clip-row-button") =>
     viewport.querySelector<HTMLElement>(`[data-clip-row="${track}"] ${control}`);
-  const previewOrigin = (row: ClipRow) => row.placements.reduce((start, placement) =>
+  const previewOrigin = (placements: readonly ClipRowPlacement[]) => placements.reduce((start, placement) =>
     placement.muted || placement.kind === "automation" ? start : Math.min(start, placement.start), Infinity);
   const previewBlocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending;
+  function muteOthersAction(row: ClipRow, current: () => boolean): ContextMenuItem {
+    const checked = isIsolated(row.id);
+    const unavailable = () => previewBlocked() || store.clipSoloPending();
+    return {
+      label: t("menu.track.muteOthers"), checked, checkType: "checkbox", disabled: unavailable(),
+      onSelect: () => {
+        if (current() && !unavailable() && checked === isIsolated(row.id))
+          return store.setClipTrackSolo(row.id, !checked);
+      },
+    };
+  }
+  function muteContext(e: MouseEvent | KeyboardEvent, row: ClipRow) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (previewBlocked()) return;
+    const opener = e.currentTarget as HTMLElement;
+    opener.focus({ preventScroll: true });
+    const { generation } = store.documentIdentity();
+    const revision = store.documentRevision();
+    const rect = opener.getBoundingClientRect();
+    const keyboard = !("clientX" in e) || (!e.clientX && !e.clientY);
+    openContextMenu({
+      x: keyboard ? rect.left : e.clientX, y: keyboard ? rect.bottom : e.clientY,
+      ariaLabel: t("menu.track.muteOptions", { name: row.name }), className: "timeline-label-menu",
+      items: [muteOthersAction(row, () => opener.isConnected &&
+        generation === store.documentIdentity().generation && revision === store.documentRevision())],
+    });
+  }
   function previewTrack(row: ClipRow, origin: number) {
     if (previewBlocked() || row.muted || !Number.isFinite(origin)) return;
     viewport.focus({ preventScroll: true });
@@ -301,6 +376,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   async function edit(id: number | { track: number; control?: string }, run: () => Promise<boolean>, owner?: DraftReader) {
     if (blocked(owner)) return false;
     const generation = store.documentIdentity().generation;
+    const before = typeof id === "number" ? uses().byPlacement.get(id) : undefined;
     const opener = typeof id === "number" ? button(id) : header(id.track, id.control);
     let restore = opener === document.activeElement;
     // A different focused placement can also disappear in the same snapshot.
@@ -310,20 +386,19 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     opener?.addEventListener("focusout", moved);
     try {
       if (!await run()) return false;
-      if (!restore || opener?.isConnected || !viewport.isConnected ||
-        document.activeElement !== document.body || generation !== store.documentIdentity().generation ||
+      if (!restore || !viewport.isConnected || generation !== store.documentIdentity().generation ||
         store.documentLoadPending) return true;
+      const lost = !opener?.isConnected && document.activeElement === document.body;
+      if (!lost && document.activeElement !== opener) return true;
       if (typeof id !== "number") {
-        header(id.track, id.control)?.focus({ preventScroll: true });
+        if (lost) header(id.track, id.control)?.focus({ preventScroll: true });
         return true;
       }
       if (store.selectedPlacementId() !== id) return true;
-      // A move can land outside the mounted range. Reveal the replacement
-      // using its committed position, never the stale prompt coordinates.
-      for (const row of rows()) {
-        const placement = row.placements.find(p => p.id === id);
-        if (placement) { reveal(row, placement); break; }
-      }
+      const after = uses().byPlacement.get(id);
+      // The focused node can stay mounted while a move shifts it beyond the viewport.
+      if (after && (lost || before?.row.id !== after.row.id || before?.item.start !== after.item.start))
+        reveal(after.row, after.item);
       return true;
     }
     catch (err) {
@@ -338,7 +413,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   function snappedAt(x: number) {
     return snappedQuarterText(at(x), gridDivision());
   }
-  const [drop, setDrop] = createSignal<{ track: number; start: number; duration: number }>();
+  const [drop, setDrop] = createSignal<PlacementPreview | undefined>(undefined, { equals: samePreview });
+  const showsDrop = createSelector(createMemo(() => drop()?.row));
   createEffect(() => { if (!resourceDrag()) setDrop(undefined); });
   function dropResource(e: DragEvent, row: ClipRow, commit: boolean) {
     const resource = resourceDrag();
@@ -348,7 +424,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     if (!commit) {
       const start = snapQuarterToGrid(at(e.clientX), gridDivision());
       const bar = clock().barBeatAt(start).bar;
-      setDrop({ track: row.id, start,
+      setDrop({ row: row.id, start,
         duration: resource.duration ?? clock().barStartQuarter(bar + 1) - clock().barStartQuarter(bar) });
       return;
     }
@@ -459,7 +535,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     const x = keyboard ? rect.left : e.clientX;
     const y = keyboard ? rect.bottom : e.clientY;
     const labels = labelActions({
-      row, placement: p, uses: p ? uses().get(p.clipId) ?? 1 : 0, anchor: opener,
+      row, placement: p, uses: p ? uses().byClip.get(p.clipId)?.length ?? 1 : 0, anchor: opener,
       current: owner => current() && !blocked(owner), disabled: blocked(), rename: setRename,
       edit: (submit, owner) => edit(p?.id ?? { track: row.id }, submit, owner),
     });
@@ -472,9 +548,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     };
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
     if (!p) {
-      const origin = previewOrigin(row);
+      const origin = previewOrigin(row.placements);
       openContextMenu({ ...menu, items: [
-        { type: "heading", label: row.name }, ...labels, { type: "separator" },
+        { type: "heading", label: row.name }, ...labels, muteOthersAction(row, current), { type: "separator" },
         { label: t("resources.newClip"), disabled: blocked() || !Number.isFinite(cursor()), onSelect: () => {
           if (current() && !blocked()) openNewClip({ trackId: row.id, start: snappedQuarterText(cursor(), gridDivision()) });
         } },
@@ -533,7 +609,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     retainOpener(row.id, p.id);
   }
 
-  const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().get(p.clipId)!);
+  const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().byClip.get(p.clipId)?.length ?? 1);
   onMount(() => {
     resizeViewport();
     // Register after the shared observer so both read scrollLeft before any writes.
@@ -548,7 +624,15 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       }
     };
     window.addEventListener("oc:reveal-placement", fromEditor);
-    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(resizeViewport) : null;
+    let resizeFrame: number | undefined;
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
+      // Resizing the sheet can change the viewport's scrollbars. Apply that
+      // layout in the next frame, after WebKit delivers this resize batch.
+      resizeFrame ??= requestAnimationFrame(() => {
+        resizeFrame = undefined;
+        resizeViewport();
+      });
+    }) : null;
     observer?.observe(viewport);
     const commands = [
       registerCommand("view.toggleClips", () => {
@@ -566,6 +650,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       cancel?.();
       viewport.removeEventListener("scroll", scrolled);
       observer?.disconnect();
+      if (resizeFrame !== undefined) cancelAnimationFrame(resizeFrame);
       commands.forEach(dispose => dispose());
     });
   });
@@ -610,23 +695,36 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           </div>
           <b hidden={cursorOffset() < 0} style={{ left: px(playheadX()) }} />
         </div>
-        <For each={rows()}>{(row, index) => {
+        <Show when={store.documentIdentity().generation + 1} keyed>{_document => <For each={rowIds()}>{(id, index) => {
+          const initial = untrack(() => rowsById().get(id)!);
+          const row = createMemo(() => rowsById().get(id) ?? initial);
+          const placements = createMemo(() => row().placements);
+          const placementsById = createMemo(() => new Map(placements().map(p => [p.id, p])));
+          const layout = createMemo(() => layouts().get(id)?.layout);
           const [nearby, setNearby] = createSignal(false);
-          const [focused, setFocused] = createSignal<ClipRowPlacement>();
-          const trackPreviewStart = previewOrigin(row);
-          const previewAction = createMemo(() => store.authoredPreviewAction({ kind: "track", id: row.id }));
+          const [focused, setFocused] = createSignal<number>();
+          const [muteBase, setMuteBase] = createSignal<ReturnType<typeof store.clockTarget>>();
+          const mutePending = createMemo(() => {
+            const base = muteBase();
+            if (!base || store.documentLoadPending) return false;
+            const live = store.clockTarget();
+            return base.generation === live.generation && base.revision === live.revision &&
+              base.content_epoch === live.content_epoch && base.save_epoch === live.save_epoch;
+          });
+          const muted = createMemo(() => row().muted);
+          const name = createMemo(() => row().name);
+          const trackPreviewStart = createMemo(() => previewOrigin(placements()));
+          const previewAction = createMemo(() => store.authoredPreviewAction({ kind: "track", id }));
           const previewLabel = () => t(previewAction() === "pause" ? "tooltip.previewPause"
             : previewAction() === "resume" ? "tooltip.previewResume" : "tooltip.preview");
-          const muteLabel = () => t(row.muted ? "menu.track.unmute" : "menu.track.mute");
-          const solo = () => store.clipSoloTracks().includes(row.id);
-          const soloLabel = () => t(solo() ? "menu.track.unsolo" : "menu.track.solo");
-          const ordered = [...row.placements].sort((a, b) => rank(a) - rank(b) || (b.end - b.start) - (a.end - a.start));
-          const spanIndex = new ClipSpanIndex(ordered);
-          const positions = new Map(ordered.map((p, i) => [p.id, i]));
-          const shown = () => nearby() || !!focused() || revealedByRow[row.id] !== undefined ||
-            openByRow[row.id] !== undefined || heldByRow[row.id] !== undefined;
+          const muteLabel = () => t(muted() ? "menu.track.unmute" : "menu.track.mute");
+          const sessionMuted = createMemo(() => hasIsolation() && !isIsolated(id));
+          const isolationMuted = () => sessionMuted() ? t("menu.track.isolationMuted") : undefined;
+          const isolationStatus = () => isIsolated(id) ? t("menu.track.isolationActive") : isolationMuted();
+          const shown = createMemo(() => nearby() || focused() !== undefined || revealedByRow[id] !== undefined ||
+            openByRow[id] !== undefined || heldByRow[id] !== undefined);
           createEffect(() => {
-            if (nearby() && revealedByRow[row.id] !== undefined && revealRow === row.id) clearReveal();
+            if (nearby() && revealedByRow[id] !== undefined && revealRow === id) clearReveal();
           });
           // Stagger the rows so aligned clip boundaries don't mount every row at
           // once. Even a scrollbar jump gets half a screen of overscan immediately.
@@ -636,88 +734,116 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
             const phase = (index() * 3 % 8) / 8;
             return (Math.floor(scrollLeft() / step + phase) - phase) * step;
           });
-          const visible = createMemo(() => {
-            if (!shown()) return [];
+          const inWindow = createMemo(() => {
+            const geometry = layout();
+            if (!geometry || !shown()) return;
             const left = (origin() - available() / 2) / scale();
             const right = (origin() + 2 * available()) / scale();
-            const keep = new Set(spanIndex.query(left, right));
-            for (const id of [focused()?.id, heldByRow[row.id], openByRow[row.id], revealedByRow[row.id]]) {
-              const at = id === undefined ? undefined : positions.get(id);
-              if (at !== undefined) keep.add(at);
+            const indexes = geometry.spans.query(left, right).sort((a, b) => a - b);
+            return { geometry, indexes, included: new Set(indexes), ids: indexes.map(at => geometry.ids[at]) };
+          });
+          const visible = createMemo(() => {
+            const range = inWindow();
+            if (!range) return [];
+            const keep = new Set<number>();
+            for (const retained of [focused(), heldByRow[id], openByRow[id], revealedByRow[id]]) {
+              const at = retained === undefined ? undefined : range.geometry.positions.get(retained);
+              if (at !== undefined && !range.included.has(at)) keep.add(at);
             }
-            return [...keep].sort((a, b) => a - b).map(at => ordered[at]);
-          }, [], { equals: (a, b) => a.length === b.length && a.every((p, i) => p === b[i]) });
-          return <div class="clip-row" data-clip-row={row.id} ref={el => visibility.observe(el, setNearby)}
-            style={{ "--row-ink": rowInk(row, index()) }}>
+            return keep.size === 0 ? range.ids
+              : [...range.indexes, ...keep].sort((a, b) => a - b).map(at => range.geometry.ids[at]);
+          }, [], { equals: sameItems });
+          async function toggleMute(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
+            if (isSecondaryClick(event) || muteBase() || blocked()) return;
+            event.currentTarget.focus({ preventScroll: true });
+            const captured = store.captureLabelEdit();
+            const target = !muted();
+            setMuteBase(store.clockTarget());
+            try {
+              await edit({ track: id, control: '[data-track-action="mute"]' },
+                () => captured({ action: "track_mute", id, muted: target }));
+            } finally {
+              setMuteBase(undefined);
+            }
+          }
+          return <div class="clip-row" data-clip-row={id} data-isolation-muted={sessionMuted() || undefined}
+            ref={el => visibility.observe(el, setNearby)}
+            style={{ "--row-ink": rowInk(row(), index()) }}>
             <div class="clip-gutter clip-track-header">
               <button type="button" class="clip-row-button" aria-haspopup="menu"
-                aria-label={String(index() + 1).padStart(2, "0") + " " + row.name}
-                aria-description={row.muted ? t("tooltip.muted") : undefined}
-                onContextMenu={e => context(e, row)} onClick={e => context(e, row)}
+                aria-label={String(index() + 1).padStart(2, "0") + " " + name()}
+                aria-description={[muted() && t("tooltip.muted"), isolationStatus()].filter(Boolean).join(" · ") || undefined}
+                onContextMenu={e => context(e, row())} onClick={e => context(e, row())}
                 onKeyDown={e => {
-                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row);
+                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row());
                 }}>
                 <small>{String(index() + 1).padStart(2, "0")}</small>
-                <span title={row.name}>{row.name}</span>
+                <span title={name()}>{name()}</span>
               </button>
-              <button type="button" aria-label={row.name + " · " + previewLabel()}
-                aria-pressed={previewAction() === "pause"} disabled={previewBlocked() || row.muted || !Number.isFinite(trackPreviewStart)}
-                onClick={() => previewTrack(row, trackPreviewStart)} {...useTooltip(previewLabel)}>
+              <button type="button" aria-label={name() + " · " + previewLabel()}
+                aria-pressed={previewAction() === "pause"} disabled={previewBlocked() || muted() || !Number.isFinite(trackPreviewStart())}
+                onClick={() => previewTrack(row(), trackPreviewStart())} {...useTooltip(previewLabel)}>
                 {previewAction() === "pause" ? "Ⅱ" : "▸"}
               </button>
-              <button type="button" data-track-action="mute" aria-label={row.name + " · " + muteLabel()}
-                aria-pressed={row.muted} disabled={blocked()} {...useTooltip(muteLabel)} onClick={e => {
-                  e.currentTarget.focus({ preventScroll: true });
-                  const captured = store.captureLabelEdit();
-                  void edit({ track: row.id, control: '[data-track-action="mute"]' },
-                    () => captured({ action: "track_mute", id: row.id, muted: !row.muted }));
-                }}>M</button>
-              <button type="button" aria-label={row.name + " · " + soloLabel()} aria-pressed={solo()}
-                disabled={previewBlocked()} aria-disabled={store.clipSoloPending()} {...useTooltip(soloLabel)}
-                onClick={() => { void store.setClipTrackSolo(row.id, !solo()); }}>S</button>
+              <button type="button" data-track-action="mute" data-isolated={isIsolated(id) || undefined}
+                aria-label={name() + " · " + muteLabel()} aria-pressed={muted()} disabled={!muteBase() && blocked()}
+                aria-busy={mutePending() || undefined} aria-disabled={!!muteBase() || undefined}
+                aria-description={mutePending() ? t("project.waitForEdit") : isolationStatus()}
+                aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu"
+                onContextMenu={e => muteContext(e, row())} onKeyDown={e => {
+                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) muteContext(e, row());
+                }}
+                {...useTooltip(() => ({ title: muteLabel(), subtitle: isolationStatus(),
+                  rows: [{ value: t("menu.track.muteOptionsHint") }] }))}
+                onClick={e => void toggleMute(e)}>M</button>
             </div>
             <div class="clip-band" inert={terminalEditing()}
               onDblClick={e => {
-                if (e.target === e.currentTarget) openNewClip({ trackId: row.id, start: snappedAt(e.clientX) });
+                if (e.target === e.currentTarget) openNewClip({ trackId: id, start: snappedAt(e.clientX) });
               }}
-              onDragOver={e => dropResource(e, row, false)}
-              onDrop={e => dropResource(e, row, true)}
+              onDragOver={e => dropResource(e, row(), false)}
+              onDrop={e => dropResource(e, row(), true)}
               onDragLeave={e => {
-                if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setDrop(undefined);
+                if (drop()?.row === id && !(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)))
+                  setDrop(undefined);
               }}
               onFocusOut={e => {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
             }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
-              <PlacementButtons placements={visible()} width={spanWidth()}>{p => {
-                const duration = p.end - p.start;
-                const count = instrumentCount(p);
-                const badge = () => count > 1 && showsInstrumentCount(duration);
-                const title = () => count > 1 ? t("timeline.playlistNoteGroup", { name: p.label, count }) : p.label;
-                const missing = () => !!p.file && peaksMissing(p.file);
-                return <button class="clip-use" classList={{ inactive: row.muted || p.muted || dormant().has(p.clipId) }}
-                  data-placement={p.id} data-kind={p.kind} aria-haspopup="menu"
-                  aria-label={title() + (p.muted || row.muted ? " · " + t("tooltip.muted") : "")}
-                  aria-description={dormant().has(p.clipId) ? t("clipEditor.hostedReceiverChanged") : undefined}
-                  aria-pressed={isSelected(p.id)}
-                  style={{ left: `${p.start * 100 / total()}%`, width: `${(p.end - p.start) * 100 / total()}%`, "--clip-ink": p.color || "var(--row-ink)" }}
-                  onFocus={() => setFocused(p)}
-                  onPointerDown={e => gesture(e, row, p)}
+              <PlacementButtons placements={visible()} width={spanWidth()}>{placementId => {
+                const initial = untrack(() => placementsById().get(placementId)!);
+                const p = createMemo(() => placementsById().get(placementId) ?? initial);
+                const picture = createMemo(p, initial, { equals: sameThumbnail });
+                const duration = createMemo(() => p().end - p().start);
+                const count = createMemo(() => instrumentCount(p()));
+                const badge = () => count() > 1 && showsInstrumentCount(duration());
+                const title = () => count() > 1 ? t("timeline.playlistNoteGroup", { name: p().label, count: count() }) : p().label;
+                const missing = () => !!p().file && peaksMissing(p().file!);
+                return <button class="clip-use" classList={{ inactive: muted() || p().muted || isDormant(p().clipId) }}
+                  data-placement={placementId} data-kind={p().kind} data-muted={p().muted || undefined} aria-haspopup="menu"
+                  aria-label={title() + (p().muted || muted() ? " · " + t("tooltip.muted") : "")}
+                  aria-description={[isDormant(p().clipId) && t("clipEditor.hostedReceiverChanged"), isolationMuted()]
+                    .filter(Boolean).join(" · ") || undefined}
+                  aria-pressed={isSelected(placementId)}
+                  style={{ left: `${p().start * 100 / total()}%`, width: `${duration() * 100 / total()}%`, "--clip-ink": p().color || "var(--row-ink)" }}
+                  onFocus={() => setFocused(placementId)}
+                  onPointerDown={e => gesture(e, row(), p())}
                   onClick={e => {
-                    if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
+                    if (!canSelectPlacement(placementId) || !store.selectPlacement(placementId)) return;
                     tabOpener = undefined;
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
                     focusEditorSelection(e);
                   }}
-                  onDblClick={() => { if (canSelectPlacement(p.id)) showClipEditor(p.id); }}
+                  onDblClick={() => { if (canSelectPlacement(placementId)) showClipEditor(placementId); }}
                   onKeyDown={e => {
                     if (terminalEditing()) return;
                     // After Escape restores focus, the next Tab leaves the block.
                     if (e.key === "Tab" && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey
-                      && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p.kind === "notes") {
+                      && !e.defaultPrevented && !e.isComposing && !e.repeat && !blocked() && p().kind === "notes") {
                       if (tabOpener === e.currentTarget) tabOpener = undefined;
-                      else if (picker.open(p.id)) {
-                        retainOpener(row.id, p.id);
+                      else if (picker.open(placementId)) {
+                        retainOpener(id, placementId);
                         tabOpener = e.currentTarget;
                         e.preventDefault();
                         e.stopPropagation();
@@ -726,39 +852,40 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                     if (e.key === "Enter" && !e.isComposing) {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (canSelectPlacement(p.id)) showClipEditor(p.id);
+                      if (canSelectPlacement(placementId)) showClipEditor(placementId);
                     }
-                    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row, p);
+                    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) context(e, row(), p());
                   }}
-                  onContextMenu={e => context(e, row, p)}
+                  onContextMenu={e => context(e, row(), p())}
                   {...useTooltip(() => ({ title: title(), subtitle: missing() ? t("arrangement.noWave") : undefined,
-                    rows: details(row, p) }))}>
-                  <Show when={showsCaption(duration)}>
+                    rows: details(row(), p()) }))}>
+                  <Show when={showsCaption(duration())}>
                     <i class="clip-trim" data-trim="start" aria-hidden="true" />
                     <i class="clip-trim" data-trim="end" aria-hidden="true" />
-                    <span>{caption(p, duration * scale() - (badge() ? 29 : 0))}</span>
-                    <Show when={badge()}><small>♪ {count}</small></Show>
+                    <span>{caption(p(), duration() * scale() - (badge() ? 29 : 0))}</span>
+                    <Show when={badge()}><small>♪ {count()}</small></Show>
                   </Show>
-                  <Show when={nearby() && showsPicture(duration)}>
+                  <Show when={nearby() && showsPicture(duration())}>
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
-                      <ClipThumbnail placement={p} kind={p.kind} file={p.file} data={p.data} start={p.start}
-                        stereoOffset={p.stereoOffset} duration={duration} pass={p.pass} offset={p.offset} clock={clock()} />
+                      <ClipThumbnail placement={picture()} kind={picture().kind} file={picture().file} data={picture().data} start={picture().start}
+                        stereoOffset={picture().stereoOffset} duration={picture().end - picture().start} pass={picture().pass}
+                        offset={picture().offset} clock={clock()} />
                     </div>
                   </Show>
                 </button>;
               }}</PlacementButtons>
-              <Show when={drop()?.track === row.id}>
-                <div class="clip-drop" style={{ left: px(drop()!.start * scale()), width: px(drop()!.duration * scale()) }}>
+              <Show when={showsDrop(id)}>
+                <div class="clip-drop" style={{ left: px((drop()?.start ?? 0) * scale()), width: px((drop()?.duration ?? 0) * scale()) }}>
                   {resourceDrag()?.label}
                 </div>
               </Show>
-              <Show when={ghost()?.row === row.id}>
-                <div class="clip-drop" style={{ left: px(ghost()!.start * scale()), width: px(ghost()!.duration * scale()) }} />
+              <Show when={showsGhost(id)}>
+                <div class="clip-drop" style={{ left: px((ghost()?.start ?? 0) * scale()), width: px((ghost()?.duration ?? 0) * scale()) }} />
               </Show>
             </div>
           </div>;
-        }}</For>
-        <Show when={!uses().size}>
+        }}</For>}</Show>
+        <Show when={!uses().byClip.size}>
           <div class="clip-empty">{t("arrangement.empty")}
             <button class="toolbar-btn text-btn" onClick={() => openNewClip()} disabled={blocked()}>{t("resources.newClip")}</button>
             <button class="toolbar-btn text-btn" onClick={showClipSource}>{t("arrangement.editSource")}</button>

@@ -5,12 +5,11 @@ import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
 import { hasNoteDraft, useDocumentDraft } from "../stores/documentAdmission";
-import { clipDetectorPorts, type BusTarget, type ClipScope, type DetectorReceiver, type OutputAction,
+import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type DetectorReceiver, type OutputAction,
   type RouteOptions } from "../stores/projectApi";
 import { destination, level, port, routes } from "../utils/clipInfo";
 import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, outputEffects, portKey,
   type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
-import type { ClipRowPlacement } from "../utils/clipRows";
 import { createParameterGesture } from "../utils/parameterGesture";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
@@ -36,16 +35,16 @@ function sendText(send: Send) {
 type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
 type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | { kind: "inspect_detector"; receiver: DetectorReceiver } };
 
-type Props = { placement: ClipRowPlacement; part: Part; output: Output; preset?: Preset; scope: ClipScope; uses: number };
+type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number };
 const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
-type Intent = ReturnType<typeof stamp> & { index?: number; scope: ClipScope };
+type Intent = ReturnType<typeof stamp> & { index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
 
 const sendLevelRange = { min: -60, max: 12, step: 0.5, default: 0, curve: "linear" } as const;
 const outputGainRange = { ...sendLevelRange, max: 24 };
 
 function ClipLevel(props: {
-  label: string; level?: Level; disabled: boolean; scope: ClipScope; focus: string;
+  label: string; level?: Level; disabled: boolean; scope: ClipEditTarget["scope"]; focus: string;
   captureCommit: () => (db: number) => Promise<void>;
 }) {
   const [draft, setDraft] = createSignal<number>();
@@ -114,7 +113,7 @@ function ClipLevel(props: {
 
 export function ClipRoutes(props: Props) {
   const source = store.authored()!;
-  const placement = props.placement;
+  const { placement_id, clip_id } = props.target;
   const output = props.output;
   const part = props.part.name;
   const current = effectiveOutputRoutes(output.mix);
@@ -123,17 +122,19 @@ export function ClipRoutes(props: Props) {
       effect.id != null && isAutomationHostedInsert(effect.device)
         ? [{ id: effect.id, label: effect.label, plugin: effect.device.Plugin, slot }] : []) ?? []
     : [];
-  const label = () => [placement.clipName, part, port(output.selector)].join(" / ");
+  const label = () => [props.clipName, part, port(output.selector)].join(" / ");
   const [intent, setIntent] = createSignal<Intent>();
   const [error, setError] = createSignal("");
   let mix!: HTMLDivElement;
   let live = true;
   onCleanup(() => { live = false; });
   const same = () => store.authored() === source && !store.dslDraft();
-  const currentIntent = (target: Intent) => same() && target.scope === props.scope && target.path === store.filePath()
+  const selected = () => store.selectedPlacementId() === (placement_id ?? null) &&
+    (placement_id !== undefined || store.activeOpenedClip() === clip_id);
+  const currentIntent = (target: Intent) => same() && target.target.scope === props.target.scope && target.path === store.filePath()
     && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation;
   const blocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || store.loading() ||
-    !live || !same() || store.selectedPlacementId() !== placement.id || store.clipEditBlocked();
+    !live || !same() || !selected() || store.clipEditBlocked();
   const close = () => { setIntent(undefined); setError(""); };
   createEffect(() => {
     const target = intent();
@@ -143,7 +144,7 @@ export function ClipRoutes(props: Props) {
     if (blocked() || dialogOpen()) return;
     opener?.focus({ preventScroll: true });
     setError("");
-    setIntent({ ...stamp(), index, scope: props.scope });
+    setIntent({ ...stamp(), index, target: props.target });
   }
   const shortcut = createMemo(() => resolveBinding({ key: "b", shift: true, mod: false, alt: false }) ? undefined : "Shift+B");
   onMount(() => {
@@ -159,15 +160,14 @@ export function ClipRoutes(props: Props) {
     editor.addEventListener("keydown", key);
     onCleanup(() => editor.removeEventListener("keydown", key));
   });
-  async function change(action: OutputAction, target: Intent = { ...stamp(), scope: props.scope }) {
+  async function change(action: OutputAction, target: Intent = { ...stamp(), target: props.target }) {
     if (blocked() || !currentIntent(target)) return;
     const editor = mix.closest<HTMLElement>(".clip-editor");
-    const { generation, revision, path, scope } = target;
+    const { generation, revision, path } = target;
     const sourceLabel = label();
     setError("");
     try {
-      const ok = await store.editOutput(revision, { placement_id: placement.id, clip_id: placement.clipId,
-        instrument_id: output.instrument, output_id: output.id, scope, action });
+      const ok = await store.editOutput(revision, { ...target.target, instrument_id: output.instrument, output_id: output.id, action });
       if (!ok) {
         if (live && same()) setError(t("dsl.stale"));
         return;
@@ -177,7 +177,7 @@ export function ClipRoutes(props: Props) {
       // when the operator is still in the same document, occurrence and port.
       const pick = store.selectedClipPart();
       if (!editor?.isConnected || document.activeElement !== document.body || store.filePath() !== path ||
-        store.documentIdentity().generation !== generation || store.selectedPlacementId() !== placement.id ||
+        store.documentIdentity().generation !== generation || !selected() ||
         pick?.name !== part || pick.output !== portKey(output.selector)) return;
       const selector = action.kind === "retarget" ? '[data-route="' + action.index + '"]'
         : action.kind === "level" ? '[data-clip-level="' + action.index + '"] button'
@@ -196,7 +196,7 @@ export function ClipRoutes(props: Props) {
     }
   }
   function captureLevel(action: (db: number) => OutputAction) {
-    const target = { ...stamp(), scope: props.scope };
+    const target = { ...stamp(), target: props.target };
     return (db: number) => change(action(db), target);
   }
   const levelBlocked = () => blocked() || dialogOpen();
@@ -204,7 +204,7 @@ export function ClipRoutes(props: Props) {
     <div class="cr-output-level">
       <strong>{t("routing.level")}</strong>
       <ClipLevel label={t("routing.level") + " · " + port(output.selector)} level={output.mix.gain}
-        focus="gain" scope={props.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "gain", db }))} />
+        focus="gain" scope={props.target.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "gain", db }))} />
     </div>
     <div class="cr-heading">
       <strong>{t("clipEditor.routes")}</strong>
@@ -226,7 +226,7 @@ export function ClipRoutes(props: Props) {
           <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
         </button>
         <ClipLevel label={t("mixer.sendLevel", { target: name() })} level={send.level} focus={String(at())}
-          scope={props.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "level", index: at(), db }))} />
+          scope={props.target.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "level", index: at(), db }))} />
         <button type="button" class="cr-remove" aria-label={remove()} title={remove()} disabled={blocked()}
           onClick={() => void change({ kind: "remove", index: at() })}>
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
@@ -239,11 +239,11 @@ export function ClipRoutes(props: Props) {
     <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
     <strong>{t("clip.info.effects")}</strong>
     <div>{outputEffects(props.preset, output.selector).join(" → ") || t("effects.empty")}</div>
-    <For each={hostedInserts()}>{effect => {
+    <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
       return <details class="cr-hosted-insert">
         <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
-        <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: placement.id,
-          clip_id: placement.clipId, instrument_id: output.instrument, preset_id: props.preset!.id!, effect_id: effect.id }} />
+        <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
+          clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, effect_id: effect.id }} />
       </details>;
     }}</For>
     <Show when={!intent() && error()}><p role="alert">{error()}</p></Show>
@@ -297,10 +297,9 @@ function RoutePicker(props: PickerProps) {
   onMount(() => {
     let live = true;
     onCleanup(() => { live = false; });
-    const { output, placement, intent } = props;
+    const { output, intent } = props;
     void store.routeOptions(intent.revision, {
-      placement_id: placement.id, clip_id: placement.clipId, instrument_id: output.instrument, output_id: output.id,
-      scope: intent.scope, replace: intent.index,
+      ...intent.target, instrument_id: output.instrument, output_id: output.id, replace: intent.index,
     }).then(result => {
       if (!live) return;
       if (result) setOptions(result);
@@ -375,9 +374,10 @@ function RoutePicker(props: PickerProps) {
     event.stopPropagation();
     document.getElementById(id + "-" + index())?.scrollIntoView?.({ block: "nearest" });
   }
-  const scopeLabel = () => props.intent.scope === "linked"
-    ? props.uses > 1 ? t("clipEditor.linked", { n: props.uses }) : t("clipEditor.linkedOne")
-    : props.uses > 1 ? t("clipEditor.singleOf", { n: props.uses }) : t("clipEditor.single");
+  const scopeLabel = () => props.intent.target.scope === "occurrence"
+    ? props.uses > 1 ? t("clipEditor.singleOf", { n: props.uses }) : t("clipEditor.single")
+    : props.uses > 1 ? t("clipEditor.linked", { n: props.uses })
+      : t(props.uses === 1 ? "clipEditor.linkedOne" : "clipEditor.shared");
   const heading = () => props.intent.index == null ? t("mixer.addSendTarget", { name: props.label })
     : t("routing.targetLabel") + " · " + sendText(props.active[props.intent.index]);
   return <Portal>

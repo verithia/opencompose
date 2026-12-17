@@ -3,10 +3,9 @@ import { PROJECT_TEMPO_MAX_BPM, PROJECT_TEMPO_MIN_BPM } from "../data/deviceCata
 import { useDocumentDraft } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
-import { editSampleSettings, type ClipScope, type SampleSettingChanges, type SampleSettingFlag,
+import { editSampleSettings, type ClipEditTarget, type SampleSettingChanges, type SampleSettingFlag,
   type SampleSettingNumber } from "../stores/projectApi";
 import type { Sample } from "../utils/clipInfo";
-import type { ClipRowPlacement } from "../utils/clipRows";
 import { createParameterGesture } from "../utils/parameterGesture";
 import { CLIP_GAIN_MAX_DB, CLIP_GAIN_MIN_DB } from "../utils/waveform";
 import { parameterFromPosition, parameterKeyValue, parameterPosition } from "./synth/numericRange";
@@ -112,11 +111,10 @@ function SamplePlaybackDial(props: {
   </SynthParameterButton>;
 }
 
-export function ClipSampleSettings(props: { placement: ClipRowPlacement; revision: number; scope: ClipScope }) {
-  // The editor remounts this form when its placement or revision changes.
-  const placement = props.placement;
+export function ClipSampleSettings(props: { sample: Sample; revision: number; target: ClipEditTarget }) {
+  // The editor remounts this form when its clip or revision changes.
   const revision = props.revision;
-  const sample = placement.data as Sample;
+  const sample = props.sample;
   const gain = sample.gain;
   const initial: Partial<Record<SampleSettingNumber, number>> = {
     gain_db: !gain ? 0 : gain === "Silence" ? undefined : "Db" in gain ? gain.Db
@@ -181,7 +179,7 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     setError(undefined);
     try {
       const applied = await store.scopedEdit(revision, base => editSampleSettings(base, {
-        placement_id: placement.id, clip_id: placement.clipId, scope: props.scope, changes,
+        ...props.target, changes,
       }), owner);
       if (current) {
         if (applied) form.reset();

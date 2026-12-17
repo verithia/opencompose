@@ -57,8 +57,11 @@ beforeEach(async () => {
   render(() => {
     const [scope, setScope] = createSignal<ClipScope>("linked");
     changeScope = setScope;
-    return <ClipAutomationEditor placement={store.authoredRows()[0].placements[0]} revision={store.documentRevision()}
-      scope={scope()} clock={projectClock(store.project.properties)} />;
+    const placement = () => store.authoredRows()[0].placements[0];
+    return <ClipAutomationEditor data={placement().data}
+      target={{ placement_id: placement().id, clip_id: placement().clipId, scope: scope() }}
+      origin={placement().start - placement().offset} length={placement().sourceLength ?? placement().pass + placement().offset}
+      revision={store.documentRevision()} clock={projectClock(store.project.properties)} />;
   });
 });
 afterEach(cleanup);

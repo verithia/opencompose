@@ -1768,7 +1768,8 @@ export function AiPanel(props: { onClose?: () => void }) {
       // A stop of an inherited turn waits for that turn to commit, so its edits
       // still reach the project on screen.
       if (!disposed && (loading() || reattached() || stoppingInherited()) && snapshot.file_path === store.filePath()) {
-        store.applyAiSnapshot(snapshot);
+        const epoch = scopeEpoch;
+        void store.applyAgentEditReply(snapshot, { provisional: true, current: () => !disposed && epoch === scopeEpoch });
       }
     });
     // A panel unmounted while the listeners registered ran its cleanup with

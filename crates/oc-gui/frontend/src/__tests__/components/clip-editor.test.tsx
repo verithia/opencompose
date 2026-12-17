@@ -345,7 +345,26 @@ it("captures the selected hosted instrument and parameter on the captured docume
     if (command === "clip_hosted_automation_controls") {
       return { preset: "clip.Theme.Upper@3", controls: [{ id: 0, label: "Cutoff" }, { id: 43, label: "Cutoff" }] };
     }
-    if (command === "create_clip_hosted_automation") return fixture(2);
+    if (command === "create_clip_hosted_automation") {
+      const next = fixture(2);
+      const retain = (length: number) => ({ length, changed: [] });
+      const empty = retain(0);
+      return {
+        ...next,
+        dsl_source: "\n// automation",
+        project: { ...next.project, presets: [] },
+        authored: { ...next.authored, project: { tracks: [{ id: 30, name: "Cutoff", placements: [] }],
+          clips: [], buses: [], presets: [] } },
+        edit_patch: {
+          base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 },
+          prefix: store.dslSource().length, suffix: 0, audio: empty, audio_clips: [],
+          authored: {
+            tracks: { length: 3, changed: [2] }, definitions: retain(1), presets: retain(2), buses: retain(1),
+          },
+          score: { tracks: empty, definitions: empty, presets: retain(1), buses: empty },
+        },
+      };
+    }
     return fallback?.(command, args);
   });
   render(() => <ClipEditor />);
@@ -355,6 +374,8 @@ it("captures the selected hosted instrument and parameter on the captured docume
   fireEvent.change(screen.getByRole("combobox", { name: "Parameter" }), { target: { value: "0" } });
   fireEvent.click(button(/^Create automation clip$/));
   await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(store.authoredRows().map(row => row.name)).toEqual(["Phrases", "FX", "Cutoff"]);
+  expect(store.dslSource()).toContain("// automation");
   const target = { placement_id: 3, clip_id: 2, instrument_id: 10,
     base: { document_start: 3, revision: 1, content_epoch: 1, save_epoch: 5 } };
   expect(invokeMock.mock.calls.find(([command]) => command === "clip_hosted_automation_controls")?.[1])
@@ -541,25 +562,184 @@ it("navigates definitions and individual occurrences without an edit, and retain
   expect(store.documentRevision()).toBe(1);
 });
 
-it("opens an unplaced resource with source access and without creating a placement", () => {
-  const snapshot = fixture(2);
-  const clips = snapshot.authored.project.clips;
-  clips.push({ ...clips[0], id: 90, name: "Unplaced melody" });
-  store.applyPreviewSnapshot(snapshot);
+it("edits an unplaced instrument resource and keeps its definition active through undo", async () => {
+  const unplaced = (revision: number, changed = false) => {
+    const snapshot = fixture(revision);
+    const { clips } = snapshot.authored.project;
+    const clip = clips[0];
+    clip.id = 90;
+    clip.name = "Unplaced melody";
+    if (changed) {
+      const kind = clip.content.Instrument.instruments[0].events[0].kind;
+      if (!("Notes" in kind) || !kind.Notes) throw new Error("Expected chord");
+      kind.Notes.pitches[0] = { ...pitch("C"), accidental: "Sharp" };
+    }
+    snapshot.authored.project.tracks[0].placements.length = 0;
+    return snapshot;
+  };
+  store.applyPreviewSnapshot(unplaced(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_notes") return unplaced(3, true);
+    if (command === "history_undo") return { status: "applied", snapshot: unplaced(4) };
+    return fallback(command, args);
+  });
   render(() => <ClipEditor />);
 
   openResourceClip(90);
 
   const opened = screen.getByRole("region", { name: "Opened clips" });
   expect(within(opened).getByRole("button", { name: "Unplaced melody" })).toHaveAttribute("draggable", "true");
-  expect(screen.getByText("Drag to a track to edit")).toBeVisible();
-  expect(screen.queryByRole("group", { name: "Piano roll" })).toBeNull();
+  expect(screen.getByRole("group", { name: "Piano roll" })).toBeVisible();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
   expect(store.selectedPlacementId()).toBeNull();
-  expect(store.documentRevision()).toBe(2);
+  fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  expect(edits()[0].request).toEqual({ clip_id: 90, instrument_id: 10, scope: "definition",
+    change: { action: "update", event_id: 20, member: 0, pitch: 61 } });
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(button(/^C[#♯]4 · Clip position 0q/)).toHaveAttribute("aria-pressed", "true");
+  expect(store.authoredClipUses().byClip.get(90)).toBeUndefined();
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+  await store.undo();
+  expect(store.activeOpenedClip()).toBe(90);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
   fireEvent.click(button(/^Edit clip source$/));
   expect(panelStore.sidebarTab()).toBe("dsl");
   expect(panelStore.sidebarOpen()).toBe(true);
+});
+
+it("edits the source of a placed sample opened from Resources", async () => {
+  store.applyPreviewSnapshot(repeatedSampleFixture(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "clip_sample_settings") return fallback(command, args);
+    const snapshot = repeatedSampleFixture(3);
+    const clip = snapshot.authored.project.clips.find(clip => clip.id === 6)!;
+    if (!("Sample" in clip.content)) throw new Error("Expected sample clip");
+    Object.assign(clip.content.Sample, { speed: 1.25 });
+    return snapshot;
+  });
+  render(() => <ClipEditor />);
+  openResourceClip(6);
+  expect(store.activeOpenedClip()).toBe(6);
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.input(sampleNumber("Speed (×)"), { target: { value: "1.25" } });
+  expect(store.selectPlacement(8)).toBe(false);
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1].request)
+    .toEqual({ base: { document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 },
+      clip_id: 6, scope: "definition", changes: { speed: 1.25 } });
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(store.authoredClipUses().byClip.get(6)?.map(use => use.item.id)).toEqual([8, 7]);
+  expect(sampleDial("Speed (×)")).toHaveAccessibleDescription("1.25 ×");
+});
+
+it("edits automation anchors on an unplaced definition", async () => {
+  const automate = (revision: number, next = false) => {
+    const snapshot = fixture(revision);
+    const clip = { id: 91, name: "Envelope", content: {
+      Automation: { target: { MasterMix: { control: "Vol" } },
+        points: [{ id: 92, position: { ...at(1), authored: "0q" }, value: { Level: { Db: next ? -3 : -1 } } }] },
+    } };
+    const project = { ...snapshot.authored.project, clips: [...snapshot.authored.project.clips, clip] };
+    return { ...snapshot, authored: { ...snapshot.authored, project } };
+  };
+  store.applyPreviewSnapshot(automate(2));
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => command === "clip_automation_points" ? automate(3, true)
+    : fallback(command, args));
+  render(() => <ClipEditor />);
+  openResourceClip(91);
+  const value = () => screen.getByRole("spinbutton", { name: /Anchor value/ });
+  expect(value()).toHaveValue(-1);
+  fireEvent.input(value(), { target: { value: "-3" } });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .toEqual({ base: { document_start: 3, revision: 2, content_epoch: 2, save_epoch: 5 },
+      clip_id: 91, scope: "definition", change: { action: "update", point_id: 92, value: { Level: { Db: -3 } } } });
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(value()).toHaveValue(-3);
+});
+
+it("uses the preferred placement clock for automation without opening an occurrence", async () => {
+  const automation = (revision: number, inserted = false) => {
+    const snapshot = fixture(revision);
+    const project = snapshot.authored.project;
+    snapshot.project.properties.tempo = 120;
+    snapshot.project.properties.tempo_map = [{ position: at(2), bpm: 70 }, { position: at(3), bpm: 60 }];
+    const point = (id: number, authored: string, num: number, den: number, elapsed: number) => ({ id,
+      position: { ...at(1), authored, exact: { anchored: false, musical: { num, den },
+        time: { mantissa: elapsed, scale: 0 }, has_time: elapsed !== 0 } }, value: { Number: 0.5 } });
+    const points = [point(92, "1s", 0, 1, 1), point(93, "1.5q", 3, 2, 0)];
+    if (inserted) points.splice(1, 0, point(94, "5/4q", 5, 4, 0));
+    const clip = { id: 91, name: "Envelope", content: { Automation: { target: { MasterMix: { control: "Vol" } }, points } } };
+    const placement = (id: number, bar: number) => ({ id, pass: { start: at(bar), end: at(bar + 1) },
+      content: { Shared: { name: clip.name, id: clip.id } } });
+    return { ...snapshot, authored: { ...snapshot.authored, project: { ...project,
+      clips: [...project.clips, clip], tracks: [...project.tracks,
+        { id: 95, name: "Controls", placements: [placement(96, 2), placement(97, 3)] }],
+    } } };
+  };
+  store.applyPreviewSnapshot(automation(2));
+  store.selectPlacement(97);
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => command === "clip_automation_points" ? automation(3, true)
+    : fallback(command, args));
+  render(() => <ClipEditor />);
+  openResourceClip(91);
+
+  expect(button(/^Anchor at 1s$/)).toHaveStyle({ left: "25%" });
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
+  fireEvent.click(button(/Add anchor/));
+  fireEvent.input(screen.getByRole("textbox", { name: "Clip position" }), { target: { value: "5/4q" } });
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(button(/^Anchor at 5\/4q$/)).toBeVisible());
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .toMatchObject({ clip_id: 91, scope: "definition", timing_placement_id: 97,
+      change: { action: "insert", position: "5/4q" } });
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_automation_points")?.[1].request)
+    .not.toHaveProperty("placement_id");
+  expect(store.selectedPlacementId()).toBeNull();
+});
+
+it("opens hosted instrument and insert controls on the preferred placement of a definition", async () => {
+  const snapshot = fixture(2);
+  const { project } = snapshot.authored;
+  const [keys, kit] = project.presets;
+  const hostedProject = { ...project, presets: [
+    { ...keys, effects: [{ selector: "Main", chain: [{ id: 1003, label: "Shape", device: { Plugin: "clap:shape" } }] }] }, kit,
+  ] };
+  store.applyPreviewSnapshot({ ...snapshot, authored: { ...snapshot.authored, project: hostedProject } });
+  store.selectPlacement(4);
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_hosted_automation_controls") return { preset: "clip.Theme.Upper@4", controls: [] };
+    if (command === "open_insert_automation_controls") return { session: 22, controls: [], editor_open: false, has_editor: false };
+    if (command === "close_insert_automation_editor") return;
+    return fallback(command, args);
+  });
+  render(() => <ClipEditor />);
+  openResourceClip(2);
+  fireEvent.click(button(/^Pick parameter$/));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("clip_hosted_automation_controls", {
+    target: expect.objectContaining({ placement_id: 4, clip_id: 2, instrument_id: 10 }),
+  }));
+  const insert = screen.getByText("Shape · 1").closest("details")!;
+  insert.open = true;
+  fireEvent.click(within(insert).getByRole("button", { name: "List automation parameters" }));
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("open_insert_automation_controls", {
+    editor: false, authored: { kind: "clip", preset_id: 1001, effect_id: 1003,
+      target: expect.objectContaining({ placement_id: 4, clip_id: 2, instrument_id: 10 }) },
+  }));
+  expect(store.selectedPlacementId()).toBeNull();
+  expect(screen.queryByLabelText("Placement")).toBeNull();
+  expect(screen.queryByLabelText("Edit scope")).toBeNull();
 });
 
 it("advances fixed steps over controllers and retains the cropped head in clip-local time", () => {
@@ -774,7 +954,7 @@ it("keeps a named output on the second use across an attached edit, undo and red
   deleted.authored.project.tracks[0].placements.length = 0;
   expect(store.applyExternalSnapshot(deleted)).toBe(true);
   expect(store.selectedPlacementId()).toBeNull();
-  expect(store.selectedClipPart()).toBeUndefined();
+  expect(store.selectedClipPart()).toMatchObject({ clip: 2, placement: null, part: 10 });
 });
 
 it("keeps routing accessible and preserves only surviving picks after a source edit", () => {

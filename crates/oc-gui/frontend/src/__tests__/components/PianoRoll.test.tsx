@@ -788,12 +788,9 @@ describe("velocity lane", () => {
     fireEvent.change(container.querySelector<HTMLInputElement>(".pianoroll-velocity-input")!, {
       target: { value: "90" },
     });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(container.querySelector(".pianoroll-lane-notice")?.textContent).toBe(
+    await vi.waitFor(() => expect(container.querySelector(".pianoroll-lane-notice")?.textContent).toBe(
       "Velocity write failed: engine refused",
-    );
+    ));
   });
 
   it("alt-click clears an exact velocity", async () => {

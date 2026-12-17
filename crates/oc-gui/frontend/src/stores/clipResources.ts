@@ -16,6 +16,16 @@ interface PlacementTarget { trackId?: number | null; start: string }
 const [drag, setDrag] = createSignal<{ resource: ClipResource; current: () => boolean }>();
 const [newClip, setNewClip] = createSignal<{ target: PlacementTarget; current: () => boolean }>();
 const [recentSamples, setRecentSamples] = createSignal<readonly string[]>([]);
+let defaultedDocument: number | undefined;
+
+export function initializeResources(generation: number) {
+  // The dock can remount during a document's lifetime. Keep its manual fold.
+  if (generation === defaultedDocument) return;
+  defaultedDocument = generation;
+  const project = store.authored()?.project;
+  if (project && store.authoredClipDefinitions().size === 0 &&
+      project.tracks.every(track => track.placements.length === 0)) panelStore.openResources();
+}
 
 export const newClipRequest = newClip;
 export const closeNewClip = () => setNewClip(undefined);
@@ -62,9 +72,12 @@ export function openNewClip(target: Partial<PlacementTarget> = {}) {
 
 export function openResourceClip(clipId: number) {
   if (resourcesBlocked()) return;
+  if (store.authoredClipDefinitions().has(clipId)) {
+    if (store.openClipDefinition(clipId)) revealClipEditor();
+    return;
+  }
   const placement = store.preferredClipUse(clipId);
   if (placement) showClipEditor(placement.item.id);
-  else if (store.openClipDefinition(clipId)) revealClipEditor();
 }
 
 export function showClipEditor(id: number) {

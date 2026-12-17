@@ -10,7 +10,7 @@ import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { presetOccurrence } from "../stores/clipInstruments";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { editClipNote, type ClipNoteChange, type ClipNoteUpdate, type ClipScope } from "../stores/projectApi";
+import { editClipNote, type ClipEditTarget, type ClipNoteChange, type ClipNoteUpdate } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
 import { quarterFraction, timedSounds, type Part, type Preset, type QuarterFraction, type Step } from "../utils/clipMusic";
 import { midiNoteName, pitchLabel } from "../utils/keyswitches";
@@ -28,8 +28,7 @@ type Note = NoteFields & {
   exactStart: QuarterFraction; exactDuration: QuarterFraction;
 };
 interface Props {
-  placement: number;
-  scope: ClipScope;
+  target: ClipEditTarget;
   part: Part;
   preset?: Preset;
   step?: Step;
@@ -97,10 +96,10 @@ export function ClipRoll(props: Props) {
   };
   // An isolated preset edit or routing change copies all events, including
   // rests and controllers. Remap only a proven copy of the selected part.
-  createEffect(on(() => ({ part: props.part, placement: props.placement, source: store.authored() }),
+  createEffect(on(() => ({ part: props.part, placement: props.target.placement_id, source: store.authored() }),
     ({ part, placement, source }, previous) => {
       const current = pick();
-      if (!current || current.generation !== store.documentIdentity().generation || !previous ||
+      if (placement === undefined || !current || current.generation !== store.documentIdentity().generation || !previous ||
         previous.source === source || previous.placement !== placement) return;
       const old = previous.part;
       if (old.id === part.id || old.name !== part.name || old.events.length !== part.events.length) return;
@@ -139,8 +138,8 @@ export function ClipRoll(props: Props) {
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
     generation: store.documentIdentity().generation, path: store.filePath(), revision: store.documentRevision(),
-    placement: props.placement,
-    part: props.part, scope: props.scope, note: selected(), draft: store.dslDraft(), division: gridDivision(),
+    target: props.target,
+    part: props.part, note: selected(), draft: store.dslDraft(), division: gridDivision(),
   }));
   let viewport!: HTMLDivElement;
   let lanes!: HTMLDivElement;
@@ -239,9 +238,7 @@ export function ClipRoll(props: Props) {
     let restore = false;
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
-        const next = await editClipNote(base, {
-          placement_id: before.placement, instrument_id: before.part.id, scope: before.scope, change,
-        });
+        const next = await editClipNote(base, before.target, before.part.id, change);
         // Capture focus before publication replaces the key buttons. Disabling
         // a submitted field can also move focus to the document body.
         latest = context();
@@ -251,7 +248,8 @@ export function ClipRoll(props: Props) {
         return next;
       }, owner);
       if (!ok || !viewport.isConnected || store.documentIdentity().generation !== before.generation ||
-        latest.revision !== before.revision || props.placement !== latest.placement ||
+        latest.revision !== before.revision || props.target.placement_id !== latest.target.placement_id ||
+        (latest.target.scope === "definition" && props.target.clip_id !== latest.target.clip_id) ||
         props.part.name !== latest.part.name) return;
       // Navigation remains available during an edit. Resolve the latest pick
       // by authored order because isolating a placement replaces every ID.

@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { clipPosition, clipRows } from "../../utils/clipRows";
+import { describe, expect, it, vi } from "vitest";
+import { clipPosition, clipRows, reusableClips } from "../../utils/clipRows";
 import { createProjectClock } from "../../utils/projectClock";
 
 const at = (bar: number, beat: number, subdivision = 0) => ({ bar, beat, subdivision });
@@ -50,6 +50,54 @@ describe("authored timeline rows", () => {
     expect(second).toMatchObject({ id: 6, label: "Duet", start: 8.625, end: 11.5, offset: 0, muted: true });
     expect(first.data).toBe(notes);
     expect(second.data).toBe(notes);
+  });
+
+  it("resolves positions only on the edited track in a large project", () => {
+    const quarterAt = vi.fn(clock.quarterAt);
+    const countedClock = { ...clock, quarterAt };
+    const clips = [{ id: 1, name: "Theme", content: { Instrument: { instruments: [] } } }];
+    const tracks = Array.from({ length: 64 }, (_, row) => ({
+      id: row + 2, name: `Track ${row}`, muted: false,
+      placements: Array.from({ length: 64 }, (_, index) => ({
+        id: 100 + row * 64 + index,
+        content: { Shared: { id: 1, name: "Theme" } },
+        pass: { start: at(1, 1), end: at(2, 1) },
+      })),
+    }));
+    const project = { buses: [], clips, tracks };
+    const before = clipRows(project, countedClock);
+    expect(quarterAt).toHaveBeenCalledTimes(8192);
+    quarterAt.mockClear();
+
+    const changed = tracks.map((row, index) => index === 20 ? { ...structuredClone(row), muted: true } : row);
+    const after = clipRows({ ...project, tracks: changed }, countedClock, before);
+    expect(quarterAt).toHaveBeenCalledTimes(128);
+    expect(after.filter((row, index) => row !== before[index])).toEqual([after[20]]);
+    expect(after[20].placements).toBe(before[20].placements);
+    expect(after[20].muted).toBe(true);
+    expect(clipRows({ ...project, tracks: changed }, countedClock, after)).toBe(after);
+  });
+
+  it("refreshes renamed and missing bindings while retaining unrelated definition and row identities", () => {
+    const theme = { id: 3, name: "Theme", content: { Instrument: {} } };
+    const spare = { id: 4, name: "Spare", content: { Instrument: {} } };
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const tracks = [
+      { id: 1, name: "Referenced", placements: [
+        { id: 10, content: { Shared: { id: null, name: "Renamed" } }, pass },
+        { id: 11, content: { Shared: { id: 3, name: "Theme" } }, pass },
+      ] },
+      { id: 2, name: "Other", placements: [{ id: 12, content: { Shared: { id: 4, name: "Spare" } }, pass }] },
+    ];
+    const initial = { tracks, clips: [theme, spare], buses: [] };
+    const changed = { ...initial, clips: [{ ...theme, name: "Renamed" }, spare] };
+    const before = clipRows(initial, clock);
+    const after = clipRows(changed, clock, before);
+    expect(before[0].placements.map(item => item.id)).toEqual([11]);
+    expect(after[0].placements.map(item => [item.id, item.clipName])).toEqual([[10, "Renamed"], [11, "Renamed"]]);
+    expect(after[1]).toBe(before[1]);
+    expect(reusableClips(changed).get(4)).toBe(reusableClips(initial).get(4));
+    expect(clipRows(initial, clock, after)[0].placements.map(item => item.id)).toEqual([11]);
   });
 
   it("projects inline sample offsets backwards and total loop time forwards across tempo changes", () => {

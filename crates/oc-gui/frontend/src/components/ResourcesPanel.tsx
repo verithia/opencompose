@@ -1,10 +1,11 @@
-import { type JSX, createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js";
+import { type JSX, createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, Show, Switch } from "solid-js";
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
 import {
   closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
-  newClipRequest, openNewClip, openResourceClip, placeResource, recentResourceSamples, resourcesBlocked, type ClipResource,
+  initializeResources, newClipRequest, openNewClip, openResourceClip, placeResource, recentResourceSamples, resourcesBlocked,
+  type ClipResource,
 } from "../stores/clipResources";
 import { i18n } from "../stores/i18n";
 import { panelStore } from "../stores/panels";
@@ -84,10 +85,21 @@ function ResourceDetails(props: { kind: ClipKind; label: string; detail: string 
   </>;
 }
 
+type ResourceKey = number | string;
+type ResourceSelection = { selected: () => ResourceKey | undefined; select: (key: ResourceKey) => void };
+
 function ResourceRow(props: {
-  item: ClipResource; kind: ClipKind; detail: string; onActivate: () => void;
-  draggable?: boolean; selected?: boolean; action?: JSX.Element;
+  item: ClipResource; kind: ClipKind; detail: string; selection: ResourceSelection;
+  draggable?: boolean; action?: JSX.Element;
 }) {
+  const key = () => props.item.kind === "clip" ? props.item.clipId : props.item.path;
+  const openClip = () => {
+    const item = props.item;
+    if (item.kind === "clip") {
+      props.selection.select(item.clipId);
+      openResourceClip(item.clipId);
+    }
+  };
   const ink = createMemo(() => {
     const item = props.item;
     if (item.kind !== "clip") return;
@@ -95,16 +107,22 @@ function ResourceRow(props: {
   });
   const row = <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
     style={{ "--resource-ink": ink() }}
-    aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selected}
+    aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selection.selected() === key()}
+    aria-keyshortcuts={props.item.kind === "clip" ? "Enter" : undefined}
     draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
     onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}
-    onDragEnd={endResourceDrag} onClick={() => props.onActivate()}>
+    onDragEnd={endResourceDrag} onClick={() => props.selection.select(key())} onDblClick={openClip}
+    onKeyDown={event => {
+      if (event.key !== "Enter" || props.item.kind !== "clip") return;
+      event.preventDefault();
+      if (!event.repeat) openClip();
+    }}>
     <ResourceDetails kind={props.kind} label={props.item.label} detail={props.detail} />
   </button>;
   return "action" in props ? <div class="resource-with-action">{row}{props.action}</div> : row;
 }
 
-function ClipResources(props: { query: string }) {
+function ClipResources(props: { query: string; selection: ResourceSelection }) {
   const entries = createMemo(() => [...store.authoredClipDefinitions().values()]);
   const clips = createMemo(() => {
     const rank = new Map(store.recentClipUses().map((use, i) => [use.clipId, i]));
@@ -114,13 +132,12 @@ function ClipResources(props: { query: string }) {
   return <Show when={clips().length} fallback={<p role="status">{t("resources.noClips")}</p>}>
     <For each={clips()}>{clip => <ResourceRow
       item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }}
-      onActivate={() => openResourceClip(clip.id)} kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
+      selection={props.selection} kind={clip.kind} detail={t(kindKey[clip.kind])} />}</For>
   </Show>;
 }
 
-function SampleResources(props: { query: string }) {
+function SampleResources(props: { query: string; selection: ResourceSelection }) {
   const samples = useLocalSamples(() => props.query);
-  const [selected, setSelected] = createSignal<string>();
   const catalogue = createMemo(() => {
     const entries = new Map<number, { id: number; name: string; duration?: number; shared: boolean; file?: string }>();
     for (const clip of store.authoredClipDefinitions().values()) {
@@ -146,7 +163,7 @@ function SampleResources(props: { query: string }) {
         <For each={projectSamples()}>{clip => <ResourceRow
           item={{ kind: "clip", clipId: clip.id, label: clip.name, duration: clip.duration }} kind="sample"
           detail={clip.file ?? t("resources.sample")} draggable={clip.shared}
-          onActivate={() => openResourceClip(clip.id)} />}</For>
+          selection={props.selection} />}</For>
       </section>
     </Show>
     <section aria-label={t("folders.sounds")}>
@@ -160,8 +177,8 @@ function SampleResources(props: { query: string }) {
         <For each={samples.items()}>{sample => {
           const item = { kind: "sample", path: sample.path, label: sample.name } as const;
           return <ResourceRow item={item} kind="sample" detail={[sample.format, sample.relative].join(" · ")}
-            onActivate={() => setSelected(sample.path)} selected={selected() === sample.path}
-            action={<Show when={selected() === sample.path}>
+            selection={props.selection}
+            action={<Show when={props.selection.selected() === sample.path}>
               <button type="button" class="toolbar-btn text-btn" disabled={resourcesBlocked()}
                 aria-label={t("sample.add")} onClick={() => void placeResource(item, defaultResourceTarget())}>
                 {t("sample.addShort")}
@@ -211,6 +228,7 @@ export function ResourcesToggle() {
 }
 
 export function ResourcesDock() {
+  createEffect(on(() => store.documentIdentity().generation, initializeResources));
   return <>
     <Show when={panelStore.resourcesOpen() && store.authored()}><ResourcesPanel /></Show>
     <Show when={newClipRequest()} keyed>{request => <NewClipDialog request={request} />}</Show>
@@ -221,26 +239,34 @@ function ResourcesPanel() {
   const [category, setCategory] = createSignal<Category>("clips");
   const [queries, setQueries] = createSignal({ clips: "", samples: "", providers: "" });
   const query = () => queries()[category()];
+  const [picked, setPicked] = createSignal<{ generation: number; key: ResourceKey }>();
+  const selection: ResourceSelection = {
+    selected: () => {
+      const current = picked();
+      return current?.generation === store.documentIdentity().generation ? current.key : undefined;
+    },
+    select: key => setPicked({ generation: store.documentIdentity().generation, key }),
+  };
   onCleanup(endResourceDrag);
   return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
-    <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
-      onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
+    <div class="resources-controls">
+      <button type="button" class="resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
+        {t("resources.newClip")}
+      </button>
+      <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
+        onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
+    </div>
     <div class="resources-categories" role="group" aria-label={t("resources.title")}>
       <For each={categories}>{item => <button type="button" aria-pressed={category() === item}
         onClick={() => setCategory(item)}>{t(categoryKey[item])}</button>}</For>
     </div>
     <div class="resources-results">
       <Switch>
-        <Match when={category() === "clips"}><ClipResources query={query()} /></Match>
-        <Match when={category() === "samples"}><SampleResources query={query()} /></Match>
+        <Match when={category() === "clips"}><ClipResources query={query()} selection={selection} /></Match>
+        <Match when={category() === "samples"}><SampleResources query={query()} selection={selection} /></Match>
         <Match when={category() === "providers"}><ProviderResources query={query()} /></Match>
       </Switch>
     </div>
-    <footer>
-      <button type="button" class="resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
-        {t("resources.newClip")}
-      </button>
-    </footer>
   </aside>;
 }
 

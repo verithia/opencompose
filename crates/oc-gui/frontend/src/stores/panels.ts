@@ -412,6 +412,7 @@ export const panelStore = {
   selectSidebarTab,
 
   resourcesOpen,
+  openResources: () => setResourcesOpen(true),
   toggleResources: () => setResourcesOpen(open => !open),
 
   // Floating

@@ -7,16 +7,17 @@ import { gridDivision } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationChange, type ClipAutomationShape,
-  type ClipScope } from "../stores/projectApi";
+  type ClipEditTarget } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
 import { lanePolyline, valueToY, yToValue } from "../utils/automationRow";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
-import { clipPosition, type ClipRowPlacement } from "../utils/clipRows";
+import { clipPosition } from "../utils/clipRows";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import type { ProjectClock } from "../utils/projectClock";
 import "./ClipAutomationEditor.css";
 
-type Props = { placement: ClipRowPlacement; revision: number; scope: ClipScope; clock: ProjectClock };
+type Props = { data: unknown; target: ClipEditTarget; origin: number; length: number; timingPlacement?: number;
+  revision: number; clock: ProjectClock };
 type Position = BarBeat & { authored?: string };
 type Anchor = ClipAutomationShape & {
   id: number;
@@ -155,11 +156,11 @@ export function ClipAutomationEditor(props: Props) {
   onCleanup(() => { alive = false; stopDrag?.(); });
   const context = createMemo(() => ({
     generation: store.documentIdentity().generation, path: store.filePath(), revision: props.revision,
-    placement: props.placement.id, clip: props.placement.clipId, scope: props.scope, division: gridDivision(),
+    target: props.target, timingPlacement: props.timingPlacement, division: gridDivision(),
   }));
   const sourceIdentity = createMemo(() => {
-    const { generation, path, revision, placement, clip } = context();
-    return JSON.stringify([generation, path, revision, placement, clip]);
+    const { generation, path, revision, target, timingPlacement } = context();
+    return JSON.stringify([generation, path, revision, target.placement_id, target.clip_id, timingPlacement]);
   });
   createEffect(on(sourceIdentity, () => {
     setEdit(undefined);
@@ -169,9 +170,9 @@ export function ClipAutomationEditor(props: Props) {
   createEffect(() => { if (terminalEditing() || store.documentLoadPending) stopDrag?.(); });
 
   const exactPosition = (quarter: number, division = gridDivision()) => fraction(Math.round(quarter * division), division);
-  const lane = () => props.placement.data as Lane;
+  const lane = () => props.data as Lane;
   const anchors = createMemo(() => {
-    const origin = props.placement.start - props.placement.offset;
+    const origin = props.origin;
     const step = fixedStep(lane().step) ?? 0;
     let cursor = 0;
     return (lane().points ?? []).map(point => {
@@ -194,7 +195,7 @@ export function ClipAutomationEditor(props: Props) {
   const blocked = () => busy() || terminalEditing() || !!store.dslDraft() || store.clipEditBlocked(owner)
     || store.documentLoadPending || store.documentDecisionActive();
 
-  const end = createMemo(() => Math.max(.25, props.placement.sourceLength ?? (props.placement.offset + props.placement.pass),
+  const end = createMemo(() => Math.max(.25, props.length,
     anchors().at(-1)?.quarter ?? 0));
   const domain = createMemo(() => {
     let min = Infinity, max = -Infinity;
@@ -271,11 +272,15 @@ export function ClipAutomationEditor(props: Props) {
     setBusy(true);
     setError(undefined);
     try {
+      const timing = request.action === "insert" && before.target.scope === "definition" && before.timingPlacement !== undefined
+        ? { timing_placement_id: before.timingPlacement } : {};
       const applied = await store.scopedEdit(before.revision, base => editClipAutomation(base, {
-        placement_id: before.placement, clip_id: before.clip, scope: before.scope, change: request,
+        ...before.target, ...timing, change: request,
       }), owner);
       const after = context();
-      if (!alive || after.generation !== before.generation || after.placement !== before.placement) return;
+      if (!alive || after.generation !== before.generation || after.target.placement_id !== before.target.placement_id ||
+        (before.target.scope === "definition" && (after.target.clip_id !== before.target.clip_id ||
+          after.timingPlacement !== before.timingPlacement))) return;
       if (applied) {
         const next = request.action === "insert" ? anchors().find(point => point.position?.authored === request.position)
           : anchors().find(point => point.id === selectedId());

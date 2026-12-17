@@ -3,10 +3,10 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import { fileName } from "../utils/clipContent";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
-import type { ClipScope } from "../stores/projectApi";
+import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { clipContentInfo, clipInfo, level, port, positionLabel, routes } from "../utils/clipInfo";
+import { clipContentInfo, clipInfo, level, port, positionLabel, routes, type Sample } from "../utils/clipInfo";
 import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
@@ -58,15 +58,29 @@ export function ClipEditor() {
   const item = () => current()?.item;
   const definition = createMemo(() => store.selectedPlacementId() === null
     ? store.authoredClipDefinitions().get(store.activeOpenedClip()!) : undefined);
-  const hasContent = () => !!item() || !!definition();
-  const uses = createMemo(() => store.authoredClipUses().byClip.get(item()?.clipId!) ?? []);
-  const sampleTarget = createMemo(() => {
-    const placement = item();
-    const generation = store.documentIdentity().generation;
-    const revision = store.documentRevision();
-    return placement?.kind === "sample" ? { placement, generation, revision } : undefined;
+  const content = () => item() ?? definition();
+  const hasContent = () => !!content();
+  const clipId = () => item()?.clipId ?? definition()?.id;
+  const placementId = () => item()?.id ?? null;
+  const clipName = () => item()?.clipName ?? definition()?.name ?? "";
+  const uses = createMemo(() => store.authoredClipUses().byClip.get(clipId()!) ?? []);
+  const kind = () => content()?.kind;
+  const score = createMemo(() => kind() === "notes" ? content()!.data as Score : undefined);
+  // A definition can borrow a real placement's clock and hosted instance.
+  // Its edit target is still the shared clip, independent of either context.
+  const placementContext = createMemo(() => {
+    const clip = definition();
+    return item() ?? (clip && store.preferredClipUse(clip.id)?.item);
   });
-  const score = createMemo(() => item()?.kind === "notes" ? item()!.data as Score : undefined);
+  const origin = () => {
+    const placement = placementContext();
+    return placement ? placement.start - placement.offset : 0;
+  };
+  const length = () => {
+    const placement = placementContext();
+    return placement ? placement.sourceLength ?? placement.pass + placement.offset : definition()?.duration ?? 0;
+  };
+  const sourceKey = createMemo(() => `${store.documentIdentity().generation}/${placementId() ?? `clip-${clipId()}`}`);
   const instruments = createMemo(() => (score()?.instruments ?? []).map(part => ({
     part, preset: presets().get(part.preset), ports: outputs(score()!, part),
   })));
@@ -74,7 +88,7 @@ export function ClipEditor() {
   const selected = createMemo(() => {
     const pick = saved(), parts = instruments();
     if (!pick) return parts[0];
-    if (pick.clip === item()?.clipId) return parts.find(p => p.part.id === pick.part) ?? parts[0];
+    if (pick.clip === clipId()) return parts.find(p => p.part.id === pick.part) ?? parts[0];
     // Make unique preserves the placement and local instrument names but allocates new IDs.
     if (pick.placement === item()?.id) return parts.find(p => p.part.name === pick.name) ?? parts[0];
     return parts[0];
@@ -82,7 +96,7 @@ export function ClipEditor() {
   const output = createMemo(() => {
     const pick = saved(), voice = selected();
     if (!voice) return;
-    const same = (pick?.clip === item()?.clipId && pick?.part === voice.part.id) ||
+    const same = (pick?.clip === clipId() && pick?.part === voice.part.id) ||
       (pick?.placement === item()?.id && pick?.name === voice.part.name);
     return (same && voice.ports.find(p => portKey(p.selector) === pick?.output)) || voice.ports[0];
   });
@@ -91,8 +105,8 @@ export function ClipEditor() {
     return !!source && ["Vst3", "Clap", "Vst2", "Lv2", "Au"].includes(source.kind);
   };
   const routeTarget = createMemo(() => {
-    const placement = item(), voice = selected(), out = output();
-    return placement && voice && out && { placement, part: voice.part, preset: voice.preset, output: out };
+    const voice = selected(), out = output(), name = clipName();
+    return voice && out && { clipName: name, part: voice.part, preset: voice.preset, output: out };
   });
   // A named reference edits its definition by default. The local override
   // belongs to one placement and survives inspection of other parts or ports.
@@ -101,6 +115,11 @@ export function ClipEditor() {
   createEffect(on(createMemo(() =>
     [item()?.id, item()?.clipId, item()?.shared, uses().length > 1, store.documentIdentity().generation].join("/")),
     () => setScope(defaultScope())));
+  const editTarget = createMemo(() => {
+    const clip = clipId();
+    return clip === undefined ? undefined : clipEditTarget(clip, placementId(), scope());
+  });
+  const sampleKey = createMemo(() => kind() === "sample" && `${sourceKey()}/${store.documentRevision()}`);
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
   // WebKit can focus the panel on mouse down before delivering a button
@@ -110,32 +129,36 @@ export function ClipEditor() {
     editor.addEventListener("oc:show-clip-roll", reveal);
     onCleanup(() => editor.removeEventListener("oc:show-clip-roll", reveal));
   });
-  const picker = createInstrumentPicker(() => {
+  const focusRoll = () => {
     setColumn("roll");
     editor.focus({ preventScroll: true });
-  });
+  };
+  const picker = createInstrumentPicker(focusRoll, focusRoll);
   function selectPart(part: Part, output?: Output) {
-    store.setSelectedClipPart({ clip: item()!.clipId, placement: item()!.id,
+    store.setSelectedClipPart({ clip: clipId()!, placement: placementId(),
       part: part.id, name: part.name, output: output && portKey(output.selector) });
   }
   function reveal(id: number) {
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
   }
-  function addInstrument(opener: HTMLButtonElement) {
+  function openInstrumentPicker(opener: HTMLButtonElement, part?: Part) {
     // WebKit does not focus a button on pointer activation.
     opener.focus({ preventScroll: true });
-    picker.open(item()!.id, scope());
+    if (part) selectPart(part, output());
+    const placement = placementId();
+    if (placement === null) picker.openDefinition(clipId()!, part);
+    else picker.open(placement, scope(), part);
   }
   const useLabel = (use: NonNullable<ReturnType<typeof current>>) =>
     [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
   createEffect(() => {
     const pick = saved(), voice = selected(), out = output();
-    if (voice && out && (pick?.placement !== item()?.id || pick?.clip !== item()?.clipId ||
+    if (voice && out && (pick?.placement !== placementId() || pick?.clip !== clipId() ||
       pick?.part !== voice.part.id || pick?.name !== voice.part.name || pick?.output !== portKey(out.selector)))
       selectPart(voice.part, out);
   });
   createEffect(on(hasContent, present => { if (present) setColumn("roll"); }));
-  createEffect(on(definition, clip => { if (clip) setColumn("roll"); }));
+  createEffect(on(() => definition()?.id, id => { if (id !== undefined) setColumn("roll"); }));
   createEffect(() => {
     if (!hasContent()) setColumn("clips");
     else if (!score() && column() !== "clips") setColumn("roll");
@@ -163,7 +186,11 @@ export function ClipEditor() {
     <OpenedClips clock={clock()} reveal={reveal} />
     <div class="ce-heading">
       <Show when={item()} fallback={<Show when={definition()} fallback={<span>{t("clipEditor.empty")}</span>}>
-        {clip => <strong title={clip().name}>{clip().name}</strong>}
+        {clip => <>
+          <strong title={clip().name}>{clip().name}</strong>
+          <span>{t("clipEditor.shared")} · {t("clipEditor.uses", { n: uses().length })}</span>
+          <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
+        </>}
       </Show>}>{p => <>
         <strong title={p().clipName}>{p().clipName}</strong>
         <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
@@ -184,7 +211,7 @@ export function ClipEditor() {
             <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
           </select>
         </Show>
-        <Show when={uses().length > 1 && (selected() || sampleTarget() || item()?.kind === "automation")}>
+        <Show when={uses().length > 1 && (selected() || kind() === "sample" || kind() === "automation")}>
           <select aria-label={t("clipEditor.scope")} value={scope()}
             onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
             <option value="occurrence">{t("clipEditor.single")}</option>
@@ -206,20 +233,19 @@ export function ClipEditor() {
     <div class="ce-body" classList={{ "ce-media": !score() }}>
       <Show when={score()} fallback={
         <div class="ce-details">
-          <Show when={definition()}>{clip => <>
-            <p>{t("clipEditor.dragToEdit")}</p>
-            <For each={clipContentInfo(clip())}>{detail => <div><strong>{detail.label}</strong> {detail.value}</div>}</For>
-          </>}</Show>
-          <Show when={store.authored()?.dormant_hosted_automation?.includes(item()?.clipId ?? 0)}>
+          <Show when={store.authored()?.dormant_hosted_automation?.includes(clipId() ?? 0)}>
             <p role="status">{t("clipEditor.hostedReceiverChanged")}</p>
           </Show>
-          <Show when={item()?.kind === "automation" && [store.documentIdentity().generation, item()!.id].join("/")} keyed>{_key =>
-            <ClipAutomationEditor placement={item()!} revision={store.documentRevision()} scope={scope()} clock={clock()} />
+          <Show when={kind() === "automation" && sourceKey()} keyed>{_key =>
+            <ClipAutomationEditor data={content()!.data} target={editTarget()!} origin={origin()} length={length()}
+              timingPlacement={definition() ? placementContext()?.id : undefined}
+              revision={store.documentRevision()} clock={clock()} />
           }</Show>
-          <Show when={sampleTarget()} keyed>{target =>
-            <ClipSampleSettings placement={target.placement} revision={target.revision} scope={scope()} />
+          <Show when={sampleKey()} keyed>{_key =>
+            <ClipSampleSettings sample={content()!.data as Sample} target={editTarget()!} revision={store.documentRevision()} />
           }</Show>
-          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length) : []}>{detail =>
+          <For each={current() ? clipInfo(current()!.row, item()!, clock(), uses().length)
+            : definition() ? clipContentInfo(definition()!) : []}>{detail =>
             <div><strong>{detail.label}</strong> {detail.value}</div>
           }</For>
         </div>
@@ -227,15 +253,11 @@ export function ClipEditor() {
         <section class="ce-parts" aria-label={t("clipEditor.instrumentCount", { n: instruments().length })}>
           <header>
             <button type="button" aria-label={t("clipEditor.addInstrument")} title={t("clipEditor.addInstrument")}
-              disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>+</button>
+              disabled={picker.blocked()} onClick={e => openInstrumentPicker(e.currentTarget)}>+</button>
             <Show when={selected()}>{voice =>
               <button type="button" aria-haspopup="dialog" disabled={picker.blocked() || voice().preset?.id == null}
                 title={t("clipEditor.changePreset")} aria-label={t("clipEditor.changePreset") + " · " + voice().part.name}
-                onClick={e => {
-                  e.currentTarget.focus({ preventScroll: true });
-                  selectPart(voice().part, output());
-                  picker.open(item()!.id, scope(), voice().part);
-                }}>
+                onClick={e => openInstrumentPicker(e.currentTarget, voice().part)}>
                 <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
                   stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M2 5h12l-3-3m3 9H2l3 3" />
@@ -263,9 +285,9 @@ export function ClipEditor() {
               </button>;
             }}</For>
           </div>
-          <Show when={hosted() && item()}>
-            <ClipHostedControls placement={item()!.id} clip={item()!.clipId} instrument={selected()!.part.id} />
-          </Show>
+          <Show when={hosted() && placementContext()}>{placement =>
+            <ClipHostedControls placement={placement().id} clip={placement().clipId} instrument={selected()!.part.id} />
+          }</Show>
         </section>
         <section class="ce-outputs" aria-label={t("clipEditor.output")}>
           <header>{t("clipEditor.output")}</header>
@@ -284,18 +306,18 @@ export function ClipEditor() {
             </div>
           </Show>
           <Show when={routeTarget()} keyed>{target =>
-            <ClipRoutes {...target} scope={scope()} uses={uses().length} />
+            <ClipRoutes {...target} target={editTarget()!} hostPlacement={placementContext()?.id} uses={uses().length} />
           }</Show>
         </section>
         <Show when={!selected()}>
           <div class="ce-performance">
-            <button type="button" disabled={picker.blocked()} onClick={e => addInstrument(e.currentTarget)}>
+            <button type="button" disabled={picker.blocked()} onClick={e => openInstrumentPicker(e.currentTarget)}>
               + {t("clipEditor.addInstrument")}
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll placement={item()!.id} scope={scope()} part={voice().part} preset={voice().preset} step={score()?.step}
-          clock={clock()} origin={item()!.start - item()!.offset} length={item()!.sourceLength ?? item()!.pass + item()!.offset} />}</Show>
+        <Show when={selected()}>{voice => <ClipRoll target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
+          clock={clock()} origin={origin()} length={length()} />}</Show>
       </Show>
     </div>
     </div>

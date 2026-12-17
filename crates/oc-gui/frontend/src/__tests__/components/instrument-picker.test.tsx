@@ -101,6 +101,30 @@ it("adds one shared preset use to all placements by ID and ranks it only after s
   expect(within(screen.getByRole("listbox")).getAllByRole("option")[0]).toHaveTextContent("Keys");
 });
 
+it("adds an instrument directly to an unplaced definition", async () => {
+  const unplaced = (revision: number, added = false) => {
+    const snapshot = fixture(revision, added);
+    snapshot.authored.project.tracks.length = 0;
+    return snapshot;
+  };
+  expect(store.applyExternalSnapshot(unplaced(11), true)).toBe(true);
+  add = async () => unplaced(12, true);
+  render(() => <ClipEditor />);
+  expect(store.openClipDefinition(8)).toBe(true);
+  fireEvent.click(addButton());
+  await waitFor(() => expect(combo()).toHaveFocus());
+  expect(screen.queryByRole("checkbox", { name: /placements/ })).toBeNull();
+  fireEvent.click(screen.getByRole("option", { name: /Keys.*Demo.*FX 1/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests()).toEqual([{
+    clip_id: 8, scope: "definition", source: { kind: "reuse", preset_id: 12 },
+    base: { document_start: 3, revision: 11, save_epoch: 4, content_epoch: 12 },
+  }]);
+  expect(store.selectedClipPart()).toMatchObject({ clip: 8, part: 7, placement: null });
+  expect(screen.getByRole("region", { name: i18n.t("clipEditor.title") })).toHaveFocus();
+  expect(store.authoredRows()).toEqual([]);
+});
+
 it("keeps duplicate names distinct and allows retry without reordering after failure", async () => {
   render(() => <ClipEditor />);
   add = async () => { throw { message: "Plugin missing" }; };
@@ -556,7 +580,24 @@ it.each(["linked", "occurrence"])("retains the live chord member on a later part
   const changed = performanceClip(offset, true);
   project.clips = offset ? [performanceClip(0, false), changed] : [changed];
   project.tracks[0].placements[0].content.Shared = { id: changed.id, name: changed.name };
-  invokeMock.mockResolvedValueOnce(after);
+  const empty = { length: 0, changed: [] };
+  const retain = (length: number) => ({ length, changed: [] });
+  invokeMock.mockResolvedValueOnce({
+    ...after,
+    dsl_source: "\n// new preset",
+    project: { ...after.project, presets: [] },
+    authored: { ...after.authored, project: { ...project, clips: [changed], presets: [], tracks: offset ? project.tracks : [] } },
+    edit_patch: {
+      base: { document_start: 3, revision: 11, content_epoch: 12, save_epoch: 4 },
+      prefix: before.dsl_source.length, suffix: 0, audio: empty, audio_clips: [],
+      authored: {
+        tracks: { length: 1, changed: offset ? [0] : [] },
+        definitions: { length: offset ? 2 : 1, changed: [offset ? 1 : 0] },
+        presets: retain(3), buses: empty,
+      },
+      score: { tracks: empty, definitions: empty, presets: retain(1), buses: empty },
+    },
+  });
   key("Enter");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(swaps()[0]).toMatchObject({ scope, instrument_id: 7 });

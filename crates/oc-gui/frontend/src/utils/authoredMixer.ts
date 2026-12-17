@@ -16,7 +16,7 @@ type MixerProject = Omit<Project, "tracks" | "buses"> & {
   master?: { gain?: Level; effects?: ClipEffect[] } | null;
 };
 
-export type InstrumentOutput = Omit<OutputEdit, "action">;
+export type InstrumentOutput = Omit<Extract<OutputEdit, { placement_id: number }>, "action">;
 export type AuthoredStream = { kind: "instrument"; output: InstrumentOutput } | MixerInputSource;
 export type MixerEffect = { id: number; label?: string; device: ClipEffect["device"]; automation?: AuthoredInsert };
 

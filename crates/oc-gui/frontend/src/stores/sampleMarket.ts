@@ -8,6 +8,7 @@ import { createSignal, type Accessor } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import type { I18nKey } from "./i18n";
 import type { ClipBase } from "./projectApi";
+import type { EditReply } from "./clipReply";
 import type { ProjectSnapshot } from "../types/project";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -484,7 +485,10 @@ export const localSampleAdd = (path: string, track: string | null, base?: ClipBa
   placement?: { track_id?: number | null; start: string }) =>
   sampleCommand(() => invoke<SampleAddTicket>("local_sample_add", { path, track, base, ...(placement && { placement }) }));
 
+type SampleAddReply = (Omit<SampleMarketAddResult, "snapshot"> | Omit<LocalSampleAddResult, "snapshot">) &
+  { snapshot: EditReply };
+
 export const finishSampleAdd = (ticket: string, publishSample: boolean) =>
-  sampleCommand(() => invoke<SampleMarketAddResult | LocalSampleAddResult | { status: "cancelled" }>(
+  sampleCommand(() => invoke<SampleAddReply | { status: "cancelled" }>(
     "sample_add_finish", { ticket, publishSample },
   ));

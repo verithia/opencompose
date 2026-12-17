@@ -14,6 +14,7 @@ import { ClipEditor } from "../../components/ClipEditor";
 import { Toolbar } from "../../components/Toolbar";
 import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { TooltipLayer } from "../../components/Tooltip";
+import { ClipSpanIndex } from "../../utils/clipSpanIndex";
 
 function fixture(revision = 1) {
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
@@ -79,6 +80,114 @@ function pointer(el: EventTarget, type: string, x: number, y = 10) {
   Object.defineProperty(event, "pointerId", { value: 5 });
   el.dispatchEvent(event);
 }
+
+it("retains row, placement and thumbnail nodes through selection and metadata edits", () => {
+  render(() => <ClipTimeline />);
+  const header = screen.getByRole("button", { name: "01 Opening" });
+  const row = header.closest(".clip-row");
+  const first = placement(4), overlay = placement(6);
+  const thumbnail = first.querySelector("svg path");
+  first.focus();
+  const query = vi.spyOn(ClipSpanIndex.prototype, "query");
+  fireEvent.click(overlay, { detail: 1 });
+  expect(overlay).toHaveAttribute("aria-pressed", "true");
+  expect(overlay).toHaveFocus();
+  first.focus();
+
+  const { project } = snapshot.authored;
+  const [track, unaffected] = project.tracks;
+  const after = {
+    ...project, tracks: [{ ...track, name: "Verse", placements: [
+      { ...track.placements[0], name: "Lead" }, { ...track.placements[1], muted: true },
+    ] }, unaffected],
+  };
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: after } })).toBe(true);
+  expect(screen.getByRole("button", { name: "01 Verse" })).toBe(header);
+  expect(header.closest(".clip-row")).toBe(row);
+  expect(placement(4)).toBe(first);
+  expect(placement(6)).toBe(overlay);
+  expect(first.querySelector("svg path")).toBe(thumbnail);
+  expect(first).toHaveAccessibleName(/Lead/);
+  expect(first).toHaveFocus();
+  expect(overlay).toHaveAttribute("data-muted", "true");
+  expect(query).not.toHaveBeenCalled();
+});
+
+it("coalesces viewport resize measurements into a frame and cancels them on unmount", () => {
+  let resize!: ResizeObserverCallback;
+  const disconnect = vi.fn();
+  vi.stubGlobal("ResizeObserver", function (callback: ResizeObserverCallback) {
+    resize = callback;
+    return { observe() {}, disconnect };
+  });
+  let frameId = 0;
+  const request = vi.fn((_callback: FrameRequestCallback) => ++frameId);
+  const cancel = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", request);
+  vi.stubGlobal("cancelAnimationFrame", cancel);
+  const { container, unmount } = render(() => <ClipTimeline />);
+  const viewport = container.querySelector(".clip-scroll")!;
+  const clientWidth = vi.fn(() => 750);
+  Object.defineProperty(viewport, "clientWidth", { get: clientWidth });
+  const signalResize = () => resize([], {} as ResizeObserver);
+
+  request.mockClear();
+  signalResize();
+  signalResize();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(clientWidth).not.toHaveBeenCalled();
+  request.mock.calls[0][0](0);
+  expect(clientWidth).toHaveBeenCalledTimes(1);
+
+  signalResize();
+  unmount();
+  expect(disconnect).toHaveBeenCalledOnce();
+  expect(cancel).toHaveBeenCalledWith(frameId);
+});
+
+it.each(["commit", "refusal", "stale"] as const)("shows local pending mute without changing audio state before %s", async outcome => {
+  render(() => <ClipTimeline />);
+  const mute = screen.getByRole("button", { name: "Opening · Mute" });
+  const other = screen.getByRole("button", { name: "Empty · Mute" });
+  const clip = placement(4);
+  const preview = screen.getByRole("button", { name: "Opening · Preview" });
+  let resolve!: (value: ReturnType<typeof fixture>) => void;
+  let reject!: (reason: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((done, fail) => { resolve = done; reject = fail; }));
+
+  fireEvent.click(mute);
+  expect(mute).toHaveFocus();
+  expect(mute).toHaveAttribute("aria-busy", "true");
+  expect(mute).toHaveAttribute("aria-disabled", "true");
+  expect(mute).toHaveAttribute("aria-pressed", "false");
+  expect(other).not.toHaveAttribute("aria-busy");
+  expect(clip).not.toHaveClass("inactive");
+  expect(preview).toBeEnabled();
+  fireEvent.click(mute);
+  expect(labels()).toHaveLength(1);
+
+  if (outcome === "refusal") reject(new Error("Mute refused"));
+  else {
+    if (outcome === "stale") {
+      expect(store.applyExternalSnapshot({ ...snapshot, revision: 3, content_epoch: 3 })).toBe(true);
+      expect(mute).not.toHaveAttribute("aria-busy");
+      expect(mute).toHaveAttribute("aria-pressed", "false");
+    }
+    const { project } = snapshot.authored;
+    const [track, unaffected] = project.tracks;
+    const after = { ...project, tracks: [{ ...track, muted: true }, unaffected] };
+    resolve({ ...snapshot, revision: 2, content_epoch: 2, authored: { ...snapshot.authored, project: after } });
+  }
+  await waitFor(() => expect(mute).not.toHaveAttribute("aria-disabled"));
+  const committed = outcome === "commit";
+  expect(mute).not.toHaveAttribute("aria-busy");
+  expect(mute).toHaveAttribute("aria-pressed", String(committed));
+  expect(mute).toHaveFocus();
+  expect(placement(4)).toBe(clip);
+  expect(clip.classList.contains("inactive")).toBe(committed);
+  expect(preview).toHaveProperty("disabled", committed);
+});
 
 it("keeps empty rows, combined instruments and keyboard access to an overlapping placement", async () => {
   const root = render(() => <><ClipTimeline /><ContextMenuLayer /><TooltipLayer /></>);
@@ -214,9 +323,8 @@ it("creates the first track from the empty authored arrangement", async () => {
   expect(store.selectedPlacementId()).toBeNull();
 });
 
-it("uses independent header controls for preview pause, resume, persistent mute and temporary multi-solo", async () => {
+it("pauses and resumes the same track preview from the header", async () => {
   const regular = invokeMock.getMockImplementation()!;
-  let solos: number[] = [];
   const audition = (paused: boolean) => ({ ...TRANSPORT_STOPPED(),
     audition: { paused, label: "Opening", status: "playing", position_seconds: 0, duration_seconds: 1 } });
   invokeMock.mockImplementation(async (command, args) => {
@@ -224,18 +332,9 @@ it("uses independent header controls for preview pause, resume, persistent mute 
     if (command === "resume_audition") return audition(false);
     if (command === "pause_audition") return audition(true);
     if (command === "transport_stop" || command === "get_transport_state") return TRANSPORT_STOPPED();
-    if (command === "clip_track_solo") {
-      solos = args.enabled ? [...solos, args.track] : solos.filter(id => id !== args.track);
-      return solos;
-    }
-    if (command === "clip_label") {
-      const next = fixture(2);
-      Object.assign(next.authored.project.tracks[0], { muted: true });
-      return { ...next, clip_solo_tracks: solos };
-    }
     return regular(command, args);
   });
-  const root = render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const root = render(() => <ClipTimeline />);
   const control = (row: string, name: string) => root.getByRole("button", { name: row + " · " + name });
   try {
     expect(control("Empty", "Preview")).toBeDisabled();
@@ -246,23 +345,84 @@ it("uses independent header controls for preview pause, resume, persistent mute 
     fireEvent.click(control("Opening", "Resume preview"));
     await waitFor(() => expect(control("Opening", "Pause preview")).toHaveAttribute("aria-pressed", "true"));
     expect(invokeMock.mock.calls.filter(([command]) => command === "preview_authored")).toHaveLength(1);
-    fireEvent.click(control("Opening", "Solo"));
-    await waitFor(() => expect(control("Opening", "Unsolo")).toHaveAttribute("aria-pressed", "true"));
-    fireEvent.click(control("Empty", "Solo"));
-    await waitFor(() => expect(control("Empty", "Unsolo")).toHaveAttribute("aria-pressed", "true"));
-    expect(store.documentRevision()).toBe(1);
-    expect(store.clipSoloTracks()).toEqual([5, 7]);
-    fireEvent.click(control("Opening", "Mute"));
-    await waitFor(() => expect(control("Opening", "Unmute")).toHaveAttribute("aria-pressed", "true"));
-    await waitFor(() => expect(control("Opening", "Unmute")).toHaveFocus());
-    expect(store.clipSoloTracks()).toEqual([5, 7]);
-    expect(labels()).toEqual([{ base, edit: { action: "track_mute", id: 5, muted: true } }]);
-    expect(screen.queryByRole("menu")).toBeNull();
-    await store.initProject();
-    expect(control("Opening", "Solo")).toHaveAttribute("aria-pressed", "false");
   } finally {
     await store.stop();
   }
+});
+
+it("toggles temporary track isolation by mouse and keyboard independently of persistent mute", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  let isolated: number[] = [];
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "clip_track_solo") {
+      isolated = args.enabled ? [...isolated, args.track] : isolated.filter(id => id !== args.track);
+      return isolated;
+    }
+    if (command === "clip_label") {
+      const next = fixture(2);
+      Object.assign(next.authored.project.tracks[0], { muted: true });
+      return { ...next, clip_solo_tracks: isolated };
+    }
+    return regular(command, args);
+  });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const openingMute = screen.getByRole("button", { name: "Opening · Mute" });
+  const emptyMute = screen.getByRole("button", { name: "Empty · Mute" });
+  const emptyHeader = screen.getByRole("button", { name: "02 Empty" });
+  const toggle = () => screen.getByRole("menuitemcheckbox", { name: "Mute other tracks" });
+  const openingRow = openingMute.closest(".clip-row");
+
+  expect(screen.queryByRole("button", { name: / · Solo$/ })).toBeNull();
+  fireEvent.contextMenu(emptyMute, { button: 2, clientX: 84, clientY: 107 });
+  const menu = screen.getByRole("menu", { name: "Empty mute options" });
+  await waitFor(() => expect(menu).toHaveFocus());
+  expect(toggle()).toHaveAttribute("aria-checked", "false");
+  fireEvent.keyDown(menu, { key: "Escape" });
+  expect(emptyMute).toHaveFocus();
+  expect(store.clipSoloTracks()).toEqual([]);
+  fireEvent.contextMenu(emptyMute, { button: 2 });
+  fireEvent.click(toggle());
+  await waitFor(() => expect(emptyMute).toHaveAttribute("data-isolated", "true"));
+  expect(openingRow).toHaveAttribute("data-isolation-muted", "true");
+  expect(openingMute).toHaveAttribute("aria-pressed", "false");
+  expect(placement(4)).toHaveAttribute("aria-description", "Muted by track isolation");
+  expect(screen.getByRole("button", { name: "Opening · Preview" })).toBeEnabled();
+
+  fireEvent.keyDown(openingMute, { key: "F10", shiftKey: true });
+  const keyboardMenu = screen.getByRole("menu", { name: "Opening mute options" });
+  await waitFor(() => expect(keyboardMenu).toHaveFocus());
+  fireEvent.keyDown(keyboardMenu, { key: "Enter" });
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([7, 5]));
+  expect(openingMute).toHaveFocus();
+  expect(openingMute).toHaveAttribute("data-isolated", "true");
+  expect(openingRow).not.toHaveAttribute("data-isolation-muted");
+  expect(store.documentRevision()).toBe(1);
+  expect(labels()).toEqual([]);
+
+  fireEvent.click(openingMute);
+  const unmute = await screen.findByRole("button", { name: "Opening · Unmute" });
+  await waitFor(() => expect(unmute).toHaveFocus());
+  expect(unmute).toHaveAttribute("aria-pressed", "true");
+  expect(unmute).toHaveAttribute("data-isolated", "true");
+  expect(labels()).toEqual([{ base, edit: { action: "track_mute", id: 5, muted: true } }]);
+
+  fireEvent.click(emptyHeader);
+  expect(toggle()).toHaveAttribute("aria-checked", "true");
+  fireEvent.click(toggle());
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([5]));
+  fireEvent.keyDown(unmute, { key: "ContextMenu" });
+  expect(toggle()).toHaveAttribute("aria-checked", "true");
+  fireEvent.click(toggle());
+  await waitFor(() => expect(store.clipSoloTracks()).toEqual([]));
+  expect(unmute).toHaveAttribute("aria-pressed", "true");
+  expect(unmute).not.toHaveAttribute("data-isolated");
+  expect(labels()).toHaveLength(1);
+
+  fireEvent.contextMenu(unmute);
+  fireEvent.click(toggle());
+  await waitFor(() => expect(unmute).toHaveAttribute("data-isolated", "true"));
+  await store.initProject();
+  expect(screen.getByRole("button", { name: "Opening · Mute" })).not.toHaveAttribute("data-isolated");
 });
 
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
@@ -443,7 +603,7 @@ it("makes only the selected shared placement unique through the domain operation
   expect(edits()).toEqual([{ action: "make_unique", name: "Variant", placement_id: 6, expected_revision: 1 }]);
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   expect(store.selectedPlacementId()).toBe(6);
-  expect(original.isConnected).toBe(false);
+  expect(placement(6)).toBe(original);
   expect(store.authoredRows()[0].placements[1].clipId).toBe(9);
   expect(placement(6)).toHaveFocus();
 });
@@ -472,10 +632,9 @@ it("reveals and refocuses a keyboard move beyond the mounted range after commit"
   fireEvent.click(root.getByLabelText("Zoom in"));
   const { original, finish } = await submitMove();
   finish();
-  await waitFor(() => expect(store.documentRevision()).toBe(2));
-  expect(original.isConnected).toBe(false);
+  await waitFor(() => expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0));
+  expect(placement(4)).toBe(original);
   expect(store.authoredRows()[0].placements.find(p => p.id === 4)?.start).toBe(400);
-  expect(root.container.querySelector(".clip-scroll")!.scrollLeft).toBeGreaterThan(0);
   expect(placement(4)).toHaveAttribute("aria-pressed", "true");
   expect(placement(4)).toHaveFocus();
 });
@@ -512,7 +671,8 @@ it.each(["toolbar", "other placement", "new document"])("leaves focus with %s du
   await move.mock.results[0].value;
   expect(store.documentRevision()).toBe(target === "new document" ? 1 : 2);
   expect(store.acceptsTerminalEdit(store.documentRevision())).toBe(true);
-  expect(original.isConnected).toBe(false);
+  if (target === "new document") expect(original.isConnected).toBe(false);
+  else expect(placement(4)).toBe(original);
   expect(placement(4)).not.toHaveFocus();
   if (target === "toolbar") expect(toolbar).toHaveFocus();
 });

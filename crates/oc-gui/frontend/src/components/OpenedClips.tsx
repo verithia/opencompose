@@ -68,6 +68,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
 
   function useFor(id: number) {
     const placement = opened().get(id);
+    if (placement === null) return;
     const use = placement != null ? catalogue().byPlacement.get(placement) : undefined;
     return use?.item.clipId === id ? use : catalogue().byClip.get(id)?.[0];
   }
@@ -125,7 +126,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
           return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
             style={{ top: `${(indices().get(id) ?? 0) * rowHeight}px`, height: `${rowHeight}px`,
-              "--ce-ink": clipInk(use(), definition()?.color) }}>
+              "--ce-ink": clipInk(use() ?? store.preferredClipUse(id), definition()?.color) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
               draggable={draggable()}
               disabled={!selected(id) && !canSwitch()} tabIndex={tabStop() === id ? 0 : -1}
