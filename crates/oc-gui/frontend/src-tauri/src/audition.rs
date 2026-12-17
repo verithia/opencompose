@@ -707,7 +707,11 @@ mod tests {
             .find(|p| p.name == "tone")
             .unwrap();
         preset.source = Some("au".into());
-        preset.plugin = Some("aumu:OcX0:Otst".into());
+        // A file cannot contain a component bundle. Exercise the real missing
+        // bundle error without timing the system AudioComponent registry's
+        // cold scan. The host tests cover unregistered component IDs.
+        let absent = std::env::current_exe().unwrap().join("absent.component");
+        preset.plugin = Some(absent.to_string_lossy().into_owned());
         let (state, clock) = simulated_state(&project);
         let generation = state.audition.begin("tone");
         run(&state, "tone", generation, Instant::now());
