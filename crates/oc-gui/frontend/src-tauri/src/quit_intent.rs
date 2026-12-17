@@ -8,9 +8,9 @@
 //!
 //! [`AppStateInner`]: crate::state::AppStateInner
 
-use tauri::{Manager, State};
+use tauri::Manager;
 
-use crate::commands::shared::{ProjectSnapshot, snapshot};
+use crate::commands::shared::{ProjectSnapshot, run_blocking, snapshot};
 use crate::state::{AppState, AppStateInner};
 
 /// Event that asks the panel to show the unsaved-changes prompt for a quit.
@@ -36,8 +36,8 @@ pub(crate) fn discard(inner: &mut AppStateInner) -> ProjectSnapshot {
 
 /// Drop the document the operator chose not to keep.
 #[tauri::command]
-pub fn discard_unsaved(state: State<AppState>) -> Result<ProjectSnapshot, String> {
-    discard_document(state.inner())
+pub async fn discard_unsaved(app: tauri::AppHandle) -> Result<ProjectSnapshot, String> {
+    run_blocking(move || discard_document(app.state::<AppState>().inner())).await
 }
 
 pub(crate) fn discard_document(state: &AppState) -> Result<ProjectSnapshot, String> {
@@ -70,8 +70,8 @@ pub(crate) fn prepare(state: &AppState) -> QuitPreparation {
 
 /// Prepare the app for quitting.
 #[tauri::command]
-pub fn prepare_quit(state: State<AppState>) -> QuitPreparation {
-    prepare(state.inner())
+pub async fn prepare_quit(app: tauri::AppHandle) -> Result<QuitPreparation, String> {
+    run_blocking(move || Ok(prepare(app.state::<AppState>().inner()))).await
 }
 
 pub(crate) fn arm_exit(inner: &mut AppStateInner) -> Result<(), String> {
@@ -89,10 +89,24 @@ pub(crate) fn needs_decision(inner: &AppStateInner) -> bool {
 /// Leave the process after the prompt was answered. Only this command arms the
 /// exit write, so a discarded document is never published on the way out.
 #[tauri::command]
-pub fn quit_now(app: tauri::AppHandle) -> Result<(), String> {
-    arm_exit(&mut app.state::<AppState>().lock_inner())?;
-    app.exit(0);
-    Ok(())
+pub async fn quit_now(app: tauri::AppHandle) -> Result<(), String> {
+    run_blocking(move || {
+        arm_exit(&mut app.state::<AppState>().lock_inner())?;
+        app.exit(0);
+        Ok(())
+    })
+    .await
+}
+
+// Native events must return while a worker holds the document. Route the
+// decision through the panel, whose command can wait on the blocking pool.
+fn exit_needs_panel(state: &AppState, code: Option<i32>) -> bool {
+    // A native request carries no code. Only quit_now requests an explicit
+    // desktop exit after arming the document. If a worker took the lock in
+    // between, that approved exit must not wait for a second panel decision.
+    state
+        .try_lock_inner()
+        .map_or(code != Some(0), |inner| needs_decision(&inner))
 }
 
 /// Guard native window close even if the panel has not registered its handler.
@@ -103,7 +117,7 @@ pub fn intercept_window_close(window: &tauri::Window, api: &tauri::CloseRequestA
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
-    if recording(&state.lock_inner()) {
+    if exit_needs_panel(&state, None) {
         api.prevent_close();
         ask(window.app_handle());
     }
@@ -114,38 +128,29 @@ pub fn intercept_window_close(window: &tauri::Window, api: &tauri::CloseRequestA
 /// The event also arrives after the last window is destroyed, where no prompt
 /// can be shown; preventing the exit there would leave the process running with
 /// nothing on screen, so such an exit goes ahead and writes nothing.
-pub fn intercept_exit(app: &tauri::AppHandle, api: &tauri::ExitRequestApi) {
+pub fn intercept_exit(app: &tauri::AppHandle, code: Option<i32>, api: &tauri::ExitRequestApi) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
     if app.get_webview_window("main").is_none() {
         return;
     }
-    let asks = {
-        let inner = state.lock_inner();
-        needs_decision(&inner)
-    };
-    if !asks {
-        return;
+    if exit_needs_panel(&state, code) {
+        api.prevent_exit();
+        ask(app);
     }
-    api.prevent_exit();
-    ask(app);
 }
 
-/// The Quit menu item asks before dropping a take or unsaved document.
+/// Pass the Quit menu through the same decision as the panel's close handler.
 #[cfg(target_os = "macos")]
 pub fn request(app: &tauri::AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let asks = {
-        let inner = state.lock_inner();
-        needs_decision(&inner)
-    };
-    if asks {
+    // A real close request also works before the webview has registered
+    // its listeners. Once mounted, the panel checks pending text drafts.
+    if let Some(window) = app.get_webview_window("main")
+        && let Err(error) = window.close()
+    {
+        log::warn!("quit: could not request window close: {error}");
         ask(app);
-    } else {
-        app.exit(0);
     }
 }
 
@@ -211,5 +216,39 @@ pub fn install_quit_item(app: &tauri::App) {
         if app_menu.append(&system).is_err() {
             log::warn!("quit: the system Quit item could not be restored");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_close_and_quit_defer_a_busy_document_without_waiting() {
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.dirty = true;
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let state = &state;
+            scope.spawn(move || {
+                tx.send((
+                    exit_needs_panel(state, None),
+                    exit_needs_panel(state, Some(1)),
+                    exit_needs_panel(state, Some(0)),
+                ))
+                .unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(inner);
+            assert_eq!(result.unwrap(), (true, true, false));
+        });
+
+        assert!(exit_needs_panel(&state, Some(0)));
+        assert!(exit_needs_panel(&state, None));
+        assert!(prepare(&state).dirty);
+        assert!(!state.lock_inner().exit_ready);
+        arm_exit(&mut state.lock_inner()).unwrap();
+        assert!(!exit_needs_panel(&state, None));
     }
 }
