@@ -412,9 +412,18 @@ export function ClipRoll(props: Props) {
             const flat = () => roll().flats.get(lane);
             const name = () => pitchLabel(flat() ?? midi);
             const hint = () => flat() ? name() + " / " + pitchLabel(midi) : name();
-            return <div class="ce-pitch" classList={{ accidental: midi.includes("#"),
+            // A drum map can omit pitches, so only a contiguous chromatic roll
+            // can share seven equal white key faces over twelve hit lanes.
+            if (props.preset?.source.Kit)
+              return <div title={hint()} classList={{ "ce-current": currentLane(lane) }}>{name()}</div>;
+            const accidental = midi.includes("#");
+            const degree = "CDEFGAB".indexOf(midi[0]);
+            const offset = lane % 12 + 1 - (degree + 1) * 12 / 7;
+            return <div class="ce-pitch" classList={{ accidental,
               "ce-octave": lane % 12 === 0, "ce-current": currentLane(lane),
-            }} title={hint()}>{name()}</div>;
+            }} title={hint()}>
+              <span style={accidental ? undefined : { top: offset * 100 + "%" }}>{name()}</span>
+            </div>;
           }}</For>
         </div>
         <div class="ce-grid" classList={{ "ce-small-rows": zoom.compact() }} ref={grid} tabIndex={0}

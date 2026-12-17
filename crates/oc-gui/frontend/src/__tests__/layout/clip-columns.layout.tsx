@@ -10,7 +10,7 @@ import { invokeMock, makeSnapshot } from "../setup";
 const css = (file: string) => readFileSync("src/" + file, "utf8");
 const styles = css("styles/daw.css").replace(/@import\s+"([^"]+)";/g, (_, file) => css("styles/" + file))
   + css("styles/catppuccin.css") + css("components/InstrumentPicker.css") + css("components/ClipRoutes.css")
-  + css("components/OpenedClips.css") + css("components/ClipEditor.css");
+  + css("components/ClipRoll.css") + css("components/OpenedClips.css") + css("components/ClipEditor.css");
 
 async function loadClips() {
   const preset = "Concert grand piano with close microphones";
@@ -93,6 +93,24 @@ for (const engine of [chromium, webkit]) {
             const scale = em / 12;
             const fail = (what: string) => problems.push(width + " at " + zoom + " " + what);
             const fits = (el: HTMLElement) => el.scrollWidth <= el.clientWidth + 1;
+            editor.dataset.column = "roll";
+            const lane = get('.ce-lanes > [title="C4"]');
+            for (const h of [12, 20, 32]) {
+              get(".ce-roll").style.setProperty("--ce-height", h + "px");
+              const unit = lane.getBoundingClientRect().height;
+              const box = (name: string) => get('.ce-lanes > [title="' + name + '4"] > span').getBoundingClientRect();
+              const whites = Array.from("CDEFGAB", box);
+              for (const [n, white] of whites.entries()) {
+                if (Math.abs(white.height - unit * 12 / 7) > 1) fail("white key spacing");
+                if (n && Math.abs(white.bottom - whites[n - 1].top) > 1) fail("white key seam");
+              }
+              for (const [name, semitone] of [["C♯", 1], ["D♯", 3], ["F♯", 6], ["G♯", 8], ["A♯", 10]] as const) {
+                const black = box(name);
+                const center = lane.getBoundingClientRect().bottom - unit * (semitone + .5);
+                if (Math.abs((black.top + black.bottom) / 2 - center) > 1 || black.width >= whites[0].width)
+                  fail("black key alignment");
+              }
+            }
             const switches = get(".ce-switch");
             if (!!switches.offsetWidth === wide || !fits(editor) || !fits(get(".ce-body"))) fail("navigation");
             for (const [index, column] of columns.entries()) {
