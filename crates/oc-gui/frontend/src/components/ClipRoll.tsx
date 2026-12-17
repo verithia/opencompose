@@ -1,3 +1,4 @@
+import { focusEditorSelection } from "../utils/editorFocus";
 import { createRollZoom } from "./ClipRollZoom";
 import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { isSecondaryClick } from "../stores/gesture";
@@ -357,7 +358,7 @@ export function ClipRoll(props: Props) {
         </Show>
       </Show>
     </header>
-    <div class="ce-roll" ref={viewport} style={{ "--ce-height": zoom.height() }}>
+    <div class="ce-roll" ref={viewport} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-lanes" ref={lanes}>
           <For each={roll().lanes}>{lane => {
@@ -380,7 +381,7 @@ export function ClipRoll(props: Props) {
           <For each={roll().notes}>{(note, i) =>
             <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
               aria-pressed={note === selected()} tabIndex={note === selected() ? 0 : -1}
-              onClick={() => { select(note); insert(undefined); }} onKeyDown={event => navigate(event, i())}
+              onClick={e => { select(note); insert(undefined); focusEditorSelection(e); }} onKeyDown={event => navigate(event, i())}
               onPointerDown={e => gesture(e, note)} style={geometry(note)}>
               <span class="ce-key-name">{typeof note.lane === "number" ? pitchLabel(note.label) : note.label}</span>
               <span class="ce-resize" />

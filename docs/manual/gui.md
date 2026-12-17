@@ -33,12 +33,16 @@ and a meter menu. The tempo field accepts 1–999 BPM in clip documents and
 Click the timeline ruler to scrub and seek. The timeline follows the cursor
 during playback until you scroll it by hand; the next play resumes following.
 
-Space acts on the region where you last pressed the pointer. If that was the
-bottom panel, the Presets view is showing and a preset is selected, Space
-auditions that preset and leaves the transport alone. Anywhere else it plays or
-pauses the timeline. The bottom tab strip shows an accent edge while it is the
-active region. Auditioning never moves the timeline cursor and never starts or
-stops the transport.
+After clicking a timeline clip, a note in the clip editor or a zoom button,
+press **Space** to play or pause. If you use **Tab** to focus a button,
+**Space** activates that button.
+
+If a preview is active, Space pauses or resumes it. Otherwise, the last
+region you clicked determines what you hear. The bottom tab strip shows an
+accent edge when active. In that panel, Space auditions the selected preset
+in Presets or the selected pattern in Clips, Piano Roll or Detail. With no
+such selection or when the timeline is active, Space plays or pauses the
+timeline. Auditioning leaves the timeline cursor in place.
 
 **Write automation** sits in the **Transport settings** popover. It is one arm
 for every surface that writes lane points. It has no default key; you can bind

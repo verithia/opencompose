@@ -4,7 +4,8 @@ import { mountExternalProjectChanges } from "../../stores/externalProjectChanges
 import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
-import { dispatchKeydown } from "../../stores/keymap";
+import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
+import { parseBinding } from "../../stores/commands";
 import { gridDivision } from "../../stores/grid";
 import { panelStore } from "../../stores/panels";
 import { ClipTimeline } from "../../components/ClipTimeline";
@@ -87,6 +88,44 @@ it("keeps empty rows, combined instruments and keyboard access to an overlapping
   expect(panelStore.bottomMode()).toBe("clips");
   expect(store.selectedPlacementId()).toBe(4);
   expect(edits()).toEqual([]);
+});
+
+it("keeps Space on transport after pointer selection and zoom but respects keyboard focus", () => {
+  const { container } = render(() => <ClipTimeline />);
+  const toggle = vi.spyOn(store, "togglePlayPause").mockResolvedValue(undefined);
+  const space = () => dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space", cancelable: true }));
+  const clip = placement(4);
+  fireEvent.click(clip, { detail: 1 });
+  expect(clip).toHaveFocus();
+  expect(space()).toBe(true);
+  expect(toggle).toHaveBeenCalledTimes(1);
+  const controls = container.querySelectorAll<HTMLButtonElement>(".zoom-step");
+  expect(controls).toHaveLength(3);
+  for (const button of controls) {
+    button.focus();
+    fireEvent.click(button, { detail: 1 });
+    expect(container.querySelector(".clip-scroll")).toHaveFocus();
+    expect(space()).toBe(true);
+    button.focus();
+    fireEvent.click(button, { detail: 0 });
+    expect(button).toHaveFocus();
+    expect(space()).toBe(false);
+  }
+  clip.focus();
+  expect(space()).toBe(false);
+  expect(toggle).toHaveBeenCalledTimes(4);
+  fireEvent.click(clip, { detail: 1 });
+  fireEvent.click(clip, { detail: 0 });
+  expect(space()).toBe(false);
+  try {
+    expect(setBinding("transport.playPause", parseBinding("Mod+Shift+Y")!).ok).toBe(true);
+    expect(setBinding("edit.delete", parseBinding("Space")!).ok).toBe(true);
+    fireEvent.click(clip, { detail: 1 });
+    expect(space()).toBe(false);
+  } finally {
+    resetBinding("edit.delete");
+    resetBinding("transport.playPause");
+  }
 });
 
 it("auditions stable authored placement and row IDs through the same paused handoff", async () => {

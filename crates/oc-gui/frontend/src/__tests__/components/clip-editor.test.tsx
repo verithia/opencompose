@@ -7,6 +7,7 @@ import { Toolbar } from "../../components/Toolbar";
 import { TooltipLayer } from "../../components/Tooltip";
 import { i18n, LOCALES } from "../../stores/i18n";
 import { panelStore } from "../../stores/panels";
+import { dispatchKeydown } from "../../stores/keymap";
 import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { hasClipDraft, holdDocumentWrite } from "../../stores/documentAdmission";
@@ -1521,6 +1522,8 @@ it("zooms only the local roll, holding time and pitch under the pointer", () => 
 });
 
 it("offers keyboard-accessible time and row controls on both rolls without writing the project", () => {
+  const toggle = vi.spyOn(store, "togglePlayPause").mockResolvedValue(undefined);
+  onTestFinished(() => toggle.mockRestore());
   const { container } = render(() => <ClipEditor />);
   for (const drums of [false, true]) {
     if (drums) fireEvent.click(button(/^Groove/));
@@ -1528,7 +1531,9 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     const zoom = (action: string) => {
       const control = panel.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
       expect(control).toHaveAccessibleName();
-      fireEvent.click(control);
+      control.focus();
+      fireEvent.click(control, { detail: 1 });
+      expect(roll).toHaveFocus();
     };
     const board = container.querySelector<HTMLElement>(".ce-board")!;
     const roll = container.querySelector<HTMLElement>(".ce-roll")!;
@@ -1549,10 +1554,19 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(tall).toBeGreaterThan(20);
     zoom("row-out");
     expect(parseFloat(roll.style.getPropertyValue("--ce-height"))).toBeLessThan(tall);
+    const note = grid.querySelector<HTMLButtonElement>(".ce-key")!;
+    fireEvent.click(note, { detail: 1 });
+    expect(note).toHaveFocus();
+    expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space" }))).toBe(true);
     zoom("fit");
+    const fit = panel.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!;
+    fit.focus();
+    fireEvent.click(fit);
+    expect(fit).toHaveFocus();
     expect(roll.scrollLeft).toBe(0);
     expect(edits()).toEqual([]);
   }
+  expect(toggle).toHaveBeenCalledTimes(2);
 });
 
 it("protects edited note fields through Apply and a held drag through Escape from both instrument actions", async () => {

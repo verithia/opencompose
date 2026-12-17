@@ -1,3 +1,4 @@
+import { focusAfterZoom, focusEditorSelection } from "../utils/editorFocus";
 import { For, Show, batch, createEffect, createMemo, createRenderEffect, createSelector, createSignal, mapArray, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { createStore } from "solid-js/store";
@@ -607,7 +608,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                     tabOpener = undefined;
                     // WebKit leaves pointer-clicked buttons unfocused, so
                     // Tab would otherwise skip the selected placement.
-                    e.currentTarget.focus({ preventScroll: true });
+                    focusEditorSelection(e);
                   }}
                   onDblClick={() => { if (canSelectPlacement(p.id)) showClipEditor(p.id); }}
                   onKeyDown={e => {
@@ -666,7 +667,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
       </div>
     }</Show>
     <div class="clip-footer">
-      <div class="timeline-zoom-center">
+      <div class="timeline-zoom-center" onClick={e => focusAfterZoom(e, viewport)}>
         <button class="zoom-step" aria-label={t("timeline.zoomOut")} onClick={() => zoom(1 / 1.5)}>−</button>
         <span class="zoom-label">{t("arrangement.scale", { px: Number(scale().toPrecision(2)) })}</span>
         <button class="zoom-step" aria-label={t("timeline.zoomIn")} onClick={() => zoom(1.5)}>+</button>

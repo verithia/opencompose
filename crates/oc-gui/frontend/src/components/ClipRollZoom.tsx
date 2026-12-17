@@ -1,3 +1,4 @@
+import { focusAfterZoom } from "../utils/editorFocus";
 import { createSignal, onCleanup, onMount } from "solid-js";
 import { i18n } from "../stores/i18n";
 
@@ -96,7 +97,7 @@ export function createRollZoom(
 
   function Controls() {
     const t = i18n.t;
-    return <div class="ce-zoom">
+    return <div class="ce-zoom" onClick={e => focusAfterZoom(e, elements().viewport)}>
       <button type="button" data-zoom="time-out" aria-label={t("clipEditor.timeOut")} title={t("clipEditor.timeOut")} onClick={() => zoom(false, 0.8)}>−</button>
       <button type="button" data-zoom="fit" aria-label={t("clipEditor.fit")} title={t("clipEditor.fit")} onClick={fit}>↔</button>
       <button type="button" data-zoom="time-in" aria-label={t("clipEditor.timeIn")} title={t("clipEditor.timeIn")} onClick={() => zoom(false, 1.25)}>+</button>

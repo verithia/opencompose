@@ -6,6 +6,7 @@
  * Resolution is a pure function of a binding plus the command table, so the
  * palette, the editor and the document handler all agree on what a key runs.
  */
+import { isPointerSelection } from "../utils/editorFocus";
 import { createSignal } from "solid-js";
 import { i18n } from "./i18n";
 import { panelStore } from "./panels";
@@ -255,12 +256,14 @@ export function dispatchKeydown(event: KeyboardEvent, allowed?: ReadonlySet<stri
   if (event.defaultPrevented) return false;
   const binding = bindingFromEvent(event);
   if (!binding) return false;
+  const command = resolveBinding(binding);
   // Space on a focused control is that control's press, not the transport's:
   // a keyboard user activating a button must not also start playback.
   if (binding.key === "space" && !binding.mod && !binding.alt && !binding.shift) {
     const active = document.activeElement as HTMLElement | null;
     if (
-      active?.closest(
+      active && !(command?.id === "transport.playPause" && isPointerSelection(active)) &&
+      active.closest(
         "button, a[href], [role='button'], [role='menuitem'], [role='checkbox'], [role='switch'], [role='slider'], [role='combobox']",
       )
     ) {
@@ -295,7 +298,6 @@ export function dispatchKeydown(event: KeyboardEvent, allowed?: ReadonlySet<stri
     return false;
   }
   const context = keyContext();
-  const command = resolveBinding(binding);
   if (!command || (allowed && !allowed.has(command.id))) return false;
   if (!commandAllowsContext(command, context) || !commandEnabled(command)) return false;
   setDispatchContext(context, event);
