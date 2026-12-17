@@ -97,7 +97,8 @@ pub(super) fn expand_shared_output_groups(project: &Project, selected: &mut Vec<
     selected.sort_unstable();
 }
 
-pub(super) fn propagate_shared_plugin_dirty(project: &Project, track_dirty: &mut [bool]) {
+/// Cache invalidation and source batching must agree on instance ownership.
+pub(super) fn shared_plugin_groups(project: &Project) -> Vec<Vec<usize>> {
     let external: Vec<_> = project
         .tracks
         .iter()
@@ -112,7 +113,11 @@ pub(super) fn propagate_shared_plugin_dirty(project: &Project, track_dirty: &mut
                 .then_some(index)
         })
         .collect();
-    for group in group_tracks_by_preset(project, &external) {
+    group_tracks_by_preset(project, &external)
+}
+
+pub(super) fn propagate_shared_plugin_dirty(project: &Project, track_dirty: &mut [bool]) {
+    for group in shared_plugin_groups(project) {
         if group.iter().any(|&index| track_dirty[index]) {
             for index in group {
                 track_dirty[index] = true;

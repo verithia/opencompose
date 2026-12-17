@@ -176,6 +176,20 @@ pub fn hosted_effect_count(project: &Project) -> usize {
         .sum()
 }
 
+/// An initially bypassed slot can be enabled by automation. Scheduling must
+/// reserve its processing thread even if the progress count ignores the slot.
+#[cfg(any(feature = "plugin-host", test))]
+pub(crate) fn declares_hosted_inserts(project: &Project) -> bool {
+    project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.effects)
+        .chain(project.presets.iter().flat_map(|preset| &preset.effects))
+        .chain(project.buses.iter().flat_map(|bus| &bus.effects))
+        .chain(project.master.iter().flat_map(|master| &master.effects))
+        .any(|effect| matches!(effect.effect_type, oc_dsl::ast::EffectType::Plugin(_)))
+}
+
 /// A fully instantiated audio graph ready for rendering.
 pub struct AudioGraph {
     pub track_chains: Vec<EffectChain>,
@@ -3017,6 +3031,15 @@ impl AudioGraph {
             None,
         )
         .to_vec()
+    }
+
+    /// Release the mixer inserts on the thread that processed the final block.
+    #[cfg(feature = "plugin-host")]
+    pub(crate) fn end_mix_processing(&mut self) {
+        for bus in self.bus_chains.values_mut() {
+            bus.chain.end_processing();
+        }
+        self.master_chain.end_processing();
     }
 
     /// Reuse an offline request's source workers for independent bus chains.

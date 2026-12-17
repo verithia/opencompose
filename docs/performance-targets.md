@@ -330,7 +330,11 @@ frame, or 384 KB per track-second at 48 kHz. The default limit is 64 MiB.
 The cache evicts the least recently used snapshot first.
 
 When the offline mix exceeds its memory budget, the engine writes source
-audio to temporary storage. The full stereo master cannot isolate a track.
+audio to temporary storage. Source batches account for the lane and track
+buffers that coexist during summing. The mixer reads at most 8,192 frames
+per track per block. The 1 GiB PCM limit covers the buffers admitted for
+each stage. Separate costs include the temporary files, plug-in instances
+and their private sample libraries. The full stereo master cannot isolate a track.
 A fresh selection processes the graph from frame zero to preserve effect
 history. The mixer records measured channel widths and whether each stored
 span was empty. A silent span can avoid a second pass under the same insert

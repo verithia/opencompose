@@ -4063,6 +4063,21 @@ fn a_new_track_is_structural() {
 }
 
 #[test]
+fn bypassed_inserts_reserve_their_processing_owner_even_before_activation() {
+    let project = oc_dsl::parse(
+        r#"@project
+@bus dry
+@bus wet
+  effects:
+    - plugin("test.fake.effect"): bypass=true
+"#,
+    )
+    .unwrap();
+    assert_eq!(hosted_effect_count(&project), 0);
+    assert!(declares_hosted_inserts(&project));
+}
+
+#[test]
 fn a_streaming_graph_build_reports_each_hosted_plugin_it_loads() {
     let project = oc_dsl::parse(
         r#"@ocp "0.2.0"

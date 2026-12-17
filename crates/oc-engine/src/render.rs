@@ -746,7 +746,7 @@ fn render_to_buffer_per_track_raw(
         // A two-pass mix cannot rewind a live control follower or assume
         // an external insert supports a different processing quantum.
         if !project.properties.control_sources.is_empty()
-            || crate::graph::hosted_effect_count(project) != 0
+            || crate::graph::declares_hosted_inserts(project)
         {
             full?;
         }
