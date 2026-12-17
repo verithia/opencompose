@@ -166,6 +166,34 @@ it("rejects malformed plain and packed subtrees and UTF-16 splits", () => {
   expect(expandClipReply(broken, base, undefined, prev, "🎹")).toBeUndefined();
 });
 
+it("deletes and restores distant events by base index and retains intervening events", () => {
+  const prev = old().project;
+  const events = Array.from({ length: 4_000 }, (_, at) => ({ at, pitch: 60 }));
+  Object.assign(prev.presets[0], { events });
+  const packet = (len: number, ranges: [number, number, unknown[]][]) => {
+    const patch = reply();
+    patch.edit_patch!.score.presets = { ...retain, edits: [[0, { Fields: {
+      remove: [], put: [["events", { SpliceRanges: { len, ranges } }]],
+    } }]] };
+    return patch;
+  };
+  const receipt = packet(events.length, [[200, 1, []], [3_600, 1, []]]);
+  const decoded = expandClipReply(receipt, base, undefined, prev, source);
+  const result = Reflect.get(decoded!.project.presets[0], "events");
+  expect(result).toEqual(events.filter(({ at }) => at !== 200 && at !== 3_600));
+  expect(result[200]).toBe(events[201]);
+  expect(result[3_599]).toBe(events[3_601]);
+  const undo = packet(result.length, [[200, 0, [events[200]]], [3_599, 0, [events[3_600]]]]);
+  const restored = expandClipReply(undo, base, undefined, decoded!.project, source);
+  const restoredEvents = Reflect.get(restored!.project.presets[0], "events");
+  expect(restoredEvents).toEqual(events);
+  expect(restoredEvents[201]).toBe(result[200]);
+  expect(restoredEvents[3_601]).toBe(result[3_599]);
+  const malformed = packet(events.length, [[200, 2, []], [201, 1, []]]);
+  expect(expandClipReply(malformed, base, undefined, prev, source)).toBeUndefined();
+  expect(Reflect.get(prev.presets[0], "events")).toBe(events);
+});
+
 it("resolves a tempo leaf without replacing other properties or the separate audio column", () => {
   const prev = old().project;
   const audio = [{ name: "keep" }];

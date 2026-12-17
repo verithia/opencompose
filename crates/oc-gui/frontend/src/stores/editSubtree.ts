@@ -4,7 +4,10 @@ export type Change =
   | { Set: unknown }
   | { Fields: { remove: string[]; put: [string, Change][] } }
   | { Items: { len: number; put: [number, Change][] } }
-  | { Splice: { len: number; start: number; remove: number; insert: unknown[] } };
+  | { Splice: { len: number; start: number; remove: number; insert: unknown[] } }
+  | { SpliceRanges: { len: number; ranges: [start: number, remove: number, insert: unknown[]][] } };
+
+const MAX_SPLICE_RANGES = 4096;
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error("Invalid edit subtree");
@@ -37,6 +40,26 @@ export function applyChange(before: unknown, change: Change, depth = 0): unknown
     return result;
   }
   check(Array.isArray(before));
+  if ("SpliceRanges" in change) {
+    const { len, ranges } = change.SpliceRanges;
+    check(len === before.length && Array.isArray(ranges) && ranges.length > 0 && ranges.length <= MAX_SPLICE_RANGES);
+    let cursor = 0;
+    let last = -1;
+    const result: unknown[] = [];
+    for (const range of ranges) {
+      check(Array.isArray(range) && range.length === 3);
+      const [start, remove, insert] = range;
+      check(Number.isSafeInteger(start) && start > last && start >= cursor && start <= len &&
+        Number.isSafeInteger(remove) && remove >= 0 && remove <= len - start &&
+        Array.isArray(insert) && (remove > 0 || insert.length > 0));
+      while (cursor < start) result.push(before[cursor++]);
+      for (const value of insert) result.push(value);
+      cursor = start + remove;
+      last = start;
+    }
+    while (cursor < len) result.push(before[cursor++]);
+    return result;
+  }
   if ("Items" in change) {
     const { len, put } = change.Items;
     check(len === before.length && Array.isArray(put));
