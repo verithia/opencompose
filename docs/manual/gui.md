@@ -504,9 +504,15 @@ outputs, buses and master. Shared placements use the same output nodes. Click
 a bus, master or a connection to see the receiving node's incoming streams.
 Each input shows its source, output port and tap, with a separate fader for its
 send level. Dashed sidechain connections identify the receiving effect and
-input. The output fader above the list adjusts the selected node's own level.
-The effects section lists its inserts, and supported plug-in inserts expose
-their automation controls there.
+input. An instrument output that receives a sidechain lists those inputs too,
+including sends limited to one placement. The output fader above the list
+adjusts the selected node's own level; for a sample it sets the output volume,
+not the clip's own gain. Every fader is the same dial as the clip editor's level
+controls, and each move is one undoable edit of the definition, so every
+placement of a shared clip hears it. A sidechain into a clip that has no
+placement has no node; the inspector lists it with an explanation instead. The
+effects section lists the selected node's inserts, and supported plug-in
+inserts expose their automation controls there.
 
 In a score project, the Mixer panel has the selected node's inspector on the
 left and the routing view on the right, with a project-level routing toolbar
