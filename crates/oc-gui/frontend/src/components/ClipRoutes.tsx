@@ -4,17 +4,18 @@ import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
 import { store } from "../stores/project";
-import { hasNoteDraft, useDocumentDraft } from "../stores/documentAdmission";
-import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type DetectorReceiver, type OutputAction,
+import { hasNoteDraft, useDocumentDraft, type DraftReader } from "../stores/documentAdmission";
+import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type ClipScope, type DetectorReceiver, type EffectAction, type OutputAction,
   type RouteOptions } from "../stores/projectApi";
 import { destination, level, port, routes } from "../utils/clipInfo";
-import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, outputEffects, portKey,
+import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, portKey,
   type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
 import { InsertAutomationControls } from "./InsertAutomationControls";
 import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import { ParameterKnob } from "./ParameterKnob";
+import { ClipEffects } from "./ClipEffects";
 import "./InstrumentPicker.css";
 import "./ClipRoutes.css";
 
@@ -33,14 +34,20 @@ function sendText(send: Send) {
 type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
 type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | { kind: "inspect_detector"; receiver: DetectorReceiver } };
 
-type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number };
-const stamp = () => ({ generation: store.documentIdentity().generation, revision: store.documentRevision(), path: store.filePath() });
+type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
+  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void };
+
+const stamp = () => {
+  const revision = store.documentRevision();
+  const base = store.documentBase(revision);
+  return { generation: store.documentIdentity().generation, revision, path: store.filePath(), saved: base?.save_epoch };
+};
 type Intent = ReturnType<typeof stamp> & { index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
 
 function ClipLevel(props: {
   label: string; level?: Level; disabled: boolean; scope: ClipEditTarget["scope"]; focus: string;
-  captureCommit: () => (db: number) => Promise<void>;
+  captureCommit: () => (db: number) => Promise<boolean>;
 }) {
   return <div class="cr-level" data-clip-level={props.focus}>
     <ParameterKnob label={props.label} value={clipLevelDb(props.level)} disabled={props.disabled}
@@ -75,9 +82,10 @@ export function ClipRoutes(props: Props) {
   const selected = () => store.selectedPlacementId() === (placement_id ?? null) &&
     (placement_id !== undefined || store.activeOpenedClip() === clip_id);
   const currentIntent = (target: Intent) => same() && target.target.scope === props.target.scope && target.path === store.filePath()
-    && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation;
-  const blocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || store.loading() ||
-    !live || !same() || !selected() || store.clipEditBlocked();
+    && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation
+    && target.saved === store.documentBase(target.revision)?.save_epoch;
+  const blocked = (owner?: DraftReader) => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || store.loading() ||
+    !live || !same() || !selected() || store.clipEditBlocked(owner);
   const close = () => { setIntent(undefined); setError(""); };
   createEffect(() => {
     const target = intent();
@@ -103,32 +111,46 @@ export function ClipRoutes(props: Props) {
     editor.addEventListener("keydown", key);
     onCleanup(() => editor.removeEventListener("keydown", key));
   });
-  async function change(action: OutputAction, target: Intent = { ...stamp(), target: props.target }) {
-    if (blocked() || !currentIntent(target)) return;
+  async function change(action: OutputAction, target: Intent = { ...stamp(), target: props.target },
+    editTarget = target.target, owner?: DraftReader) {
+    if (blocked(owner)) return false;
+    if (!currentIntent(target)) {
+      if (owner) setError(t("dsl.stale"));
+      return false;
+    }
     const editor = mix.closest<HTMLElement>(".clip-editor");
     const { generation, revision, path } = target;
     const sourceLabel = label();
     setError("");
     try {
-      const ok = await store.editOutput(revision, { ...target.target, instrument_id: output.instrument, output_id: output.id, action });
+      const ok = await store.editOutput(revision, { ...editTarget, instrument_id: output.instrument, output_id: output.id, action }, owner);
       if (!ok) {
         if (live && same()) setError(t("dsl.stale"));
-        return;
+        return false;
       }
       if (live) close();
       // Publication replaces the dialog and its opener. Restore focus only
       // when the operator is still in the same document, occurrence and port.
       const pick = store.selectedClipPart();
-      if (!editor?.isConnected || document.activeElement !== document.body || store.filePath() !== path ||
+      if (!editor?.isConnected || store.filePath() !== path ||
         store.documentIdentity().generation !== generation || !selected() ||
-        pick?.name !== part || pick.output !== portKey(output.selector)) return;
+        pick?.name !== part || pick.output !== portKey(output.selector)) return true;
       const selector = action.kind === "retarget" ? '[data-route="' + action.index + '"]'
         : action.kind === "level" ? '[data-clip-level="' + action.index + '"] button'
-        : action.kind === "gain" ? '[data-clip-level="gain"] button' : "[data-add-route]";
-      editor.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
-      if (document.activeElement === document.body) editor.focus({ preventScroll: true });
+        : action.kind === "gain" ? '[data-clip-level="gain"] button'
+        : action.kind === "effect" || action.kind === "append_effect" ? "[data-clip-fx]" : "[data-add-route]";
+      const opener = editor.querySelector<HTMLElement>(selector);
+      if (action.kind === "effect" || action.kind === "append_effect") {
+        const details = opener?.closest("details");
+        if (details) details.open = true;
+      }
+      if (document.activeElement === document.body) {
+        opener?.focus({ preventScroll: true });
+        if (document.activeElement === document.body) editor.focus({ preventScroll: true });
+      }
+      return true;
     } catch (cause) {
-      if (!same() || store.filePath() !== path || store.documentIdentity().generation !== generation) return;
+      if (!same() || store.filePath() !== path || store.documentIdentity().generation !== generation) return false;
       const issue = cause as { code?: string; message?: string };
       const message = issue?.code === "clip.duplicate" ? t("clipEditor.duplicateBus")
         : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError")
@@ -137,13 +159,20 @@ export function ClipRoutes(props: Props) {
         : issue?.code === "clip.route_facts_stale" ? t("clipEditor.routeOptionsError") : issue?.message ?? String(cause);
       if (live) setError(message);
       else store.setError(sourceLabel + " · " + message);
+      return false;
     }
   }
   function captureLevel(action: (db: number) => OutputAction) {
     const target = { ...stamp(), target: props.target };
     return (db: number) => change(action(db), target);
   }
-  const levelBlocked = () => blocked() || dialogOpen();
+  function captureEffect(scope: ClipEditTarget["scope"], owner?: DraftReader) {
+    const target = { ...stamp(), target: props.target };
+    const editTarget = placement_id === undefined || scope === "definition" ? target.target
+      : { clip_id, placement_id, scope };
+    return (action: EffectAction) => change(action, target, editTarget, owner);
+  }
+  const levelBlocked = (owner?: DraftReader) => blocked(owner) || dialogOpen();
   return <div ref={mix} class="ce-mix">
     <div class="cr-output-level">
       <strong>{t("routing.level")}</strong>
@@ -182,7 +211,8 @@ export function ClipRoutes(props: Props) {
     }}</For>
     <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
     <strong>{t("clip.info.effects")}</strong>
-    <div>{outputEffects(props.preset, output.selector).join(" → ") || t("effects.empty")}</div>
+    <ClipEffects output={output} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
+      fxScope={props.fxScope} setFxScope={props.setFxScope} />
     <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
       return <details class="cr-hosted-insert">
         <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>

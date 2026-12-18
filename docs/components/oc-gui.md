@@ -227,6 +227,26 @@ input labels only for the selected detector and confirms them against the
 current proof on submission. An ordinary send stays connected when adding
 a detector path.
 
+The clip output effects editor uses the preset's chain for the selected port.
+Its scope is independent of the output gain and route scope. Linked and
+definition edits change the shared preset. An occurrence edit isolates a
+repeated placement and copies a reused preset when needed. The edit
+retargets the selected instrument and publishes any copies and the insert
+change in one undo step. Isolation preserves sidechain and control targets
+through the scoped edit operations and refuses unsupported automation
+dependencies. A stale, refused or unchanged edit publishes no copies or
+history entry.
+
+The command checks the document base, instrument, output and preset before
+resolving an existing insert by ID. It updates built-in bypass or the
+schema-validated Gain factor, or appends Gain or bypassed Compression at
+the end of the selected chain. Main and output 1 share a group. Appending
+requires a main or numbered output and a preset with no named effect groups.
+An edit to an existing slot retains its ID, and appending retains earlier
+IDs and positions so automation and detector addresses stay valid. Copied
+inserts receive fresh IDs. Direct edits splice the affected source entry or
+insert group and validate the result before publication.
+
 The authored instrument picker reads the selected placement's live instance.
 It publishes a definition-scoped automation clip with the lane and placement
 in one undo operation. Bus, master and instrument inserts share a capture

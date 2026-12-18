@@ -119,6 +119,17 @@ export function ClipEditor() {
     const clip = clipId();
     return clip === undefined ? undefined : clipEditTarget(clip, placementId(), scope());
   });
+  const [fxScope, setFxScope] = createSignal<ClipScope>("linked");
+  const fxSelection = createMemo(() => ({
+    source: sourceKey(),
+    part: selected()?.part.name,
+    preset: selected()?.preset?.id,
+  }));
+  createEffect(on(fxSelection, (next, previous) => {
+    const isolated = store.outputOccurrence(store.authored()) === placementId();
+    if (!previous || next.source !== previous.source || next.part !== previous.part ||
+      (next.preset !== previous.preset && !isolated)) setFxScope("linked");
+  }));
   const sampleKey = createMemo(() => kind() === "sample" && `${sourceKey()}/${store.documentRevision()}`);
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
   let editor!: HTMLDivElement;
@@ -306,7 +317,8 @@ export function ClipEditor() {
             </div>
           </Show>
           <Show when={routeTarget()} keyed>{target =>
-            <ClipRoutes {...target} target={editTarget()!} hostPlacement={placementContext()?.id} uses={uses().length} />
+            <ClipRoutes {...target} target={editTarget()!} hostPlacement={placementContext()?.id} uses={uses().length}
+              fxScope={fxScope()} setFxScope={setFxScope} />
           }</Show>
         </section>
         <Show when={!selected()}>

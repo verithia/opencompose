@@ -118,7 +118,7 @@ export function ClipRoll(props: Props) {
       const swap = presetOccurrence(source);
       const replaced = swap && swap.placement_id === placement && swap.instrument_id === old.id &&
         props.preset?.id === swap.preset_id;
-      const routed = store.outputOccurrence(source) === placement && old.preset === part.preset;
+      const routed = store.outputOccurrence(source) === placement;
       if (!replaced && !routed) return;
       const event = part.events[old.events.findIndex(e => e.id === current.event)];
       if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))

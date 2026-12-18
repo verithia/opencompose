@@ -1,3 +1,6 @@
+import { devicesCatalog, findDevice } from "../devices/catalog";
+import { effectDeviceId } from "../devices/effectIds";
+import { effectLabel } from "../devices/effectNames";
 import type { Pitch } from "../types/project";
 import { clipPosition } from "./clipRows";
 import type { ProjectClock } from "./projectClock";
@@ -33,7 +36,10 @@ export type Part = {
   transpose?: { semitones: number; cents?: number }; main_mix?: Mix;
 };
 export type Score = { step?: Step; instruments: Part[]; outputs?: Output[] };
-export type ClipEffect = { id?: number; label?: string; device: import("../types/project").EffectType };
+export type ClipEffect = {
+  id?: number; label?: string; device: import("../types/project").EffectType;
+  attributes?: [{ SchemaPath?: string[] }, { Number?: number; Bool?: boolean }][];
+};
 export type Preset = {
   id?: number;
   name: string;
@@ -146,7 +152,15 @@ export function clipLevelDb(value?: Level): number {
 export const portKey = (port: Port) => port === "Main" ? "out1"
   : "Output" in port ? "out" + port.Output : "port:" + port.Port;
 
+export function outputEffectChain(preset: Preset | undefined, port: Port) {
+  return preset?.effects?.find(fx => portKey(fx.selector) === portKey(port))?.chain ?? [];
+}
+
+export function clipEffectName(effect: ClipEffect) {
+  const device = effectDeviceId(effect.device);
+  return effect.label ?? (device ? findDevice(devicesCatalog(), device)?.name : undefined) ?? effectLabel(effect.device);
+}
+
 export function outputEffects(preset: Preset | undefined, port: Port) {
-  const group = preset?.effects?.find(fx => portKey(fx.selector) === portKey(port));
-  return group?.chain.map(fx => fx.label ?? (typeof fx.device === "string" ? fx.device : fx.device.Plugin)) ?? [];
+  return outputEffectChain(preset, port).map(clipEffectName);
 }

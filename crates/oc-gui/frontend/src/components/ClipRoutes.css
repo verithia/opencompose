@@ -67,3 +67,13 @@
 .cr-new-bus label { display: grid; gap: 4px; grid-template-columns: minmax(0,1fr); }
 .cr-new-bus label > :is(input,select) { min-width: 0; }
 .cr-new-bus > div { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+
+.cr-fx { min-width: 0; }
+.cr-fx summary { cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cr-fx summary b { color: var(--text-accent); }
+.cr-fx summary span { color: var(--text-secondary); }
+.cr-fx-owner, .cr-fx-slot, .cr-fx-add { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-block: 4px; }
+.cr-fx-owner select { max-inline-size: 100%; }
+.cr-fx-owner strong, .cr-fx-slot span, .cr-fx small { overflow-wrap: anywhere; }
+.cr-fx-slot > span { flex: 1; }
+.cr-fx small { display: block; color: var(--text-secondary); }

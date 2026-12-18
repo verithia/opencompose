@@ -855,6 +855,33 @@ isolates the placement. Select **Add to all** to edit every use of the clip.
 Undo reverses the addition and any isolation together. Only successful choices
 move to the top of their section.
 
+### Edit clip output effects
+
+In the clip editor, choose an instrument and its **Audio output**. Under
+**Effect stages**, open **+ FX** or the chain summary. The chain belongs to the
+instrument preset on that output. The output's **Level** knob adjusts its
+mix level separately.
+
+- Choose **Add Gain** or **Add Compression** to append a device. Gain
+  starts at 1 (unity) and Compression starts bypassed.
+- Use **Bypass** or **Bypassed** to turn a built-in device off or on while
+  keeping its place in the chain. Drag the **Gain factor** knob to adjust
+  the Gain device. Double-click the knob or press **F2** to enter an exact
+  factor, then press **Enter** to apply it or **Escape** to cancel.
+
+The effect scope defaults to **All preset uses**, including instruments
+in other clips that reuse the preset. Opening a clip from **Resources**
+also edits all uses. From a timeline placement, choose **This occurrence**
+inside the effects panel to limit the change to its selected instrument.
+The editor makes the clip and preset independent when needed. One undo
+reverses the effect change and any copies together. The editor refuses a
+copy when it cannot preserve existing automation.
+
+Finish or cancel open note and source edits before changing effects. If the
+selected output or any effect group in the preset uses a named port, add
+effects in the project source. Use the source also to add plugin inserts,
+reorder or remove inserts, or edit other built-in settings.
+
 ### Route a clip instrument to a bus
 
 Select an instrument and its **Audio output** in the clip editor. Check the

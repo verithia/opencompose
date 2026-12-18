@@ -17,6 +17,7 @@ use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 
 mod splice;
+pub(super) use splice::{EffectSlot, effect_source, preset_reference_source};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,7 +68,7 @@ pub(super) fn target() -> Issue {
     )
 }
 
-fn operation(error: EditError) -> Issue {
+pub(super) fn operation(error: EditError) -> Issue {
     match error {
         EditError::Validation(f) => Issue::from(*f),
         EditError::Source(d) => Issue::from(*d),
@@ -185,11 +186,11 @@ pub(super) struct Prepared {
     pub project: Project,
     pub selected: ClipId,
     pub ids: Ids,
-    source: Source,
+    pub source: Source,
 }
 
 #[derive(Clone, Copy)]
-enum Source {
+pub(super) enum Source {
     Placement(usize),
     Definition(usize),
 }
@@ -348,6 +349,34 @@ pub(super) async fn edit_if<Permit>(
     + 'static,
     check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
 ) -> Result<EditReply, Issue> {
+    edit_staged(
+        state,
+        base,
+        label,
+        move |project, session, source, root| {
+            stage(project, session, source, selection, |doc, clip, ids| {
+                apply(doc, clip, ids, root)
+            })
+        },
+        check_dependencies,
+    )
+    .await
+}
+
+pub(super) async fn edit_staged<Permit>(
+    state: &AppState,
+    base: Base,
+    label: &'static str,
+    stage: impl FnOnce(
+        Project,
+        Option<&ClipSession>,
+        &str,
+        Option<&Path>,
+    ) -> Result<Option<Candidate>, Issue>
+    + Send
+    + 'static,
+    check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
+) -> Result<EditReply, Issue> {
     let (project, session, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
@@ -359,17 +388,9 @@ pub(super) async fn edit_if<Permit>(
             project_root(&inner),
         )
     };
-    let next = run_blocking(move || {
-        Ok(stage(
-            project,
-            session.as_ref(),
-            &source,
-            selection,
-            |doc, clip, ids| apply(doc, clip, ids, root.as_deref()),
-        ))
-    })
-    .await
-    .map_err(publication)??;
+    let next = run_blocking(move || Ok(stage(project, session.as_ref(), &source, root.as_deref())))
+        .await
+        .map_err(publication)??;
     let mut inner = state.lock_inner();
     base.check(&inner)?;
     let _permit = check_dependencies(&inner)?;

@@ -553,7 +553,7 @@ it("keeps one local performance and its note selection across audio outputs", ()
   expect(output).toHaveTextContent("Pan 0.25");
   expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
   expect(key).toHaveAttribute("aria-pressed", "true");
-  expect(screen.getAllByRole("group")).toHaveLength(1);
+  expect(screen.getAllByRole("group", { name: "Piano roll" })).toHaveLength(1);
 });
 
 it("uses real kit lanes and keeps the chosen named port across refresh, remount and isolation", async () => {

@@ -1048,3 +1048,5 @@ fn output_gain_and_send_levels_follow_the_schema_ranges() {
     let doc = submit(&state, level(min)).unwrap();
     assert_eq!(sends(&doc)[0].level, Some(Level::Db(min)));
 }
+
+mod effects;

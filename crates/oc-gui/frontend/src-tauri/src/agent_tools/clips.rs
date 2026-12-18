@@ -26,7 +26,7 @@ pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
 mod splice;
 mod targets;
-pub(crate) use splice::{MixOwner, mix_property};
+pub(crate) use splice::{MixOwner, copy_control_targets, mix_property};
 pub(crate) use splice::{
     append_definitions, append_placement, insert_track, isolate, labels, mute_in_tree, set_mute,
     track_metadata,

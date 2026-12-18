@@ -909,3 +909,124 @@ it("submits a route with the newest inverse epoch buffered at startup", async ()
   await waitFor(() => expect(store.documentRevision()).toBe(11));
   expect(requests()[0].base).toMatchObject({ revision: 10, content_epoch: 13 });
 });
+
+it("appends an insert to the explicitly selected output using the independent preset scope", async () => {
+  const out = screen.getByRole("button", { name: /^out2/ });
+  fireEvent.click(out);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  fireEvent.click(screen.getByRole("button", { name: "Add Gain" }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { save_epoch: 4 }, clip_id: 8, placement_id: 2,
+    scope: "occurrence", instrument_id: 21, output_id: 33,
+    action: { kind: "append_effect", preset_id: 11, device: "gain" } });
+});
+
+it("commits a gain insert knob through the authored definition with no placement", async () => {
+  const snapshot = fixture(11);
+  snapshot.authored.project.tracks[0].placements = [];
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  store.openClipDefinition(8);
+  edit = async () => { throw { code: "clip.effect", message: "Insert update refused" }; };
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const knob = screen.getByRole("button", { name: "Gain factor · Trim" });
+  fireEvent.keyDown(knob, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  fireEvent.input(exact, { target: { value: "2.375" } });
+  expect(screen.getByRole("button", { name: "Bypass · Trim" })).toBeDisabled();
+  fireEvent.keyDown(exact, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ clip_id: 8, scope: "definition", instrument_id: 21,
+    action: { kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "factor", value: 2.375 } } });
+  expect(requests()[0].placement_id).toBeUndefined();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Insert update refused");
+  expect(exact).toHaveValue(2.375);
+  edit = async () => ({ ...snapshot, revision: 12 });
+  fireEvent.keyDown(exact, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1]).toEqual(requests()[0]);
+});
+
+it("fences an exact insert gain edit across a same-path save", async () => {
+  const snapshot = { ...fixture(11), file_path: "/song.ocp" };
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const knob = screen.getByRole("button", { name: "Gain factor · Trim" });
+  fireEvent.keyDown(knob, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  invokeMock.mockResolvedValueOnce({ path: snapshot.file_path, revision: 11, save_epoch: 5, snapshot: null, published: true });
+  expect(await store.saveFile()).toBe(true);
+  fireEvent.input(exact, { target: { value: "2" } });
+  fireEvent.keyDown(exact, { key: "Enter" });
+  expect(requests()).toEqual([]);
+  expect(screen.getByRole("alert")).toHaveTextContent(i18n.t("dsl.stale"));
+  fireEvent.keyDown(exact, { key: "Escape" });
+  expect(screen.getByRole("button", { name: "Bypass · Trim" })).toBeEnabled();
+  edit = async () => ({ ...snapshot, revision: 12, save_epoch: 5 });
+  fireEvent.keyDown(knob, { key: "ArrowUp" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { save_epoch: 5 },
+    action: { kind: "effect", setting: { kind: "factor", value: 1.01 } } });
+});
+
+it("uses the shared preset scope when switching instruments in the same occurrence", () => {
+  const snapshot = fixture(11);
+  const score = snapshot.authored.project.clips[0].content.Instrument;
+  score.instruments.push({ ...score.instruments[0], id: 22, name: "Lead", preset: "Other" });
+  snapshot.authored.project.presets.push({ ...snapshot.authored.project.presets[0], id: 12, name: "Other" });
+  store.applyPreviewSnapshot(snapshot);
+
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const scope = () => screen.getByLabelText(i18n.t("clipEditor.fxScope"));
+  fireEvent.change(scope(), { target: { value: "occurrence" } });
+  expect(scope()).toHaveValue("occurrence");
+
+  fireEvent.click(button(/^Lead/));
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  expect(scope()).toHaveValue("linked");
+});
+
+it("explains why the numbered output cannot append when another effect group uses a named port", () => {
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: { Port: "Right" }, chain: [{ id: 71, device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+
+  fireEvent.click(button(/^out2/));
+  expect(screen.queryByLabelText(i18n.t("plugin.addEffect"))).toBeNull();
+  expect(screen.getByText(i18n.t("clipEditor.fxNamedPort"))).toBeVisible();
+});
+
+it("keeps the pending exact effect value read-only and restores editing after refusal", async () => {
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain" }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  let refuse!: (reason: { code: string; message: string }) => void;
+  edit = () => new Promise((_, reject) => { refuse = reject; });
+
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.keyDown(button(/^Gain factor · Trim$/), { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Gain factor · Trim" });
+  await waitFor(() => expect(exact).toHaveFocus());
+  fireEvent.input(exact, { target: { value: "2" } });
+  fireEvent.keyDown(exact, { key: "Enter" });
+
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(exact).toHaveAttribute("readonly");
+  expect(exact).toHaveFocus();
+  expect(requests()[0]).toMatchObject({ action: { setting: { kind: "factor", value: 2 } } });
+  refuse({ code: "clip.effect", message: "Insert update refused" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Insert update refused");
+  expect(exact).not.toHaveAttribute("readonly");
+  expect(exact).toHaveValue(2);
+});

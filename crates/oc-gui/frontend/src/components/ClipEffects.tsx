@@ -1,0 +1,109 @@
+import { createMemo, For, Show } from "solid-js";
+import { devicesCatalog, findDevice, findParam } from "../devices/catalog";
+import type { DraftReader } from "../stores/documentAdmission";
+import { i18n } from "../stores/i18n";
+import type { ClipEditTarget, ClipScope, EffectAction, EffectSetting } from "../stores/projectApi";
+import { port } from "../utils/clipInfo";
+import { clipEffectName, outputEffectChain, type ClipEffect, type Output, type Preset } from "../utils/clipMusic";
+import { ParameterKnob } from "./ParameterKnob";
+
+const t = i18n.t;
+const attribute = (effect: ClipEffect, name: string) =>
+  effect.attributes?.find(([key]) => key.SchemaPath?.join(".") === name)?.[1];
+const named = (selector: Output["selector"]) => selector !== "Main" && "Port" in selector;
+
+export function ClipEffects(props: {
+  output: Output; preset?: Preset; target: ClipEditTarget; fxScope: ClipScope; setFxScope: (scope: ClipScope) => void;
+  disabled: (owner?: DraftReader) => boolean;
+  capture: (scope: ClipEditTarget["scope"], owner?: DraftReader) => (action: EffectAction) => Promise<boolean>;
+}) {
+  const scope = () => props.target.scope === "definition" ? "definition" : props.fxScope;
+  const preset = () => props.preset;
+  const selector = () => props.output.selector;
+  const chain = createMemo(() => outputEffectChain(preset(), selector()));
+  const names = createMemo(() => chain().map(clipEffectName));
+  const summary = createMemo(() => names().map((name, index) => attribute(chain()[index], "bypass")?.Bool
+    ? name + " (" + t("effects.bypassed") + ")" : name).join(" → ") || t("effects.empty"));
+  const needsMapping = createMemo(() => named(selector()) || preset()?.effects?.some(group => named(group.selector)));
+  const canAppend = () => preset()?.id != null && !needsMapping();
+  const editable = (effect: ClipEffect) => preset()?.id != null && effect.id != null && typeof effect.device === "string"
+    && (!attribute(effect, "bypass") || typeof attribute(effect, "bypass")?.Bool === "boolean");
+  const factor = (effect: ClipEffect) => {
+    const gain = findDevice(devicesCatalog(), "gain");
+    const value = attribute(effect, "factor");
+    return effect.device === "Gain" && gain && (!value || typeof value.Number === "number") ? findParam(gain, "factor") : undefined;
+  };
+  const blocked = () => props.disabled();
+  return <Show when={canAppend() || chain().some(editable)} fallback={<div class="cr-fx">{summary()}
+    <Show when={preset()?.id != null && needsMapping()}><small>{t("clipEditor.fxNamedPort")}</small></Show>
+  </div>}>
+    <details class="cr-fx">
+      <summary data-clip-fx="" aria-label={canAppend() ? t("plugin.addEffect") : t("clip.info.effects")}
+        title={summary()} onClick={event => {
+          if (blocked() && event.currentTarget.parentElement?.hasAttribute("open")) event.preventDefault();
+        }} on:keydown={event => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.stopPropagation();
+          if (event.repeat || event.isComposing) event.preventDefault();
+        }}><Show when={canAppend()}><b>{t("clipEditor.addFx")}</b></Show> <span>{summary()}</span></summary>
+      <div class="cr-fx-owner">
+        <strong>{preset()?.name} · {port(selector())}</strong>
+        <Show when={props.target.scope !== "definition"} fallback={<small>{t("clipEditor.fxAll")}</small>}>
+          <select aria-label={t("clipEditor.fxScope")} disabled={blocked()} value={scope()}
+            onChange={event => props.setFxScope(event.currentTarget.value === "occurrence" ? "occurrence" : "linked")}>
+            <option value="linked">{t("clipEditor.fxAll")}</option>
+            <option value="occurrence">{t("clipEditor.single")}</option>
+          </select>
+        </Show>
+      </div>
+      <For each={chain()}>{(effect, index) => {
+        const name = () => names()[index()];
+        const bypass = attribute(effect, "bypass")?.Bool ?? false;
+        const capture = (owner?: DraftReader) => {
+          const expectedScope = scope();
+          const commit = props.capture(expectedScope, owner);
+          const presetId = preset()!.id!;
+          return (setting: EffectSetting) => {
+            if (expectedScope !== scope() || props.disabled(owner)) return false;
+            return commit({ kind: "effect", preset_id: presetId, effect_id: effect.id!, setting });
+          };
+        };
+        return <div class="cr-fx-slot">
+          <span>{name()}</span>
+          <Show when={editable(effect)}>
+            <button type="button" disabled={blocked()} aria-pressed={bypass}
+              aria-label={t("menu.effect.bypass") + " · " + name()}
+              onClick={() => void capture()({ kind: "bypass", value: !bypass })}>
+              {bypass ? t("effects.bypassed") : t("menu.effect.bypass")}
+            </button>
+            <Show when={factor(effect)}>{range =>
+              <div class="cr-level">
+                <ParameterKnob label={t("clipEditor.fxFactor") + " · " + name()}
+                  value={attribute(effect, "factor")?.Number ?? range().default} format={value => String(value)}
+                  range={{ min: range().min, max: range().max, default: range().default, step: 0.01,
+                    curve: "linear", accepts: { kind: "within", min: range().min, max: range().max } }}
+                  disabled={false} draftBlocked={props.disabled} interruptOn={scope}
+                  capture={owner => {
+                    const apply = capture(owner);
+                    return value => value === undefined ? undefined : apply({ kind: "factor", value });
+                  }} />
+              </div>
+            }</Show>
+          </Show>
+        </div>;
+      }}</For>
+      <Show when={canAppend()}>
+        <div class="cr-fx-add"><For each={["gain", "compression"] as const}>{device =>
+          <Show when={findDevice(devicesCatalog(), device)}>{entry =>
+            <button type="button" disabled={blocked()} onClick={() => {
+              if (blocked()) return;
+              void props.capture(scope())({ kind: "append_effect", preset_id: preset()!.id!, device });
+            }}>{t("clipEditor.fxAppend", { name: entry().name })}
+              {device === "compression" ? " · " + t("effects.bypassed") : ""}</button>
+          }</Show>
+        }</For></div>
+      </Show>
+      <small>{t(canAppend() ? "clipEditor.fxSource" : "clipEditor.fxNamedPort")}</small>
+    </details>
+  </Show>;
+}

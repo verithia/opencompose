@@ -183,7 +183,11 @@ export type DetectorReceiver =
   | { kind: "clip"; clip_id: number; instrument_id: number; output_id?: number | null; preset_id: number; effect_id: number };
 export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string }
   | { kind: "detector"; receiver: DetectorReceiver; input: number; port_label: string };
-export type OutputAction = { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
+export type EffectSetting = { kind: "bypass"; value: boolean } | { kind: "factor"; value: number };
+export type EffectAction =
+  | { kind: "append_effect"; preset_id: number; device: "gain" | "compression" }
+  | { kind: "effect"; preset_id: number; effect_id: number; setting: EffectSetting };
+export type OutputAction = EffectAction | { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
   | { kind: "remove"; index: number } | { kind: "level"; index: number; db: number } | { kind: "gain"; db: number };
 type OutputTarget = ClipEditTarget & { instrument_id: number; output_id?: number };
 export type OutputEdit = OutputTarget & {

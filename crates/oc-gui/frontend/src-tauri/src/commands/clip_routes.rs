@@ -12,8 +12,8 @@ use oc_device_schema::clip_controls::{ControlRange, OUTPUT_GAIN_DB, SEND_LEVEL_D
 use oc_dsl::{
     address::{OutputSelector, RouteDestination, RouteScope, SidechainOwner},
     authored::{
-        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, InstrumentClip, InstrumentId, Level,
-        OutputConfigurationId, OutputMix, PlacementId, Project, Route,
+        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, EffectId, InstrumentClip, InstrumentId,
+        Level, OutputConfigurationId, OutputMix, PlacementId, PresetId, Project, Route,
         validation::{
             BusRouteEditError, Capabilities, DetectorRouteReceiver, OutputRouteOptions, Severity,
         },
@@ -22,6 +22,7 @@ use oc_dsl::{
 use serde::{Deserialize, Serialize};
 
 mod detector;
+mod effects;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,11 +39,32 @@ pub(crate) struct OutputEdit {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    Add { to: To },
-    Retarget { index: usize, to: To },
-    Remove { index: usize },
-    Level { index: usize, db: f64 },
-    Gain { db: f64 },
+    Add {
+        to: To,
+    },
+    Retarget {
+        index: usize,
+        to: To,
+    },
+    Remove {
+        index: usize,
+    },
+    Level {
+        index: usize,
+        db: f64,
+    },
+    Gain {
+        db: f64,
+    },
+    Effect {
+        preset_id: PresetId,
+        effect_id: EffectId,
+        setting: effects::Setting,
+    },
+    AppendEffect {
+        preset_id: PresetId,
+        device: effects::Builtin,
+    },
 }
 
 #[derive(Deserialize)]
@@ -209,6 +231,7 @@ fn change(
             Some(index)
         }
         Action::Add { .. } | Action::Gain { .. } => None,
+        Action::Effect { .. } | Action::AppendEffect { .. } => return Err(target()),
     };
     let companion = companion(project, ids.original, selected, &routes, index)?;
     match action {
@@ -248,7 +271,7 @@ fn change(
                 return Ok(());
             }
         }
-        Action::Gain { .. } => unreachable!(),
+        Action::Gain { .. } | Action::Effect { .. } | Action::AppendEffect { .. } => unreachable!(),
     }
     // The domain validator checks duplicate endpoints, feedback, controls
     // and sidechain selectors. Explicit [] disconnects even the final send.
@@ -290,6 +313,9 @@ pub(crate) async fn clip_edit_output(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<super::clip_reply::EditReply, Issue> {
+    if effects::handles(&request.action) {
+        return effects::apply(&state, request).await;
+    }
     let facts = read_facts(&state, request.base)?;
     let ports = detector_target(&request.action)
         .map(|(receiver, _)| detector::inspect(&app, request.base, receiver))
@@ -478,6 +504,9 @@ async fn apply(
     state: &AppState,
     request: OutputEdit,
 ) -> Result<super::clip_reply::EditReply, Issue> {
+    if effects::handles(&request.action) {
+        return effects::apply(state, request).await;
+    }
     let facts = read_facts(state, request.base)?;
     apply_with(state, request, facts).await
 }
@@ -563,6 +592,7 @@ async fn apply_guarded(
         Action::Remove { .. } => ("Edit output", false),
         Action::Level { .. } => ("Edit send level", false),
         Action::Gain { .. } => ("Edit output gain", false),
+        Action::Effect { .. } | Action::AppendEffect { .. } => unreachable!(),
     };
     let captured = facts.clone();
     let selected = detector_target(&request.action);

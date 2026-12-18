@@ -235,6 +235,9 @@ impl Changes {
         let canonical = new.source.text;
         let newline = newline(source);
         let mut edits = Vec::new();
+        if new.project.presets.len() > old.project.presets.len() {
+            crate::agent_tools::clips::copy_control_targets(old, new, &mut edits)?;
+        }
         let (original, before) = selected(old, previous)?;
         let (new_line, after) = selected(new, replacement)?;
         if let Self::Sample(keys) = self {
@@ -481,8 +484,22 @@ fn insert_before(
     newline: &str,
 ) -> (Range<usize>, String) {
     let at = line.span.start();
-    let margin = source[..at].rsplit('\n').next().unwrap_or_default();
+    let margin = margin(source, line);
     (at..at, format!("{text}{newline}{margin}"))
+}
+
+fn margin<'a>(source: &'a str, row: &Line<'_>) -> &'a str {
+    source[..row.span.start()]
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+}
+
+fn child_indent(source: &str, parent: &Line<'_>) -> String {
+    parent.children.first().map_or_else(
+        || format!("{}  ", margin(source, parent)),
+        |child| margin(source, child).to_owned(),
+    )
 }
 
 fn insert_lines(
@@ -491,17 +508,23 @@ fn insert_lines(
     lines: &[impl AsRef<str>],
     newline: &str,
 ) -> (Range<usize>, String) {
-    let margin = |line: &Line<'_>| {
-        source[..line.span.start()]
-            .rsplit('\n')
-            .next()
-            .unwrap_or_default()
-    };
-    let indent = parent
-        .children
-        .first()
-        .map_or_else(|| format!("{}  ", margin(parent)), |c| margin(c).to_owned());
-    let end = parent.span.start() + block(source, parent).len();
+    insert_after(
+        source,
+        parent,
+        lines,
+        newline,
+        &child_indent(source, parent),
+    )
+}
+
+fn insert_after(
+    source: &str,
+    sibling: &Line<'_>,
+    lines: &[impl AsRef<str>],
+    newline: &str,
+    indent: &str,
+) -> (Range<usize>, String) {
+    let end = sibling.span.start() + block(source, sibling).len();
     let at = source[end..]
         .find('\n')
         .map_or(source.len(), |n| end + n + 1);
@@ -512,11 +535,86 @@ fn insert_lines(
     };
     let mut content = prefix.to_owned();
     for line in lines {
-        content.push_str(&indent);
+        content.push_str(indent);
         content.push_str(line.as_ref());
         content.push_str(newline);
     }
     (at..at, content)
+}
+
+pub(in crate::commands) fn preset_reference_source(
+    source: &str,
+    canonical: &Document<'_>,
+    selection: Source,
+    instrument: usize,
+) -> Result<String, Issue> {
+    Changes::Instruments(vec![Change::Preset(instrument)]).merge(source, canonical, selection)
+}
+
+pub(crate) struct EffectSlot {
+    pub preset: usize,
+    pub group: usize,
+    pub slot: usize,
+}
+
+/// Splice one recipe entry by ordinal, preserving the authored spelling of
+/// the other entries and any existing implicit main group.
+pub(crate) fn effect_source(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    EffectSlot {
+        preset,
+        group,
+        slot,
+    }: EffectSlot,
+) -> Result<String, Issue> {
+    let source = old.source.text;
+    let before = old.project.presets.get(preset).ok_or_else(target)?;
+    let after = new.project.presets.get(preset).ok_or_else(target)?;
+    let fx = after
+        .effects
+        .get(group)
+        .and_then(|group| group.chain.get(slot))
+        .ok_or_else(target)?;
+    let next = line(new, fx.id.0)?;
+    let nl = newline(source);
+    let patch = if let Some(previous) = before.effects.get(group) {
+        if let Some(existing) = previous.chain.get(slot) {
+            (span(line(old, existing.id.0)?), next.text.to_owned())
+        } else if slot == previous.chain.len() {
+            let last = line(old, previous.chain.last().ok_or_else(target)?.id.0)?;
+            insert_after(source, last, &[next.text], nl, margin(source, last))
+        } else {
+            return Err(target());
+        }
+    } else if group == before.effects.len() && slot == 0 {
+        let canonical = new.source.text;
+        let effects = |row: &'_ Line<'_>| {
+            row.children
+                .iter()
+                .position(|child| child.text == "effects:")
+        };
+        let written = line(new, after.id.0)?;
+        let written = &written.children[effects(written).ok_or_else(target)?];
+        let original = line(old, before.id.0)?;
+        let (parent, added) = if let Some(index) = effects(original) {
+            (
+                &original.children[index],
+                written.children.last().ok_or_else(target)?,
+            )
+        } else {
+            (original, written)
+        };
+        let indent = child_indent(source, parent);
+        let text = block(canonical, added).replace(
+            &format!("\n{}", margin(canonical, added)),
+            &format!("{nl}{indent}"),
+        );
+        insert_after(source, parent, &[text], nl, &indent)
+    } else {
+        return Err(target());
+    };
+    Ok(patched(source, vec![patch]))
 }
 
 #[test]

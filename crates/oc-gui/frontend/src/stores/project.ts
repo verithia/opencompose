@@ -1520,13 +1520,13 @@ function outputOccurrence(source: ProjectSnapshot["authored"]) {
   return source && outputOccurrences.get(source);
 }
 
-function editOutput(expected: number, request: api.OutputEdit) {
+function editOutput(expected: number, request: api.OutputEdit, owner?: DraftReader) {
   return scopedEdit(expected, async base => {
     const snapshot = await api.editOutput(base, request);
     if (request.scope === "occurrence")
       associateEditAuthored(snapshot, authored => outputOccurrences.set(authored, request.placement_id));
     return snapshot;
-  });
+  }, owner);
 }
 
 async function routeOptions(expected: number, request: api.RouteOptionsRequest) {
@@ -2933,6 +2933,7 @@ export const store = {
   clipEditBlocked,
   outputOccurrence,
   editOutput,
+  documentBase,
   routeOptions,
   captureLabelEdit,
   moveProject,

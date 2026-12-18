@@ -420,7 +420,6 @@ fn dependencies(
     new: &Document<'_>,
     changes: &mut Vec<Patch>,
 ) -> Result<(), Issue> {
-    let source = old.source.text;
     let canonical = new.source.text;
     let shared = old.project.clips.len();
     for ((a, prior), (b, next)) in outputs(&old.project, shared)
@@ -435,6 +434,16 @@ fn dependencies(
         changes.push((from, canonical[to].to_owned()));
     }
 
+    copy_control_targets(old, new, changes)
+}
+
+pub(crate) fn copy_control_targets(
+    old: &Document<'_>,
+    new: &Document<'_>,
+    changes: &mut Vec<Patch>,
+) -> Result<(), Issue> {
+    let source = old.source.text;
+    let canonical = new.source.text;
     // Control links have no session IDs. The editor only appends targets
     // within each existing declaration.
     let links = |line: &&Line<'_>| line.text.split_whitespace().next() == Some("@control_link");
