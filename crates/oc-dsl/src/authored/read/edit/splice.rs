@@ -72,7 +72,7 @@ impl RefreshBase<'_> {
             .owner
             .replace(self.project, changed.project, self.target)?;
         let mut fragment = changed.source;
-        let delta = text.len() as isize - self.text.len() as isize;
+        let delta = text.len() as isize - self.old_len as isize;
         let warnings = splice_spans(
             self.warnings,
             changed.warnings,

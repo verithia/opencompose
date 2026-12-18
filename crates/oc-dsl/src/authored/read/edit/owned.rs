@@ -13,7 +13,7 @@ pub struct OwnedEditSession(Arc<Snapshot>);
 
 #[derive(Debug)]
 struct Snapshot {
-    text: Box<str>,
+    text: String,
     crlf: usize,
     project: Project,
     blocks: Vec<Block>,
@@ -344,7 +344,7 @@ impl OwnedEditSession {
     /// Apply a known byte splice to this snapshot and refresh one declaration.
     /// Returns None if the edit needs a full parse or leaves the text unchanged.
     pub fn refresh_splice(&self, replaced: Range<usize>, replacement: &str) -> Option<Self> {
-        self.refresh_part(replaced, replacement, None)
+        self.refresh_part(replaced, replacement, None, 0)
     }
 
     fn refresh_part(
@@ -352,6 +352,7 @@ impl OwnedEditSession {
         replaced: Range<usize>,
         replacement: &str,
         plan: Option<movement::Part>,
+        reserve_at_least: usize,
     ) -> Option<Self> {
         let old = self.text();
         let len = old
@@ -362,16 +363,16 @@ impl OwnedEditSession {
             return None;
         }
         let mut text = String::new();
-        text.try_reserve_exact(len).ok()?;
+        text.try_reserve_exact(len.max(reserve_at_least)).ok()?;
         text.push_str(&old[..replaced.start]);
         text.push_str(replacement);
         text.push_str(&old[replaced.end..]);
-        self.refresh_at(text.into_boxed_str(), replaced, plan)
+        self.refresh_at(text, replaced, plan)
     }
 
     fn refresh_at(
         &self,
-        text: Box<str>,
+        text: String,
         replaced: Range<usize>,
         plan: Option<movement::Part>,
     ) -> Option<Self> {
@@ -380,17 +381,91 @@ impl OwnedEditSession {
             Some(part) => part.block,
             None => declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?,
         };
-        let declaration = snapshot.block_range(i);
+        let before = snapshot.prepare_splice(i, replaced)?;
+        snapshot.refresh_at(text, before, plan)
+    }
+
+    fn refresh_in_place(
+        self,
+        replaced: Range<usize>,
+        replacement: &str,
+        plan: movement::Part,
+    ) -> Option<Self> {
+        let mut snapshot = Arc::into_inner(self.0)?;
+        let old = &snapshot.text;
+        let len = old
+            .len()
+            .checked_sub(replaced.len())?
+            .checked_add(replacement.len())?;
+        if len > snapshot.limits.max_source_bytes() || old.get(replaced.clone())? == replacement {
+            return None;
+        }
+        let before = snapshot.prepare_splice(plan.block, replaced)?.into_owned();
+        let mut text = std::mem::take(&mut snapshot.text);
+        debug_assert!(text.capacity() >= len);
+        let buffer = text.as_ptr();
+        text.replace_range(before.replaced.clone(), replacement);
+        debug_assert_eq!(text.as_ptr(), buffer);
+        snapshot.refresh_at(text, before, Some(plan))
+    }
+}
+
+struct PreviousSplice<'a> {
+    block: usize,
+    declaration: PreviousDeclaration<'a>,
+    old_len: usize,
+    removed_crlf: usize,
+    replaced: Range<usize>,
+}
+
+impl PreviousSplice<'_> {
+    fn into_owned(self) -> PreviousSplice<'static> {
+        PreviousSplice {
+            declaration: self.declaration.into_owned(),
+            block: self.block,
+            old_len: self.old_len,
+            removed_crlf: self.removed_crlf,
+            replaced: self.replaced,
+        }
+    }
+}
+
+impl Snapshot {
+    fn prepare_splice(&self, block: usize, replaced: Range<usize>) -> Option<PreviousSplice<'_>> {
+        let declaration = self.block_range(block);
         // The replacement must start on its own line. Other starts can
         // share a sparse scalar checkpoint with the previous declaration.
         if replaced.start < declaration.start
             || replaced.end > declaration.end
-            || (declaration.start != 0 && !self.text()[..declaration.start].ends_with(['\n', '\r']))
+            || (declaration.start != 0 && !self.text[..declaration.start].ends_with(['\n', '\r']))
         {
             return None;
         }
+        Some(PreviousSplice {
+            block,
+            declaration: PreviousDeclaration::new(&self.text, declaration)?,
+            old_len: self.text.len(),
+            removed_crlf: crlf_at(&self.text, &replaced),
+            replaced,
+        })
+    }
+
+    fn refresh_at(
+        &self,
+        text: String,
+        before: PreviousSplice<'_>,
+        plan: Option<movement::Part>,
+    ) -> Option<OwnedEditSession> {
+        let PreviousSplice {
+            block: i,
+            declaration,
+            old_len,
+            removed_crlf,
+            replaced,
+        } = before;
+        let snapshot = self;
         let previous = RefreshBase {
-            text: self.text(),
+            old_len,
             project: &snapshot.project,
             target: plan.as_ref().map(|p| &*p.target),
             warnings: &snapshot.warnings,
@@ -444,21 +519,21 @@ impl OwnedEditSession {
         changed.start = refreshed.new_span.start();
         let mut blocks = snapshot.blocks.clone();
         blocks[i] = changed;
-        let delta = text.len() as isize - self.text().len() as isize;
+        let delta = text.len() as isize - old_len as isize;
         if delta != 0 {
             for block in &mut blocks[i + 1..] {
                 block.start = block.start.checked_add_signed(delta)?;
             }
         }
-        let inserted = replaced.start..text.len().checked_sub(self.text().len() - replaced.end)?;
-        let crlf = snapshot.crlf - crlf_at(self.text(), &replaced) + crlf_at(&text, &inserted);
+        let inserted = replaced.start..text.len().checked_sub(old_len - replaced.end)?;
+        let crlf = snapshot.crlf - removed_crlf + crlf_at(&text, &inserted);
         let unique_tracks = match snapshot.index[i].owner {
             Owner::Track(row) if project.tracks[row].name != snapshot.project.tracks[row].name => {
                 identity::unique_tracks(&project)
             }
             _ => snapshot.unique_tracks,
         };
-        Some(Self(Arc::new(Snapshot {
+        Some(OwnedEditSession(Arc::new(Snapshot {
             unique_tracks,
             crlf,
             project,
@@ -483,7 +558,9 @@ impl OwnedEditSession {
             }),
         })))
     }
+}
 
+impl OwnedEditSession {
     /// Keep an already parsed editor session without rebuilding its index.
     pub fn from_session(session: EditSession<'_>) -> Self {
         let Document {
@@ -758,6 +835,68 @@ mod tests {
             assert!(Arc::ptr_eq(&base.0.clip_ids, &snapshot.0.clip_ids));
             compare_with_open(snapshot, snapshot.text());
         }
+    }
+
+    #[test]
+    fn track_transfer_reuses_the_removal_buffer_and_preserves_source_locations() {
+        let prefix = "@clip c | length: q\r\n".to_owned() + &"// 🎼\r\n".repeat(8192);
+        let moved = "  clip: c [0 - 1], name: \"🎸\"\r\n";
+        let inserted = "  clip: c [10 - 12], name: \"🎸\" // 🎹\r\n";
+        let source = format!("{prefix}@track from\r\n{moved}@track to\r\n");
+        let expected = format!("{prefix}@track from\r\n@track to\r\n{inserted}");
+        let base = OwnedEditSession::open(&source, Default::default()).unwrap();
+        let remove_at = source.find(moved).unwrap();
+        let removal = remove_at..remove_at + moved.len();
+        let at = source.len();
+        let before_tail = at - moved.len();
+        let id = base.project().tracks[0].placements[0].id;
+        let next = base
+            .refresh_track_move((0, 0), (1, 0), [(removal.clone(), ""), (at..at, inserted)])
+            .unwrap();
+        assert_eq!(next.text(), expected);
+        assert_eq!(next.newline(), "\r\n");
+        assert!(next.refreshed_from(&base, EditOwner::Tracks(0, 1)));
+        assert_eq!(
+            next.track_change(0),
+            Some((removal.clone(), remove_at..remove_at))
+        );
+        assert_eq!(
+            next.track_change(1),
+            Some((at..at, before_tail..expected.len()))
+        );
+        assert_eq!(next.project().tracks[1].placements[0].id, id);
+        let syntax = next.source(next.text()).unwrap();
+        let fresh = EditSession::open(&expected, Default::default()).unwrap();
+        compare_lines(&syntax.blocks, &fresh.document().source.blocks);
+        assert_eq!(syntax.comments, fresh.document().source.comments);
+        let name = expected.find('🎸').unwrap();
+        let span = ByteSpan::checked(&expected, name, name + '🎸'.len_utf8()).unwrap();
+        assert_eq!(
+            syntax.utf16_range(span).unwrap(),
+            fresh.document().source.utf16_range(span).unwrap()
+        );
+        let middle_of_name = source.find('🎸').unwrap() + 1;
+        assert!(
+            base.refresh_track_move(
+                (0, 0),
+                (1, 0),
+                [(middle_of_name..removal.end, ""), (at..at, inserted)]
+            )
+            .is_none()
+        );
+        let restored = next
+            .refresh_track_move(
+                (1, 0),
+                (0, 0),
+                [
+                    (before_tail..expected.len(), ""),
+                    (remove_at..remove_at, moved),
+                ],
+            )
+            .unwrap();
+        assert_eq!(restored.text(), source);
+        assert_eq!(restored.project().tracks[0].placements[0].id, id);
+        assert_eq!(base.text(), source);
     }
 
     #[test]

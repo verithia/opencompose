@@ -158,12 +158,21 @@ impl OwnedEditSession {
         let change_from = (removed.clone(), new_range(remove_at, remainder.len())?);
         let change_to = (inserted.clone(), new_range(insert_at, content.len())?);
         let blocks = [left.block, right.block];
-        let intermediate = self.refresh_part(removed, remainder, Some(left))?;
-        let mut next = intermediate.refresh_part(
-            new_range(insert_at, inserted.len())?,
-            content,
-            Some(right),
-        )?;
+        let final_len = self
+            .text()
+            .len()
+            .checked_sub(removed.len())?
+            .checked_add(remainder.len())?
+            .checked_sub(inserted.len())?
+            .checked_add(content.len())?;
+        if final_len > self.0.limits.max_source_bytes() {
+            return None;
+        }
+        // Reserve for both lengths so the private removal buffer can become
+        // the final source without reallocating the retained text.
+        let intermediate = self.refresh_part(removed, remainder, Some(left), final_len)?;
+        let mut next =
+            intermediate.refresh_in_place(new_range(insert_at, inserted.len())?, content, right)?;
         let snapshot = Arc::get_mut(&mut next.0)?;
         let moved = Arc::make_mut(&mut snapshot.slots.moved);
         for i in blocks {

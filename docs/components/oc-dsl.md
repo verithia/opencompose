@@ -29,6 +29,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   two rows uses `refresh_track_move` to move the parser slots with the
   placement. Both edits address the original source. Only the checked pair
   can be published. A change to another binding requires a fresh read.
+  The reader reserves enough space for both stages of a transfer. It
+  validates the removal first, then inserts into the private intermediate
+  buffer. A failed insertion leaves the published source untouched.
   A placement edit can reuse semantic diagnostics when the previous reader,
   edited header, pass timing and automation dependencies all permit it.
   For an edit to an existing clip, check the owned ID set against its

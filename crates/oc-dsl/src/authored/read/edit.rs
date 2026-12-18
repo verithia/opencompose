@@ -140,7 +140,7 @@ impl<'s> EditSession<'s> {
             .get(i + 1)
             .map_or(old.len(), |line| line.span.start());
         let previous = RefreshBase {
-            text: old,
+            old_len: old.len(),
             project: &self.document.project,
             target: None,
             warnings: &self.document.warnings,
@@ -149,7 +149,12 @@ impl<'s> EditSession<'s> {
             clip_ids: &self.clip_ids,
             remaining: self.remaining,
         };
-        let refreshed = previous.parse(text, start..end, first..last, i)?;
+        let refreshed = previous.parse(
+            text,
+            start..end,
+            PreviousDeclaration::new(old, first..last)?,
+            i,
+        )?;
         // Borrowed documents use the dense ID order of a fresh parse.
         let entry = &self.index[i];
         if refreshed.document.lines.len() != entry.after - entry.before {
@@ -177,13 +182,34 @@ fn declaration_at<T>(blocks: &[T], byte: usize, start: impl Fn(&T) -> usize) -> 
 struct RefreshBase<'a> {
     // A transfer changes the expected symbols of its two rows atomically.
     target: Option<&'a TrackRow>,
-    text: &'a str,
+    old_len: usize,
     project: &'a Project,
     warnings: &'a [crate::ParseWarning],
     limits: SourceLimits,
     index: &'a Arc<[Entry]>,
     clip_ids: &'a Arc<HashMap<String, ClipId>>,
     remaining: bounds::Budget,
+}
+
+struct PreviousDeclaration<'a> {
+    span: ByteSpan,
+    keyword: Option<std::borrow::Cow<'a, str>>,
+}
+
+impl<'a> PreviousDeclaration<'a> {
+    fn new(text: &'a str, range: Range<usize>) -> Option<Self> {
+        Some(Self {
+            span: ByteSpan::checked(text, range.start, range.end).ok()?,
+            keyword: text.get(range)?.split_whitespace().next().map(Into::into),
+        })
+    }
+
+    fn into_owned(self) -> PreviousDeclaration<'static> {
+        PreviousDeclaration {
+            span: self.span,
+            keyword: self.keyword.map(|word| word.into_owned().into()),
+        }
+    }
 }
 
 struct Refreshed<'a> {
@@ -209,12 +235,11 @@ impl RefreshBase<'_> {
         &self,
         text: &'a str,
         replaced: Range<usize>,
-        declaration: Range<usize>,
+        declaration: PreviousDeclaration<'_>,
         i: usize,
     ) -> Option<Refreshed<'a>> {
-        let first = declaration.start;
-        let last = declaration.end;
-        let old = self.text;
+        let first = declaration.span.start();
+        let last = declaration.span.end();
         let limits = self.limits;
         // A summary cannot supply hidden hint locations when edits
         // change which occurrences belong inside the retained prefix.
@@ -225,13 +250,13 @@ impl RefreshBase<'_> {
             || text.len() > limits.max_source_bytes()
             || !self.project.length_spellings.is_empty()
             || replaced.end > last
-            || text.len().checked_sub(old.len() - replaced.end)? < replaced.start
+            || text.len().checked_sub(self.old_len - replaced.end)? < replaced.start
         {
             return None;
         }
-        let after = text.len().checked_sub(old.len() - last)?;
+        let after = text.len().checked_sub(self.old_len - last)?;
         let fragment = text.get(first..after)?;
-        if last < old.len() && !fragment.ends_with(['\n', '\r']) {
+        if last < self.old_len && !fragment.ends_with(['\n', '\r']) {
             return None;
         }
 
@@ -247,17 +272,13 @@ impl RefreshBase<'_> {
         let [line] = changed.source.blocks.as_slice() else {
             return None;
         };
-        fn keyword(s: &str) -> Option<&str> {
-            s.split_whitespace().next()
-        }
-        if keyword(line.text) != keyword(old.get(declaration)?)
+        if line.text.split_whitespace().next() != declaration.keyword.as_deref()
             || line.span.start() != 0
             || !changed.project.length_spellings.is_empty()
         {
             return None;
         }
 
-        let old_span = ByteSpan::checked(old, first, last).ok()?;
         let new_span = ByteSpan::checked(text, first, after).ok()?;
         let spent = available.spent(reader.budget);
         let mut index = Arc::clone(self.index);
@@ -265,7 +286,7 @@ impl RefreshBase<'_> {
             Arc::make_mut(&mut index)[i].spent = spent;
         }
         Some(Refreshed {
-            old_span,
+            old_span: declaration.span,
             new_span,
             document: changed,
             index,
