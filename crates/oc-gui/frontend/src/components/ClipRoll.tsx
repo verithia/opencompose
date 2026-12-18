@@ -182,7 +182,8 @@ export function ClipRoll(props: Props) {
   const placementEnd = () => {
     const placement = props.placement;
     if (!placement || props.target.placement_id !== placement.id) return;
-    return { end: placement.end, min: placement.start + 1 / gridDivision(), trim: (end: number) => void trimEnd(placement.id, end) };
+    return { id: placement.id, end: placement.end, min: placement.start + 1 / gridDivision(),
+      trim: (end: number, revision: number) => void trimEnd(placement.id, end, revision) };
   };
   const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, () => roll().end, placementEnd);
   const dragDraft = useDocumentDraft(() => gestures.dragging() || undefined, "note");
@@ -571,10 +572,10 @@ export function ClipRoll(props: Props) {
     e.stopPropagation();
     e.preventDefault();
   }
-  async function trimEnd(placement: number, end: number) {
+  async function trimEnd(placement: number, end: number, revision: number) {
     if (editBlocked()) return;
     try {
-      await store.trimPlacement(placement, "end", snappedQuarterText(end, gridDivision()), store.documentRevision());
+      await store.trimPlacement(placement, "end", snappedQuarterText(end, gridDivision()), revision);
     } catch (error) {
       store.setError((error as { message?: string })?.message ?? String(error));
     }

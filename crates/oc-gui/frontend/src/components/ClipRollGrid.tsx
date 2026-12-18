@@ -8,7 +8,7 @@ import { beginPointerDrag } from "../utils/pointerDrag";
 
 // A placement can start part way through a definition. Keep the edit axis
 // local, and map ruler hits and the transport back to project quarters.
-type PlacementEnd = { end: number; min: number; trim: (end: number) => void };
+type PlacementEnd = { id: number; end: number; min: number; trim: (end: number, revision: number) => void };
 
 export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid: HTMLElement },
   clock: () => ProjectClock, origin: () => number, length: () => number,
@@ -68,8 +68,10 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
       if (e.button !== 0 || !edge || store.documentLoadPending) return;
       e.preventDefault();
       e.stopPropagation();
-      const generation = store.documentIdentity().generation;
+      const base = store.clockTarget();
       const start = origin();
+      const division = gridDivision();
+      const originalLength = length();
       const at = (x: number) => Math.max(edge.min, start + local(x));
       cancel?.();
       let moved = false;
@@ -81,9 +83,16 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
         onEnd(ok, release) {
           cancel = undefined;
           setTrimming(undefined);
-          if (!ok || !release || !moved || generation !== store.documentIdentity().generation || start !== origin()) return;
+          if (!ok || !release || !moved || store.documentLoadPending) return;
+          const live = store.clockTarget();
+          const active = placement();
+          // A held drag belongs to the placement, document and grid it started on.
+          if (base.generation !== live.generation || base.revision !== live.revision ||
+              base.content_epoch !== live.content_epoch || base.save_epoch !== live.save_epoch ||
+              start !== origin() || originalLength !== length() || division !== gridDivision() ||
+              active?.id !== edge.id || active.end !== edge.end) return;
           const end = at(release.clientX);
-          if (end !== edge.end) edge.trim(end);
+          if (end !== edge.end) edge.trim(end, base.revision);
         },
       });
     }

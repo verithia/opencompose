@@ -34,11 +34,13 @@ const clock = createProjectClock({ tempo: 120, time_signature: { numerator: 3, d
   tempo_map: [], key_map: [], time_sig_map: [{ position: { bar: 3, beat: 1, subdivision: 0 }, numerator: 6, denominator: 8 }] } as never);
 const origin = 1.5, length = 12;
 
-function mount(width = 1200, placement?: { end: number; min: number; trim: (end: number) => void }) {
+type End = { id: number; end: number; min: number; trim: (end: number, revision: number) => void };
+
+function mount(width = 1200, placement: () => End | undefined = () => undefined) {
   const [grid, setGrid] = createSignal<HTMLDivElement>();
   let viewport!: HTMLDivElement;
   const result = render(() => {
-    const timeline = createClipRollGrid(() => ({ viewport, grid: grid()! }), () => clock, () => origin, () => length, () => placement);
+    const timeline = createClipRollGrid(() => ({ viewport, grid: grid()! }), () => clock, () => origin, () => length, placement);
     return <div class="ce-roll" ref={el => { viewport = el; sizes.set(el, { client: 1200 }); }}>
       <timeline.Ruler />
       <div class="ce-grid" ref={el => { sizes.set(el, { offset: width }); setGrid(el); }}><timeline.Grid /></div>
@@ -121,7 +123,7 @@ it("drags the play head silently and seeks once on release", () => {
 it("trims the placement end from the ruler handle without seeking", () => {
   const seek = vi.spyOn(store, "seek").mockResolvedValue(true);
   const trim = vi.fn();
-  const { ruler } = mount(1200, { end: 9.5, min: 1.75, trim });
+  const { ruler } = mount(1200, () => ({ id: 7, end: 9.5, min: 1.75, trim }));
   const handle = ruler.querySelector<HTMLElement>(".ce-clip-end")!;
   expect(handle).toHaveAccessibleName("Clip end");
   expect(parseFloat(handle.style.left)).toBeCloseTo(local(9.5), 6);
@@ -135,7 +137,32 @@ it("trims the placement end from the ruler handle without seeking", () => {
   fireEvent.pointerDown(handle, { button: 0, pointerId: 6, clientX: 800 });
   fireEvent.pointerMove(window, { pointerId: 6, clientX: 0 });
   fireEvent.pointerUp(window, { pointerId: 6, clientX: 0 });
-  expect(trim.mock.calls).toEqual([[origin + 10], [1.75]]);
+  const revision = store.documentRevision();
+  expect(trim.mock.calls).toEqual([[origin + 10, revision], [1.75, revision]]);
   expect(parseFloat(handle.style.left)).toBeCloseTo(local(9.5), 6);
   expect(seek).not.toHaveBeenCalled();
+});
+
+
+it("discards a held trim when a newer resize leaves the placement origin unchanged", () => {
+  const before = store.clockTarget();
+  let live = before;
+  vi.spyOn(store, "clockTarget").mockImplementation(() => live);
+  const trim = vi.fn();
+  const [end, setEnd] = createSignal(9.5);
+  const { ruler } = mount(1200, () => ({ id: 7, end: end(), min: 1.75, trim }));
+  const handle = ruler.querySelector<HTMLElement>(".ce-clip-end")!;
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 7, clientX: 800 });
+  fireEvent.pointerMove(window, { pointerId: 7, clientX: 1010 });
+  expect(parseFloat(handle.style.left)).toBeCloseTo(local(origin + 10), 6);
+  live = { ...before, revision: before.revision + 1 };
+  setEnd(10);
+  fireEvent.pointerUp(window, { pointerId: 7, clientX: 1010 });
+  expect(trim).not.toHaveBeenCalled();
+  expect(parseFloat(handle.style.left)).toBeCloseTo(local(10), 6);
+
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 8, clientX: 850 });
+  fireEvent.pointerMove(window, { pointerId: 8, clientX: 1010 });
+  fireEvent.pointerUp(window, { pointerId: 8, clientX: 1010 });
+  expect(trim).toHaveBeenCalledExactlyOnceWith(origin + 10, live.revision);
 });
