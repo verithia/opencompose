@@ -68,12 +68,7 @@ impl ScoreValidation {
             reusable,
             next: vec![None; project.tracks.len()],
         };
-        let errors = validate_inner(
-            project,
-            &mut Emissions::default(),
-            &mut Vec::new(),
-            Some(&mut units),
-        );
+        let errors = validate_inner(project, &mut Emissions::default(), None, Some(&mut units));
         // Hairpin checks can suppress a diagnostic already emitted by another
         // track, so an unsuccessful pass cannot establish which tracks are clean.
         if !errors.is_empty() {
