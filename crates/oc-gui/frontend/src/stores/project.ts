@@ -27,6 +27,7 @@ import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
 import { createNotesActions } from "./notesActions";
 import { createPlaybackStore } from "./playbackStore";
+import { createStoreScope } from "./storeScope";
 import { createTransportRanges } from "./transportRanges";
 import { createUndoStore } from "./undoStore";
 
@@ -36,6 +37,7 @@ export { onTransportSnapshot, type AbCandidateInput, type AuditionKind, type Tak
 // State
 // ============================================================================
 
+const initialize = createStoreScope(import.meta.hot);
 const emptyProject: Required<Project> = {
   name: "Untitled",
   ocp_version: null,
@@ -63,20 +65,26 @@ const emptyProject: Required<Project> = {
 const [score, setScore] = createSignal<Project>(emptyProject);
 let scoreReplyBase: ProjectSnapshot | undefined;
 const scoreReplyGeneration = new WeakMap<ProjectSnapshot, number>();
-const project = Object.defineProperties({} as Project, Object.fromEntries(
+const project = initialize(() => Object.defineProperties({} as Project, Object.fromEntries(
   (Object.keys(emptyProject) as (keyof Project)[]).map(key => [
     key, { enumerable: true, get: createMemo(() => score()[key]) },
   ]),
-));
+)));
 const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
-const authoredClipDefinitions = createMemo(() => reusableClips(authored()?.project));
 const noRows: ClipRow[] = [];
-const authoredRows = createMemo<ClipRow[]>(previous => {
-  const doc = authored();
-  return doc ? clipRows(doc.project, projectClock(project.properties), previous) : noRows;
-});
 const clipUseIndex = indexClipUses();
-const authoredClipUses = createMemo(() => clipUseIndex(authoredRows()));
+const { authoredClipDefinitions, authoredRows, authoredClipUses } = initialize(() => {
+  const authoredClipDefinitions = createMemo(() => reusableClips(authored()?.project));
+  const authoredRows = createMemo<ClipRow[]>(previous => {
+    const doc = authored();
+    return doc ? clipRows(doc.project, projectClock(project.properties), previous) : noRows;
+  });
+  return {
+    authoredClipDefinitions,
+    authoredRows,
+    authoredClipUses: createMemo(() => clipUseIndex(authoredRows())),
+  };
+});
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -220,7 +228,9 @@ const {
   resetPosition,
   adoptArrangementDuration,
   adoptSettledTransport,
-} = createPlaybackStore(project, applyWithUndo, setError, loop, () => documentIdentity().generation);
+} = initialize(() =>
+  createPlaybackStore(project, applyWithUndo, setError, loop, () => documentIdentity().generation),
+);
 
 /** User library entries, refreshed after every save and on project load. */
 const [libraryPatches, setLibraryPatches] = createSignal<LibraryPatch[]>([]);
@@ -240,7 +250,9 @@ let trackPresetSeq = 0;
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
 type ClipSelection = { clipId: number; placement: number | null };
 const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[]>([]);
-const recentPlacements = createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement])));
+const recentPlacements = initialize(() =>
+  createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement]))),
+);
 
 /** A reusable clip inherits color from its most recently selected occurrence. */
 function preferredClipUse(clipId: number) {
@@ -2783,25 +2795,26 @@ async function setExportSettings(settings: ExportSettings) {
 // Derived state
 // ============================================================================
 
-const selectedTrack = createMemo<Track | null>(() => {
-  const idx = selectedTrackIndex();
-  if (idx === null) return null;
-  return project.tracks[idx] ?? null;
-});
-
-const selectedPattern = createMemo(() => {
-  const name = selectedPatternName();
-  if (!name) return null;
-  // Check top-level patterns first
-  const p = project.patterns.find((pd) => pd.name === name);
-  if (p) return p;
-  // Also check inline_patterns on all tracks
-  for (const track of project.tracks) {
-    const ip = track.inline_patterns.find((pd) => pd.name === name);
-    if (ip) return ip;
-  }
-  return null;
-});
+const { selectedTrack, selectedPattern } = initialize(() => ({
+  selectedTrack: createMemo<Track | null>(() => {
+    const idx = selectedTrackIndex();
+    if (idx === null) return null;
+    return project.tracks[idx] ?? null;
+  }),
+  selectedPattern: createMemo(() => {
+    const name = selectedPatternName();
+    if (!name) return null;
+    // Check top-level patterns first
+    const p = project.patterns.find((pd) => pd.name === name);
+    if (p) return p;
+    // Also check inline_patterns on all tracks
+    for (const track of project.tracks) {
+      const ip = track.inline_patterns.find((pd) => pd.name === name);
+      if (ip) return ip;
+    }
+    return null;
+  }),
+}));
 
 // ============================================================================
 // Export
