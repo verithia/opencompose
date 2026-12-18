@@ -45,11 +45,11 @@ it.each([
   await waitFor(() => expect(store.documentRevision()).toBe(2));
 });
 
-it("routes shared instrument outputs once and edits each selected input by authored index", async () => {
+it("routes shared instrument outputs once and edits every fader through the mixer node command", async () => {
   const start = { bar: 1, beat: 1, subdivision: 0 };
   const end = { ...start, bar: 2 };
   const phrase = { id: 3, name: "Phrase", content: { Instrument: {
-    instruments: [{ id: 13, name: "Voice", preset: "Keys", main_mix: { routes: { Explicit: [
+    instruments: [{ id: 13, name: "Voice", preset: "Keys", main_mix: { gain: { Db: 30 }, routes: { Explicit: [
       { tap: "pre", destination: { Bus: "Room" }, level: { Db: -6 } },
       { tap: "pre_fx", destination: { Sidechain: { owner: { Bus: "Room" }, effect: { Label: "Duck" }, input: 2 } }, level: { Db: -12 } },
     ] } } }],
@@ -60,89 +60,112 @@ it("routes shared instrument outputs once and edits each selected input by autho
   const dry = { id: 4, name: "Dry", content: { Instrument: {
     instruments: [{ id: 14, name: "Tone", preset: "Keys" }],
   } } };
+  const spare = { id: 6, name: "Spare", content: { Instrument: { instruments: [{ id: 16, name: "Pad", preset: "Keys" }] } } };
   const use = (id: number, clip: typeof phrase | typeof dry) => ({
     id, content: { Shared: { id: clip.id, name: clip.name } }, pass: { start, end },
   });
-  const sample = { id: 5, name: "Break", content: { Sample: { sample: "break.wav" } } };
-  const project = { clips: [phrase, dry], tracks: [
+  const sample = { id: 5, name: "Break", content: { Sample: { sample: "break.wav", mix: { gain: { Db: -1 } } } } };
+  const detector = (clip: string, instrument: string, scope?: object) => ({ destination: { Sidechain: {
+    owner: { Clip: { clip, instrument, output: "Main" } }, effect: { Position: 1 }, input: 1 } }, level: { Db: -9 }, scope });
+  const project = { clips: [phrase, dry, spare], tracks: [
     { id: 1, name: "Arrangement only", placements: [use(19, phrase), use(20, dry)] },
     { id: 2, name: "Another row", placements: [use(21, phrase), { id: 22, content: { Inline: sample }, pass: { start, end } }] },
   ], buses: [
     { id: 8, name: "Room", mix: { routes: "Omitted" }, effects: [{ id: 90, label: "Duck", device: "Compression" }] },
-    { id: 9, name: "Return", mix: { routes: { Explicit: [{ destination: { Bus: "Room" } }] } } },
+    { id: 9, name: "Return", mix: { routes: { Explicit: [{ destination: { Bus: "Room" } },
+      detector("Dry", "Tone", { kind: "placement", name: "first" }), detector("Spare", "Pad")] } } },
   ] };
   const snap = { ...makeSnapshot(), revision: 1, content_epoch: 1, document_start: 1, save_epoch: 1,
     authored: { project, playback_gap: null } };
   let revision = 1;
-  let current = snap;
+  let refuse = false;
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (command, args) => {
+  invokeMock.mockImplementation(async (command) => {
     if (command === "get_project") return snap;
     if (command === "get_undo_state") return { can_undo: true, can_redo: false };
-    if (command === "clip_edit_output" || command === "clip_edit_mixer_node") {
+    if (command === "clip_edit_mixer_node") {
+      if (refuse) throw { code: "clip.level_range", message: "untranslated backend text" };
       revision += 1;
-      if (command === "clip_edit_output" && revision === 2) {
-        const { request } = args as { request: { action: { index: number; db: number } } };
-        const next = structuredClone(current);
-        const clips = next.authored.project.clips;
-        const edited = clips[0] as typeof phrase;
-        edited.content.Instrument.instruments[0].main_mix.routes.Explicit[request.action.index].level.Db = request.action.db;
-        current = next;
-      }
-      return { ...current, revision, content_epoch: revision };
+      return { ...snap, revision, content_epoch: revision };
     }
     throw new Error(`Unexpected command ${command}`);
   });
+  const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_edit_mixer_node")
+    .map(([, args]) => (args as { request: object }).request);
+  const step = async (dial: HTMLElement, key: string, expected: object) => {
+    const before = store.documentRevision();
+    fireEvent.keyDown(dial, { key });
+    await waitFor(() => expect(store.documentRevision()).toBe(before + 1));
+    expect(edits().at(-1)).toMatchObject(expected);
+  };
   await store.initProject();
   const { container } = render(() => <AuthoredMixerInserts />);
   expect(container.querySelectorAll('[data-node="output:3:13:main"]')).toHaveLength(1);
   expect(container.querySelectorAll('[data-node="output:3:13:30"]')).toHaveLength(1);
   expect(container.querySelectorAll('[data-node^="track:"]')).toHaveLength(0);
   expect(screen.queryByText("Arrangement only")).toBeNull();
+  // A sidechain into a clip without a placement has no receiving node; say why.
+  const unplaced = screen.getByRole("region", { name: "Sidechains to unplaced clips" });
+  expect(unplaced).toHaveTextContent("Return feeds a sidechain in Spare, which is not on the timeline.");
+  expect(within(unplaced).getAllByRole("note")).toHaveLength(1);
   const audioEdge = container.querySelector('[data-edge-hit="output:3:13:main:0"]')!;
   const detectorEdge = container.querySelector('[data-edge-hit="output:3:13:main:1"]')!;
   expect(audioEdge.getAttribute("d")).not.toEqual(detectorEdge.getAttribute("d"));
   fireEvent.click(detectorEdge);
-  const bus = screen.getByRole<HTMLSelectElement>("combobox", { name: "Channel" });
-  expect(bus).toHaveValue("bus:8");
+  const channel = screen.getByRole<HTMLSelectElement>("combobox", { name: "Channel" });
+  expect(channel).toHaveValue("bus:8");
   const inputs = within(screen.getByRole("region", { name: "Incoming streams" }));
-  expect(inputs.getAllByRole("slider")).toHaveLength(4);
-  const audio = inputs.getByRole("slider", { name: "Phrase · Voice · out1 · PRE · Main" });
-  const detector = inputs.getByRole("slider", { name: /Phrase · Voice · out1 · PRE FX.*Duck.*Input 2/ });
-  expect(audio).toHaveAttribute("aria-valuetext", "-6 dB");
-  expect(detector).toHaveAttribute("aria-valuetext", "-12 dB");
-  expect(inputs.getByRole("slider", { name: /Phrase · Voice · Aux keys · POST/ })).toBeEnabled();
-  fireEvent.keyDown(detector, { key: "ArrowRight" });
-  await waitFor(() => expect(store.documentRevision()).toBe(2));
-  expect(invokeMock).toHaveBeenCalledWith("clip_edit_output", { request: expect.objectContaining({
-    clip_id: 3, instrument_id: 13, placement_id: 19, scope: "linked", action: { kind: "level", index: 1, db: -11.5 },
-  }) });
-  expect(detector).toHaveAttribute("aria-valuetext", "-11.5 dB");
-  expect(audio).toHaveAttribute("aria-valuetext", "-6 dB");
-  expect(phrase.content.Instrument.instruments[0].main_mix.routes.Explicit[1].level.Db).toBe(-12);
+  expect(inputs.getAllByRole("button")).toHaveLength(4);
+  const audio = inputs.getByRole("button", { name: "Phrase · Voice · out1 · PRE · Main" });
+  const sidechain = inputs.getByRole("button", { name: /Phrase · Voice · out1 · PRE FX.*Duck.*Input 2/ });
+  expect(audio).toHaveAccessibleDescription("-6 dB");
+  expect(sidechain).toHaveAccessibleDescription("-12 dB");
+  expect(inputs.getByRole("button", { name: /Phrase · Voice · Aux keys · POST/ })).toBeEnabled();
+  await step(sidechain, "ArrowRight", { node: { kind: "bus", bus_id: 8 }, change: { kind: "input",
+    source: { kind: "instrument", clip_id: 3, instrument_id: 13, output_id: null }, index: 1, db: -11.5 } });
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_edit_output")).toBe(false);
+  await step(inputs.getByRole("button", { name: /Phrase · Voice · Aux keys · POST/ }), "ArrowLeft", { change: {
+    kind: "input", source: { kind: "instrument", clip_id: 3, instrument_id: 13, output_id: 30 }, index: 0, db: -4.5 } });
+  await step(inputs.getByRole("button", { name: /Return · out1 · POST/ }), "ArrowLeft", {
+    node: { kind: "bus", bus_id: 8 }, change: { kind: "input", source: { kind: "bus", bus_id: 9 }, index: 0, db: -0.5 } });
+  await step(screen.getByRole("button", { name: "Room output fader" }), "ArrowRight", {
+    node: { kind: "bus", bus_id: 8 }, change: { kind: "gain", db: 0.5 } });
 
-  fireEvent.keyDown(inputs.getByRole("slider", { name: /Return · out1 · POST/ }), { key: "ArrowLeft" });
-  await waitFor(() => expect(store.documentRevision()).toBe(3));
-  expect(invokeMock).toHaveBeenCalledWith("clip_edit_mixer_node", { request: expect.objectContaining({
-    node: { kind: "bus", bus_id: 8 }, change: { kind: "input", source: { kind: "bus", bus_id: 9 }, index: 0, db: -0.5 },
-  }) });
-  fireEvent.keyDown(screen.getByRole("slider", { name: "Room output fader" }), { key: "ArrowRight" });
-  await waitFor(() => expect(store.documentRevision()).toBe(4));
-  expect(invokeMock).toHaveBeenCalledWith("clip_edit_mixer_node", { request: expect.objectContaining({
-    node: { kind: "bus", bus_id: 8 }, change: { kind: "gain", db: 0.5 },
-  }) });
+  // A typed refusal is localized from its code, never from its message.
+  refuse = true;
+  fireEvent.keyDown(screen.getByRole("button", { name: "Room output fader" }), { key: "ArrowRight" });
+  await waitFor(() => expect(store.error()).toBe("Choose a level within the fader's range."));
+  refuse = false;
 
-  fireEvent.change(bus, { target: { value: "master" } });
+  fireEvent.change(channel, { target: { value: "master" } });
   const masterInputs = within(screen.getByRole("region", { name: "Incoming streams" }));
-  expect(masterInputs.getByRole("slider", { name: /Dry · Tone · out1 · POST/ })).toHaveAttribute("aria-valuetext", "0 dB");
-  fireEvent.keyDown(masterInputs.getByRole("slider", { name: /Break · out1 · POST/ }), { key: "ArrowLeft" });
-  await waitFor(() => expect(store.documentRevision()).toBe(5));
-  expect(invokeMock).toHaveBeenCalledWith("clip_edit_mixer_node", { request: expect.objectContaining({
-    node: { kind: "master" }, change: { kind: "input", source: { kind: "sample", clip_id: 5 }, index: 0, db: -0.5 },
-  }) });
-  fireEvent.keyDown(masterInputs.getByRole("slider", { name: /Dry · Tone · out1 · POST/ }), { key: "ArrowLeft" });
-  await waitFor(() => expect(store.documentRevision()).toBe(6));
-  expect(invokeMock).toHaveBeenCalledWith("clip_edit_output", { request: expect.objectContaining({
-    clip_id: 4, instrument_id: 14, placement_id: 20, scope: "linked", action: { kind: "level", index: 0, db: -0.5 },
-  }) });
+  expect(masterInputs.getByRole("button", { name: /Dry · Tone · out1 · POST/ })).toHaveAccessibleDescription("0 dB");
+  await step(masterInputs.getByRole("button", { name: /Break · out1 · POST/ }), "ArrowLeft", {
+    node: { kind: "master" }, change: { kind: "input", source: { kind: "sample", clip_id: 5 }, index: 0, db: -0.5 } });
+  await step(masterInputs.getByRole("button", { name: /Dry · Tone · out1 · POST/ }), "ArrowLeft", {
+    node: { kind: "master" }, change: { kind: "input",
+      source: { kind: "instrument", clip_id: 4, instrument_id: 14, output_id: null }, index: 0, db: -0.5 } });
+
+  // Instrument and sample outputs have their own output faders.
+  fireEvent.change(channel, { target: { value: "output:3:13:main" } });
+  const voice = screen.getByRole("button", { name: "Phrase · Voice · out1 output fader" });
+  // An authored 30 dB gain stays as written; stepping up never pushes it further out.
+  expect(voice).toHaveAccessibleDescription("30 dB");
+  const count = edits().length;
+  fireEvent.keyDown(voice, { key: "ArrowUp" });
+  expect(edits()).toHaveLength(count);
+  await step(voice, "ArrowDown", { node: { kind: "instrument", clip_id: 3, instrument_id: 13, output_id: null },
+    change: { kind: "gain", db: 24 } });
+  fireEvent.change(channel, { target: { value: "sample:5" } });
+  await step(screen.getByRole("button", { name: "Break · out1 output fader" }), "ArrowDown", {
+    node: { kind: "sample", clip_id: 5 }, change: { kind: "gain", db: -1.5 } });
+  expect(screen.queryByRole("region", { name: "Incoming streams" })).toBeNull();
+
+  // A placement-scoped sidechain into an instrument output is one of its inputs.
+  fireEvent.change(channel, { target: { value: "output:4:14:main" } });
+  const dryInputs = within(screen.getByRole("region", { name: "Incoming streams" }));
+  const scoped = dryInputs.getByRole("button", { name: "Return · out1 · POST · Audio sidechain · FX 1 · Input 1 · first" });
+  expect(scoped).toHaveAccessibleDescription("-9 dB");
+  await step(scoped, "ArrowRight", { node: { kind: "instrument", clip_id: 4, instrument_id: 14, output_id: null },
+    change: { kind: "input", source: { kind: "bus", bus_id: 9 }, index: 1, db: -8.5 } });
 });

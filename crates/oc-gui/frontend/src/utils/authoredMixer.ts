@@ -1,5 +1,5 @@
 import type { AuthoredInsert } from "../stores/clipHostedAutomationApi";
-import type { MixerInputSource, MixerNode, OutputEdit } from "../stores/projectApi";
+import type { MixerInputSource, MixerNode } from "../stores/projectApi";
 import type { ProjectSnapshot } from "../types/project";
 import { port } from "./clipInfo";
 import { effectiveOutputRoutes, isAutomationHostedInsert, portKey, selectedOutputs,
@@ -16,8 +16,7 @@ type MixerProject = Omit<Project, "tracks" | "buses"> & {
   master?: { gain?: Level; effects?: ClipEffect[] } | null;
 };
 
-export type InstrumentOutput = Omit<Extract<OutputEdit, { placement_id: number }>, "action">;
-export type AuthoredStream = { kind: "instrument"; output: InstrumentOutput } | MixerInputSource;
+type InsertOwner = Extract<MixerNode, { kind: "master" | "bus" }>;
 export type MixerEffect = { id: number; label?: string; device: ClipEffect["device"]; automation?: AuthoredInsert };
 
 export interface AuthoredMixerNode {
@@ -27,8 +26,10 @@ export interface AuthoredMixerNode {
   port: string;
   gain?: Level;
   muted?: boolean;
-  owner?: MixerNode;
-  source?: AuthoredStream;
+  /** The node every fader on this channel edits. */
+  owner: MixerNode;
+  /** How this node appears as the source of a send; the master has none. */
+  source?: MixerInputSource;
   effects: MixerEffect[];
 }
 
@@ -36,12 +37,12 @@ export interface AuthoredMixerEdge {
   id: string;
   from: string;
   to: string;
-  source: AuthoredStream;
+  source: MixerInputSource;
   index: number;
   route: Send;
 }
 
-function effects(chain: ClipEffect[] = [], target?: Omit<Extract<AuthoredInsert, {kind: "clip"}>, "effect_id"> | MixerNode): MixerEffect[] {
+function effects(chain: ClipEffect[] = [], target?: Omit<Extract<AuthoredInsert, {kind: "clip"}>, "effect_id"> | InsertOwner): MixerEffect[] {
   return chain.map((effect, index) => ({
     id: effect.id ?? index,
     label: effect.label,
@@ -49,6 +50,14 @@ function effects(chain: ClipEffect[] = [], target?: Omit<Extract<AuthoredInsert,
     automation: target && effect.id != null && isAutomationHostedInsert(effect.device)
       ? { ...target, effect_id: effect.id } : undefined,
   }));
+}
+
+/** A sidechain whose receiving clip has no placement, so it has no node. */
+export interface UnplacedSidechain {
+  id: string;
+  from: string;
+  clip: string;
+  route: Send;
 }
 
 /** The graph follows audio definitions and their authored routes. Shared
@@ -93,8 +102,9 @@ export function authoredMixerGraph(project: Project) {
   for (const { clip, placement, muted } of uses.values()) {
     if ("Sample" in clip.content) {
       const mix = clip.content.Sample.mix;
+      const owner = { kind: "sample", clip_id: clip.id } as const;
       const node: AuthoredMixerNode = { id: `sample:${clip.id}`, kind: "output", name: clip.name,
-        port: port("Main"), gain: mix?.gain, muted, source: { kind: "sample", clip_id: clip.id }, effects: [] };
+        port: port("Main"), gain: mix?.gain, muted, owner, source: owner, effects: [] };
       nodes.push(node);
       pending.push({ node, mix });
       continue;
@@ -112,14 +122,15 @@ export function authoredMixerGraph(project: Project) {
       const chains = new Map(preset?.effects?.map(group => [portKey(group.selector), group.chain]));
       for (const output of selectedOutputs(part, byInstrument.get(part.id) ?? [])) {
         const key = portKey(output.selector);
-        const reference: InstrumentOutput = { placement_id: placement, clip_id: clip.id,
-          instrument_id: part.id, output_id: output.id, scope: "linked" };
+        // The backend addresses the definition, so every placement hears the edit.
+        const reference = { kind: "instrument", clip_id: clip.id, instrument_id: part.id,
+          output_id: output.id ?? null } as const;
         const automation = key === "out1" && preset?.id != null ? {
           kind: "clip" as const, placement_id: placement, clip_id: clip.id, instrument_id: part.id, preset_id: preset.id,
         } : undefined;
         const node: AuthoredMixerNode = { id: `output:${clip.id}:${part.id}:${output.id ?? "main"}`, kind: "output",
           name: `${clip.name} · ${part.name}`, port: port(output.selector), gain: output.mix.gain, muted,
-          source: { kind: "instrument", output: reference }, effects: effects(chains.get(key), automation) };
+          owner: reference, source: reference, effects: effects(chains.get(key), automation) };
         nodes.push(node);
         pending.push({ node, mix: output.mix });
         outputsByAddress.set(address(clip.name, part.name, key), node);
@@ -128,6 +139,7 @@ export function authoredMixerGraph(project: Project) {
   }
 
   const edges: AuthoredMixerEdge[] = [];
+  const unplaced: UnplacedSidechain[] = [];
   for (const { node, mix } of pending) {
     const source = node.source!;
     effectiveOutputRoutes(mix).forEach((route, index) => {
@@ -142,10 +154,12 @@ export function authoredMixerGraph(project: Project) {
         else {
           const { clip, instrument, output } = owner.Clip;
           receiver = outputsByAddress.get(address(clip, instrument, portKey(output)));
+          const definition = byName.get(clip);
+          if (!receiver && (!definition || !uses.has(definition.id))) unplaced.push({ id: `${node.id}:${index}`, from: node.id, clip, route });
         }
       }
       if (receiver) edges.push({ id: `${node.id}:${index}`, from: node.id, to: receiver.id, index, route, source });
     });
   }
-  return { nodes, edges };
+  return { nodes, edges, unplaced };
 }

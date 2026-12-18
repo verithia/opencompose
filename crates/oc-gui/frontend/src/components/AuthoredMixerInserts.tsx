@@ -1,17 +1,17 @@
-import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import { editMixerNode, type AuthoredInsert } from "../stores/api";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
-import { authoredMixerGraph, type AuthoredMixerEdge, type AuthoredMixerNode } from "../utils/authoredMixer";
+import { CLIP_CONTROLS } from "../data/clipControls.gen";
+import { authoredMixerGraph, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
 import { level } from "../utils/clipInfo";
 import { clipLevelDb, type Level } from "../utils/clipMusic";
-import { createParameterGesture } from "../utils/parameterGesture";
 import { BusGraph, type GraphModel } from "./BusGraph";
 import { effectLabel } from "./effectIcons";
 import { InsertAutomationControls } from "./InsertAutomationControls";
-import { parameterKeyValue } from "./synth/numericRange";
+import { ParameterKnob } from "./ParameterKnob";
 
 const t = i18n.t;
 const name = (node: AuthoredMixerNode) => node.kind === "master" ? t("mixer.master") : node.name;
@@ -23,7 +23,7 @@ function sidechain(edge: AuthoredMixerEdge) {
 }
 
 function detectorLabel(detector: NonNullable<ReturnType<typeof sidechain>>) {
-  const effect = "Label" in detector.effect ? detector.effect.Label : `FX ${detector.effect.Position}`;
+  const effect = "Label" in detector.effect ? detector.effect.Label : t("mixer.effectSlot", { index: detector.effect.Position });
   return `${effect} · ${t("routing.sidechainPortNumber", { index: detector.input })}`;
 }
 
@@ -40,53 +40,33 @@ function tapLabel(edge: AuthoredMixerEdge) {
 const blocked = () => terminalEditing() || store.documentLoadPending || store.documentDecisionActive()
   || !!store.dslDraft() || store.clipEditBlocked();
 
+/** Mixer refusals arrive as typed codes; the message text is never parsed. */
+function issueText(reason: unknown) {
+  const code = reason && typeof reason === "object" && "code" in reason ? reason.code : undefined;
+  return t(code === "clip.level_range" ? "mixer.levelRange" : code === "clip.stale" ? "dsl.stale"
+    : code === "clip.target" ? "mixer.streamChanged" : "mixer.editFailed");
+}
+
 function Fader(props: {
   label: string;
   gain?: Level;
   output?: boolean;
   capture: () => (db: number) => Promise<unknown>;
 }) {
-  const [draft, setDraft] = createSignal<number>();
-  const range = () => ({ min: -60, max: props.output ? 24 : 12, step: 0.5, default: 0, curve: "linear" as const });
-  const shown = () => Math.min(range().max, Math.max(range().min, draft() ?? clipLevelDb(props.gain)));
-  const text = () => draft() != null ? level({ Db: draft()! }) : level(props.gain);
-  const gesture = createParameterGesture({
-    value: shown,
-    draft: setDraft,
-    clearDraft: () => setDraft(undefined),
-    commit: () => {},
-    captureCommit: () => {
-      const commit = props.capture();
-      const before = clipLevelDb(props.gain);
-      return async db => {
-        try { if (db !== before) await commit(db); }
-        finally { setDraft(undefined); }
-      };
-    },
-    surface: () => null,
-    quarter: () => 0,
-  });
-  onCleanup(gesture.dispose);
   return <div class="authored-mixer-fader">
-    <input type="range" aria-label={props.label} aria-valuetext={text()} disabled={blocked()}
-      value={shown()} min={range().min} max={range().max} step={range().step}
-      onPointerDown={gesture.pointerDown} onPointerCancel={gesture.pointerCancel}
-      onInput={event => gesture.input(event.currentTarget.valueAsNumber)}
-      onChange={event => gesture.change(event.currentTarget.valueAsNumber)}
-      onKeyDown={event => {
-        if (event.ctrlKey || event.metaKey || event.altKey) return;
-        const next = parameterKeyValue(range(), shown(), event.key);
-        if (next === null) return;
-        event.preventDefault();
-        event.stopPropagation();
-        gesture.discrete(next);
+    <ParameterKnob label={props.label} value={clipLevelDb(props.gain)} disabled={blocked()}
+      range={props.output ? CLIP_CONTROLS.outputGainDb : CLIP_CONTROLS.sendLevelDb}
+      format={db => db === clipLevelDb(props.gain) ? level(props.gain) : level(db === undefined ? undefined : { Db: db })}
+      capture={() => {
+        const commit = props.capture();
+        return db => db === undefined ? undefined : commit(db);
       }} />
-    <output>{text()}</output>
   </div>;
 }
 
 export function AuthoredMixerInserts() {
-  const [mixer, setMixer] = createStore<{ nodes: AuthoredMixerNode[]; edges: AuthoredMixerEdge[] }>({ nodes: [], edges: [] });
+  const [mixer, setMixer] = createStore<{ nodes: AuthoredMixerNode[]; edges: AuthoredMixerEdge[]; unplaced: UnplacedSidechain[] }>({
+    nodes: [], edges: [], unplaced: [] });
   const [graph, setGraph] = createStore<GraphModel>({ nodes: [], edges: [] });
   createEffect(() => {
     const project = store.authored()?.project;
@@ -131,22 +111,14 @@ export function AuthoredMixerInserts() {
   function capture(node: AuthoredMixerNode, edge?: AuthoredMixerEdge) {
     const current = store.captureDocumentAuthority();
     const revision = store.documentRevision();
-    const source = edge?.source ?? node.source;
-    const index = edge?.index;
     const owner = node.owner;
+    const input = edge && { source: edge.source, index: edge.index };
     return async (db: number) => {
       if (!current() || blocked()) return;
       try {
-        if (source?.kind === "instrument" && (index !== undefined || !owner)) {
-          await store.editOutput(revision, { ...source.output, action: index === undefined
-            ? { kind: "gain", db } : { kind: "level", index, db } });
-        } else if (owner && index === undefined) {
-          await store.scopedEdit(revision, base => editMixerNode(base, { node: owner, change: { kind: "gain", db } }));
-        } else if (owner && index !== undefined && source && source.kind !== "instrument") {
-          await store.scopedEdit(revision, base => editMixerNode(base, { node: owner,
-            change: { kind: "input", source, index, db } }));
-        }
-      } catch (error) { if (current()) store.setError(String(error)); }
+        await store.scopedEdit(revision, base => editMixerNode(base, { node: owner,
+          change: input ? { kind: "input", ...input, db } : { kind: "gain", db } }));
+      } catch (error) { if (current()) store.setError(issueText(error)); }
     };
   }
 
@@ -160,14 +132,12 @@ export function AuthoredMixerInserts() {
           </select>
         </label>
         <Show when={selected()} keyed>{node => <>
-          <Show when={node.owner || node.source?.kind === "instrument"}>
-            <div class="authored-mixer-output">
-              <h3>{t("mixer.outputLevel")}</h3>
-              <Fader label={t("mixer.outputFader", { name: channel(node) })} gain={node.gain}
-                output capture={() => capture(node)} />
-            </div>
-          </Show>
-          <Show when={node.owner}>
+          <div class="authored-mixer-output">
+            <h3>{t("mixer.outputLevel")}</h3>
+            <Fader label={t("mixer.outputFader", { name: channel(node) })} gain={node.gain}
+              output capture={() => capture(node)} />
+          </div>
+          <Show when={node.kind !== "output" || incoming().has(node.id)}>
             <section class="authored-mixer-inputs" aria-label={t("mixer.incomingStreams")}>
               <h3>{t("mixer.incomingStreams")}</h3>
               <For each={incoming().get(node.id)} fallback={<p>{t("mixer.noIncomingStreams")}</p>}>
@@ -198,6 +168,13 @@ export function AuthoredMixerInserts() {
             </For>
           </section>
         </>}</Show>
+        <Show when={mixer.unplaced.length}>
+          <section class="authored-mixer-unplaced" aria-label={t("mixer.unplacedSidechains")}>
+            <h3>{t("mixer.unplacedSidechains")}</h3>
+            <For each={mixer.unplaced}>{entry => <p role="note">{t("mixer.unplacedSidechain", {
+              source: channel(nodes().get(entry.from)!), clip: entry.clip })}</p>}</For>
+          </section>
+        </Show>
       </section>
     </aside>
     <div class="mixer-routing-workspace">
