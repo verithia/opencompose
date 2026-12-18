@@ -737,6 +737,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::history_redo,
             commands::history_jump,
             commands::history_page,
+            commands::history_since,
             commands::history_info,
             commands::history_clear_older,
             commands::get_undo_state,

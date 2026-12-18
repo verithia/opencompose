@@ -104,6 +104,52 @@ fn journal_appends_truncates_and_reopens_with_its_cursor_and_head() {
 }
 
 #[test]
+fn the_journal_counts_the_bytes_its_directory_holds_without_walking_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let on_disk = |journal: &Journal| crate::project_data::dir_bytes(journal.dir());
+    let mut journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.append(&[entry(1), entry(2), entry(3)]).unwrap();
+    journal.write_state(3, "head three").unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    // A dropped redo branch leaves its lines in the entries file.
+    journal.truncate(1).unwrap();
+    journal.write_state(1, "head one, which is longer").unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.append(&[entry(7), entry(8)]).unwrap();
+    journal
+        .write_marker(&journal::Marker::new(&path, Some("ab".repeat(32))))
+        .unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.write_state(3, "h").unwrap();
+    assert_eq!(journal.clear_older(1).unwrap(), 2);
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    let size = journal.bytes();
+    drop(journal);
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.bytes(), size);
+    assert_eq!(reopened.bytes(), on_disk(&reopened));
+}
+
+#[test]
+fn history_info_reports_the_marker_a_save_records_in_the_open_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    set_tempo(&mut inner, 120.0);
+    inner.sync_history();
+    let path = project_file(dir.path());
+    inner.record_written(&path, Some("cd".repeat(32)));
+    let info = inner.undo.history_info();
+    assert!(info.journaled);
+    assert_eq!(
+        info.bytes,
+        crate::project_data::dir_bytes(&journal::dir_for(&path))
+    );
+}
+
+#[test]
 fn a_window_budgets_encoded_rows_and_keeps_oversize_adjacent_edits() {
     let dir = tempfile::tempdir().unwrap();
     let path = project_file(dir.path());
@@ -1363,6 +1409,152 @@ fn a_history_page_entry_carries_typed_changes_and_no_display_text() {
         wire["changes"]["changes"],
         serde_json::json!([{"kind": "tempo", "from": 100.0, "to": 132.0}])
     );
+}
+
+fn history_since(inner: &AppStateInner, from: usize, known: &[u64]) -> (Vec<(usize, u64)>, usize) {
+    let (read, kept) = inner
+        .undo
+        .capture_history_since(from, known, &inner.project.properties)
+        .unwrap();
+    let page = read.read().unwrap();
+    assert_eq!(page.total, inner.undo.total_levels());
+    assert_eq!(page.applied, inner.undo.applied_level());
+    let levels = page.entries.iter().map(|e| (e.index, e.id)).collect();
+    (levels, kept)
+}
+
+/// The ids of levels `from..=to`, oldest first, as a view holding them sends.
+fn held(inner: &AppStateInner, from: usize, to: usize) -> Vec<u64> {
+    let page = inner
+        .undo
+        .history_page(Some(to), to + 1 - from, &inner.project.properties)
+        .unwrap();
+    page.entries.iter().rev().map(|entry| entry.id).collect()
+}
+
+#[test]
+fn a_history_update_carries_only_the_levels_a_view_does_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    for step in 0..5 {
+        set_tempo(&mut inner, 101.0 + step as f64);
+    }
+    inner.sync_history();
+    let known = held(&inner, 1, 5);
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 5));
+
+    // A new edit adds one level above the five the view holds.
+    set_tempo(&mut inner, 140.0);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 5);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0].0, 6);
+    assert_eq!(levels[0].1, inner.undo.mark().at.unwrap());
+    let known = held(&inner, 1, 6);
+
+    // An undo or redo changes only the cursor.
+    inner.undo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 6));
+    inner.redo_step().unwrap();
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 6));
+
+    // An edit below the tip replaces the redo branch.
+    set_tempo(&mut inner, 90.0);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 5);
+    assert_eq!(levels.iter().map(|level| level.0).collect::<Vec<_>>(), [6]);
+    assert_ne!(levels[0].1, known[5]);
+    let known = held(&inner, 1, 6);
+
+    // A merge into the newest level gives it a new id; a view holding only
+    // the newest levels keeps the unchanged ones it has.
+    inner.undo.begin_gesture(UndoScope::Transport);
+    set_tempo(&mut inner, 91.0);
+    set_tempo(&mut inner, 92.0);
+    inner.undo.end_gesture();
+    let (levels, kept) = history_since(&inner, 3, &known[2..]);
+    assert_eq!(kept, 6);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0].0, 7);
+
+    let known = held(&inner, 3, 7);
+    let (levels, kept) = history_since(&inner, 3, &known);
+    assert_eq!((levels.len(), kept), (0, 7));
+    // A view whose oldest held level changed keeps nothing.
+    let mut stale = known.clone();
+    stale[0] ^= 1;
+    let (levels, kept) = history_since(&inner, 3, &stale);
+    assert_eq!(kept, 2);
+    assert_eq!(
+        levels.iter().map(|level| level.0).collect::<Vec<_>>(),
+        [7, 6, 5, 4, 3]
+    );
+}
+
+#[test]
+fn a_history_update_past_one_page_sends_the_newest_page_and_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    set_tempo(&mut inner, 101.0);
+    inner.sync_history();
+    let known = held(&inner, 1, 1);
+    let page = crate::state::HISTORY_PAGE;
+    for step in 0..page + 1 {
+        set_tempo(&mut inner, 102.0 + step as f64);
+        if step % 50 == 0 {
+            inner.sync_history();
+        }
+    }
+    let total = inner.undo.total_levels();
+    assert_eq!(total, page + 2);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 0);
+    assert_eq!(levels.len(), page);
+    assert_eq!(levels[0].0, total);
+    assert_eq!(levels[page - 1].0, total - page + 1);
+    // Exactly one page of changes still keeps the held levels.
+    let known = held(&inner, total - 9, total);
+    for step in 0..page {
+        set_tempo(&mut inner, 300.0 + step as f64);
+    }
+    inner.sync_history();
+    let (levels, kept) = history_since(&inner, total - 9, &known);
+    assert_eq!((levels.len(), kept), (page, total));
+}
+
+#[test]
+fn a_history_update_compares_held_levels_the_journal_keeps_outside_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    let edits = MAX_UNDO + 150;
+    for step in 0..edits {
+        set_tempo(&mut inner, 101.0 + step as f64);
+        if step % 50 == 0 {
+            inner.sync_history();
+        }
+    }
+    inner.sync_history();
+    for _ in 0..MAX_UNDO + 40 {
+        inner.undo_step().unwrap();
+        inner.sync_history();
+    }
+    let total = inner.undo.total_levels();
+    assert!(
+        inner.undo.applied_level() + inner.undo.redo_entries().len() < total - 29,
+        "the newest levels are only on disk"
+    );
+    let known = held(&inner, total - 29, total);
+    assert_eq!(history_since(&inner, total - 29, &known), (vec![], total));
+    let mut stale = known.clone();
+    stale[20] ^= 1;
+    let (levels, kept) = history_since(&inner, total - 29, &stale);
+    assert_eq!(kept, total - 10);
+    assert_eq!(levels.len(), 10);
+    assert_eq!(levels.last().unwrap(), &(total - 9, known[20]));
 }
 
 #[test]

@@ -175,6 +175,11 @@ function projectError(value: unknown): string {
   }
   return String(value);
 }
+/** The open document as the history sees it; revisions of one document share it. */
+function historyDocument(): string {
+  return `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}`;
+}
+
 const {
   undoState,
   historyView,
@@ -190,9 +195,9 @@ const {
   restoreUndoLevel,
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
-  () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
+  () => `${historyDocument()}:${documentRevision()}`,
   () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null,
-  reserveHistoryStep, resolveEditReply);
+  reserveHistoryStep, resolveEditReply, historyDocument);
 
 const {
   loop,

@@ -231,6 +231,7 @@ fn page_entry(
 ) -> UndoHistoryEntry {
     UndoHistoryEntry {
         index: position + 1,
+        id: entry.id,
         changes: entry_changes(&entry.forward, &entry.inverse, properties),
         cause: entry.cause,
         author: entry.author,
@@ -778,9 +779,46 @@ impl UndoStack {
         properties: &ProjectProperties,
     ) -> Result<HistoryPageRead, HistoryError> {
         let total = self.total_levels();
-        let applied = self.applied_level();
         let end = before.unwrap_or(total).min(total);
         let start = end.saturating_sub(limit.clamp(1, HISTORY_PAGE));
+        self.capture_history_levels(start..end, properties)
+    }
+
+    /// Capture the entries a History view no longer has: every level above
+    /// the ones it holds unchanged. `known` lists the ids the view holds from
+    /// level `from` upward. An entry never keeps its id when its content
+    /// changes (a merge takes a fresh one), so an equal id is an equal entry.
+    /// More than one page of changes captures the newest page and keeps none.
+    pub(crate) fn capture_history_since(
+        &self,
+        from: usize,
+        known: &[u64],
+        properties: &ProjectProperties,
+    ) -> Result<(HistoryPageRead, usize), HistoryError> {
+        let total = self.total_levels();
+        let base = from.saturating_sub(1).min(total);
+        let matched = known
+            .iter()
+            .take(total - base)
+            .enumerate()
+            .take_while(|&(offset, &id)| self.id_at_level(base + offset) == Some(id))
+            .count();
+        let kept = if from == 0 { 0 } else { base + matched };
+        if total - kept > HISTORY_PAGE {
+            let read = self.capture_history_levels(total - HISTORY_PAGE..total, properties)?;
+            return Ok((read, 0));
+        }
+        Ok((self.capture_history_levels(kept..total, properties)?, kept))
+    }
+
+    /// Capture the zero-based positions `start..end`, newest first once read.
+    fn capture_history_levels(
+        &self,
+        std::ops::Range { start, end }: std::ops::Range<usize>,
+        properties: &ProjectProperties,
+    ) -> Result<HistoryPageRead, HistoryError> {
+        let total = self.total_levels();
+        let applied = self.applied_level();
         let journal_range = |from, to| {
             (from < to)
                 .then(|| {
@@ -832,17 +870,11 @@ impl UndoStack {
     }
 
     pub fn history_info(&self) -> HistoryInfo {
-        let mut info = self.history_storage_snapshot();
-        info.bytes = self.journal.as_ref().map(Journal::bytes).unwrap_or(0);
-        info
-    }
-
-    pub(crate) fn history_storage_snapshot(&self) -> HistoryInfo {
         HistoryInfo {
             total: self.total_levels(),
             applied: self.applied_level(),
             journaled: self.journal.is_some(),
-            bytes: 0,
+            bytes: self.journal.as_ref().map(Journal::bytes).unwrap_or(0),
             pending: self.journaled() && self.is_dirty(),
             path: self
                 .history_storage_path()
@@ -1179,7 +1211,13 @@ impl AppStateInner {
     /// document lock, so the marker write cannot race a history rewrite.
     pub(crate) fn record_written(&mut self, path: &std::path::Path, sha256: Option<String>) {
         let dir = journal::dir_for(path);
-        if let Err(error) = journal::Marker::new(path, sha256).write(&dir) {
+        let marker = journal::Marker::new(path, sha256);
+        // The open journal keeps its own byte count, so it writes its marker.
+        let written = match self.undo.journal.as_mut() {
+            Some(journal) if journal.dir() == dir => journal.write_marker(&marker),
+            _ => marker.write(&dir).map(drop),
+        };
+        if let Err(error) = written {
             log::warn!("[history] cannot record {}: {error}", path.display());
         }
     }

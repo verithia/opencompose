@@ -15,11 +15,11 @@ import type { InstrumentSource } from "./clipInstruments";
 import { startNativeAudio } from "./webAudioFocus";
 
 import type {
-  HistoryClearOutcome, HistoryInfo, HistoryPage, HistoryStep, UndoGestureToken, UndoScope, UndoState,
+  HistoryClearOutcome, HistoryInfo, HistoryPage, HistoryStep, HistoryUpdate, UndoGestureToken, UndoScope, UndoState,
 } from "../types/undo";
 export type {
   HistoryAuthor, HistoryBrief, HistoryClearOutcome, HistoryFailure, HistoryInfo, HistoryPage, HistoryRefusal,
-  HistoryStep,
+  HistoryStep, HistoryUpdate,
   UndoHistoryEntry, UndoScope, UndoState,
 } from "../types/undo";
 
@@ -37,6 +37,9 @@ export const historyJump = (level: number, expectedRevision: number, expectedTot
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
 export const historyPage = (expectedRevision: number, before?: number, limit?: number) =>
   invoke<HistoryPage>("history_page", { expectedRevision, before: before ?? null, limit: limit ?? null });
+/** The levels newer than those a view holds unchanged; `known` lists its ids from level `from` up. */
+export const historySince = (expectedRevision: number, from: number, known: number[]) =>
+  invoke<HistoryUpdate>("history_since", { expectedRevision, from, known });
 export const historyInfo = (expectedRevision: number) => invoke<HistoryInfo>("history_info", { expectedRevision });
 export const historyClearOlder = (
   keep: number, expectedRevision: number, expectedTotal: number, expectedApplied: number,

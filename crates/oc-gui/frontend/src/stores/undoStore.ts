@@ -1,6 +1,6 @@
 import { createSignal } from "solid-js";
 import type { ProjectSnapshot } from "../types/project";
-import type { HistoryBrief, HistoryStep, UndoHistoryEntry } from "../types/undo";
+import type { HistoryBrief, HistoryStep, HistoryUpdate, UndoHistoryEntry } from "../types/undo";
 import { measureHistory } from "../utils/historyTiming";
 import * as api from "./api";
 import type { EditReply } from "./clipReply";
@@ -24,6 +24,39 @@ export interface HistoryView {
 
 const EMPTY_VIEW: HistoryView = { entries: [], total: 0, applied: 0, journaled: false };
 
+/**
+ * Apply an update to the view it was asked for: keep the held levels the
+ * backend reports unchanged, with their applied state at the new cursor, under
+ * the newer levels it sent. Unchanged entries keep their identity.
+ */
+export function mergeHistoryUpdate(base: HistoryView, update: HistoryUpdate): HistoryView {
+  const kept = base.entries
+    .filter(entry => entry.index <= update.kept)
+    .map(entry => {
+      const applied = entry.index <= update.applied;
+      return entry.applied === applied ? entry : { ...entry, applied };
+    });
+  return {
+    entries: [...update.entries, ...kept],
+    total: update.total,
+    applied: update.applied,
+    journaled: update.journaled,
+  };
+}
+
+/** The ids a view holds, oldest first, from its oldest level; none if any is missing. */
+function heldIds(view: HistoryView): { from: number; known: number[] } | null {
+  const oldest = view.entries.at(-1);
+  if (!oldest) return null;
+  const known: number[] = [];
+  for (let at = view.entries.length - 1; at >= 0; at--) {
+    const id = view.entries[at].id;
+    if (typeof id !== "number") return null;
+    known.push(id);
+  }
+  return { from: oldest.index, known };
+}
+
 export function createUndoStore(
   applySnapshot: (snapshot: ProjectSnapshot) => boolean | void,
   setError: (message: string) => void,
@@ -32,13 +65,18 @@ export function createUndoStore(
   reserveStep?: () => (() => void) | null | undefined,
   resolveReply: (reply: EditReply) => ProjectSnapshot | Promise<ProjectSnapshot> = reply =>
     isPackedEditReply(reply) || reply.edit_patch ? api.getProject() : reply,
+  /**
+   * The open document without its revision. A view loaded at an older
+   * revision of the same document is the base its next read updates.
+   */
+  documentContext: () => string | number = context,
 ) {
   const [undoState, setUndoState] = createSignal<{ canUndo: boolean; canRedo: boolean }>({
     canUndo: false,
     canRedo: false,
   });
 
-  const [loaded, setLoaded] = createSignal<{ owner: string | number; view: HistoryView }>();
+  const [loaded, setLoaded] = createSignal<{ owner: string | number; document: string | number; view: HistoryView }>();
   // A stale page loses its actions immediately, even if the next read fails.
   function historyView(): HistoryView {
     const page = loaded();
@@ -61,20 +99,35 @@ export function createUndoStore(
     noticeTimer = setTimeout(() => { setNotice(null); noticeTimer = undefined; }, HISTORY_NOTICE_MS);
   }
 
-  /** Read the newest page, replacing what was loaded. */
+  /**
+   * Read the newest levels. A view of the same document loaded at an earlier
+   * revision asks only for the levels it does not hold unchanged.
+   */
   async function readHistory(request: number, owner: string | number) {
     if (request !== historyRequest || !ownsContext(owner)) return;
     const revision = currentRevision();
     if (revision === null) return;
+    const document = documentContext();
+    const previous = loaded();
+    const base = previous && previous.document === document ? previous.view : undefined;
+    const held = base ? heldIds(base) : null;
     const read = { request, owner };
     reading = read;
     const started = performance.now();
+    const current = () => request === historyRequest && ownsContext(owner) && currentRevision() === revision;
     try {
+      if (base && held) {
+        const update = await api.historySince(revision, held.from, held.known);
+        if (current() && update && Array.isArray(update.entries)) {
+          measureHistory("update", started);
+          setLoaded({ owner, document, view: mergeHistoryUpdate(base, update) });
+        }
+        return;
+      }
       const page = await api.historyPage(revision);
-      if (request === historyRequest && ownsContext(owner) && currentRevision() === revision
-        && page && Array.isArray(page.entries)) {
+      if (current() && page && Array.isArray(page.entries)) {
         measureHistory("first-page", started);
-        setLoaded({ owner, view: page });
+        setLoaded({ owner, document, view: page });
       }
     } catch { /* ignore */ }
     finally {
@@ -117,7 +170,7 @@ export function createUndoStore(
         await refreshAfterPrune();
         return;
       }
-      setLoaded({ owner, view: { ...page, entries: [...current.entries, ...page.entries] } });
+      setLoaded({ owner, document: documentContext(), view: { ...page, entries: [...current.entries, ...page.entries] } });
     } catch (e) {
       if (stillCurrent()) setError(String(e));
     } finally {

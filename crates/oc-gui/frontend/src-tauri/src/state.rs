@@ -45,6 +45,7 @@ mod automation_history;
 pub(crate) mod clip_document;
 mod history_journal;
 mod undo_gestures;
+pub(crate) use history_journal::HistoryPageRead;
 pub(crate) use history_journal::{HistoryCursor, JournalHome};
 pub use history_journal::{HistoryError, HistoryFailure, HistoryInfo, HistoryPage};
 use undo_gestures::GestureOwnership;
@@ -360,6 +361,9 @@ pub struct UndoEntry {
 pub struct UndoHistoryEntry {
     /// Undo level: 1 is the oldest kept edit; levels above `applied` are redo.
     pub index: usize,
+    /// The entry's id. Changing an entry gives it a new one, so a view can
+    /// tell which entries it already holds are still current.
+    pub id: u64,
     /// The typed facts the entry's patches describe.
     pub changes: oc_dsl::change::ChangeSet,
     /// Why the entry exists when the patches cannot say it.
@@ -775,6 +779,7 @@ impl UndoStack {
         };
         UndoHistoryEntry {
             index,
+            id: entry.id,
             changes,
             cause: entry.cause,
             author: entry.author.clone(),

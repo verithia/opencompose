@@ -2801,25 +2801,72 @@ pub async fn history_page(
     limit: Option<usize>,
     app: tauri::AppHandle,
 ) -> Result<crate::state::HistoryPage, String> {
+    let limit = limit.unwrap_or(crate::state::HISTORY_PAGE);
+    read_history(app, expected_revision, move |inner| {
+        let read = inner
+            .undo
+            .capture_history_page(before, limit, &inner.project.properties)?;
+        Ok((read, ()))
+    })
+    .await
+    .map(|(page, ())| page)
+}
+
+/// The levels of the history a History view holds are not current: `known`
+/// lists the entry ids it holds from level `from` upward. The reply keeps the
+/// view's first `kept` levels and carries every newer one, newest first, so an
+/// edit, merge, undo or redo sends only what changed.
+#[tauri::command]
+pub async fn history_since(
+    expected_revision: u64,
+    from: usize,
+    known: Vec<u64>,
+    app: tauri::AppHandle,
+) -> Result<HistoryUpdate, String> {
+    read_history(app, expected_revision, move |inner| {
+        inner
+            .undo
+            .capture_history_since(from, &known, &inner.project.properties)
+    })
+    .await
+    .map(|(page, kept)| HistoryUpdate { page, kept })
+}
+
+/// The newest levels of the history above those a view keeps.
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryUpdate {
+    #[serde(flatten)]
+    pub page: crate::state::HistoryPage,
+    /// Levels `1..=kept` the view holds are unchanged.
+    pub kept: usize,
+}
+
+/// Capture under the lock, read the journal without it, then check that the
+/// history the capture saw is still the current one.
+async fn read_history<T: std::marker::Send + 'static>(
+    app: tauri::AppHandle,
+    expected_revision: u64,
+    capture: impl FnOnce(
+        &AppStateInner,
+    ) -> Result<(crate::state::HistoryPageRead, T), crate::state::HistoryError>
+    + std::marker::Send
+    + 'static,
+) -> Result<(crate::state::HistoryPage, T), String> {
     let queued = std::time::Instant::now();
     run_blocking(move || {
         let started = std::time::Instant::now();
         let state = app.state::<AppState>();
-        let read = {
+        let (read, extra) = {
             let inner = state.lock_inner();
             inner.refuse_in_transaction()?;
             inner.check_revision(Some(expected_revision))?;
             check_history_page(&inner, inner.undo.total_levels())?;
-            inner.undo.capture_history_page(
-                before,
-                limit.unwrap_or(crate::state::HISTORY_PAGE),
-                &inner.project.properties,
-            )?
+            capture(&inner)?
         };
         let captured = std::time::Instant::now();
         let page = read.read()?;
         log::debug!(
-            "gui: history page before={before:?} entries={} queue={:?} capture={:?} read={:?}",
+            "gui: history page entries={} queue={:?} capture={:?} read={:?}",
             page.entries.len(),
             started - queued,
             captured - started,
@@ -2829,47 +2876,26 @@ pub async fn history_page(
         inner.refuse_in_transaction()?;
         inner.check_revision(Some(expected_revision))?;
         check_history_page(&inner, page.total)?;
-        Ok(page)
+        Ok((page, extra))
     })
     .await
 }
 
-/// Where the history is kept and the space it occupies.
+/// Where the history is kept and the space it occupies. The size is the
+/// journal's own count of the bytes it wrote, so this never walks the
+/// history directory and stays cheap on every revision.
 #[tauri::command]
 pub async fn history_info(
     expected_revision: u64,
     app: tauri::AppHandle,
 ) -> Result<crate::state::HistoryInfo, String> {
-    let queued = std::time::Instant::now();
     run_blocking(move || {
-        let started = std::time::Instant::now();
         let state = app.state::<AppState>();
-        let (mut info, path) = {
-            let inner = state.lock_inner();
-            inner.check_revision(Some(expected_revision))?;
-            (
-                inner.undo.history_storage_snapshot(),
-                inner.undo.history_storage_path().map(Path::to_owned),
-            )
-        };
-        let captured = std::time::Instant::now();
-        info.bytes = path
-            .as_deref()
-            .map(crate::project_data::dir_bytes)
-            .unwrap_or(0);
-        log::debug!(
-            "gui: history storage queue={:?} capture={:?} read={:?}",
-            started - queued,
-            captured - started,
-            captured.elapsed()
-        );
         let inner = state.lock_inner();
         inner.check_revision(Some(expected_revision))?;
-        check_history_page(&inner, info.total)?;
-        if inner.undo.history_storage_path() != path.as_deref() {
-            return Err("The history changed. Refresh the History panel.".into());
-        }
-        Ok(info)
+        // A relocation in flight has no settled home to report yet.
+        check_history_page(&inner, inner.undo.total_levels())?;
+        Ok(inner.undo.history_info())
     })
     .await
 }
