@@ -704,7 +704,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           const [nearby, setNearby] = createSignal(false);
           const [focused, setFocused] = createSignal<number>();
           const [muteBase, setMuteBase] = createSignal<ReturnType<typeof store.clockTarget>>();
+          const isolationPending = () => store.clipSoloPendingTrack() === id;
           const mutePending = createMemo(() => {
+            if (isolationPending()) return true;
             const base = muteBase();
             if (!base || store.documentLoadPending) return false;
             const live = store.clockTarget();

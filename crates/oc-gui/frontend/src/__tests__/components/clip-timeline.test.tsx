@@ -451,6 +451,65 @@ it("toggles temporary track isolation by mouse and keyboard independently of per
   expect(screen.getByRole("button", { name: "Opening · Mute" })).not.toHaveAttribute("data-isolated");
 });
 
+it("marks the isolated track busy until its reply and ignores a reply for older content", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  const replies: ((tracks: number[]) => void)[] = [];
+  invokeMock.mockImplementation(async (command, args) => command === "clip_track_solo"
+    ? new Promise<number[]>(resolve => replies.push(resolve)) : regular(command, args));
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const emptyMute = screen.getByRole("button", { name: "Empty · Mute" });
+  const openingMute = screen.getByRole("button", { name: "Opening · Mute" });
+  const toggle = () => screen.getByRole("menuitemcheckbox", { name: "Mute other tracks" });
+  fireEvent.contextMenu(emptyMute, { button: 2 });
+  fireEvent.click(toggle());
+  await waitFor(() => expect(emptyMute).toHaveAttribute("aria-busy", "true"));
+  expect(emptyMute).toHaveAccessibleDescription(i18n.t("project.waitForEdit"));
+  expect(openingMute).not.toHaveAttribute("aria-busy");
+  // A second request waits for the first.
+  fireEvent.contextMenu(openingMute, { button: 2 });
+  expect(toggle()).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(toggle());
+  closeContextMenu();
+  expect(replies).toHaveLength(1);
+
+  // An edit lands before the reply; the reply describes the older content.
+  expect(store.applyExternalSnapshot(fixture(2))).toBe(true);
+  replies[0]([7]);
+  await waitFor(() => expect(emptyMute).not.toHaveAttribute("aria-busy"));
+  expect(store.clipSoloTracks()).toEqual([]);
+  expect(emptyMute).not.toHaveAttribute("data-isolated");
+  expect(screen.getByRole("button", { name: "Opening · Mute" }).closest(".clip-row"))
+    .not.toHaveAttribute("data-isolation-muted");
+});
+
+it.each(["Preview", "Mute"])("never opens the track menu from the %s button", async control => {
+  const regular = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "preview_authored" || command === "stop_audition") return;
+    if (command === "transport_stop" || command === "get_transport_state") return TRANSPORT_STOPPED();
+    if (command === "clip_label") return fixture(args.base.revision + 1);
+    return regular(command, args);
+  });
+  render(() => <><ClipTimeline /><ContextMenuLayer /></>);
+  const names = control === "Preview" ? "Preview|Pause preview|Resume preview" : "Mute|Unmute";
+  const button = () => screen.getByRole("button", { name: new RegExp(`^Opening · (${names})$`) });
+  try {
+    for (const press of [
+      () => fireEvent.click(button()),
+      () => { fireEvent.keyDown(button(), { key: "Enter" }); fireEvent.click(button(), { detail: 0 }); },
+      () => { fireEvent.keyDown(button(), { key: " " }); fireEvent.keyUp(button(), { key: " " }); fireEvent.click(button(), { detail: 0 }); },
+    ]) {
+      press();
+      await Promise.resolve();
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    expect(invokeMock.mock.calls.some(([command]) => command === (control === "Preview" ? "preview_authored" : "clip_label")))
+      .toBe(true);
+  } finally {
+    await store.stop();
+  }
+});
+
 it("seeks on ruler release and on the keyboard, respecting a cancelled drag", async () => {
   const root = render(() => <ClipTimeline />);
   const ruler = root.getByRole("slider");

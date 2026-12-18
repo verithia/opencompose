@@ -313,7 +313,9 @@ const activeOpenedClip = () => openedClipState().focused[0];
 // The initial timeline pick becomes a tab only if the editor opens first.
 let initialOpenedPlacement: number | undefined;
 const [clipSoloTracks, setClipSoloTracks] = createSignal<readonly number[]>([]);
-const [clipSoloPending, setClipSoloPending] = createSignal(false);
+/** The track whose temporary isolation is being changed, until the backend answers. */
+const [clipSoloPendingTrack, setClipSoloPendingTrack] = createSignal<number | null>(null);
+const clipSoloPending = () => clipSoloPendingTrack() !== null;
 // A dock change can unmount the editor. Keep only the local identities,
 // never a reference to its old document or to a rendered track.
 const [selectedClipPart, setSelectedClipPart] = createSignal<{
@@ -490,7 +492,7 @@ function noteDocument(snap: ProjectSnapshot): void {
   scoreReplyBase = undefined;
   clearDocumentTakes();
   setRecentClipUses([]);
-  setClipSoloPending(false);
+  setClipSoloPendingTrack(null);
   setSelectedPatternName(null);
   setBlockSelection([]);
   setEditorSelection(null);
@@ -1576,7 +1578,7 @@ async function setClipTrackSolo(track: number, enabled: boolean) {
   const base = documentBase(documentRevision());
   if (!base) return;
   const generation = documentIdentity().generation;
-  setClipSoloPending(true);
+  setClipSoloPendingTrack(track);
   try {
     const tracks = await api.clipTrackSolo(base, track, enabled);
     if (generation === documentIdentity().generation && base.content_epoch === appliedContentEpoch())
@@ -1585,7 +1587,7 @@ async function setClipTrackSolo(track: number, enabled: boolean) {
     if (generation === documentIdentity().generation)
       setError((error as { message?: string })?.message ?? String(error));
   } finally {
-    if (generation === documentIdentity().generation) setClipSoloPending(false);
+    if (generation === documentIdentity().generation) setClipSoloPendingTrack(null);
   }
 }
 
@@ -3086,6 +3088,7 @@ export const store = {
   authoredPreviewAction,
   clipSoloTracks,
   clipSoloPending,
+  clipSoloPendingTrack,
   setClipTrackSolo,
   play,
   pause,
