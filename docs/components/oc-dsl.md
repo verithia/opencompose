@@ -58,12 +58,19 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   reparses one eligible declaration or both rows of a placement transfer.
   An unsupported edit requires a full read.
   The fragment writers for tracks, placements and clips use the same
-  formatting and source limits as the project writer.
+  formatting and source limits as the project writer. The desktop uses
+  these fragments and the reader to write source-preserving splices.
 - **Proofs.** `lowering::Checked` carries identity checks, and optionally a
   clean validation, from staging into `prepare_playback`. A `SessionProof`
-  keeps the checked declarations and ID watermark. Use
-  `Checked::from_subtree` for a typed replacement of one clip, track or bus,
-  or a verified placement transfer between two tracks. Use
+  keeps the checked declarations and ID watermark. `Editor::with_proof`
+  binds an immutable editor snapshot to the proof after checking its
+  declaration handles and metadata spelling. `defer_placement` checks
+  the placement ID at the requested slot for a single move or trim and
+  reuses the identity check when the binding matches. Committing a changed
+  project creates an unbound snapshot. Undo and redo can restore the
+  binding with its original snapshot.
+  Use `Checked::from_subtree` for a typed replacement of one clip, track or
+  bus, or a verified placement transfer between two tracks. Use
   `reconcile_local_checked` for refreshed text when live IDs must be paired
   with the reader's IDs. Both paths bind the resulting scope to the exact
   session proof and the same `EditOwner`. The scope checks retained

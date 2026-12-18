@@ -41,10 +41,12 @@ pub enum Stage {
     Ownership,
     /// One check of the sibling declarations outside a subtree mutation.
     RetainedOwners,
+    /// One comparison against a session proof's complete declarations.
+    SessionBase,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 14;
+const STAGES: usize = 15;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 //! Session snapshots can carry IDs from any revision. Validate links before
 //! exposing them to editors or resolving a name for the canonical writer.
 use super::*;
-use crate::{ast::PitchBendValue, midi};
+use crate::{ast::PitchBendValue, midi, probe};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Weak},
@@ -460,14 +460,37 @@ pub(super) struct SubtreeProof {
 
 impl SubtreeProof {
     pub(super) fn matches(&self, base: &SessionProof, owner: EditOwner) -> bool {
-        self.owner == owner && std::ptr::eq(self.base.as_ptr(), Arc::as_ptr(&base.checked))
+        self.owner == owner && base.matches_base(&self.base)
     }
 }
 
 impl SessionProof {
+    pub(super) fn base_handle(&self) -> Weak<Project> {
+        Arc::downgrade(&self.checked)
+    }
+
+    fn matches_base(&self, base: &Weak<Project>) -> bool {
+        std::ptr::eq(base.as_ptr(), Arc::as_ptr(&self.checked))
+    }
+
+    /// A bound editor snapshot preserves the declarations this proof checks.
+    /// Other snapshots must supply the exact original handles and spelling.
+    pub(super) fn editor_base_ids(
+        &self,
+        project: &Project,
+        bound: Option<&Weak<Project>>,
+    ) -> Option<u64> {
+        if bound.is_some_and(|base| self.matches_base(base)) {
+            return Some(self.ids);
+        }
+        probe::record(probe::Stage::SessionBase);
+        self.retains_owners(project, &[], &[], &[])
+            .then_some(self.ids)
+    }
+
     pub(super) fn subtree_proof(&self, owner: EditOwner) -> SubtreeProof {
         SubtreeProof {
-            base: Arc::downgrade(&self.checked),
+            base: self.base_handle(),
             owner,
             transfer: None,
         }
@@ -504,6 +527,17 @@ impl SessionProof {
         tracks: &[usize],
         buses: &[usize],
     ) -> bool {
+        probe::record(probe::Stage::RetainedOwners);
+        self.retains_owners(project, clips, tracks, buses)
+    }
+
+    fn retains_owners(
+        &self,
+        project: &Project,
+        clips: &[usize],
+        tracks: &[usize],
+        buses: &[usize],
+    ) -> bool {
         fn retained<T>(old: &[Shared<T>], new: &[Shared<T>], slots: &[usize]) -> bool {
             old.len() == new.len()
                 && slots.iter().all(|&i| i < old.len())
@@ -513,7 +547,6 @@ impl SessionProof {
                     .enumerate()
                     .all(|(i, (a, b))| slots.contains(&i) || Shared::ptr_eq(a, b))
         }
-        crate::probe::record(crate::probe::Stage::RetainedOwners);
         let a = &self.checked;
         a.same_unshared(project)
             && a.same_metadata_spelling(project)
@@ -583,6 +616,7 @@ impl SessionProof {
     }
 
     pub(crate) fn covered_ids(&self, project: &Project) -> Option<u64> {
+        probe::record(probe::Stage::SessionBase);
         self.covers(project).then_some(self.ids)
     }
 
@@ -782,10 +816,9 @@ fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
 }
 
 impl Project {
-    /// Whether both projects have the same declarations and spellings, so
-    /// they write the same text and check the same identities. Shared
-    /// declarations compare by handle first. Revision and allocation
-    /// watermark are history, not declarations.
+    /// Compare declaration values, sharing the handle fast path. Equality
+    /// can equate different spellings, such as signed zeros or position aliases.
+    /// Revision and the allocation watermark are excluded.
     pub fn same_declarations(&self, project: &Project) -> bool {
         self.same_unshared(project)
             && self.clips == project.clips

@@ -5,7 +5,7 @@ use super::*;
 use crate::{address::SidechainOwner, units::UnitError};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 mod definitions;
 mod placement;
@@ -144,10 +144,12 @@ pub enum EditError {
 }
 type Result<T> = std::result::Result<T, EditError>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Snapshot {
     project: Project,
     selection: BTreeSet<PlacementId>,
+    // Only immutable declarations can keep this admission across undo.
+    bound_proof: Option<Weak<Project>>,
 }
 
 #[derive(Debug)]
@@ -200,14 +202,24 @@ impl Editor {
         history_capacity: usize,
         proof: Option<&SessionProof>,
     ) -> Result<Self> {
-        let last_id = project
-            .checked_last_id_with(proof)
-            .map_err(|_| EditError::Invalid)?;
+        let (last_id, bound_proof) = match proof.and_then(|proof| {
+            let ids = proof.editor_base_ids(&project, None)?;
+            Some((ids.max(project.identity_high_water), proof.base_handle()))
+        }) {
+            Some((last_id, bound_proof)) => (last_id, Some(bound_proof)),
+            None => (
+                project
+                    .checked_last_id_with(proof)
+                    .map_err(|_| EditError::Invalid)?,
+                None,
+            ),
+        };
         Self::checked(
             project,
             history_capacity,
             validation::Capabilities::default(),
             last_id,
+            bound_proof,
         )
     }
 
@@ -217,7 +229,7 @@ impl Editor {
         capabilities: validation::Capabilities,
     ) -> Result<Self> {
         let last_id = project.checked_last_id().map_err(|_| EditError::Invalid)?;
-        Self::checked(project, history_capacity, capabilities, last_id)
+        Self::checked(project, history_capacity, capabilities, last_id, None)
     }
 
     fn checked(
@@ -225,6 +237,7 @@ impl Editor {
         history_capacity: usize,
         capabilities: validation::Capabilities,
         last_id: u64,
+        bound_proof: Option<Weak<Project>>,
     ) -> Result<Self> {
         if history_capacity == 0 {
             return Err(EditError::Limit);
@@ -235,6 +248,7 @@ impl Editor {
             active: Snapshot {
                 project,
                 selection: BTreeSet::new(),
+                bound_proof,
             },
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -328,7 +342,11 @@ impl Editor {
             });
         }
         Ok(Candidate {
-            snapshot: self.active.clone(),
+            snapshot: Snapshot {
+                project: self.active.project.clone(),
+                selection: self.active.selection.clone(),
+                bound_proof: None,
+            },
             ids: Ids {
                 last: self.last_id,
                 copies: CopyBudget(bytes),
@@ -339,6 +357,7 @@ impl Editor {
 
     /// Stage one single-placement move or trim without reopening source or
     /// repeating a walk of identities that this operation cannot change.
+    /// The proof must cover the exact declarations in the active snapshot.
     /// Semantic validation remains required before publication.
     /// Check the caller's placement slot against the gesture ID before use.
     pub fn defer_placement(
@@ -349,13 +368,10 @@ impl Editor {
         slot: usize,
     ) -> Result<Option<Deferred<'_>>> {
         let original = self.project();
-        let Some(ids) = proof.covered_ids(original) else {
-            return Ok(None);
-        };
         let Some(track) = original.tracks.get(row) else {
             return Ok(None);
         };
-        let [edit] = gesture.edits.as_slice() else {
+        let Some(edit) = gesture.single_edit() else {
             return Ok(None);
         };
         let id = match edit {
@@ -374,6 +390,9 @@ impl Editor {
         {
             return Ok(None);
         }
+        let Some(ids) = proof.editor_base_ids(original, self.active.bound_proof.as_ref()) else {
+            return Ok(None);
+        };
         let bytes = crate::source_map::SourceLimits::default()
             .document
             .max_decoded_bytes;
@@ -563,6 +582,14 @@ impl Deferred<'_> {
 }
 
 impl Gesture {
+    /// The edit for a gesture that contains exactly one operation.
+    pub fn single_edit(&self) -> Option<&Edit> {
+        let [edit] = self.edits.as_slice() else {
+            return None;
+        };
+        Some(edit)
+    }
+
     pub fn push(&mut self, edit: Edit) -> Result<()> {
         if self.edits.len() >= crate::source_map::SourceLimits::default().max_index_entries {
             return Err(EditError::Limit);
@@ -740,6 +767,8 @@ fn renames_charge_references_before_modifying_the_candidate() {
 
 #[test]
 fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
+    use crate::probe::{self, Stage};
+
     let project = parse(concat!(
         "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
         "@track a\n  clip: c [0 - 4], name: first\n",
@@ -748,6 +777,7 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
     ))
     .unwrap();
     let proof = SessionProof::new(&project).unwrap();
+    let work = probe::scope();
     let editor = Editor::with_proof(project, 1, Some(&proof)).unwrap();
     let original = editor.project();
     let track = &original.tracks[1];
@@ -806,4 +836,66 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
     assert_eq!(linked.tracks[0].placements[0].pass.start, at(1));
     assert_eq!(linked.tracks[1].placements[1].pass.start, at(17));
     assert_eq!(linked.placement_groups, original.placement_groups);
+    assert_eq!(work.work(Stage::SessionBase), usize::from(probe::ENABLED));
+}
+
+#[test]
+fn deferred_placement_requires_proof_for_the_active_snapshot() {
+    use crate::probe::{self, Stage};
+
+    let base = parse(concat!(
+        "@project Song | swing: 0%\n@preset p | source: builtin\n",
+        "@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 1]\n",
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&base).unwrap();
+    let mut changed_clock = base.clone();
+    changed_clock.clock.swing = Some(-0.0);
+    let mut changed_ids = base.clone();
+    changed_ids.tracks[0].make_mut().id = TrackId(1000);
+    let mut copied_row = base.clone();
+    copied_row.tracks[0] = base.tracks[0].as_ref().clone().into();
+    let mut editor = Editor::with_proof(base, 1, Some(&proof)).unwrap();
+    let movement = |editor: &Editor| {
+        let row = &editor.project().tracks[0];
+        let mut gesture = editor.begin();
+        gesture
+            .push(Edit::Move {
+                id: row.placements[0].id,
+                to: row.id,
+                start: Position::from_quarters(Rational::from_i128(2)),
+                scope: Scope::Single,
+            })
+            .unwrap();
+        gesture
+    };
+    let can_defer = |editor: &Editor, proof: &SessionProof| {
+        editor
+            .defer_placement(&movement(editor), proof, 0, 0)
+            .unwrap()
+            .is_some()
+    };
+
+    for other in [changed_clock, changed_ids, copied_row] {
+        let other_editor = Editor::with_proof(other, 1, Some(&proof)).unwrap();
+        let other_proof = SessionProof::new(other_editor.project()).unwrap();
+        assert!(!can_defer(&editor, &other_proof));
+        assert!(!can_defer(&other_editor, &proof));
+        assert!(can_defer(&other_editor, &other_proof));
+    }
+
+    editor.commit(movement(&editor)).unwrap();
+    assert!(!can_defer(&editor, &proof));
+    let current = SessionProof::new(editor.project()).unwrap();
+    assert!(can_defer(&editor, &current));
+
+    editor.undo().unwrap();
+    let work = probe::scope();
+    assert!(can_defer(&editor, &proof));
+    assert_eq!(work.work(Stage::SessionBase), 0);
+    drop(work);
+
+    editor.redo().unwrap();
+    assert!(!can_defer(&editor, &proof));
 }
