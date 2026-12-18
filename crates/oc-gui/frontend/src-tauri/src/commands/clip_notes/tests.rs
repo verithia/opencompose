@@ -661,7 +661,10 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
     assert!(next.source.contains("A4 w // note"));
     assert!(next.source.contains("link: [move, duplicate] // both"));
     assert!(next.source.contains("formula: linear // target"));
-    let reopened = Candidate::parse(next.source).unwrap().document.project;
+    let reopened = Candidate::parse(next.source.into_inner())
+        .unwrap()
+        .document
+        .project;
     let uses = &reopened.tracks[0].placements;
     assert_eq!(
         reopened.placement_groups[0].members,

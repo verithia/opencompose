@@ -1089,7 +1089,7 @@ mod tests {
             let mut inner = state.lock_inner();
             inner.file_path = Some(parent.join("song.ocp"));
             inner.project.properties.tempo = 138.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.dirty = true;
         }
         let error = commit_batch_and_save(&state, "owner").unwrap_err();

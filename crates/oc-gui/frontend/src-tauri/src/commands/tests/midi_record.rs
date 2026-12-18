@@ -77,7 +77,7 @@ fn state() -> AppState {
             color: None,
         });
         inner.project = project;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         // A file-less MidiLive, so a test never rewrites the operator's
         // ~/.opencompose/midi.json.
         inner.midi_live = crate::midi_live::MidiLive::new(None);
@@ -204,7 +204,7 @@ fn the_arm_target_and_midi_take_follow_the_parked_cursor() {
             loop_quarters: 0.0,
             id: None,
         });
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties).unwrap();
         assert_eq!(
             crate::midi_record::view(&inner).target.as_deref(),
@@ -350,7 +350,7 @@ fn a_take_without_a_midi_input_is_refused() {
         let mut project = default_project();
         project.tracks.push(make_track("Lead"));
         inner.project = project;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.audio.recorder.armed = Some("Lead".into());
         // No input is selected: `MidiLive::new(None)` starts with no preference.
     }
@@ -506,7 +506,7 @@ fn a_take_over_no_clip_creates_a_pattern_and_places_its_clip() {
         let mut project = default_project();
         project.tracks.push(make_track("Lead"));
         inner.project = project;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.audio.recorder.armed = Some("Lead".into());
         inner.midi_live = crate::midi_live::MidiLive::new(None);
         inner

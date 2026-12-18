@@ -6765,7 +6765,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse(project).unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
     }
@@ -6853,7 +6853,7 @@ providers:
             &mut inner,
             PREVIEW_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base,
+            base.into_inner(),
         )
         .expect("the preview opens");
     }
@@ -7060,7 +7060,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(base)).unwrap();
             inner.project.properties.tempo = 128.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         assert!(state.lock_inner().check_revision(Some(base)).is_ok());
@@ -7079,7 +7079,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(base)).unwrap();
             inner.project.properties.tempo = 128.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let committed = transaction_commit(&state, "test").unwrap();
@@ -7105,7 +7105,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
 
@@ -7239,7 +7239,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 150.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let recovered = crate::commands::recover_panel_batch(&state)
@@ -7286,7 +7286,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 100.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -7297,7 +7297,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         let refused = guard_mutation(
@@ -7381,7 +7381,7 @@ providers:
         {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = 100.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -7406,7 +7406,7 @@ providers:
             let mut inner = state.lock_inner();
             inner.check_revision(Some(revision)).unwrap();
             inner.project.properties.tempo = 140.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
         }
         transaction_commit(&state, "test").unwrap();
@@ -8557,7 +8557,7 @@ providers:
                 .map(DesktopProjectBase::from_snapshot)
                 .unwrap();
             inner.project.properties.tempo += 5.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
             if tool == "transaction_commit" {
                 inner.commit_transaction().unwrap();

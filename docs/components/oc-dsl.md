@@ -23,6 +23,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   snapshots retain the clip-name map and store UTF-16 checkpoints and
   comments relative to each declaration. A complete source view binds those
   sections to absolute positions on demand.
+  Use `open_shared` when the caller already owns the input. The reader's
+  `shared_text()` and its borrowed `text()` view refer to one immutable
+  allocation. A later edit builds its own text and keeps older readers valid.
   A clip can grow or shrink without renumbering its siblings. The reader
   recycles vacant parser slots separately from the session's live IDs.
   New live IDs must be above the allocation watermark. A transfer between

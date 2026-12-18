@@ -307,7 +307,7 @@ pub(crate) fn replace_score_edit_source(
     source: String,
 ) -> StagedScoreEdit {
     let patch = stage_score_edit_reply(inner, old, &inner.project, &source);
-    inner.dsl_source = source;
+    inner.dsl_source = source.into();
     patch
 }
 
@@ -497,7 +497,7 @@ fn resync(
         let project = session.project_for(session.side).clone();
         let dsl_source = session.dsl_for(session.side).to_string();
         inner.project = project;
-        inner.dsl_source = dsl_source;
+        inner.dsl_source = dsl_source.into();
         return Err(crate::preview::READ_ONLY.to_string());
     }
     if matches!(options.presets, PresetValidation::Changed)

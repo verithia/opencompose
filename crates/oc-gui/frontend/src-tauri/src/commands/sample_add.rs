@@ -57,7 +57,7 @@ enum Target {
     },
     Authored {
         project: authored::Project,
-        source: String,
+        source: oc_dsl::authored::Shared<String>,
         track: Option<TrackId>,
     },
 }

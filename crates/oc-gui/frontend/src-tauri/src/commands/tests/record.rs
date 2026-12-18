@@ -67,7 +67,7 @@ fn state_with_backend(dir: &TempDir, backend: Arc<FakeBackend>) -> (AppState, Ar
         let mut project = crate::commands::tests::support::default_project();
         project.tracks.push(make_audio_track("vox"));
         inner.project = project;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.file_path = Some(dir.path().join("song.ocp"));
         inner.audio = crate::audio::AudioState::with_backend(backend.clone());
         inner.audio.ensure_input();
@@ -1200,7 +1200,7 @@ fn a_record_press_is_refused_while_a_preview_is_open() {
             &mut inner,
             VOX_QUIETER.to_string(),
             "track:vox".to_string(),
-            base,
+            base.into_inner(),
         )
         .expect("the preview opens");
         let error = record::start_inner(&mut inner, RATE).unwrap_err();
@@ -1249,7 +1249,7 @@ fn a_preview_cannot_interrupt_a_recording_and_the_take_commits() {
             &mut inner,
             VOX_QUIETER.to_string(),
             "track:vox".to_string(),
-            base.clone(),
+            base.to_string(),
         )
         .unwrap_err();
         assert_eq!(error, "Stop recording before previewing an edit.");

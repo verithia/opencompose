@@ -361,14 +361,17 @@ impl Candidate {
         super::history::prepare_step(current, text, project, source.into_complete(text))
     }
 
-    pub(super) fn open_snapshot(text: &str) -> Result<authored::OwnedEditSession, Issue> {
-        authored::OwnedEditSession::open(text, Default::default())
-            .map_err(|e| Issue::from(e).located(text))
+    pub(super) fn open_snapshot(text: String) -> Result<authored::OwnedEditSession, Issue> {
+        let text = authored::Shared::new(text);
+        authored::OwnedEditSession::open_shared(text.clone(), Default::default())
+            .map_err(|e| Issue::from(e).located(&text))
     }
 
     pub(super) fn retain_snapshot(&mut self, snapshot: Option<Snapshot>) {
         if let Some(session) = &mut self.document.session {
             session.snapshot = snapshot.map(|mut snapshot| {
+                debug_assert_eq!(self.source.as_str(), snapshot.reader.text());
+                self.source = snapshot.reader.shared_text();
                 snapshot.integrity = delta::Proof::new(&self.document.project, &snapshot.reader);
                 Arc::new(snapshot)
             });
@@ -417,7 +420,7 @@ impl Candidate {
         Self::from_local(
             Checked::new(project.clone()).ok()?,
             previous,
-            source,
+            &source,
             Owner::Track(index),
         )
     }
@@ -495,16 +498,16 @@ impl Candidate {
             })?;
         let checked = Checked::new(project.clone()).ok()?;
         super::delta::check_watermark(checked.last_id()).ok()?;
-        Self::from_local(checked, session, source.to_owned(), owner)
+        Self::from_local(checked, session, source, owner)
     }
 
     fn from_local(
         checked: Checked,
         previous: &ClipSession,
-        source: String,
+        source: &str,
         owner: Owner,
     ) -> Option<Self> {
-        let reader = previous.snapshot.as_ref()?.reader.refresh(&source)?;
+        let reader = previous.snapshot.as_ref()?.reader.refresh(source)?;
         Self::finish_local(checked, previous, reader, owner, None, None)
     }
 
@@ -555,7 +558,7 @@ impl Candidate {
         };
         let mut next = Self::prepare_checked(
             Ok(checked.validated().reusing(Some(previous))),
-            reader.text().to_owned(),
+            reader.shared_text(),
             warnings,
         );
         let integrity = old
@@ -586,7 +589,7 @@ pub(crate) struct EditSource(EditText);
 
 enum EditText {
     Indexed(Arc<Snapshot>),
-    Plain(String),
+    Plain(authored::Shared<String>),
 }
 
 impl EditSource {
@@ -607,7 +610,7 @@ impl EditSource {
             .as_ref()?
             .snapshot
             .as_ref()?;
-        (snapshot.reader.text().len() == inner.dsl_source.len()).then_some(snapshot)
+        std::ptr::eq(snapshot.reader.text(), inner.dsl_source.as_str()).then_some(snapshot)
     }
 
     /// Only external document evidence needs the exact file SHA-256. Share

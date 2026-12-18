@@ -80,7 +80,7 @@ impl Rig {
         self.app.state::<AppState>().inner()
     }
     fn source(&self) -> String {
-        self.state().lock_inner().dsl_source.clone()
+        self.state().lock_inner().dsl_source.to_string()
     }
     fn revision(&self) -> u64 {
         self.state().lock_inner().revision

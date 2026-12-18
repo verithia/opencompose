@@ -1235,6 +1235,7 @@ impl AppStateInner {
             }
             match saved.map_or_else(|| self.undo.clip_head(), |result| result.map(Some)) {
                 Ok(Some(head)) if head.source == self.dsl_source => {
+                    self.dsl_source = head.source;
                     self.authored = Some(head.document);
                     if let Some(doc) = &mut self.authored {
                         doc.project.revision = self.revision;

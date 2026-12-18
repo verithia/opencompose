@@ -251,11 +251,11 @@ fn the_agent_flow_takes_a_reference_to_a_finished_part() {
             &mut inner,
             edited_dsl,
             "track:melody".into(),
-            before.clone(),
+            before.to_string(),
         )
     }
     .expect("the second-round edit applies");
-    let diff = diff_dsl(before, applied.dsl_source.clone());
+    let diff = diff_dsl(before.into_inner(), applied.dsl_source.clone());
     let mut changed: Vec<(&str, &str)> = Vec::new();
     for hunk in &diff.hunks {
         for line in &hunk.lines {

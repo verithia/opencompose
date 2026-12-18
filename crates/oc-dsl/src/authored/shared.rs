@@ -71,6 +71,44 @@ impl<T: PartialEq> PartialEq for Shared<T> {
     }
 }
 
+// At a text boundary, compare the bytes without allocating a temporary
+// handle. Two shared publications still take the pointer path above.
+impl PartialEq<String> for Shared<String> {
+    fn eq(&self, text: &String) -> bool {
+        self.as_str() == text
+    }
+}
+
+impl PartialEq<Shared<String>> for String {
+    fn eq(&self, text: &Shared<String>) -> bool {
+        self == text.as_str()
+    }
+}
+
+impl PartialEq<&str> for Shared<String> {
+    fn eq(&self, text: &&str) -> bool {
+        self.as_str() == *text
+    }
+}
+
+impl From<&str> for Shared<String> {
+    fn from(text: &str) -> Self {
+        Self::new(text.to_owned())
+    }
+}
+
+impl AsRef<[u8]> for Shared<String> {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Shared<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)

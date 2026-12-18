@@ -319,7 +319,7 @@ fn occurrence_factor_keeps_the_original_recipe_and_forks_only_on_change() {
     let mut inner = state.lock_inner();
     assert_eq!(inner.undo.applied_level(), 1);
     assert_eq!(inner.dsl_source.matches("// keep").count(), 1);
-    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
     assert_eq!(
         reopened.document.project.presets[1].effects[0].chain[0].attributes,
         chain[0].attributes

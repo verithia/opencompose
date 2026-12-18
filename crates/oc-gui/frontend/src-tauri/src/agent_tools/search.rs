@@ -133,7 +133,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse(project).unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
     }

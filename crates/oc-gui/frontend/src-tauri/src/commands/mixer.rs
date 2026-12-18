@@ -1478,7 +1478,7 @@ mod tests {
             // otherwise the first commit would diff against a raw parse.
             inner.project = oc_dsl::parse(SONG).unwrap();
             oc_dsl::instruments::apply_defaults(&mut inner.project);
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
     }
@@ -1513,7 +1513,7 @@ mod tests {
         .unwrap();
         inner.project = base;
         oc_dsl::instruments::apply_defaults(&mut inner.project);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         let revision = inner.revision;
 
         begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
@@ -1540,7 +1540,7 @@ mod tests {
         let mut second = inner.project.tracks[0].clone();
         second.name = "b".into();
         inner.project.tracks.push(second);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
         update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
         assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);

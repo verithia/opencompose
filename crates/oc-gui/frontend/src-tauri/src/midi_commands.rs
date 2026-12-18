@@ -498,7 +498,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = project;
-            inner.dsl_source = source.to_owned();
+            inner.dsl_source = source.to_owned().into();
             inner.file_path = Some(path.to_path_buf());
         }
         state

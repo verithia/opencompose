@@ -51,7 +51,7 @@ fn state_with_chain() -> AppStateInner {
     let mut inner = test_state();
     inner.project = oc_dsl::parse(CHAIN).unwrap();
     oc_dsl::validate(&inner.project).unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 

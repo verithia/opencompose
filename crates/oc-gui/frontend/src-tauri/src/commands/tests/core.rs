@@ -566,7 +566,7 @@ fn project_replacement_does_not_reuse_same_named_clap_preset() {
 fn performance_edit_is_atomic_stale_checked_and_undoable() {
     let mut inner = test_state();
     inner.project = oc_dsl::parse("@project\n@track t | instrument: piano/acoustic_grand\n  performance: { @0.125 ch2 note_on 60 90; @1.125 ch2 note_off 60 37; }\n").unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     let original = inner.project.clone();
     let expected = original.tracks[0].performance.as_ref().unwrap().events[1].clone();
     let mut replacement = expected.clone();
@@ -2996,7 +2996,7 @@ fn synth_automation_lane_name_matches_the_frontend_encoder() {
 fn synth_automation_gesture_writes_one_lane_as_one_undo_entry() {
     let mut inner = test_state();
     inner.project = synth_automation_project();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
 
     begin_synth_param_gesture_inner(&mut inner, "Lead", 0, "filter.cutoff").unwrap();
     // Several drag samples, as a real pointer drag produces.
@@ -3085,7 +3085,7 @@ fn removing_synth_automation_is_one_undo_entry() {
 "#,
     )
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
 
     remove_synth_param_automation_inner(&mut inner, 0, "filter.cutoff").unwrap();
     assert!(inner.project.tracks[0].automation_count() == 0);
@@ -3809,7 +3809,7 @@ fn pattern_clip_slip_project() -> crate::state::AppStateInner {
 "#,
     )
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -4024,7 +4024,7 @@ fn pattern_clip_loop_preserves_the_declared_silent_tail_when_split_at_a_seam() {
 "#,
     )
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     assert_eq!(inner.project.patterns[0].content_quarters(), 5.5);
     assert_eq!(
         set_pattern_clip_loop_inner(&mut inner, 0, 0, Some(6.25)).unwrap_err(),
@@ -4098,7 +4098,7 @@ fn pattern_clip_window_project(
     let clip = inner.project.tracks[0].pattern_clip_mut(0).unwrap();
     clip.offset_quarters = offset;
     clip.loop_quarters = loop_quarters;
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -4327,7 +4327,7 @@ fn performance_clip_project() -> crate::state::AppStateInner {
 "#,
     )
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -4351,7 +4351,7 @@ fn clip_on_a_performance_track_project(notes: &str) -> crate::state::AppStateInn
 "#
     ))
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -4508,7 +4508,7 @@ fn moving_a_phrase_onto_a_performance_track_is_refused() {
 "#,
     )
     .unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     let before = inner.project.clone();
 
     let error = move_phrase_inner(&mut inner, 1, 0, 0, ast::BarBeat::new(3, 1, 0)).unwrap_err();
@@ -4548,7 +4548,8 @@ fn the_agent_edit_path_refuses_a_clip_on_a_performance_track() {
     );
 
     let expected = inner.dsl_source.clone();
-    let error = apply_edit_to_project(&mut inner, edit, "track:perf".into(), expected).unwrap_err();
+    let error = apply_edit_to_project(&mut inner, edit, "track:perf".into(), expected.into_inner())
+        .unwrap_err();
     assert!(
         error.contains("performance commands cannot coexist"),
         "{error}"

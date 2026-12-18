@@ -148,7 +148,7 @@ fn reopen(project: &ast::Project, info: &[oc_host::PluginInfo]) -> Arc<crate::st
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(&dsl).expect("the serialized project parses");
-        inner.dsl_source = dsl;
+        inner.dsl_source = dsl.into();
         inner.scanned_plugins = info.to_vec();
     }
     state

@@ -42,7 +42,11 @@ impl ClipClockRequest {
             .map_err(ClipClockError::Invalid)
     }
 
-    fn stage(&self, previous: &Project, source: String) -> Result<Candidate, ClipClockError> {
+    fn stage(
+        &self,
+        previous: &Project,
+        source: oc_dsl::authored::Shared<String>,
+    ) -> Result<Candidate, ClipClockError> {
         let properties = previous.properties();
         // A map point at the origin takes precedence. Changing the hidden
         // base value would appear to succeed without changing the clock.
@@ -72,6 +76,7 @@ impl ClipClockRequest {
             return Err(ClipClockError::Mapped);
         }
         let mut project = previous.clone();
+        let source = source.into_inner();
         let next = if unchanged {
             source
         } else {
@@ -273,7 +278,7 @@ mod tests {
                 denominator: 4,
             },
         );
-        assert!(shorter.stage(&previous, source).is_err());
+        assert!(shorter.stage(&previous, source.into()).is_err());
         assert_eq!(inner.dsl_source, SONG);
         assert_eq!(inner.undo.applied_level(), 0);
     }
@@ -294,7 +299,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                request(&inner, edit).stage(&project, text.clone()),
+                request(&inner, edit).stage(&project, text.clone().into()),
                 Err(ClipClockError::Mapped)
             ));
         }

@@ -356,12 +356,12 @@ impl From<Finding> for Issue {
 pub(crate) struct Candidate {
     pub document: ClipDocument,
     pub score: ast::Project,
-    pub source: String,
+    pub source: authored::Shared<String>,
     pub warnings: Vec<Issue>,
 }
 
 struct VerifiedSource {
-    source: String,
+    source: authored::Shared<String>,
     warnings: Vec<Issue>,
     canonical_digest: [u8; 32],
     snapshot: Option<local::Snapshot>,
@@ -395,13 +395,13 @@ type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
-        let snapshot = Self::open_snapshot(&source)?;
-        let document = snapshot.document(&source).expect("opened source");
+        let snapshot = Self::open_snapshot(source)?;
+        let document = snapshot.document(snapshot.text()).expect("opened source");
         let (warnings, validation) = Self::validated_reader(&document)?;
         let project = document.project;
         let canonical = authored::serialize(&project);
         let digest = Sha256::digest(&canonical).into();
-        let mut candidate = Self::prepare_validated(project, source, warnings);
+        let mut candidate = Self::prepare_validated(project, snapshot.shared_text(), warnings);
         candidate.document.canonical_digest = Some(digest);
         candidate.retain_snapshot(Some(local::Snapshot::new(
             snapshot,
@@ -454,7 +454,7 @@ impl Candidate {
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        Self::read_replacement(source, previous, None, |_| Ok(None))
+        Self::read_replacement(Self::open_snapshot(source)?, previous, |_| Ok(None))
     }
 
     /// Reuse the installed reader only for the exact source and project it
@@ -501,22 +501,18 @@ impl Candidate {
         {
             return Ok(local);
         }
-        let source = snapshot
-            .as_ref()
-            .map_or_else(|| patch.render(original), |reader| reader.text().to_owned());
-        Self::read_replacement(source, &previous.project, snapshot, locate)
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => Self::open_snapshot(patch.render(original))?,
+        };
+        Self::read_replacement(snapshot, &previous.project, locate)
     }
 
     fn read_replacement(
-        source: String,
+        snapshot: authored::OwnedEditSession,
         previous: &authored::Project,
-        snapshot: Option<authored::OwnedEditSession>,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        let snapshot = match snapshot {
-            Some(snapshot) => snapshot,
-            None => Self::open_snapshot(&source)?,
-        };
         let (snapshot, checked) = snapshot.with_document(|input| {
             Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
         });
@@ -525,7 +521,7 @@ impl Candidate {
             .reconcile_with_anchor(previous, anchor)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         let canonical = authored::serialize(&project);
-        let mut next = Self::prepare_validated(project, source, warnings);
+        let mut next = Self::prepare_validated(project, snapshot.shared_text(), warnings);
         next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
         next.retain_snapshot(Some(local::Snapshot::new(
             snapshot,
@@ -615,7 +611,8 @@ impl Candidate {
             })
             .map_err(Issue::from)?;
         let verified = result?;
-        let mut candidate = Self::prepare_reference(project, verified.source, verified.warnings);
+        let mut candidate =
+            Self::prepare_reference(project, verified.source.into_inner(), verified.warnings);
         candidate.document.canonical_digest = Some(verified.canonical_digest);
         Ok(candidate)
     }
@@ -637,7 +634,7 @@ impl Candidate {
         }
         let (warnings, validation) = Self::validated_reader(document)?;
         let mut verified =
-            Self::check_roundtrip(source, warnings, &document.project, canonical, None)?;
+            Self::check_roundtrip(source.into(), warnings, &document.project, canonical, None)?;
         verified.snapshot = match preview {
             PreviewSource::Indexed(session) => Some(local::Snapshot::new(
                 authored::OwnedEditSession::from_session(session),
@@ -651,11 +648,10 @@ impl Candidate {
     }
 
     fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {
-        let (snapshot, result) =
-            Self::open_snapshot(&source)?.with_document(Self::validated_reader);
+        let (snapshot, result) = Self::open_snapshot(source)?.with_document(Self::validated_reader);
         let (warnings, validation) = result?;
         Self::check_roundtrip(
-            source,
+            snapshot.shared_text(),
             warnings,
             snapshot.project(),
             canonical,
@@ -668,7 +664,7 @@ impl Candidate {
     }
 
     fn check_roundtrip(
-        source: String,
+        source: authored::Shared<String>,
         warnings: Vec<Issue>,
         parsed: &authored::Project,
         canonical: &str,
@@ -690,7 +686,11 @@ impl Candidate {
 
     /// The source itself, or a copy that reopens to the same canonical
     /// text, passed semantic validation without error.
-    fn prepare_validated(project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+    fn prepare_validated(
+        project: authored::Project,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
         Self::prepare_checked(
             Checked::new(project).map(Checked::validated),
             source,
@@ -706,10 +706,14 @@ impl Candidate {
         warnings: Vec<Issue>,
     ) -> Self {
         let lowered = project.prepare_playback();
-        Self::prepare_lowered(project, lowered, source, warnings)
+        Self::prepare_lowered(project, lowered, source.into(), warnings)
     }
 
-    fn prepare_checked(checked: Session, source: String, warnings: Vec<Issue>) -> Self {
+    fn prepare_checked(
+        checked: Session,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
         let (project, lowered, session) = match checked {
             Ok(checked) => {
                 let prepared = checked.prepare();
@@ -725,7 +729,7 @@ impl Candidate {
     fn prepare_lowered(
         project: authored::Project,
         lowered: Result<ast::Project, LowerError>,
-        source: String,
+        source: authored::Shared<String>,
         warnings: Vec<Issue>,
     ) -> Self {
         let dormant: std::collections::HashSet<_> = warnings
@@ -978,6 +982,7 @@ impl AppStateInner {
                 .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
         {
             next.document = batch.authored.as_ref().ok_or("Workspace changed")?.clone();
+            next.source = batch.dsl_source.clone();
             next.score = batch.project.clone();
         } else if current.same_content(&next.document) {
             // Comments and formatting never replace the established identities.
@@ -1118,17 +1123,21 @@ impl AppStateInner {
             .max(next.document.project.identity_high_water);
         // An inverse proposal and an undo can both return to the base. Preserve
         // its identities and leave earlier provisional steps available to undo.
-        let (authored, score) = if let Some(batch) = &mut self.transaction
+        let (authored, score, source) = if let Some(batch) = &mut self.transaction
             && next
                 .document
                 .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
         {
             batch.clip_entry = None;
-            (batch.authored.clone(), batch.project.clone())
+            (
+                batch.authored.clone(),
+                batch.project.clone(),
+                batch.dsl_source.clone(),
+            )
         } else {
-            (Some(next.document), next.score)
+            (Some(next.document), next.score, next.source)
         };
-        let previous = self.replace_document(authored, score, next.source);
+        let previous = self.replace_document(authored, score, source);
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }

@@ -189,8 +189,8 @@ fn execute_edit(state: State<'_, AppState>, args: EditArgs) -> Result<Value, Str
         return Ok(json!({"ok":false,"code":"clip.base_unavailable"}));
     }
     let expected = match args.expected_dsl {
-        Some(expected) => expected,
-        None => commands::get_dsl_source(state.clone())?,
+        Some(expected) => expected.into(),
+        None => state.lock_inner().dsl_source.clone(),
     };
     let check = commands::ai_validate_edit(args.dsl.clone(), args.path.clone(), state.clone())?;
     if !check.valid {

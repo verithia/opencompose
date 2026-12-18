@@ -198,7 +198,7 @@ pub(crate) fn create_project_in(
         let source = oc_dsl::serialize(&project);
         create_project_file(lease, &source)?;
         Some(ProjectText {
-            source,
+            source: source.into(),
             parsed: project.clone(),
             authored: None,
         })
@@ -248,7 +248,7 @@ pub(crate) fn create_starter_project_in(
     create_project_file(&mut lease, &source)
         .map_err(|error| ProjectError::other(format!("Cannot create starter. {error}")))?;
     let text = Some(ProjectText {
-        source,
+        source: source.into(),
         parsed: project.clone(),
         authored: None,
     });
@@ -659,7 +659,7 @@ pub(crate) fn install_requested_score_leased(
 /// The text travels beside its parse so the installer can tell whether the
 /// document it installs still describes the file.
 pub(crate) struct ProjectText {
-    pub(crate) source: String,
+    pub(crate) source: oc_dsl::authored::Shared<String>,
     pub(crate) parsed: Project,
     pub(crate) authored: Option<crate::state::clip_document::ClipDocument>,
 }
@@ -678,7 +678,7 @@ pub(crate) fn parse_project_source(source: String) -> Result<(Project, ProjectTe
     Ok((
         project,
         ProjectText {
-            source,
+            source: source.into(),
             parsed,
             authored: None,
         },
@@ -1049,7 +1049,7 @@ fn replace_project_unchecked_with_lease(
     // the AST and the file stays valid.
     let dsl_source = match text {
         Some(text) if text.authored.is_some() || text.parsed == project => text.source,
-        _ => oc_dsl::serialize(&project),
+        _ => oc_dsl::serialize(&project).into(),
     };
     // Restoring a recovery copy supplies document text, not new evidence
     // about the file on disk. Preserve the observed base for that path.
@@ -1115,7 +1115,7 @@ pub(crate) fn install_document(
     project: Project,
     dsl_source: String,
 ) {
-    install_document_with(inner, project, dsl_source, true);
+    install_document_with(inner, project, dsl_source.into(), true);
 }
 
 /// Install a document, optionally leaving the warm-up to the caller.
@@ -1126,7 +1126,7 @@ pub(crate) fn install_document(
 pub(crate) fn install_document_with(
     inner: &mut crate::state::AppStateInner,
     project: Project,
-    dsl_source: String,
+    dsl_source: oc_dsl::authored::Shared<String>,
     preload: bool,
 ) {
     inner.audio.retire_owned_effect_touches();
@@ -1206,7 +1206,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
     document: SaveDocument,
-    pub(crate) dsl_source: String,
+    pub(crate) dsl_source: oc_dsl::authored::Shared<String>,
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
     pub(crate) old_path: Option<PathBuf>,
@@ -1463,7 +1463,7 @@ fn stage_save(
             )?;
             if let Some((rewritten, source)) = prepared.rewritten {
                 **project = rewritten;
-                request.dsl_source = source;
+                request.dsl_source = source.into();
                 *relocated = true;
             }
             prepared.file
@@ -1939,7 +1939,7 @@ fn project_if_changed(
 #[tauri::command]
 pub fn get_dsl_source(state: State<AppState>) -> Result<String, String> {
     let inner = state.lock_inner();
-    Ok(inner.dsl_source.clone())
+    Ok(inner.dsl_source.to_string())
 }
 
 #[tauri::command]
@@ -1982,7 +1982,7 @@ pub(crate) fn restore_dsl_with_undo(
         inner.project = old_project;
         return Err(error);
     }
-    inner.dsl_source = source;
+    inner.dsl_source = source.into();
     Ok(snapshot(&*inner))
 }
 

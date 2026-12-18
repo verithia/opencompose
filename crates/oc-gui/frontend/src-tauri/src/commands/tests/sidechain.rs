@@ -38,7 +38,7 @@ fn chain_state() -> AppStateInner {
     let mut inner = test_state();
     inner.project = oc_dsl::parse(CHAIN).unwrap();
     oc_dsl::validate(&inner.project).unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner
 }
 
@@ -229,7 +229,7 @@ fn changing_a_compressor_key_replaces_the_explicit_route_and_preserves_the_send(
     ))
     .unwrap();
     oc_dsl::validate(&inner.project).unwrap();
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     let output = inner.project.tracks[1].mix.output.clone();
     assert_eq!(inner.project.buses[1].input_routes.len(), 1);
     for source in [Some("lead"), None] {

@@ -444,7 +444,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse(BEFORE).unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.file_path = Some(path.clone());
         }
         record_user(&state, &store, &id, "first");
@@ -571,7 +571,10 @@ mod tests {
             snapshot["edit_patch"]["score"]["tracks"]["changed"],
             json!([])
         );
-        assert_ne!(snapshot["dsl_source"], state.lock_inner().dsl_source);
+        assert_ne!(
+            snapshot["dsl_source"],
+            state.lock_inner().dsl_source.as_str()
+        );
         assert!(unsaved.is_none());
         {
             let inner = state.lock_inner();
@@ -1155,9 +1158,9 @@ mod tests {
             let mut inner = state.lock_inner();
             inner.preview = Some(crate::preview::PreviewSession {
                 base_project: inner.project.clone(),
-                base_dsl: inner.dsl_source.clone(),
+                base_dsl: inner.dsl_source.to_string(),
                 proposal_project: inner.project.clone(),
-                proposal_dsl: inner.dsl_source.clone(),
+                proposal_dsl: inner.dsl_source.to_string(),
                 subtree_dsl: String::new(),
                 side: crate::preview::PreviewSide::Base,
                 target_path: "project".into(),
@@ -1184,7 +1187,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = oc_dsl::parse(BEFORE).unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.file_path = Some(path);
         }
         record_user(&state, &store, &id, "first");

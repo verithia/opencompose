@@ -8,7 +8,7 @@ pub(crate) fn state_with_project(source: &str, dir: &std::path::Path) -> crate::
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(source).unwrap();
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.file_path = Some(dir.join("song.ocp"));
         inner.audio.soundfont_path = None;
     }

@@ -209,7 +209,7 @@ fn authored_master_detector_keeps_the_main_send_and_reopens() {
         "master.fx(duck).sidechain1"
     );
     let mut inner = state.lock_inner();
-    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
     assert_eq!(sends(&reopened.document.project), sends(&changed));
     let key = reopened.score.master.unwrap().effects[0]
         .sidechain_source
@@ -330,7 +330,7 @@ fn authored_detector_targets_the_selected_numbered_or_named_output() {
             format!("clip(returns).aux.out({address}).fx(duck).sidechain1")
         );
         let mut inner = state.lock_inner();
-        let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+        let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
         assert_eq!(sends(&reopened.document.project), sends(&changed));
         assert_eq!(inner.undo.applied_level(), 1);
         inner.undo_step().unwrap();
@@ -506,7 +506,7 @@ fn new_bus_and_parallel_send_publish_as_one_edit_from_no_buses() {
     assert!(edited.contains("clip: song [1 - 2] // second\r\n@bus \"Room 北\"\r\n"));
     assert!(edited.contains("C4 q // note\r\n"));
     assert!(!edited.replace("\r\n", "").contains('\n'));
-    let reopened = Candidate::parse(edited.clone()).unwrap();
+    let reopened = Candidate::parse(edited.to_string()).unwrap();
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(sends(&reopened.document.project), sends(&changed));
     inner.undo_step().unwrap();
@@ -683,7 +683,7 @@ fn sibling_key_retarget_replaces_one_logical_send_even_when_the_receiver_is_copi
         assert_eq!(inner.undo.applied_level(), 1);
         let edited = inner.dsl_source.clone();
         assert_eq!(edited.matches("// key").count(), 1);
-        let reopened = Candidate::parse(edited.clone()).unwrap();
+        let reopened = Candidate::parse(edited.to_string()).unwrap();
         assert!(reopened.document.playback_gap.is_none());
         let project = &reopened.document.project;
         assert_eq!(sends(project), sends(&doc));
@@ -768,7 +768,7 @@ fn occurrence_send_level_preserves_both_definition_wide_receivers_and_other_plac
     assert_eq!(isolated_sends(&doc), expected);
     let mut inner = state.lock_inner();
     assert_eq!(inner.undo.applied_level(), 1);
-    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
     assert_eq!(isolated_sends(&reopened.document.project), expected);
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);

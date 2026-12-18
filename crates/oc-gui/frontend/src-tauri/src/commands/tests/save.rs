@@ -64,7 +64,7 @@ fn history_relocation_blocks_replacement_and_both_phases_of_save() {
     {
         let mut inner = state.lock_inner();
         inner.project.name = Some("Unsaved".into());
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         assert!(crate::project_persist::flush(&mut inner).is_err());
     }
@@ -88,7 +88,7 @@ fn a_save_refuses_a_project_file_changed_outside_the_app() {
     {
         let mut inner = state.lock_inner();
         inner.project.name = Some("Local edit".into());
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     let error = save_document(None, &state, None)
         .err()
@@ -133,7 +133,7 @@ fn score_save_as_recovers_after_its_original_folder_moves() {
         inner.audio.set_automatic_preload(false);
         crate::commands::open_project(&mut inner, SONG, Some(original.clone())).unwrap();
         inner.project.properties.tempo = 130.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
     }
@@ -345,7 +345,7 @@ fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
     let revision = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 130.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
         inner.revision
@@ -358,7 +358,7 @@ fn an_agent_flush_supplies_the_next_desktop_save_with_the_current_file_base() {
     {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 140.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
     }
@@ -453,7 +453,7 @@ fn save_as_adopts_library_patch_paths_and_keeps_them_on_the_next_save() {
     let reference = {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(&source).unwrap();
-        inner.dsl_source = source;
+        inner.dsl_source = source.into();
         render(&inner.project, dir.path())
     };
 
@@ -794,7 +794,7 @@ fn stale_in_place_score_cannot_replace_a_newer_save() {
     let expected = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
         inner.dsl_source.clone()
@@ -847,7 +847,7 @@ fn check_overlapping_copies(older_name: &str, newer_name: &str) {
         let edit = |tempo| {
             let mut inner = state.lock_inner();
             inner.project.properties.tempo = tempo;
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.bump_revision();
             inner.dirty = true;
         };
@@ -991,7 +991,7 @@ fn stale_copy_cannot_replace_a_newer_save_after_opening_another_project() {
     let expected = {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.bump_revision();
         inner.dirty = true;
         inner.dsl_source.clone()
@@ -1192,7 +1192,7 @@ fn an_edit_during_the_write_keeps_the_newer_document_dirty() {
     {
         let mut inner = state.lock_inner();
         inner.project.properties.tempo = 141.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
     }
@@ -1265,7 +1265,7 @@ fn an_agent_batch_opened_during_the_write_keeps_the_document_dirty() {
             .begin_transaction("turn".into(), "panel:t".into())
             .unwrap();
         inner.project.properties.tempo = 142.0;
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         // The batch owns the bump: the revision stays at the captured one.
         inner.bump_revision();

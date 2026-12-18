@@ -216,7 +216,7 @@ fn linked_edits_preserve_identity_comments_and_implicit_onsets_through_reopen_an
     ] {
         assert!(source.contains(unchanged), "{source}");
     }
-    let reopened = Candidate::parse(source.clone()).unwrap();
+    let reopened = Candidate::parse(source.to_string()).unwrap();
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(
         oc_dsl::authored::serialize(&reopened.document.project),
@@ -337,7 +337,7 @@ fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
     assert!(source.contains("@1q 0.4 // Keep.\r\n"));
     assert!(source.contains("@3q 0.8 // Tail.\r\n"));
     assert!(!source.replace("\r\n", "").contains('\n'));
-    let reopened = Candidate::parse(source.clone()).unwrap();
+    let reopened = Candidate::parse(source.to_string()).unwrap();
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(
         points(&reopened.document.project, 0)[2].curvature,

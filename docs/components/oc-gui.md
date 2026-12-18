@@ -167,6 +167,12 @@ An unrelated snapshot, including one with the same byte length, cannot claim
 that receipt. A local authored change can still affect several playback
 tracks through automation and routing. Compute those changes independently.
 
+The reader and the installed source share a `Shared<String>` handle.
+Capture the handle for a save, an agent turn or a transaction. A journal
+head, undo to the batch base and rollback must restore the source paired
+with the selected reader. Equal length does not establish that pairing.
+The desktop checks allocation identity before using the index.
+
 Agent extraction and external commit evidence share a lazy SHA-256 of the
 exact source for one indexed publication. A formatting-only edit creates a
 new cache. Capture the immutable reader under the state lock and compute
@@ -212,6 +218,13 @@ document under the same document guard.
 Opening, replacing or recovering a document can supply a complete snapshot.
 During a drag, the editor moves a local preview. Release submits one operation
 for all selected notes in the gesture.
+
+The DSL editor indexes highlighted lines in groups of 128. An accepted
+reply on the exact base identifies the affected ranges in UTF-16 units.
+Repaint their complete lines and keep the DOM nodes between disjoint edits.
+An unrelated load, a missed reply or a raw textarea draft has no such proof.
+Use a text comparison in that case. The placement menu tracks entries by
+row and refreshes labels only for rows whose names or placements changed.
 
 The DSL editor can submit a `SourcePatch` with the draft's exact document base,
 the base source length and ordered text splices. Each splice gives the number of

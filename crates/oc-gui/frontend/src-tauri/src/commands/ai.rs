@@ -71,7 +71,7 @@ fn validate_clip(
         Ok(candidate) => oc_dsl::ai::ValidationResult {
             valid: true,
             errors: vec![],
-            parsed_dsl: Some(candidate.source),
+            parsed_dsl: Some(candidate.source.into_inner()),
             warnings: crate::agent_tools::warnings::WarningPage::preview(&candidate.warnings),
         },
         Err(error) => oc_dsl::ai::ValidationResult {
@@ -195,7 +195,7 @@ pub fn apply_edit_to_project(
     target_path: String,
     expected_dsl: String,
 ) -> Result<ProjectSnapshot, String> {
-    apply_agent_score_edit(inner, new_dsl, target_path, expected_dsl)?;
+    apply_agent_score_edit(inner, new_dsl, target_path, expected_dsl.into())?;
     Ok(snapshot(inner))
 }
 
@@ -203,7 +203,7 @@ pub(crate) fn apply_agent_score_edit(
     inner: &mut crate::state::AppStateInner,
     new_dsl: String,
     target_path: String,
-    expected_dsl: String,
+    expected_dsl: oc_dsl::authored::Shared<String>,
 ) -> Result<(), String> {
     // Applying straight from a proposal would land on whichever preview side is
     // on screen; the preview must be accepted or declined first.

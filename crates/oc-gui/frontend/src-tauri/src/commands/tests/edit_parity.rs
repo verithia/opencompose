@@ -45,7 +45,7 @@ fn outcome(result: Result<Candidate, Issue>) -> Outcome {
             project: c.document.project,
             gap: c.document.playback_gap,
             dormant: c.document.dormant_hosted_automation,
-            source: c.source,
+            source: c.source.into_inner(),
             score: c.score,
         })),
         Err(issue) => Outcome::Refused(serde_json::to_value(issue).unwrap()),
@@ -237,7 +237,7 @@ fn ordinary_edits_on_the_large_project_lower_like_the_reference_path() {
         let document = inner.authored.as_ref().unwrap();
         let reference = Candidate::prepare_reference(
             document.project.clone(),
-            inner.dsl_source.clone(),
+            inner.dsl_source.to_string(),
             vec![],
         );
         assert_eq!(reference.score, inner.project, "{kind:?}");

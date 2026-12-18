@@ -537,7 +537,7 @@ mod tests {
             let mut inner = state.lock_inner();
             inner.project = super::super::project::new_project_document("Handoff".into());
             let path = root.join("destination.ocp");
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             fs::write(&path, &inner.dsl_source).unwrap();
             inner.file_path = Some(path);
         }

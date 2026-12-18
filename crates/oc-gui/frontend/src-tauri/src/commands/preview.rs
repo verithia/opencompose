@@ -129,7 +129,7 @@ pub fn begin_inner(
     let base_project = inner.project.clone();
     let highlight = crate::preview::highlight(&base_project, &proposal_project);
     let session = PreviewSession {
-        base_dsl: inner.dsl_source.clone(),
+        base_dsl: inner.dsl_source.to_string(),
         base_project,
         proposal_project: proposal_project.clone(),
         proposal_dsl: applied.dsl_text.clone(),
@@ -212,7 +212,7 @@ pub fn accept_inner(inner: &mut AppStateInner) -> Result<ProjectSnapshot, String
         // committed status and history without resending unchanged data.
         retain_visible_side(inner);
     }
-    inner.dsl_source = proposal_dsl;
+    inner.dsl_source = proposal_dsl.into();
     if let Err(reason) = inner.undo.push(
         base_project,
         &proposal_project,

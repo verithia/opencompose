@@ -120,7 +120,7 @@ struct Observed {
 fn observe(inner: &AppStateInner) -> Observed {
     Observed {
         project: inner.project.clone(),
-        dsl: inner.dsl_source.clone(),
+        dsl: inner.dsl_source.to_string(),
         revision: inner.revision,
         content_epoch: inner.content_epoch,
         render_generation: inner.render_generation,
@@ -691,7 +691,7 @@ fn legacy_synth_begin_and_failed_first_point_do_not_migrate_or_change_patch() {
     let state = loaded();
     let mut inner = state.lock_inner();
     inner.project.properties.automation_normalization = None;
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner.undo.begin_gesture(UndoScope::Project);
     let original = inner.project.clone();
     let dsl = inner.dsl_source.clone();

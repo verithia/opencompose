@@ -1513,7 +1513,7 @@ pub struct AppStateInner {
     pub(crate) route_facts: Option<clip_document::PreparedRouteFacts>,
     pub(crate) saved_clip: clip_document::SavedClip,
     pub project: Project,
-    pub dsl_source: String,
+    pub dsl_source: oc_dsl::authored::Shared<String>,
     pub(crate) score_edit_reply:
         std::cell::RefCell<Option<crate::commands::shared::ScoreEditReceipt>>,
     pub file_path: Option<PathBuf>,
@@ -1657,7 +1657,7 @@ pub(crate) type SourceEdit = (std::ops::Range<usize>, std::ops::Range<usize>);
 pub(crate) struct PreviousDocument {
     pub(crate) authored: Option<clip_document::ClipDocument>,
     pub(crate) project: Project,
-    pub(crate) source: String,
+    pub(crate) source: oc_dsl::authored::Shared<String>,
     source_edits: Option<SourceEditReceipt>,
 }
 
@@ -1685,7 +1685,7 @@ impl AppStateInner {
         &mut self,
         authored: Option<clip_document::ClipDocument>,
         project: Project,
-        source: String,
+        source: oc_dsl::authored::Shared<String>,
     ) -> PreviousDocument {
         let previous = std::mem::replace(&mut self.project, project);
         PreviousDocument {
@@ -1712,7 +1712,7 @@ pub struct ProjectTransaction {
     pub(crate) id: u64,
     pub(crate) handoff_media: Vec<crate::commands::HandoffMedia>,
     project: Project,
-    dsl_source: String,
+    dsl_source: oc_dsl::authored::Shared<String>,
     dirty: bool,
     file_path: Option<PathBuf>,
     undo_mark: UndoMark,
@@ -1790,7 +1790,7 @@ impl AppState {
                 route_facts: None,
                 saved_clip: Default::default(),
                 project,
-                dsl_source,
+                dsl_source: dsl_source.into(),
                 score_edit_reply: Default::default(),
                 file_path: None,
                 document_start: 0,
@@ -1974,7 +1974,7 @@ impl AppStateInner {
             .map(std::path::Path::to_path_buf);
         if self.authored.is_none() {
             oc_dsl::instruments::apply_defaults(&mut self.project);
-            self.dsl_source = oc_dsl::serialize(&self.project);
+            self.dsl_source = oc_dsl::serialize(&self.project).into();
         }
         self.dirty = true;
         self.refresh_document_audio(edit);
@@ -2035,7 +2035,7 @@ impl AppStateInner {
         if let (Some(entry), Some(transaction)) = (base_entry, self.transaction.as_mut()) {
             transaction.base_undos.push(entry);
         }
-        let previous = self.replace_document(None, project, String::new());
+        let previous = self.replace_document(None, project, Default::default());
         self.resync_after_history();
         Ok((label, previous))
     }
@@ -2058,7 +2058,7 @@ impl AppStateInner {
             return Ok((label, previous));
         }
         let (label, project) = self.undo.redo_candidate(&self.project)?;
-        let previous = self.replace_document(None, project, String::new());
+        let previous = self.replace_document(None, project, Default::default());
         self.resync_after_history();
         Ok((label, previous))
     }
@@ -2088,7 +2088,7 @@ impl AppStateInner {
             return self.restore_clip_level(level).map(Some);
         }
         let (_, project) = self.undo.restore_candidate(level, &self.project)?;
-        let previous = self.replace_document(None, project, String::new());
+        let previous = self.replace_document(None, project, Default::default());
         self.resync_after_history();
         Ok(Some(previous))
     }
@@ -2480,7 +2480,7 @@ mod tests {
                 UndoEdit::new("tempo", UndoScope::Transport),
             )
             .expect("the test edit records");
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
         inner.bump_revision();
     }

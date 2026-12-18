@@ -57,7 +57,7 @@ impl Fixture {
         let baseline = {
             let mut inner = state.lock_inner();
             oc_dsl::instruments::apply_defaults(&mut inner.project);
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.dirty = true;
             inner.dsl_source.clone()
         };
@@ -97,7 +97,8 @@ fn add_tracks(state: &AppState, count: usize) -> crate::commands::ProjectSnapsho
         (oc_dsl::serialize(&project), inner.dsl_source.clone())
     };
     let mut inner = state.lock_inner();
-    apply_edit_to_project(&mut inner, dsl, "project".into(), expected).expect("the edit applies")
+    apply_edit_to_project(&mut inner, dsl, "project".into(), expected.into_inner())
+        .expect("the edit applies")
 }
 
 /// One document edit with no agent write behind it, as a command body makes it.
@@ -111,7 +112,7 @@ fn set_mute(state: &AppState, mute: bool) -> String {
         UndoEdit::new("mute", UndoScope::MixerLevels),
     )
     .unwrap();
-    inner.dsl_source.clone()
+    inner.dsl_source.to_string()
 }
 
 #[cfg(unix)]
@@ -189,7 +190,7 @@ fn an_accepted_preview_writes_the_proposal_to_the_file() {
             &mut inner,
             RIFF_EXTRA.to_string(),
             "pattern:riff".into(),
-            base,
+            base.into_inner(),
         )
         .expect("the proposal applies");
     }
@@ -216,7 +217,7 @@ fn a_rejected_declined_reverted_or_rolled_back_edit_writes_nothing() {
             &mut inner,
             "@track keys\n  bogus: 1\n".into(),
             "track:keys".into(),
-            expected,
+            expected.into_inner(),
         )
         .unwrap_err()
     };
@@ -232,7 +233,7 @@ fn a_rejected_declined_reverted_or_rolled_back_edit_writes_nothing() {
             &mut inner,
             RIFF_EXTRA.to_string(),
             "pattern:riff".into(),
-            base,
+            base.into_inner(),
         )
         .unwrap();
         cancel_inner(&mut inner).expect("decline restores the base");
@@ -556,7 +557,7 @@ fn a_project_with_no_path_stays_unsaved() {
         let mut inner = state.lock_inner();
         inner.file_path = None;
         oc_dsl::instruments::apply_defaults(&mut inner.project);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.dirty = true;
     }
 
@@ -599,7 +600,7 @@ fn the_exit_flush_writes_a_dirty_project_once_and_leaves_a_clean_one_alone() {
     // A clean project is left alone even when the document moved on in memory.
     {
         let mut inner = fixture.state.lock_inner();
-        inner.dsl_source = format!("{edited}\n# scratch\n");
+        inner.dsl_source = format!("{edited}\n# scratch\n").into();
         inner.dirty = false;
     }
     assert!(flush_state(&fixture.state).unwrap().is_none());
@@ -612,7 +613,7 @@ fn a_publish_does_not_hold_the_document_lock() {
     let fixture = Fixture::new("agent-lock-free");
     {
         let mut inner = fixture.state.lock_inner();
-        inner.dsl_source.push_str("\n// flush test\n");
+        inner.dsl_source.make_mut().push_str("\n// flush test\n");
         inner.dirty = true;
     }
     let (ready, staged) = std::sync::mpsc::channel();
@@ -845,7 +846,7 @@ fn a_clean_previewed_or_open_document_reports_success_with_no_bytes() {
             &mut inner,
             RIFF_EXTRA.to_string(),
             "pattern:riff".into(),
-            base,
+            base.into_inner(),
         )
         .expect("the proposal applies");
     }

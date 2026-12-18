@@ -62,7 +62,7 @@ fn state_with_project(dir: &Path, source: &str) -> AppState {
     let project = oc_dsl::parse(source).expect("fixture parses");
     {
         let mut inner = state.lock_inner();
-        inner.dsl_source = oc_dsl::serialize(&project);
+        inner.dsl_source = oc_dsl::serialize(&project).into();
         inner.project = project;
         inner.file_path = Some(path);
     }
@@ -78,7 +78,7 @@ fn panel_snapshot_uses_the_exact_live_source_and_refuses_stale_targets() {
     let source = format!("// Original spelling\n{PROJECT}");
     let base = {
         let mut inner = state.lock_inner();
-        inner.dsl_source = source.clone();
+        inner.dsl_source = source.clone().into();
         DocumentBase::capture(&inner)
     };
 
@@ -97,7 +97,7 @@ fn panel_snapshot_uses_the_exact_live_source_and_refuses_stale_targets() {
     let current = {
         let mut inner = state.lock_inner();
         inner.content_epoch += 1;
-        inner.dsl_source = PROJECT.to_string();
+        inner.dsl_source = PROJECT.to_string().into();
         DocumentBase::capture(&inner)
     };
     assert!(snapshot_for(&state, &first.id, base).unwrap().is_none());

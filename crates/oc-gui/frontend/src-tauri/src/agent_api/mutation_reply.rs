@@ -126,7 +126,7 @@ mod tests {
                 "@project\n@track lead | instrument: synth/lead_square\n  @phrase body [1:1 - 2:1]\n    C4 q\n",
             )
             .unwrap();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         }
         state
     }
@@ -135,7 +135,7 @@ mod tests {
     fn only_the_explicit_read_carries_the_document_even_for_nested_plugin_replies() {
         let state = state_with_score();
         let mut inner = state.lock_inner();
-        inner.dsl_source = "unrelated content".repeat(100_000);
+        inner.dsl_source = "unrelated content".repeat(100_000).into();
         let stamp = snapshot(&inner);
         let program = commands::PluginProgramSelection {
             snapshot: stamp.clone(),
@@ -202,7 +202,7 @@ mod tests {
         assert!(change.is_some());
         assert_eq!(change, super::super::describe_edit(&before, &old.project));
         assert_eq!(full["project"], serde_json::to_value(&new.project).unwrap());
-        assert_eq!(full["dsl_source"], new.dsl_source);
+        assert_eq!(full["dsl_source"], new.dsl_source.as_str());
         assert_eq!(receipt["revision"], full["revision"]);
         assert_eq!(receipt["dirty"], full["dirty"]);
         assert_eq!(receipt["track_count"], full["track_count"]);

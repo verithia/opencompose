@@ -117,7 +117,7 @@ impl Cancel {
 pub struct Document {
     pub epoch: Option<u64>,
     pub transaction_id: Option<u64>,
-    pub dsl: String,
+    pub dsl: oc_dsl::authored::Shared<String>,
     pub revision: u64,
     pub track_count: usize,
 }

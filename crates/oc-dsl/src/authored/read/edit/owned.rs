@@ -13,7 +13,7 @@ pub struct OwnedEditSession(Arc<Snapshot>);
 
 #[derive(Debug)]
 struct Snapshot {
-    text: String,
+    text: Shared<String>,
     crlf: usize,
     project: Project,
     blocks: Vec<Block>,
@@ -117,6 +117,12 @@ impl OwnedEditSession {
         EditSession::open(text, limits).map(Self::from_session)
     }
 
+    /// Parse a publication without copying the caller's source allocation.
+    pub fn open_shared(text: Shared<String>, limits: SourceLimits) -> Result<Self, Diagnostic> {
+        let session = EditSession::open(&text, limits)?;
+        Ok(Self::pack(session, text.clone()))
+    }
+
     pub(in crate::authored) fn unique_track_names(&self) -> bool {
         self.0.unique_tracks
     }
@@ -124,6 +130,11 @@ impl OwnedEditSession {
     /// The exact text that produced the cached document.
     pub fn text(&self) -> &str {
         &self.0.text
+    }
+
+    /// Share the exact source buffer with the installed document.
+    pub fn shared_text(&self) -> Shared<String> {
+        self.0.text.clone()
     }
 
     /// Use CRLF for inserted lines when the source contains a CRLF ending.
@@ -209,12 +220,12 @@ impl OwnedEditSession {
 
     /// Rebind cached locations to a byte-identical caller-owned source.
     pub fn document<'a>(&self, text: &'a str) -> Option<Document<'a>> {
-        (self.text() == text).then(|| self.0.bind(text))
+        (std::ptr::eq(self.text(), text) || self.text() == text).then(|| self.0.bind(text))
     }
 
     /// Rebind cached syntax to byte-identical text for an edit that only needs spans.
     pub fn source<'a>(&self, text: &'a str) -> Option<SourceTree<'a>> {
-        (self.text() == text).then(|| self.0.bind_source(text))
+        (std::ptr::eq(self.text(), text) || self.text() == text).then(|| self.0.bind_source(text))
     }
 
     /// Return just the placement header. Row and slot select the parser's
@@ -401,7 +412,7 @@ impl OwnedEditSession {
             return None;
         }
         let before = snapshot.prepare_splice(plan.block, replaced)?.into_owned();
-        let mut text = std::mem::take(&mut snapshot.text);
+        let mut text = std::mem::take(&mut snapshot.text).into_inner();
         debug_assert!(text.capacity() >= len);
         let buffer = text.as_ptr();
         text.replace_range(before.replaced.clone(), replacement);
@@ -547,7 +558,7 @@ impl Snapshot {
             index: refreshed.index,
             clip_ids: Arc::clone(&snapshot.clip_ids),
             remaining: refreshed.remaining,
-            text,
+            text: text.into(),
             identity: Arc::new(()),
             transfer: None,
             previous: Some(RefreshOrigin {
@@ -563,6 +574,11 @@ impl Snapshot {
 impl OwnedEditSession {
     /// Keep an already parsed editor session without rebuilding its index.
     pub fn from_session(session: EditSession<'_>) -> Self {
+        let text = session.document.source.text.into();
+        Self::pack(session, text)
+    }
+
+    fn pack(session: EditSession<'_>, text: Shared<String>) -> Self {
         let Document {
             project,
             warnings,
@@ -590,7 +606,7 @@ impl OwnedEditSession {
         let node_count = blocks.iter().map(|block| block.nodes.len()).sum();
         Self(Arc::new(Snapshot {
             unique_tracks: identity::unique_tracks(&project),
-            text: source.text.into(),
+            text,
             crlf: crlf_at(source.text, &(0..source.text.len())),
             project,
             blocks,
@@ -845,6 +861,9 @@ mod tests {
         let source = format!("{prefix}@track from\r\n{moved}@track to\r\n");
         let expected = format!("{prefix}@track from\r\n@track to\r\n{inserted}");
         let base = OwnedEditSession::open(&source, Default::default()).unwrap();
+        let original = base.shared_text();
+        assert!(Shared::ptr_eq(&original, &base.shared_text()));
+        assert!(std::ptr::eq(original.as_str(), base.text()));
         let remove_at = source.find(moved).unwrap();
         let removal = remove_at..remove_at + moved.len();
         let at = source.len();
@@ -853,6 +872,10 @@ mod tests {
         let next = base
             .refresh_track_move((0, 0), (1, 0), [(removal.clone(), ""), (at..at, inserted)])
             .unwrap();
+        let published = next.shared_text();
+        assert!(Shared::ptr_eq(&published, &next.shared_text()));
+        assert!(std::ptr::eq(published.as_str(), next.text()));
+        assert!(!Shared::ptr_eq(&original, &published));
         assert_eq!(next.text(), expected);
         assert_eq!(next.newline(), "\r\n");
         assert!(next.refreshed_from(&base, EditOwner::Tracks(0, 1)));
@@ -897,6 +920,9 @@ mod tests {
         assert_eq!(restored.text(), source);
         assert_eq!(restored.project().tracks[0].placements[0].id, id);
         assert_eq!(base.text(), source);
+        assert!(std::ptr::eq(original.as_str(), base.text()));
+        drop(next);
+        assert_eq!(published.as_str(), expected);
     }
 
     #[test]

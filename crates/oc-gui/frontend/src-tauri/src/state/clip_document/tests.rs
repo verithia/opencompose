@@ -168,7 +168,10 @@ fn preview_readback_keeps_the_next_placement_move_local() {
             moved.document.project.tracks[0].placements[0].id,
             placement_id
         );
-        assert_eq!(moved.score, Candidate::parse(moved.source).unwrap().score);
+        assert_eq!(
+            moved.score,
+            Candidate::parse(moved.source.into_inner()).unwrap().score
+        );
     }
 }
 
@@ -303,13 +306,13 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
 
     let mut project = before.document.project.clone();
     let mut source = before.source.clone();
-    apply_history(&entry.forward, &mut project, &mut source).unwrap();
+    apply_history(&entry.forward, &mut project, source.make_mut()).unwrap();
     assert_eq!(source, after.source);
     assert_eq!(
         serde_json::to_vec(&project).unwrap(),
         serde_json::to_vec(&after.document.project).unwrap()
     );
-    apply_history(&entry.inverse, &mut project, &mut source).unwrap();
+    apply_history(&entry.inverse, &mut project, source.make_mut()).unwrap();
     assert_eq!(source, before.source);
     assert_eq!(
         serde_json::to_vec(&project).unwrap(),
@@ -317,7 +320,7 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
     );
     project.tracks[0].make_mut().id = authored::TrackId(9999);
     assert_eq!(
-        apply_history(&entry.forward, &mut project, &mut source).unwrap_err(),
+        apply_history(&entry.forward, &mut project, source.make_mut()).unwrap_err(),
         "Clip history base changed"
     );
     assert_eq!(source, before.source);
@@ -494,7 +497,7 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
     let (anchor, (_, nearby_source)) = seek_anchor(journal, end, end - 1, || {
         (
             inner.authored.as_ref().unwrap().project.clone(),
-            tip.clone(),
+            tip.to_string(),
         )
     })
     .unwrap();
@@ -1093,6 +1096,7 @@ fn clip_workspace_keeps_source_and_journal_across_save_reopen_and_rewind() {
     inner.audio.set_automatic_preload(false);
     let next = Candidate::parse(fs::read_to_string(&path).unwrap()).unwrap();
     commands::install_clip_project(&mut inner, path, next, false).unwrap();
+    assert!(super::EditSource::capture_indexed(&inner).is_some());
     assert_eq!(inner.dsl_source, source);
     assert_eq!(inner.undo.applied_level(), 1);
     inner.restore_level(0).unwrap();
@@ -1618,6 +1622,29 @@ fn an_isolated_placement_keeps_ids_across_source_edits_history_trim_and_reopen()
 }
 
 #[test]
+fn undo_to_transaction_base_restores_the_original_reader_and_text_together() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let original = super::EditSource::capture_indexed(&inner).unwrap();
+    let revision = inner.revision;
+    inner
+        .begin_transaction("Change pitch".into(), "agent".into())
+        .unwrap();
+    inner
+        .commit_clip(
+            Candidate::parse(SONG.replace("C4", "G4")).unwrap(),
+            edit(),
+            revision,
+            Some("agent"),
+        )
+        .unwrap();
+    assert!(!original.still_installed(&inner));
+    inner.undo_step().unwrap();
+    assert!(original.still_installed(&inner));
+    assert!(std::ptr::eq(&*original, inner.dsl_source.as_str()));
+}
+
+#[test]
 fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
     use serde_json::json;
     let (_dir, state) = opened();
@@ -1637,7 +1664,7 @@ fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
     let mut inner = state.lock_inner();
     let base = inner.dsl_source.clone();
     let typed = inner.authored.as_ref().unwrap().project.clone();
-    let parsed = Candidate::parse(base.clone()).unwrap();
+    let parsed = Candidate::parse(base.to_string()).unwrap();
     assert_ne!(
         parsed.document.project.tracks[0].placements[1].id,
         placement
@@ -1678,7 +1705,7 @@ fn returning_to_the_clip_base_restores_ids_but_retains_provisional_undo() {
         .clip_predecessor(inner.authored.as_ref().unwrap(), &inner.dsl_source)
         .unwrap();
     drop(inner);
-    let recovered = Candidate::recover(base.clone(), Some(&predecessor)).unwrap();
+    let recovered = Candidate::recover(base.to_string(), Some(&predecessor)).unwrap();
     assert_eq!(recovered.document.project, typed);
     let unrelated = Candidate::recover(SONG.into(), Some(&predecessor)).unwrap();
     assert_eq!(unrelated.source, SONG);
@@ -1758,7 +1785,7 @@ fn clip_batch_undo_and_approval_require_the_exact_provisional_document() {
         .begin_transaction("batch".into(), "agent".into())
         .unwrap();
     let capture = Document {
-        dsl: source.clone(),
+        dsl: source.clone().into(),
         revision: base,
         epoch: Some(inner.content_epoch),
         transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
@@ -2360,6 +2387,11 @@ fn check_move_and_history(across: bool) {
         true,
     )
     .unwrap();
+    let shared_source = |inner: &AppStateInner| {
+        let capture = super::EditSource::capture_indexed(inner).expect("installed reader");
+        assert!(std::ptr::eq(&*capture, inner.dsl_source.as_str()));
+    };
+    shared_source(&inner);
     for step in 0..6 {
         let base = DocumentBase::capture(&inner);
         let scope = oc_dsl::probe::scope();
@@ -2415,6 +2447,7 @@ fn check_move_and_history(across: bool) {
             2 | 3 => inner.undo_with_previous().unwrap().1,
             _ => inner.redo_with_previous().unwrap().1,
         };
+        shared_source(&inner);
         assert!(
             previous.source_edits_for(base, &inner).is_some(),
             "step {step}"
@@ -2440,7 +2473,7 @@ fn check_move_and_history(across: bool) {
         // for the reference lowering so generated performance names match.
         let reference = Candidate::from_splice(
             inner.authored.as_ref().unwrap().project.clone(),
-            inner.dsl_source.clone(),
+            inner.dsl_source.to_string(),
         )
         .unwrap();
         assert_eq!(reference.score, inner.project);

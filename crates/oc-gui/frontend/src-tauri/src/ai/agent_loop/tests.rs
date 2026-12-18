@@ -385,7 +385,7 @@ impl Host for Fake {
         Document {
             epoch: None,
             transaction_id: None,
-            dsl: world.dsl.clone(),
+            dsl: world.dsl.clone().into(),
             revision: world.revision,
             track_count: 1,
         }
@@ -442,7 +442,7 @@ impl Host for Fake {
             document: Document {
                 epoch: None,
                 transaction_id: None,
-                dsl: world.dsl.clone(),
+                dsl: world.dsl.clone().into(),
                 revision: world.revision,
                 track_count: 1,
             },

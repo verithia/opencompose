@@ -38,7 +38,7 @@ fn guard_state() -> Arc<AppState> {
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(SONG).expect("fixture parses");
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.audio.sample_rate = 48_000;
     }
     Arc::new(state)

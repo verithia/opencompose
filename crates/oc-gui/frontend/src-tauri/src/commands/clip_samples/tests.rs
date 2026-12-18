@@ -111,7 +111,7 @@ fn linked_settings_preserve_comments_and_unedited_units_through_undo_and_reopen(
     ] {
         assert!(source.contains(token), "{source}");
     }
-    let reopened = Candidate::parse(source.clone()).unwrap();
+    let reopened = Candidate::parse(source.to_string()).unwrap();
     assert_eq!(reopened.document.project.clips.len(), 1);
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(inner.undo.applied_level(), 1);
@@ -265,7 +265,7 @@ fn a_set_source_tempo_clears_back_to_unset_on_its_own_line_or_header() {
         ] {
             assert!(cleared.contains(token), "{cleared}");
         }
-        let reopened = Candidate::parse(cleared.clone()).unwrap();
+        let reopened = Candidate::parse(cleared.to_string()).unwrap();
         let ClipContent::Sample(sample) = &reopened.document.project.clips[0].content else {
             panic!("expected a sample")
         };

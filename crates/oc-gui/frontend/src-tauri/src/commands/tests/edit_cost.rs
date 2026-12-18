@@ -203,7 +203,7 @@ pub(super) fn run(state: &AppState, kind: Kind) -> String {
         }
     };
     result.unwrap_or_else(|message| panic!("{kind:?} refused: {message}"));
-    state.lock_inner().dsl_source.clone()
+    state.lock_inner().dsl_source.to_string()
 }
 
 fn counted(kind: Kind) -> Counts {

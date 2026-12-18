@@ -22,7 +22,7 @@ fn staged(input: &Candidate, edit: LabelEdit) -> Candidate {
         )
         .unwrap()
         .unwrap();
-    let parsed = Candidate::parse(candidate.source.clone()).unwrap();
+    let parsed = Candidate::parse(candidate.source.to_string()).unwrap();
     assert_eq!(
         oc_dsl::authored::serialize(&parsed.document.project),
         oc_dsl::authored::serialize(&candidate.document.project)
