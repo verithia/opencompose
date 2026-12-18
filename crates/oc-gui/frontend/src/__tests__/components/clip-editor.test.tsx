@@ -2188,6 +2188,16 @@ it("uses the MIDI lane name when written pitch spellings differ and leaves pad n
   expect(button(/^b# Pad ·/)).toHaveTextContent("b# Pad");
 });
 
+it("labels the instrument column exactly Inst in English with a visible count and full accessible name", () => {
+  i18n.setLocale("en");
+  render(() => <ClipEditor />);
+  const parts = screen.getByRole("region", { name: "Instruments · 2" });
+  const count = parts.querySelector<HTMLElement>(".ce-part-count")!;
+  expect(count.querySelector("span")!.textContent).toBe("Inst");
+  expect(count.querySelector("b")!.textContent).toBe("2");
+  expect(count).toHaveAttribute("title", "Instruments · 2");
+});
+
 it("keeps a localized instrument count beside both preset actions", () => {
   i18n.setLocale("zh-Hans");
   render(() => <ClipEditor />);

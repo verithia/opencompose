@@ -153,6 +153,7 @@ for (const engine of [chromium, webkit]) {
                 const value = count?.querySelector("b");
                 const label = count?.querySelector("span");
                 if (!count || !value || !label || value.textContent !== "19" || count.offsetHeight > 16 ||
+                  (document.documentElement.lang === "en" && label.textContent !== "Inst") ||
                   !section.getAttribute("aria-label")?.includes("19")) fail("instrument count");
                 if (value && label && (value.getBoundingClientRect().right > header.getBoundingClientRect().right ||
                   Math.abs(value.getBoundingClientRect().top - label.getBoundingClientRect().top) > 1)) fail("count clipped or wrapped");
