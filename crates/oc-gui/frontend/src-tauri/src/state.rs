@@ -2167,9 +2167,9 @@ impl AppStateInner {
             .transaction
             .take()
             .ok_or_else(|| "no active project transaction".to_string())?;
-        if let Some(document) = &self.authored {
+        if self.authored.is_some() {
             if let Some(entry) = transaction.clip_entry.take() {
-                self.undo.push_clip_entry(entry, document, &self.dsl_source);
+                self.undo.push_clip_entry(entry);
             }
         } else {
             self.undo.squash_since(

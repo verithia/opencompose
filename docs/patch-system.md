@@ -380,7 +380,15 @@ The desktop installs the result and moves the cursor only after every page
 succeeds. A malformed entry leaves the previous project and cursor intact.
 
 For an authored clip project, history replays reversible subtree changes and
-text splices. A distant jump can start at a nearby journal checkpoint.
+text splices. The journal writer adds a restart point to the first pending
+row without a nearby predecessor and at intervals of 32 rows. If the patch
+and snapshot cannot fit in one row, the next row is eligible. A checkpoint
+in redo can cover subsequent rows, but the saved cursor can refer only to an
+applied entry. Without a suitable ancestor the cursor stores its own snapshot.
+The writer prepares the new rows and cursor before replacing a redo branch.
+A distant jump can start at a nearby journal checkpoint. A branch keeps the
+highest identity already allocated, even if it discards the edit that created
+that identity.
 The [desktop reply](components/oc-gui.md#desktop-edit-publications) describes
 the change from the visible project to the destination in one publication.
 

@@ -10,21 +10,69 @@ use std::{
     time::SystemTime,
 };
 
+pub(super) mod checkpoints;
+
 const HEADER: &[u8] = b"OC-CLIP\x01";
 
 pub(super) fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
-    let mut output = flate2::write::ZlibEncoder::new(HEADER.to_vec(), flate2::Compression::fast());
-    let bytes = serde_json::to_vec(&(project, source)).map_err(|e| e.to_string())?;
-    let limits = SourceLimits::default().document;
-    if bytes.len() > limits.max_decoded_bytes {
-        return Err("Clip history entry exceeds the document limit".into());
+    snapshot_into(
+        Vec::new(),
+        project,
+        source,
+        SourceLimits::default().document,
+    )
+}
+
+/// Limit both the serialized stream and its compressed container, including
+/// any edit bytes already in the destination.
+struct Budget<W>(W, usize);
+
+impl<W: Write> Write for Budget<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.1 {
+            return Err(std::io::Error::other(
+                "Clip history entry exceeds the document limit",
+            ));
+        }
+        let written = self.0.write(bytes)?;
+        self.1 -= written;
+        Ok(written)
     }
-    output.write_all(&bytes).map_err(|e| e.to_string())?;
-    let result = output.finish().map_err(|e| e.to_string())?;
-    if result.len() > limits.max_encoded_bytes {
-        return Err("Compressed history entry exceeds the document limit".into());
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
-    Ok(result)
+}
+
+fn snapshot_into(
+    mut bytes: Vec<u8>,
+    project: &authored::Project,
+    source: &str,
+    limits: oc_dsl::diff::compressed::CodecLimits,
+) -> Result<Vec<u8>, String> {
+    let remaining = limits.max_encoded_bytes.saturating_sub(bytes.len());
+    let mut sink = Budget(&mut bytes, remaining);
+    sink.write_all(HEADER).map_err(|e| e.to_string())?;
+    let mut encoder = flate2::write::ZlibEncoder::new(sink, flate2::Compression::fast());
+    {
+        let mut json = Budget(
+            std::io::BufWriter::new(&mut encoder),
+            limits.max_decoded_bytes,
+        );
+        serde_json::to_writer(&mut json, &(project, source)).map_err(|e| e.to_string())?;
+        json.0.into_inner().map_err(|e| e.to_string())?;
+    }
+    encoder.finish().map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Only the on-disk row needs a recovery snapshot. Keep legacy snapshots
+/// and invalid frames intact so the normal decoder can handle them.
+pub(in crate::state) fn window_patch(bytes: Vec<u8>) -> Vec<u8> {
+    if let Ok((patch, Some(_))) = entry_parts(&bytes) {
+        return patch.to_vec();
+    }
+    bytes
 }
 
 const HEAD_PREFIX: &str = "oc-clip-history-v1:";
@@ -114,7 +162,7 @@ fn read_entry_checkpoint(bytes: &[u8]) -> Result<Snapshot, String> {
     Ok((project, source))
 }
 
-fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
+pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
     encode_head_document(&doc.project, source)
 }
 
@@ -149,7 +197,8 @@ pub(in crate::state) fn journal_head(journal: &Journal, head: &str) -> Result<Ca
 fn journal_document(journal: &Journal, head: &str, level: usize) -> Result<Snapshot, String> {
     let applied = journal.applied();
     let (anchor, watermark, snapshot) = if head.starts_with(HEAD_PREFIX) {
-        (applied, 0, decode_head(head)?)
+        let snapshot = decode_head(head)?;
+        (applied, snapshot.0.identity_high_water, snapshot)
     } else if let Some((id, watermark, saved)) = inline_checkpoint(head) {
         let anchor = checkpoint_level(applied, journal.len(), id, |at| journal.id_at(at))
             .ok_or("Missing clip history checkpoint entry")?;
@@ -208,6 +257,10 @@ pub(in crate::state) fn protect_clip_branch(
                     replay_journal(journal, anchor, level, &mut previous, &mut text)?;
                     // Moving the cursor can publish the same document with a new revision.
                     previous.revision = project.revision;
+                    // Undo keeps IDs allocated on the discarded branch reserved.
+                    previous.identity_high_water = previous
+                        .identity_high_water
+                        .max(project.identity_high_water);
                     if previous != project || text != source {
                         return Err("Clip history paths disagree before branching".into());
                     }
@@ -426,40 +479,30 @@ pub(in crate::state) fn entry_changes(
     Some(changes(&before, &after))
 }
 
-impl UndoStack {
-    pub(in crate::state) fn clip_checkpoint(
-        &self,
-        doc: &ClipDocument,
-        source: &str,
-        entry_at: impl Fn(usize) -> Option<u64>,
-    ) -> Result<String, String> {
-        let applied = self.applied_level();
-        let watermark = doc.project.identity_high_water;
-        for entry in self.undo.iter().rev().take(CHECKPOINT_DISTANCE) {
-            if entry_snapshot(&entry.forward)?.is_some() {
-                return Ok(checkpoint_reference(entry.id, watermark));
-            }
-        }
-        if let Some(journal) = self.journal.as_ref() {
-            let low = applied.saturating_sub(CHECKPOINT_DISTANCE);
-            let end = self.below.min(applied);
-            if end > low {
-                let older = journal
-                    .capture_range(low..end)
-                    .map_err(|error| error.to_string())?;
-                for (index, entry) in older.entries().rev().enumerate() {
-                    let entry = entry.map_err(|error| error.to_string())?;
-                    if entry_at(end - index - 1) == Some(entry.id)
-                        && entry_snapshot(&entry.forward)?.is_some()
-                    {
-                        return Ok(checkpoint_reference(entry.id, watermark));
-                    }
-                }
-            }
-        }
-        encode_head(doc, source)
+// Checkpoints accelerate distant replay. The delta remains authoritative
+// when a valid document is too large to store alongside the edit.
+pub(super) fn with_checkpoint(
+    forward: &[u8],
+    project: &authored::Project,
+    source: &str,
+) -> Option<Vec<u8>> {
+    let limits = SourceLimits::default().document;
+    let prefix = CHECKPOINT_ENTRY.len() + 4 + forward.len();
+    if prefix + HEADER.len() >= limits.max_encoded_bytes {
+        return None;
     }
+    let mut bytes = Vec::with_capacity(prefix);
+    bytes.extend_from_slice(CHECKPOINT_ENTRY);
+    bytes.extend_from_slice(&(forward.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(forward);
+    snapshot_into(bytes, project, source, limits)
+        .map_err(|error| {
+            log::warn!("[history] clip checkpoint: {error}");
+        })
+        .ok()
+}
 
+impl UndoStack {
     pub(in crate::state) fn clip_entry(
         &self,
         before: (&ClipDocument, &str),
@@ -497,38 +540,7 @@ impl UndoStack {
         })
     }
 
-    pub(in crate::state) fn push_clip_entry(
-        &mut self,
-        mut entry: UndoEntry,
-        document: &ClipDocument,
-        source: &str,
-    ) {
-        let level = self.applied_level() + 1;
-        // A rolling in-memory cap can keep an untitled document at the same
-        // numeric level. Count from the retained checkpoint too.
-        let has_recent_checkpoint = self
-            .undo
-            .iter()
-            .rev()
-            .take(CHECKPOINT_DISTANCE - 1)
-            .any(|entry| entry_snapshot(&entry.forward).is_ok_and(|stored| stored.is_some()));
-        let needs_checkpoint = !has_recent_checkpoint || level.is_multiple_of(CHECKPOINT_DISTANCE);
-        if needs_checkpoint && entry.forward.starts_with(delta::HEADER) {
-            match encode(&document.project, source) {
-                Ok(snapshot) => {
-                    let total = CHECKPOINT_ENTRY.len() + 4 + entry.forward.len() + snapshot.len();
-                    if total <= SourceLimits::default().document.max_encoded_bytes {
-                        let mut bytes = Vec::with_capacity(total);
-                        bytes.extend_from_slice(CHECKPOINT_ENTRY);
-                        bytes.extend_from_slice(&(entry.forward.len() as u32).to_le_bytes());
-                        bytes.extend_from_slice(&entry.forward);
-                        bytes.extend(snapshot);
-                        entry.forward = bytes;
-                    }
-                }
-                Err(error) => log::warn!("[history] clip checkpoint: {error}"),
-            }
-        }
+    pub(in crate::state) fn push_clip_entry(&mut self, entry: UndoEntry) {
         self.invalidate_gestures();
         self.merge_base = None;
         self.undo.push(entry);
@@ -609,4 +621,24 @@ impl UndoStack {
         self.move_cursor(local);
         Ok(candidate)
     }
+}
+
+#[test]
+fn snapshot_writer_enforces_both_limits_including_the_row_prefix() {
+    let source = "@track line";
+    let project = authored::parse(source).unwrap();
+    let prefix = vec![0; 17];
+    let mut limits = SourceLimits::default().document;
+    let bytes = snapshot_into(prefix.clone(), &project, source, limits).unwrap();
+    limits.max_encoded_bytes = bytes.len();
+    limits.max_decoded_bytes = serde_json::to_vec(&(&project, source)).unwrap().len();
+    assert_eq!(
+        snapshot_into(prefix.clone(), &project, source, limits).unwrap(),
+        bytes
+    );
+    limits.max_encoded_bytes -= 1;
+    assert!(snapshot_into(prefix.clone(), &project, source, limits).is_err());
+    limits.max_encoded_bytes += 1;
+    limits.max_decoded_bytes -= 1;
+    assert!(snapshot_into(prefix, &project, source, limits).is_err());
 }

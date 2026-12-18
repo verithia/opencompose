@@ -644,9 +644,19 @@ impl Journal {
         &mut self,
         entries: impl IntoIterator<Item = io::Result<T>>,
     ) -> io::Result<()> {
+        self.append_after(entries, |_| Ok(()))
+    }
+
+    /// Finish serialization and sync the new rows before removing any redo
+    /// index entries. A failed preparation leaves the old branch reachable.
+    pub(crate) fn append_after<Bytes: AsRef<[u8]>, T: Borrow<StoredEntry<Bytes>>>(
+        &mut self,
+        entries: impl IntoIterator<Item = io::Result<T>>,
+        prepare_index: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut entries = entries.into_iter().peekable();
         if entries.peek().is_none() {
-            return Ok(());
+            return prepare_index(self);
         }
         let mut file = open_append_private(&self.dir.join(ENTRIES))?;
         // The rows are written against the length the file had when opened; a
@@ -686,6 +696,10 @@ impl Journal {
                 return Err(error);
             }
         };
+        if let Err(error) = prepare_index(self) {
+            truncate_entries(&mut file, self.entries_len);
+            return Err(error);
+        }
         let mut index = match open_append_private(&self.dir.join(INDEX)) {
             Ok(index) => index,
             Err(error) => {

@@ -252,6 +252,102 @@ fn malformed_authored_delta_leaves_document_and_history_cursor_unchanged() {
 }
 
 #[test]
+fn clip_edits_stay_sparse_until_the_journal_writes_an_anchor() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = format!("// first\n{SONG}");
+    edit_source(&mut inner, first.clone());
+    let entry = &inner.undo.undo[0];
+    let id = entry.id;
+    assert!(entry.forward.starts_with(delta::HEADER));
+    assert!(entry.inverse.starts_with(delta::HEADER));
+    inner.try_sync_history().unwrap();
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(checkpoint(journal.head().unwrap()).unwrap().0, id);
+    assert_eq!(
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source,
+        first
+    );
+    let durable = inner.undo.undo[0].forward.clone();
+    assert!(durable.starts_with(delta::HEADER));
+    edit_source(&mut inner, format!("// next\n{SONG}"));
+    inner.try_sync_history().unwrap();
+    assert_eq!(inner.undo.undo[0].forward, durable);
+    assert!(inner.undo.undo[1].forward.starts_with(delta::HEADER));
+}
+
+#[test]
+fn clip_undo_before_first_flush_stores_the_anchor_in_redo_direction() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = format!("// edited\n{SONG}");
+    edit_source(&mut inner, first.clone());
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    assert!(inner.undo.redo[0].forward.starts_with(delta::HEADER));
+    assert!(inner.undo.redo[0].inverse.starts_with(delta::HEADER));
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(
+        super::history::checkpoints::retained(&journal, 1)
+            .unwrap()
+            .unwrap()
+            .0,
+        1
+    );
+    let read = || {
+        let journal = Journal::open(&path).unwrap();
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source
+    };
+    assert_eq!(read(), SONG);
+    inner.redo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    assert_eq!(read(), first);
+}
+
+#[test]
+fn clip_journal_rebuilds_periodic_anchors_on_both_sides_of_the_cursor() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let text = |n| format!("// edit {n}\n{SONG}");
+    for i in 1..=2 * CHECKPOINT_DISTANCE + 1 {
+        edit_source(&mut inner, text(i));
+    }
+    assert!(
+        inner
+            .undo
+            .undo
+            .iter()
+            .all(|e| e.forward.starts_with(delta::HEADER))
+    );
+    for _ in 0..CHECKPOINT_DISTANCE {
+        inner.undo_step().unwrap();
+    }
+    inner.try_sync_history().unwrap();
+    let journal = Journal::open(&path).unwrap();
+    let current = CHECKPOINT_DISTANCE + 1;
+    assert_eq!(
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source,
+        text(current)
+    );
+    for expected in [CHECKPOINT_DISTANCE, CHECKPOINT_DISTANCE * 2] {
+        let (anchor, (_, source)) =
+            seek_anchor(&journal, 0, expected + 1, || unreachable!()).unwrap();
+        assert_eq!(anchor, expected);
+        assert_eq!(source, text(expected));
+    }
+}
+
+#[test]
 fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entries() {
     let (dir, state) = opened();
     let mut inner = state.lock_inner();
@@ -269,9 +365,7 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
         .unwrap();
     legacy.inverse = encode(&inner.authored.as_ref().unwrap().project, SONG).unwrap();
     legacy.forward = encode(&next.document.project, &first).unwrap();
-    inner
-        .undo
-        .push_clip_entry(legacy, &next.document, &next.source);
+    inner.undo.push_clip_entry(legacy);
     inner.install_clip(next, None);
     inner.try_sync_history().unwrap();
     let (anchor, _) = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap()).unwrap();
@@ -359,15 +453,9 @@ fn clip_journal_branches_keep_an_ancestor_checkpoint_durable_before_truncation()
     inner.restore_level(retained).unwrap();
     let expected = inner.dsl_source.clone();
     let old_journal = inner.undo.journal.as_ref().unwrap();
-    let planned = inner
-        .undo
-        .clip_checkpoint(
-            inner.authored.as_ref().unwrap(),
-            &inner.dsl_source,
-            |index| old_journal.id_at(index),
-        )
+    let (_, retained_anchor) = super::history::checkpoints::retained(old_journal, retained)
+        .unwrap()
         .unwrap();
-    let (retained_anchor, _) = checkpoint(&planned).unwrap();
     assert_ne!(old_anchor, retained_anchor);
     assert!(ancestor_level(retained, retained_anchor, |index| old_journal.id_at(index)).is_some());
 
@@ -391,6 +479,177 @@ fn clip_journal_branches_keep_an_ancestor_checkpoint_durable_before_truncation()
 }
 
 #[test]
+fn clip_branch_reserves_ids_from_the_truncated_tip() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = format!("// anchor\n{SONG}");
+    edit_source(&mut inner, first.clone());
+    inner.try_sync_history().unwrap();
+    let initial = inner.authored.as_ref().unwrap().project.identity_high_water;
+    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    G4 q\n    E4 q"));
+    let high = inner.authored.as_ref().unwrap().project.identity_high_water;
+    assert!(high > initial);
+    inner.try_sync_history().unwrap();
+
+    let mut journal = Journal::open(&path).unwrap();
+    protect_clip_branch(&mut journal, 1).unwrap();
+    journal.truncate(1).unwrap();
+    drop(journal);
+    let recovered = Journal::open(&path).unwrap();
+    let cursor = journal_head(&recovered, recovered.head().unwrap()).unwrap();
+    assert_eq!(cursor.source, first);
+    assert_eq!(cursor.document.project.identity_high_water, high);
+}
+
+#[test]
+fn fresh_journal_retries_after_rows_reach_disk_before_the_cursor() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    inner.undo = UndoStack::new();
+    let path = dir.path().join("Saved.ocp");
+    for level in 1..=CHECKPOINT_DISTANCE + 2 {
+        edit_source(&mut inner, format!("// edit {level}\n{SONG}"));
+    }
+    inner.undo_step().unwrap();
+    let journal = Journal::open(&path).unwrap();
+    let blocker = journal.dir().join("state.json");
+    fs::create_dir_all(&blocker).unwrap();
+    inner
+        .undo
+        .adopt_journal(journal, crate::state::JournalHome::Fresh);
+    assert!(inner.try_sync_history().is_err());
+    assert!(inner.history_due());
+    assert_eq!(
+        inner.undo.journal.as_ref().unwrap().len(),
+        CHECKPOINT_DISTANCE + 2
+    );
+    fs::remove_dir(&blocker).unwrap();
+    inner.try_sync_history().unwrap();
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.len(), CHECKPOINT_DISTANCE + 2);
+    assert_eq!(reopened.applied(), CHECKPOINT_DISTANCE + 1);
+    assert_eq!(
+        reopened.id_at(CHECKPOINT_DISTANCE - 1),
+        Some(checkpoint(reopened.head().unwrap()).unwrap().0)
+    );
+    assert_eq!(
+        journal_head(&reopened, reopened.head().unwrap())
+            .unwrap()
+            .source,
+        inner.dsl_source
+    );
+    inner.redo_step().unwrap();
+    assert_eq!(
+        inner.dsl_source,
+        format!("// edit {}\n{SONG}", CHECKPOINT_DISTANCE + 2)
+    );
+}
+
+#[test]
+fn clip_journal_uses_one_restart_point_across_repeated_flushes_in_redo() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    for i in 1..=3 {
+        for _ in 1..i {
+            inner.redo_step().unwrap();
+        }
+        edit_source(&mut inner, format!("// edit {i}\n{SONG}"));
+        for _ in 0..i {
+            inner.undo_step().unwrap();
+        }
+        inner.try_sync_history().unwrap();
+    }
+    let journal = Journal::open(&dir.path().join("Clip.ocp")).unwrap();
+    assert_eq!(
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source,
+        SONG
+    );
+    let rows = journal.read_range(0..3).unwrap();
+    assert!(!rows[0].forward.starts_with(delta::HEADER));
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|e| e.forward.starts_with(delta::HEADER))
+    );
+    inner.undo.reload_window(0).unwrap();
+    assert!(
+        inner
+            .undo
+            .redo
+            .iter()
+            .all(|e| e.inverse.starts_with(delta::HEADER))
+    );
+    for _ in 0..3 {
+        inner.redo_step().unwrap();
+    }
+    assert_eq!(inner.dsl_source, format!("// edit 3\n{SONG}"));
+    inner.try_sync_history().unwrap();
+    inner.undo.reload_window(3).unwrap();
+    assert!(
+        inner
+            .undo
+            .undo
+            .iter()
+            .all(|e| e.forward.starts_with(delta::HEADER))
+    );
+}
+
+#[test]
+fn clip_inline_cursor_keeps_reserved_ids_when_branching_back_to_zero() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    F4 q"));
+    edit_source(&mut inner, SONG.replace("C4 q", "C4 q\n    F4 q\n    E4 q"));
+    let high = inner.authored.as_ref().unwrap().project.identity_high_water;
+    inner.try_sync_history().unwrap();
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    let mut journal = Journal::open(&path).unwrap();
+    // Simulate a cursor from a journal with no preceding restart row.
+    let inline =
+        super::history::encode_head(inner.authored.as_ref().unwrap(), &inner.dsl_source).unwrap();
+    journal.write_state(1, &inline).unwrap();
+    protect_clip_branch(&mut journal, 0).unwrap();
+    journal.truncate(0).unwrap();
+    drop(journal);
+    let recovered = Journal::open(&path).unwrap();
+    let cursor = journal_head(&recovered, recovered.head().unwrap()).unwrap();
+    assert_eq!(cursor.source, SONG);
+    assert_eq!(cursor.document.project.identity_high_water, high);
+}
+
+#[test]
+fn clip_checkpoint_failure_keeps_the_previous_branch_and_cursor_on_disk() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = format!("// saved\n{SONG}");
+    edit_source(&mut inner, first.clone());
+    inner.try_sync_history().unwrap();
+    let id = inner.undo.undo[0].id;
+    inner.undo_step().unwrap();
+    edit_source(&mut inner, format!("// alternate\n{SONG}"));
+    edit_source(&mut inner, format!("// alternate tip\n{SONG}"));
+    // Reconstructing the first restart row requires this inverse.
+    inner.undo.undo[1].inverse.clear();
+    assert!(inner.try_sync_history().is_err());
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.id_at(0), Some(id));
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened.applied(), 1);
+    assert_eq!(
+        journal_head(&reopened, reopened.head().unwrap())
+            .unwrap()
+            .source,
+        first
+    );
+}
+
+#[test]
 fn clip_journal_refuses_a_snapshot_that_disagrees_with_its_delta() {
     let (dir, state) = opened();
     let path = dir.path().join("Clip.ocp");
@@ -402,7 +661,9 @@ fn clip_journal_refuses_a_snapshot_that_disagrees_with_its_delta() {
         .undo
         .clip_entry((&old, SONG), (&next.document, &source), edit())
         .unwrap();
-    inner.undo.push_clip_entry(entry, &old, SONG);
+    let mut entry = entry;
+    entry.forward = super::history::with_checkpoint(&entry.forward, &old.project, SONG).unwrap();
+    inner.undo.push_clip_entry(entry);
     inner.install_clip(next, None);
     inner.try_sync_history().unwrap();
 

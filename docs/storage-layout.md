@@ -156,8 +156,11 @@ keeps their lengths as it writes them, so showing the size never reads the
 folder.
 
 Clip history records forward and inverse changes to the authored document and
-its source. Periodic checkpoints keep complete authored state and source for
-recovery and for jumps away from the current cursor. The app restores a cursor
+its source. When you edit, the undo stack keeps the changes. When history
+syncs to disk, the journal writer adds periodic checkpoints to the rows it
+writes. A checkpoint contains the complete authored state and source for
+recovery and distant jumps. Reloading a row into the undo stack keeps its
+patch and leaves the checkpoint on disk. The app restores a cursor
 by applying the required changes to the current state or a nearby checkpoint,
 then validates the reconstructed document before publishing it. History also
 reads entries stored as complete clip snapshots.

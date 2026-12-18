@@ -23,9 +23,11 @@ mod delta;
 mod history;
 mod local;
 pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
+pub(super) use history::checkpoints::Checkpoints;
 use history::{apply_history, decode};
 pub(super) use history::{
     entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
+    window_patch,
 };
 pub(crate) use local::ClipSession;
 
@@ -926,8 +928,7 @@ impl AppStateInner {
             batch.clip_steps.push(step);
             batch.clip_entry = Some(entry);
         } else {
-            self.undo
-                .push_clip_entry(entry, &next.document, &next.source);
+            self.undo.push_clip_entry(entry);
         }
         let before = DocumentBase::capture(self);
         let mut previous = self.install_clip(next, delta.as_ref());

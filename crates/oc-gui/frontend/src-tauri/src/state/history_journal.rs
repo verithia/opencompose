@@ -204,7 +204,8 @@ fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry<&[u8]> {
     }
 }
 
-fn from_stored(entry: StoredEntry, redo_side: bool) -> UndoEntry {
+fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
+    entry.forward = super::clip_document::window_patch(entry.forward);
     let (forward, inverse) = if redo_side {
         (entry.inverse, entry.forward)
     } else {
@@ -610,10 +611,34 @@ impl UndoStack {
         self.dirty = true;
     }
 
+    /// Only entries after this prefix may receive new checkpoint bytes.
+    /// Appending and checkpoint preparation must agree even after a partial write.
+    fn journal_prefix(&self) -> usize {
+        let Some(journal) = &self.journal else {
+            return 0;
+        };
+        let base = self.below.min(journal.len());
+        self.undo
+            .iter()
+            .chain(self.redo.iter().rev())
+            .enumerate()
+            .take_while(|(offset, entry)| journal.id_at(base + offset) == Some(entry.id))
+            .count()
+    }
+
     /// Write the window's changes and the cursor to the journal, then move
     /// entries beyond the window out of memory. `head` is the document text at
     /// the cursor. Nothing leaves memory unless its write succeeded.
     pub(crate) fn sync_journal(&mut self, head: &str) -> Result<(), HistoryError> {
+        self.sync_document(head, None)
+    }
+
+    fn sync_document(
+        &mut self,
+        source: &str,
+        clip: Option<&super::clip_document::ClipDocument>,
+    ) -> Result<(), HistoryError> {
+        let common = self.journal_prefix();
         let Some(journal) = self.journal.as_mut() else {
             return Ok(());
         };
@@ -626,6 +651,14 @@ impl UndoStack {
         let undo = &self.undo;
         let redo = &self.redo;
         let window = undo.len() + redo.len();
+        let mut checkpoints = clip
+            .map(|doc| {
+                super::clip_document::Checkpoints::new(
+                    doc, source, undo, redo, journal, base, common,
+                )
+            })
+            .transpose()
+            .map_err(restore_text)?;
         let at = |offset: usize| -> (&UndoEntry, bool) {
             if offset < undo.len() {
                 (&undo[offset], false)
@@ -633,24 +666,57 @@ impl UndoStack {
                 (&redo[redo.len() - 1 - (offset - undo.len())], true)
             }
         };
-        let mut common = 0;
-        while common < window && journal.id_at(base + common) == Some(at(common).0.id) {
-            common += 1;
+        let mut head = None;
+        if common == window {
+            head = checkpoints
+                .take()
+                .map(|writer| writer.head())
+                .transpose()
+                .map_err(restore_text)?;
         }
         if !(common == window && journal.len() == base + common + self.above) {
-            super::clip_document::protect_clip_branch(journal, base + common)
-                .map_err(restore_text)?;
-            journal.truncate(base + common).map_err(io_text)?;
-            self.above = 0;
+            let pending = (common..window).map(|offset| {
+                let (entry, redo_side) = at(offset);
+                let row = stored(entry, redo_side);
+                let forward = match &mut checkpoints {
+                    Some(writer) => writer
+                        .forward(base + offset + 1, row.id, row.forward)
+                        .map_err(std::io::Error::other)?,
+                    None => std::borrow::Cow::Borrowed(row.forward),
+                };
+                // Finish the cursor while a failure can still leave the entire
+                // previous index intact, including its redo entries.
+                if offset + 1 == window {
+                    head = checkpoints
+                        .take()
+                        .map(|writer| writer.head())
+                        .transpose()
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(StoredEntry {
+                    forward,
+                    inverse: std::borrow::Cow::Borrowed(row.inverse),
+                    id: row.id,
+                    at_ms: row.at_ms,
+                    cause: row.cause,
+                    author: row.author,
+                    scopes: row.scopes,
+                })
+            });
             journal
-                .append_entries((common..window).map(|offset| {
-                    let (entry, redo_side) = at(offset);
-                    Ok(stored(entry, redo_side))
-                }))
+                .append_after(pending, |journal| {
+                    super::clip_document::protect_clip_branch(journal, base + common)
+                        .map_err(std::io::Error::other)?;
+                    journal.truncate(base + common)?;
+                    self.above = 0;
+                    Ok(())
+                })
                 .map_err(io_text)?;
         }
         let applied = base + undo.len();
-        journal.write_state(applied, head).map_err(io_text)?;
+        journal
+            .write_state(applied, head.as_deref().unwrap_or(source))
+            .map_err(io_text)?;
         let kept = journal.cursor_window(
             applied,
             undo.len().min(MAX_UNDO),
@@ -1003,11 +1069,7 @@ impl AppStateInner {
             {
                 return Ok(());
             }
-            let head = self
-                .undo
-                .clip_checkpoint(doc, &self.dsl_source, |at| self.undo.id_at_level(at))
-                .map_err(restore_text)?;
-            self.undo.sync_journal(&head)?;
+            self.undo.sync_document(&self.dsl_source, Some(doc))?;
         } else {
             self.undo.sync_journal(&self.dsl_source)?;
         }
@@ -1149,11 +1211,7 @@ impl AppStateInner {
                         edit,
                     );
                     match entry {
-                        Ok(entry) => self.undo.push_clip_entry(
-                            entry,
-                            self.authored.as_ref().unwrap(),
-                            &self.dsl_source,
-                        ),
+                        Ok(entry) => self.undo.push_clip_entry(entry),
                         Err(reason) => {
                             log::warn!("[history] {reason}");
                             self.undo.clear();
