@@ -4,7 +4,8 @@ import { OpenedClips } from "../../components/OpenedClips";
 import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
 import { localSampleAdd } from "../../stores/api";
 import {
-  closeNewClip, closeProviderSearch, newClipRequest, openNewClip, providerSearchRequest, recentResourceSamples,
+  closeNewClip, closeProviderSearch, importResourceSample, newClipRequest, openNewClip, placeResource,
+  providerSearchRequest, recentResourceSamples,
   rememberSampleUse, resourceDrag,
 } from "../../stores/clipResources";
 import { i18n } from "../../stores/i18n";
@@ -498,6 +499,32 @@ it("ranks a local sample first after any surface uses it", async () => {
     args: expect.objectContaining({ browse: true, query: "" }),
     recentPaths: expect.arrayContaining([snare.path, zap.path]),
   })));
+});
+
+it("moves the original local file into recents after reusing its imported sample clip", async () => {
+  const projectFile = "media/local-samples/Imported.wav";
+  const originalPath = "/library/Imported.wav";
+  const sample = { id: 6, name: "Imported", content: { Sample: { sample: projectFile } } };
+  const fallback = invokeMock.getMockImplementation()!;
+  const imported = snapshot(2, [row([placed(12, sample)])], [dawn, wind, sample]);
+  const reused = snapshot(3, [row([placed(12, sample), placed(13, sample, 2)])], [dawn, wind, sample]);
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "sample_add_finish") return {
+      status: "ok", track: "Keys", placement_id: 12, file: "/music/" + projectFile, snapshot: imported,
+    };
+    if (command === "clip_create") return { snapshot: reused, track_id: 9, placement_id: 13 };
+    return fallback(command, args);
+  });
+
+  const target = { trackId: 9, start: "0q" };
+  expect(await importResourceSample(originalPath, target)).toBe(true);
+  rememberSampleUse(localSample.path);
+  expect(recentResourceSamples().slice(0, 2)).toEqual([localSample.path, originalPath]);
+  expect(await placeResource({ kind: "clip", clipId: sample.id, label: sample.name }, { ...target, start: "4q" })).toBe(true);
+  expect(recentResourceSamples().slice(0, 2)).toEqual([originalPath, localSample.path]);
+  expect(store.selectedPlacementId()).toBe(13);
+  expect(calls("local_sample_search")).toBe(0);
+  expect(calls("local_sample_add")).toBe(1);
 });
 
 it("opens the placement the import returned when two tracks share a name", async () => {

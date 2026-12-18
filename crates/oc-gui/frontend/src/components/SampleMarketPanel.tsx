@@ -337,7 +337,7 @@ export function SampleMarketPanel(props: { provider?: string } = {}) {
       const track = store.sampleAddTrack();
       const result = await store.addSample(base => api.localSampleAdd(item.path, track, base), () => mounted);
       if (result) {
-        rememberSampleUse(item.path);
+        rememberSampleUse(item.path, result.placement_id);
         setStatus(i18n.t("sample.added", { track: result.track }));
       }
     } catch (error) {

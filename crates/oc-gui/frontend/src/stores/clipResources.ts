@@ -18,6 +18,10 @@ const [newClip, setNewClip] = createSignal<{ target: PlacementTarget; current: (
 const [recentSamples, setRecentSamples] = createSignal<readonly string[]>([]);
 const [providerSearch, setProviderSearch] = createSignal<{ provider: string; from?: HTMLElement }>();
 let defaultedDocument: number | undefined;
+// A local import copies the file into project media. Remember its catalogue
+// path only while this project is open, using the committed placement.
+let importedFor: { generation: number; filePath: string | null; sources: Map<string, string> } | undefined;
+const SAMPLE_RECENT_LIMIT = 64;
 
 export function initializeResources(generation: number) {
   // The dock can remount during a document's lifetime. Keep its manual fold.
@@ -33,8 +37,20 @@ export const closeNewClip = () => setNewClip(undefined);
 export const recentResourceSamples = recentSamples;
 export const providerSearchRequest = providerSearch;
 /** Every surface that places a local file reports it here, so one list ranks it. */
-export function rememberSampleUse(path: string) {
-  setRecentSamples(recent => recent[0] === path ? recent : [path, ...recent.filter(item => item !== path)].slice(0, 64));
+export function rememberSampleUse(path: string, placementId?: number | null) {
+  setRecentSamples(recent => recent[0] === path ? recent
+    : [path, ...recent.filter(item => item !== path)].slice(0, SAMPLE_RECENT_LIMIT));
+  const placed = placementId == null ? undefined : store.authoredClipUses().byPlacement.get(placementId)?.item;
+  if (placed?.kind !== "sample" || !placed.file) return;
+  const { file } = placed;
+  const generation = store.documentIdentity().generation, filePath = store.filePath();
+  if (!importedFor || importedFor.generation !== generation || importedFor.filePath !== filePath) {
+    importedFor = { generation, filePath, sources: new Map() };
+  }
+  const { sources } = importedFor;
+  sources.delete(file);
+  sources.set(file, path);
+  if (sources.size > SAMPLE_RECENT_LIMIT) sources.delete(sources.keys().next().value!);
 }
 /** Hand one provider to the sample browser, which owns market search. */
 export const openProviderSearch = (provider: string, from?: HTMLElement) => setProviderSearch({ provider, from });
@@ -107,12 +123,19 @@ function revealClipEditor() {
 
 export async function createResourceClip(source: ClipCreateSource, target: PlacementTarget) {
   if (resourcesBlocked()) return false;
+  const definition = source.kind === "reuse" ? store.authoredClipDefinitions().get(source.clip_id) : undefined;
+  const sample = definition?.kind === "sample" && definition.file;
+  const imports = importedFor;
+  const original = sample && imports?.generation === store.documentIdentity().generation &&
+    imports.filePath === store.filePath() ? imports.sources.get(sample) : undefined;
   let outcome: ClipCreateOutcome | undefined;
   const applied = await store.scopedEdit(store.documentRevision(), async base => {
     outcome = await clipCreate({ base, source, track_id: target.trackId, start: target.start });
     return outcome.snapshot;
   });
   if (!applied || !outcome) return false;
+  if (original && imports?.generation === store.documentIdentity().generation && imports.filePath === store.filePath()
+      && outcome.placement_id !== null) rememberSampleUse(original, outcome.placement_id);
   if (outcome.placement_id !== null) showClipEditor(outcome.placement_id);
   return true;
 }
@@ -123,7 +146,7 @@ export async function importResourceSample(path: string, target: PlacementTarget
     base => localSampleAdd(path, null, base, { track_id: target.trackId, start: target.start }), current,
   );
   if (!result) return false;
-  rememberSampleUse(path);
+  rememberSampleUse(path, result.placement_id);
   // Track names need not be unique, so only the committed placement ID is trusted.
   if (result.placement_id != null) showClipEditor(result.placement_id);
   return true;
