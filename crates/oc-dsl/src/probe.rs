@@ -12,7 +12,7 @@
 /// One kind of whole-document work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
-    /// A complete source parse into a typed document.
+    /// A source parse, including parsing a declaration in isolation.
     Parse,
     /// A complete semantic validation pass.
     Validation,
@@ -33,10 +33,12 @@ pub enum Stage {
     Fragment,
     /// One score track checked by score validation rather than reused.
     ScoreUnit,
+    /// Actual source bytes passed to the reader, including fragments.
+    ParsedBytes,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 10;
+const STAGES: usize = 11;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +69,7 @@ impl Counts {
             renders,
             fragments,
             score_units,
+            _,
         ] = values;
         Self {
             parses,
@@ -109,9 +112,12 @@ mod imp {
     }
 
     pub fn record(stage: Stage) {
+        add(stage, 1);
+    }
+    pub fn add(stage: Stage, amount: usize) {
         CURRENT.with(|current| {
             if let Some(tally) = &*current.borrow() {
-                tally.0[stage as usize].fetch_add(1, Ordering::Relaxed);
+                tally.0[stage as usize].fetch_add(amount, Ordering::Relaxed);
             }
         });
     }
@@ -135,6 +141,9 @@ mod imp {
             }
         }
 
+        pub fn parsed_bytes(&self) -> usize {
+            self.tally.0[Stage::ParsedBytes as usize].load(Ordering::Relaxed)
+        }
         pub fn counts(&self) -> Counts {
             Counts::from_array(std::array::from_fn(|i| {
                 self.tally.0[i].load(Ordering::Relaxed)
@@ -201,12 +210,16 @@ mod imp {
 
     #[inline(always)]
     pub fn record(_: Stage) {}
+    pub fn add(_: Stage, _: usize) {}
 
     pub struct Scope;
 
     impl Scope {
         pub fn new() -> Self {
             Self
+        }
+        pub fn parsed_bytes(&self) -> usize {
+            0
         }
         pub fn counts(&self) -> Counts {
             Counts::default()
@@ -238,6 +251,7 @@ mod imp {
     }
 }
 
+pub(crate) use imp::add;
 pub use imp::{Carry, Pause, Scope, carry, pause, record};
 
 impl Default for Scope {

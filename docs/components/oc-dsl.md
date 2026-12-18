@@ -17,6 +17,19 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   the reader's own header span, even when the live project uses different
   IDs. A placement header excludes inline content. Track metadata edits
   borrow the syntax of the selected row.
+  For a known byte replacement, call `OwnedEditSession::refresh_splice` on
+  the exact reader that supplied the span. The reader parses the containing
+  declaration, preserves untouched syntax and updates byte offsets. A changed
+  parser ID count, a second declaration or an unsupported reference change
+  can require a fresh read. Each indexed reader retains the clip-name map.
+  A placement edit can reuse semantic diagnostics when the previous reader,
+  edited header, pass timing and automation dependencies all permit it.
+  For an edit to an existing clip, check the owned ID set against its
+  previous set and retain the external name and ID. Independent note edits
+  recheck local timing and transposed pitch bounds. Sample playback controls
+  can reuse the report when routing, warp and gain points stay unchanged.
+  Unproven dependencies or changed warnings require the normal validators. The edit probes count parser calls
+  and parsed bytes separately. A single call can consume one declaration.
 - **Shared declarations.** Clips, track rows, presets, buses and inline clips
   are held in `authored::Shared`, a copy-on-write handle. Copying a project
   shares every declaration; `make_mut` copies only the one being written.

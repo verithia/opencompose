@@ -306,6 +306,17 @@ impl Editor {
     }
 
     fn apply_gesture(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+        let mut candidate = self.gesture_candidate(g, bytes)?;
+        let actual = candidate.snapshot.project.revision;
+        for edit in &g.edits {
+            candidate.apply(edit)?;
+            candidate.snapshot.project.revision = actual;
+        }
+        candidate.snapshot.project.identity_high_water = candidate.ids.last;
+        Ok(candidate)
+    }
+
+    fn gesture_candidate(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -316,20 +327,14 @@ impl Editor {
                 actual,
             });
         }
-        let mut candidate = Candidate {
+        Ok(Candidate {
             snapshot: self.active.clone(),
             ids: Ids {
                 last: self.last_id,
                 copies: CopyBudget(bytes),
             },
             clock: Clock::new(&self.project().properties())?,
-        };
-        for edit in &g.edits {
-            candidate.apply(edit)?;
-            candidate.snapshot.project.revision = actual;
-        }
-        candidate.snapshot.project.identity_high_water = candidate.ids.last;
-        Ok(candidate)
+        })
     }
 
     /// Stage one same-row placement move or trim without reopening source or
@@ -348,32 +353,41 @@ impl Editor {
         let Some(track) = original.tracks.get(row) else {
             return Ok(None);
         };
-        let id = match gesture.edits.as_slice() {
-            [
-                Edit::Move {
-                    id,
-                    to,
-                    scope: Scope::Single,
-                    ..
-                },
-            ] if *to == track.id => *id,
-            [Edit::TrimBoundary { id, .. }] => *id,
+        let [edit] = gesture.edits.as_slice() else {
+            return Ok(None);
+        };
+        let id = match edit {
+            Edit::Move {
+                id,
+                to,
+                scope: Scope::Single,
+                ..
+            } if *to == track.id => *id,
+            Edit::TrimBoundary { id, .. } => *id,
             _ => return Ok(None),
         };
-        if !track.placements.iter().any(|placement| placement.id == id) {
+        let Some(slot) = track
+            .placements
+            .iter()
+            .position(|placement| placement.id == id)
+        else {
             return Ok(None);
-        }
+        };
         let bytes = crate::source_map::SourceLimits::default()
             .document
             .max_decoded_bytes;
-        let candidate = self.apply_gesture(gesture, bytes)?;
-        let mut project = candidate.snapshot.project;
-        let changed = std::mem::replace(&mut project.tracks[row], track.clone());
-        let local = project.same_declarations(original) && candidate.ids.last == self.last_id;
-        project.tracks[row] = changed;
-        if !local {
-            return Ok(None);
+        let mut candidate = self.gesture_candidate(gesture, bytes)?;
+        match edit {
+            Edit::Move { to, start, .. } => {
+                candidate.shift_single(row, slot, placement::Change::Move(*to), start)?;
+            }
+            Edit::TrimBoundary { boundary, .. } => {
+                candidate.trim_boundary_at(row, slot, boundary)?
+            }
+            _ => unreachable!("only a same-row move or boundary trim has a placement slot"),
         }
+        let mut project = candidate.snapshot.project;
+        project.identity_high_water = candidate.ids.last;
         let eager = !self.capabilities.is_unknown();
         if eager {
             self.check_semantics(&project)?;
@@ -721,4 +735,68 @@ fn renames_charge_references_before_modifying_the_candidate() {
         assert_eq!(editor.project(), &project);
         assert_eq!(editor.undo_len(), 0);
     }
+}
+
+#[test]
+fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
+    let project = parse(concat!(
+        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 4], name: first\n",
+        "@track b\n  clip: c [8 - 12], name: second\n  clip: c [16 - 20], name: third\n",
+        "@group g | members: [first, third], link: [move, range]"
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&project).unwrap();
+    let editor = Editor::with_proof(project, 1, Some(&proof)).unwrap();
+    let original = editor.project();
+    let track = &original.tracks[1];
+    let id = track.placements[1].id;
+    let at = |q| Position::from_quarters(Rational::from_i128(q));
+    let movement = |scope| Edit::Move {
+        id,
+        to: track.id,
+        start: at(17),
+        scope,
+    };
+    for edit in [
+        movement(Scope::Single),
+        Edit::TrimBoundary {
+            id,
+            boundary: Boundary::Start(at(17)),
+        },
+    ] {
+        let mut gesture = editor.begin();
+        gesture.push(edit).unwrap();
+        assert!(
+            editor
+                .defer_placement(&gesture, &proof, 0)
+                .unwrap()
+                .is_none()
+        );
+        let local = editor
+            .defer_placement(&gesture, &proof, 1)
+            .unwrap()
+            .unwrap();
+        let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
+        assert_eq!(local.project(), &full);
+        assert_eq!(local.project().tracks[1].placements[1].pass.start, at(17));
+        assert_eq!(local.project().tracks[1].placements[0], track.placements[0]);
+        assert!(Shared::ptr_eq(
+            &local.project().tracks[0],
+            &original.tracks[0]
+        ));
+        assert_eq!(local.project().placement_groups, original.placement_groups);
+    }
+    let mut gesture = editor.begin();
+    gesture.push(movement(Scope::Linked)).unwrap();
+    assert!(
+        editor
+            .defer_placement(&gesture, &proof, 1)
+            .unwrap()
+            .is_none()
+    );
+    let linked = editor.stage_typed(&gesture).unwrap().snapshot.project;
+    assert_eq!(linked.tracks[0].placements[0].pass.start, at(1));
+    assert_eq!(linked.tracks[1].placements[1].pass.start, at(17));
+    assert_eq!(linked.placement_groups, original.placement_groups);
 }

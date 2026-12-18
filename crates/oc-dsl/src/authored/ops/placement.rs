@@ -91,6 +91,62 @@ fn loop_phase(distance: Rational, period: Rational) -> Result<Rational> {
     Ok(distance.checked_sub(period.checked_mul(passes)?)?)
 }
 
+fn shift_delta(clock: &Clock, p: &Placement, change: Change, at: &Position) -> Result<Rational> {
+    let anchor = if matches!(change, Change::Resize) {
+        &p.pass.end
+    } else {
+        &p.pass.start
+    };
+    Ok(clock.at(at)?.checked_sub(clock.at(anchor)?)?)
+}
+
+fn shift_placement(
+    clock: &Clock,
+    p: &mut Placement,
+    change: Change,
+    target: Option<&Position>,
+    delta: Rational,
+) -> Result<()> {
+    let (start, period, _) = clock.span(p)?;
+    let end = start.checked_add(period)?;
+    let adjusted = match target {
+        Some(at) => at.clone(),
+        None if matches!(change, Change::Resize) => position(end.checked_add(delta)?)?,
+        None => position(start.checked_add(delta)?)?,
+    };
+    match change {
+        Change::Move(_) => {
+            p.pass.start = adjusted;
+            p.pass.end = position(end.checked_add(delta)?)?;
+        }
+        Change::Resize => p.pass.end = adjusted,
+        Change::Trim => {
+            p.offset = Some(clock.shift_offset(p, start, start.checked_add(delta)?)?);
+            p.pass.start = adjusted;
+        }
+    }
+    clock.span(p)?;
+    Ok(())
+}
+
+fn move_row(project: &mut Project, row: usize, slot: usize, change: Change) -> Result<()> {
+    if let Change::Move(to) = change
+        && project.tracks[row].id != to
+    {
+        let destination = project
+            .tracks
+            .iter()
+            .position(|t| t.id == to)
+            .ok_or(EditError::Target)?;
+        let placement = project.tracks[row].make_mut().placements.remove(slot);
+        project.tracks[destination]
+            .make_mut()
+            .placements
+            .push(placement);
+    }
+    Ok(())
+}
+
 impl Candidate {
     pub(super) fn shift(
         &mut self,
@@ -99,16 +155,13 @@ impl Candidate {
         at: &Position,
         scope: Scope,
     ) -> Result<()> {
+        let (row, slot) = self.snapshot.project.locate(id)?;
+        if scope == Scope::Single {
+            return self.shift_single(row, slot, change, at);
+        }
         let project = &mut self.snapshot.project;
         let clock = &self.clock;
-        let (row, index) = project.locate(id)?;
-        let source = &project.tracks[row].placements[index];
-        let anchor = if matches!(change, Change::Resize) {
-            &source.pass.end
-        } else {
-            &source.pass.start
-        };
-        let delta = clock.at(at)?.checked_sub(clock.at(anchor)?)?;
+        let delta = shift_delta(clock, &project.tracks[row].placements[slot], change, at)?;
         let operation = if matches!(change, Change::Move(_)) {
             GroupOperation::Move
         } else {
@@ -123,47 +176,44 @@ impl Candidate {
             .flat_map(|t| &mut t.make_mut().placements)
             .filter(|p| affected.contains(&p.id))
         {
-            let (start, period, _) = clock.span(p)?;
-            let end = start.checked_add(period)?;
-            let adjusted = if p.id == id {
-                at.clone()
-            } else if matches!(change, Change::Resize) {
-                position(end.checked_add(delta)?)?
-            } else {
-                position(start.checked_add(delta)?)?
-            };
-            match change {
-                Change::Move(_) => {
-                    p.pass.start = adjusted;
-                    p.pass.end = position(end.checked_add(delta)?)?;
-                }
-                Change::Resize => p.pass.end = adjusted,
-                Change::Trim => {
-                    p.offset = Some(clock.shift_offset(p, start, start.checked_add(delta)?)?);
-                    p.pass.start = adjusted;
-                }
-            }
-            clock.span(p)?;
+            let target = (p.id == id).then_some(at);
+            shift_placement(clock, p, change, target, delta)?;
         }
-        if let Change::Move(to) = change
-            && project.tracks[row].id != to
-        {
-            let destination = project
-                .tracks
-                .iter()
-                .position(|t| t.id == to)
-                .ok_or(EditError::Target)?;
-            let placement = project.tracks[row].make_mut().placements.remove(index);
-            project.tracks[destination]
-                .make_mut()
-                .placements
-                .push(placement);
-        }
-        Ok(())
+        move_row(project, row, slot, change)
+    }
+
+    pub(super) fn shift_single(
+        &mut self,
+        row: usize,
+        slot: usize,
+        change: Change,
+        at: &Position,
+    ) -> Result<()> {
+        let project = &mut self.snapshot.project;
+        let track = &mut project.tracks[row];
+        let delta = shift_delta(&self.clock, &track.placements[slot], change, at)?;
+        shift_placement(
+            &self.clock,
+            &mut track.make_mut().placements[slot],
+            change,
+            Some(at),
+            delta,
+        )?;
+        move_row(project, row, slot, change)
     }
 
     pub(super) fn trim_boundary(&mut self, id: PlacementId, boundary: &Boundary) -> Result<()> {
-        let p = self.snapshot.project.placed_mut(id)?;
+        let (row, slot) = self.snapshot.project.locate(id)?;
+        self.trim_boundary_at(row, slot, boundary)
+    }
+
+    pub(super) fn trim_boundary_at(
+        &mut self,
+        row: usize,
+        slot: usize,
+        boundary: &Boundary,
+    ) -> Result<()> {
+        let p = &mut self.snapshot.project.tracks[row].make_mut().placements[slot];
         let clock = &self.clock;
         let (start, period, total) = clock.span(p)?;
         let end = start.checked_add(total)?;

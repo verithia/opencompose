@@ -65,6 +65,9 @@ impl<'a> Context<'a> {
                     }
                     Ok(Extent::PlacementDependent) => {
                         dependent.insert(clip.id, clip);
+                        if let Some(proof) = &mut r.placements {
+                            proof.timing.insert(clip.id);
+                        }
                     }
                     Err(_) => r.issue(site, F::LocalPosition)?,
                     _ => {}
@@ -129,16 +132,9 @@ impl<'a> Context<'a> {
                         id
                     }
                 };
-                let window = clock.as_ref().and_then(|c| c.span(p).ok()).and_then(
-                    |(start, period, total)| {
-                        let end = start.checked_add(total).ok()?;
-                        let extent = start.checked_add(period).ok()?.max(end);
-                        if self.caps.song_end.is_some_and(|limit| extent > limit) {
-                            return None;
-                        }
-                        Some((start, end))
-                    },
-                );
+                let window = clock
+                    .as_ref()
+                    .and_then(|c| timing::placement_window(c, p, self.caps.song_end));
                 let Some(window) = window else {
                     r.issue(
                         site,
@@ -165,6 +161,9 @@ impl<'a> Context<'a> {
                     self.active.insert(id);
                 }
             }
+        }
+        if let Some(proof) = &mut r.placements {
+            proof.clock = clock;
         }
         Ok(())
     }
@@ -445,6 +444,20 @@ fn unknown_pad(p: &PresetDefinition, pads: &[Pad], pad: &str, site: Site, r: &mu
     )
 }
 
+pub(super) fn pitch_bounds(d: &InstrumentDefinition) -> (bool, impl Fn(&Pitch) -> bool) {
+    let delta = d
+        .transpose
+        .map_or(0., |v| v.semitones + v.cents.unwrap_or_default() / 100.);
+    let max = f64::from(midi::SEVEN_BIT_MAX);
+    let invalid = !(-max..=max).contains(&delta);
+    let outside = move |pitch: &Pitch| {
+        pitch
+            .checked_to_midi()
+            .is_none_or(|n| !(0.0..=max).contains(&(f64::from(n) + delta)))
+    };
+    (invalid, outside)
+}
+
 fn events(
     d: &InstrumentDefinition,
     p: &PresetDefinition,
@@ -459,22 +472,13 @@ fn events(
     let mut note = None;
     let mut hits = None;
     let mut mixed = false;
-    let delta = d
-        .transpose
-        .map_or(0., |v| v.semitones + v.cents.unwrap_or_default() / 100.);
-    let max = f64::from(midi::SEVEN_BIT_MAX);
-    let mut bad = !(-max..=max).contains(&delta);
-    let outside = |pitch: &Pitch| {
-        pitch
-            .checked_to_midi()
-            .is_none_or(|n| !(0.0..=max).contains(&(f64::from(n) + delta)))
-    };
+    let (mut bad, outside) = pitch_bounds(d);
     for event in &d.events {
         let at = site.at(r.line(event.id.0).map(|l| l.span));
         match &event.kind {
             EventKind::Notes { pitches, .. } => {
                 note = Some(at);
-                bad |= pitches.iter().any(outside);
+                bad |= pitches.iter().any(&outside);
             }
             EventKind::Hits { pads: targets, .. } => {
                 hits = Some(at);

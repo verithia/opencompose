@@ -1,8 +1,8 @@
 //! Immutable editor snapshots. A top-level declaration is the unit of
 //! independent parsing: even a note can change its clip's extent and IDs.
 use super::*;
-use crate::source_map::{ByteSpan, Utf16Range};
-use std::sync::Arc;
+use crate::source_map::{ByteSpan, SourceMap, Utf16Range};
+use std::{ops::Range, sync::Arc};
 
 mod owned;
 mod splice;
@@ -64,6 +64,7 @@ pub struct EditSession<'s> {
     document: Document<'s>,
     limits: SourceLimits,
     index: Arc<[Entry]>,
+    clip_ids: Arc<HashMap<String, ClipId>>,
     remaining: bounds::Budget,
     reparsed: Option<ByteSpan>,
 }
@@ -84,6 +85,7 @@ impl<'s> EditSession<'s> {
             document,
             limits,
             index,
+            clip_ids: reader.clips,
             remaining: reader.budget,
             reparsed: None,
         })
@@ -125,32 +127,102 @@ impl<'s> EditSession<'s> {
     fn refresh<'a>(&self, text: &'a str, start: usize, end: usize) -> Option<EditSession<'a>> {
         let source = &self.document.source;
         let old = source.text;
-        let limits = self.limits;
-        // A summary cannot supply hidden hint locations when edits
-        // change which occurrences belong inside the retained prefix.
-        if self
-            .document
-            .warnings
-            .last()
-            .is_some_and(|w| matches!(w.kind, crate::ParseWarningKind::Omitted { .. }))
-            || text.len() > limits.max_source_bytes()
-            || !self.document.project.length_spellings.is_empty()
-            || text.len().checked_sub(old.len() - end)? < start
+        if text.len() > self.limits.max_source_bytes()
             || !text.starts_with(&old[..start])
             || !text.ends_with(&old[end..])
         {
             return None;
         }
-        let i = source
-            .blocks
-            .partition_point(|line| line.span.start() <= start)
-            .checked_sub(1)?;
+        let i = declaration_at(&source.blocks, start, |line| line.span.start())?;
         let first = source.blocks[i].span.start();
         let last = source
             .blocks
             .get(i + 1)
             .map_or(old.len(), |line| line.span.start());
-        if end > last {
+        let previous = RefreshBase {
+            text: old,
+            project: &self.document.project,
+            warnings: &self.document.warnings,
+            comments: &source.comments,
+            map: &source.map,
+            limits: self.limits,
+            index: &self.index,
+            clip_ids: &self.clip_ids,
+            remaining: self.remaining,
+        };
+        let refreshed = previous.parse(text, start..end, first..last, i)?;
+        let spliced = previous.splice_metadata(i, refreshed.old_span, text, refreshed.document)?;
+        let document = self.splice(i, refreshed.old_span, text, spliced)?;
+        Some(EditSession {
+            document,
+            limits: self.limits,
+            index: refreshed.index,
+            clip_ids: Arc::clone(&self.clip_ids),
+            remaining: refreshed.remaining,
+            reparsed: Some(refreshed.new_span),
+        })
+    }
+}
+
+fn declaration_at<T>(blocks: &[T], byte: usize, start: impl Fn(&T) -> usize) -> Option<usize> {
+    blocks
+        .partition_point(|block| start(block) <= byte)
+        .checked_sub(1)
+}
+
+struct RefreshBase<'a> {
+    text: &'a str,
+    project: &'a Project,
+    warnings: &'a [crate::ParseWarning],
+    comments: &'a [ByteSpan],
+    map: &'a SourceMap,
+    limits: SourceLimits,
+    index: &'a Arc<[Entry]>,
+    clip_ids: &'a Arc<HashMap<String, ClipId>>,
+    remaining: bounds::Budget,
+}
+
+struct Refreshed<'a> {
+    old_span: ByteSpan,
+    new_span: ByteSpan,
+    document: Document<'a>,
+    index: Arc<[Entry]>,
+    remaining: bounds::Budget,
+}
+
+struct Spliced<'a> {
+    project: Project,
+    warnings: Vec<crate::ParseWarning>,
+    comments: Vec<ByteSpan>,
+    map: SourceMap,
+    block: Line<'a>,
+    lines: Vec<ByteSpan>,
+}
+
+impl RefreshBase<'_> {
+    // The caller establishes that text outside the replaced range is unchanged.
+    fn parse<'a>(
+        &self,
+        text: &'a str,
+        replaced: Range<usize>,
+        declaration: Range<usize>,
+        i: usize,
+    ) -> Option<Refreshed<'a>> {
+        let first = declaration.start;
+        let last = declaration.end;
+        let old = self.text;
+        let limits = self.limits;
+        // A summary cannot supply hidden hint locations when edits
+        // change which occurrences belong inside the retained prefix.
+        if self
+            .warnings
+            .last()
+            .is_some_and(|w| matches!(w.kind, crate::ParseWarningKind::Omitted { .. }))
+            || text.len() > limits.max_source_bytes()
+            || !self.project.length_spellings.is_empty()
+            || replaced.end > last
+            || text.len().checked_sub(old.len() - replaced.end)? < replaced.start
+        {
             return None;
         }
         let after = text.len().checked_sub(old.len() - last)?;
@@ -162,7 +234,7 @@ impl<'s> EditSession<'s> {
         let entry = &self.index[i];
         let mut reader = Reader::new(fragment, limits);
         reader.id_base = entry.before;
-        entry.owner.seed(&mut reader, &self.document.project)?;
+        entry.owner.seed(&mut reader, self.project, self.clip_ids)?;
         // Retained declarations keep their charges. Only this declaration's
         // old contribution becomes available to the fragment parser.
         let available = self.remaining.reclaim(entry.spent);
@@ -174,7 +246,7 @@ impl<'s> EditSession<'s> {
         fn keyword(s: &str) -> Option<&str> {
             s.split_whitespace().next()
         }
-        if keyword(line.text) != keyword(source.blocks[i].text)
+        if keyword(line.text) != keyword(old.get(declaration)?)
             || line.span.start() != 0
             || entry.before + changed.lines.len() != entry.after
             || !changed.project.length_spellings.is_empty()
@@ -182,34 +254,36 @@ impl<'s> EditSession<'s> {
             return None;
         }
 
-        let span = ByteSpan::checked(old, first, last).ok()?;
+        let old_span = ByteSpan::checked(old, first, last).ok()?;
         let new_span = ByteSpan::checked(text, first, after).ok()?;
-        let document = self.splice(i, span, text, changed)?;
         let spent = available.spent(reader.budget);
-        let mut index = Arc::clone(&self.index);
+        let mut index = Arc::clone(self.index);
         if spent != entry.spent {
             Arc::make_mut(&mut index)[i].spent = spent;
         }
-        Some(EditSession {
-            document,
-            limits,
+        Some(Refreshed {
+            old_span,
+            new_span,
+            document: changed,
             index,
             remaining: reader.budget,
-            reparsed: Some(new_span),
         })
     }
 }
 
 impl Owner {
-    fn seed(self, reader: &mut Reader, p: &Project) -> Option<()> {
+    fn seed(
+        self,
+        reader: &mut Reader,
+        p: &Project,
+        clip_ids: &Arc<HashMap<String, ClipId>>,
+    ) -> Option<()> {
         if matches!(self, Self::Track(_) | Self::Section(_) | Self::Marker(_)) {
             reader.clock = p.properties();
             reader.timeline.clock = crate::timing::ProjectClock::new(&reader.clock).ok()?;
         }
         match self {
-            Self::Track(_) => reader
-                .clips
-                .extend(p.clips.iter().map(|c| (c.name.clone(), c.id))),
+            Self::Track(_) => reader.clips = Arc::clone(clip_ids),
             Self::Group(_) => reader.placements.extend(
                 p.tracks
                     .iter()
@@ -252,7 +326,8 @@ impl Owner {
             }
             Self::Clip(i) => {
                 let clip = part.clips.pop()?;
-                if clip.name != old.clips[i].name {
+                // The retained track bindings and name index rely on both.
+                if clip.name != old.clips[i].name || clip.id != old.clips[i].id {
                     return None;
                 }
                 next.clips[i] = clip;

@@ -9,7 +9,10 @@ use crate::{
     warning::{self, WarningHit},
 };
 use DiagnosticKind as D;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 mod clips;
 mod edit;
@@ -68,6 +71,7 @@ fn read_document<'a>(
     reader: &mut Reader,
 ) -> Result<Document<'a>, Diagnostic> {
     crate::probe::record(crate::probe::Stage::Parse);
+    crate::probe::add(crate::probe::Stage::ParsedBytes, text.len());
     let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
     let project = reader
         .project(&source.blocks)
@@ -95,7 +99,7 @@ struct Reader {
     warnings: warning::AuthoringWarnings,
     id_base: usize,
     lines: Vec<crate::source_map::ByteSpan>,
-    clips: HashMap<String, ClipId>,
+    clips: Arc<HashMap<String, ClipId>>,
     placements: HashMap<String, PlacementId>,
     clip_names: HashSet<String>,
 }
@@ -210,7 +214,7 @@ impl Reader {
                 .split_once(char::is_whitespace)
                 .ok_or_else(|| expected(head, "a clip name"))?;
             let clip = self.clip(n.trim(), props, line)?;
-            self.clips.insert(clip.name.clone(), clip.id);
+            Arc::make_mut(&mut self.clips).insert(clip.name.clone(), clip.id);
             p.clips.push(clip.into());
             self.record(line, Owner::Clip(p.clips.len() - 1));
         }

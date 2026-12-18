@@ -209,6 +209,34 @@ impl Checked {
         }
     }
 
+    /// Recheck only the edited clip when its owned identity set, external
+    /// links and all other declaration handles are unchanged. This certifies
+    /// identities only, just like [Self::new].
+    pub fn from_clip_edit(
+        project: Project,
+        proof: &SessionProof,
+        index: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match proof.clip_edit_ids(&project, index) {
+            Some(ids) => Ok(Self::from_walk(project, ids)),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Keep the original identity walk for a track name, color or mute edit
+    /// or for changes to placement mute flags on that track. The caller must
+    /// still validate the changed semantics before publication.
+    pub fn from_track_header(
+        project: Project,
+        proof: &SessionProof,
+        row: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match proof.track_header_ids(&project, row) {
+            Some(ids) => Ok(Self::from_walk(project, ids)),
+            None => Err(Box::new(project)),
+        }
+    }
+
     pub(super) fn from_walk(project: Project, ids: u64) -> Self {
         Self {
             project,

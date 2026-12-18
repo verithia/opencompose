@@ -782,8 +782,8 @@ pub use rename::RenameError;
 
 mod identity;
 pub use identity::{
-    IdentityAnchor, IdentityError, reconcile as reconcile_identity,
-    reconcile_with_anchor as reconcile_identity_with_anchor,
+    IdentityAnchor, IdentityError, reconcile as reconcile_identity, reconcile_local,
+    reconcile_local_checked, reconcile_with_anchor as reconcile_identity_with_anchor,
 };
 mod session;
 pub use session::{EditOwner, SessionProof};

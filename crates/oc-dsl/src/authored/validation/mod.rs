@@ -189,6 +189,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 mod report;
 use report::{Check, Report, Site};
 mod check;
+mod placement;
+pub use placement::{PlacementValidation, diagnostics_for_placement_edits};
 mod routes;
 pub use routes::{
     BusRouteEditError, BusRouteOption, BusRouteTarget, DetectorRouteOption, DetectorRouteReceiver,
@@ -559,11 +561,16 @@ pub struct Diagnostics<'a> {
 /// Use a shorter precision prefix when canonical spelling introduces more
 /// hints than will fit alongside a valid document's semantic warnings.
 pub fn diagnostics<'a>(document: &'a Document<'_>) -> Diagnostics<'a> {
+    combine_diagnostics(&document.warnings, validate(document))
+}
+
+fn combine_diagnostics(
+    hints: &[crate::ParseWarning],
+    mut findings: Vec<Finding>,
+) -> Diagnostics<'_> {
     use crate::ParseWarningKind::Omitted;
     use std::borrow::Cow;
 
-    let mut findings = validate(document);
-    let hints = &document.warnings;
     let free = MAX_DIAGNOSTICS - findings.len();
     // The validator has already located any forged over-budget vector.
     if hints.len() <= free || hints.len() > MAX_DIAGNOSTICS {
@@ -699,12 +706,21 @@ fn run(
     document: Option<&Document>,
 ) -> (Vec<Finding>, bool) {
     let mut report = Report::new(document, caps);
-    if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
-        return (report.finish(Err(Some(warning.span))), false);
-    }
-    let result = check(project, caps, &mut report);
+    let result = check_document(project, caps, document, &mut report);
     let needs_output_facts = result == Ok(true);
     (report.finish(result.map(|_| ())), needs_output_facts)
+}
+
+fn check_document(
+    project: &Project,
+    caps: &Capabilities,
+    document: Option<&Document<'_>>,
+    report: &mut Report<'_>,
+) -> Check<bool> {
+    if let Some(warning) = document.and_then(|d| d.warnings.get(MAX_DIAGNOSTICS)) {
+        return Err(Some(warning.span));
+    }
+    check(project, caps, report)
 }
 
 fn check(project: &Project, caps: &Capabilities, report: &mut Report) -> Check<bool> {

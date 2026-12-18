@@ -1,7 +1,8 @@
 //! A shareable editor snapshot stores offsets, so its borrowed views can
 //! refer to an exact source supplied by a caller without self-borrowing.
 use super::*;
-use crate::source_map::SourceMap;
+use splice::shifted;
+use std::sync::Weak;
 
 #[derive(Clone, Debug)]
 pub struct OwnedEditSession(Arc<Snapshot>);
@@ -9,19 +10,62 @@ pub struct OwnedEditSession(Arc<Snapshot>);
 #[derive(Debug)]
 struct Snapshot {
     text: Box<str>,
+    crlf: usize,
     project: Project,
-    blocks: Vec<LineSpan>,
+    blocks: Vec<Block>,
+    node_count: usize,
+    id_order: Arc<[usize]>,
     comments: Vec<ByteSpan>,
     map: SourceMap,
     warnings: Vec<crate::ParseWarning>,
-    lines: Vec<ByteSpan>,
     limits: SourceLimits,
     index: Arc<[Entry]>,
+    clip_ids: Arc<HashMap<String, ClipId>>,
     remaining: bounds::Budget,
+    identity: Arc<()>,
+    previous: Option<RefreshOrigin>,
 }
 
-// Preorder offsets keep retained syntax in one allocation. A subtree's end
-// points at the next sibling or the end of the enclosing block.
+#[derive(Debug)]
+struct RefreshOrigin {
+    identity: Weak<()>,
+    owner: Owner,
+    replaced: Range<usize>,
+    inserted: Range<usize>,
+}
+
+// Owner-local offsets let a source splice share unchanged syntax and IDs.
+#[derive(Clone, Debug)]
+struct Block {
+    start: usize,
+    nodes: Arc<[LineSpan]>,
+    ids: Arc<[ByteSpan]>,
+}
+
+impl Block {
+    fn pack(text: &str, line: Line<'_>, ids: &[ByteSpan]) -> Self {
+        let start = line.span.start();
+        let local = &text[start..];
+        let offset = -(start as isize);
+        let mut nodes = Vec::new();
+        LineSpan::pack(line, local, offset, &mut nodes);
+        Self {
+            start,
+            nodes: nodes.into(),
+            ids: ids
+                .iter()
+                .map(|span| shifted(local, *span, offset))
+                .collect(),
+        }
+    }
+
+    fn bind<'a>(&self, text: &'a str) -> Line<'a> {
+        LineSpan::bind(&self.nodes, text, self.start as isize, 0)
+    }
+}
+
+// Preorder keeps each subtree contiguous. Its end points at the next sibling
+// or the end of the enclosing block.
 #[derive(Debug)]
 struct LineSpan {
     span: ByteSpan,
@@ -29,33 +73,31 @@ struct LineSpan {
 }
 
 impl LineSpan {
-    fn pack(lines: Vec<Line<'_>>, out: &mut Vec<Self>) {
-        for line in lines {
-            let at = out.len();
-            out.push(Self {
-                span: line.span,
-                subtree_end: 0,
-            });
-            Self::pack(line.children, out);
-            out[at].subtree_end = out.len();
+    fn pack(line: Line<'_>, text: &str, offset: isize, out: &mut Vec<Self>) {
+        let at = out.len();
+        out.push(Self {
+            span: shifted(text, line.span, offset),
+            subtree_end: 0,
+        });
+        for child in line.children {
+            Self::pack(child, text, offset, out);
         }
+        out[at].subtree_end = out.len();
     }
 
-    fn bind<'a>(lines: &[Self], text: &'a str, mut at: usize, end: usize) -> Vec<Line<'a>> {
-        let mut out = Vec::new();
-        while at < end {
-            let line = &lines[at];
-            out.push(Line {
-                text: line
-                    .span
-                    .text(text)
-                    .expect("span belongs to matching source"),
-                span: line.span,
-                children: Self::bind(lines, text, at + 1, line.subtree_end),
-            });
-            at = line.subtree_end;
+    fn bind<'a>(lines: &[Self], text: &'a str, offset: isize, at: usize) -> Line<'a> {
+        let span = shifted(text, lines[at].span, offset);
+        let mut children = Vec::new();
+        let mut child = at + 1;
+        while child < lines[at].subtree_end {
+            children.push(Self::bind(lines, text, offset, child));
+            child = lines[child].subtree_end;
         }
-        out
+        Line {
+            text: span.text(text).expect("span belongs to matching source"),
+            span,
+            children,
+        }
     }
 }
 
@@ -70,9 +112,67 @@ impl OwnedEditSession {
         &self.0.text
     }
 
+    /// Use CRLF for inserted lines when the source contains a CRLF ending.
+    pub fn newline(&self) -> &'static str {
+        if self.0.crlf != 0 { "\r\n" } else { "\n" }
+    }
+
     /// The parsed project with parser-assigned identities.
     pub fn project(&self) -> &Project {
         &self.0.project
+    }
+
+    /// Non-fatal parser warnings at byte offsets in this snapshot.
+    pub fn warnings(&self) -> &[crate::ParseWarning] {
+        &self.0.warnings
+    }
+
+    /// Whether both handles identify the same snapshot.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0.identity, &other.0.identity)
+    }
+
+    /// Whether the snapshot comes directly from refreshing this declaration in
+    /// the supplied previous snapshot.
+    pub fn refreshed_from(&self, previous: &Self, owner: EditOwner) -> bool {
+        self.0.previous.as_ref().is_some_and(|base| {
+            std::ptr::eq(base.identity.as_ptr(), Arc::as_ptr(&previous.0.identity))
+                && match (base.owner, owner) {
+                    (Owner::Track(a), EditOwner::Track(b))
+                    | (Owner::Clip(a), EditOwner::Clip(b)) => a == b,
+                    _ => false,
+                }
+        })
+    }
+
+    /// The declaration selected while applying the last splice, if scoped.
+    pub fn refreshed_owner(&self) -> Option<EditOwner> {
+        match self.0.previous.as_ref()?.owner {
+            Owner::Clip(i) => Some(EditOwner::Clip(i)),
+            Owner::Track(i) => Some(EditOwner::Track(i)),
+            _ => None,
+        }
+    }
+
+    /// The exact replaced old range and inserted new range of the last refresh.
+    pub fn refreshed_range(&self) -> Option<(Range<usize>, Range<usize>)> {
+        let previous = self.0.previous.as_ref()?;
+        Some((previous.replaced.clone(), previous.inserted.clone()))
+    }
+
+    /// Partition the exact source into its preamble and declarations, each
+    /// extending through the whitespace and comments before the next one.
+    pub fn declaration_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let first = self.0.blocks.first().map_or(self.text().len(), |b| b.start);
+        (first != 0)
+            .then_some(0..first)
+            .into_iter()
+            .chain((0..self.0.blocks.len()).map(|i| self.0.block_range(i)))
+    }
+
+    /// The declaration's byte range, including its trailing whitespace and comments.
+    pub fn owner_range(&self, owner: EditOwner) -> Option<Range<usize>> {
+        self.0.owner_block(owner).map(|i| self.0.block_range(i))
     }
 
     /// Rebind cached locations to a byte-identical caller-owned source.
@@ -90,24 +190,43 @@ impl OwnedEditSession {
     /// Inline instruments and notes are deliberately omitted.
     pub fn placement_header(&self, row: usize, slot: usize) -> Option<Line<'_>> {
         let id = self.project().tracks.get(row)?.placements.get(slot)?.id.0;
-        let span = *self.0.lines.get(id.checked_sub(1)? as usize)?;
-        let line = Line {
-            text: span.text(self.text())?,
-            span,
-            children: Vec::new(),
-        };
+        let line = self.header(id)?;
         line.is_track_placement().then_some(line)
+    }
+
+    /// Return just the track header by its parser ordinal.
+    pub fn track_header(&self, row: usize) -> Option<Line<'_>> {
+        self.header(self.project().tracks.get(row)?.id.0)
     }
 
     /// Rebind a single track for edits that need its child metadata.
     pub fn track_block(&self, row: usize) -> Option<Line<'_>> {
-        let id = self.project().tracks.get(row)?.id.0;
-        let start = self.0.lines.get(id.checked_sub(1)? as usize)?.start();
-        let blocks = &self.0.blocks;
-        let at = blocks
-            .binary_search_by_key(&start, |line| line.span.start())
-            .ok()?;
-        LineSpan::bind(blocks, self.text(), at, blocks[at].subtree_end).pop()
+        let i = self.0.owner_block(EditOwner::Track(row))?;
+        Some(self.0.blocks[i].bind(self.text()))
+    }
+
+    /// Rebind a single clip definition by its parser ordinal.
+    pub fn clip_block(&self, slot: usize) -> Option<Line<'_>> {
+        let i = self.0.owner_block(EditOwner::Clip(slot))?;
+        Some(self.0.blocks[i].bind(self.text()))
+    }
+
+    /// Look up a line by its parser-assigned identity in this snapshot.
+    pub fn line_span(&self, parser_id: u64) -> Option<ByteSpan> {
+        let id = usize::try_from(parser_id.checked_sub(1)?).ok()?;
+        let i = self.0.id_block(id)?;
+        let block = &self.0.blocks[i];
+        let span = *block.ids.get(id - self.0.index[i].before)?;
+        Some(shifted(self.text(), span, block.start as isize))
+    }
+
+    fn header(&self, parser_id: u64) -> Option<Line<'_>> {
+        let span = self.line_span(parser_id)?;
+        Some(Line {
+            text: span.text(self.text())?,
+            span,
+            children: Vec::new(),
+        })
     }
 
     /// Inspect a snapshot using a temporary borrowed document. A fresh snapshot
@@ -120,17 +239,19 @@ impl OwnedEditSession {
                 return (Self(shared), result);
             }
         };
-        let (result, project, warnings, comments, map, lines) = {
+        let (result, project, warnings, comments, map) = {
+            let blocks = snapshot.bind_blocks(&snapshot.text);
+            let lines = snapshot.bind_lines(&snapshot.text);
             let document = Document {
                 source: SourceTree {
                     text: &snapshot.text,
-                    blocks: snapshot.bind_blocks(&snapshot.text),
+                    blocks,
                     comments: snapshot.comments,
                     map: snapshot.map,
                 },
                 project: snapshot.project,
                 warnings: snapshot.warnings,
-                lines: snapshot.lines,
+                lines,
             };
             let result = inspect(&document);
             (
@@ -139,7 +260,6 @@ impl OwnedEditSession {
                 document.warnings,
                 document.source.comments,
                 document.source.map,
-                document.lines,
             )
         };
         let snapshot = Self(Arc::new(Snapshot {
@@ -147,7 +267,6 @@ impl OwnedEditSession {
             warnings,
             comments,
             map,
-            lines,
             ..snapshot
         }));
         (snapshot, result)
@@ -180,16 +299,95 @@ impl OwnedEditSession {
         {
             suffix -= 1;
         }
-        let previous = EditSession {
-            document: self.0.bind(old),
-            limits: self.0.limits,
-            index: Arc::clone(&self.0.index),
-            remaining: self.0.remaining,
-            reparsed: None,
+        self.refresh_at(text.into(), start..old.len() - suffix)
+    }
+
+    /// Apply a known byte splice to this snapshot and refresh one declaration.
+    /// Returns None if the edit needs a full parse or leaves the text unchanged.
+    pub fn refresh_splice(&self, replaced: Range<usize>, replacement: &str) -> Option<Self> {
+        let old = self.text();
+        let len = old
+            .len()
+            .checked_sub(replaced.len())?
+            .checked_add(replacement.len())?;
+        if len > self.0.limits.max_source_bytes() || old.get(replaced.clone())? == replacement {
+            return None;
+        }
+        let mut text = String::new();
+        text.try_reserve_exact(len).ok()?;
+        text.push_str(&old[..replaced.start]);
+        text.push_str(replacement);
+        text.push_str(&old[replaced.end..]);
+        self.refresh_at(text.into_boxed_str(), replaced)
+    }
+
+    fn refresh_at(&self, text: Box<str>, replaced: Range<usize>) -> Option<Self> {
+        let snapshot = &self.0;
+        let i = declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?;
+        let declaration = snapshot.block_range(i);
+        let previous = RefreshBase {
+            text: self.text(),
+            project: &snapshot.project,
+            warnings: &snapshot.warnings,
+            comments: &snapshot.comments,
+            map: &snapshot.map,
+            limits: snapshot.limits,
+            index: &snapshot.index,
+            clip_ids: &snapshot.clip_ids,
+            remaining: snapshot.remaining,
         };
-        previous
-            .refresh(text, start, old.len() - suffix)
-            .map(Self::from_session)
+        let refreshed = previous.parse(&text, replaced.clone(), declaration, i)?;
+        let Spliced {
+            project,
+            warnings,
+            comments,
+            map,
+            block,
+            lines,
+        } = previous.splice_metadata(i, refreshed.old_span, &text, refreshed.document)?;
+        let fragment = refreshed.new_span.text(&text)?;
+        let mut changed = Block::pack(fragment, block, &lines);
+        let node_count = snapshot.node_count - snapshot.blocks[i].nodes.len() + changed.nodes.len();
+        let limit = snapshot
+            .limits
+            .max_map_entries
+            .min(snapshot.limits.max_parse_nodes);
+        if node_count > limit.checked_sub(comments.len())? {
+            return None;
+        }
+        changed.start = refreshed.new_span.start();
+        let mut blocks = snapshot.blocks.clone();
+        blocks[i] = changed;
+        let delta = text.len() as isize - self.text().len() as isize;
+        if delta != 0 {
+            for block in &mut blocks[i + 1..] {
+                block.start = block.start.checked_add_signed(delta)?;
+            }
+        }
+        let inserted = replaced.start..text.len().checked_sub(self.text().len() - replaced.end)?;
+        let crlf = snapshot.crlf - crlf_at(self.text(), &replaced) + crlf_at(&text, &inserted);
+        Some(Self(Arc::new(Snapshot {
+            crlf,
+            project,
+            blocks,
+            node_count,
+            id_order: Arc::clone(&snapshot.id_order),
+            comments,
+            map,
+            warnings,
+            limits: snapshot.limits,
+            index: refreshed.index,
+            clip_ids: Arc::clone(&snapshot.clip_ids),
+            remaining: refreshed.remaining,
+            text,
+            identity: Arc::new(()),
+            previous: Some(RefreshOrigin {
+                identity: Arc::downgrade(&snapshot.identity),
+                owner: snapshot.index[i].owner,
+                replaced,
+                inserted,
+            }),
+        })))
     }
 
     /// Keep an already parsed editor session without rebuilding its index.
@@ -200,26 +398,86 @@ impl OwnedEditSession {
             source,
             lines,
         } = session.document;
-        let mut blocks = Vec::new();
-        LineSpan::pack(source.blocks, &mut blocks);
+        let mut id_order: Vec<_> = (0..session.index.len())
+            .filter(|&i| session.index[i].before < session.index[i].after)
+            .collect();
+        id_order.sort_unstable_by_key(|&i| session.index[i].before);
+        let blocks: Vec<_> = source
+            .blocks
+            .into_iter()
+            .zip(session.index.iter())
+            .map(|(line, entry)| Block::pack(source.text, line, &lines[entry.before..entry.after]))
+            .collect();
+        let node_count = blocks.iter().map(|block| block.nodes.len()).sum();
         Self(Arc::new(Snapshot {
             text: source.text.into(),
+            crlf: crlf_at(source.text, &(0..source.text.len())),
             project,
             blocks,
+            node_count,
+            id_order: id_order.into(),
             comments: source.comments,
             map: source.map,
             warnings,
-            lines,
             limits: session.limits,
             index: session.index,
+            clip_ids: session.clip_ids,
             remaining: session.remaining,
+            identity: Arc::new(()),
+            previous: None,
         }))
     }
 }
 
+fn crlf_at(text: &str, range: &Range<usize>) -> usize {
+    // Include pairs that touch the splice, including an empty splice between CR and LF.
+    let start = range.start.saturating_sub(1);
+    let end = range.end.saturating_add(1).min(text.len());
+    text.as_bytes()[start..end]
+        .windows(2)
+        .filter(|pair| *pair == b"\r\n")
+        .count()
+}
+
 impl Snapshot {
+    fn block_range(&self, index: usize) -> Range<usize> {
+        self.blocks[index].start
+            ..self
+                .blocks
+                .get(index + 1)
+                .map_or(self.text.len(), |b| b.start)
+    }
+
+    fn id_block(&self, id: usize) -> Option<usize> {
+        let slot = self
+            .id_order
+            .partition_point(|&i| self.index[i].after <= id);
+        self.id_order.get(slot).copied()
+    }
+
+    fn owner_block(&self, owner: EditOwner) -> Option<usize> {
+        let id = match owner {
+            EditOwner::Track(row) => self.project.tracks.get(row)?.id.0,
+            EditOwner::Clip(slot) => self.project.clips.get(slot)?.id.0,
+        };
+        self.id_block(usize::try_from(id.checked_sub(1)?).ok()?)
+    }
+
     fn bind_blocks<'a>(&self, text: &'a str) -> Vec<Line<'a>> {
-        LineSpan::bind(&self.blocks, text, 0, self.blocks.len())
+        self.blocks.iter().map(|block| block.bind(text)).collect()
+    }
+
+    fn bind_lines(&self, text: &str) -> Vec<ByteSpan> {
+        self.id_order
+            .iter()
+            .flat_map(|&i| {
+                let block = &self.blocks[i];
+                block
+                    .ids
+                    .iter()
+                    .map(move |&span| shifted(text, span, block.start as isize))
+            })
+            .collect()
     }
 
     fn bind_source<'a>(&self, text: &'a str) -> SourceTree<'a> {
@@ -236,7 +494,7 @@ impl Snapshot {
             project: self.project.clone(),
             warnings: self.warnings.clone(),
             source: self.bind_source(text),
-            lines: self.lines.clone(),
+            lines: self.bind_lines(text),
         }
     }
 }
@@ -329,6 +587,114 @@ mod tests {
         for (snapshot, text) in [(&fork, SOURCE), (&next, &next_text), (&third, &third_text)] {
             compare_with_open(snapshot, text);
         }
+    }
+
+    #[test]
+    fn known_splice_reuses_unedited_syntax_and_keeps_owner_receipts() {
+        let base = OwnedEditSession::open(SOURCE, Default::default()).unwrap();
+        let old_owner = base.owner_range(EditOwner::Track(0)).unwrap();
+        let at = SOURCE.find("x2").unwrap();
+        let edited = SOURCE.replace("x2", "x12 // 🎹");
+        let next = base.refresh_splice(at..at + 2, "x12 // 🎹").unwrap();
+        assert_eq!(next.text(), edited);
+        assert_eq!(
+            next.refreshed_range(),
+            Some((at..at + 2, at..at + "x12 // 🎹".len()))
+        );
+        assert!(next.refreshed_from(&base, EditOwner::Track(0)));
+        assert!(!next.refreshed_from(&base, EditOwner::Clip(0)));
+        assert!(!next.same_snapshot(&base));
+
+        let new_owner = next.owner_range(EditOwner::Track(0)).unwrap();
+        assert_eq!(old_owner.start, new_owner.start);
+        assert_eq!(new_owner.end - old_owner.end, edited.len() - SOURCE.len());
+        let i = declaration_at(&base.0.blocks, old_owner.start, |block| block.start).unwrap();
+        for (slot, (old, new)) in base.0.blocks.iter().zip(&next.0.blocks).enumerate() {
+            assert_eq!(Arc::ptr_eq(&old.nodes, &new.nodes), slot != i);
+            assert_eq!(Arc::ptr_eq(&old.ids, &new.ids), slot != i);
+        }
+        let rebuilt: String = next
+            .declaration_ranges()
+            .map(|range| &next.text()[range])
+            .collect();
+        assert_eq!(rebuilt, edited);
+        compare_with_open(&next, &edited);
+
+        let parsed = next.document(&edited).unwrap();
+        for (i, span) in parsed.lines.iter().enumerate() {
+            assert_eq!(next.line_span(i as u64 + 1), Some(*span));
+        }
+        let moved_clip = next.clip_block(0).unwrap();
+        let fresh_clip = parsed
+            .source
+            .blocks
+            .iter()
+            .find(|line| line.text == "@clip c")
+            .unwrap();
+        compare_lines(
+            std::slice::from_ref(&moved_clip),
+            std::slice::from_ref(fresh_clip),
+        );
+        assert!(next.track_header(0).unwrap().children.is_empty());
+
+        let (base, ()) = base.with_document(|_| ());
+        assert!(next.refreshed_from(&base, EditOwner::Track(0)));
+        let independent = OwnedEditSession::open(SOURCE, Default::default()).unwrap();
+        assert!(!next.refreshed_from(&independent, EditOwner::Track(0)));
+    }
+
+    #[test]
+    fn track_refresh_reuses_the_clip_index_for_new_and_missing_references() {
+        let text =
+            "@track row\n  clip: a [0 - 1]\n@clip a | length: q\n@clip \"été 🎹\" | length: q\n";
+        let base = OwnedEditSession::open(text, Default::default()).unwrap();
+        let at = text.find("clip: a").unwrap() + "clip: ".len();
+        let target = "\"été 🎹\"";
+        let known = base.refresh_splice(at..at + 1, target).unwrap();
+        let missing = known
+            .refresh_splice(at..at + target.len(), "missing")
+            .unwrap();
+        for (snapshot, id) in [(&known, Some(base.project().clips[1].id)), (&missing, None)] {
+            let PlacedContent::Shared(reference) =
+                &snapshot.project().tracks[0].placements[0].content
+            else {
+                panic!("expected a shared clip reference");
+            };
+            assert_eq!(reference.id, id);
+            assert!(Arc::ptr_eq(&base.0.clip_ids, &snapshot.0.clip_ids));
+            compare_with_open(snapshot, snapshot.text());
+        }
+    }
+
+    #[test]
+    fn known_splice_declines_changes_outside_one_valid_declaration() {
+        let base = OwnedEditSession::open(SOURCE, Default::default()).unwrap();
+        let broken_utf8 = SOURCE.find('🎼').unwrap() + 1;
+        assert!(base.refresh_splice(broken_utf8..broken_utf8, "x").is_none());
+        let at = SOURCE.find("x2").unwrap();
+        assert!(base.refresh_splice(at..at + 2, "x2").is_none());
+        assert!(base.refresh_splice(at..SOURCE.len(), "x3").is_none());
+        assert!(
+            base.refresh_splice(at..at + 2, "x3\n@track second")
+                .is_none()
+        );
+        assert!(base.refresh_splice(at..at + 2, "x0").is_none());
+        let at = SOURCE.find("C4 q").unwrap();
+        assert!(base.refresh_splice(at..at + 4, "C4 0q").is_none());
+        assert_eq!(base.text(), SOURCE);
+    }
+
+    #[test]
+    fn newline_hint_follows_crlf_pairs_across_splice_boundaries() {
+        let source = "@track row\r\n  clip: c [0 - 1]\n@clip c | length: q";
+        let base = OwnedEditSession::open(source, Default::default()).unwrap();
+        let at = source.find('\r').unwrap();
+        assert_eq!(base.newline(), "\r\n");
+        let unix = base.refresh_splice(at..at + 1, "").unwrap();
+        assert_eq!(unix.newline(), "\n");
+        let restored = unix.refresh_splice(at..at, "\r").unwrap();
+        assert_eq!(restored.newline(), "\r\n");
+        assert_eq!(restored.text(), source);
     }
 
     #[test]

@@ -298,13 +298,16 @@ impl<'a> Context<'a> {
         r: &mut Report,
     ) -> Check<Vec<CanonicalTarget>> {
         let CanonicalOwner::Preset(name) = &target.owner else {
-            if let CanonicalOwner::Clip { clip, .. } = &target.owner
-                && !self
-                    .clips
-                    .get(clip.as_str())
-                    .is_some_and(|c| self.active.contains(&c.id))
-            {
-                return Ok(vec![]);
+            if let CanonicalOwner::Clip { clip, .. } = &target.owner {
+                let Some(clip) = self.clips.get(clip.as_str()) else {
+                    return Ok(vec![]);
+                };
+                if let Some(proof) = &mut r.placements {
+                    proof.active.insert(clip.id);
+                }
+                if !self.active.contains(&clip.id) {
+                    return Ok(vec![]);
+                }
             }
             return Ok(vec![target]);
         };
@@ -312,10 +315,14 @@ impl<'a> Context<'a> {
         r.charge(self.entries.len(), site)?;
         let bytes = payload(&target);
         for (&key @ (clip, instrument), entry) in &self.entries {
-            if entry.preset == *name
-                && !self.local.contains(&key)
-                && self.active.contains(&self.clips[clip].id)
-            {
+            if entry.preset == *name && !self.local.contains(&key) {
+                let clip_id = self.clips[clip].id;
+                if let Some(proof) = &mut r.placements {
+                    proof.active.insert(clip_id);
+                }
+                if !self.active.contains(&clip_id) {
+                    continue;
+                }
                 if matches!(target.point, CanonicalPoint::EffectParameter { .. }) {
                     if let CanonicalOutput::Named(s) = &target.output {
                         r.reserve(s.len(), site)?;
@@ -453,6 +460,11 @@ impl<'a> Context<'a> {
                     streams.len() - 1
                 });
                 groups.push(i);
+            }
+            if !groups.is_empty()
+                && let Some(proof) = &mut r.placements
+            {
+                proof.writers.insert(clip.id);
             }
             targets.insert(clip.id, (clip, a, groups));
         }

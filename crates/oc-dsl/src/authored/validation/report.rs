@@ -26,10 +26,12 @@ pub(super) struct Report<'a> {
     pub controls: Vec<&'a Line<'a>>,
     pub links: Vec<&'a Line<'a>>,
     pub control_receivers: Option<ControlReceivers>,
+    pub placements: Option<placement::Dependencies>,
     findings: Vec<Finding>,
     combined_limit: usize,
     work: usize,
     bytes: usize,
+    finding_bytes: usize,
 }
 
 impl<'a> Report<'a> {
@@ -41,6 +43,7 @@ impl<'a> Report<'a> {
             controls: vec![],
             links: vec![],
             control_receivers: None,
+            placements: None,
             findings: vec![],
             combined_limit: MAX_DIAGNOSTICS.saturating_sub(doc.map_or(0, |d| d.warnings.len())),
             work: limits.max_index_entries,
@@ -48,6 +51,7 @@ impl<'a> Report<'a> {
                 .document
                 .max_decoded_bytes
                 .min(caps.max_expansion_bytes.unwrap_or(usize::MAX)),
+            finding_bytes: 0,
         };
         if let Some(d) = doc {
             let mut todo = d.source.blocks.iter().collect::<Vec<_>>();
@@ -190,10 +194,14 @@ impl<'a> Report<'a> {
         if n == MAX_DIAGNOSTICS {
             return Err(site.span);
         }
-        let mut budget = ByteBudget(&mut self.bytes);
-        serde_json::to_writer(&mut budget, &finding).map_err(|_| site.span)?;
+        let before = self.bytes;
+        charge_finding(&mut self.bytes, &finding).map_err(|_| site.span)?;
+        self.finding_bytes += before - self.bytes;
         self.findings.push(finding);
         Ok(())
+    }
+    pub fn finding_budget(&self) -> usize {
+        self.bytes + self.finding_bytes
     }
     pub fn finish(mut self, result: Check) -> Vec<Finding> {
         if let Err(span) = result {
@@ -209,6 +217,10 @@ impl<'a> Report<'a> {
         self.findings.sort_by_key(|f| f.span.map(ByteSpan::start));
         self.findings
     }
+}
+
+pub(super) fn charge_finding(bytes: &mut usize, finding: &Finding) -> serde_json::Result<()> {
+    serde_json::to_writer(ByteBudget(bytes), finding)
 }
 
 // Many findings may refer to the same long owner or capability inventory.

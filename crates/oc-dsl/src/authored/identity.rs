@@ -1,8 +1,10 @@
 //! Preserve editor identities across a source reparse using semantic handles.
+mod local;
 mod references;
 mod visit;
 
 use super::*;
+pub use local::{reconcile_local, reconcile_local_checked};
 use std::collections::HashMap;
 use visit::{for_each_clip_id, for_each_clip_ref, for_each_id, for_each_ref};
 
@@ -116,26 +118,7 @@ pub fn reconcile_with_anchor(
     }
 
     let mut next = parsed.clone();
-    let mut overflow = false;
-    for_each_id(&mut next, &mut |id| {
-        let final_id = ids
-            .ids
-            .entry(*id)
-            .or_insert_with(|| match high_water.checked_add(1) {
-                Some(next) => {
-                    high_water = next;
-                    next
-                }
-                None => {
-                    overflow = true;
-                    0
-                }
-            });
-        *id = *final_id;
-    });
-    if overflow {
-        return Err(IdentityError::InvalidSession("identity overflow"));
-    }
+    ids.allocate(&mut high_water, |visit| for_each_id(&mut next, visit))?;
     for_each_ref(&mut next, &mut |id| {
         if let Some(final_id) = ids.ids.get(id) {
             *id = *final_id;
@@ -163,6 +146,30 @@ impl IdMap {
         self.ids.insert(new, old);
     }
 
+    fn allocate(
+        &mut self,
+        high_water: &mut u64,
+        visit: impl FnOnce(&mut dyn FnMut(&mut u64)),
+    ) -> Result<(), IdentityError> {
+        let mut overflow = false;
+        visit(&mut |id| {
+            let final_id = self.ids.entry(*id).or_insert_with(|| {
+                if let Some(next) = high_water.checked_add(1) {
+                    *high_water = next;
+                    next
+                } else {
+                    overflow = true;
+                    0
+                }
+            });
+            *id = *final_id;
+        });
+        if overflow {
+            return Err(IdentityError::InvalidSession("identity overflow"));
+        }
+        Ok(())
+    }
+
     fn project(&mut self, old: &Project, new: &Project) -> Result<(), IdentityError> {
         for (old, new) in named_pairs(
             &old.clips,
@@ -173,30 +180,10 @@ impl IdMap {
         ) {
             self.clip(old, new)?;
         }
-        let old_placements = old.tracks.iter().flat_map(|row| &row.placements);
-        if let Some((old_id, new_id)) = self.anchor
-            && let Some(old) = old_placements
-                .clone()
-                .find(|placement| placement.id.0 == old_id)
-            && let Some(new) = new
-                .tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .find(|placement| placement.id.0 == new_id)
-        {
-            self.placement(old, new)?;
-        }
-        let old_named: HashMap<_, _> = old_placements
-            .filter(|p| self.anchor.is_none_or(|(old, _)| p.id.0 != old))
-            .filter_map(|p| p.name.as_deref().map(|name| (name, p)))
-            .collect();
-        for new in new.tracks.iter().flat_map(|row| &row.placements) {
-            if self.anchor.is_none_or(|(_, parsed)| new.id.0 != parsed)
-                && let Some(old) = new.name.as_deref().and_then(|name| old_named.get(name))
-            {
-                self.placement(old, new)?;
-            }
-        }
+        self.named_placements(
+            old.tracks.iter().flat_map(|row| &row.placements),
+            new.tracks.iter().flat_map(|row| &row.placements),
+        )?;
         for (old, new) in named_pairs(
             &old.tracks,
             &new.tracks,
@@ -204,27 +191,7 @@ impl IdMap {
             |row| &row.name,
             |row| row.id.0,
         ) {
-            self.keep(old.id.0, new.id.0);
-            let first: Vec<_> = old
-                .placements
-                .iter()
-                .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(old, _)| p.id.0 != old))
-                .collect();
-            let second: Vec<_> = new
-                .placements
-                .iter()
-                .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(_, new)| p.id.0 != new))
-                .collect();
-            let mut matched = Matches::new(&first, &second);
-            matched.handles(|p| match &p.content {
-                PlacedContent::Inline(clip) => Some(clip.name.clone()),
-                PlacedContent::Shared(_) => None,
-            });
-            matched.content("placement", |p| key(&placement_key(p)))?;
-            matched.local_pair("placement")?;
-            for (old, new) in matched.pairs() {
-                self.placement(old, new)?;
-            }
+            self.track(old, new)?;
         }
         for (old, new) in by_name(&old.placement_groups, &new.placement_groups, |group| {
             &group.name
@@ -262,6 +229,56 @@ impl IdMap {
         }
         if let (Some(old), Some(new)) = (&old.master, &new.master) {
             self.effects(&old.effects, &new.effects, "master effect")?;
+        }
+        Ok(())
+    }
+
+    fn named_placements<'a>(
+        &mut self,
+        old: impl Iterator<Item = &'a Placement> + Clone,
+        new: impl Iterator<Item = &'a Placement> + Clone,
+    ) -> Result<(), IdentityError> {
+        if let Some((old_id, new_id)) = self.anchor
+            && let Some(old) = old.clone().find(|placement| placement.id.0 == old_id)
+            && let Some(new) = new.clone().find(|placement| placement.id.0 == new_id)
+        {
+            self.placement(old, new)?;
+        }
+        let old_named: HashMap<_, _> = old
+            .filter(|p| self.anchor.is_none_or(|(old, _)| p.id.0 != old))
+            .filter_map(|p| p.name.as_deref().map(|name| (name, p)))
+            .collect();
+        for new in new {
+            if self.anchor.is_none_or(|(_, parsed)| new.id.0 != parsed)
+                && let Some(old) = new.name.as_deref().and_then(|name| old_named.get(name))
+            {
+                self.placement(old, new)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn track(&mut self, old: &TrackRow, new: &TrackRow) -> Result<(), IdentityError> {
+        self.keep(old.id.0, new.id.0);
+        let first: Vec<_> = old
+            .placements
+            .iter()
+            .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(old, _)| p.id.0 != old))
+            .collect();
+        let second: Vec<_> = new
+            .placements
+            .iter()
+            .filter(|p| p.name.is_none() && self.anchor.is_none_or(|(_, new)| p.id.0 != new))
+            .collect();
+        let mut matched = Matches::new(&first, &second);
+        matched.handles(|p| match &p.content {
+            PlacedContent::Inline(clip) => Some(clip.name.clone()),
+            PlacedContent::Shared(_) => None,
+        });
+        matched.content("placement", |p| key(&placement_key(p)))?;
+        matched.local_pair("placement")?;
+        for (old, new) in matched.pairs() {
+            self.placement(old, new)?;
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! identical on each side, including indentation, comments and CRLFs.
 use super::*;
 
-fn shifted(text: &str, span: ByteSpan, delta: isize) -> ByteSpan {
+pub(super) fn shifted(text: &str, span: ByteSpan, delta: isize) -> ByteSpan {
     ByteSpan::checked(
         text,
         span.start()
@@ -60,30 +60,26 @@ fn splice_spans<T: Clone>(
     Some(out)
 }
 
-impl EditSession<'_> {
-    pub(super) fn splice<'a>(
+impl RefreshBase<'_> {
+    pub(super) fn splice_metadata<'a>(
         &self,
         i: usize,
         span: ByteSpan,
-        text: &'a str,
-        changed: Document<'_>,
-    ) -> Option<Document<'a>> {
-        let entry = &self.index[i];
-        let project = entry
-            .owner
-            .replace(&self.document.project, changed.project)?;
-        let fragment = changed.source;
-        let old = &self.document.source;
-        let delta = text.len() as isize - old.text.len() as isize;
+        text: &str,
+        changed: Document<'a>,
+    ) -> Option<Spliced<'a>> {
+        let project = self.index[i].owner.replace(self.project, changed.project)?;
+        let mut fragment = changed.source;
+        let delta = text.len() as isize - self.text.len() as isize;
         let limit = self.limits.max_map_entries.min(self.limits.max_parse_nodes);
-        let map = old.map.replace_lines(
+        let map = self.map.replace_lines(
             span,
             fragment.map,
             fragment.text.len(),
             self.limits.max_index_entries,
         )?;
         let warnings = splice_spans(
-            &self.document.warnings,
+            self.warnings,
             changed.warnings,
             span,
             delta,
@@ -92,7 +88,7 @@ impl EditSession<'_> {
             |w, n| w.span = shifted(text, w.span, n),
         )?;
         let comments = splice_spans(
-            &old.comments,
+            self.comments,
             fragment.comments,
             span,
             delta,
@@ -100,12 +96,43 @@ impl EditSession<'_> {
             |s| *s,
             |s, n| *s = shifted(text, *s, n),
         )?;
+        Some(Spliced {
+            project,
+            warnings,
+            comments,
+            map,
+            block: fragment.blocks.pop()?,
+            lines: changed.lines,
+        })
+    }
+}
+
+impl EditSession<'_> {
+    pub(super) fn splice<'a>(
+        &self,
+        i: usize,
+        span: ByteSpan,
+        text: &'a str,
+        changed: Spliced<'_>,
+    ) -> Option<Document<'a>> {
+        let Spliced {
+            project,
+            warnings,
+            comments,
+            map,
+            block,
+            lines: changed_lines,
+        } = changed;
+        let entry = &self.index[i];
+        let old = &self.document.source;
+        let delta = text.len() as isize - old.text.len() as isize;
+        let limit = self.limits.max_map_entries.min(self.limits.max_parse_nodes);
         let mut remaining = limit.checked_sub(comments.len())?;
         let mut blocks = Vec::with_capacity(old.blocks.len());
         for (index, previous) in old.blocks.iter().enumerate() {
             let (line, shift) = match index.cmp(&i) {
                 std::cmp::Ordering::Less => (previous, 0),
-                std::cmp::Ordering::Equal => (&fragment.blocks[0], span.start() as isize),
+                std::cmp::Ordering::Equal => (&block, span.start() as isize),
                 std::cmp::Ordering::Greater => (previous, delta),
             };
             remaining = remaining.checked_sub(nodes(line))?;
@@ -118,7 +145,7 @@ impl EditSession<'_> {
             if (entry.before..entry.after).contains(&id) {
                 *line = shifted(
                     text,
-                    changed.lines[id - entry.before],
+                    changed_lines[id - entry.before],
                     span.start() as isize,
                 );
             } else if line.start() >= span.end() {

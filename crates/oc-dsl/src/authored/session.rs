@@ -80,6 +80,177 @@ fn check_address(a: &Address) -> Check {
     Ok(())
 }
 
+fn check_track<'a>(
+    track: &'a TrackRow,
+    lengths: &LengthSpellings,
+    shared: &HashMap<&String, ClipId>,
+    names: &mut HashSet<&'a str>,
+    placed: &mut HashSet<PlacementId>,
+    ids: &mut Ids,
+) -> Check {
+    ids.add(track.id.0)?;
+    name(&track.name)?;
+    for p in &track.placements {
+        ids.add(p.id.0)?;
+        if let Some(n) = &p.name {
+            name(n)?;
+        }
+        if let PlacedContent::Shared(r) = &p.content {
+            name(&r.name)?;
+        }
+        if let Some(n) = &p.name {
+            if !names.insert(n.as_str()) {
+                return Err("duplicate placement name");
+            }
+            placed.insert(p.id);
+        }
+        if let PlacedContent::Shared(r) = &p.content
+            && r.id != shared.get(&r.name).copied()
+        {
+            return Err("mismatched shared clip identity");
+        }
+        match p.loop_length {
+            Some(PlaybackLength::Quarters(q))
+                if !q.is_positive() || !lengths.supports_musical(q) =>
+            {
+                return Err("invalid loop length");
+            }
+            Some(PlaybackLength::Seconds(t))
+                if t.is_negative() || t.is_zero() || !lengths.supports_seconds(t) =>
+            {
+                return Err("invalid loop length");
+            }
+            _ => {}
+        }
+        for offset in [
+            p.offset,
+            p.fades.fade_in,
+            p.fades.fade_out,
+            p.fades.crossfade,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let valid = match offset {
+                ClipOffset::Quarters(q) => !q.is_negative() && lengths.supports_musical(q),
+                ClipOffset::Seconds(t) => !t.is_negative() && lengths.supports_seconds(t),
+            };
+            if !valid {
+                return Err("invalid offset");
+            }
+        }
+        if p.stereo_offset
+            .is_some_and(|t| !lengths.supports_seconds(t))
+        {
+            return Err("invalid stereo offset");
+        }
+    }
+    Ok(())
+}
+
+fn check_definition<'a>(
+    c: &'a ClipDefinition,
+    lengths: &LengthSpellings,
+    names: &mut HashSet<&'a str>,
+    positions: &mut read::LocalPositions<'a>,
+    ids: &mut Ids,
+) -> Check {
+    ids.add(c.id.0)?;
+    name(&c.name)?;
+    if let Some(q) = c.authored_length {
+        lengths.positive(q)?;
+    }
+    if !names.insert(c.name.as_str()) {
+        return Err("duplicate clip name");
+    }
+    match &c.content {
+        ClipContent::Instrument(i) => {
+            lengths.step(i.step)?;
+            let mut instruments = HashSet::new();
+            let mut instrument_names = HashSet::new();
+            let mut ports = HashSet::new();
+            for d in &i.instruments {
+                ids.add(d.id.0)?;
+                instruments.insert(d.id);
+                name(&d.name)?;
+                name(&d.preset)?;
+                if !instrument_names.insert(&d.name) {
+                    return Err("duplicate instrument");
+                }
+                if let Some(main) = &d.main_mix {
+                    if *main == OutputMix::default() {
+                        return Err("missing explicit main mix properties");
+                    }
+                    mix(main)?;
+                }
+                for event in &d.events {
+                    ids.add(event.id.0)?;
+                    if let Some(p) = &event.position {
+                        positions.check(p)?;
+                    }
+                    lengths.event_fields(event)?;
+                }
+            }
+            for o in &i.outputs {
+                ids.add(o.id.0)?;
+                output(&o.selector)?;
+                mix(&o.mix)?;
+                if !ports.insert((o.instrument, &o.selector)) {
+                    return Err("duplicate output");
+                }
+                if o.selector.is_main_port() || !instruments.contains(&o.instrument) {
+                    return Err("invalid output owner");
+                }
+            }
+        }
+        ClipContent::Automation(a) => {
+            check_address(&a.target)?;
+            if !a.has_valid_receiver_target() {
+                return Err("receiver requires a hosted clip instrument or labelled insert");
+            }
+            a.mapped_bounds()
+                .map_err(|_| "invalid automation mapping")?;
+            if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
+                return Err("inconsistent LFO mode");
+            }
+            if let Some(lfo) = a.lfo {
+                match lfo.speed {
+                    LfoSpeed::Period(q) => lengths.positive(q)?,
+                    LfoSpeed::Hertz(hz) if !hz.is_finite() || hz <= 0.0 => {
+                        return Err("invalid LFO rate");
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(v) = &a.amount {
+                lengths.numeric(v)?;
+            }
+            lengths.step(a.step)?;
+            if let Some(t) = a.smoothing {
+                lengths.elapsed(t)?;
+            }
+            for point in &a.points {
+                ids.add(point.id.0)?;
+                if let Some(p) = &point.position {
+                    positions.check(p)?;
+                } else if a.step == StepMode::Follow {
+                    return Err("automation point without position or step");
+                }
+                lengths.numeric(&point.value)?;
+            }
+        }
+        ClipContent::Sample(s) => {
+            mix(&s.mix)?;
+            lengths.sample(s)?;
+        }
+    }
+    let extent = c.extent().map_err(|_| "invalid extent")?;
+    if matches!(extent, Extent::Musical(q) | Extent::Seconds(q) if !q.is_positive()) {
+        return Err("empty clip extent");
+    }
+    Ok(())
+}
+
 impl Project {
     pub(super) fn check_session(&self) -> Check {
         self.checked_last_id().map(|_| ())
@@ -99,6 +270,44 @@ impl Project {
         }
     }
 
+    /// Validate one changed declaration after the caller preserves the rest
+    /// of the checked identity graph and assigns IDs above its watermark.
+    pub(super) fn check_reconciled_owner(&self, owner: EditOwner) -> Check {
+        self.checked_owner_ids(owner).map(drop)
+    }
+
+    fn checked_owner_ids(&self, owner: EditOwner) -> Result<Ids, &'static str> {
+        let mut ids = Ids::default();
+        let mut names = HashSet::new();
+        let mut positions = read::LocalPositions::default();
+        let lengths = &self.length_spellings;
+        match owner {
+            EditOwner::Clip(index) => {
+                let clip = self.clips.get(index).ok_or("missing clip owner")?;
+                check_definition(clip, lengths, &mut names, &mut positions, &mut ids)?;
+            }
+            EditOwner::Track(index) => {
+                let row = self.tracks.get(index).ok_or("missing track owner")?;
+                let clip_ids = self.clips.iter().map(|c| (&c.name, c.id)).collect();
+                check_track(
+                    row,
+                    lengths,
+                    &clip_ids,
+                    &mut names,
+                    &mut HashSet::new(),
+                    &mut ids,
+                )?;
+                names.clear();
+                for placement in &row.placements {
+                    if let PlacedContent::Inline(clip) = &placement.content {
+                        check_definition(clip, lengths, &mut names, &mut positions, &mut ids)?;
+                    }
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Walk every session identity and return the largest one in use.
     pub(crate) fn walk_ids(&self) -> Result<u64, &'static str> {
         crate::probe::record(crate::probe::Stage::IdentityWalk);
@@ -114,69 +323,13 @@ impl Project {
             .map(|c| (&c.name, c.id))
             .collect::<HashMap<_, _>>();
         for track in &self.tracks {
-            ids.add(track.id.0)?;
-            name(&track.name)?;
-            for p in &track.placements {
-                ids.add(p.id.0)?;
-                if let Some(n) = &p.name {
-                    name(n)?;
-                }
-                if let PlacedContent::Shared(r) = &p.content {
-                    name(&r.name)?;
-                }
-                if let Some(n) = &p.name {
-                    if !names.insert(n) {
-                        return Err("duplicate placement name");
-                    }
-                    placed.insert(p.id);
-                }
-                if let PlacedContent::Shared(r) = &p.content
-                    && r.id != shared.get(&r.name).copied()
-                {
-                    return Err("mismatched shared clip identity");
-                }
-                match p.loop_length {
-                    Some(PlaybackLength::Quarters(q))
-                        if !q.is_positive() || !lengths.supports_musical(q) =>
-                    {
-                        return Err("invalid loop length");
-                    }
-                    Some(PlaybackLength::Seconds(t))
-                        if t.is_negative() || t.is_zero() || !lengths.supports_seconds(t) =>
-                    {
-                        return Err("invalid loop length");
-                    }
-                    _ => {}
-                }
-                for offset in [
-                    p.offset,
-                    p.fades.fade_in,
-                    p.fades.fade_out,
-                    p.fades.crossfade,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let valid = match offset {
-                        ClipOffset::Quarters(q) => !q.is_negative() && lengths.supports_musical(q),
-                        ClipOffset::Seconds(t) => !t.is_negative() && lengths.supports_seconds(t),
-                    };
-                    if !valid {
-                        return Err("invalid offset");
-                    }
-                }
-                if p.stereo_offset
-                    .is_some_and(|t| !lengths.supports_seconds(t))
-                {
-                    return Err("invalid stereo offset");
-                }
-            }
+            check_track(track, lengths, &shared, &mut names, &mut placed, &mut ids)?;
         }
         names.clear();
         for group in &self.placement_groups {
             ids.add(group.id.0)?;
             name(&group.name)?;
-            if !names.insert(&group.name) {
+            if !names.insert(group.name.as_str()) {
                 return Err("duplicate group name");
             }
             if !group.linked_operations.contains(&GroupOperation::Selection) {
@@ -191,101 +344,7 @@ impl Project {
         }
         names.clear();
         for c in self.definitions() {
-            ids.add(c.id.0)?;
-            name(&c.name)?;
-            if let Some(q) = c.authored_length {
-                lengths.positive(q)?;
-            }
-            if !names.insert(&c.name) {
-                return Err("duplicate clip name");
-            }
-            match &c.content {
-                ClipContent::Instrument(i) => {
-                    lengths.step(i.step)?;
-                    let mut instruments = HashSet::new();
-                    let mut instrument_names = HashSet::new();
-                    let mut ports = HashSet::new();
-                    for d in &i.instruments {
-                        ids.add(d.id.0)?;
-                        instruments.insert(d.id);
-                        name(&d.name)?;
-                        name(&d.preset)?;
-                        if !instrument_names.insert(&d.name) {
-                            return Err("duplicate instrument");
-                        }
-                        if let Some(main) = &d.main_mix {
-                            if *main == OutputMix::default() {
-                                return Err("missing explicit main mix properties");
-                            }
-                            mix(main)?;
-                        }
-                        for event in &d.events {
-                            ids.add(event.id.0)?;
-                            if let Some(p) = &event.position {
-                                positions.check(p)?;
-                            }
-                            lengths.event_fields(event)?;
-                        }
-                    }
-                    for o in &i.outputs {
-                        ids.add(o.id.0)?;
-                        output(&o.selector)?;
-                        mix(&o.mix)?;
-                        if !ports.insert((o.instrument, &o.selector)) {
-                            return Err("duplicate output");
-                        }
-                        if o.selector.is_main_port() || !instruments.contains(&o.instrument) {
-                            return Err("invalid output owner");
-                        }
-                    }
-                }
-                ClipContent::Automation(a) => {
-                    check_address(&a.target)?;
-                    if !a.has_valid_receiver_target() {
-                        return Err(
-                            "receiver requires a hosted clip instrument or labelled insert",
-                        );
-                    }
-                    a.mapped_bounds()
-                        .map_err(|_| "invalid automation mapping")?;
-                    if (a.mode == Some(LaneMode::Lfo)) != a.lfo.is_some() {
-                        return Err("inconsistent LFO mode");
-                    }
-                    if let Some(lfo) = a.lfo {
-                        match lfo.speed {
-                            LfoSpeed::Period(q) => lengths.positive(q)?,
-                            LfoSpeed::Hertz(hz) if !hz.is_finite() || hz <= 0.0 => {
-                                return Err("invalid LFO rate");
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(v) = &a.amount {
-                        lengths.numeric(v)?;
-                    }
-                    lengths.step(a.step)?;
-                    if let Some(t) = a.smoothing {
-                        lengths.elapsed(t)?;
-                    }
-                    for point in &a.points {
-                        ids.add(point.id.0)?;
-                        if let Some(p) = &point.position {
-                            positions.check(p)?;
-                        } else if a.step == StepMode::Follow {
-                            return Err("automation point without position or step");
-                        }
-                        lengths.numeric(&point.value)?;
-                    }
-                }
-                ClipContent::Sample(s) => {
-                    mix(&s.mix)?;
-                    lengths.sample(s)?;
-                }
-            }
-            let extent = c.extent().map_err(|_| "invalid extent")?;
-            if matches!(extent, Extent::Musical(q) | Extent::Seconds(q) if !q.is_positive()) {
-                return Err("empty clip extent");
-            }
+            check_definition(c, lengths, &mut names, &mut positions, &mut ids)?;
         }
         names.clear();
         for p in &self.presets {
@@ -299,7 +358,7 @@ impl Project {
                 }
             }
             check_parameters(&p.params, lengths)?;
-            if !names.insert(&p.name) {
+            if !names.insert(p.name.as_str()) {
                 return Err("duplicate preset name");
             }
             for group in &p.effects {
@@ -434,9 +493,86 @@ impl SessionProof {
         self.covers(project).then_some(self.ids)
     }
 
+    pub(super) fn clip_edit_ids(&self, project: &Project, index: usize) -> Option<u64> {
+        let owner = EditOwner::Clip(index);
+        if !self.covers_local_edit(project, owner) {
+            return None;
+        }
+        let old = &self.checked.clips[index];
+        let new = &project.clips[index];
+        // References outside the clip resolve by name and top-level ID. Its
+        // local IDs can neither collide with another owner nor change the
+        // watermark if both sets are identical and individually unique.
+        if old.id != new.id || old.name != new.name {
+            return None;
+        }
+        let after = project.checked_owner_ids(owner).ok()?;
+        let before = self.checked.checked_owner_ids(owner).ok()?;
+        (before.0 == after.0).then_some(self.ids)
+    }
+
+    pub(super) fn track_header_ids(&self, project: &Project, row: usize) -> Option<u64> {
+        if !self.covers_local_edit(project, EditOwner::Track(row)) {
+            return None;
+        }
+        let old = &self.checked.tracks[row];
+        let new = &project.tracks[row];
+        name(&new.name).ok()?;
+        (old.id == new.id
+            && old.placements.len() == new.placements.len()
+            && old
+                .placements
+                .iter()
+                .zip(&new.placements)
+                .all(|(a, b)| same_placement_before_mute(a, b)))
+        .then_some(self.ids)
+    }
+
     fn covers(&self, project: &Project) -> bool {
         self.checked.same_declarations(project)
     }
+}
+
+fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
+    let Placement {
+        id,
+        name,
+        content,
+        pass,
+        offset,
+        loop_length,
+        fades,
+        trim,
+        take_group,
+        take,
+        stereo_offset,
+        muted: _,
+    } = a;
+    let same_content = match (content, &b.content) {
+        (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
+        (PlacedContent::Inline(a), PlacedContent::Inline(b)) => Shared::ptr_eq(a, b),
+        _ => false,
+    };
+    let curve = |value: Option<Bezier>| value.map(|Bezier(v)| v.map(f64::to_bits));
+    let sign = |value: Option<Level>| match value {
+        Some(Level::Db(v) | Level::Percent(v)) => v.is_sign_negative(),
+        Some(Level::Silence) | None => false,
+    };
+    *id == b.id
+        && *name == b.name
+        && same_content
+        && pass.start.same_spelling(&b.pass.start)
+        && pass.end.same_spelling(&b.pass.end)
+        && *offset == b.offset
+        && *loop_length == b.loop_length
+        && *fades == b.fades
+        && curve(fades.fade_in_curve) == curve(b.fades.fade_in_curve)
+        && curve(fades.fade_out_curve) == curve(b.fades.fade_out_curve)
+        && *trim == b.trim
+        && sign(*trim) == sign(b.trim)
+        && *take_group == b.take_group
+        && *take == b.take
+        && *stereo_offset == b.stereo_offset
 }
 
 impl Project {
@@ -729,5 +865,72 @@ impl LengthSpellings {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_clip_ids_require_unchanged_external_links_and_owned_set() {
+        let project = parse(
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
+        ).unwrap();
+        let proof = SessionProof::new(&project).unwrap();
+        let mut changed = project.clone();
+        let ClipContent::Instrument(body) = &mut changed.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events.swap(0, 1);
+        let counted = crate::probe::scope();
+        let checked = lowering::Checked::from_clip_edit(changed.clone(), &proof, 0).unwrap();
+        assert_eq!(counted.counts().identity_walks, 0);
+        assert_eq!(checked.last_id(), changed.checked_last_id().unwrap());
+        let mut bad = changed.clone();
+        bad.clips[0].make_mut().name = "renamed".into();
+        assert!(lowering::Checked::from_clip_edit(bad, &proof, 0).is_err());
+        let mut bad = changed.clone();
+        bad.tracks[0].make_mut().muted = true;
+        assert!(lowering::Checked::from_clip_edit(bad, &proof, 0).is_err());
+        let ClipContent::Instrument(body) = &mut changed.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events[0].id.0 = project.tracks[0].id.0;
+        assert!(lowering::Checked::from_clip_edit(changed, &proof, 0).is_err());
+    }
+
+    #[test]
+    fn track_header_reuses_identity_walk_only_for_supported_fields() {
+        let project = parse(
+            "@preset p | source: builtin\n@track t\n  @clip c [0 - 1], name: a\n    - d | preset: p\n      C4 q\n@track other",
+        )
+        .unwrap();
+        let proof = SessionProof::new(&project).unwrap();
+        let mut changed = project.clone();
+        changed.identity_high_water = project.checked_last_id().unwrap() + 7;
+        let row = changed.tracks[0].make_mut();
+        row.name = "renamed".into();
+        row.color = Some("red".into());
+        row.muted = true;
+        row.placements[0].muted = true;
+        let counted = crate::probe::scope();
+        let checked = lowering::Checked::from_track_header(changed.clone(), &proof, 0).unwrap();
+        assert_eq!(checked.last_id(), changed.identity_high_water);
+        assert_eq!(counted.counts().identity_walks, 0);
+        assert_eq!(checked.last_id(), changed.checked_last_id().unwrap());
+
+        let mut invalid = changed.clone();
+        invalid.tracks[0].make_mut().name.clear();
+        assert!(lowering::Checked::from_track_header(invalid, &proof, 0).is_err());
+        let mut invalid = changed.clone();
+        invalid.tracks[0].make_mut().placements[0].id = PlacementId(0);
+        assert!(lowering::Checked::from_track_header(invalid, &proof, 0).is_err());
+        let mut different = changed.clone();
+        different.tracks[0].make_mut().placements[0].pass.end =
+            Position::from_quarters(Rational::from_i128(8));
+        assert!(lowering::Checked::from_track_header(different, &proof, 0).is_err());
+        changed.tracks[1].make_mut().muted = true;
+        assert!(lowering::Checked::from_track_header(changed, &proof, 0).is_err());
     }
 }
