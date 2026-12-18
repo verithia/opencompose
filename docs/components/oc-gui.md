@@ -248,6 +248,8 @@ the final text against the typed edit. When the writer has already produced
 canonical text, the document retains its digest locally. Different digests
 rule out a formatting-only change. Matching or missing digests require an
 exact comparison before reusing identities.
+Structural source edits reuse the reconciled identity walk to prepare
+playback and the verified canonical text to compute the digest and size.
 
 The store expands a reply against the exact base and retains the identities of
 unchanged rows and placements. The timeline reuses those rows and updates the

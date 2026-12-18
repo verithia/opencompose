@@ -204,6 +204,34 @@ fn clip_candidate_defers_native_detector_alias_until_device_preparation() {
 }
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "whole-document work counters")]
+fn structural_source_reconciliation_reuses_the_checked_canonical_document() {
+    let mut previous = Candidate::parse(SONG.into()).unwrap().document.project;
+    previous.identity_high_water = 1000;
+    let source = format!("{SONG}  clip: line [2 - 3], name: third\n");
+
+    let work = oc_dsl::probe::scope();
+    let next = Candidate::parse_edit(source.clone(), &previous).unwrap();
+    let counts = work.take();
+    assert_eq!(counts.identity_walks, 3, "{counts:?}");
+    assert_eq!(counts.renders, 2, "{counts:?}");
+
+    let project = &next.document.project;
+    let placements = &project.tracks[0].placements;
+    assert_eq!(&placements[..2], previous.tracks[0].placements.as_slice());
+    assert!(placements[2].id.0 > previous.identity_high_water);
+    assert_eq!(project.identity_high_water, placements[2].id.0);
+    assert_eq!(next.source, source);
+    let canonical = authored::serialize(project);
+    assert_eq!(
+        next.document.canonical_digest,
+        Some(Sha256::digest(canonical.as_bytes()).into())
+    );
+    let reference = Candidate::prepare_reference(project.clone(), source, next.warnings.clone());
+    assert_eq!(next.prepared_score(), reference.prepared_score());
+}
+
+#[test]
 fn raw_clip_source_refuses_a_rebound_automation_target_before_publication() {
     let (_dir, state) = opened();
     let mut inner = state.lock_inner();

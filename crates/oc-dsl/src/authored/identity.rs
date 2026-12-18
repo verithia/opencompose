@@ -92,7 +92,7 @@ pub fn reconcile_with_anchor(
     let parsed_max = parsed
         .checked_last_id()
         .map_err(IdentityError::InvalidSession)?;
-    reconcile_at(previous, parsed, anchor, parsed_max)
+    reconcile_at(previous, parsed, anchor, parsed_max).map(|(checked, _)| checked.into_project())
 }
 
 impl OwnedEditSession {
@@ -103,6 +103,17 @@ impl OwnedEditSession {
         previous: &Project,
         anchor: Option<IdentityAnchor>,
     ) -> Result<Project, IdentityError> {
+        self.reconcile_checked_with_anchor(previous, anchor)
+            .map(|(checked, _)| checked.into_project())
+    }
+
+    /// Keep the reconciled identity walk and the canonical text used to
+    /// verify that allocating identities preserves the source semantics.
+    pub fn reconcile_checked_with_anchor(
+        &self,
+        previous: &Project,
+        anchor: Option<IdentityAnchor>,
+    ) -> Result<(lowering::Checked, String), IdentityError> {
         self.project()
             .check_session()
             .map_err(IdentityError::InvalidSession)?;
@@ -129,7 +140,7 @@ fn reconcile_at(
     parsed: &Project,
     anchor: Option<IdentityAnchor>,
     parsed_max: u64,
-) -> Result<Project, IdentityError> {
+) -> Result<(lowering::Checked, String), IdentityError> {
     let mut high_water = previous
         .checked_last_id()
         .map_err(IdentityError::InvalidSession)?
@@ -163,15 +174,15 @@ fn reconcile_at(
         }
     });
     next.identity_high_water = high_water;
-    next.check_session()
-        .map_err(IdentityError::InvalidSession)?;
-    if serialize(&next) != serialize(parsed) {
+    let last_id = next.walk_ids().map_err(IdentityError::InvalidSession)?;
+    let canonical = serialize(&next);
+    if canonical != serialize(parsed) {
         return Err(IdentityError::InvalidSession(
             "identity map changed source semantics",
         ));
     }
     references::check(previous, &next)?;
-    Ok(next)
+    Ok((lowering::Checked::from_walk(next, last_id), canonical))
 }
 
 struct IdMap {

@@ -545,11 +545,11 @@ impl Candidate {
             Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
         });
         let (anchor, (warnings, validation)) = checked?;
-        let project = snapshot
-            .reconcile_with_anchor(previous, anchor)
+        let (checked, canonical) = snapshot
+            .reconcile_checked_with_anchor(previous, anchor)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
-        let canonical = authored::serialize(&project);
-        let mut next = Self::prepare_validated(project, snapshot.shared_text(), warnings);
+        let mut next =
+            Self::prepare_checked(Ok(checked.validated()), snapshot.shared_text(), warnings);
         next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
         next.retain_snapshot(Some(local::Snapshot::new(
             snapshot,
