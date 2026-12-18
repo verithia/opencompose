@@ -1,8 +1,11 @@
 //! Keep the document visible to an agent-backed desktop publication.
-use super::{DocumentBase, EditReply, Patch, ProjectSnapshot, View, source::PublishedEdits};
+use super::{DocumentBase, EditReply, Patch, View, source::PublishedEdits};
 use crate::{
     commands::shared::{SnapshotMetadata, published_score, snapshot_projection},
-    state::{AppStateInner, PreviousDocument, TransactionPublication, clip_document::ClipDocument},
+    state::{
+        AppStateInner, PreviousDocument, TransactionBase, TransactionPublication,
+        clip_document::ClipDocument,
+    },
 };
 use oc_dsl::{ast, authored};
 
@@ -41,14 +44,14 @@ impl PublicationBase {
         }
     }
 
-    pub(crate) fn from_snapshot(snapshot: ProjectSnapshot) -> Self {
+    pub(crate) fn from_transaction(base: TransactionBase) -> Self {
         Self {
-            stamp: DocumentBase::from_snapshot(&snapshot),
-            transaction_id: snapshot.transaction_id,
-            dirty: snapshot.dirty,
-            authored: snapshot.authored,
-            score: snapshot.project,
-            source: snapshot.dsl_source.into(),
+            stamp: base.stamp,
+            transaction_id: None,
+            dirty: base.dirty,
+            authored: base.document.authored,
+            score: base.document.project,
+            source: base.document.source,
         }
     }
 

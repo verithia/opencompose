@@ -115,46 +115,66 @@ pub(super) fn idle(inner: &AppStateInner) -> Result<()> {
 struct Batch<'a> {
     state: &'a AppState,
     owner: &'a str,
-    history: Option<state::UndoHistory>,
+    rollback: Option<BatchRollback>,
     base: state::TransactionSnapshot,
+}
+
+enum BatchRollback {
+    Clip,
+    Score(state::UndoHistory),
 }
 
 impl<'a> Batch<'a> {
     fn begin(state: &'a AppState, owner: &'a str) -> Result<Self> {
-        let history = state.lock_inner().undo.take_copy();
+        let rollback = {
+            let inner = state.lock_inner();
+            // Clip edits keep their deltas in the transaction. Score edits
+            // can evict undo entries or drop the published redo branch.
+            if inner.authored.is_some() {
+                BatchRollback::Clip
+            } else {
+                BatchRollback::Score(inner.undo.take_copy())
+            }
+        };
         let snapshot = state
             .begin_owned_transaction("Terminal edit".into(), owner.to_owned())
             .map_err(|_| Error::Busy)?;
         Ok(Self {
             state,
             owner,
-            history: Some(history),
+            rollback: Some(rollback),
             base: snapshot,
         })
     }
 
-    fn commit(mut self) -> Result<state::TransactionPublication> {
+    fn commit(mut self, mode: state::TransactionBaseMode) -> Result<state::ClosedTransaction> {
         let commit = self
             .state
-            .commit_owned_transaction(Some(self.owner))
+            .close_owned_transaction(Some(self.owner), state::TransactionAction::Commit, mode)
             .map_err(|_| Error::ToolFailed)?;
-        self.history = None;
-        Ok(commit.publication)
+        self.rollback = None;
+        Ok(commit)
     }
 }
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if let Some(history) = self.history.take()
+        if let Some(rollback) = self.rollback.take()
             && self
                 .state
-                .rollback_owned_transaction(Some(self.owner))
+                .close_owned_transaction(
+                    Some(self.owner),
+                    state::TransactionAction::Rollback,
+                    state::TransactionBaseMode::Close,
+                )
                 .is_ok()
         {
             // These provisional changes are never observable by another
             // editor. Preserve even a redo branch discarded by an early edit.
             let mut inner = self.state.lock_inner();
-            inner.undo.put_back(history);
+            if let BatchRollback::Score(history) = rollback {
+                inner.undo.put_back(history);
+            }
             inner.revision = self.base.revision;
             // An inverse can clear the transaction's changed flag while
             // advancing its epoch. Aborted terminal edits expose neither.
@@ -466,16 +486,19 @@ impl Client<'_> {
             if let Some(edit) = &clip_edit {
                 staged_reply = Some(edit.stage_commit(base, &inner).ok_or(Error::Stale)?);
             }
-            // The batch owns the GUI's base until it commits. A no-op does
-            // not need to materialize an additional copy of the project.
-            if desktop && inner.content_epoch != version.epoch && staged_reply.is_none() {
-                before = inner
-                    .transaction_base_snapshot()
-                    .map(super::super::DesktopProjectBase::from_snapshot);
-            }
+            let mode = if desktop && inner.content_epoch != version.epoch && staged_reply.is_none()
+            {
+                state::TransactionBaseMode::RetainBase
+            } else {
+                state::TransactionBaseMode::Close
+            };
             drop(inner);
             receipt.start()?;
-            committed = Some(batch.commit()?);
+            let commit = batch.commit(mode)?;
+            before = commit
+                .base
+                .map(super::super::DesktopProjectBase::from_transaction);
+            committed = Some(commit.publication);
             self.state.lock_inner()
         } else if history {
             self.state.lock_inner()

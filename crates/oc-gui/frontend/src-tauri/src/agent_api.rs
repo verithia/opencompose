@@ -30,7 +30,10 @@ use crate::ai_service::AiError;
 pub(crate) use crate::commands::clip_reply::PublicationBase as DesktopProjectBase;
 use crate::commands::{self, clip_reply::EditReply};
 use crate::midi_commands;
-use crate::state::{AppState, HTTP_BATCH_OWNER};
+use crate::state::{
+    AppState, ClosedTransaction, HTTP_BATCH_OWNER, TransactionAction, TransactionBase,
+    TransactionBaseMode, foreign_batch_error,
+};
 use crate::tool_registry::arguments::ToolArguments;
 use crate::tool_registry::{ToolId, is_mutation_tool, mcp_tools};
 
@@ -1429,59 +1432,48 @@ pub fn transaction_begin(
 }
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
-    transaction_commit_with_publication(state, owner).map(|(receipt, _)| receipt)
+    transaction_close(
+        state,
+        owner,
+        TransactionAction::Commit,
+        TransactionBaseMode::Close,
+    )
+    .map(|(receipt, _)| receipt)
 }
 
-pub(crate) fn transaction_commit_with_publication(
+#[cfg(test)]
+pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
+    transaction_close(
+        state,
+        owner,
+        TransactionAction::Rollback,
+        TransactionBaseMode::Close,
+    )
+    .map(|(receipt, _)| receipt)
+}
+
+pub(crate) fn transaction_close(
     state: &AppState,
     owner: &str,
-) -> Result<(Value, crate::state::TransactionPublication), String> {
-    guard_batch_owner(state, owner)?;
-    let commit = state.commit_owned_transaction(Some(owner))?;
-    Ok((
-        json!({
-            "committed": true,
-            "publish": commit.publish,
-            "label": commit.label,
-            "revision": commit.snapshot.revision,
-            "content_epoch": commit.snapshot.content_epoch,
-            "dirty": commit.snapshot.dirty,
-            "track_count": commit.snapshot.track_count,
-        }),
-        commit.publication,
-    ))
-}
-
-pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
-    guard_batch_owner(state, owner)?;
-    let (label, snapshot) = state.rollback_owned_transaction(Some(owner))?;
-    Ok(json!({
-        "rolled_back": true,
-        "label": label,
-        "revision": snapshot.revision,
-        "content_epoch": snapshot.content_epoch,
-        "dirty": snapshot.dirty,
-        "track_count": snapshot.track_count,
-    }))
-}
-
-/// Refuse to close a batch the caller did not open. A rollback by another
-/// caller would discard edits it never owned, and a commit would publish them.
-fn guard_batch_owner(state: &AppState, caller: &str) -> Result<(), String> {
-    let Some(open) = state.batch_owner() else {
-        return Ok(());
-    };
-    if open == caller {
-        return Ok(());
+    action: TransactionAction,
+    mode: TransactionBaseMode,
+) -> Result<(Value, ClosedTransaction), String> {
+    let closed = state.close_owned_transaction(Some(owner), action, mode)?;
+    let mut receipt = json!({
+        "label": closed.label,
+        "revision": closed.snapshot.revision,
+        "content_epoch": closed.snapshot.content_epoch,
+        "dirty": closed.snapshot.dirty,
+        "track_count": closed.snapshot.track_count,
+    });
+    match action {
+        TransactionAction::Commit => {
+            receipt["committed"] = true.into();
+            receipt["publish"] = closed.publish.into();
+        }
+        TransactionAction::Rollback => receipt["rolled_back"] = true.into(),
     }
-    Err(foreign_batch_error(&open, caller))
-}
-
-fn foreign_batch_error(open: &str, caller: &str) -> String {
-    format!(
-        "the open project transaction belongs to {open}; {caller} cannot edit or close it. \
-         Wait for it to commit or roll back, then retry."
-    )
+    Ok((receipt, closed))
 }
 
 /// A tool refusal with the stable kind a client may branch on.
@@ -1638,41 +1630,42 @@ fn dispatch_with_policy(
     let tool = tool.replace('.', "_");
     let state = state(app);
     guard_mutation(&state, &tool, args, caller)?;
+    let route = DispatchRoute::from_tool(
+        ToolId::parse(&tool).ok_or_else(|| format!("unknown tool '{tool}'"))?,
+    );
     let baseline = changes_baseline(&state, &tool, options.attach_changes);
-    let desktop = may_publish_project(&tool)
+    let closes_transaction = matches!(route, DispatchRoute::Close(_));
+    let desktop = (closes_transaction || may_publish_project(&tool))
         && tool != "transaction_begin"
         && publishes_to_desktop(app)
         && crate::state::is_external_caller(caller);
     let replaces_document = matches!(tool.as_str(), "project_new" | "project_open");
-    let before = (desktop && !replaces_document)
+    let before = (desktop && !replaces_document && !closes_transaction)
         .then(|| {
             let inner = state.lock_inner();
-            if matches!(tool.as_str(), "transaction_commit" | "transaction_rollback") {
-                inner
-                    .transaction_base_snapshot()
-                    .map(DesktopProjectBase::from_snapshot)
-            } else if inner.transaction.is_none() {
-                Some(DesktopProjectBase::capture(&inner))
-            } else {
-                None
-            }
+            inner
+                .transaction
+                .is_none()
+                .then(|| DesktopProjectBase::capture(&inner))
         })
         .flatten();
     let acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(caller));
+    let mode = if desktop {
+        TransactionBaseMode::RetainBase
+    } else {
+        TransactionBaseMode::Close
+    };
+    let RoutedTool {
+        dispatched,
+        transaction_base,
+    } = dispatch_tool(app, route, args, caller, &options, mode)?;
     let crate::ai::agent_loop::Dispatched {
         value: mut result,
         changes,
         written,
         clip_edit,
-    } = dispatch_tool(
-        app,
-        &tool,
-        args,
-        caller,
-        options.install_policy,
-        options.cancel,
-        options.attach_changes,
-    )?;
+    } = dispatched;
+    let before = before.or_else(|| transaction_base.map(DesktopProjectBase::from_transaction));
     drop(acting);
     if tool == "read_skill" && state.lock_inner().authored.is_some() {
         crate::agent_tools::reference::scope_clip_skill(&mut result, options.toolsets);
@@ -3179,26 +3172,76 @@ fn project_save_result(saved: commands::SavedFile) -> Result<Value, ToolError> {
     Ok(json!({ "path": saved }))
 }
 
+struct RoutedTool {
+    dispatched: crate::ai::agent_loop::Dispatched,
+    transaction_base: Option<TransactionBase>,
+}
+
+#[derive(Clone, Copy)]
+enum DispatchRoute {
+    Close(TransactionAction),
+    Tool(ToolId),
+}
+
+impl DispatchRoute {
+    fn from_tool(id: ToolId) -> Self {
+        match id {
+            ToolId::TransactionCommit => Self::Close(TransactionAction::Commit),
+            ToolId::TransactionRollback => Self::Close(TransactionAction::Rollback),
+            _ => Self::Tool(id),
+        }
+    }
+}
+
 fn dispatch_tool(
     app: &AppHandle,
-    tool: &str,
+    route: DispatchRoute,
     args: &Value,
     caller: &str,
-    install_policy: InstallPolicy,
-    cancel: Option<&AtomicBool>,
-    attach_changes: bool,
-) -> Result<crate::ai::agent_loop::Dispatched, ToolError> {
-    let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
-    if let Some(result) = crate::agent_tools::clips::dispatch_with_changes(
+    options: &DispatchOptions<'_>,
+    mode: TransactionBaseMode,
+) -> Result<RoutedTool, ToolError> {
+    let id = match route {
+        DispatchRoute::Tool(id) => id,
+        DispatchRoute::Close(action) => {
+            match action {
+                TransactionAction::Commit => {
+                    crate::agent_tools::session::TransactionCommitArgs::decode(args).map(drop)
+                }
+                TransactionAction::Rollback => {
+                    crate::agent_tools::session::TransactionRollbackArgs::decode(args).map(drop)
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            let (receipt, closed) = transaction_close(&state(app), caller, action, mode)?;
+            return Ok(RoutedTool {
+                dispatched: receipt.into(),
+                transaction_base: closed.base,
+            });
+        }
+    };
+    let dispatched = match crate::agent_tools::clips::dispatch_with_changes(
         &state(app),
         id,
         args,
         caller,
-        attach_changes,
+        options.attach_changes,
     ) {
-        return Ok(result);
-    }
-    dispatch_builtin_tool(app, id, args, caller, install_policy, cancel).map(Into::into)
+        Some(result) => result,
+        None => dispatch_builtin_tool(
+            app,
+            id,
+            args,
+            caller,
+            options.install_policy,
+            options.cancel,
+        )?
+        .into(),
+    };
+    Ok(RoutedTool {
+        dispatched,
+        transaction_base: None,
+    })
 }
 
 fn dispatch_builtin_tool(
@@ -3214,9 +3257,11 @@ fn dispatch_builtin_tool(
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
             .ok_or_else(|| format!("No reference handler for '{}'", id.name()))?
             .map_err(ToolError::from),
-        ToolId::EditSubtree | ToolId::PlanUpdate | ToolId::AskUser => {
-            Err(format!("unknown tool '{}'", id.name()).into())
-        }
+        ToolId::EditSubtree
+        | ToolId::PlanUpdate
+        | ToolId::AskUser
+        | ToolId::TransactionCommit
+        | ToolId::TransactionRollback => Err(format!("unknown tool '{}'", id.name()).into()),
         // ---- system -----------------------------------------------------
         ToolId::SystemCapabilities => {
             let _ = crate::agent_tools::misc::SystemCapabilitiesArgs::decode(args)
@@ -3292,16 +3337,6 @@ fn dispatch_builtin_tool(
             let request = crate::agent_tools::session::TransactionBeginArgs::decode(args)
                 .map_err(|error| error.to_string())?;
             transaction_begin(&state(app), request.label, caller).map_err(ToolError::from)
-        }
-        ToolId::TransactionCommit => {
-            let _ = crate::agent_tools::session::TransactionCommitArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            transaction_commit(&state(app), caller).map_err(ToolError::from)
-        }
-        ToolId::TransactionRollback => {
-            let _ = crate::agent_tools::session::TransactionRollbackArgs::decode(args)
-                .map_err(|error| error.to_string())?;
-            transaction_rollback(&state(app), caller).map_err(ToolError::from)
         }
 
         // ---- project ----------------------------------------------------
@@ -8420,7 +8455,7 @@ providers:
     #[test]
     fn external_no_op_stays_quiet_and_batch_close_publishes_against_its_start() {
         let state = panel_state("@project \"Timing\"\n  tempo: 120\n");
-        let mut inner = state.lock_inner();
+        let inner = state.lock_inner();
         let base = DesktopProjectBase::capture(&inner);
         assert!(
             capture_external_project_update(
@@ -8432,35 +8467,43 @@ providers:
             )
             .is_none()
         );
+        drop(inner);
 
-        for tool in ["transaction_commit", "transaction_rollback"] {
-            inner
-                .begin_transaction("test edit".into(), HTTP_BATCH_OWNER.into())
-                .unwrap();
-            let base = inner
-                .transaction_base_snapshot()
-                .map(DesktopProjectBase::from_snapshot)
-                .unwrap();
-            inner.project.properties.tempo += 5.0;
-            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
-            inner.bump_revision();
-            if tool == "transaction_commit" {
-                inner.commit_transaction().unwrap();
-            } else {
-                inner.rollback_transaction().unwrap();
-            }
+        for (tool, action) in [
+            ("transaction_commit", TransactionAction::Commit),
+            ("transaction_rollback", TransactionAction::Rollback),
+        ] {
+            let revision = {
+                let mut inner = state.lock_inner();
+                let revision = inner
+                    .begin_transaction("test edit".into(), HTTP_BATCH_OWNER.into())
+                    .unwrap();
+                inner.project.properties.tempo += 5.0;
+                inner.dsl_source = oc_dsl::serialize(&inner.project).into();
+                inner.bump_revision();
+                revision
+            };
+            let (receipt, closed) = transaction_close(
+                &state,
+                HTTP_BATCH_OWNER,
+                action,
+                TransactionBaseMode::RetainBase,
+            )
+            .unwrap();
+            let base = DesktopProjectBase::from_transaction(closed.base.unwrap());
+            let inner = state.lock_inner();
             let update = capture_external_project_update(
                 &inner,
                 tool,
                 HTTP_BATCH_OWNER,
-                &json!({"revision":inner.revision}),
+                &receipt,
                 Some(&base),
             )
             .unwrap();
             let reply = json!(update);
             assert_eq!(
                 reply["snapshot"]["edit_patch"]["base"]["revision"],
-                base.stamp.revision
+                revision
             );
             assert_eq!(reply["snapshot"]["revision"], inner.revision);
             assert_eq!(reply["snapshot"]["project"]["tracks"], json!([]));

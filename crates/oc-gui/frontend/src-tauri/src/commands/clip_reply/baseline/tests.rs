@@ -3,7 +3,9 @@ use crate::{
     agent_tools::clips,
     commands::install_clip_project,
     project_extent::take_extent_calls,
-    state::{AppState, clip_document::Candidate},
+    state::{
+        AppState, TransactionAction, TransactionBaseMode, WorkspaceChoice, clip_document::Candidate,
+    },
     tool_registry::ToolId,
 };
 use serde_json::{Value, json};
@@ -95,7 +97,11 @@ fn agent_publications_keep_a_sparse_baseline_through_two_edits_and_close() {
         before = PublicationBase::capture(&inner);
     }
     let close = state
-        .commit_owned_transaction(Some("agent"))
+        .close_owned_transaction(
+            Some("agent"),
+            TransactionAction::Commit,
+            TransactionBaseMode::Close,
+        )
         .unwrap()
         .publication;
     let inner = state.lock_inner();
@@ -113,6 +119,112 @@ fn agent_publications_keep_a_sparse_baseline_through_two_edits_and_close() {
     before.finish_close(close, dirty);
     assert_eq!(before.score.tracks.as_ptr(), tracks);
     assert_eq!(before.stamp, DocumentBase::capture(&state.lock_inner()));
+}
+
+#[test]
+fn a_committed_transaction_moves_the_exact_base_into_the_desktop_reply() {
+    let (_dir, state) = opened();
+    let (source, stamp) = {
+        let inner = state.lock_inner();
+        (inner.dsl_source.clone(), DocumentBase::capture(&inner))
+    };
+    state
+        .begin_owned_transaction("Edit".into(), "agent".into())
+        .unwrap();
+    let tracks = {
+        let inner = state.lock_inner();
+        let score = inner.transaction_base_project().unwrap();
+        assert!(!score.tracks.is_empty());
+        score.tracks.as_ptr()
+    };
+    for start in ["2:1", "3:1"] {
+        move_placement(&state, start);
+    }
+    assert!(
+        state
+            .close_owned_transaction(
+                Some("other"),
+                TransactionAction::Commit,
+                TransactionBaseMode::RetainBase,
+            )
+            .is_err()
+    );
+    take_extent_calls();
+    let closed = state
+        .close_owned_transaction(
+            Some("agent"),
+            TransactionAction::Commit,
+            TransactionBaseMode::RetainBase,
+        )
+        .unwrap();
+    let base = PublicationBase::from_transaction(closed.base.unwrap());
+    assert_eq!(take_extent_calls(), 0);
+    assert_eq!(base.stamp, stamp);
+    assert_eq!(base.score.tracks.as_ptr(), tracks);
+    assert!(authored::Shared::ptr_eq(&source, &base.source));
+    let inner = state.lock_inner();
+    let reply = serde_json::to_value(PublicationBase::reply(&inner, Some(&base), None)).unwrap();
+    assert_eq!(reply["transaction_id"], Value::Null);
+    assert_eq!(
+        reply["edit_patch"]["base"],
+        serde_json::to_value(stamp).unwrap()
+    );
+    assert_source(&reply, &source, &inner.dsl_source);
+}
+
+#[test]
+fn transaction_close_keeps_the_begin_scope_when_the_workspace_changes() {
+    for action in [TransactionAction::Commit, TransactionAction::Rollback] {
+        let (_dir, state) = opened();
+        let (source, begin) = {
+            let inner = state.lock_inner();
+            (inner.dsl_source.clone(), DocumentBase::capture(&inner))
+        };
+        state
+            .begin_owned_transaction("Edit".into(), "agent".into())
+            .unwrap();
+        move_placement(&state, "2:1");
+        let (before_close, batch, provisional) = {
+            let mut inner = state.lock_inner();
+            crate::commands::workspace::set_choice(&mut inner, WorkspaceChoice::Detached);
+            (
+                DocumentBase::capture(&inner),
+                inner.transaction.as_ref().unwrap().id,
+                inner.dsl_source.clone(),
+            )
+        };
+        assert!(!begin.same_document(before_close));
+        assert!(
+            state
+                .close_owned_transaction(Some("other"), action, TransactionBaseMode::RetainBase)
+                .is_err()
+        );
+        assert_eq!(
+            DocumentBase::capture(&state.lock_inner()),
+            before_close,
+            "a refused close leaves the owning batch untouched"
+        );
+        let closed = state
+            .close_owned_transaction(Some("agent"), action, TransactionBaseMode::RetainBase)
+            .unwrap();
+        assert_eq!(closed.publication.batch, batch);
+        assert_eq!(closed.publication.before, before_close);
+        let base = PublicationBase::from_transaction(closed.base.unwrap());
+        assert_eq!(base.stamp, begin);
+        assert!(authored::Shared::ptr_eq(&source, &base.source));
+        let inner = state.lock_inner();
+        assert!(inner.transaction.is_none());
+        assert_eq!(closed.publication.after, DocumentBase::capture(&inner));
+        let expected = match action {
+            TransactionAction::Commit => &provisional,
+            TransactionAction::Rollback => &source,
+        };
+        assert!(authored::Shared::ptr_eq(expected, &inner.dsl_source));
+        let reply =
+            serde_json::to_value(PublicationBase::reply(&inner, Some(&base), None)).unwrap();
+        assert!(reply["edit_patch"].is_null());
+        assert_eq!(reply["dsl_source"], expected.as_str());
+    }
 }
 
 #[test]
@@ -168,7 +280,11 @@ fn a_terminal_edit_reuses_the_exact_patch_only_after_its_own_commit() {
         (stage(), stage())
     };
     let committed = state
-        .commit_owned_transaction(Some("agent"))
+        .close_owned_transaction(
+            Some("agent"),
+            TransactionAction::Commit,
+            TransactionBaseMode::Close,
+        )
         .unwrap()
         .publication;
     {

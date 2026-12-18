@@ -834,13 +834,18 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
         dispatch: &|id, args, owner| {
             super::dispatch_tool(
                 app,
-                id.name(),
+                super::DispatchRoute::from_tool(id),
                 args,
                 owner,
-                super::InstallPolicy::Panel,
-                None,
-                false,
+                &super::DispatchOptions {
+                    toolsets: None,
+                    install_policy: super::InstallPolicy::Panel,
+                    cancel: None,
+                    attach_changes: false,
+                },
+                crate::state::TransactionBaseMode::Close,
             )
+            .map(|routed| routed.dispatched)
             .map_err(|_| Error::ToolFailed)
         },
         ready: &|check| {

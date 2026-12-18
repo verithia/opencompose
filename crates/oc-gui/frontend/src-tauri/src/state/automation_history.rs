@@ -442,7 +442,7 @@ mod tests {
                 "restore" => stack.restore(mark),
                 "squash" => stack.squash_since(
                     mark,
-                    original,
+                    std::borrow::Cow::Owned(original),
                     &project,
                     UndoEdit::new("batch", UndoScope::Project),
                 ),

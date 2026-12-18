@@ -839,7 +839,7 @@ fn a_batch_keeps_a_person_edit_between_agent_runs() {
         }
         stack.squash_since(
             batch,
-            old,
+            std::borrow::Cow::Owned(old),
             &project,
             UndoEdit::new("turn", UndoScope::Project).by(agent.clone()),
         );

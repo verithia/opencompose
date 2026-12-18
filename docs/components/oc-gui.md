@@ -141,6 +141,12 @@ Panel and local `/call` notifications capture publication metadata and the
 document views under the state lock, then calculate their sparse replies
 after releasing it. An exact clip batch close updates the retained
 publication stamps and reuses its document views.
+When the desktop only sees the final batch result, the commit transfers its
+pre-batch document, score and shared source to the reply builder. Standalone
+commits release that base when they close.
+Rollback selects the base under the same lock that checks ownership and
+restores the document. Both replies use the stamp captured when the batch
+opened, so a workspace change calls for a complete snapshot.
 
 When an audio refresh checks the cursor against the written arrangement, its
 publication receipt carries the duration along with any source ranges. A
@@ -508,6 +514,9 @@ History restores the target identities even when its canonical text matches.
 The first provisional edit prepares one typed reverse change for the
 journal entry and the description-free rollback entry. The batch tracks the
 encoded size of its retained rollback entries when adding or removing a step.
+Bound terminal clip edits keep those entries in the transaction until
+commit. On failure or cancellation, rollback restores the document and
+leaves the published undo and redo entries in place.
 
 Repeating a mute on an already muted placement returns the current warnings
 without preparing a score, adding a history entry or publishing a revision.

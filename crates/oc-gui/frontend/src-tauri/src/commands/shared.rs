@@ -14,7 +14,7 @@ use oc_dsl::ast::{self, *};
 pub struct DocumentBase {
     document_start: u64,
     pub(crate) revision: u64,
-    content_epoch: u64,
+    pub(crate) content_epoch: u64,
     save_epoch: u64,
     workspace_epoch: Option<u64>,
 }

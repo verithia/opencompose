@@ -10,6 +10,7 @@
 //! relocates by fingerprint before any other command can reach the new
 //! document.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -121,6 +122,13 @@ pub const PANEL_BATCH_OWNER_PREFIX: &str = "panel:";
 
 /// Owner of a batch an external `/call` or `/mcp` client opened.
 pub const HTTP_BATCH_OWNER: &str = "http";
+
+pub(crate) fn foreign_batch_error(open: &str, caller: &str) -> String {
+    format!(
+        "the open project transaction belongs to {open}; {caller} cannot edit or close it. \
+         Wait for it to commit or roll back, then retry."
+    )
+}
 
 /// Answer of a project replacement while a batch holds pre-commit edits.
 pub const TRANSACTION_BLOCKS_REPLACEMENT: &str =
@@ -852,7 +860,13 @@ impl UndoStack {
     /// run of the batch owner's entries. A foreign author's entry keeps its own
     /// patches, cause, scopes and timestamp in place, so a person's edit inside
     /// a batch stays theirs and `since` reports it to the next turn.
-    pub fn squash_since(&mut self, mark: UndoMark, old: Project, new: &Project, edit: UndoEdit) {
+    pub fn squash_since(
+        &mut self,
+        mark: UndoMark,
+        old: Cow<'_, Project>,
+        new: &Project,
+        edit: UndoEdit,
+    ) {
         let cut = mark.undo.min(self.undo.len());
         let owner = edit
             .author
@@ -867,7 +881,7 @@ impl UndoStack {
                 self.combined_batch(&old, new, &entries, &edit, &owner, now)
                     .into_iter()
                     .collect(),
-                Some(old),
+                Some(old.into_owned()),
             ),
         };
         self.undo.truncate(cut);
@@ -1228,11 +1242,30 @@ pub(crate) struct TransactionPublication {
     pub(crate) batch: u64,
 }
 
-pub(crate) struct TransactionCommit {
+pub(crate) struct ClosedTransaction {
     pub(crate) label: String,
     pub(crate) snapshot: TransactionSnapshot,
     pub(crate) publish: bool,
     pub(crate) publication: TransactionPublication,
+    pub(crate) base: Option<TransactionBase>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionBaseMode {
+    Close,
+    RetainBase,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TransactionAction {
+    Commit,
+    Rollback,
+}
+
+pub(crate) struct TransactionBase {
+    pub(crate) stamp: crate::commands::DocumentBase,
+    pub(crate) dirty: bool,
+    pub(crate) document: PreviousDocument,
 }
 
 impl AppStateInner {
@@ -1247,7 +1280,7 @@ impl AppStateInner {
     pub(crate) fn published_content_epoch(&self) -> u64 {
         self.transaction
             .as_ref()
-            .map_or(self.content_epoch, |batch| batch.base_epoch)
+            .map_or(self.content_epoch, |batch| batch.base_stamp.content_epoch)
     }
 
     fn transaction_snapshot(&self) -> TransactionSnapshot {
@@ -1453,65 +1486,75 @@ impl AppState {
     /// Close a batch, publishing it; the pre-transaction render is now stale.
     #[cfg(test)]
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
-        self.commit_owned_transaction(None)
-            .map(|commit| (commit.label, commit.snapshot.revision))
+        self.close_owned_transaction(None, TransactionAction::Commit, TransactionBaseMode::Close)
+            .map(|closed| (closed.label, closed.snapshot.revision))
     }
-    pub(crate) fn commit_owned_transaction(
+
+    /// Restore the pre-transaction project and its render.
+    #[cfg(test)]
+    pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
+        self.close_owned_transaction(
+            None,
+            TransactionAction::Rollback,
+            TransactionBaseMode::Close,
+        )
+        .map(|closed| (closed.label, closed.snapshot.revision))
+    }
+
+    pub(crate) fn close_owned_transaction(
         &self,
         owner: Option<&str>,
-    ) -> Result<TransactionCommit, String> {
-        let committed = {
+        action: TransactionAction,
+        mode: TransactionBaseMode,
+    ) -> Result<ClosedTransaction, String> {
+        let closed = {
             let mut inner = self.lock_inner();
             let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
-            if owner.is_some_and(|owner| owner != batch.owner) {
-                return Err("The transaction owner changed".into());
+            if let Some(caller) = owner
+                && caller != batch.owner
+            {
+                return Err(foreign_batch_error(&batch.owner, caller));
             }
-            let publish = inner.authored.is_none() || batch.changed;
-            let batch = batch.id;
             let before = crate::commands::DocumentBase::capture(&inner);
-            let (label, _) = inner.commit_transaction()?;
-            inner.sync_history();
-            TransactionCommit {
+            let batch_id = batch.id;
+            let (label, base, publish) = match action {
+                TransactionAction::Commit => {
+                    let publish = inner.authored.is_none() || batch.changed;
+                    let (label, base) = inner.finish_transaction(mode)?;
+                    inner.sync_history();
+                    (label, base, publish)
+                }
+                TransactionAction::Rollback => {
+                    // The restored score is installed by rollback. Keep the same
+                    // batch's base for consumers that need a desktop reply.
+                    let base = match mode {
+                        TransactionBaseMode::Close => None,
+                        TransactionBaseMode::RetainBase => Some(batch.capture_base()),
+                    };
+                    let (label, _) = inner.rollback_transaction()?;
+                    (label, base, false)
+                }
+            };
+            ClosedTransaction {
                 label,
                 snapshot: inner.transaction_snapshot(),
                 publish,
                 publication: TransactionPublication {
                     before,
                     after: crate::commands::DocumentBase::capture(&inner),
-                    batch,
+                    batch: batch_id,
                 },
+                base,
             }
         };
-        *self.lock_range_cache_hold() = None;
-        Ok(committed)
-    }
-
-    /// Restore the pre-transaction project and its render.
-    #[cfg(test)]
-    pub fn rollback_transaction(&self) -> Result<(String, u64), String> {
-        self.rollback_owned_transaction(None)
-            .map(|(label, snapshot)| (label, snapshot.revision))
-    }
-    pub(crate) fn rollback_owned_transaction(
-        &self,
-        owner: Option<&str>,
-    ) -> Result<(String, TransactionSnapshot), String> {
-        let rolled_back = {
-            let mut inner = self.lock_inner();
-            if let Some(owner) = owner
-                && inner
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|batch| batch.owner != owner)
-            {
-                return Err("The transaction owner changed".into());
+        match action {
+            TransactionAction::Commit => *self.lock_range_cache_hold() = None,
+            TransactionAction::Rollback => {
+                let held = self.lock_range_cache_hold().take();
+                *self.lock_range_cache() = held;
             }
-            let (label, _) = inner.rollback_transaction()?;
-            (label, inner.transaction_snapshot())
-        };
-        let held = self.lock_range_cache_hold().take();
-        *self.lock_range_cache() = held;
-        Ok(rolled_back)
+        }
+        Ok(closed)
     }
 
     /// Drop a held pre-transaction render, e.g. when another project replaces it.
@@ -1767,11 +1810,25 @@ pub struct ProjectTransaction {
     /// The caller that opened the batch: `panel:<conversation>` or `http`. A
     /// caller that does not own the open batch may neither edit nor close it.
     pub owner: String,
-    pub base_revision: u64,
-    /// Content epoch at `begin`; a rollback restores it so the held render fits.
-    base_epoch: u64,
+    /// The publication at begin, including the workspace and save scope.
+    base_stamp: crate::commands::DocumentBase,
     /// Set by the first mutation inside the batch; the commit owns the bump.
     pub(crate) changed: bool,
+}
+
+impl ProjectTransaction {
+    fn capture_base(&self) -> TransactionBase {
+        TransactionBase {
+            stamp: self.base_stamp,
+            dirty: self.dirty,
+            document: PreviousDocument {
+                project: self.project.clone(),
+                authored: self.authored.clone(),
+                source: self.dsl_source.clone(),
+                publication: None,
+            },
+        }
+    }
 }
 
 impl AppState {
@@ -2162,28 +2219,6 @@ impl AppStateInner {
             .map(|transaction| &transaction.project)
     }
 
-    /// The desktop has not seen the intermediate states of an external transaction.
-    pub(crate) fn transaction_base_snapshot(
-        &self,
-    ) -> Option<crate::commands::shared::ProjectSnapshot> {
-        let transaction = self.transaction.as_ref()?;
-        let mut snapshot = crate::commands::shared::snapshot_view(
-            self,
-            &transaction.project,
-            transaction.authored.as_ref(),
-            &transaction.dsl_source,
-        );
-        snapshot.revision = transaction.base_revision;
-        snapshot.content_epoch = transaction.base_epoch;
-        snapshot.transaction_id = None;
-        snapshot.dirty = transaction.dirty;
-        snapshot.file_path = transaction
-            .file_path
-            .as_deref()
-            .map(|path| path.display().to_string());
-        Some(snapshot)
-    }
-
     /// Claim the newest render slot; an older render must not publish over it.
     pub fn begin_offline_render(&mut self) -> u64 {
         self.render_generation = self.render_generation.wrapping_add(1);
@@ -2195,7 +2230,7 @@ impl AppStateInner {
         if self.transaction.is_some() {
             return Err("a project transaction is already active".into());
         }
-        let base_revision = self.revision;
+        let base_stamp = crate::commands::DocumentBase::capture(self);
         self.transaction = Some(ProjectTransaction {
             authored: self.authored.clone(),
             clip_entry: None,
@@ -2212,34 +2247,76 @@ impl AppStateInner {
             base_undos: Vec::new(),
             label,
             owner,
-            base_revision,
-            base_epoch: self.content_epoch,
+            base_stamp,
             changed: false,
         });
-        Ok(base_revision)
+        Ok(base_stamp.revision)
     }
 
     /// Keep the batch, publish exactly one revision and collapse its undo
     /// entries into one transaction entry.
+    #[cfg(test)]
     pub fn commit_transaction(&mut self) -> Result<(String, u64), String> {
-        let mut transaction = self
+        let (label, _) = self.finish_transaction(TransactionBaseMode::Close)?;
+        Ok((label, self.revision))
+    }
+
+    fn finish_transaction(
+        &mut self,
+        mode: TransactionBaseMode,
+    ) -> Result<(String, Option<TransactionBase>), String> {
+        let ProjectTransaction {
+            authored,
+            mut clip_entry,
+            project,
+            dsl_source,
+            dirty,
+            undo_mark,
+            mut handoff_media,
+            label,
+            owner,
+            base_stamp,
+            changed,
+            ..
+        } = self
             .transaction
             .take()
             .ok_or_else(|| "no active project transaction".to_string())?;
-        if self.authored.is_some() {
-            if let Some(entry) = transaction.clip_entry.take() {
-                self.undo.push_clip_entry(entry);
+        let mut record_history = |base_score| {
+            if self.authored.is_some() {
+                if let Some(entry) = clip_entry.take() {
+                    self.undo.push_clip_entry(entry);
+                }
+            } else {
+                self.undo.squash_since(
+                    undo_mark,
+                    base_score,
+                    &self.project,
+                    UndoEdit::new(label.clone(), UndoScope::Project)
+                        .by(Author::from_caller(&owner)),
+                );
             }
-        } else {
-            self.undo.squash_since(
-                transaction.undo_mark,
-                transaction.project,
-                &self.project,
-                UndoEdit::new(transaction.label.clone(), UndoScope::Project)
-                    .by(Author::from_caller(&transaction.owner)),
-            );
-        }
-        if transaction.changed {
+        };
+        let base = match mode {
+            TransactionBaseMode::Close => {
+                record_history(Cow::Owned(project));
+                None
+            }
+            TransactionBaseMode::RetainBase => {
+                record_history(Cow::Borrowed(&project));
+                Some(TransactionBase {
+                    stamp: base_stamp,
+                    dirty,
+                    document: PreviousDocument {
+                        project,
+                        authored,
+                        source: dsl_source,
+                        publication: None,
+                    },
+                })
+            }
+        };
+        if changed {
             self.revision = self.revision.saturating_add(1);
             self.audition.advance_epoch();
             if let Some(doc) = &mut self.authored {
@@ -2248,10 +2325,10 @@ impl AppStateInner {
             // The published state is a new content key, not the batch's last edit.
             self.content_epoch = self.content_epoch.wrapping_add(1);
         }
-        for media in &mut transaction.handoff_media {
+        for media in &mut handoff_media {
             media.retain();
         }
-        Ok((transaction.label, self.revision))
+        Ok((label, base))
     }
 
     /// Restore the pre-transaction project and undo history.
@@ -2287,7 +2364,7 @@ impl AppStateInner {
         if transaction.changed {
             self.bump_revision();
             // The restored project is the pre-batch state, so its render fits again.
-            self.content_epoch = transaction.base_epoch;
+            self.content_epoch = transaction.base_stamp.content_epoch;
         }
         Ok((transaction.label, self.revision))
     }
@@ -2304,7 +2381,7 @@ impl AppStateInner {
         if self
             .transaction
             .as_ref()
-            .is_some_and(|transaction| transaction.base_revision == expected)
+            .is_some_and(|transaction| transaction.base_stamp.revision == expected)
         {
             return Ok(());
         }

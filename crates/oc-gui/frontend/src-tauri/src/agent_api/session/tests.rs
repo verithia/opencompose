@@ -891,10 +891,35 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
     // Start from canonical source so the inverse restores the exact base text.
-    let seed =
+    let first =
         rig.send(json!({"action":"invoke","id":"seed","calls":[placement_move(&rig,"2:1")]}));
+    assert_eq!(first["ok"], true, "{first}");
+    let second =
+        rig.send(json!({"action":"invoke","id":"seed-redo","calls":[placement_move(&rig,"3:1")]}));
+    assert_eq!(second["ok"], true, "{second}");
+    let future = rig.source();
+    let seed = rig.call(
+        "undo-seed-redo",
+        "undo",
+        json!({"expected_revision":rig.revision()}),
+    );
     assert_eq!(seed["ok"], true, "{seed}");
+    assert_eq!(seed["outcome"]["journaled"]["state"], "done");
     let base = rig.source();
+    let retained_history = |inner: &AppStateInner| {
+        let payload =
+            |entry: &state::UndoEntry| (entry.id, entry.forward.as_ptr(), entry.inverse.as_ptr());
+        (
+            payload(&inner.undo.undo_entries()[0]),
+            payload(&inner.undo.redo_entries()[0]),
+        )
+    };
+    let (retained, cursor) = {
+        let inner = rig.state().lock_inner();
+        let cursor = state::HistoryCursor::captured(&inner.undo).unwrap();
+        assert!(cursor.matches(&inner.undo));
+        (retained_history(&inner), cursor)
+    };
     let away = placement_move(&rig, "4:1");
     let back = placement_move(&rig, "2:1");
     let mut invalid = away.clone();
@@ -908,6 +933,9 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
         assert_eq!(inner.revision, seed["revision"].as_u64().unwrap());
         assert_eq!(inner.dsl_source, base);
         assert_eq!(inner.undo.undo_entries().len(), 1);
+        assert_eq!(inner.undo.redo_entries().len(), 1);
+        assert_eq!(retained_history(&inner), retained);
+        assert!(cursor.matches(&inner.undo));
         assert!(inner.transaction.is_none());
         assert_eq!(rig.events.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), base);
@@ -941,6 +969,15 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     assert_eq!(accepted["revision"], seed["revision"]);
     assert_ne!(accepted["content_epoch"], seed["content_epoch"]);
     assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+    let redo = rig.call(
+        "redo-preserved",
+        "redo",
+        json!({"expected_revision":rig.revision()}),
+    );
+    assert_eq!(redo["ok"], true, "{redo}");
+    assert_eq!(redo["outcome"]["journaled"]["state"], "done");
+    assert_eq!(rig.source(), future);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), future);
 }
 
 #[test]
@@ -1495,7 +1532,11 @@ fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edi
         if branch == "provisional" {
             assert_eq!(rig.revision(), revision);
             rig.state()
-                .rollback_owned_transaction(Some("http"))
+                .close_owned_transaction(
+                    Some("http"),
+                    state::TransactionAction::Rollback,
+                    state::TransactionBaseMode::Close,
+                )
                 .unwrap();
             assert_eq!(rig.source(), CLIPS);
         }

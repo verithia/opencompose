@@ -43,7 +43,7 @@ impl AppStateInner {
     pub(crate) fn clip_batch_edited(&self) -> bool {
         self.transaction
             .as_ref()
-            .is_some_and(|batch| batch.base_epoch != self.content_epoch)
+            .is_some_and(|batch| batch.base_stamp.content_epoch != self.content_epoch)
     }
 
     /// Publish a structured action only when it introduces no playback gap.
@@ -234,7 +234,7 @@ impl AppStateInner {
         // Only an unchanged epoch guarantees the batch base and immediate
         // predecessor also agree on typed history metadata such as the watermark.
         let (mode, batch_ranges) = match batch {
-            Some(batch) if batch.base_epoch == self.content_epoch => {
+            Some(batch) if batch.base_stamp.content_epoch == self.content_epoch => {
                 (delta::PairMode::WithProvisionalInverse, None)
             }
             Some(_) if !current.same_source(&self.dsl_source, Some(before.0), before.1) => (
