@@ -163,13 +163,16 @@ function matchingLine(text: string, from: number, limit: number, line: string) {
   return 0;
 }
 
-// Use only after both local probes miss. Offsets stay in UTF-16 units.
+// Use only after both local probes miss. Overlapping windows keep anchors
+// available when an edit crosses the previous window end.
 // A line can recur thousands of times, so locate its next occurrence by
 // binary search rather than scanning the same suffix for each mismatch.
 function lineIndex(text: string, from: number, limit: number) {
   const offsets = new Map<string, number[]>();
   const maxIndexedLines = 65_536;
+  let refreshAt = limit;
   for (let n = 0; n < maxIndexedLines && from < limit; n++) {
+    if (n === maxIndexedLines / 2) refreshAt = from;
     const end = lineEnd(text, from, limit);
     const line = text.slice(from, end);
     const positions = offsets.get(line);
@@ -177,7 +180,7 @@ function lineIndex(text: string, from: number, limit: number) {
     else offsets.set(line, [from]);
     from = end;
   }
-  return (line: string, start: number) => {
+  function skipTo(line: string, start: number) {
     const positions = offsets.get(line);
     if (!positions) return 0;
     let lo = 0, hi = positions.length;
@@ -187,11 +190,13 @@ function lineIndex(text: string, from: number, limit: number) {
       else hi = mid;
     }
     return lo < positions.length ? positions[lo] - start : 0;
-  };
+  }
+  return { refreshAt: from < limit ? refreshAt : limit, skipTo };
 }
 
 // Match the native source and history projector's bounded offset table.
 const MAX_TEXT_EDITS = 32_768;
+const MIN_RETAIN = 12;
 type Span = { oldStart: number; oldEnd: number; newStart: number; newEnd: number };
 
 /** Compact edits for a source publication, expressed in the editor's UTF-16 offsets. */
@@ -211,8 +216,22 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
   const spans: Span[] = [];
   let compact = false;
   function append(next: Span) {
+    // Once full, compact in place. Ordered starts keep every later
+    // insertion in the current bin or a new one. Slice text only at the end.
+    if (!compact && spans.length === MAX_TEXT_EDITS) {
+      compact = true;
+      let used = 0;
+      for (const span of spans) {
+        const previous = spans[used - 1];
+        if (previous && bin(previous) === bin(span)) {
+          previous.oldEnd = span.oldEnd;
+          previous.newEnd = span.newEnd;
+        } else spans[used++] = span;
+      }
+      spans.length = used;
+    }
     const last = spans[spans.length - 1];
-    if (last && (next.oldStart - last.oldEnd <= 12 || (compact && bin(last) === bin(next)))) {
+    if (last && (next.oldStart - last.oldEnd <= MIN_RETAIN || (compact && bin(last) === bin(next)))) {
       last.oldEnd = next.oldEnd;
       last.newEnd = next.newEnd;
     } else {
@@ -232,31 +251,41 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
     let skipOld = matchingLine(before, from, oldLimit, b);
     let skipNew = skipOld ? 0 : matchingLine(after, to, newLimit, a);
     if (!skipOld && !skipNew && a && b) {
-      oldIndex ??= lineIndex(before, from, oldLimit);
-      newIndex ??= lineIndex(after, to, newLimit);
-      skipOld = oldIndex(b, from);
-      skipNew = newIndex(a, to);
+      if (!oldIndex || from >= oldIndex.refreshAt) oldIndex = lineIndex(before, from, oldLimit);
+      if (!newIndex || to >= newIndex.refreshAt) newIndex = lineIndex(after, to, newLimit);
+      skipOld = oldIndex.skipTo(b, from);
+      skipNew = newIndex.skipTo(a, to);
       if (skipNew && skipNew < skipOld) skipOld = 0;
     }
     if (skipOld) { a = before.slice(from, from + skipOld); b = ""; }
     else if (skipNew) { a = ""; b = after.slice(to, to + skipNew); }
     else if (!a || !b) { a = before.slice(from, oldLimit); b = after.slice(to, newLimit); }
     const [shared, removeEnd, insertEnd] = changedSpan(a, b);
-    // Once full, compact in place. Ordered starts keep every later
-    // insertion in the current bin or a new one. Slice text only at the end.
-    if (!compact && spans.length === MAX_TEXT_EDITS) {
-      compact = true;
-      let used = 0;
-      for (const span of spans) {
-        const previous = spans[used - 1];
-        if (previous && bin(previous) === bin(span)) {
-          previous.oldEnd = span.oldEnd;
-          previous.newEnd = span.newEnd;
-        } else spans[used++] = span;
+    if (removeEnd === insertEnd && removeEnd - shared > 64) {
+      // Equal-width changes can retain interior runs within a long line.
+      let changed = shared;
+      let at = shared;
+      while (at < removeEnd) {
+        if (a.charCodeAt(at) !== b.charCodeAt(at)) {
+          at++;
+          continue;
+        }
+        let retained = at;
+        while (at < removeEnd && a.charCodeAt(at) === b.charCodeAt(at)) at++;
+        while (retained < at && (!boundary(a, retained) || !boundary(b, retained))) retained++;
+        let end = at;
+        while (end > retained && (!boundary(a, end) || !boundary(b, end))) end--;
+        if (end - retained > MIN_RETAIN) {
+          append({ oldStart: from + changed, oldEnd: from + retained, newStart: to + changed, newEnd: to + retained });
+          changed = end;
+        }
       }
-      spans.length = used;
+      if (changed < removeEnd) {
+        append({ oldStart: from + changed, oldEnd: from + removeEnd, newStart: to + changed, newEnd: to + insertEnd });
+      }
+    } else {
+      append({ oldStart: from + shared, oldEnd: from + removeEnd, newStart: to + shared, newEnd: to + insertEnd });
     }
-    append({ oldStart: from + shared, oldEnd: from + removeEnd, newStart: to + shared, newEnd: to + insertEnd });
     from += a.length;
     to += b.length;
   }

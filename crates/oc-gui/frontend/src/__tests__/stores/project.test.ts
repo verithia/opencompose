@@ -2789,6 +2789,32 @@ it("folds changes beyond the range table by position and still applies them", ()
   expect(editText(before, 0, 0, "", edits)).toBe(after);
 });
 
+it("keeps the unchanged middle of a long line out of two distant replacements", () => {
+  const retained = "🎧".repeat(512 * 1024);
+  const before = `// 🎄${retained}🔙\r\n`;
+  const after = `// 🎸${retained}🔚\r\n`;
+  for (const [old, current] of [[before, after], [after, before]]) {
+    const edits = sourceSplices(old, current);
+    expect(edits).toHaveLength(2);
+    expect(edits.reduce((total, [, , text]) => total + text.length, 0)).toBe(4);
+    expect(editText(old, 0, 0, "", edits)).toBe(current);
+  }
+});
+
+it("aligns distant inserts beyond the first bounded line index", () => {
+  const head = Array.from({ length: 66_000 }, (_, i) => `// retained ${i}\n`).join("");
+  const middle = Array.from({ length: 2_000 }, (_, i) => `// middle ${i}\n`).join("");
+  const inserted = Array.from({ length: 24 }, (_, i) => `// inserted 🎸 ${i}\n`).join("");
+  const before = `// start A\n${head}${middle}// end A\n`;
+  const after = `// start B\n${head}${inserted}${middle}// end B\n`;
+  for (const [old, current, added] of [[before, after, inserted.length], [after, before, 0]] as const) {
+    const edits = sourceSplices(old, current);
+    expect(edits).toHaveLength(3);
+    expect(edits.reduce((total, [, , text]) => total + text.length, 0)).toBe(added + 2);
+    expect(editText(old, 0, 0, "", edits)).toBe(current);
+  }
+});
+
 it("skips retained source across a long removal or move followed by a separate rename", () => {
   const block = Array.from({ length: 24 }, (_, i) => `// moved 🎸 ${i}\r\n`).join("");
   const kept = Array.from({ length: 6_800 }, (_, i) => `// kept ${i} ${"x".repeat(160)}\r\n`).join("");

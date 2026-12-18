@@ -362,6 +362,41 @@ fn sparse_text_edits_keep_utf8_and_unedited_lines_out_of_both_directions() {
 }
 
 #[test]
+fn distant_replacements_keep_the_middle_of_a_long_line_out_of_history() {
+    let retained = "🎧".repeat(512 * 1024);
+    let before = format!("// 🎄{retained}🔙\r\n");
+    let after = format!("// 🎸{retained}🔚\r\n");
+    let ranges = source_edits(&before, &after);
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.iter().all(|(a, b)| a.len() == 4 && b.len() == 4));
+    round_trip(&before, &after, ranges);
+}
+
+#[test]
+fn distant_insertions_align_beyond_the_first_bounded_line_index() {
+    let head = (0..66_000)
+        .map(|i| format!("// retained {i}\n"))
+        .collect::<String>();
+    let middle = (0..2_000)
+        .map(|i| format!("// middle {i}\n"))
+        .collect::<String>();
+    let inserted = (0..24)
+        .map(|i| format!("// inserted 🎸 {i}\n"))
+        .collect::<String>();
+    let before = format!("// start A\n{head}{middle}// end A\n");
+    let after = format!("// start B\n{head}{inserted}{middle}// end B\n");
+    for (old, new, added) in [(&before, &after, inserted.len()), (&after, &before, 0)] {
+        let ranges = source_edits(old, new);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(
+            ranges.iter().map(|(_, b)| b.len()).sum::<usize>(),
+            added + 2
+        );
+        round_trip(old, new, ranges);
+    }
+}
+
+#[test]
 fn source_ranges_skip_unchanged_lines_after_distant_insertions_and_deletions() {
     let common = (0..200)
         .map(|i| format!("// unchanged 🎧 line {i}\r\n"))

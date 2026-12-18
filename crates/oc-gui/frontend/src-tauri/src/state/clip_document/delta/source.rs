@@ -3,6 +3,7 @@ use std::{collections::HashMap, ops::Range};
 
 // One MiB of paired offsets on 64-bit hosts. Keep the desktop reader in sync.
 pub(crate) const MAX_TEXT_EDITS: usize = 32_768;
+const MIN_RETAIN: usize = 12;
 type Span = (Range<usize>, Range<usize>);
 
 fn trim_changed(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
@@ -41,25 +42,36 @@ fn next_matching_line(text: &str, line: &str) -> Option<usize> {
         .find_map(|(start, next)| (next == line).then_some(start))
 }
 
-struct LineOffsets<'a>(HashMap<&'a str, Vec<usize>>);
+struct LineOffsets<'a> {
+    positions: HashMap<&'a str, Vec<usize>>,
+    refresh_at: usize,
+}
 
 impl<'a> LineOffsets<'a> {
     fn index(text: &'a str, start: usize, end: usize) -> Self {
         const MAX_INDEXED_LINES: usize = 65_536;
         let mut lines = HashMap::<_, Vec<_>>::new();
         let mut offset = start;
-        for line in text[start..end]
+        let mut refresh_at = end;
+        for (index, line) in text[start..end]
             .split_inclusive('\n')
             .take(MAX_INDEXED_LINES)
+            .enumerate()
         {
+            if index == MAX_INDEXED_LINES / 2 {
+                refresh_at = offset;
+            }
             lines.entry(line).or_default().push(offset);
             offset += line.len();
         }
-        Self(lines)
+        Self {
+            positions: lines,
+            refresh_at: if offset < end { refresh_at } else { end },
+        }
     }
 
     fn skip_to(&self, line: &str, from: usize) -> Option<usize> {
-        let matches = self.0.get(line)?;
+        let matches = self.positions.get(line)?;
         matches
             .get(matches.partition_point(|offset| *offset <= from))
             .map(|offset| *offset - from)
@@ -79,6 +91,38 @@ fn distant_alignment(
         (Some(removed), _) => (removed, 0),
         (None, Some(added)) => (0, added),
         (None, None) => (a.len(), b.len()),
+    }
+}
+
+// Split equal-width changes around retained runs inside a long line. A
+// matching byte run can start or end inside a Unicode scalar on either side.
+fn retain_inside(old: &str, new: &str, span: Range<usize>, mut append: impl FnMut(Range<usize>)) {
+    let mut changed = span.start;
+    let mut at = changed;
+    while at < span.end {
+        if old.as_bytes()[at] != new.as_bytes()[at] {
+            at += 1;
+            continue;
+        }
+        let mut retained = at;
+        while at < span.end && old.as_bytes()[at] == new.as_bytes()[at] {
+            at += 1;
+        }
+        while retained < at && (!old.is_char_boundary(retained) || !new.is_char_boundary(retained))
+        {
+            retained += 1;
+        }
+        let mut end = at;
+        while end > retained && (!old.is_char_boundary(end) || !new.is_char_boundary(end)) {
+            end -= 1;
+        }
+        if end - retained > MIN_RETAIN {
+            append(changed..retained);
+            changed = end;
+        }
+    }
+    if changed < span.end {
+        append(changed..span.end);
     }
 }
 
@@ -104,8 +148,31 @@ pub(crate) fn source_edits(old: &str, new: &str) -> Vec<Span> {
     let bin =
         |(a, b): &Span| (a.start - start + b.start - start) as u64 * MAX_TEXT_EDITS as u64 / extent;
     let mut compact = false;
+    let mut append = |next: Span| {
+        // Short gaps cost less than a splice header. At capacity, fold
+        // neighbouring changes within each bin once, in place. Start order
+        // guarantees at most one output per bin, even for the remaining tail.
+        if changes.len() == MAX_TEXT_EDITS && !compact {
+            compact = true;
+            changes.dedup_by(|right, left| {
+                if bin(left) != bin(right) {
+                    return false;
+                }
+                extend(left, right);
+                true
+            });
+        }
+        if let Some(last) = changes.last_mut()
+            && (next.0.start - last.0.end <= MIN_RETAIN || (compact && bin(last) == bin(&next)))
+        {
+            extend(last, &next);
+        } else {
+            changes.push(next);
+        }
+    };
     let (mut from, mut to) = (start, start);
-    let mut offsets = None;
+    let mut old_index: Option<LineOffsets<'_>> = None;
+    let mut new_index: Option<LineOffsets<'_>> = None;
     while from < old_end || to < new_end {
         let left = &old[from..old_end];
         let right = &new[to..new_end];
@@ -122,41 +189,28 @@ pub(crate) fn source_edits(old: &str, new: &str) -> Vec<Span> {
         } else if a.is_empty() || b.is_empty() {
             (left, right)
         } else {
-            // A long insertion or move can put the next matching line beyond
-            // the local scan. Index once, sharing line text with the input.
-            let (old, new) = offsets.get_or_insert_with(|| {
-                (
-                    LineOffsets::index(old, from, old_end),
-                    LineOffsets::index(new, to, new_end),
-                )
-            });
-            let (remove, add) = distant_alignment(old, new, from, to, a, b);
+            // Overlap the bounded windows so the next search can align
+            // across the previous end. Both cursors advance monotonically.
+            old_index.take_if(|index| from >= index.refresh_at);
+            new_index.take_if(|index| to >= index.refresh_at);
+            let old_index = old_index.get_or_insert_with(|| LineOffsets::index(old, from, old_end));
+            let new_index = new_index.get_or_insert_with(|| LineOffsets::index(new, to, new_end));
+            let (remove, add) = distant_alignment(old_index, new_index, from, to, a, b);
             (&left[..remove], &right[..add])
         };
         let (old_span, new_span) = trim_changed(removed, added);
-        let next = (
-            from + old_span.start..from + old_span.end,
-            to + new_span.start..to + new_span.end,
-        );
-        // Short gaps cost less than a splice header. At capacity, fold
-        // neighbouring changes within each bin once, in place. Start order
-        // guarantees at most one output per bin, even for the remaining tail.
-        if changes.len() == MAX_TEXT_EDITS && !compact {
-            compact = true;
-            changes.dedup_by(|right, left| {
-                if bin(left) != bin(right) {
-                    return false;
-                }
-                extend(left, right);
-                true
+        if old_span == new_span && old_span.len() > 64 {
+            retain_inside(removed, added, old_span, |span| {
+                append((
+                    from + span.start..from + span.end,
+                    to + span.start..to + span.end,
+                ));
             });
-        }
-        if let Some(last) = changes.last_mut()
-            && (next.0.start - last.0.end <= 12 || (compact && bin(last) == bin(&next)))
-        {
-            extend(last, &next);
         } else {
-            changes.push(next);
+            append((
+                from + old_span.start..from + old_span.end,
+                to + new_span.start..to + new_span.end,
+            ));
         }
         from += removed.len();
         to += added.len();
