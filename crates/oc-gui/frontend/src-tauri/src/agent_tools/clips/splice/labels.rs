@@ -18,12 +18,20 @@ fn blocks<'a>(rows: &'a [Line<'a>], key: &'static str) -> impl Iterator<Item = &
 }
 
 pub(crate) fn track_metadata(
-    old: &oc_dsl::authored::SourceTree<'_>,
+    source: &str,
+    reader: Option<&oc_dsl::authored::OwnedEditSession>,
     track: &oc_dsl::authored::TrackRow,
     index: usize,
 ) -> Result<String, Issue> {
-    let source = old.text;
-    let row = track_block(old, index).ok_or_else(missing)?;
+    let tree;
+    let block = reader.and_then(|r| r.track_block(index));
+    let row = match &block {
+        Some(row) => row,
+        None => {
+            tree = scan_source(source)?;
+            track_block(&tree, index).ok_or_else(missing)?
+        }
+    };
     let header = oc_dsl::authored::serialize_track_header(track)?;
     let tree = scan_source(&header)?;
     let next = track_block(&tree, 0).ok_or_else(missing)?;

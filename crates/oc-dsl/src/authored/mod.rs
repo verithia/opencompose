@@ -765,6 +765,7 @@ mod write;
 pub use write::{
     serialize, serialize_and_reopen, serialize_checked, serialize_clip, serialize_placement,
     serialize_track, serialize_track_header, with_serialized_document,
+    with_serialized_edit_session,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

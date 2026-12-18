@@ -408,6 +408,32 @@ impl Editor {
         gesture: &Gesture,
         read: impl FnOnce(&Project, Document<'_>) -> T,
     ) -> Result<(Deferred<'_>, T)> {
+        self.with_deferred_readback(gesture, |project| {
+            with_serialized_document(project, Default::default(), |document| {
+                read(project, document)
+            })
+        })
+    }
+
+    /// As [`Self::with_deferred_preview`], retaining the declaration index
+    /// so an editor can reuse the canonical readback for later edits.
+    pub fn with_deferred_preview_session<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, EditSession<'_>) -> T,
+    ) -> Result<(Deferred<'_>, T)> {
+        self.with_deferred_readback(gesture, |project| {
+            with_serialized_edit_session(project, Default::default(), |session| {
+                read(project, session)
+            })
+        })
+    }
+
+    fn with_deferred_readback<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project) -> std::result::Result<T, Diagnostic>,
+    ) -> Result<(Deferred<'_>, T)> {
         let bytes = crate::source_map::SourceLimits::default()
             .document
             .max_decoded_bytes;
@@ -423,9 +449,7 @@ impl Editor {
             validated: eager,
         };
         let project = deferred.checked.project();
-        match with_serialized_document(project, Default::default(), |document| {
-            read(project, document)
-        }) {
+        match read(project) {
             Ok(result) => Ok((deferred, result)),
             Err(error) => {
                 deferred.validate()?;
@@ -570,11 +594,7 @@ impl Ids {
 
 impl Project {
     fn locate(&self, id: PlacementId) -> Result<(usize, usize)> {
-        self.tracks
-            .iter()
-            .enumerate()
-            .find_map(|(t, r)| r.placements.iter().position(|p| p.id == id).map(|i| (t, i)))
-            .ok_or(EditError::Target)
+        self.placement_slot(id).ok_or(EditError::Target)
     }
     fn placed(&self, id: PlacementId) -> Result<&Placement> {
         let (t, i) = self.locate(id)?;

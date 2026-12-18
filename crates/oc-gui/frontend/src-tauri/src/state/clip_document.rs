@@ -336,6 +336,12 @@ struct VerifiedSource {
     snapshot: Option<local::Snapshot>,
 }
 
+enum PreviewSource<'a> {
+    Indexed(authored::EditSession<'a>),
+    #[cfg(test)]
+    Reference(authored::Document<'a>),
+}
+
 impl VerifiedSource {
     /// The source validated without error and reopens to the same canonical
     /// text as the project, so lowering need not validate it again.
@@ -489,8 +495,8 @@ impl Candidate {
         edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
         let verified =
-            authored::with_serialized_document(&project, Default::default(), |document| {
-                Self::verify_edit(document, edit)
+            authored::with_serialized_edit_session(&project, Default::default(), |session| {
+                Self::verify_edit(PreviewSource::Indexed(session), edit)
             })??;
         Ok(verified.prepare(project, previous))
     }
@@ -520,8 +526,8 @@ impl Candidate {
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
         let (staged, result) = editor
-            .with_deferred_preview(gesture, |project, document| {
-                Self::verify_edit(document, |doc| edit(project, doc))
+            .with_deferred_preview_session(gesture, |project, session| {
+                Self::verify_edit(PreviewSource::Indexed(session), |doc| edit(project, doc))
             })
             .map_err(Issue::from)?;
         match result {
@@ -545,7 +551,7 @@ impl Candidate {
     ) -> Result<Self, Issue> {
         let (project, result) = editor
             .with_preview_document(gesture, |project, document| {
-                Self::verify_edit(document, |doc| edit(project, doc))
+                Self::verify_edit(PreviewSource::Reference(document), |doc| edit(project, doc))
             })
             .map_err(Issue::from)?;
         let verified = result?;
@@ -555,17 +561,32 @@ impl Candidate {
     }
 
     fn verify_edit(
-        document: authored::Document<'_>,
+        preview: PreviewSource<'_>,
         edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<VerifiedSource, Issue> {
-        let source = edit(&document)?;
+        let document = match &preview {
+            PreviewSource::Indexed(session) => session.document(),
+            #[cfg(test)]
+            PreviewSource::Reference(document) => document,
+        };
+        let source = edit(document)?;
         let canonical = document.source.text;
         if source != canonical {
-            drop(document);
+            drop(preview);
             return Self::verify_splice(source, canonical);
         }
-        let (parsed, warnings) = Self::validate(document)?;
-        Self::check_roundtrip(source, warnings, &parsed, canonical, None)
+        let warnings = Self::warnings_for(document)?;
+        let mut verified =
+            Self::check_roundtrip(source, warnings, &document.project, canonical, None)?;
+        verified.snapshot = match preview {
+            PreviewSource::Indexed(session) => Some(local::Snapshot::new(
+                authored::OwnedEditSession::from_session(session),
+                canonical.len(),
+            )),
+            #[cfg(test)]
+            PreviewSource::Reference(_) => None,
+        };
+        Ok(verified)
     }
 
     fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {

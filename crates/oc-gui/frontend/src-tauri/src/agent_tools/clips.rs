@@ -28,8 +28,7 @@ mod splice;
 mod targets;
 pub(crate) use splice::{MixOwner, copy_control_targets, mix_property};
 pub(crate) use splice::{
-    append_definitions, append_placement, insert_track, isolate, labels, mute_in_tree, set_mute,
-    track_metadata,
+    append_definitions, append_placement, insert_track, isolate, labels, set_mute, track_metadata,
 };
 pub(crate) use targets::TargetIndex;
 pub(crate) use targets::replacement;
@@ -184,14 +183,8 @@ impl ClipOperation {
             }
             (Action::Mute | Action::Unmute, None, None, None, None, None) => {
                 let muted = matches!(self.action, Action::Mute);
-                let (index, (row, placement)) = project
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(row, track)| track.placements.iter().map(move |p| (row, p)))
-                    .enumerate()
-                    .find(|(_, (_, p))| p.id == id)
-                    .ok_or_else(splice::missing)?;
+                let (row, slot) = project.placement_slot(id).ok_or_else(splice::missing)?;
+                let placement = &project.tracks[row].placements[slot];
                 if placement.muted == muted {
                     return Candidate::from_splice(project, source.to_owned());
                 }
@@ -200,20 +193,23 @@ impl ClipOperation {
                         && session.last_id_for(&project).is_some()
                         && session.readback(source).is_some()
                 });
-                project.placement_mut(id).ok_or_else(splice::missing)?.muted = muted;
+                project.tracks[row].make_mut().placements[slot].muted = muted;
                 project.revision = project.revision.checked_add(1).ok_or_else(|| {
                     Issue::refusal("clip.operation", "Placement revision overflow.")
                 })?;
+                let text = set_mute(
+                    source,
+                    local.and_then(|s| s.readback(source)),
+                    row,
+                    slot,
+                    muted,
+                )?;
                 if let Some(session) = local
-                    && let Some(old) = session
-                        .readback(source)
-                        .and_then(|readback| readback.source(source))
-                    && let Ok(text) = splice::mute_in_tree(&old, index, muted)
-                    && let Some(next) = Candidate::from_local_track(&project, session, text, row)
+                    && let Some(next) =
+                        Candidate::from_local_track(&project, session, text.clone(), row)
                 {
                     return Ok(next);
                 }
-                let text = set_mute(source, index, muted)?;
                 return Candidate::from_splice_reusing(project, proof, text);
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
@@ -270,29 +266,18 @@ impl ClipOperation {
         let original = editor.project();
         session.last_id_for(original)?;
         let readback = session.readback(source)?;
-        let (index, (row, slot, before)) = original
-            .tracks
-            .iter()
-            .enumerate()
-            .flat_map(|(row, track)| {
-                track
-                    .placements
-                    .iter()
-                    .enumerate()
-                    .map(move |(slot, p)| (row, slot, p))
-            })
-            .enumerate()
-            .find(|(_, (_, _, p))| p.id == id)?;
+        let (row, slot) = original.placement_slot(id)?;
+        let before = &original.tracks[row].placements[slot];
         let staged = editor.defer_placement(gesture, session, row).ok()??;
         let next = staged.project();
         let after = next.tracks.get(row)?.placements.get(slot)?;
         if after.id != before.id {
             return None;
         }
-        let old = readback.source(source)?;
+        let header = readback.placement_header(row, slot)?;
         let text = splice::edit_local_placement(
-            &old,
-            index,
+            source,
+            &header,
             before,
             after,
             next,

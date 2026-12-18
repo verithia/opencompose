@@ -65,6 +65,14 @@ fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids
     })
     .unwrap();
     assert_eq!(same.document.project.tracks[0].id, authored::TrackId(1000));
+    assert!(
+        same.document
+            .session
+            .as_ref()
+            .unwrap()
+            .readback(&same.source)
+            .is_some()
+    );
 
     let changed = Candidate::from_edit(project.clone(), |document| {
         Ok(document.source.text.replace("C4", "D4"))
@@ -75,8 +83,66 @@ fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids
         panic!("Expected an instrument clip");
     };
     clip.instruments[0].preset = "absent".into();
-    let rejected = Candidate::from_edit(project, |document| Ok(document.source.text.to_owned()));
+    let rejected = Candidate::from_edit(project.clone(), |document| {
+        Ok(document.source.text.to_owned())
+    });
     assert_eq!(rejected.unwrap_err().code, "authored.missing_preset");
+    let editor = authored::ops::Editor::new(project, 1).unwrap();
+    let rejected =
+        Candidate::from_preview(&editor, &editor.begin(), None, |_, _| Ok("@track".into()));
+    assert_eq!(rejected.unwrap_err().code, "authored.missing_preset");
+}
+
+#[test]
+fn preview_readback_keeps_the_next_placement_move_local() {
+    use crate::{
+        agent_tools::clips::{Action, ClipOperation},
+        tool_registry::arguments::ProjectRevision,
+    };
+    use oc_dsl::probe;
+
+    let editor = authored::ops::Editor::new(authored::parse(SONG).unwrap(), 1).unwrap();
+    let gesture = editor.begin();
+    for (prefix, preview_parses) in [("", 1), ("// retained comment\n", 2)] {
+        let work = probe::scope();
+        let base = Candidate::from_preview(&editor, &gesture, None, |_, document| {
+            Ok(format!("{prefix}{}", document.source.text))
+        })
+        .unwrap();
+        if probe::ENABLED {
+            assert_eq!(work.take().parses, preview_parses);
+        }
+        let project = base.document.project;
+        let row = &project.tracks[0];
+        let placement_id = row.placements[0].id;
+        let request = ClipOperation {
+            action: Action::Move,
+            placement_id: placement_id.0,
+            track_id: Some(row.id.0),
+            start: Some("3:1".into()),
+            edge: None,
+            position: None,
+            name: None,
+            expected_revision: ProjectRevision(project.revision),
+            expected_content_epoch: None,
+        };
+        let moved = request
+            .stage_in_session(project, base.document.session.as_ref(), &base.source)
+            .unwrap();
+        if probe::ENABLED {
+            let counts = work.counts();
+            assert_eq!(counts.parses, 1, "{counts:?}");
+            assert_eq!(counts.renders, 0, "{counts:?}");
+            assert_eq!(counts.identity_walks, 0, "{counts:?}");
+        }
+        assert!(moved.source.starts_with(prefix));
+        assert_ne!(moved.source, base.source);
+        assert_eq!(
+            moved.document.project.tracks[0].placements[0].id,
+            placement_id
+        );
+        assert_eq!(moved.score, Candidate::parse(moved.source).unwrap().score);
+    }
 }
 
 #[test]

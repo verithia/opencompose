@@ -113,16 +113,9 @@ impl LabelEdit {
                 (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
             }
             PlacementMute { id, muted } => {
-                let (index, (row, _)) = p
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(row, t)| t.placements.iter().map(move |p| (row, p)))
-                    .enumerate()
-                    .find(|(_, (_, item))| item.id == *id)
-                    .ok_or_else(target)?;
-                let placement = p.placement_mut(*id).ok_or_else(target)?;
-                placement_index = Some((index, *muted));
+                let (row, slot) = p.placement_slot(*id).ok_or_else(target)?;
+                let placement = &mut p.tracks[row].make_mut().placements[slot];
+                placement_index = Some((slot, *muted));
                 (replace(&mut placement.muted, *muted), Some(row))
             }
             ClipColor { id, color } => {
@@ -145,17 +138,11 @@ impl LabelEdit {
             .checked_add(1)
             .ok_or_else(|| rename(RenameError::Revision))?;
         let candidate = if let Some(index) = track_index {
-            let old = match session
-                .and_then(|s| s.readback(source))
-                .and_then(|r| r.source(source))
-            {
-                Some(old) => old,
-                None => oc_dsl::authored::scan_source(source)?,
-            };
+            let reader = session.and_then(|s| s.readback(source));
             let text = if let Some((slot, muted)) = placement_index {
-                crate::agent_tools::clips::mute_in_tree(&old, slot, muted)?
+                crate::agent_tools::clips::set_mute(source, reader, index, slot, muted)?
             } else {
-                crate::agent_tools::clips::track_metadata(&old, &p.tracks[index], index)?
+                crate::agent_tools::clips::track_metadata(source, reader, &p.tracks[index], index)?
             };
             if let Some(session) = session
                 && let Some(next) = Candidate::from_local_track(&p, session, text.clone(), index)

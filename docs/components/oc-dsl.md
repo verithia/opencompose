@@ -12,7 +12,11 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   `Editor::with_deferred_preview` stages the same way but leaves semantic
   validation to the caller, who validates the reopened text once and calls
   `Deferred::validate` before reporting any failure so the editor's refusal
-  keeps precedence.
+  keeps precedence. The indexed variant retains the canonical reader when
+  its text matches the edit exactly. A track and placement ordinal select
+  the reader's own header span, even when the live project uses different
+  IDs. A placement header excludes inline content. Track metadata edits
+  borrow the syntax of the selected row.
 - **Shared declarations.** Clips, track rows, presets, buses and inline clips
   are held in `authored::Shared`, a copy-on-write handle. Copying a project
   shares every declaration; `make_mut` copies only the one being written.

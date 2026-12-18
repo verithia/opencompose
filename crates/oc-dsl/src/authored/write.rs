@@ -21,7 +21,9 @@ pub fn serialize_and_reopen(
     project: &Project,
     limits: SourceLimits,
 ) -> Result<(String, Project), Diagnostic> {
-    reopen(project, limits, |document| document.project)
+    reopen(project, limits, |text| {
+        Ok(parse_with_limits(text, limits)?.project)
+    })
 }
 
 /// Give a source editor the canonical text and its syntax and identity maps.
@@ -31,17 +33,32 @@ pub fn with_serialized_document<T>(
     limits: SourceLimits,
     edit: impl FnOnce(Document<'_>) -> T,
 ) -> Result<T, Diagnostic> {
-    reopen(project, limits, edit).map(|(_, result)| result)
+    reopen(project, limits, |text| {
+        Ok(edit(parse_with_limits(text, limits)?))
+    })
+    .map(|(_, result)| result)
+}
+
+/// Reopen the canonical text with the declaration index needed for later edits.
+pub fn with_serialized_edit_session<T>(
+    project: &Project,
+    limits: SourceLimits,
+    edit: impl FnOnce(EditSession<'_>) -> T,
+) -> Result<T, Diagnostic> {
+    reopen(project, limits, |text| {
+        Ok(edit(EditSession::open(text, limits)?))
+    })
+    .map(|(_, result)| result)
 }
 
 fn reopen<T>(
     project: &Project,
     limits: SourceLimits,
-    read: impl FnOnce(Document<'_>) -> T,
+    read: impl FnOnce(&str) -> Result<T, Diagnostic>,
 ) -> Result<(String, T), Diagnostic> {
     let mut out = Output::new(limits.max_source_bytes());
     render(project, &mut out).map_err(|_| out.limit_error())?;
-    let result = read(parse_with_limits(&out.text, limits)?);
+    let result = read(&out.text)?;
     Ok((out.text, result))
 }
 

@@ -89,19 +89,30 @@ fn placement_line<'a>(
         .ok_or_else(missing)
 }
 
-pub(crate) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
-    let tree = scan_source(source)?;
-    mute_in_tree(&tree, index, muted)
-}
-
-pub(crate) fn mute_in_tree(
-    tree: &SourceTree<'_>,
-    index: usize,
+pub(crate) fn set_mute(
+    source: &str,
+    reader: Option<&oc_dsl::authored::OwnedEditSession>,
+    row: usize,
+    slot: usize,
     muted: bool,
 ) -> Result<String, Issue> {
-    let (_, row) = placement_line(tree, index)?;
-    let (span, text) = row.placement_mute_edit(muted).ok_or_else(missing)?;
-    apply(tree.text, vec![(span, text.into())])
+    let tree;
+    let header = reader.and_then(|r| r.placement_header(row, slot));
+    let line = match &header {
+        Some(line) => line,
+        None => {
+            tree = scan_source(source)?;
+            track_block(&tree, row)
+                .ok_or_else(missing)?
+                .children
+                .iter()
+                .filter(|line| line.is_track_placement())
+                .nth(slot)
+                .ok_or_else(missing)?
+        }
+    };
+    let (span, text) = line.placement_mute_edit(muted).ok_or_else(missing)?;
+    apply(source, vec![(span, text.into())])
 }
 
 type Patch = (Range<usize>, String);
@@ -325,8 +336,8 @@ pub(super) fn trim_placement(
 }
 
 pub(super) fn edit_local_placement(
-    original: &SourceTree<'_>,
-    index: usize,
+    source: &str,
+    row: &Line<'_>,
     before: &Placement,
     after: &Placement,
     project: &Project,
@@ -337,14 +348,10 @@ pub(super) fn edit_local_placement(
     let canonical = format!("@track t\n{}", serialize_placement(project, after)?);
     let tree = scan_source(&canonical)?;
     let (_, updated) = placement_line(&tree, 0)?;
-    let (_, row) = placement_line(original, index)?;
     if trim_boundary {
-        trim(original.text, &canonical, before, after, row, updated)
+        trim(source, &canonical, before, after, row, updated)
     } else {
-        apply(
-            original.text,
-            vec![placement_pass(&canonical, row, updated)?],
-        )
+        apply(source, vec![placement_pass(&canonical, row, updated)?])
     }
 }
 

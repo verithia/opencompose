@@ -212,18 +212,22 @@ impl Project {
         )
     }
 
+    /// Track and placement ordinals in the current authored document.
+    pub fn placement_slot(&self, id: PlacementId) -> Option<(usize, usize)> {
+        self.tracks.iter().enumerate().find_map(|(row, track)| {
+            track
+                .placements
+                .iter()
+                .position(|p| p.id == id)
+                .map(|slot| (row, slot))
+        })
+    }
+
     /// The placement with this identity. Only its own track row is copied
     /// when another project shares it.
     pub fn placement_mut(&mut self, id: PlacementId) -> Option<&mut Placement> {
-        let row = self
-            .tracks
-            .iter()
-            .position(|row| row.placements.iter().any(|p| p.id == id))?;
-        self.tracks[row]
-            .make_mut()
-            .placements
-            .iter_mut()
-            .find(|p| p.id == id)
+        let (row, slot) = self.placement_slot(id)?;
+        Some(&mut self.tracks[row].make_mut().placements[slot])
     }
 
     /// The clip definition with this identity. Only that definition and, for

@@ -85,6 +85,31 @@ impl OwnedEditSession {
         (self.text() == text).then(|| self.0.bind_source(text))
     }
 
+    /// Return just the placement header. Row and slot select the parser's
+    /// own ID, which can differ from the stable ID in an edited project.
+    /// Inline instruments and notes are deliberately omitted.
+    pub fn placement_header(&self, row: usize, slot: usize) -> Option<Line<'_>> {
+        let id = self.project().tracks.get(row)?.placements.get(slot)?.id.0;
+        let span = *self.0.lines.get(id.checked_sub(1)? as usize)?;
+        let line = Line {
+            text: span.text(self.text())?,
+            span,
+            children: Vec::new(),
+        };
+        line.is_track_placement().then_some(line)
+    }
+
+    /// Rebind a single track for edits that need its child metadata.
+    pub fn track_block(&self, row: usize) -> Option<Line<'_>> {
+        let id = self.project().tracks.get(row)?.id.0;
+        let start = self.0.lines.get(id.checked_sub(1)? as usize)?.start();
+        let blocks = &self.0.blocks;
+        let at = blocks
+            .binary_search_by_key(&start, |line| line.span.start())
+            .ok()?;
+        LineSpan::bind(blocks, self.text(), at, blocks[at].subtree_end).pop()
+    }
+
     /// Inspect a snapshot using a temporary borrowed document. A fresh snapshot
     /// can lend the document its project and maps without copying them.
     pub fn with_document<T>(self, inspect: impl FnOnce(&Document<'_>) -> T) -> (Self, T) {
@@ -167,7 +192,8 @@ impl OwnedEditSession {
             .map(Self::from_session)
     }
 
-    fn from_session(session: EditSession<'_>) -> Self {
+    /// Keep an already parsed editor session without rebuilding its index.
+    pub fn from_session(session: EditSession<'_>) -> Self {
         let Document {
             project,
             warnings,
@@ -224,6 +250,28 @@ mod tests {
         @track t\r\n  clip: c [1:1 - 2:1], name: a, x2\r\n\
         @clip c\r\n  - lead | preset: p\r\n    @1/129q C4 q // 🎸\r\n\
         @preset p | source: builtin\r\n@group g | members: [a]\r\n@marker m @1.23456";
+
+    #[test]
+    fn indexed_track_and_placement_views_follow_parser_ordinals_across_refresh() {
+        let text = "@preset p | source: builtin\r\n@track other\r\n@track lead\r\n  @clip pad [0 - 4], name: \"🎵\" // alias\r\n    - keys | preset: p\r\n      C4 q\r\n  @clip tail [8 - 9] | length: q";
+        let session = OwnedEditSession::open(text, SourceLimits::default()).unwrap();
+        let moved = session
+            .refresh(&text.replace("[8 - 9]", "[9 - 10]"))
+            .unwrap();
+        for reader in [&session, &moved] {
+            let source = reader.source(reader.text()).unwrap();
+            let row = reader.track_block(1).unwrap();
+            compare_lines(std::slice::from_ref(&row), &source.blocks[2..]);
+            for (slot, child) in row.children.iter().enumerate() {
+                let header = reader.placement_header(1, slot).unwrap();
+                assert_eq!((header.span, header.text), (child.span, child.text));
+                assert!(header.children.is_empty());
+            }
+            assert!(reader.placement_header(0, 0).is_none());
+            assert!(reader.placement_header(1, 2).is_none());
+            assert!(reader.track_block(2).is_none());
+        }
+    }
 
     fn compare_lines(owned: &[Line<'_>], fresh: &[Line<'_>]) {
         assert_eq!(owned.len(), fresh.len());
