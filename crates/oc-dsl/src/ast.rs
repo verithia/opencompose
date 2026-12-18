@@ -1498,8 +1498,8 @@ impl Default for VocalHarmony {
 }
 
 /// A track is a single instrument/voice with its content and mix settings
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(from = "TrackWire", into = "TrackWire")]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(from = "TrackWire")]
 pub struct Track {
     pub name: String,
     pub instrument: InstrumentPath,
@@ -3973,6 +3973,13 @@ impl From<&Track> for TrackWire {
 impl From<Track> for TrackWire {
     fn from(track: Track) -> Self {
         Self::from(&track)
+    }
+}
+
+impl Serialize for Track {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The track's audio pool belongs to the project wire representation.
+        TrackWire::from(self).serialize(serializer)
     }
 }
 
