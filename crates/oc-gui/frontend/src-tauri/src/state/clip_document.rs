@@ -21,6 +21,7 @@ use std::{
 
 mod delta;
 mod history;
+pub(crate) mod inspection;
 mod local;
 pub(crate) mod placement;
 mod publication;
@@ -49,7 +50,7 @@ pub struct ClipDocument {
     pub(crate) canonical_digest: Option<[u8; 32]>,
     /// Built on the first inspection, never on the edit path.
     #[serde(skip)]
-    pub(crate) inspection_targets: std::sync::OnceLock<crate::agent_tools::clips::TargetIndex>,
+    pub(crate) inspection_targets: std::sync::OnceLock<inspection::TargetIndex>,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
@@ -260,9 +261,9 @@ impl ClipDocument {
         authored::serialize(&self.project) == authored::serialize(&other.project)
     }
 
-    pub(crate) fn inspection_targets(&self) -> &crate::agent_tools::clips::TargetIndex {
+    pub(crate) fn inspection_targets(&self) -> &inspection::TargetIndex {
         self.inspection_targets
-            .get_or_init(|| crate::agent_tools::clips::TargetIndex::new(&self.project))
+            .get_or_init(|| inspection::TargetIndex::new(&self.project))
     }
 
     /// Resolve the UI's media reference against the authored score, even when

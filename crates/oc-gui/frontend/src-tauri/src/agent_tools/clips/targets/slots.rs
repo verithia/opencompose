@@ -1,4 +1,5 @@
-use super::{ClipSession, clip_uses};
+use super::ClipSession;
+use crate::state::clip_document::inspection::clip_uses;
 use oc_dsl::authored::{
     self, ClipContent, ClipDefinition, Effect, IdentityAnchor, PlacedContent, PlacementId, Project,
 };

@@ -488,6 +488,10 @@ Local edits and their inverses use the verified owners. Structural changes
 use the authored change summary. The agent attaches the facts only while the
 tool's publication revision and content epoch still match.
 
+`state::clip_document::inspection` owns declaration discovery, placement use
+counts and the index built on the first indexed read. Agent tools use these
+facts to build operation paths, paginate results and write JSON replies.
+
 When the canonical owner changes, the local candidate records the preceding
 source snapshot with a weak reference. Known old and new byte ranges can then
 serve history and the desktop reply when both publication endpoints match.

@@ -20,7 +20,6 @@ mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
 mod targets;
-pub(crate) use targets::TargetIndex;
 #[cfg(test)]
 pub(crate) use targets::{BEFORE_WALK, WALKS};
 

@@ -392,7 +392,7 @@ fn panel_inspection_schema_matches_the_active_reader() {
 
 #[test]
 fn many_one_row_pages_reuse_the_prepared_index() {
-    use crate::agent_tools::clips::targets::{INDEX_BUILDS, WALKS};
+    use crate::{agent_tools::clips::WALKS, state::clip_document::inspection::INDEX_BUILDS};
     INDEX_BUILDS.set(0);
     WALKS.set(0);
     let mut source = String::from("@track row\n");

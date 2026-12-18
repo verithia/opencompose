@@ -1,8 +1,9 @@
 //! Bounded reads of the authored document. Borrow the installed tree for
 //! one stamped read. Never clone a definition to inspect one of its rows.
-use super::{AppStateInner, ClipDocument, Issue, targets};
+use super::{AppStateInner, ClipDocument, Issue};
 use crate::agent_tools::project_query::{GetArgs, View};
 use crate::ai::agent_loop::wire::MAX_SENT_CHARS;
+use crate::state::clip_document::inspection::TargetIndex;
 use oc_dsl::authored::{
     AuthoredRoutes, Bus, ClipContent, ClipId, ExplicitOutputConfiguration, InstrumentDefinition,
     OutputMix, OutputSelector, PlacedContent, Project,
@@ -29,7 +30,7 @@ thread_local! {
 }
 
 pub(super) fn search(
-    targets: &targets::TargetIndex,
+    targets: &TargetIndex,
     args: crate::agent_tools::search::SearchArgs,
     revision: u64,
     epoch: u64,
@@ -237,7 +238,7 @@ pub(super) fn read(
     Ok(reply)
 }
 
-fn target_page(index: &targets::TargetIndex, page: &mut Page) {
+fn target_page(index: &TargetIndex, page: &mut Page) {
     let targets = index.rows();
     let start = page.start(targets.len());
     for row in &targets[start..] {
