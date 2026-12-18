@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 mod clips;
 mod edit;
-pub use edit::EditSession;
 use edit::Owner;
+pub use edit::{EditSession, OwnedEditSession};
 mod snapshot;
 pub(super) use snapshot::LocalPositions;
 mod events;

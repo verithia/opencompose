@@ -4,7 +4,9 @@ use super::*;
 use crate::source_map::{ByteSpan, Utf16Range};
 use std::sync::Arc;
 
+mod owned;
 mod splice;
+pub use owned::OwnedEditSession;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Owner {

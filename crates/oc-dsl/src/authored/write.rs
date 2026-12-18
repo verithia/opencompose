@@ -114,8 +114,35 @@ pub fn serialize(p: &Project) -> String {
 /// Write only the track metadata. The same wrapping and limits apply to
 /// an in-place header edit and a complete document.
 pub fn serialize_track_header(track: &TrackRow) -> Result<String, Diagnostic> {
+    fragment(|out| track_header(track, out))
+}
+
+/// Write one track declaration and its placements, without a leading separator.
+pub fn serialize_track(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    let track = project
+        .tracks
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("track")).locate("", &[]))?;
+    fragment(|out| render_track(&project.length_spellings, out, track, |_| {}))
+}
+
+/// Write one top-level clip declaration, without a leading separator.
+pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    let clip = project
+        .clips
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("clip")).locate("", &[]))?;
+    fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
+}
+
+/// Write one track child, including its indentation and trailing newline.
+pub fn serialize_placement(project: &Project, placement: &Placement) -> Result<String, Diagnostic> {
+    fragment(|out| clips::placement(&project.length_spellings, out, placement))
+}
+
+fn fragment(write: impl FnOnce(&mut Output) -> fmt::Result) -> Result<String, Diagnostic> {
     let mut out = Output::new(SourceLimits::default().max_source_bytes());
-    track_header(track, &mut out).map_err(|_| out.limit_error())?;
+    write(&mut out).map_err(|_| out.limit_error())?;
     Ok(out.text)
 }
 
@@ -125,6 +152,20 @@ fn track_header(t: &TrackRow, out: &mut Output) -> fmt::Result {
     f.flag("mute", t.muted);
     title(out, "@track", Some(&t.name))?;
     f.finish_header(out)
+}
+
+fn render_track(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    track: &TrackRow,
+    mut visit_placement: impl FnMut(&Placement),
+) -> fmt::Result {
+    track_header(track, out)?;
+    for placement in &track.placements {
+        visit_placement(placement);
+        clips::placement(lengths, out, placement)?;
+    }
+    Ok(())
 }
 
 fn render(p: &Project, out: &mut Output) -> fmt::Result {
@@ -211,13 +252,11 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
     let mut names = HashMap::new();
     for t in &p.tracks {
         out.write_char('\n')?;
-        track_header(t, out)?;
-        for placement in &t.placements {
+        render_track(lengths, out, t, |placement| {
             if let Some(n) = &placement.name {
                 names.insert(placement.id, name(n));
             }
-            clips::placement(lengths, out, placement)?;
-        }
+        })?;
     }
     for group in &p.placement_groups {
         let ops = group
@@ -400,6 +439,67 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
             format!("{}@{}", level(*gain), value(lengths, &freq))
         }
     }
+}
+
+#[test]
+fn scoped_fragments_match_the_full_document() {
+    let project = parse(
+        "@clip c | length: q\n\
+         @track row\n  clip: c [0 - 1], name: p\n  @clip b [1 - 2] | sample: \"b.wav\"\n\
+         @track other\n\
+         @group g | members: [p]\n",
+    )
+    .unwrap();
+    let full = serialize(&project);
+    let (_, body) = full.split_once("\n\n").unwrap();
+    let (clip, body) = body.split_once("\n\n").unwrap();
+    let (track, body) = body.split_once("\n\n").unwrap();
+    let (other, group) = body.split_once("\n\n").unwrap();
+
+    assert_eq!(serialize_clip(&project, 0).unwrap(), format!("{clip}\n"));
+    assert_eq!(serialize_track(&project, 0).unwrap(), format!("{track}\n"));
+    assert_eq!(serialize_track(&project, 1).unwrap(), format!("{other}\n"));
+    let row = &project.tracks[0];
+    let mut rebuilt = serialize_track_header(row).unwrap();
+    for placement in &row.placements {
+        let child = serialize_placement(&project, placement).unwrap();
+        assert!(child.starts_with("  "));
+        assert!(child.ends_with('\n'));
+        rebuilt.push_str(&child);
+    }
+    assert_eq!(rebuilt, format!("{track}\n"));
+    assert!(group.contains("members: [p]"));
+}
+
+#[test]
+fn scoped_fragments_reject_missing_declarations_and_overlong_lines() {
+    let mut project = parse("@clip c | length: q\n@track row\n  clip: c [0 - 1]").unwrap();
+    assert_eq!(
+        serialize_clip(&project, 1).unwrap_err().kind,
+        DiagnosticKind::Unresolved("clip")
+    );
+    assert_eq!(
+        serialize_track(&project, 1).unwrap_err().kind,
+        DiagnosticKind::Unresolved("track")
+    );
+
+    let long = "🎵".repeat(MAX_LINE_BYTES / '🎵'.len_utf8() + 1);
+    project.clips[0].make_mut().name = long.clone();
+    project.tracks[0].make_mut().placements[0].name = Some(long);
+    assert_eq!(
+        serialize_clip(&project, 0).unwrap_err().kind,
+        DiagnosticKind::Limit
+    );
+    assert_eq!(
+        serialize_placement(&project, &project.tracks[0].placements[0])
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::Limit
+    );
+    assert_eq!(
+        serialize_track(&project, 0).unwrap_err().kind,
+        DiagnosticKind::Limit
+    );
 }
 
 #[test]

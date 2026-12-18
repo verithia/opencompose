@@ -19,6 +19,11 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   Equality compares handles before values, and serialization is that of the
   inner value. `Project::placement_mut` and `Project::definition_mut` copy
   only the owning row or clip.
+- **Source snapshots.** `OwnedEditSession` stores the exact editor text and
+  syntax offsets. It can lend views only for identical text. A refresh
+  reparses one eligible declaration or declines the edit for a full read.
+  The fragment writers for tracks, placements and clips use the same
+  formatting and source limits as the project writer.
 - **Proofs.** `lowering::Checked` carries one identity walk, and optionally a
   clean validation, from staging into `prepare_playback`. A `SessionProof`
   keeps that walk for the next edit while `Project::same_declarations` still

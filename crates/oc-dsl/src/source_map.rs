@@ -219,7 +219,7 @@ struct Checkpoint {
 }
 
 /// Sparse checkpoints bound each conversion to at most 64 Unicode scalars.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceMap {
     entries: Vec<(SourceSubject, ByteSpan)>,
     checkpoints: Vec<Checkpoint>,

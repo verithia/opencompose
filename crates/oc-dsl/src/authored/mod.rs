@@ -756,12 +756,15 @@ mod clock_edit;
 mod read;
 mod syntax;
 pub use clock_edit::ClockEdit;
-pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits, scan_source};
+pub use read::{
+    EditSession, OwnedEditSession, parse, parse_bytes, parse_document, parse_with_limits,
+    scan_source,
+};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::{
-    serialize, serialize_and_reopen, serialize_checked, serialize_track_header,
-    with_serialized_document,
+    serialize, serialize_and_reopen, serialize_checked, serialize_clip, serialize_placement,
+    serialize_track, serialize_track_header, with_serialized_document,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
