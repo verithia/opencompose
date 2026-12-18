@@ -1,8 +1,9 @@
 use super::history::{CHECKPOINT_DISTANCE, ancestor_level, checkpoint, encode, seek_anchor};
+use super::publication::ClipInstallation;
 use super::*;
 use crate::{
     commands,
-    state::{AppState, UndoScope},
+    state::{AppState, UndoEdit, UndoScope},
 };
 use crate::{edit_history::journal::Journal, state::UndoStack};
 use std::fs;

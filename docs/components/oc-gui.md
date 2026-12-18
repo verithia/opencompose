@@ -467,7 +467,8 @@ An unsupported owner, a change outside the allowed declarations or an
 unbound source takes the complete verification path. The candidate then
 prepares playback and records any gap.
 
-Publication rechecks the live document and applies the caller's policy.
+`state::clip_document::publication` rechecks the live document and applies
+the caller's policy.
 Structured desktop and agent edits check for a new playback gap and enforce
 transposition limits. Source replacement and recovery can retain text with a
 playback gap so you can edit it. The same installation path updates the
@@ -480,7 +481,9 @@ the matching installed reader and validates detached source separately.
 Provisional writes enter review when they advance the content epoch. Taking
 back a failed review requires that tool's source, revision, content epoch
 and owned batch to match under the project lock.
-Tool summaries compare the installed authored document and its displaced base.
+`agent_api::edit_publication` checks publication stamps before attaching
+tool summaries or sending a score edit to automatic review. Clip summaries
+compare the installed authored document and its displaced base.
 Local edits and their inverses use the verified owners. Structural changes
 use the authored change summary. The agent attaches the facts only while the
 tool's publication revision and content epoch still match.

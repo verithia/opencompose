@@ -1,0 +1,516 @@
+//! Admission and installation of verified clip candidates from edits and history.
+use super::{Candidate, ClipDocument, Issue, PlaybackGap, delta, history, source_edits};
+use crate::{
+    commands::DocumentBase,
+    state::{AppStateInner, ClipPublication, PreviousDocument, SourceEdit, UndoEdit, UndoScope},
+};
+use oc_dsl::{authored::lowering::ScoreDelta, source_map::SourceLimits};
+
+#[derive(Default)]
+pub(super) struct ClipInstallation {
+    delta: Option<ScoreDelta>,
+    ranges: Option<Vec<SourceEdit>>,
+    restores_batch_base: bool,
+}
+
+impl AppStateInner {
+    /// Returning to the base cancels publication, but a previous preparation
+    /// is still stale even though the source and revision match again.
+    pub(crate) fn clip_batch_edited(&self) -> bool {
+        self.transaction
+            .as_ref()
+            .is_some_and(|batch| batch.base_epoch != self.content_epoch)
+    }
+
+    /// Publish a structured action only when it introduces no playback gap.
+    /// Source edits and recovery can keep unplayable text available for repair.
+    pub(crate) fn commit_playable_clip(
+        &mut self,
+        next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+        same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
+    ) -> Result<Option<PreviousDocument>, Issue> {
+        self.commit_clip_with_policy(next, edit, expected, owner, Some(same_gap))
+    }
+
+    fn check_clip_transposition(
+        &self,
+        next: &Candidate,
+        delta: Option<&ScoreDelta>,
+    ) -> Result<(), Issue> {
+        use oc_engine::stretch::{
+            check_transposition_changes, check_transposition_changes_for_tracks,
+        };
+        let transposition = if let Some(delta) = delta.filter(|delta| !delta.global) {
+            let dirty: std::collections::HashSet<_> =
+                delta.changed.iter().chain(&delta.added).collect();
+            if dirty.is_empty() {
+                Ok(())
+            } else {
+                check_transposition_changes_for_tracks(
+                    &self.project,
+                    next.score
+                        .tracks
+                        .iter()
+                        .filter(|track| dirty.contains(&track.name)),
+                    self.audio.sample_rate,
+                )
+            }
+        } else {
+            check_transposition_changes(&self.project, &next.score, self.audio.sample_rate)
+        };
+        transposition.map_err(|message| Issue::refusal("clip.playback", message))
+    }
+
+    fn clip_score_delta(&self, next: &Candidate, unchanged_score: bool) -> Option<ScoreDelta> {
+        let current = self.authored.as_ref()?;
+        (current.playback_gap.is_none()
+            && next.document.playback_gap.is_none()
+            && self.mixer_touch.is_none())
+        .then(|| {
+            if unchanged_score {
+                ScoreDelta::default()
+            } else {
+                ScoreDelta::between(&self.project, &next.score)
+            }
+        })
+    }
+
+    fn restore_clip_batch_base(&self, next: &mut Candidate) -> bool {
+        let Some(batch) = &self.transaction else {
+            return false;
+        };
+        let Some(base) = &batch.authored else {
+            return false;
+        };
+        if !next
+            .document
+            .same_source(&next.source, Some(base), &batch.dsl_source)
+        {
+            return false;
+        }
+        // History and playback must see the same original identities and score
+        // when an edit within a batch returns to its starting text.
+        let high_water = next.document.project.identity_high_water;
+        next.document = base.clone();
+        next.document.project.identity_high_water =
+            next.document.project.identity_high_water.max(high_water);
+        next.source = batch.dsl_source.clone();
+        next.score = batch.project.clone();
+        true
+    }
+
+    pub(crate) fn commit_clip(
+        &mut self,
+        next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+    ) -> Result<Option<PreviousDocument>, String> {
+        self.commit_clip_with_policy(
+            next,
+            edit,
+            expected,
+            owner,
+            None::<fn(&PlaybackGap, &PlaybackGap) -> bool>,
+        )
+        .map_err(|issue| issue.message)
+    }
+
+    fn commit_clip_with_policy(
+        &mut self,
+        mut next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+        same_gap: Option<impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool>,
+    ) -> Result<Option<PreviousDocument>, Issue> {
+        let publication = |message| Issue::refusal("clip.publication", message);
+        self.refuse_in_preview().map_err(publication)?;
+        let current = self
+            .authored
+            .as_ref()
+            .ok_or_else(|| publication("Expected a clip document".into()))?;
+        if expected != self.revision {
+            return Err(publication("Document revision changed".into()));
+        }
+        if let Some(batch) = &self.transaction
+            && Some(batch.owner.as_str()) != owner
+        {
+            return Err(publication(
+                "Another editor owns the active transaction".into(),
+            ));
+        }
+        let local = next
+            .document
+            .local_edit_from(current)
+            .map(|(owner, ranges)| (owner, ranges.to_vec()));
+        let unchanged_source = local.is_none() && self.dsl_source == next.source;
+        let restores_batch_base = !unchanged_source && self.restore_clip_batch_base(&mut next);
+        let structured = same_gap.is_some();
+        if let Some(same_gap) = same_gap
+            && let Some(gap) = &next.document.playback_gap
+            && !current
+                .playback_gap
+                .as_ref()
+                .is_some_and(|old| same_gap(old, gap))
+        {
+            return Err(Issue::refusal("clip.playback", gap.message.clone()));
+        }
+        if unchanged_source {
+            return Ok(None);
+        }
+        let unchanged_score = !restores_batch_base && current.same_content(&next.document);
+        if unchanged_score {
+            // Comments and formatting never replace the established identities.
+            let fresh = next.document.session.take();
+            next.document = current.clone();
+            if let Some(session) = &mut next.document.session {
+                session.rebind(fresh, &next.document.project);
+            }
+            next.score = self.project.clone();
+        }
+        let delta = (!restores_batch_base && (structured || local.is_some() || unchanged_score))
+            .then(|| self.clip_score_delta(&next, unchanged_score))
+            .flatten();
+        if structured {
+            self.check_clip_transposition(&next, delta.as_ref())?;
+        }
+        next.document.project.identity_high_water = next
+            .document
+            .project
+            .identity_high_water
+            .max(current.project.identity_high_water);
+        let before = match &self.transaction {
+            Some(batch) => (
+                batch
+                    .authored
+                    .as_ref()
+                    .ok_or_else(|| publication("Workspace changed".into()))?,
+                batch.dsl_source.as_str(),
+            ),
+            None => (current, self.dsl_source.as_str()),
+        };
+        // A turn retains its base-to-tip edit and a separate inverse for
+        // each provisional step. Prepare both before updating the workspace.
+        let owner = local.as_ref().map(|(owner, _)| *owner);
+        let ranges = local
+            .map(|(_, ranges)| ranges)
+            .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
+        let batch_ranges = (self.transaction.is_some()
+            && !current.same_source(&self.dsl_source, Some(before.0), before.1))
+        .then(|| {
+            owner
+                .and_then(|owner| {
+                    next.document
+                        .local_ranges_since(before.0, before.1, &next.source, owner)
+                })
+                .unwrap_or_else(|| source_edits(before.1, &next.source))
+        });
+        let entry = self
+            .undo
+            .clip_entry_with_ranges(
+                before,
+                (&next.document, &next.source),
+                edit,
+                batch_ranges.as_deref().unwrap_or(&ranges),
+                owner,
+            )
+            .map_err(publication)?;
+        if let Some(batch) = &mut self.transaction {
+            let tip = (&next.document.project, next.source.as_str());
+            let prior = (&current.project, self.dsl_source.as_str());
+            let step = owner
+                .and_then(|owner| {
+                    delta::local_inverse(
+                        tip,
+                        prior,
+                        &ranges,
+                        owner,
+                        (next.document.integrity()?, current.integrity()?),
+                    )
+                })
+                .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
+                .map_err(publication)?;
+            let budget = SourceLimits::default().document.max_decoded_bytes;
+            if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
+                return Err(publication(
+                    "Finish this transaction before making more edits.".into(),
+                ));
+            }
+            batch.clip_steps.push(step);
+            batch.clip_entry = Some(entry);
+        } else {
+            self.undo.push_clip_entry(entry);
+        }
+        Ok(Some(self.install_clip(
+            next,
+            ClipInstallation {
+                delta,
+                ranges: Some(ranges),
+                restores_batch_base,
+            },
+        )))
+    }
+    pub(in crate::state) fn undo_clip_step(
+        &mut self,
+    ) -> Result<(String, PreviousDocument), String> {
+        let batch = self.transaction.as_mut().ok_or("no active transaction")?;
+        let previous = batch.clip_steps.last();
+        let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
+        let base = index.and_then(|index| self.undo.undo.get(index));
+        let bytes = previous
+            .or_else(|| base.map(|entry| &entry.inverse))
+            .ok_or("Nothing to undo")?;
+        let (candidate, owner) = history::apply_step(
+            bytes,
+            self.authored.as_ref().ok_or("Workspace changed")?,
+            &self.dsl_source,
+        )?;
+        let entry = self.undo.clip_entry_for_owner(
+            (
+                batch.authored.as_ref().ok_or("Workspace changed")?,
+                &batch.dsl_source,
+            ),
+            (&candidate.document, &candidate.source),
+            UndoEdit::new(batch.label.clone(), UndoScope::Project)
+                .by(crate::edit_history::Author::from_caller(&batch.owner)),
+            owner,
+        )?;
+        if batch.clip_steps.pop().is_none() {
+            batch.clip_undos += 1;
+        }
+        batch.clip_entry = Some(entry);
+        let label = batch.label.clone();
+        let previous = self.install_history_step(candidate);
+        Ok((label, previous))
+    }
+
+    fn install_history_step(&mut self, mut candidate: Candidate) -> PreviousDocument {
+        let ranges = self
+            .authored
+            .as_ref()
+            .and_then(|doc| candidate.document.local_edit_from(doc))
+            .map(|(_, ranges)| ranges.to_vec());
+        let restores_batch_base = self.restore_clip_batch_base(&mut candidate);
+        let delta = (ranges.is_some() && !restores_batch_base)
+            .then(|| self.clip_score_delta(&candidate, false))
+            .flatten();
+        self.install_clip(
+            candidate,
+            ClipInstallation {
+                delta,
+                ranges,
+                restores_batch_base,
+            },
+        )
+    }
+
+    pub(super) fn install_clip(
+        &mut self,
+        next: Candidate,
+        installation: ClipInstallation,
+    ) -> PreviousDocument {
+        let ClipInstallation {
+            delta,
+            ranges,
+            restores_batch_base,
+        } = installation;
+        let before = DocumentBase::capture(self);
+        let high_water = self
+            .authored
+            .as_ref()
+            .map_or(0, |previous| previous.project.identity_high_water)
+            .max(next.document.project.identity_high_water);
+        if let Some(batch) = &mut self.transaction
+            && restores_batch_base
+        {
+            batch.clip_entry = None;
+        }
+        let mut previous = self.replace_document(Some(next.document), next.score, next.source);
+        if let Some(document) = &mut self.authored {
+            document.project.identity_high_water = high_water;
+        }
+        let duration_seconds =
+            self.resync_after_document_edit(delta.as_ref().map(|delta| (&previous.project, delta)));
+        if let Some(batch) = &mut self.transaction
+            && batch.clip_entry.is_none()
+        {
+            batch.changed = false;
+            self.dirty = batch.dirty;
+        }
+        previous.publication = Some(ClipPublication {
+            before,
+            after: DocumentBase::capture(self),
+            ranges,
+            duration_seconds,
+        });
+        previous
+    }
+    pub(in crate::state) fn restore_clip_level(
+        &mut self,
+        level: usize,
+    ) -> Result<PreviousDocument, String> {
+        if self.transaction.is_some() {
+            return Err("Finish the clip transaction before moving history".into());
+        }
+        let candidate = self.undo.clip_level(
+            level,
+            self.authored.as_ref().ok_or("Workspace changed")?,
+            &self.dsl_source,
+        )?;
+        let previous = self.install_history_step(candidate);
+        // Only committed history restores may clear the edit's dirty flag.
+        // Transactions, recovery and discard have their own policy.
+        self.dirty = !self.saved_clip.matches(
+            self.file_path.as_deref(),
+            &self.dsl_source,
+            self.authored.as_ref().and_then(ClipDocument::source_key),
+        );
+        Ok(previous)
+    }
+}
+
+#[test]
+fn scoped_source_and_history_invalidate_only_the_edited_track_render() {
+    use crate::{
+        commands::{DocumentBase, install_clip_project},
+        state::{AppState, AppStateInner, UndoScope, clip_document::SourcePatch},
+    };
+    use oc_dsl::authored;
+    use oc_engine::render_cache::RenderCache;
+    use std::path::Path;
+
+    let song = concat!(
+        "@project Song\n",
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
+        "@clip backing | length: w\n  - voice | preset: p\n    G4 w\n",
+        "@track lead\n  clip: melody [0 - 4]\n",
+        "@track bass\n  clip: backing [0 - 4]\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    install_clip_project(
+        &mut inner,
+        dir.path().join("History.ocp"),
+        Candidate::parse(song.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let base_level = inner.undo.applied_level();
+
+    let cache_backing = |inner: &mut AppStateInner| {
+        let mut cache = RenderCache::new();
+        cache
+            .render_full(
+                &inner.project,
+                Path::new("unused.sf2"),
+                8_000,
+                &mut Default::default(),
+            )
+            .unwrap();
+        assert!(cache.get_track_buffer(0).is_some());
+        let backing = cache.get_track_buffer(1).unwrap().as_ptr();
+        inner.audio.render_cache = Some(cache);
+        backing
+    };
+    let check_invalidation = |inner: &AppStateInner, backing| {
+        let cache = inner.audio.render_cache.as_ref().unwrap();
+        assert!(cache.is_dirty());
+        assert!(cache.get_track_buffer(0).is_none());
+        assert_eq!(cache.get_track_buffer(1).unwrap().as_ptr(), backing);
+    };
+
+    for (old, new) in [("C4", "D4"), ("D4", "E4")] {
+        let backing = cache_backing(&mut inner);
+        let current = inner.authored.as_ref().unwrap();
+        let start = inner.dsl_source.find(old).unwrap();
+        let patch = SourcePatch::new(
+            &inner.dsl_source,
+            vec![(start..start + old.len(), new.into())],
+        )
+        .unwrap();
+        let candidate = Candidate::parse_edit_in_session(
+            patch,
+            current,
+            &inner.dsl_source,
+            |reader, owner| {
+                let authored::EditOwner::Clip(slot) = owner else {
+                    return None;
+                };
+                Some((
+                    authored::IdentityAnchor::Clip(
+                        current.project.clips.get(slot)?.id,
+                        reader.project().clips.get(slot)?.id,
+                    ),
+                    None,
+                ))
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert!(candidate.document.local_edit_from(current).is_some());
+        let base = DocumentBase::capture(&inner);
+        let previous = inner
+            .commit_clip(
+                candidate,
+                UndoEdit::new("Edit note", UndoScope::Project),
+                base.revision,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(previous.source_edits_for(base, &inner).is_some());
+        check_invalidation(&inner, backing);
+    }
+
+    let mut last_cold = None;
+    for (step, pitch) in ["D4", "E4", "C4"].into_iter().enumerate() {
+        let backing = cache_backing(&mut inner);
+        let base = DocumentBase::capture(&inner);
+        let previous = match step {
+            0 => inner.undo_with_previous().unwrap().1,
+            1 => inner.redo_with_previous().unwrap().1,
+            _ => inner.restore_with_previous(base_level).unwrap().unwrap(),
+        };
+        assert!(previous.source_edits_for(base, &inner).is_some());
+        check_invalidation(&inner, backing);
+        let source = song.replace("C4", pitch);
+        assert_eq!(inner.dsl_source, source.as_str());
+        let cold = Candidate::parse(source).unwrap();
+        assert_eq!(inner.project, cold.score);
+        last_cold = Some(cold);
+    }
+
+    // The source path can also prove the installed score is unchanged when
+    // only comments change, even without a declaration-scoped candidate.
+    let backing = cache_backing(&mut inner);
+    let current = inner.authored.as_ref().unwrap();
+    let formatted = Candidate::parse_edit(format!("// review\n{song}"), &current.project).unwrap();
+    assert!(formatted.document.local_edit_from(current).is_none());
+    let revision = inner.revision;
+    inner
+        .commit_clip(
+            formatted,
+            UndoEdit::new("Comment", UndoScope::Project),
+            revision,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let cache = inner.audio.render_cache.as_ref().unwrap();
+    assert!(!cache.is_dirty());
+    assert_eq!(cache.get_track_buffer(1).unwrap().as_ptr(), backing);
+
+    // A detached history candidate still invalidates the whole graph.
+    let base = DocumentBase::capture(&inner);
+    let previous = inner.install_history_step(last_cold.unwrap());
+    assert!(previous.source_edits_for(base, &inner).is_none());
+    let cache = inner.audio.render_cache.as_ref().unwrap();
+    assert!(cache.get_track_buffer(1).is_none());
+}
