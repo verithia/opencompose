@@ -35,10 +35,14 @@ pub enum Stage {
     ScoreUnit,
     /// Actual source bytes passed to the reader, including fragments.
     ParsedBytes,
+    /// A scheduler check of a clip without an authored length.
+    InferredExtent,
+    /// A post-routing check of note and wheel ownership.
+    Ownership,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 11;
+const STAGES: usize = 13;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,7 +73,7 @@ impl Counts {
             renders,
             fragments,
             score_units,
-            _,
+            ..,
         ] = values;
         Self {
             parses,
@@ -142,7 +146,10 @@ mod imp {
         }
 
         pub fn parsed_bytes(&self) -> usize {
-            self.tally.0[Stage::ParsedBytes as usize].load(Ordering::Relaxed)
+            self.work(Stage::ParsedBytes)
+        }
+        pub fn work(&self, stage: Stage) -> usize {
+            self.tally.0[stage as usize].load(Ordering::Relaxed)
         }
         pub fn counts(&self) -> Counts {
             Counts::from_array(std::array::from_fn(|i| {
@@ -219,6 +226,9 @@ mod imp {
             Self
         }
         pub fn parsed_bytes(&self) -> usize {
+            0
+        }
+        pub fn work(&self, _: Stage) -> usize {
             0
         }
         pub fn counts(&self) -> Counts {

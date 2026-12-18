@@ -71,7 +71,13 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   when its placement value, clip and preset handles and the project clock
   are unchanged, and its budget charges are replayed in order. The scheduler
   passes the resolved clip, preset and placement directly to the cache.
-  Samples, automation and the mixer still run during score assembly.
+  The scheduler reuses successful inferred-length checks by immutable
+  definition handle. A cached performance keeps ordered chord and hit
+  spans, so a hit does not reconstruct or sort scheduled events. Only a
+  successful check of the complete phrase, without a pitch lane or MPE,
+  can skip note ownership checks on the next matching playback projection.
+  Samples, automation, pedal conflicts and the mixer still run during score
+  assembly. A pitch lane forces a fresh wheel check against the stored spans.
   `validator::ScoreValidation` keeps successful per-track results. When
   track outlines are stable it checks for changes by slot. A mute can
   remove both a performance and its generated preset. In that case the
@@ -82,7 +88,10 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   one diagnostic can suppress the same error on a later track. The editor
   runs one lowering per prepared candidate. `ScoreDelta::between`
   lists the score tracks an edit added, removed or changed and whether
-  only a mix, an insert chain, the buses or the master changed.
+  only a mix, an insert chain, the buses or the master changed. It compares
+  tracks by slot when names are unique and unchanged and every preset matches
+  the track at its index. Other layouts use name lookup and check ordering
+  and unassigned presets.
   `tests/suite/incremental_parity.rs` runs seeded random edits over the
   examples. It compares each result or error with a complete rebuild from
   an independent copy and counts the two passes separately.

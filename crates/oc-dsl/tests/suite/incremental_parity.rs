@@ -647,3 +647,74 @@ fn scoped_score_validation_checks_tracks_with_previously_suppressed_errors() {
     let (scoped, _) = cache.validate(&score);
     assert_eq!(format!("{:?}", scoped.unwrap_err()), format!("{full:?}"));
 }
+
+#[test]
+fn moving_one_placement_rechecks_only_its_performance() {
+    use probe::Stage;
+    let first = Checked::new(parse(&generated(12)).unwrap())
+        .unwrap()
+        .prepare();
+    first.score.unwrap();
+    let mut next = first.project;
+    let row = next
+        .tracks
+        .iter_mut()
+        .find(|t| t.name == "shared_row")
+        .unwrap();
+    let pass = &mut row.make_mut().placements[1].pass;
+    pass.start = at(10);
+    pass.end = at(18);
+    let checked = Checked::new(next).unwrap();
+    let scope = probe::scope();
+    let moved = checked.reusing(Some(&first.proof)).prepare();
+    if probe::ENABLED {
+        assert_eq!(scope.work(Stage::InferredExtent), 0);
+        assert_eq!(scope.work(Stage::Ownership), 1);
+        assert_eq!(scope.counts().fragments, 1);
+    }
+    assert_eq!(
+        moved.score.unwrap(),
+        rebuilt(&moved.project).prepare_playback().unwrap()
+    );
+
+    let mut next = moved.project;
+    let clip = next.clips.iter_mut().find(|c| c.name == "shared").unwrap();
+    let ClipContent::Instrument(body) = &mut clip.make_mut().content else {
+        unreachable!()
+    };
+    body.instruments[0].events.pop();
+    let checked = Checked::new(next).unwrap();
+    scope.take();
+    let edited = checked.reusing(Some(&moved.proof)).prepare();
+    if probe::ENABLED {
+        assert_eq!(scope.work(Stage::InferredExtent), 1);
+        assert_eq!(scope.work(Stage::Ownership), 2);
+    }
+    assert_eq!(
+        edited.score.unwrap(),
+        rebuilt(&edited.project).prepare_playback().unwrap()
+    );
+}
+
+#[test]
+fn cached_performance_still_checks_a_new_wheel_lane_and_repeats_failures() {
+    let text = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    @0 A4 h bend=1st\n@clip lane | automation: clip(a).x.pitch_bend, hold\n  @0 2st curve=stairs\n  @2 2st\n@track t\n  clip: a [0 - 4]\n  clip: lane [0 - 2], mute";
+    let first = Checked::new(parse(text).unwrap()).unwrap().prepare();
+    first.score.unwrap();
+    let mut next = first.project;
+    next.tracks[0].make_mut().placements[1].muted = false;
+    let expected = rebuilt(&next).prepare_playback();
+    assert!(expected.is_err());
+    let mut proof = first.proof;
+    for _ in 0..2 {
+        let checked = Checked::new(next.clone()).unwrap();
+        let scope = probe::scope();
+        let edited = checked.reusing(Some(&proof)).prepare();
+        if probe::ENABLED {
+            assert_eq!(scope.counts().fragments, 0);
+            assert_eq!(scope.work(probe::Stage::Ownership), 1);
+        }
+        assert_eq!(outcome(&edited.score), outcome(&expected));
+        proof = edited.proof;
+    }
+}

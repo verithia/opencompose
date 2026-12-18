@@ -25,7 +25,33 @@ fn may_share_member(zones: score::MpeConfig, a: u8, b: u8) -> bool {
     is_member(a, b) || is_member(b, a)
 }
 
-fn release(e: &ScheduledEvent, note: &score::NoteEvent) -> Result<Rational> {
+/// One scheduled chord or drum hit in score order. Controllers do not
+/// consume note ordinals. Keep only the timing needed after routing.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Span {
+    count: usize,
+    start: Rational,
+    end: Option<Rational>,
+    window_end: Rational,
+}
+
+impl Span {
+    pub fn of(event: &ScheduledEvent<'_>) -> Option<Self> {
+        let count = match &event.event.kind {
+            EventKind::Notes { pitches, .. } => pitches.len(),
+            EventKind::Hits { pads, .. } => pads.len(),
+            _ => return None,
+        };
+        Some(Self {
+            count,
+            start: event.start,
+            end: event.end,
+            window_end: event.window_end,
+        })
+    }
+}
+
+fn release(e: &Span, note: &score::NoteEvent) -> Result<Rational> {
     let end = e.end.ok_or(LowerError::InvalidProject)?;
     if note.articulation != Some(score::Articulation::Legato) || end == e.window_end {
         return Ok(end);
@@ -44,12 +70,22 @@ pub(super) fn check(
     preset: &score::PresetDef,
     instance: &Instance,
     mpe: Option<score::MpeConfig>,
+    fragment: Option<&cache::Fragment>,
 ) -> Result<()> {
     let fail = |form| gap(instance.label(), form);
     let lane = track
         .automation()
         .find(|lane| is_pitch_bend_lane(&lane.param));
     let phrase = &track.phrases[0];
+    // Only ordinary playback can supply a fragment. Mixer pruning clears
+    // all notes. A pruned check cannot prove a later audible performance.
+    let proof = fragment.filter(|f| {
+        mpe.is_none() && lane.is_none() && phrase.events.len() == f.track.phrases[0].events.len()
+    });
+    if proof.is_some_and(|f| f.checked_without_lane.get().is_some()) {
+        return Ok(());
+    }
+    crate::probe::record(crate::probe::Stage::Ownership);
     let has_pitch = lane.is_some() || phrase.events.iter().any(|n| n.pitch_bend.is_some());
     if has_pitch
         && preset
@@ -97,15 +133,18 @@ pub(super) fn check(
     let default = track.channel.ok_or(LowerError::InvalidProject)?;
     // Phrase expansion uses a single ordinal for each chord member and
     // explicit override, in the same order as the projected score.
-    let spans = instance.events.iter().flat_map(|event| {
-        let count = match &event.event.kind {
-            EventKind::Notes { pitches, .. } => pitches.len(),
-            EventKind::Hits { pads, .. } => pads.len(),
-            _ => 0,
-        };
-        std::iter::repeat_n(event, count)
-    });
-    for (ordinal, (note, span)) in phrase.events.iter().zip(spans).enumerate() {
+    let cached = fragment.into_iter().flat_map(|f| f.spans.iter().copied());
+    let fresh = fragment
+        .is_none()
+        .then_some(&instance.events)
+        .into_iter()
+        .flatten()
+        .filter_map(Span::of);
+    let mut spans = cached
+        .chain(fresh)
+        .flat_map(|span| std::iter::repeat_n(span, span.count));
+    for (ordinal, note) in phrase.events.iter().enumerate() {
+        let span = spans.next().ok_or(LowerError::InvalidProject)?;
         let member = mpe
             .and_then(|m| m.channel_for_note(ordinal))
             .and_then(midi::wire_to_channel);
@@ -116,7 +155,7 @@ pub(super) fn check(
             .checked_to_midi()
             .ok_or_else(|| fail(PlaybackGap::ClipExpression))?;
         let start = span.start;
-        let end = release(span, note)?;
+        let end = release(&span, note)?;
         let compatible = |active: &Channel| {
             if active.keys.get(&key).is_some_and(|&off| off > start) {
                 return Err(fail(PlaybackGap::OverlappingKey));
@@ -184,6 +223,9 @@ pub(super) fn check(
                 return Err(fail(PlaybackGap::WheelOwnership));
             }
         }
+    }
+    if let Some(f) = proof {
+        f.checked_without_lane.get_or_init(|| ());
     }
     Ok(())
 }

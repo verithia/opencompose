@@ -379,7 +379,7 @@ impl Project {
         mut contributions: Option<&mut ContributionMap>,
         excluded_instruments: Option<&BTreeSet<InstrumentId>>,
         swing: Option<swing::Grid>,
-        reuse: Option<(&LoweringCache, &score::ProjectProperties)>,
+        mut reuse: Option<(&mut cache::Refill<'_>, &score::ProjectProperties)>,
     ) -> Result<Schedule<'_>> {
         let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
@@ -401,9 +401,7 @@ impl Project {
             .collect::<BTreeMap<_, _>>();
         for c in self.definition_handles() {
             clips.insert(c.id, c);
-            if matches!(c.extent()?,Extent::Musical(q) if !q.is_positive()) {
-                return Err(LowerError::Empty(c.id));
-            }
+            cache::check_extent(c, reuse.as_mut().map(|(fill, _)| &mut **fill))?;
         }
         for row in &self.tracks {
             if let Some(map) = contributions.as_deref_mut() {
@@ -494,8 +492,8 @@ impl Project {
                                         .get(entry.preset.as_str())
                                         .ok_or(LowerError::MissingPreset(entry.id))?;
                                     plan.names.insert(name.clone(), id);
-                                    if let Some((cache, properties)) = reuse
-                                        && let Some(fragment) = cache.reuse(cache::Key {
+                                    if let Some((fill, properties)) = &reuse
+                                        && let Some(fragment) = fill.previous.reuse(cache::Key {
                                             id,
                                             placement: p,
                                             clip,
@@ -539,17 +537,8 @@ impl Project {
                 }
             }
         }
-        for (id, fragment) in &plan.reused {
-            let instance = plan
-                .instances
-                .get_mut(id)
-                .ok_or(LowerError::InvalidProject)?;
-            instance.events = fragment
-                .events
-                .iter()
-                .map(|event| event.restore(id.placement, instance.instrument))
-                .collect::<Result<_>>()?;
-        }
+        // On a hit the score is already ordered. Its cached note spans
+        // suffice for any post-routing ownership checks still needed.
         for instance in plan.instances.values_mut() {
             // Stable ties preserve the source stream, including a selective
             // pedal written between two note-ons.

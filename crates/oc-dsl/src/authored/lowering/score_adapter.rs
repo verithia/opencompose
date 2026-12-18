@@ -282,7 +282,7 @@ impl CheckedProject<'_> {
             contributions.as_deref_mut(),
             preview.map(|scope| &scope.excluded),
             swing,
-            fill.as_ref().map(|fill| (fill.previous, &reuse_properties)),
+            fill.as_deref_mut().map(|fill| (fill, &reuse_properties)),
         )?;
         let mut output = score::Project {
             name: project.name.clone(),
@@ -433,7 +433,11 @@ impl CheckedProject<'_> {
         for (i, instance) in plan.instances.values().enumerate() {
             let track = &output.tracks[i];
             sustain::check_automation(track, instance)?;
-            ownership::check(track, &output.presets[i], instance, mpe)?;
+            let fragment = fill
+                .as_ref()
+                .and_then(|f| f.next.get(&instance.id))
+                .map(AsRef::as_ref);
+            ownership::check(track, &output.presets[i], instance, mpe, fragment)?;
         }
         match fill {
             Some(fill) => fill.validate(&output)?,
