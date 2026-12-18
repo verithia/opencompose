@@ -216,7 +216,7 @@ fn automation(ids: &mut Ids, target: Address, value: Value) -> Result<ClipConten
     })))
 }
 
-fn stage(
+pub(super) fn stage(
     mut project: Project,
     text: &str,
     request: Request,

@@ -184,6 +184,8 @@ export interface SampleMarketAddResult {
   provider: string;
   provider_name: string;
   track: string;
+  /** The new placement in a clip project; null for a classic score. */
+  placement_id: number | null;
   receipt: {
     id: string;
     name: string;
@@ -454,6 +456,8 @@ export interface LocalSampleSearchResult {
 export interface LocalSampleAddResult {
   status: "ok";
   track: string;
+  /** The new placement in a clip project; null for a classic score. */
+  placement_id: number | null;
   file: string;
   snapshot: ProjectSnapshot;
 }

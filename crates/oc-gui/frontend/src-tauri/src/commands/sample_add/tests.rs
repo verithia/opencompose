@@ -340,3 +340,135 @@ fn provider_resolution_cannot_retarget_an_add_and_epoch_changes_refuse_prepared_
     assert!(!other.path().join("media").exists());
     assert!(state.lock_inner().undo.undo_entries().is_empty());
 }
+
+#[test]
+fn a_placed_sample_reply_names_its_placement_even_when_track_names_repeat() {
+    let project = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let file = library.path().join("hit.wav");
+    std::fs::write(&file, wave()).unwrap();
+    let state = authored_state(&project.path().join("song.ocp"), "@track A\n@track A\n");
+    let (base, second) = {
+        let inner = state.lock_inner();
+        let rows = &inner.authored.as_ref().unwrap().project.tracks;
+        assert_eq!(rows[0].name, rows[1].name);
+        (DocumentBase::capture(&inner), rows[1].id)
+    };
+    let target = PlacementTarget {
+        track_id: Some(second),
+        start: "2q".into(),
+    };
+    let ticket = prepare_targeted(&state, None, Some(base), Some(&target), || {
+        Ok(Input::Local(file))
+    })
+    .unwrap();
+    let result = complete(&state, &ticket).unwrap();
+    let inner = state.lock_inner();
+    let rows = &inner.authored.as_ref().unwrap().project.tracks;
+    assert!(rows[0].placements.is_empty());
+    let [placed] = rows[1].placements.as_slice() else {
+        panic!("expected one placement on the targeted row");
+    };
+    assert_eq!(result["placement_id"], placed.id.0);
+    assert_eq!(result["track"], rows[0].name);
+}
+
+#[test]
+fn sample_and_automation_clips_on_new_tracks_reopen_identically_and_undo_whole() {
+    let project = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let file = library.path().join("Rain.wav");
+    std::fs::write(&file, wave()).unwrap();
+    let path = project.path().join("song.ocp");
+    let source = "@project\n  tempo: 120\n";
+    let state = authored_state(&path, source);
+
+    // An automation clip on a new track, through the same staging the command uses.
+    let (doc, text, base) = {
+        let inner = state.lock_inner();
+        (
+            inner.authored.as_ref().unwrap().project.clone(),
+            inner.dsl_source.clone(),
+            DocumentBase::capture(&inner),
+        )
+    };
+    let request = serde_json::from_value(json!({
+        "base": serde_json::to_value(base).unwrap(),
+        "track_id": null, "start": "1q",
+        "source": {"kind":"automation","target":{"MasterMix":{"control":"Vol"}},"value":{"Level":{"Db":-3}}},
+    }))
+    .unwrap();
+    let (next, automation_track, automation_placement) =
+        clip_create::stage(doc, &text, request, None).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        base.publish(&mut inner, Some(next), "Add automation clip")
+            .unwrap();
+    }
+
+    // A sample on another new track, through the targeted import.
+    let base = DocumentBase::capture(&state.lock_inner());
+    let target = PlacementTarget {
+        track_id: None,
+        start: "3q".into(),
+    };
+    let ticket = prepare_targeted(&state, None, Some(base), Some(&target), || {
+        Ok(Input::Local(file))
+    })
+    .unwrap();
+    let sample = complete(&state, &ticket).unwrap();
+
+    let live = {
+        let inner = state.lock_inner();
+        assert_eq!(inner.undo.applied_level(), 2);
+        inner.authored.as_ref().unwrap().project.clone()
+    };
+    let [automation_row, sample_row] = live.tracks.as_slice() else {
+        panic!("expected one new track per creation");
+    };
+    assert_eq!(automation_row.id, automation_track);
+    assert_eq!(Some(automation_row.placements[0].id), automation_placement);
+    assert_eq!(sample["placement_id"], sample_row.placements[0].id.0);
+    assert_eq!(sample["track"], sample_row.name);
+    assert!(matches!(
+        live.clips[0].content,
+        authored::ClipContent::Automation(_)
+    ));
+
+    crate::commands::project::save_file_inner(None, &state).unwrap();
+    let reopened = Candidate::parse(std::fs::read_to_string(&path).unwrap())
+        .unwrap()
+        .document
+        .project;
+    // Session IDs and source spellings are assigned on parse, so compare the
+    // musical content: names, kinds, targets, positions and files.
+    fn content(value: impl serde::Serialize) -> Value {
+        fn strip(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    map.retain(|key, _| key != "id" && key != "authored");
+                    map.values_mut().for_each(strip);
+                }
+                Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(value).unwrap();
+        strip(&mut value);
+        value
+    }
+    assert_eq!(content(&reopened.tracks), content(&live.tracks));
+    assert_eq!(content(&reopened.clips), content(&live.clips));
+    assert_eq!(content(&reopened.master), content(&live.master));
+    assert!(live.master.is_some());
+
+    // Each creation, with the track it made, is a single undo step.
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    let rows = &inner.authored.as_ref().unwrap().project.tracks;
+    assert_eq!(rows.as_slice(), std::slice::from_ref(automation_row));
+    inner.undo_step().unwrap();
+    let doc = &inner.authored.as_ref().unwrap().project;
+    assert!(doc.tracks.is_empty() && doc.clips.is_empty());
+    assert_eq!(inner.dsl_source, source);
+}

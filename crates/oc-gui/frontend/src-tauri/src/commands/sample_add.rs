@@ -228,7 +228,7 @@ impl Ticket {
         path: &Path,
         name: &str,
         seconds: f64,
-    ) -> Result<(Placement, String), SampleCommandError> {
+    ) -> Result<(Placement, String, Option<PlacementId>), SampleCommandError> {
         let range = self.range(seconds)?;
         let file = path
             .strip_prefix(&self.root)
@@ -252,7 +252,7 @@ impl Ticket {
                 ))?;
                 oc_dsl::validate(&project)
                     .map_err(|errors| format!("Invalid sample clip: {errors:?}"))?;
-                Ok((Placement::Score(Box::new(project)), track))
+                Ok((Placement::Score(Box::new(project)), track, None))
             }
             Target::Authored {
                 mut project,
@@ -291,9 +291,10 @@ impl Ticket {
                         harmonies: vec![],
                     })),
                 };
+                let placement = PlacementId(ids.next()?);
                 let track = &mut project.tracks[row];
                 track.placements.push(clip_create::placement(
-                    PlacementId(ids.next()?),
+                    placement,
                     authored::PlacedContent::Inline(Box::new(clip)),
                     authored::ProjectRange {
                         start: self.authored_position(range.start)?,
@@ -305,7 +306,7 @@ impl Ticket {
                 let next = Candidate::from_edit(project, |canonical| {
                     crate::agent_tools::clips::append_placement(&source, canonical, row)
                 })?;
-                Ok((Placement::Authored(Box::new(next)), track))
+                Ok((Placement::Authored(Box::new(next)), track, Some(placement)))
             }
         }
     }
@@ -385,6 +386,8 @@ struct Prepared {
     copy: ProjectCopy,
     candidate: Placement,
     track: String,
+    /// Track names need not be unique, so the reply names the placement.
+    placement: Option<PlacementId>,
     file: String,
 }
 
@@ -480,7 +483,7 @@ pub(super) fn prepare_targeted(
     let logical_path = ticket
         .root
         .join(copy.path.strip_prefix(&directory).map_err(|_| stale())?);
-    let (candidate, track) = ticket.candidate(&logical_path, &input.name(), seconds)?;
+    let (candidate, track, placement) = ticket.candidate(&logical_path, &input.name(), seconds)?;
     let file = logical_path.to_string_lossy().into_owned();
     ticket.check(&state.lock_inner())?;
     let id = slot.serial.fetch_add(1, Ordering::Relaxed) + 1;
@@ -493,6 +496,7 @@ pub(super) fn prepare_targeted(
             copy,
             candidate,
             track,
+            placement,
             file,
         },
     );
@@ -508,6 +512,7 @@ fn publish(
         copy,
         candidate,
         track,
+        placement,
         file,
     }: Prepared,
 ) -> Result<Value, SampleCommandError> {
@@ -524,7 +529,8 @@ fn publish(
     };
     Ok(match input {
         Input::Local(_) => {
-            json!({ "status": "ok", "track": track, "file": file, "snapshot": snapshot })
+            json!({ "status": "ok", "track": track, "placement_id": placement, "file": file,
+                "snapshot": snapshot })
         }
         Input::Market { mut receipt, .. } => {
             let provider_name =
@@ -536,7 +542,7 @@ fn publish(
                 .into_owned();
             receipt.path = file;
             json!({ "status": "ok", "provider": receipt.provider, "provider_name": provider_name,
-                "receipt": receipt, "track": track, "snapshot": snapshot })
+                "receipt": receipt, "track": track, "placement_id": placement, "snapshot": snapshot })
         }
     })
 }
@@ -575,7 +581,7 @@ pub(super) fn place_existing(
 ) -> Result<(super::shared::ProjectSnapshot, String), String> {
     let mut ticket =
         Ticket::capture(inner, requested, None, None).map_err(|error| error.message)?;
-    let (candidate, track) = ticket
+    let (candidate, track, _) = ticket
         .candidate(path, name, seconds)
         .map_err(|error| error.message)?;
     candidate
