@@ -1,7 +1,7 @@
 //! Compare authored fields that must retain their exact spelling.
 use super::{
     AuthoredRoutes, Bezier, ExplicitOutputConfiguration, InstrumentDefinition, Level, OutputMix,
-    Placement, ProjectClockSpec, ProjectRange, Route, TrackRow,
+    Placement, ProjectClockSpec, ProjectRange, Route, SampleClip, TrackRow,
 };
 
 impl ProjectRange {
@@ -110,6 +110,99 @@ impl OutputMix {
                     && same_level(a.level, b.level)
                     && same_optional_float(a.pan, b.pan)
             })
+    }
+}
+
+impl SampleClip {
+    fn same_gain(&self, other: &Self) -> bool {
+        same_level(self.gain, other.gain)
+    }
+
+    fn same_pitch(&self, other: &Self) -> bool {
+        match (&self.pitch, &other.pitch) {
+            (Some(a), Some(b)) => {
+                same_float(a.semitones, b.semitones) && same_optional_float(a.cents, b.cents)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// Return the changed scalar playback keys supported by the sample source splice.
+    /// Media, mix, envelopes, warp markers, and vocal settings are compared separately.
+    pub fn changed_playback_fields(&self, other: &Self) -> impl Iterator<Item = &'static str> {
+        [
+            ("gain", !self.same_gain(other)),
+            ("speed", !same_optional_float(self.speed, other.speed)),
+            ("stretch", !same_optional_float(self.stretch, other.stretch)),
+            ("pitch", !self.same_pitch(other)),
+            ("reverse", self.reverse != other.reverse),
+            ("keep_pitch", self.keep_pitch != other.keep_pitch),
+            ("invert", self.invert != other.invert),
+            (
+                "source_tempo",
+                !same_optional_float(self.source_tempo, other.source_tempo),
+            ),
+            ("tempo_follow", self.tempo_follow != other.tempo_follow),
+            ("formant", !same_optional_float(self.formant, other.formant)),
+            (
+                "preserve_formants",
+                self.preserve_formants != other.preserve_formants,
+            ),
+            (
+                "bypass_processing",
+                self.bypass_processing != other.bypass_processing,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, changed)| changed.then_some(key))
+    }
+
+    /// Compare the sample's media, mix, and processing settings.
+    /// Keep the signed values in playback controls, gain points, and harmonies.
+    pub fn same_spelling(&self, other: &Self) -> bool {
+        self.changed_playback_fields(other).next().is_none()
+            && self.sample == other.sample
+            && self.source_range == other.source_range
+            && self.mix.same_spelling(&other.mix)
+            && self.gain_envelope.len() == other.gain_envelope.len()
+            && self
+                .gain_envelope
+                .iter()
+                .zip(&other.gain_envelope)
+                .all(|(a, b)| a.at == b.at && same_level(Some(a.level), Some(b.level)))
+            && self.warp == other.warp
+            && self.tune == other.tune
+            && self.harmonies.len() == other.harmonies.len()
+            && self.harmonies.iter().zip(&other.harmonies).all(|(a, b)| {
+                a.interval == b.interval
+                    && same_level(a.vol, b.vol)
+                    && same_optional_float(a.pan, b.pan)
+            })
+    }
+}
+
+#[test]
+fn sample_comparison_preserves_zero_in_gain_points_mix_and_formant() {
+    let mut project = super::parse(
+        "@clip hit | sample: \"beat.wav\"\n  gain_envelope:\n    @0s -0dB\n    @1s -6dB\n",
+    )
+    .unwrap();
+    let super::ClipContent::Sample(before) = &mut project.clips[0].make_mut().content else {
+        panic!("expected a sample");
+    };
+    before.mix.pan = Some(-0.0);
+    before.formant = Some(-0.0);
+    let edits: [fn(&mut SampleClip); 3] = [
+        |sample| sample.gain_envelope[0].level = Level::Db(0.0),
+        |sample| sample.mix.pan = Some(0.0),
+        |sample| sample.formant = Some(0.0),
+    ];
+    for edit in edits {
+        let mut after = before.as_ref().clone();
+        edit(&mut after);
+        assert_eq!(before.as_ref(), &after);
+        assert!(!before.same_spelling(&after));
     }
 }
 

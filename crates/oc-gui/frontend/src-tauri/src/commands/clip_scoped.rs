@@ -327,7 +327,13 @@ pub(super) fn stage(
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
     let after = definition.get(&project).ok_or_else(target)?;
-    if after.content == before.content && same_presets {
+    // Keep equivalent note onsets as structured no-ops. Sample controls
+    // expose authored numeric values, including the sign of zero.
+    let same_content = match (&before.content, &after.content) {
+        (ClipContent::Sample(a), ClipContent::Sample(b)) => a.same_spelling(b),
+        (a, b) => a == b,
+    };
+    if same_presets && same_content {
         return Ok(None);
     }
     let changes = splice::Changes::between(&before.content, &after.content)?;

@@ -43,31 +43,7 @@ impl Changes {
             (ClipContent::Sample(a), ClipContent::Sample(b)) => {
                 // Only scalar edits can use this splice. The staged document
                 // round-trip rejects an unrepresented change to any other field.
-                let keys = [
-                    ("gain", a.gain != b.gain),
-                    ("speed", a.speed != b.speed),
-                    ("stretch", a.stretch != b.stretch),
-                    ("pitch", a.pitch != b.pitch),
-                    ("reverse", a.reverse != b.reverse),
-                    ("keep_pitch", a.keep_pitch != b.keep_pitch),
-                    ("invert", a.invert != b.invert),
-                    ("source_tempo", a.source_tempo != b.source_tempo),
-                    ("tempo_follow", a.tempo_follow != b.tempo_follow),
-                    ("formant", a.formant != b.formant),
-                    (
-                        "preserve_formants",
-                        a.preserve_formants != b.preserve_formants,
-                    ),
-                    (
-                        "bypass_processing",
-                        a.bypass_processing != b.bypass_processing,
-                    ),
-                ];
-                Ok(Self::Sample(
-                    keys.into_iter()
-                        .filter_map(|(k, changed)| changed.then_some(k))
-                        .collect(),
-                ))
+                Ok(Self::Sample(a.changed_playback_fields(b).collect()))
             }
             (ClipContent::Automation(a), ClipContent::Automation(b)) => {
                 Ok(Self::Automation(Self::anchors(&a.points, &b.points)?))

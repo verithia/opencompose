@@ -46,6 +46,19 @@ fn run(
 }
 
 #[test]
+fn equivalent_onset_spelling_stays_a_structured_note_noop() {
+    let source = SONG.replace("[C4 E4]", "@0 C4");
+    let project = authored::parse(&source).unwrap();
+    let event = first(&project).events[0].id;
+    let update = json!({"action": "update", "event_id": event, "member": 0, "start": "0q"});
+    assert!(
+        run(project, &source, Scope::Linked, update)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn definition_note_edit_preserves_an_unplaced_source_and_other_clips() {
     let source = "@clip other | length: 1q\n".to_owned() + SONG.split("@track").next().unwrap();
     let project = authored::parse(&source).unwrap();

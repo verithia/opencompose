@@ -88,6 +88,87 @@ fn definition_sample_settings_preserve_placement_count_and_undo() {
 }
 
 #[test]
+fn signed_sample_gain_survives_publication_and_history() {
+    use crate::{commands::clip_reply::EditReply, state::AppStateInner};
+
+    let definition = "@clip hit | sample: \"beat.wav\", gain: -0dB\n";
+    let linked = format!("{definition}@track drums\n  clip: hit [0 - 2], trim: -0dB\n");
+    let inline =
+        "@track drums\n  @clip hit [0 - 2], trim: -0dB | sample: \"beat.wav\", gain: -0dB\n";
+    for (scope, source) in [
+        ("definition", definition),
+        ("linked", linked.as_str()),
+        ("occurrence", inline),
+    ] {
+        let (_dir, state) = opened(source);
+        let edit = if scope == "definition" {
+            let inner = state.lock_inner();
+            serde_json::from_value(json!({
+                "base": Base::capture(&inner),
+                "clip_id": inner.authored.as_ref().unwrap().project.clips[0].id,
+                "scope": scope,
+                "changes": {"gain_db": 0.0}
+            }))
+            .unwrap()
+        } else {
+            request(&state, scope, json!({"gain_db": 0.0}))
+        };
+        let check = |inner: &AppStateInner, reply: EditReply, gain: f64| {
+            let project = &inner.authored.as_ref().unwrap().project;
+            let clip = project.definitions().next().unwrap();
+            let ClipContent::Sample(sample) = &clip.content else {
+                panic!("expected an authored sample");
+            };
+            let Some(Level::Db(level)) = sample.gain else {
+                panic!("expected gain in decibels");
+            };
+            assert_eq!(level.to_bits(), gain.to_bits());
+            assert!(inner.dsl_source.contains(&format!("gain: {gain}dB")));
+            let wire = serde_json::to_value(reply).unwrap();
+            let patch = &wire["edit_patch"];
+            let number = serde_json::to_string(&gain).unwrap();
+            assert!(
+                patch
+                    .to_string()
+                    .contains(&format!(r#"["Db",{{"Set":{number}}}]"#)),
+                "{scope}: {wire}"
+            );
+            if scope != "definition" {
+                assert_eq!(
+                    inner.project.audio_clip(0).unwrap().gain_db.to_bits(),
+                    gain.to_bits()
+                );
+                assert!(
+                    patch["audio"]["edits"]
+                        .to_string()
+                        .contains(&format!(r#"["gain_db",{{"Set":{number}}}]"#)),
+                    "{scope}: {wire}"
+                );
+            }
+        };
+        let reply = tauri::async_runtime::block_on(apply(&state, edit)).unwrap();
+        let mut inner = state.lock_inner();
+        check(&inner, reply, 0.0);
+        assert_eq!(inner.undo.applied_level(), 1);
+        let base = Base::capture(&inner);
+        let (_, previous) = inner.undo_with_previous().unwrap();
+        check(
+            &inner,
+            EditReply::published(base, Some(&previous), &inner),
+            -0.0,
+        );
+        assert_eq!(inner.dsl_source, source);
+        let base = Base::capture(&inner);
+        let (_, previous) = inner.redo_with_previous().unwrap();
+        check(
+            &inner,
+            EditReply::published(base, Some(&previous), &inner),
+            0.0,
+        );
+    }
+}
+
+#[test]
 fn linked_settings_preserve_comments_and_unedited_units_through_undo_and_reopen() {
     let (_dir, state) = opened(SONG);
     let stale = request(&state, "linked", json!({"reverse": false}));

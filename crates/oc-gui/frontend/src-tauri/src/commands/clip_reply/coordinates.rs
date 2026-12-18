@@ -19,12 +19,14 @@ fn range(a: &TimeRange, b: &TimeRange) -> bool {
 }
 
 pub(super) fn audio(a: &AudioClip, b: &AudioClip) -> bool {
-    range(&a.time_range, &b.time_range)
+    a.gain_db.to_bits() == b.gain_db.to_bits()
+        && range(&a.time_range, &b.time_range)
         && a.gain_envelope.iter().zip(&b.gain_envelope).all(|(a, b)| {
-            coordinate(
-                a.authored_position.as_deref(),
-                b.authored_position.as_deref(),
-            )
+            a.gain_db.to_bits() == b.gain_db.to_bits()
+                && coordinate(
+                    a.authored_position.as_deref(),
+                    b.authored_position.as_deref(),
+                )
         })
 }
 

@@ -384,6 +384,7 @@ fn same_clip_content(a: &ClipContent, b: &ClipContent) -> bool {
         (ClipContent::Automation(a), ClipContent::Automation(b)) => {
             same_automation_header(a, b) && same_items(&a.points, &b.points, point)
         }
+        (ClipContent::Sample(a), ClipContent::Sample(b)) => a.same_spelling(b),
         _ => a == b,
     }
 }
