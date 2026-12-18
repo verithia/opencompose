@@ -1,6 +1,6 @@
 //! Reuse diagnostics for edits with unchanged semantic dependencies.
 use super::*;
-use crate::authored::session::{same_bus_dependencies, same_mix_dependencies};
+use crate::authored::{equality::same_mix_dependencies, session::same_bus_dependencies};
 use std::{fmt, ops::Range, sync::Arc};
 
 #[derive(Default)]

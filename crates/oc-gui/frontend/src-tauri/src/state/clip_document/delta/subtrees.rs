@@ -355,9 +355,6 @@ fn at(a: &Option<Position>, b: &Option<Position>) -> bool {
         _ => false,
     }
 }
-fn range(a: &ProjectRange, b: &ProjectRange) -> bool {
-    same_position(&a.start, &b.start) && same_position(&a.end, &b.end)
-}
 fn event(a: &InstrumentEvent, b: &InstrumentEvent) -> bool {
     a == b && at(&a.position, &b.position)
 }
@@ -368,7 +365,7 @@ fn same_items<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
 }
 fn part(a: &InstrumentDefinition, b: &InstrumentDefinition) -> bool {
-    same_part_header(a, b) && same_items(&a.events, &b.events, event)
+    a.same_header(b) && same_items(&a.events, &b.events, event)
 }
 pub(crate) fn same_clip(a: &ClipDefinition, b: &ClipDefinition) -> bool {
     same_clip_header(a, b) && same_clip_content(&a.content, &b.content)
@@ -377,7 +374,11 @@ fn same_clip_content(a: &ClipContent, b: &ClipContent) -> bool {
     match (a, b) {
         (ClipContent::Instrument(a), ClipContent::Instrument(b)) => {
             a.step == b.step
-                && a.outputs == b.outputs
+                && same_items(
+                    &a.outputs,
+                    &b.outputs,
+                    ExplicitOutputConfiguration::same_spelling,
+                )
                 && same_items(&a.instruments, &b.instruments, part)
         }
         (ClipContent::Automation(a), ClipContent::Automation(b)) => {
@@ -393,11 +394,8 @@ pub(crate) fn same_placement(a: &Placement, b: &Placement) -> bool {
             _ => a.content == b.content,
         }
 }
-fn same_track_header(a: &TrackRow, b: &TrackRow) -> bool {
-    a.id == b.id && a.name == b.name && a.color == b.color && a.muted == b.muted
-}
 fn track(a: &TrackRow, b: &TrackRow) -> bool {
-    same_track_header(a, b) && same_items(&a.placements, &b.placements, same_placement)
+    a.same_header(b) && same_items(&a.placements, &b.placements, same_placement)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -606,7 +604,7 @@ impl LocalEdit {
 }
 impl TrackEdit {
     fn between(a: &TrackRow, b: &TrackRow) -> Self {
-        let header = (!same_track_header(a, b)).then(|| RowHeader {
+        let header = (!a.same_header(b)).then(|| RowHeader {
             id: b.id,
             name: b.name.clone(),
             color: b.color.clone(),
@@ -650,25 +648,7 @@ struct PlacementHeader {
     muted: bool,
 }
 fn same_placement_header(a: &Placement, b: &Placement) -> bool {
-    let curve = |curve: Option<Bezier>| curve.map(|Bezier(values)| values.map(f64::to_bits));
-    let trim = |trim: Option<Level>| match trim {
-        Some(Level::Db(value) | Level::Percent(value)) => Some(value.to_bits()),
-        Some(Level::Silence) | None => None,
-    };
-    a.id == b.id
-        && a.name == b.name
-        && range(&a.pass, &b.pass)
-        && a.offset == b.offset
-        && a.loop_length == b.loop_length
-        && a.fades == b.fades
-        && curve(a.fades.fade_in_curve) == curve(b.fades.fade_in_curve)
-        && curve(a.fades.fade_out_curve) == curve(b.fades.fade_out_curve)
-        && a.trim == b.trim
-        && trim(a.trim) == trim(b.trim)
-        && a.take_group == b.take_group
-        && a.take == b.take
-        && a.stereo_offset == b.stereo_offset
-        && a.muted == b.muted
+    a.same_metadata_except_pass_and_mute(b) && a.pass.same_spelling(&b.pass) && a.muted == b.muted
 }
 impl PlacementHeader {
     fn between(a: &Placement, b: &Placement) -> Option<Self> {
@@ -882,7 +862,12 @@ impl ClipEdit {
                         part,
                         PartEdit::between,
                     ),
-                    outputs: keyed_items(&a.outputs, &b.outputs, |output| output.id, PartialEq::eq),
+                    outputs: keyed_items(
+                        &a.outputs,
+                        &b.outputs,
+                        |output| output.id,
+                        ExplicitOutputConfiguration::same_spelling,
+                    ),
                 },
                 (ClipContent::Automation(a), ClipContent::Automation(b)) => ClipBody::Automation {
                     header: AutomationHeader::between(a, b).map(Box::new),
@@ -960,17 +945,9 @@ struct PartHeader {
     transpose: Option<Interval>,
     main_mix: Option<OutputMix>,
 }
-fn same_part_header(a: &InstrumentDefinition, b: &InstrumentDefinition) -> bool {
-    a.id == b.id
-        && a.name == b.name
-        && a.preset == b.preset
-        && a.midi_channel == b.midi_channel
-        && a.transpose == b.transpose
-        && a.main_mix == b.main_mix
-}
 impl PartHeader {
     fn between(a: &InstrumentDefinition, b: &InstrumentDefinition) -> Option<Self> {
-        (!same_part_header(a, b)).then(|| Self {
+        (!a.same_header(b)).then(|| Self {
             id: b.id,
             name: b.name.clone(),
             preset: b.preset.clone(),
@@ -1080,7 +1057,7 @@ impl ProjectEdit {
             }),
             export: field(&a.export, &b.export, PartialEq::eq),
             sections: items(&a.sections, &b.sections, |a, b| {
-                a == b && range(&a.pass, &b.pass)
+                a == b && a.pass.same_spelling(&b.pass)
             }),
             markers: items(&a.markers, &b.markers, |a, b| {
                 a == b && same_position(&a.position, &b.position)

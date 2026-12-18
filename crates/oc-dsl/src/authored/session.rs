@@ -1,6 +1,9 @@
 //! Session snapshots can carry IDs from any revision. Validate links before
 //! exposing them to editors or resolving a name for the canonical writer.
-use super::*;
+use super::{
+    equality::{level_sign, same_mix_dependencies},
+    *,
+};
 use crate::{ast::PitchBendValue, midi, probe};
 use std::{
     collections::{HashMap, HashSet},
@@ -705,7 +708,9 @@ impl SessionProof {
         let mut inline_ids = None;
         self.track_ids(project, row, |a, b| {
             let same_pass = a.pass.same_spelling(&b.pass);
-            if !same_placement_fields(a, b) || (!same_pass && check_pass(&b.pass).is_err()) {
+            if !a.same_metadata_except_pass_and_mute(b)
+                || (!same_pass && check_pass(&b.pass).is_err())
+            {
                 return false;
             }
             if same_placed_content(&a.content, &b.content) {
@@ -785,8 +790,7 @@ pub fn track_move_slots(
     let pair = |i: usize| {
         let a = &**old.tracks.get(i)?;
         let b = &**new.tracks.get(i)?;
-        (a.id == b.id && a.name == b.name && a.color == b.color && a.muted == b.muted)
-            .then_some((a, b))
+        a.same_header(b).then_some((a, b))
     };
     let (a, b) = (pair(first)?, pair(second)?);
     let (from, to, (source, after_source), (destination, after_destination)) =
@@ -833,14 +837,8 @@ fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
     same_placement_outside_pass(a, b) && a.pass.same_spelling(&b.pass)
 }
 
-impl ProjectRange {
-    pub(super) fn same_spelling(&self, other: &Self) -> bool {
-        self.start.same_spelling(&other.start) && self.end.same_spelling(&other.end)
-    }
-}
-
 fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
-    same_placement_fields(a, b) && same_placed_content(&a.content, &b.content)
+    a.same_metadata_except_pass_and_mute(b) && same_placed_content(&a.content, &b.content)
 }
 
 fn same_placed_content(a: &PlacedContent, b: &PlacedContent) -> bool {
@@ -848,85 +846,6 @@ fn same_placed_content(a: &PlacedContent, b: &PlacedContent) -> bool {
         (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
         (PlacedContent::Inline(a), PlacedContent::Inline(b)) => Shared::ptr_eq(a, b),
         _ => false,
-    }
-}
-
-fn same_placement_fields(a: &Placement, b: &Placement) -> bool {
-    let Placement {
-        id,
-        name,
-        content: _,
-        pass: _,
-        offset,
-        loop_length,
-        fades,
-        trim,
-        take_group,
-        take,
-        stereo_offset,
-        muted: _,
-    } = a;
-    let curve = |value: Option<Bezier>| value.map(|Bezier(v)| v.map(f64::to_bits));
-    let sign = |value: Option<Level>| match value {
-        Some(Level::Db(v) | Level::Percent(v)) => v.is_sign_negative(),
-        Some(Level::Silence) | None => false,
-    };
-    *id == b.id
-        && *name == b.name
-        && *offset == b.offset
-        && *loop_length == b.loop_length
-        && *fades == b.fades
-        && curve(fades.fade_in_curve) == curve(b.fades.fade_in_curve)
-        && curve(fades.fade_out_curve) == curve(b.fades.fade_out_curve)
-        && *trim == b.trim
-        && sign(*trim) == sign(b.trim)
-        && *take_group == b.take_group
-        && *take == b.take
-        && *stereo_offset == b.stereo_offset
-}
-
-impl ProjectClockSpec {
-    /// Compare the authored coordinates that determine timing under this meter.
-    pub(super) fn same_spelling(&self, other: &Self) -> bool {
-        let Self {
-            tempo,
-            time_signature,
-            key,
-            swing,
-            swing_subdivision,
-            tempo_map,
-            time_sig_map,
-            key_map,
-        } = self;
-        // Preserve ordinary equality's rejection of NaN while comparing signed zeros.
-        let exact = |a: f64, b: f64| !a.is_nan() && a.to_bits() == b.to_bits();
-        let optional = |a, b| match (a, b) {
-            (Some(a), Some(b)) => exact(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        optional(*tempo, other.tempo)
-            && *time_signature == other.time_signature
-            && *key == other.key
-            && optional(*swing, other.swing)
-            && *swing_subdivision == other.swing_subdivision
-            && tempo_map.len() == other.tempo_map.len()
-            && tempo_map.iter().zip(&other.tempo_map).all(|(a, b)| {
-                a.position.same_spelling(&b.position)
-                    && exact(a.offset_quarters, b.offset_quarters)
-                    && exact(a.bpm, b.bpm)
-            })
-            && time_sig_map.len() == other.time_sig_map.len()
-            && time_sig_map.iter().zip(&other.time_sig_map).all(|(a, b)| {
-                a.position.same_spelling(&b.position)
-                    && a.numerator == b.numerator
-                    && a.denominator == b.denominator
-            })
-            && key_map.len() == other.key_map.len()
-            && key_map
-                .iter()
-                .zip(&other.key_map)
-                .all(|(a, b)| a.position.same_spelling(&b.position) && a.key == b.key)
     }
 }
 
@@ -1020,12 +939,6 @@ fn check_bus(bus: &Bus, lengths: &LengthSpellings, ids: &mut Ids) -> Check {
     Ok(())
 }
 
-fn level_sign(level: Level) -> bool {
-    match level {
-        Level::Db(v) | Level::Percent(v) => v.is_sign_negative(),
-        Level::Silence => false,
-    }
-}
 fn signs(value: &Value) -> (bool, bool) {
     match value {
         Value::Number(n)
@@ -1093,39 +1006,6 @@ pub(super) fn same_bus_dependencies(a: &Bus, b: &Bus) -> bool {
         && *effects == b.effects
         && same_effect_signs(effects, &b.effects)
         && same_mix_dependencies(mix, &b.mix)
-}
-
-// Levels and pan leave output and send selection, graph edges and automation
-// bindings unchanged.
-pub(super) fn same_mix_dependencies(a: &OutputMix, b: &OutputMix) -> bool {
-    let OutputMix {
-        gain: _,
-        pan: _,
-        routes,
-    } = a;
-    match (routes, &b.routes) {
-        (AuthoredRoutes::Omitted, AuthoredRoutes::Omitted) => true,
-        (AuthoredRoutes::Explicit(a), AuthoredRoutes::Explicit(b)) => {
-            a.len() == b.len()
-                && a.iter().zip(b).all(|(a, b)| {
-                    let Route {
-                        destination,
-                        level: _,
-                        pan: _,
-                        tap,
-                        scope,
-                        layout,
-                        name,
-                    } = a;
-                    *destination == b.destination
-                        && *tap == b.tap
-                        && *scope == b.scope
-                        && *layout == b.layout
-                        && *name == b.name
-                })
-        }
-        _ => false,
-    }
 }
 
 fn mix(m: &OutputMix) -> Check {

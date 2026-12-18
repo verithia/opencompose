@@ -1,0 +1,215 @@
+//! Compare authored fields that must retain their exact spelling.
+use super::{
+    AuthoredRoutes, Bezier, ExplicitOutputConfiguration, InstrumentDefinition, Level, OutputMix,
+    Placement, ProjectClockSpec, ProjectRange, Route, TrackRow,
+};
+
+impl ProjectRange {
+    /// Compare both positions, including their authored spelling.
+    pub fn same_spelling(&self, other: &Self) -> bool {
+        self.start.same_spelling(&other.start) && self.end.same_spelling(&other.end)
+    }
+}
+
+impl TrackRow {
+    /// Compare the identity and header fields shared by the row's placements.
+    pub fn same_header(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            color,
+            muted,
+            placements: _,
+        } = self;
+        *id == other.id && *name == other.name && *color == other.color && *muted == other.muted
+    }
+}
+
+impl Placement {
+    /// Compare the shared placement metadata, preserving signed zero.
+    /// The caller compares the content, pass and mute state as appropriate.
+    pub fn same_metadata_except_pass_and_mute(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            content: _,
+            pass: _,
+            offset,
+            loop_length,
+            fades,
+            trim,
+            take_group,
+            take,
+            stereo_offset,
+            muted: _,
+        } = self;
+        let curve = |value: Option<Bezier>| value.map(|Bezier(v)| v.map(f64::to_bits));
+        *id == other.id
+            && *name == other.name
+            && *offset == other.offset
+            && *loop_length == other.loop_length
+            && *fades == other.fades
+            && curve(fades.fade_in_curve) == curve(other.fades.fade_in_curve)
+            && curve(fades.fade_out_curve) == curve(other.fades.fade_out_curve)
+            && same_level(*trim, other.trim)
+            && *take_group == other.take_group
+            && *take == other.take
+            && *stereo_offset == other.stereo_offset
+    }
+}
+
+impl InstrumentDefinition {
+    /// Compare the authored header and mix, including the sign of zero.
+    pub fn same_header(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            preset,
+            midi_channel,
+            transpose,
+            events: _,
+            main_mix,
+        } = self;
+        *id == other.id
+            && *name == other.name
+            && *preset == other.preset
+            && *midi_channel == other.midi_channel
+            && *transpose == other.transpose
+            && match (main_mix, &other.main_mix) {
+                (Some(a), Some(b)) => a.same_spelling(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl ExplicitOutputConfiguration {
+    /// Compare the authored output and mix, including the sign of zero.
+    pub fn same_spelling(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            instrument,
+            selector,
+            mix,
+        } = self;
+        *id == other.id
+            && *instrument == other.instrument
+            && *selector == other.selector
+            && mix.same_spelling(&other.mix)
+    }
+}
+
+impl OutputMix {
+    /// Compare the authored mix and routes, including signed zero in levels and pan.
+    pub fn same_spelling(&self, other: &Self) -> bool {
+        let Self { gain, pan, routes } = self;
+        same_level(*gain, other.gain)
+            && same_optional_float(*pan, other.pan)
+            && same_routes(routes, &other.routes, |a, b| {
+                a.same_dependencies(b)
+                    && same_level(a.level, b.level)
+                    && same_optional_float(a.pan, b.pan)
+            })
+    }
+}
+
+impl Route {
+    fn same_dependencies(&self, other: &Self) -> bool {
+        let Self {
+            destination,
+            level: _,
+            pan: _,
+            tap,
+            scope,
+            layout,
+            name,
+        } = self;
+        *destination == other.destination
+            && *tap == other.tap
+            && *scope == other.scope
+            && *layout == other.layout
+            && *name == other.name
+    }
+}
+
+// Levels and pan leave output and send selection, graph edges and automation
+// bindings unchanged.
+pub(super) fn same_mix_dependencies(a: &OutputMix, b: &OutputMix) -> bool {
+    same_routes(&a.routes, &b.routes, Route::same_dependencies)
+}
+
+fn same_routes(
+    a: &AuthoredRoutes,
+    b: &AuthoredRoutes,
+    same: impl Fn(&Route, &Route) -> bool,
+) -> bool {
+    match (a, b) {
+        (AuthoredRoutes::Omitted, AuthoredRoutes::Omitted) => true,
+        (AuthoredRoutes::Explicit(a), AuthoredRoutes::Explicit(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        _ => false,
+    }
+}
+
+// Preserve ordinary equality's rejection of NaN while distinguishing signed zeros.
+fn same_float(a: f64, b: f64) -> bool {
+    a == b && a.to_bits() == b.to_bits()
+}
+
+fn same_optional_float(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => same_float(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub(super) fn level_sign(level: Level) -> bool {
+    match level {
+        Level::Db(v) | Level::Percent(v) => v.is_sign_negative(),
+        Level::Silence => false,
+    }
+}
+
+fn same_level(a: Option<Level>, b: Option<Level>) -> bool {
+    a == b && a.map(level_sign) == b.map(level_sign)
+}
+
+impl ProjectClockSpec {
+    /// Compare the authored coordinates that determine timing under this meter.
+    pub(super) fn same_spelling(&self, other: &Self) -> bool {
+        let Self {
+            tempo,
+            time_signature,
+            key,
+            swing,
+            swing_subdivision,
+            tempo_map,
+            time_sig_map,
+            key_map,
+        } = self;
+        same_optional_float(*tempo, other.tempo)
+            && *time_signature == other.time_signature
+            && *key == other.key
+            && same_optional_float(*swing, other.swing)
+            && *swing_subdivision == other.swing_subdivision
+            && tempo_map.len() == other.tempo_map.len()
+            && tempo_map.iter().zip(&other.tempo_map).all(|(a, b)| {
+                a.position.same_spelling(&b.position)
+                    && same_float(a.offset_quarters, b.offset_quarters)
+                    && same_float(a.bpm, b.bpm)
+            })
+            && time_sig_map.len() == other.time_sig_map.len()
+            && time_sig_map.iter().zip(&other.time_sig_map).all(|(a, b)| {
+                a.position.same_spelling(&b.position)
+                    && a.numerator == b.numerator
+                    && a.denominator == b.denominator
+            })
+            && key_map.len() == other.key_map.len()
+            && key_map
+                .iter()
+                .zip(&other.key_map)
+                .all(|(a, b)| a.position.same_spelling(&b.position) && a.key == b.key)
+    }
+}

@@ -785,6 +785,7 @@ pub use identity::{
     IdentityAnchor, IdentityError, reconcile as reconcile_identity, reconcile_local,
     reconcile_local_checked, reconcile_with_anchor as reconcile_identity_with_anchor,
 };
+mod equality;
 mod session;
 pub use session::{EditOwner, SessionProof, track_move_slots};
 

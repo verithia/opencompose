@@ -1,5 +1,5 @@
 use super::*;
-use oc_dsl::authored::{EventId, Level, PlacedContent};
+use oc_dsl::authored::{EventId, InstrumentClip, Level, PlacedContent};
 
 fn fixture() -> String {
     let notes = "    A4 q // 大きい unrelated payload 🎼\r\n".repeat(2_000);
@@ -263,6 +263,60 @@ fn scoped_placement_history_restores_signed_zero() {
             Some(Level::Db(level)) if level.is_sign_negative() == negative
         ));
     }
+}
+
+fn check_clip_mix_history(definition: &str, pan: impl Fn(&InstrumentClip) -> f64) {
+    let source = format!(
+        "@preset p | source: builtin\n@clip line\n{definition}\n@track row\n  clip: line [0 - 1]\n"
+    );
+    let old = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let (new, ranges) = refresh(&old, "pan: -0", "pan: 0");
+    let pan_sign = |project: &Project| {
+        let ClipContent::Instrument(clip) = &project.clips[0].content else {
+            panic!("expected an instrument clip");
+        };
+        pan(clip).to_bits()
+    };
+    assert_eq!(pan_sign(old.project()), (-0.0f64).to_bits());
+    assert_eq!(pan_sign(new.project()), 0.0f64.to_bits());
+    let owner = EditOwner::Clip(0);
+    let first = Proof::new(old.project(), &old).unwrap();
+    let second = first.revise(new.project(), &old, &new, owner).unwrap();
+    let EncodedPair {
+        forward, inverse, ..
+    } = local_pair(
+        (old.project(), old.text()),
+        (new.project(), new.text()),
+        &ranges,
+        owner,
+        (&first, &second),
+        PairMode::Journal,
+    )
+    .unwrap()
+    .unwrap();
+    let mut typed = old.project().clone();
+    let mut source = old.text().to_owned();
+    let mut cache = Some(first);
+    for (bytes, expected) in [(&forward, &new), (&inverse, &old)] {
+        apply_cached(bytes, &mut typed, &mut source, &mut cache).unwrap();
+        assert_eq!(source, expected.text());
+        assert_eq!(pan_sign(&typed), pan_sign(expected.project()));
+    }
+}
+
+#[test]
+fn scoped_clip_mix_history_restores_instrument_pan_sign() {
+    check_clip_mix_history("  - keys | preset: p, pan: -0\n    C4 q", |clip| {
+        clip.instruments[0].main_mix.as_ref().unwrap().pan.unwrap()
+    });
+}
+
+#[test]
+fn scoped_clip_mix_history_restores_output_route_pan_sign() {
+    check_clip_mix_history(
+        "  - keys | preset: p\n    C4 q\n  - keys.out2 | routes: [master: {pan: -0}]",
+        |clip| clip.outputs[0].mix.routes.effective()[0].pan.unwrap(),
+    );
 }
 
 #[test]
