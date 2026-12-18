@@ -1676,6 +1676,35 @@ it.each(["start", "end"])("previews a placement %s trim, cancels, then commits o
   } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
 });
 
+it("keeps both trim grips on a placement too short for a caption and trims it", async () => {
+  // Two sixteenths over the shared placements: half a quarter, 14 px at the default zoom.
+  const short = { ...snapshot.authored.project.tracks[0].placements[0], id: 9,
+    pass: { start: { bar: 1, beat: 1, subdivision: 0, authored: "1:1" }, end: { bar: 1, beat: 1, subdivision: 2, authored: "1:1:2" } } };
+  const { project } = snapshot.authored;
+  const tracks = [{ ...project.tracks[0], placements: [...project.tracks[0].placements, short] }, project.tracks[1]];
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks } } })).toBe(true);
+  const root = render(() => <ClipTimeline />);
+  const block = placement(9);
+  expect(block.querySelector("span")).toBeNull();
+  const grips = [...block.querySelectorAll<HTMLElement>(".clip-trim")].map(grip => grip.dataset.trim);
+  expect(grips).toEqual(["start", "end"]);
+  const band = root.container.querySelector('[data-clip-row="5"] .clip-band');
+  Object.defineProperty(document, "elementFromPoint", { value: () => band, configurable: true });
+  try {
+    pointer(block.querySelector('[data-trim="end"]')!, "down", 14);
+    pointer(window, "move", 56);
+    const ghost = root.container.querySelector<HTMLElement>('[data-clip-row="5"] .clip-drop');
+    expect(ghost?.style.left).toBe("0px");
+    expect(ghost?.style.width).toBe("56px");
+    pointer(window, "up", 56);
+    const [edit] = edits();
+    expect(edit).toMatchObject({ action: "trim", placement_id: 9, edge: "end", expected_revision: 2 });
+    const [num, den] = edit.position.slice(0, -1).split("/").map(Number);
+    expect(num / den).toBe(2);
+  } finally { Reflect.deleteProperty(document, "elementFromPoint"); }
+});
+
 it("snaps a resource drop to its destination track and rejects a stale drag", async () => {
   const { dragResource, endResourceDrag } = await import("../../stores/clipResources");
   onTestFinished(endResourceDrag);

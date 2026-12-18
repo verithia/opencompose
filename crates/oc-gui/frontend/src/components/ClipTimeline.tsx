@@ -859,9 +859,10 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                   onContextMenu={e => context(e, row(), p())}
                   {...useTooltip(() => ({ title: title(), subtitle: missing() ? t("arrangement.noWave") : undefined,
                     rows: details(row(), p()) }))}>
+                  {/* Grips stay on blocks too short for a caption: they are the only way to trim. */}
+                  <i class="clip-trim" data-trim="start" aria-hidden="true" />
+                  <i class="clip-trim" data-trim="end" aria-hidden="true" />
                   <Show when={showsCaption(duration())}>
-                    <i class="clip-trim" data-trim="start" aria-hidden="true" />
-                    <i class="clip-trim" data-trim="end" aria-hidden="true" />
                     <span>{caption(p(), duration() * scale() - (badge() ? 29 : 0))}</span>
                     <Show when={badge()}><small>♪ {count()}</small></Show>
                   </Show>
