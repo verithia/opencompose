@@ -256,6 +256,150 @@ mod tests {
     }
 
     #[test]
+    fn authored_clip_replies_preserve_both_signs_of_pan() {
+        use crate::state::{UndoEdit, UndoScope, clip_document::SourcePatch};
+        use oc_dsl::authored::{AuthoredRoutes, ClipContent, EditOwner};
+        use serde_json::json;
+
+        for (fields, output) in [
+            ("  - voice | preset: p, pan: -0\n    C4 q\n", false),
+            (
+                "  - voice | preset: p\n    C4 q\n  - voice.out2 | routes: [master: {pan: -0}]\n",
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = AppState::new();
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            let preset = if output {
+                r#"@preset p | source: clap, plugin: "instrument""#
+            } else {
+                r#"@preset p | source: builtin, plugin: "builtin.open_synth""#
+            };
+            let source =
+                format!("{preset}\n@clip melody\n{fields}@track row\n  clip: melody [0 - 1]\n");
+            crate::commands::install_clip_project(
+                &mut inner,
+                dir.path().join("SignedPan.ocp"),
+                Candidate::parse(source).unwrap(),
+                true,
+            )
+            .unwrap();
+            for (old, next, value) in [("-0", "0", 0.0f64), ("0", "-0", -0.0f64)] {
+                let base = DocumentBase::capture(&inner);
+                let current = inner.authored.as_ref().unwrap();
+                let mut project = current.project.clone();
+                let ClipContent::Instrument(clip) = &mut project.clips[0].make_mut().content else {
+                    panic!("expected an instrument clip");
+                };
+                let pan = if output {
+                    let AuthoredRoutes::Explicit(routes) = &mut clip.outputs[0].mix.routes else {
+                        panic!("expected explicit routes");
+                    };
+                    &mut routes[0].pan
+                } else {
+                    &mut clip.instruments[0].main_mix.as_mut().unwrap().pan
+                };
+                assert_eq!(pan.unwrap().to_bits(), (-value).to_bits());
+                *pan = Some(value);
+                let prefix = "pan: ";
+                let at = inner.dsl_source.find(&format!("{prefix}{old}")).unwrap() + prefix.len();
+                let patch = SourcePatch::new(
+                    &inner.dsl_source,
+                    vec![(at..at + old.len(), next.to_owned())],
+                )
+                .unwrap();
+                let candidate = Candidate::from_subtree(
+                    &project,
+                    current.session.as_ref().unwrap(),
+                    &patch,
+                    EditOwner::Clip(0),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                let previous = inner
+                    .commit_clip(
+                        candidate,
+                        UndoEdit::new("Set pan", UndoScope::Project),
+                        base.revision,
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(previous.source_edits_for(base, &inner).is_some());
+                for reply in [
+                    EditReply::published(base, Some(&previous), &inner),
+                    EditReply::project(
+                        base,
+                        Some(super::super::View {
+                            authored: previous.authored.as_ref(),
+                            score: &previous.project,
+                            source: &previous.source,
+                        }),
+                        &inner,
+                        None,
+                        None,
+                    ),
+                ] {
+                    let wire = serde_json::to_value(reply).unwrap();
+                    let definitions = &wire["edit_patch"]["authored"]["definitions"];
+                    assert_eq!(definitions["changed"], json!([]));
+                    assert_eq!(definitions["edits"].as_array().unwrap().len(), 1);
+                    let edit = definitions["edits"][0].to_string();
+                    let number = serde_json::to_string(&value).unwrap();
+                    let leaf = format!(r#"["pan",{{"Set":{number}}}]"#);
+                    assert!(edit.contains(&leaf), "{edit}");
+                    assert!(edit.contains(if output {
+                        r#""routes""#
+                    } else {
+                        r#""main_mix""#
+                    }));
+                    assert!(!edit.contains(r#""events""#), "{edit}");
+                    if !output {
+                        assert_eq!(inner.project.tracks[0].mix.pan.to_bits(), value.to_bits());
+                        let tracks = &wire["edit_patch"]["score"]["tracks"];
+                        assert_eq!(tracks["changed"], json!([]));
+                        assert!(tracks["edits"].to_string().contains(&leaf), "{tracks}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_bus_patches_without_a_local_receipt_preserve_pan_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("BusPan.ocp"),
+            Candidate::parse("@bus room | pan: -0\n".into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let before = crate::commands::shared::snapshot_for_publication(&inner);
+        let mut after = before.clone();
+        after.authored.as_mut().unwrap().project.buses[0]
+            .make_mut()
+            .mix
+            .pan = Some(0.0);
+        let base = DocumentBase::from_snapshot(&before);
+        let wire =
+            serde_json::to_value(EditReply::between_borrowed(base, &before, &after)).unwrap();
+        let buses = &wire["edit_patch"]["authored"]["buses"];
+        assert!(
+            buses["edits"]
+                .to_string()
+                .contains(r#"["pan",{"Set":0.0}]"#),
+            "{buses}"
+        );
+    }
+
+    #[test]
     fn placement_moves_reuse_only_their_publication_extent() {
         use crate::{
             commands::{install_clip_project, shared::snapshot_for_publication},

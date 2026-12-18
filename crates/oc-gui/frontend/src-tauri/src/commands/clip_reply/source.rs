@@ -1,12 +1,18 @@
 //! Translate source replacements to the UTF-16 offsets used on the wire.
 use super::{DocumentBase, View};
 use crate::state::{AppStateInner, PreviousDocument, SourceEdit, clip_document::source_edits};
+use oc_dsl::authored::EditOwner;
 use std::ops::Range;
 
 pub(super) struct PublishedEdits<'a> {
     before: &'a str,
     after: &'a str,
     ranges: &'a [SourceEdit],
+}
+
+pub(super) struct BoundEdits<'a> {
+    ranges: &'a [SourceEdit],
+    pub(super) owner: Option<EditOwner>,
 }
 
 impl<'a> PublishedEdits<'a> {
@@ -42,11 +48,28 @@ impl<'a> PublishedEdits<'a> {
         })
     }
 
-    pub(super) fn ranges(&self, before: &View<'_>, after: &View<'_>) -> Option<&[SourceEdit]> {
+    pub(super) fn bind(self, before: &View<'_>, after: &View<'_>) -> Option<BoundEdits<'a>> {
         // The state receipt covers these exact source buffers. Caller-owned
         // snapshots may contain different bytes even at the same revision.
-        (std::ptr::eq(self.before, before.source) && std::ptr::eq(self.after, after.source))
-            .then_some(self.ranges)
+        if !std::ptr::eq(self.before, before.source) || !std::ptr::eq(self.after, after.source) {
+            return None;
+        }
+        let owner = before.authored.zip(after.authored).and_then(|(old, new)| {
+            if let Some((owner, ranges)) = new.local_edit_from(old) {
+                return (ranges == self.ranges).then_some(owner);
+            }
+            // Returning to a batch base restores the original reader.
+            let (owner, inverse) = old.local_edit_from(new)?;
+            inverse
+                .iter()
+                .map(|(old, new)| (new, old))
+                .eq(self.ranges.iter().map(|(old, new)| (old, new)))
+                .then_some(owner)
+        });
+        Some(BoundEdits {
+            ranges: self.ranges,
+            owner,
+        })
     }
 }
 
@@ -61,13 +84,20 @@ impl TextPatch {
     pub(super) fn between(
         before: &View<'_>,
         after: &View<'_>,
-        published: Option<PublishedEdits<'_>>,
+        published: Option<BoundEdits<'_>>,
     ) -> Self {
-        if let Some(ranges) = published
-            .as_ref()
-            .and_then(|edit| edit.ranges(before, after))
-        {
-            if let Some(indexed) = Self::indexed(before, after, ranges) {
+        if let Some(BoundEdits { ranges, owner }) = published {
+            // Only a verified local owner ties these reader indices to the
+            // published ranges. An unchanged source can also reuse its index.
+            if (owner.is_some() || ranges.is_empty() && std::ptr::eq(before.source, after.source))
+                && let Some(indexed) = Self::encode(
+                    before,
+                    after,
+                    ranges,
+                    indexed_units,
+                    matches!(owner, Some(EditOwner::Tracks(..))),
+                )
+            {
                 return indexed;
             }
             if let Some(scanned) = Self::encode(before, after, ranges, scanned_units, false) {
@@ -77,35 +107,6 @@ impl TextPatch {
         let ranges = source_edits(before.source, after.source);
         Self::encode(before, after, &ranges, scanned_units, false)
             .expect("UTF-8 source edit boundaries")
-    }
-
-    fn indexed(before: &View<'_>, after: &View<'_>, published: &[SourceEdit]) -> Option<Self> {
-        // Only a state-issued publication receipt ties the supplied strings to
-        // these documents. The local edit additionally ties their reader indices
-        // and byte ranges to the exact snapshots in that publication.
-        if published.is_empty() && std::ptr::eq(before.source, after.source) {
-            return Self::encode(before, after, &[], indexed_units, false);
-        }
-        let (old, new) = (before.authored?, after.authored?);
-        let owner = new
-            .local_edit_from(old)
-            .and_then(|(owner, local)| (local == published).then_some(owner))
-            .or_else(|| {
-                // Returning to a batch base restores the original reader.
-                let (owner, inverse) = old.local_edit_from(new)?;
-                inverse
-                    .iter()
-                    .map(|(old, new)| (new, old))
-                    .eq(published.iter().map(|(old, new)| (old, new)))
-                    .then_some(owner)
-            })?;
-        Self::encode(
-            before,
-            after,
-            published,
-            indexed_units,
-            matches!(owner, oc_dsl::authored::EditOwner::Tracks(..)),
-        )
     }
 
     fn encode(
@@ -264,10 +265,12 @@ mod tests {
                 score: &inner.project,
                 source: &inner.dsl_source,
             };
-            let receipt = PublishedEdits::capture(base, &previous, &inner).unwrap();
-            let ranges = receipt.ranges(&before, &after).unwrap();
-            assert_eq!(ranges.len(), if disjoint { 2 } else { 1 });
-            let indexed = TextPatch::indexed(&before, &after, ranges).unwrap();
+            let receipt = || PublishedEdits::capture(base, &previous, &inner).unwrap();
+            let bound = receipt().bind(&before, &after).unwrap();
+            assert_eq!(bound.owner, Some(EditOwner::Track(0)));
+            assert_eq!(bound.ranges.len(), if disjoint { 2 } else { 1 });
+            let indexed =
+                TextPatch::encode(&before, &after, bound.ranges, indexed_units, false).unwrap();
             assert_eq!(apply(&indexed, before.source, after.source), after.source);
             let reply = EditReply::published(base, Some(&previous), &inner);
             let wire = reply.edit_patch.as_ref().unwrap();
@@ -282,9 +285,22 @@ mod tests {
                 source: &other,
                 ..before
             };
-            assert!(receipt.ranges(&detached, &after).is_none());
-            let cold = TextPatch::between(&detached, &after, Some(receipt));
+            let unbound = receipt().bind(&detached, &after);
+            assert!(unbound.is_none());
+            let cold = TextPatch::between(&detached, &after, unbound);
             assert_eq!(apply(&cold, detached.source, after.source), after.source);
+
+            // The source buffers alone cannot prove that these are the
+            // reader's ranges, even when the reader proves the owner.
+            let forged = PublishedEdits {
+                ranges: &[(0..0, 0..usize::MAX)],
+                ..receipt()
+            }
+            .bind(&before, &after)
+            .unwrap();
+            assert!(forged.owner.is_none());
+            let cold = TextPatch::between(&before, &after, Some(forged));
+            assert_eq!(apply(&cold, before.source, after.source), after.source);
         }
     }
 }

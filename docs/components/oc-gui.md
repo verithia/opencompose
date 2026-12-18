@@ -120,7 +120,8 @@ publication check rejects a new playback gap.
 
 ## Desktop edit publications
 
-Desktop mutations, history steps and attached agent updates use `EditReply`.
+`commands::clip_reply` builds `EditReply` for desktop mutations, history steps
+and attached agent updates.
 An edit can carry changed subtrees of the authored document and its playback
 score, together with source text splices. Its base identifies the document,
 workspace, revision, content epoch and save epoch. Splices count UTF-16 code
@@ -175,14 +176,16 @@ its original slot when an instrument moves and its gain changes together.
 The projector verifies the complete wire value before reusing a candidate.
 For a moved track, both ends resolve its placements by the track ID.
 
-For edits with known byte ranges, the staging command borrows the installed
-reader and records replacements in both the old and new coordinate systems.
-Publication checks the document stamp, the previous reader and the edited
-declaration. History and the reply then use the same ranges. The reply
-translates the outer byte offsets through the reader's UTF-16 prefix counts.
-An unrelated snapshot, including one with the same byte length, cannot claim
-that receipt. A local authored change can still affect several playback
-tracks through automation and routing. Compute those changes independently.
+On a scoped edit, history and the reply reuse the staged ranges in both
+source versions. `PublishedEdits::bind` checks the exact source buffers and
+direct reader lineage once for the authored columns and UTF-16 splices. An
+inverse can reuse the owner when its ranges match in reverse. New publication
+paths pass the same receipt to `commands::clip_reply`. If lineage is missing,
+the reply compares the full owner tables. Both paths use the same nested slot
+encoder. The reply uses the published text ranges when they still match the
+buffers, or computes a text diff otherwise.
+A local authored change can affect several playback tracks through automation
+and routing. The reply compares the lowered score separately.
 
 The reader and the installed source share a `Shared<String>` handle.
 Capture the handle for a save, an agent turn or a transaction. A journal
@@ -478,21 +481,18 @@ does not walk the project. A full replacement resets the cached count.
 
 ### Source checks and history
 
-Desktop commands and agent tools send typed placement edits to
-`state::clip_document::placement`. Both use the source writers in
-`state::clip_document::splice` to build byte replacements from `oc-dsl`
-syntax and canonical fragments while preserving the surrounding source.
-History verifies its entry and stages the restored values and ranges.
-Desktop source edits and agent text replacements refresh the installed
-reader and reconcile parser IDs with the live document. These paths share
-candidate verification in `state::clip_document`.
-The reader refresh and the typed project must cover the same owner on the
-exact installed base. Candidate verification compares the owner's canonical
-text, checks the canonical size limit and verifies diagnostics. When prior
-diagnostics cannot cover the change, validation reads the refreshed document.
-An unsupported owner, a change outside the allowed declarations or an
-unbound source takes the complete verification path. The candidate then
-prepares playback and records any gap.
+Put new clip edit rules in `oc_dsl::authored`. `authored::ops::Editor` stages
+typed changes against the checked session. Desktop and agent placement
+commands share `state::clip_document::placement` and the bounded source
+writers in `state::clip_document::splice`. Source edits refresh the installed
+reader and reconcile parser IDs with the live document. Each path verifies
+through `state::clip_document::Candidate`, which ties the typed edit and the
+reader refresh to the same owner on the exact installed base. It checks
+canonical text, the size limit and diagnostics before preparing playback.
+Scoped validation can reuse findings whose spans survive the replacement.
+Detached text, unsupported owners and edits outside the retained scope use
+complete verification. A formatting edit can reuse playback when both the
+typed owner and identity watermark fit the installed predecessor.
 
 `state::clip_document::publication` rechecks the live document and applies
 the caller's policy.
@@ -508,24 +508,24 @@ the matching installed reader and validates detached source separately.
 Provisional writes enter review when they advance the content epoch. Taking
 back a failed review requires that tool's source, revision, content epoch
 and owned batch to match under the project lock.
-`agent_api::edit_publication` checks publication stamps before attaching
-tool summaries or sending a score edit to automatic review. Clip summaries
-compare the installed authored document and its displaced base.
-Local edits and their inverses use the verified owners. Structural changes
-use the authored change summary. The agent attaches the facts only while the
-tool's publication revision and content epoch still match.
+`oc_dsl::change::describe_authored_edit` classifies scoped changes using
+verified owners and indexed clip users. `describe_authored` applies the same
+rules after comparing the authored trees. Both return a `ChangeSet`. Score
+history uses `oc_dsl::diff::ProjectPatch` over `ast::Project`.
+`agent_api::edit_publication` attaches summaries only while the tool's
+publication revision and content epoch match.
 
 `state::clip_document::inspection` owns declaration discovery, placement use
 counts and the index built on the first indexed read. Agent tools use these
 facts to build operation paths, paginate results and write JSON replies.
 
-A scoped candidate records the preceding source snapshot with a weak
-reference. Its byte ranges serve history and the desktop reply when both
-publication endpoints match. Matching canonical owner text lets validation
-reuse findings whose spans survive the rewrite. Findings inside the edited
-bytes require a fresh check. The candidate retains playback only when the
-typed owner and identity watermark fit the exact installed predecessor.
-History restores the target identities even when its canonical text matches.
+`state::clip_document::delta` records authored values, source ranges and
+identity evidence. `state::clip_document::history` verifies both ends of a
+local step before installation and restores the target identities even when
+canonical text matches. Its `checkpoints` module selects replay bases and
+verifies the [adjacent checkpoint fallback](#desktop-edit-publications)
+before the journal head can use it. The scoped delta tests cover corrupt
+endpoints, signed-zero values and a move across untouched declarations.
 
 The first provisional edit prepares one typed reverse change for the
 journal entry and the description-free rollback entry. The batch tracks the
@@ -543,15 +543,10 @@ The editor keeps the original route destination and tap. Changing either
 requires a new routing check. The shared reader is bound to a publication,
 so a replacement with the same byte length still invalidates old edits.
 
-A move between rows updates the source and destination together. The
-indexed reader checks the placement, its inline content and all retained
-siblings. The two splices stay separate even when they enclose a long
-stretch of unchanged source. Agent moves, undo, redo and review rewind carry
-the same source range receipt as desktop edits. The desktop uses the UTF-16
-index when the receipt matches the source buffers and reader snapshots. It
-can scan the published ranges or compute a text diff when it cannot reuse the
-index. If a command reply misses its base, the desktop can recover a current
-committed snapshot of the same document. It applies the command's selection
-only when the recovered revision and content epoch match the reply.
-Inside a transaction the history entry spans the whole batch, while a step's
-inverse and its desktop reply describe only that step.
+A row transfer stages both declarations together and keeps the two splices
+separate. Inside a transaction, the journal entry spans the whole batch. The
+step's inverse and `EditReply` describe that step. Agent moves, undo, redo
+and review rewind carry the same receipt as desktop edits. If a reply misses
+its base, the desktop can recover a current committed snapshot of the same
+document. It applies the command's selection only when the recovered
+revision and content epoch match the reply.

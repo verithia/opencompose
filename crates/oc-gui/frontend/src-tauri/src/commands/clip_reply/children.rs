@@ -57,7 +57,7 @@ fn extra_ranges(longer: &[Value], shorter: &[Value]) -> Option<Vec<(usize, usize
         let count = longer[cursor..]
             .iter()
             .take(remaining.saturating_add(1))
-            .position(|previous| previous == value)?;
+            .position(|previous| wire_eq(previous, value))?;
         if count != 0 {
             if ranges.len() == MAX_SPLICE_RANGES {
                 return None;
@@ -76,43 +76,69 @@ fn extra_ranges(longer: &[Value], shorter: &[Value]) -> Option<Vec<(usize, usize
     Some(ranges)
 }
 
-pub(super) fn change(before: &Value, after: Value) -> Change {
+/// JSON number equality folds the sign of floating-point zero.
+pub(super) fn wire_eq(before: &Value, after: &Value) -> bool {
+    match (before, after) {
+        (Value::Number(a), Value::Number(b)) => {
+            a == b && (!a.is_f64() || a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| wire_eq(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|((key, a), (other_key, other_value))| {
+                    let b = if key == other_key {
+                        Some(other_value)
+                    } else {
+                        b.get(key)
+                    };
+                    b.is_some_and(|b| wire_eq(a, b))
+                })
+        }
+        (a, b) => a == b,
+    }
+}
+
+pub(super) fn change(before: &Value, after: Value) -> Option<Change> {
     match (before, after) {
         (Value::Object(a), Value::Object(b)) => {
-            let remove = a.keys().filter(|k| !b.contains_key(*k)).cloned().collect();
-            let put = b
+            let remove: Vec<_> = a.keys().filter(|k| !b.contains_key(*k)).cloned().collect();
+            let put: Vec<_> = b
                 .into_iter()
                 .filter_map(|(key, value)| {
                     let edit = match a.get(&key) {
-                        Some(old) if old == &value => return None,
-                        Some(old) => change(old, value),
+                        Some(old) => change(old, value)?,
                         None => Change::Set(value),
                     };
                     Some((key, edit))
                 })
                 .collect();
-            Change::Fields { remove, put }
+            (!remove.is_empty() || !put.is_empty()).then_some(Change::Fields { remove, put })
         }
         (Value::Array(a), Value::Array(mut b)) => {
-            let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            let start = a.iter().zip(&b).take_while(|(x, y)| wire_eq(x, y)).count();
+            if start == a.len() && start == b.len() {
+                return None;
+            }
             let tail = a[start..]
                 .iter()
                 .rev()
                 .zip(b[start..].iter().rev())
-                .take_while(|(x, y)| x == y)
+                .take_while(|(x, y)| wire_eq(x, y))
                 .count();
             let old_middle = &a[start..a.len() - tail];
             let end = b.len() - tail;
             let new_middle = &b[start..end];
             if old_middle.len() == new_middle.len() {
                 if new_middle.len() > 1 {
-                    return sequence::project(a, b, start, tail);
+                    return Some(sequence::project(a, b, start, tail));
                 }
                 let put = b
                     .drain(start..end)
-                    .map(|v| (start, change(&a[start], v)))
+                    .filter_map(|v| Some((start, change(&a[start], v)?)))
                     .collect();
-                return Change::Items { len: a.len(), put };
+                return Some(Change::Items { len: a.len(), put });
             }
             let removing = a.len() > b.len();
             let extra = if removing {
@@ -121,7 +147,7 @@ pub(super) fn change(before: &Value, after: Value) -> Change {
                 extra_ranges(new_middle, old_middle)
             };
             let Some(extra) = extra else {
-                return sequence::project(a, b, start, tail);
+                return Some(sequence::project(a, b, start, tail));
             };
             if extra.len() > 1 {
                 let mut inserted = 0;
@@ -138,20 +164,20 @@ pub(super) fn change(before: &Value, after: Value) -> Change {
                         (base, 0, values)
                     })
                     .collect();
-                return Change::SpliceRanges {
+                return Some(Change::SpliceRanges {
                     len: a.len(),
                     ranges,
-                };
+                });
             }
             let insert = b.drain(start..b.len() - tail).collect();
-            Change::Splice {
+            Some(Change::Splice {
                 len: a.len(),
                 start,
                 remove: a.len() - start - tail,
                 insert,
-            }
+            })
         }
-        (_, value) => Change::Set(value),
+        (before, after) => (!wire_eq(before, &after)).then_some(Change::Set(after)),
     }
 }
 
@@ -203,10 +229,8 @@ impl Slots {
             ) else {
                 return true;
             };
-            if a != b {
-                slots
-                    .edits
-                    .push(Edit(i, change(&a, b), (from != i).then_some(from)));
+            if let Some(edit) = change(&a, b) {
+                slots.edits.push(Edit(i, edit, (from != i).then_some(from)));
             } else if from != i {
                 slots.shift(from, i);
             }
@@ -287,7 +311,7 @@ mod tests {
 
     #[test]
     fn sparse_splices_require_a_subsequence_and_bound_range_count() {
-        let edited = change(&json!([1, 2, 3, 4]), json!([1, 20, 4]));
+        let edited = change(&json!([1, 2, 3, 4]), json!([1, 20, 4])).unwrap();
         assert!(matches!(
             edited,
             Change::Order { len: 4, slots, values } if values.is_empty()
@@ -298,5 +322,18 @@ mod tests {
             .collect();
         let after = vec![json!(1); MAX_SPLICE_RANGES + 1];
         assert!(extra_ranges(&before, &after).is_none());
+    }
+
+    #[test]
+    fn surrounded_insertions_cannot_reuse_the_opposite_sign_of_zero() {
+        let old = json!([{"pan": -0.0}, "tail"]);
+        let new = json!([{"pan": 0.0}, "inserted", "tail"]);
+        let delta = change(&old, new).unwrap();
+        let wire = serde_json::to_string(&delta).unwrap();
+        assert!(
+            wire.contains(r#"["pan",{"Set":0.0}]"#) && wire.contains(r#""shifted":[[1,2,1]]"#),
+            "{wire}"
+        );
+        assert!(!wire.contains("tail"), "{wire}");
     }
 }

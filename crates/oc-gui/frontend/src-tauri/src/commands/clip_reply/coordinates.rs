@@ -1,5 +1,4 @@
-//! Equal musical time does not imply identical editor coordinates. Inspect the
-//! fields where the score's musical equality deliberately erases spelling.
+//! Inspect the score fields where musical equality erases wire differences.
 use crate::state::clip_document::same_position;
 use oc_dsl::{ast::*, position::Position};
 
@@ -66,6 +65,12 @@ fn gain(a: &[GainAutomation], b: &[GainAutomation]) -> bool {
 
 pub(super) fn bus(a: &Bus, b: &Bus) -> bool {
     a.routes_explicit == b.routes_explicit
+        && a.volume_db.to_bits() == b.volume_db.to_bits()
+        && a.route_entries.iter().zip(&b.route_entries).all(|(a, b)| {
+            a.pan.to_bits() == b.pan.to_bits()
+                && a.level.amount.to_bits() == b.level.amount.to_bits()
+                && a.level.percent.map(f64::to_bits) == b.level.percent.map(f64::to_bits)
+        })
         && gain(&a.gain_automation, &b.gain_automation)
         && a.automation
             .iter()
@@ -73,19 +78,30 @@ pub(super) fn bus(a: &Bus, b: &Bus) -> bool {
             .all(|(a, b)| lane(a, b))
 }
 
+// The slot's typed equality already checks route counts and all other fields.
+fn mix(a: &MixState, b: &MixState) -> bool {
+    a.volume_db.to_bits() == b.volume_db.to_bits()
+        && a.pan.to_bits() == b.pan.to_bits()
+        && a.sends.iter().zip(&b.sends).all(|(a, b)| {
+            a.amount.to_bits() == b.amount.to_bits() && a.pan.to_bits() == b.pan.to_bits()
+        })
+}
+
 pub(super) fn track(a: &Track, b: &Track) -> bool {
-    a.phrases.iter().zip(&b.phrases).all(|(a, b)| {
-        optional(a.time_range.as_ref(), b.time_range.as_ref(), range)
-            && notes(&a.events, &b.events)
-            && controllers(&a.controllers, &b.controllers)
-    }) && a.patterns.iter().zip(&b.patterns).all(|(a, b)| {
-        optional(a.time_range.as_ref(), b.time_range.as_ref(), range)
-            && controllers(&a.controllers, &b.controllers)
-    }) && a
-        .inline_patterns
-        .iter()
-        .zip(&b.inline_patterns)
-        .all(|(a, b)| pattern(a, b))
+    mix(&a.mix, &b.mix)
+        && a.phrases.iter().zip(&b.phrases).all(|(a, b)| {
+            optional(a.time_range.as_ref(), b.time_range.as_ref(), range)
+                && notes(&a.events, &b.events)
+                && controllers(&a.controllers, &b.controllers)
+        })
+        && a.patterns.iter().zip(&b.patterns).all(|(a, b)| {
+            optional(a.time_range.as_ref(), b.time_range.as_ref(), range)
+                && controllers(&a.controllers, &b.controllers)
+        })
+        && a.inline_patterns
+            .iter()
+            .zip(&b.inline_patterns)
+            .all(|(a, b)| pattern(a, b))
         && a.pattern_clips()
             .zip(b.pattern_clips())
             .all(|(a, b)| range(&a.time_range, &b.time_range))

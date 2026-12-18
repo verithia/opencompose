@@ -1,5 +1,5 @@
-//! Match moved events and instruments by authored ID. Unkeyed arrays
-//! reuse exact values. A key is only a candidate for recursive comparison.
+//! Match moved events and instruments by authored ID or the original value.
+//! Either key is only a candidate for recursive wire comparison.
 use super::{Change, Edit, HashMap, Slots, Value, change};
 
 #[derive(PartialEq, Eq, Hash)]
@@ -60,14 +60,12 @@ pub(super) fn project(old: &[Value], mut new: Vec<Value>, start: usize, tail: us
             values.push(new[to].take());
             continue;
         };
-        if old[from] == new[to] {
-            slots.shift(from, to);
+        if let Some(edit) = change(&old[from], new[to].take()) {
+            slots
+                .edits
+                .push(Edit(to, edit, (from != to).then_some(from)));
         } else {
-            slots.edits.push(Edit(
-                to,
-                change(&old[from], new[to].take()),
-                (from != to).then_some(from),
-            ));
+            slots.shift(from, to);
         }
     }
     if tail != 0 && old_end != end {
@@ -106,7 +104,7 @@ mod tests {
         let mut new = json!([b, a]);
         new[0]["gain"] = json!(3);
         new[1]["gain"] = json!(4);
-        let wire = serde_json::to_value(change(&old, new)).unwrap();
+        let wire = serde_json::to_value(change(&old, new).unwrap()).unwrap();
         let edits = &wire["Order"]["slots"]["edits"];
         assert_eq!(edits[0][2], 1);
         assert_eq!(edits[1][2], 0);
@@ -121,7 +119,7 @@ mod tests {
         let mixed = json!([performance, 3, 5, 6, 7]);
         for after in [moved, mixed] {
             for (a, b) in [(&old, &after), (&after, &old)] {
-                let edit = change(a, b.clone());
+                let edit = change(a, b.clone()).unwrap();
                 let wire = serde_json::to_string(&edit).unwrap();
                 assert!(wire.len() < 240, "{}", wire.len());
                 assert!(!wire.contains("notes"));
@@ -158,7 +156,7 @@ mod tests {
         );
         let kept = Value::Array(vec![json!({"retained":1}); count]);
         for (a, b) in [(&many, &kept), (&kept, &many)] {
-            let edit = change(a, b.clone());
+            let edit = change(a, b.clone()).unwrap();
             let wire = serde_json::to_string(&edit).unwrap();
             assert!(!wire.contains("retained"));
             assert!(wire.len() < count * 24);

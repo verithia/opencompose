@@ -105,7 +105,7 @@ impl Slots {
                     || old[i] != *value
                         && matches!(
                             (serde_json::to_value(&old[i]), serde_json::to_value(value)),
-                            (Ok(a), Ok(b)) if a == b
+                            (Ok(a), Ok(b)) if children::wire_eq(&a, &b)
                         )
             }) else {
                 slots.changed.push(to);
@@ -199,18 +199,15 @@ impl Patch {
         after: View<'_>,
         known_source_edits: Option<source::PublishedEdits<'_>>,
     ) -> Box<Self> {
+        let source_edits = known_source_edits.and_then(|receipt| receipt.bind(&before, &after));
         let documents = before.authored.zip(after.authored);
         let reuse_dormant = documents.is_some_and(|(old, new)| {
             !old.dormant_hosted_automation.is_empty()
                 && old.dormant_hosted_automation == new.dormant_hosted_automation
         });
         let (authored, placements) = if let Some((old, new)) = documents {
-            let local = known_source_edits.as_ref().and_then(|receipt| {
-                let (owner, ranges) = new.local_edit_from(old)?;
-                (receipt.ranges(&before, &after)? == ranges).then_some(owner)
-            });
             let (old, new) = (&old.project, &new.project);
-            let authored = if let Some(owner) = local {
+            let authored = if let Some(owner) = source_edits.as_ref().and_then(|edit| edit.owner) {
                 use oc_dsl::authored::EditOwner;
                 let mut columns = Columns {
                     headers: headers::Headers::authored(old, new),
@@ -247,7 +244,12 @@ impl Patch {
                         },
                     ),
                     presets: Slots::nested(&old.presets, &new.presets, |x| x.id, |_, _| true),
-                    buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
+                    buses: Slots::nested(
+                        &old.buses,
+                        &new.buses,
+                        |x| x.id,
+                        |a, b| Shared::ptr_eq(a, b) || a.mix.same_spelling(&b.mix),
+                    ),
                     definitions: Slots::nested(
                         &old.clips,
                         &new.clips,
@@ -326,7 +328,7 @@ impl Patch {
                 coordinates::pattern,
             ),
         };
-        let text = source::TextPatch::between(&before, &after, known_source_edits);
+        let text = source::TextPatch::between(&before, &after, source_edits);
         Box::new(Self {
             base,
             authored,

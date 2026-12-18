@@ -87,10 +87,24 @@ fn assert_source(reply: &Value, before: &str, after: &str) {
 
 fn assert_transfer_reply(state: &AppState, before: &PublicationBase, edit: &ScopedClipEdit) {
     let inner = state.lock_inner();
+    let after = View {
+        authored: inner.authored.as_ref(),
+        score: &inner.project,
+        source: &inner.dsl_source,
+    };
+    let bound = PublishedEdits::capture(before.stamp, &edit.previous, &inner)
+        .unwrap()
+        .bind(&edit.previous_view(), &after)
+        .unwrap();
+    assert_eq!(bound.owner, Some(authored::EditOwner::Tracks(0, 1)));
     take_extent_calls();
     let wire =
         serde_json::to_value(PublicationBase::reply(&inner, Some(before), Some(edit))).unwrap();
     assert_eq!(take_extent_calls(), 0, "the exact edit supplies the extent");
+    assert_eq!(
+        wire["edit_patch"]["authored"]["tracks"]["changed"],
+        json!([0, 1])
+    );
     assert_eq!(
         wire["edit_patch"]["text_edits"].as_array().unwrap().len(),
         2
@@ -134,7 +148,15 @@ fn review_rewind_keeps_the_transfer_receipt_when_it_restores_the_batch_base() {
     );
     let rewound = written.undo(&mut state.lock_inner(), "agent").unwrap();
     assert_eq!(rewound.document.dsl.as_str(), SONG);
-    assert_transfer_reply(&state, &before, rewound.clip_edit.as_deref().unwrap());
+    let edit = rewound.clip_edit.as_deref().unwrap();
+    {
+        let inner = state.lock_inner();
+        let old = edit.previous.authored.as_ref().unwrap();
+        let new = inner.authored.as_ref().unwrap();
+        assert!(new.local_edit_from(old).is_none());
+        assert!(old.local_edit_from(new).is_some());
+    }
+    assert_transfer_reply(&state, &before, edit);
     assert!(written.undo(&mut state.lock_inner(), "agent").is_err());
 }
 

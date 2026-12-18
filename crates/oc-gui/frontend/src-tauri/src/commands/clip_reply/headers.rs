@@ -17,7 +17,7 @@ impl Headers {
         if std::ptr::eq(old, new) {
             self.0.push((name, None));
         } else if let (Ok(a), Ok(b)) = (serde_json::to_value(old), serde_json::to_value(new)) {
-            self.0.push((name, (a != b).then(|| change(&a, b))));
+            self.0.push((name, change(&a, b)));
         }
     }
 }
