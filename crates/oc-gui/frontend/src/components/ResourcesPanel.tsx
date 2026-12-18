@@ -2,6 +2,7 @@ import { type JSX, createEffect, createMemo, createResource, createSignal, For, 
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
+import { editorShortcutTarget } from "../stores/commands";
 import { commandAriaKeyShortcuts, commandBindingLabel } from "../stores/keymap";
 import { sampleCredentialsChanged } from "../stores/sampleCredentials";
 import {
@@ -233,11 +234,12 @@ function ProviderResources(props: { query: string }) {
 }
 
 export function ResourcesToggle() {
-  // The panel answers to whatever key the user bound to the command.
   const command = "view.togglePianoRoll";
-  const shortcut = () => commandBindingLabel(command);
+  const hasShortcut = () => editorShortcutTarget() === "resources";
+  const shortcut = () => hasShortcut() ? commandBindingLabel(command) : undefined;
   return <button type="button" class="toolbar-btn text-btn" aria-expanded={panelStore.resourcesOpen()}
-    aria-controls="resources-panel" aria-keyshortcuts={commandAriaKeyShortcuts(command)} aria-label={t("resources.title")}
+    aria-controls="resources-panel" aria-keyshortcuts={hasShortcut() ? commandAriaKeyShortcuts(command) : undefined}
+    aria-label={t("resources.title")}
     title={shortcut() ? t("resources.titleShortcut", { key: shortcut()! }) : t("resources.title")}
     classList={{ active: panelStore.resourcesOpen() }}
     onClick={panelStore.toggleResources}>

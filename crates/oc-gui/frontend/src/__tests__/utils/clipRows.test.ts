@@ -3,6 +3,7 @@ import { clipPosition, clipRows, reusableClips } from "../../utils/clipRows";
 import { createProjectClock } from "../../utils/projectClock";
 import { expand } from "../../stores/editSubtree";
 import { indexClipUses } from "../../utils/clipUses";
+import { changedSlots } from "../../utils/retainedSlots";
 
 const at = (bar: number, beat: number, subdivision = 0) => ({ bar, beat, subdivision });
 const clock = createProjectClock({
@@ -78,6 +79,78 @@ describe("authored timeline rows", () => {
     expect(after[20].placements).toBe(before[20].placements);
     expect(after[20].muted).toBe(true);
     expect(clipRows({ ...project, tracks: changed }, countedClock, after)).toBe(after);
+  });
+
+  it("projects only the changed slot on a same-row move or mute and shares placements on a row mute", () => {
+    const quarterAt = vi.fn(clock.quarterAt);
+    const counted = { ...clock, quarterAt };
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const clips = [{ id: 3, name: "Theme", content: { Instrument: {} } }];
+    const placements = Array.from({ length: 128 }, (_, i) => ({
+      id: 10 + i, muted: false, pass, content: { Shared: { id: 3, name: "Theme" } },
+    }));
+    const tracks = [{ id: 1, name: "Lead", muted: false, placements }, { id: 2, name: "Empty", muted: false, placements: [] }];
+    const project = { tracks, clips, buses: [] };
+    const before = clipRows(project, counted);
+    quarterAt.mockClear();
+    const mutedTrack = { ...tracks[0], muted: true };
+    const mutedTracks = expand(tracks, [mutedTrack], { length: 2, changed: [0] })!;
+    const mutedRow = clipRows({ ...project, tracks: mutedTracks }, counted, before);
+    expect(mutedRow[0].muted).toBe(true);
+    expect(mutedRow[0].placements).toBe(before[0].placements);
+    expect(quarterAt).not.toHaveBeenCalled();
+
+    let currentTracks = mutedTracks;
+    let currentRows = mutedRow;
+    for (const item of [
+      { ...placements[14], pass: { ...pass, start: at(1, 2) } },
+      { ...placements[14], pass: { ...pass, start: at(1, 2) }, muted: true },
+    ]) {
+      const current = currentTracks[0];
+      const nextPlacements = expand(current.placements, [item], { length: placements.length, changed: [14] })!;
+      const after = expand(currentTracks, [{ ...current, placements: nextPlacements }], { length: 2, changed: [0] })!;
+      quarterAt.mockClear();
+      const rows = clipRows({ ...project, tracks: after }, counted, currentRows);
+      expect(quarterAt).toHaveBeenCalledTimes(2);
+      expect(rows).toEqual(clipRows({ ...project, tracks: after }, clock));
+      expect(rows[0].placements[14]).toMatchObject({ id: 24, start: 1, muted: item.muted });
+      expect(rows[0].placements[15]).toBe(currentRows[0].placements[15]);
+      expect(rows[1]).toBe(before[1]);
+      expect(changedSlots(currentRows[0].placements, rows[0].placements)).toEqual([14]);
+      currentRows = rows;
+      currentTracks = after;
+    }
+  });
+
+  it("falls back if raw and projected slots differ or a slot changes its definition binding", () => {
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const theme = { id: 1, name: "Theme", content: { Instrument: {} } };
+    const spare = { id: 2, name: "Spare", content: { Instrument: {} } };
+    const plays = (id: number, clip: number, name: string) => ({
+      id, name, pass, content: { Shared: { id: clip, name } },
+    });
+    const placements = [plays(10, 3, "Missing"), plays(11, 1, "Theme"), plays(12, 2, "Spare")];
+    const track = { id: 4, name: "Lead", placements };
+    const project = { tracks: [track], clips: [theme, spare], buses: [] };
+    const before = clipRows(project, clock);
+    expect(before[0].placements.map(item => item.id)).toEqual([11, 12]);
+    const updated = { ...placements[1], name: "Updated" };
+    const sparse = expand(placements, [updated], { length: 3, changed: [1] })!;
+    const unresolved = { ...project, tracks: [{ ...track, placements: sparse }] };
+    const after = clipRows(unresolved, clock, before);
+    expect(after).toEqual(clipRows(unresolved, clock));
+    expect(after[0].placements.map(item => item.label)).toEqual(["Updated", "Spare"]);
+    expect(after[0].placements[1]).toBe(before[0].placements[1]);
+
+    const resolved = expand(sparse, [plays(10, 1, "Theme")], { length: 3, changed: [0] })!;
+    const all = { ...project, tracks: [{ ...track, placements: resolved }] };
+    const present = clipRows(all, clock, after);
+    const rebound = expand(resolved, [plays(10, 2, "Spare")], { length: 3, changed: [0] })!;
+    const reboundProject = { ...project, tracks: [{ ...track, placements: rebound }] };
+    const next = clipRows(reboundProject, clock, present);
+    expect(next).toEqual(clipRows(reboundProject, clock));
+    expect(next[0].placements.map(item => item.clipId)).toEqual([2, 1, 2]);
+    expect(next[0].placements[2]).toBe(present[0].placements[2]);
   });
 
   it("refreshes renamed and missing bindings while retaining unrelated definition and row identities", () => {
@@ -186,6 +259,9 @@ describe("authored timeline rows", () => {
     expect(inspected).not.toHaveBeenCalled();
     expect(count).toBe(128);
     expect(firstUse?.item.id).toBe(11);
+    expect(uses.row(1)).toBe(after[0]);
+    expect(uses.row(64)).toBe(before[63]);
+    expect(uses.row(128)).toBe(after[127]);
     expect(uses.byPlacement.get(73)).toBe(retained);
     expect(uses.byPlacement.get(10)?.rowIndex).toBe(127);
     expect(uses.byClip.get(1)?.at(-1)?.item).toBe(moved);
@@ -193,6 +269,12 @@ describe("authored timeline rows", () => {
     const reordered = index([after[127], ...after.slice(0, 127)]);
     expect(reordered.byClip.first(1)?.rowIndex).toBe(0);
     expect(reordered.byClip.get(1)?.slice(0, 2).map(use => use.item.id)).toEqual([137, 10]);
+    expect(reordered.row(128)).toBe(after[127]);
+
+    const removed = index([after[127], ...after.slice(1, 127)]);
+    expect(removed.row(1)).toBeUndefined();
+    expect(removed.byPlacement.has(1000)).toBe(false);
+    expect(removed.byClip.count(1)).toBe(128);
   });
 
   it("moves shared clip invalidation to the new row without changing an earlier snapshot", () => {

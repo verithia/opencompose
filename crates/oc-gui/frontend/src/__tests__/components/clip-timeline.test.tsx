@@ -90,9 +90,11 @@ it("retains row, placement and thumbnail nodes through selection and metadata ed
   const thumbnail = first.querySelector("svg path");
   first.focus();
   const query = vi.spyOn(ClipSpanIndex.prototype, "query");
+  const uses = store.authoredClipUses();
   fireEvent.click(overlay, { detail: 1 });
   expect(overlay).toHaveAttribute("aria-pressed", "true");
   expect(overlay).toHaveFocus();
+  expect(store.authoredClipUses()).toBe(uses);
   first.focus();
 
   const { project } = snapshot.authored;
@@ -1523,16 +1525,13 @@ it("protects the edited note from placement commands until the field is clean", 
   expect(labels()).toEqual([{ base, edit: { action: "placement_mute", id: 4, muted: true } }]);
 });
 
-it("allows the note form to apply and keeps its write reserved across navigation", async () => {
+it("keeps an immediate note edit reserved across navigation", async () => {
   store.setSelectedPlacementId(4);
   render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
-  // Exact note fields describe an explicit selection.
-  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
-  fireEvent.click(screen.getByRole("button", { name: "Note details" }));
-  fireEvent.input(screen.getByLabelText("Velocity"), { target: { value: "86" } });
+  const note = document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!;
   let finish!: () => void;
   invokeMock.mockImplementationOnce(() => new Promise(done => { finish = () => done(fixture(2)); }));
-  fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+  fireEvent.keyDown(note, { key: "Delete" });
   expect(invokeMock).toHaveBeenCalledWith("clip_notes", expect.anything());
   fireEvent.contextMenu(placement(6));
   expect(store.selectedPlacementId()).toBe(6);
@@ -1543,7 +1542,7 @@ it("allows the note form to apply and keeps its write reserved across navigation
   finish();
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   expect(store.selectedPlacementId()).toBe(6);
-  expect(screen.getByLabelText("Velocity")).toBeEnabled();
+  expect(store.clipMenuPending()).toBe(false);
 });
 
 it("keeps label edits out of a pending route change, including a captured menu action", async () => {
@@ -1710,6 +1709,34 @@ it("pins a revealed row before the observer reports it", async () => {
   store.setSelectedPlacementId(11);
   window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id: 11 } }));
   await waitFor(() => expect(placement(11)).toBeVisible());
+});
+
+it("reveals a transferred occurrence in its new row while retaining other uses of the same clip", async () => {
+  const show = rowsObserver();
+  const { container } = render(() => <ClipTimeline />);
+  const firstRow = container.querySelector('[data-clip-row="5"]')!;
+  const secondRow = container.querySelector('[data-clip-row="7"]')!;
+  show(firstRow, true);
+  await waitFor(() => expect(placement(4)).toBeVisible());
+  const overlay = placement(6);
+  const { project } = snapshot.authored;
+  const [opening, target] = project.tracks;
+  const [moved, other] = opening.placements;
+  const tracks = [{ ...opening, placements: [other] }, {
+    ...target, placements: [{ ...moved, name: "Transferred" }],
+  }];
+  expect(store.applyExternalSnapshot({ ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks } },
+  })).toBe(true);
+  expect(placement(4)).toBeNull();
+  expect(placement(6)).toBe(overlay);
+
+  store.setSelectedPlacementId(4);
+  window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id: 4 } }));
+  await waitFor(() => expect(secondRow).toContainElement(placement(4)));
+  expect(placement(4)).toHaveAccessibleName(/Transferred/);
+  expect(placement(4)).toHaveAttribute("aria-pressed", "true");
+  expect(overlay).toHaveAttribute("aria-pressed", "false");
 });
 
 it("does not read a remote placement's span while scrolling the row window", async () => {

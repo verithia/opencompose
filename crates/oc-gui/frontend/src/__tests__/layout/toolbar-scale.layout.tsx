@@ -10,7 +10,7 @@
  *
  * Run with `npm run layout-check`.
  */
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { render, waitFor } from "@solidjs/testing-library";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -25,6 +25,7 @@ import { ClipTimeline } from "../../components/ClipTimeline";
 import { Timeline } from "../../components/Timeline";
 import { Brand } from "../../components/Brand";
 import { AiPanel } from "../../components/AiPanel";
+import { indexClipUses } from "../../utils/clipUses";
 
 const STYLE_ROOT = path.resolve(process.cwd(), "src/styles");
 const WINDOW_WIDTH = 1400;
@@ -272,6 +273,9 @@ describe("the toolbar at a large interface scale", () => {
 
 
 function mockStackRow() {
+  const index = indexClipUses();
+  const uses = vi.spyOn(store, "authoredClipUses").mockImplementation(() => index(store.authoredRows()));
+  onTestFinished(() => { uses.mockRestore(); });
   return vi.spyOn(store, "authoredRows").mockReturnValue([{
     id: 1, name: "Row", muted: false, placements: [{
       id: 2, clipId: 3, shared: true, label: "Stack", clipName: "Stack", kind: "notes",

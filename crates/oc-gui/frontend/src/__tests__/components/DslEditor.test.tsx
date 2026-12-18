@@ -370,12 +370,15 @@ it("keeps the rejected position available for correction without retrying", asyn
   expect(moves()).toHaveLength(1);
 });
 
-it.each(["replace", "remove", "revision", "select"])("clears a pending position on %s", async action => {
+it.each(["replace", "remove", "revision", "cancel and select"])("clears a pending position on %s", async action => {
   const { form, select, position, move, revision } = prepareSecondMove();
   if (action === "replace") {
     invokeMock.mockImplementation(async command => command === "clip_project" ? twoUses(revision) : makeSnapshot());
     await store.openFile("/new.ocp");
-  } else if (action === "select") {
+  } else if (action === "cancel and select") {
+    expect(select).toBeDisabled();
+    fireEvent.keyDown(position, { key: "Escape" });
+    expect(select).toBeEnabled();
     fireEvent.change(select, { target: { value: "21" } });
   } else if (action === "revision") {
     const updated = twoUses(revision + 1);

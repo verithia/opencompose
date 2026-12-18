@@ -13,6 +13,9 @@ type ClipGroup = {
 export function indexClipUses() {
   let indexed = new Map<number, IndexedRow>();
   let previous: ClipRow[] = [];
+  const row = (id: number) => indexed.get(id)?.row;
+  // Placement IDs are document-wide. A shared clip still has a separate ID
+  // for each use of it.
   const byPlacement = new Map<number, ClipUse>();
   const groups = new Map<number, ClipGroup>();
   const byClip = {
@@ -99,6 +102,6 @@ export function indexClipUses() {
       indexed = next;
     }
     previous = rows;
-    return { byPlacement, byClip };
+    return { row, byPlacement, byClip };
   };
 }

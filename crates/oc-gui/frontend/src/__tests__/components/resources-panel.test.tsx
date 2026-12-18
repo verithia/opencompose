@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/te
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { OpenedClips } from "../../components/OpenedClips";
 import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
+import { Toolbar } from "../../components/Toolbar";
 import { localSampleAdd } from "../../stores/api";
 import {
   closeNewClip, closeProviderSearch, importResourceSample, newClipRequest, openNewClip, placeResource,
@@ -15,8 +16,9 @@ import { notifySampleCredentialsChanged } from "../../stores/sampleCredentials";
 import { panelStore } from "../../stores/panels";
 import { preferencesUi } from "../../stores/preferencesUi";
 import { store } from "../../stores/project";
+import { recordStore } from "../../stores/record";
 import { projectClock } from "../../utils/projectClock";
-import { expectInvoked, invokeMock, makeSnapshot } from "../setup";
+import { expectInvoked, invokeMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 
 const dawn = { id: 3, name: "Dawn", authored_length: { num: 4, den: 1 },
   content: { Instrument: { instruments: [] } } };
@@ -98,7 +100,7 @@ afterEach(() => {
 
 it("opens with R outside fields, lists top-level clips and searches in recent order", () => {
   store.selectPlacement(11);
-  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  render(() => <><ResourcesToggle /><ResourcesDock /><div contenteditable="true" tabIndex={0}>Editable text</div></>);
   window.addEventListener("keydown", dispatchKeydown);
   try {
     fireEvent.keyDown(document.body, { key: "r" });
@@ -109,6 +111,10 @@ it("opens with R outside fields, lists top-level clips and searches in recent or
     const search = panel.getByRole("searchbox");
     search.focus();
     fireEvent.keyDown(search, { key: "r" });
+    expect(panelStore.resourcesOpen()).toBe(true);
+    const editable = screen.getByText("Editable text");
+    editable.focus();
+    fireEvent.keyDown(editable, { key: "r" });
     expect(panelStore.resourcesOpen()).toBe(true);
     fireEvent.input(search, { target: { value: "dawn" } });
     expect(panel.queryByRole("button", { name: /Wind/ })).toBeNull();
@@ -432,6 +438,54 @@ it("builds the toggle's tooltip and shortcut from the command binding", () => {
   expect(toggle).toHaveAttribute("aria-keyshortcuts", "Meta+Shift+J Control+Shift+J");
   i18n.setLocale("ja");
   expect(toggle).toHaveAttribute("title", "リソース（Cmd/Ctrl+Shift+J）");
+});
+
+it("reserves the recording shortcut and toolbar button through a pending take command", async () => {
+  onTestFinished(recordStore.dispose);
+  const armed = { armed: "Keys", recording: false };
+  let settle!: (record: { armed: string | null; recording: boolean }) => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation((command, args) => {
+    if (command === "start_recording" || command === "stop_recording")
+      return new Promise(done => { settle = record => done({ ...TRANSPORT_STOPPED(), record }); });
+    return fallback(command, args);
+  });
+  render(() => <Toolbar />);
+  const toggle = screen.getByRole("button", { name: "Resources" });
+  const record = screen.getByRole("button", { name: "Record (R)" });
+  const key = (repeat = false) => dispatchKeydown(new KeyboardEvent("keydown", { key: "r", repeat }));
+  expect(toggle).toHaveAttribute("aria-keyshortcuts", "R");
+
+  recordStore.adoptRecord(armed);
+  expect(toggle).not.toHaveAttribute("aria-keyshortcuts");
+  expect(toggle).toHaveAttribute("title", "Resources");
+  expect(key()).toBe(true);
+  expect(record).toBeDisabled();
+  expect(key()).toBe(true);
+  expect(key(true)).toBe(true);
+  fireEvent.click(record);
+  expect(calls("start_recording")).toBe(1);
+  expect(panelStore.resourcesOpen()).toBe(false);
+  fireEvent.click(toggle);
+  expect(panelStore.resourcesOpen()).toBe(true);
+
+  settle(armed);
+  await waitFor(() => expect(record).toBeEnabled());
+  expect(key(true)).toBe(true);
+  expect(calls("start_recording")).toBe(1);
+  recordStore.adoptRecord({ recording: true });
+  expect(toggle).not.toHaveAttribute("aria-keyshortcuts");
+  fireEvent.click(record);
+  expect(record).toBeDisabled();
+  expect(key()).toBe(true);
+  expect(calls("stop_recording")).toBe(1);
+  expect(panelStore.resourcesOpen()).toBe(true);
+
+  settle({ armed: null, recording: false });
+  await waitFor(() => expect(record).toBeEnabled());
+  expect(toggle).toHaveAttribute("aria-keyshortcuts", "R");
+  expect(key()).toBe(true);
+  expect(panelStore.resourcesOpen()).toBe(false);
 });
 
 it("opens a searchable provider, sends an unconfigured one to its settings and marks the rest", async () => {

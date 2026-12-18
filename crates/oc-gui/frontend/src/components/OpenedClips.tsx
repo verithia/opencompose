@@ -27,7 +27,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
   const order = createMemo(() => [...opened().keys()]);
   const activeClip = store.activeOpenedClip;
   const selected = createSelector(activeClip);
-  const canSwitch = createMemo(() => store.canSelectPlacement() && !store.clipEditBlocked());
+  const canSwitch = createMemo(() => !store.clipEditBlocked());
   const indices = createMemo(() => new Map(order().map((id, index) => [id, index])));
   const activeIndex = createMemo(() => indices().get(activeClip()!));
   const tabStop = createMemo(() => activeIndex() === undefined ? order()[0] : activeClip());

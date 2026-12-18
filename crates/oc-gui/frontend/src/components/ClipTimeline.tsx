@@ -8,7 +8,7 @@ import { store } from "../stores/project";
 import { clipCreate, type ClipCreateSource } from "../stores/api";
 import { endResourceDrag, openNewClip, placeResource, resourceDrag, showClipEditor } from "../stores/clipResources";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { type DraftReader, hasClipDraft, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
+import { type DraftReader, holdDocumentWrite, useDocumentDraft } from "../stores/documentAdmission";
 import { panelStore } from "../stores/panels";
 import { registerCommand } from "../stores/commands";
 import { beginBlockGesture, endBlockGesture, isSecondaryClick } from "../stores/gesture";
@@ -19,6 +19,7 @@ import { projectClock } from "../utils/projectClock";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { createTimelineViewport } from "../utils/timelineViewport";
 import { ClipSpanIndex } from "../utils/clipSpanIndex";
+import { changedSlots } from "../utils/retainedSlots";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { createInstrumentPicker } from "./InstrumentPicker";
@@ -70,10 +71,13 @@ function samePreview(a?: PlacementPreview, b?: PlacementPreview) {
 }
 
 function sameSpans(a: readonly ClipRowPlacement[], b: readonly ClipRowPlacement[]) {
-  return a === b || (a.length === b.length && a.every((p, i) => {
-    const next = b[i];
+  if (a === b) return true;
+  const same = (i: number) => {
+    const p = a[i], next = b[i];
     return p.id === next.id && p.start === next.start && p.end === next.end;
-  }));
+  };
+  const slots = changedSlots(a, b);
+  return slots ? slots.every(same) : a.length === b.length && a.every((_, i) => same(i));
 }
 
 function sameThumbnail(a: ClipRowPlacement, b: ClipRowPlacement) {
@@ -121,7 +125,6 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const clock = createMemo(() => projectClock(store.project.properties));
   const rows = store.authoredRows;
   const rowIds = createMemo(() => rows().map(row => row.id), [], { equals: sameItems });
-  const rowsById = createMemo(() => new Map(rows().map(row => [row.id, row])));
   const layouts = createMemo((previous: Map<number, RowLayout>) => {
     const next = new Map<number, RowLayout>();
     for (const { id, placements } of rows()) {
@@ -208,8 +211,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
-    !store.documentLoadPending && store.canSelectPlacement(id) &&
-    (store.selectedPlacementId() === id || store.clipMenuPending() || !hasClipDraft());
+    !store.documentLoadPending && store.canSelectPlacement(id);
   function reveal(row: ClipRow, p: ClipRowPlacement, takeFocus = true) {
     if (!canSelectPlacement(p.id) || !store.selectPlacement(p.id)) return;
     const x = p.start * scale();
@@ -617,11 +619,9 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     viewport.addEventListener("scroll", scrolled, { passive: true });
     const fromEditor = (event: Event) => {
       const id = (event as CustomEvent<{id: number}>).detail?.id;
-      if (id !== store.selectedPlacementId()) return;
-      for (const row of rows()) {
-        const p = row.placements.find(p => p.id === id);
-        if (p) { reveal(row, p, false); break; }
-      }
+      if (id === undefined || id !== store.selectedPlacementId()) return;
+      const use = uses().byPlacement.get(id);
+      if (use) reveal(use.row, use.item, false);
     };
     window.addEventListener("oc:reveal-placement", fromEditor);
     let resizeFrame: number | undefined;
@@ -696,10 +696,16 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           <b hidden={cursorOffset() < 0} style={{ left: px(playheadX()) }} />
         </div>
         <Show when={store.documentIdentity().generation + 1} keyed>{_document => <For each={rowIds()}>{(id, index) => {
-          const initial = untrack(() => rowsById().get(id)!);
-          const row = createMemo(() => rowsById().get(id) ?? initial);
+          const initial = untrack(() => uses().row(id)!);
+          const row = createMemo(() => uses().row(id) ?? initial);
           const placements = createMemo(() => row().placements);
-          const placementsById = createMemo(() => new Map(placements().map(p => [p.id, p])));
+          const placement = (placementId: number) => {
+            // Only this row's placements drive its buttons. During a transfer
+            // a retiring button can still ask for the ID moved to another row.
+            const current = placements();
+            const use = untrack(() => uses().byPlacement.get(placementId));
+            return use?.row.placements === current ? use.item : undefined;
+          };
           const layout = createMemo(() => layouts().get(id)?.layout);
           const [nearby, setNearby] = createSignal(false);
           const [focused, setFocused] = createSignal<number>();
@@ -813,8 +819,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
             }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
               <PlacementButtons placements={visible()} width={spanWidth()}>{placementId => {
-                const initial = untrack(() => placementsById().get(placementId)!);
-                const p = createMemo(() => placementsById().get(placementId) ?? initial);
+                const initial = untrack(() => placement(placementId)!);
+                const p = createMemo(() => placement(placementId) ?? initial);
                 const picture = createMemo(p, initial, { equals: sameThumbnail });
                 const duration = createMemo(() => p().end - p().start);
                 const count = createMemo(() => instrumentCount(p()));

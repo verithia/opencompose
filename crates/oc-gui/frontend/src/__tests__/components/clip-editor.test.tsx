@@ -258,6 +258,60 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   expect(sampleNumber("Speed (×)")).toHaveValue(1);
 });
 
+it.each(["note", "DSL position"])("keeps a %s draft when changing shared placements", draft => {
+  store.selectPlacement(3);
+  const { container } = render(() => <><ClipEditor /><DslEditor /></>);
+  const placements = screen.getAllByRole("combobox", { name: "Placement" });
+  expect(placements).toHaveLength(2);
+  if (draft === "note") showNoteDetails();
+  const field = draft === "note" ? screen.getByLabelText("Velocity")
+    : within(container.querySelector<HTMLElement>(".dsl-editor-panel")!).getByLabelText("New position");
+  const value = draft === "note" ? 99 : "4:1";
+  fireEvent.input(field, { target: { value: String(value) } });
+  expect(hasClipDraft()).toBe(true);
+
+  for (const placement of placements) {
+    expect(placement).toBeDisabled();
+    fireEvent.change(placement, { target: { value: "4" } });
+    expect(placement).toHaveValue("3");
+    expect(store.selectedPlacementId()).toBe(3);
+    expect(field).toHaveValue(value);
+  }
+
+  fireEvent.keyDown(field, { key: "Escape" });
+  expect(hasClipDraft()).toBe(false);
+  for (const placement of placements) expect(placement).toBeEnabled();
+  fireEvent.change(placements[0], { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(4);
+});
+
+it("keeps a submitted note form on its placement when the edit is refused", async () => {
+  store.selectPlacement(3);
+  render(() => <ClipEditor />);
+  enter("Velocity", "99");
+  const field = screen.getByLabelText("Velocity");
+  const placement = screen.getByRole("combobox", { name: "Placement" });
+  let refuse!: (error: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+  fireEvent.click(button(/^Apply$/));
+  expect(store.clipMenuPending()).toBe(true);
+  expect(placement).toBeDisabled();
+  fireEvent.change(placement, { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(3);
+  expect(placement).toHaveValue("3");
+
+  refuse(new Error("Note edit refused"));
+  await waitFor(() => expect(store.error()).toBe("Note edit refused"));
+  expect(button(/^Apply$/)).toBeEnabled();
+  expect(field).toHaveValue(99);
+  expect(placement).toBeDisabled();
+
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(placement).toBeEnabled());
+  fireEvent.change(placement, { target: { value: "4" } });
+  expect(store.selectedPlacementId()).toBe(4);
+});
+
 it("protects a sample draft while its editor floats", () => {
   store.setSelectedPlacementId(8);
   panelStore.detachPanel("clips");

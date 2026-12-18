@@ -27,11 +27,13 @@ sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 
 Resources opens when you open an empty clip project. Use **Resources** in the
 toolbar or press **R** outside a text field to toggle the panel. The toolbar
-tooltip shows the key currently assigned in **Keyboard shortcuts**. If a track is
-armed, **R** controls recording. Closing Resources keeps it folded while you
-edit the same project. Search reusable clips, files in your sound folders or
-available sample providers. Each category remembers its search and its list,
-so switching categories does not search the folders or providers again.
+tooltip shows the binding configured in **Keyboard shortcuts** when it toggles
+Resources. While a track is armed or recording, the binding controls recording
+and the toolbar button still toggles Resources. Closing Resources keeps it
+folded while you edit the same project. Search reusable clips, files in your
+sound folders or available sample providers. Each category remembers its search
+and its list, so switching categories does not search the folders or providers
+again.
 
 Click a project clip once to highlight it in Resources. Double-click it or
 focus it and press **Enter** to open the shared clip in the editor, even before

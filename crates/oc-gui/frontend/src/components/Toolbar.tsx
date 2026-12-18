@@ -139,15 +139,9 @@ export function Toolbar() {
     store.adoptPunch(store.transport().punch);
   });
 
-  const recordDisabled = () =>
-    recordStore.pending() || (!recordStore.armed() && recordStore.disabledReason() !== null);
   const recordReason = () => {
     if (recordStore.pending()) return "";
     return recordStore.disabledReason() ?? (recordStore.armed() ? "" : i18n.t("toolbar.recordArmFirst"));
-  };
-  const toggleRecording = () => {
-    if (recordStore.recording()) void recordStore.stop();
-    else void recordStore.start();
   };
 
   // The punch fields show the live range, and a default one before it is set.
@@ -413,8 +407,8 @@ export function Toolbar() {
           classList={{ active: recordStore.recording() }}
           aria-pressed={recordStore.recording()}
           aria-label={i18n.t("toolbar.record")}
-          disabled={recordDisabled()}
-          onClick={toggleRecording}
+          disabled={!recordStore.canToggle()}
+          onClick={recordStore.toggle}
           {...useTooltip(() => recordReason() || i18n.t("toolbar.record"))}
         >
           <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor">
@@ -428,6 +422,7 @@ export function Toolbar() {
           <button
             class="toolbar-btn text-btn record-stop"
             aria-label={i18n.t("toolbar.recordStop")}
+            disabled={recordStore.pending()}
             onClick={() => void recordStore.stop()}
           >
             {i18n.t("toolbar.recordStop")}

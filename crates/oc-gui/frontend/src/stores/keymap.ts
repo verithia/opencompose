@@ -251,7 +251,7 @@ export function keyContext(): KeyContext {
   const bottom = panelStore.bottomMode();
   return {
     inInput,
-    inEditable: inInput || active?.isContentEditable === true,
+    inEditable: inInput || isTextEditingTarget(active),
     pianoRollActive: bottom === "pianoroll" || bottom === "detail",
     pianoRollGridFocused: active?.hasAttribute("data-pianoroll-grid") ?? false,
   };

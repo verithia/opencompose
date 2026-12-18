@@ -129,6 +129,7 @@ async function toggleArm(track: string): Promise<void> {
 }
 
 function start(): Promise<unknown> {
+  if (!canToggle()) return Promise.resolve(null);
   return recordCommand(startRecording, snapshot => {
     adoptRecord(snapshot.record);
     // The take ring is drained only by the transport poll, so a record press
@@ -139,6 +140,7 @@ function start(): Promise<unknown> {
 }
 
 function stop(): Promise<unknown> {
+  if (pending()) return Promise.resolve(null);
   return recordCommand(stopRecording, snapshot => {
     adoptRecord(snapshot.record);
     store.adoptTransport(snapshot);
@@ -192,6 +194,14 @@ const midi = () => state().midi;
 const quantise = () => state().midi.quantise;
 const overdub = () => state().midi.overdub;
 
+const armedOrRecording = () => armed() !== null || recording();
+const canToggle = () => !pending() && (armedOrRecording() || disabledReason() === null);
+
+function toggle() {
+  if (recording()) void stop();
+  else void start();
+}
+
 /**
  * What a record press will do, as the arm chip says it: the pattern a MIDI take
  * lands in, or the device an audio take captures. `null` while nothing is armed.
@@ -237,6 +247,9 @@ export const recordStore = {
   armLine,
   recordingLabel,
   pending,
+  armedOrRecording,
+  canToggle,
+  toggle,
   error,
   adoptRecord,
   arm,
