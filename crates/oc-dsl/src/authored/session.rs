@@ -254,6 +254,18 @@ fn check_definition<'a>(
     Ok(())
 }
 
+fn definition_ids(clip: &ClipDefinition, lengths: &LengthSpellings) -> Result<Ids, &'static str> {
+    let mut ids = Ids::default();
+    check_definition(
+        clip,
+        lengths,
+        &mut HashSet::new(),
+        &mut read::LocalPositions::default(),
+        &mut ids,
+    )?;
+    Ok(ids)
+}
+
 impl Project {
     pub(super) fn check_session(&self) -> Check {
         self.checked_last_id().map(|_| ())
@@ -287,7 +299,7 @@ impl Project {
         match owner {
             EditOwner::Clip(index) => {
                 let clip = self.clips.get(index).ok_or("missing clip owner")?;
-                check_definition(clip, lengths, &mut names, &mut positions, &mut ids)?;
+                return definition_ids(clip, lengths);
             }
             EditOwner::Track(index) => {
                 let row = self.tracks.get(index).ok_or("missing track owner")?;
@@ -661,6 +673,10 @@ impl SessionProof {
         }
         let after = project.checked_owner_ids(owner).ok()?;
         let before = self.checked.checked_owner_ids(owner).ok()?;
+        self.reconciled_ids(before, after, project.identity_high_water)
+    }
+
+    fn reconciled_ids(&self, before: Ids, after: Ids, high_water: u64) -> Option<u64> {
         let watermark = self.ids.max(self.checked.identity_high_water);
         if after.0.difference(&before.0).any(|id| *id <= watermark) {
             return None;
@@ -675,21 +691,58 @@ impl SessionProof {
             let retired = before.0.iter().filter(|id| **id > largest_owned).count() as u64;
             (retired == self.ids - largest_owned).then_some(largest_owned)?
         };
-        (ids.max(project.identity_high_water) >= watermark).then_some(ids)
+        (ids.max(high_water) >= watermark).then_some(ids)
     }
 
     pub(super) fn track_header_ids(&self, project: &Project, row: usize) -> Option<u64> {
         self.track_ids(project, row, same_placement_before_mute)
     }
 
-    // Undo and redo can restore a different pass without changing identities.
-    // Check only the new pass, keeping the narrow header API strict.
+    // A row edit can change passes and replace one inline instrument's body.
+    // The placement bindings and every other inline definition stay intact.
     pub(super) fn track_edit_ids(&self, project: &Project, row: usize) -> Option<u64> {
         let mut check_pass = project.placement_pass_checker();
+        let mut inline_ids = None;
         self.track_ids(project, row, |a, b| {
-            same_placement_outside_pass(a, b)
-                && (a.pass.same_spelling(&b.pass) || check_pass(&b.pass).is_ok())
-        })
+            let same_pass = a.pass.same_spelling(&b.pass);
+            if !same_placement_fields(a, b) || (!same_pass && check_pass(&b.pass).is_err()) {
+                return false;
+            }
+            if same_placed_content(&a.content, &b.content) {
+                return true;
+            }
+            if inline_ids.is_some() || !same_pass || a.muted != b.muted {
+                return false;
+            }
+            inline_ids = self.inline_edit_ids(project, &a.content, &b.content);
+            inline_ids.is_some()
+        })?;
+        Some(inline_ids.unwrap_or(self.ids))
+    }
+
+    fn inline_edit_ids(
+        &self,
+        project: &Project,
+        old: &PlacedContent,
+        new: &PlacedContent,
+    ) -> Option<u64> {
+        let (PlacedContent::Inline(old), PlacedContent::Inline(new)) = (old, new) else {
+            return None;
+        };
+        if old.id != new.id
+            || old.name != new.name
+            || old.color != new.color
+            || old.authored_length != new.authored_length
+            || !matches!(
+                (&old.content, &new.content),
+                (ClipContent::Instrument(_), ClipContent::Instrument(_))
+            )
+        {
+            return None;
+        }
+        let before = definition_ids(old, &self.checked.length_spellings).ok()?;
+        let after = definition_ids(new, &project.length_spellings).ok()?;
+        self.reconciled_ids(before, after, project.identity_high_water)
     }
 
     fn track_ids(
@@ -787,10 +840,22 @@ impl ProjectRange {
 }
 
 fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
+    same_placement_fields(a, b) && same_placed_content(&a.content, &b.content)
+}
+
+fn same_placed_content(a: &PlacedContent, b: &PlacedContent) -> bool {
+    match (a, b) {
+        (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
+        (PlacedContent::Inline(a), PlacedContent::Inline(b)) => Shared::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn same_placement_fields(a: &Placement, b: &Placement) -> bool {
     let Placement {
         id,
         name,
-        content,
+        content: _,
         pass: _,
         offset,
         loop_length,
@@ -801,11 +866,6 @@ fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
         stereo_offset,
         muted: _,
     } = a;
-    let same_content = match (content, &b.content) {
-        (PlacedContent::Shared(a), PlacedContent::Shared(b)) => a == b,
-        (PlacedContent::Inline(a), PlacedContent::Inline(b)) => Shared::ptr_eq(a, b),
-        _ => false,
-    };
     let curve = |value: Option<Bezier>| value.map(|Bezier(v)| v.map(f64::to_bits));
     let sign = |value: Option<Level>| match value {
         Some(Level::Db(v) | Level::Percent(v)) => v.is_sign_negative(),
@@ -813,7 +873,6 @@ fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
     };
     *id == b.id
         && *name == b.name
-        && same_content
         && *offset == b.offset
         && *loop_length == b.loop_length
         && *fades == b.fades
@@ -1497,6 +1556,75 @@ mod tests {
 
         moved.tracks[0].make_mut().placements[0].trim = Some(Level::Db(-0.0));
         assert!(Checked::from_subtree(moved, &proof, owner).is_err());
+    }
+
+    #[test]
+    fn inline_track_subtree_checks_only_the_changed_definition_and_admits_fresh_ids() {
+        use lowering::Checked;
+
+        fn events(project: &mut Project, slot: usize) -> &mut Vec<InstrumentEvent> {
+            let PlacedContent::Inline(clip) =
+                &mut project.tracks[0].make_mut().placements[slot].content
+            else {
+                panic!("expected an inline clip");
+            };
+            let ClipContent::Instrument(body) = &mut clip.make_mut().content else {
+                panic!("expected an instrument");
+            };
+            &mut body.instruments[0].events
+        }
+
+        let mut base = parse(concat!(
+            "@preset p | source: builtin\n@track row\n",
+            "  @clip take [0 - 4]\n    - v | preset: p\n      C4 q\n      D4 q\n",
+            "  @clip other [4 - 5]\n    - v | preset: p\n      E4 q\n",
+            "@clip c | length: q\n@track outside\n  clip: c [0 - 1], trim: 0dB\n",
+        ))
+        .unwrap();
+        base.identity_high_water = base.checked_last_id().unwrap() + 4;
+        let proof = SessionProof::new(&base).unwrap();
+        let owner = EditOwner::Track(0);
+        let mut changed = base.clone();
+        let notes = events(&mut changed, 0);
+        notes[0].kind = notes[1].kind.clone();
+        let mut inserted = changed.clone();
+        let notes = events(&mut inserted, 0);
+        let mut added = notes[0].clone();
+        added.id.0 = base.identity_high_water + 1;
+        notes.push(added);
+        let mut removed = changed.clone();
+        let deleted = events(&mut removed, 0).pop().unwrap();
+
+        for project in [&changed, &inserted, &removed] {
+            let expected = project.checked_last_id().unwrap();
+            let work = crate::probe::scope();
+            let checked = Checked::from_subtree(project.clone(), &proof, owner).unwrap();
+            assert_eq!(work.counts().identity_walks, 0);
+            assert_eq!(checked.last_id(), expected);
+            assert!(checked.covers_subtree(&proof, owner));
+            assert!(!checked.covers_subtree(&proof, EditOwner::Track(1)));
+        }
+        let foreign = SessionProof::new(&base).unwrap();
+        let checked = Checked::from_subtree(changed.clone(), &proof, owner).unwrap();
+        assert!(!checked.covers_subtree(&foreign, owner));
+        assert!(Checked::from_track_header(changed.clone(), &proof, 0).is_err());
+
+        let mut stale = changed.clone();
+        stale.tracks[1].make_mut().placements[0].trim = Some(Level::Db(-0.0));
+        assert!(Checked::from_subtree(stale, &proof, owner).is_err());
+        let mut two = changed.clone();
+        events(&mut two, 1)[0].channel = Some(2_u8.try_into().unwrap());
+        assert!(Checked::from_subtree(two, &proof, owner).is_err());
+        let mut colliding = changed.clone();
+        events(&mut colliding, 0)[0].id.0 = base.tracks[1].id.0;
+        assert!(Checked::from_subtree(colliding, &proof, owner).is_err());
+
+        let checked = Checked::from_subtree(removed, &proof, owner).unwrap();
+        let after_removal = checked.proof();
+        let mut restored = checked.into_project();
+        events(&mut restored, 0).push(deleted);
+        assert!(Checked::from_subtree(restored.clone(), &after_removal, owner).is_err());
+        assert!(Checked::new(restored).is_ok());
     }
 
     #[test]

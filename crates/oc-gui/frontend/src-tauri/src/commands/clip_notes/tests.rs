@@ -142,6 +142,7 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
             authored::EditOwner::Track(1)
         );
         assert!(work.parsed_bytes() < 512, "{}", work.parsed_bytes());
+        assert_eq!(work.counts().identity_walks, 0);
         assert_eq!(work.counts().validations, 0);
         assert_eq!(work.counts().renders, 0);
         drop(work);

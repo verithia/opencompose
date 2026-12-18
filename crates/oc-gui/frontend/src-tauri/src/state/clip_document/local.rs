@@ -401,10 +401,7 @@ impl Candidate {
                 replacement: fragment.to_owned(),
                 ranges,
             };
-            let checked = Checked::from_subtree(project.clone(), session, owner)
-                .or_else(|p| Checked::new(*p))
-                .map_err(|_| "Invalid history project")?;
-            delta::check_watermark(checked.last_id())?;
+            let checked = Self::checked_replay(project.clone(), session, owner)?;
             if let Some(next) = Self::from_patch(
                 StagedEdit::Source {
                     checked,
@@ -475,14 +472,17 @@ impl Candidate {
         source: String,
         index: usize,
     ) -> Option<Self> {
-        Self::from_local(
+        let reader = previous.snapshot.as_ref()?.reader.refresh(&source)?;
+        Self::finish_local(
             StagedEdit::Source {
                 checked: Checked::new(project.clone()).ok()?,
                 document: None,
             },
             previous,
-            &source,
+            reader,
             Owner::Track(index),
+            None,
+            None,
         )?
         .ok()
     }
@@ -521,44 +521,32 @@ impl Candidate {
         source: &str,
     ) -> Option<Result<Self, Issue>> {
         let session = current.session.as_ref()?;
-        session.readback(text)?;
-        let old = &current.project;
-        let owner = old
-            .clips
-            .iter()
-            .zip(&project.clips)
-            .position(|(a, b)| !authored::Shared::ptr_eq(a, b))
-            .map(Owner::Clip)
-            .or_else(|| {
-                old.tracks
-                    .iter()
-                    .zip(&project.tracks)
-                    .position(|(a, b)| !authored::Shared::ptr_eq(a, b))
-                    .map(Owner::Track)
-            })?;
-        let checked = Checked::from_subtree(project.clone(), session, owner)
-            .or_else(|project| Checked::new(*project))
-            .ok()?;
-        super::delta::check_watermark(checked.last_id()).ok()?;
-        Self::from_local(
+        let reader = session.readback(text)?.refresh(source)?;
+        let owner = reader.refreshed_owner()?;
+        let checked = Self::checked_replay(project.clone(), session, owner).ok()?;
+        Self::finish_local(
             StagedEdit::Source {
                 checked,
                 document: Some(current),
             },
             session,
-            source,
+            reader,
             owner,
+            None,
+            None,
         )
     }
 
-    fn from_local(
-        staged: StagedEdit<'_>,
-        previous: &ClipSession,
-        source: &str,
+    fn checked_replay(
+        project: authored::Project,
+        session: &ClipSession,
         owner: Owner,
-    ) -> Option<Result<Self, Issue>> {
-        let reader = previous.snapshot.as_ref()?.reader.refresh(source)?;
-        Self::finish_local(staged, previous, reader, owner, None, None)
+    ) -> Result<Checked, String> {
+        let checked = Checked::from_subtree(project, session, owner)
+            .or_else(|project| Checked::new(*project))
+            .map_err(|_| "Invalid history project")?;
+        delta::check_watermark(checked.last_id())?;
+        Ok(checked)
     }
 
     /// Return `None` when scope cannot be proven. Once the canonical text

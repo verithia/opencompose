@@ -2649,6 +2649,90 @@ fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
 }
 
 #[test]
+fn inline_note_history_uses_the_same_identity_and_validation_scope_as_editing() {
+    let source = SONG.replace(
+        "clip: line [1 - 2], name: second",
+        "@clip inline [1 - 2], name: second\n    - voice | preset: keys\n      E4 q",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Inline.ocp"),
+        Candidate::parse(source.clone()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let current = inner.authored.as_ref().unwrap();
+    let mut project = current.project.clone();
+    let authored::PlacedContent::Inline(clip) =
+        &mut project.tracks[0].make_mut().placements[1].content
+    else {
+        panic!("expected an inline clip");
+    };
+    let authored::ClipContent::Instrument(score) = &mut clip.make_mut().content else {
+        panic!("expected an instrument");
+    };
+    let authored::EventKind::Notes { pitches, .. } = &mut score.instruments[0].events[0].kind
+    else {
+        panic!("expected a note");
+    };
+    pitches[0] = oc_dsl::ast::Pitch::from_midi(65).unwrap();
+    let note = source.find("E4 q").unwrap();
+    let patch = SourcePatch::new(&source, vec![(note..note + 2, "F4".into())]).unwrap();
+    let next = Candidate::from_subtree(
+        &project,
+        current.session.as_ref().unwrap(),
+        &patch,
+        authored::EditOwner::Track(0),
+        Some(1),
+    )
+    .unwrap()
+    .unwrap();
+    let revision = inner.revision;
+    inner.commit_clip(next, edit(), revision, None).unwrap();
+    let edited = patch.render(&source);
+    for (undo, expected) in [(true, &source), (false, &edited)] {
+        let work = oc_dsl::probe::scope();
+        if undo {
+            inner.undo_step().unwrap();
+        } else {
+            inner.redo_step().unwrap();
+        }
+        let counts = work.counts();
+        assert_eq!(counts.identity_walks, 0, "{counts:?}");
+        assert_eq!(counts.validations, 0, "{counts:?}");
+        assert_eq!(counts.renders, 0, "{counts:?}");
+        drop(work);
+        assert_eq!(inner.dsl_source.as_str(), expected.as_str());
+        let cold = Candidate::parse(expected.to_owned()).unwrap();
+        assert_eq!(&inner.project, cold.prepared_score());
+    }
+}
+
+#[test]
+fn legacy_history_can_use_the_readers_refreshed_bus_owner() {
+    use oc_dsl::probe;
+
+    let source = format!("{SONG}@bus utility | vol: -6dB\n");
+    let doc = Candidate::parse(source.clone()).unwrap().document;
+    let updated = source.replace("-6dB", "-3dB");
+    let cold = Candidate::parse(updated.clone()).unwrap();
+    let mut project = doc.project.clone();
+    project.buses[0] = cold.document.project.buses[0].clone();
+
+    let work = probe::scope();
+    let candidate = history::prepare_step(&doc, &source, project, updated).unwrap();
+    assert_eq!(work.counts().identity_walks, 0);
+    assert_eq!(work.counts().validations, 0);
+    assert_eq!(work.counts().renders, 0);
+    assert_eq!(candidate.source, cold.source);
+    assert_eq!(candidate.prepared_score(), cold.prepared_score());
+}
+
+#[test]
 fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
     check_move_and_history(false);
     check_move_and_history(true);
