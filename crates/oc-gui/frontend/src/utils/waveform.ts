@@ -2,6 +2,7 @@
  * Waveform peak helpers: decode the Rust pyramid payload, pick a level for the
  * current zoom, and aggregate buckets into per-pixel columns.
  */
+import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import type {
   AudioClip,
   AudioFadeCurves,
@@ -152,9 +153,9 @@ export function waveformColumns(
   return { min, max };
 }
 
-/** Clip gain range the timeline accepts, in dB. */
-export const CLIP_GAIN_MIN_DB = -60;
-export const CLIP_GAIN_MAX_DB = 24;
+/** Clip gain range the timeline accepts, in dB; the sample gain dial's range. */
+export const CLIP_GAIN_MIN_DB = CLIP_CONTROLS.sampleGainDb.min;
+export const CLIP_GAIN_MAX_DB = CLIP_CONTROLS.sampleGainDb.max;
 /** Shortest fade the timeline accepts; a shorter ramp clicks instead of fading. */
 export const MIN_FADE_SECONDS = 0.02;
 /** Fraction of the half-height the gain line spans at either limit. */
