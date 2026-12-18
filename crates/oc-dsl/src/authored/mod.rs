@@ -801,7 +801,7 @@ pub fn synth_receiver_key(key: &str) -> Option<String> {
 }
 
 fn valid_pan(value: f64) -> bool {
-    (-1.0..=1.0).contains(&value)
+    oc_device_schema::clip_controls::PAN.accepts(value)
 }
 
 #[cfg(all(test, feature = "perf-tests"))]

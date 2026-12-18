@@ -714,12 +714,7 @@ fn default_stretch_ratio() -> f64 {
     1.0
 }
 
-/// Largest transposition either way, in semitones.
-pub const MAX_PITCH_SEMITONES: f64 = 24.0;
-
-/// Largest formant displacement either way, in semitones, including the
-/// compensation a clip asks for when it preserves formants while its pitch moves.
-pub const MAX_FORMANT_SEMITONES: f64 = 12.0;
+pub use oc_device_schema::clip_controls::{MAX_FORMANT_SEMITONES, MAX_PITCH_SEMITONES};
 
 /// One point of a clip's optional gain envelope. `position` is in
 /// original-file seconds; `gain_db` is relative to the clip's static `gain_db`
