@@ -1219,6 +1219,50 @@ fn cancelled_audio_compare_skips_retained_archive_resolution() {
 }
 
 #[test]
+fn standalone_admission_rechecks_control_after_document_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| false);
+    let attached = rig.host.control.lock().unwrap().attached.clone();
+
+    let mut held = Some(rig.state().lock_inner());
+    let (control, document) = client
+        .recheck_document_with(attached.as_ref(), || {
+            assert!(rig.host.control.try_lock().is_ok());
+            drop(held.take().expect("one wait"));
+            true
+        })
+        .unwrap();
+    assert_eq!(control.attached.as_deref(), Some(&rig.binding));
+    assert!(client.check_selection(&rig.binding, &document).is_ok());
+    drop(document);
+    drop(control);
+
+    let mut held = Some(rig.state().lock_inner());
+    let result = client.recheck_document_with(attached.as_ref(), || {
+        rig.host.control.try_lock().unwrap().running =
+            Some(execution::Job::new(&rig.binding, "competing", 1));
+        drop(held.take().expect("one wait"));
+        true
+    });
+    assert!(matches!(result, Err(Error::Busy)));
+}
+
+#[test]
+fn desktop_admission_refuses_document_contention_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| false);
+    let attached = rig.host.control.lock().unwrap().attached.clone();
+    let _held = rig.state().lock_inner();
+    let result = client.recheck_document_with(attached.as_ref(), || {
+        panic!("desktop admission must not wait");
+    });
+    assert!(matches!(result, Err(Error::Busy)));
+}
+
+#[test]
 fn cancellation_excludes_conflicts_and_checks_binding_again_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), true, None);

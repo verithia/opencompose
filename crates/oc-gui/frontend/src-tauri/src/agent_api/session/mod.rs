@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 mod execution;
@@ -598,8 +599,7 @@ impl Client<'_> {
         } else {
             binding.verify(current, &self.host.store)?
         };
-        let mut control = self.recheck_attachment(attached.as_ref())?;
-        let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+        let (mut control, inner) = self.recheck_document(attached.as_ref())?;
         self.check_selection(&selected, &inner)?;
         if !matches!(
             action,
@@ -665,8 +665,7 @@ impl Client<'_> {
                 if current != selected || !same_authority(&meta, &live_meta) {
                     return Err(Error::Binding);
                 }
-                let _control = self.recheck_attachment(attached.as_ref())?;
-                let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+                let (_control, inner) = self.recheck_document(attached.as_ref())?;
                 self.check_selection(&selected, &inner)?;
                 Ok(reply)
             }
@@ -693,8 +692,7 @@ impl Client<'_> {
                     receipt::Receipt::reserve(&self.host.store, &binding, &id, &calls, |tool| {
                         policy::access(tool, &meta, clips, self.host.edits)
                     })?;
-                let mut control = self.recheck_attachment(attached.as_ref())?;
-                let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+                let (mut control, inner) = self.recheck_document(attached.as_ref())?;
                 self.check_selection(&selected, &inner)?;
                 execution::idle(&inner)?;
                 if version != execution::Version::of(&inner) {
@@ -726,8 +724,7 @@ impl Client<'_> {
         if binding != selected || attached.map(Arc::as_ref) != Some(binding) {
             return Err(Error::Binding);
         }
-        let mut control = self.recheck_attachment(attached)?;
-        let inner = self.state.try_lock_inner().ok_or(Error::Busy)?;
+        let (mut control, inner) = self.recheck_document(attached)?;
         self.check_selection(selected, &inner)?;
         execution::idle(&inner)?;
         control.stopping = true;
@@ -765,10 +762,43 @@ impl Client<'_> {
         Ok(json!({"ok":true,"shutdown":true}))
     }
 
+    fn recheck_document(
+        &self,
+        attached: Option<&Arc<Binding>>,
+    ) -> Result<(MutexGuard<'_, Control>, MutexGuard<'_, AppStateInner>)> {
+        let deadline = Instant::now() + Duration::from_millis(20);
+        self.recheck_document_with(attached, || {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            Instant::now() < deadline
+        })
+    }
+
+    fn recheck_document_with(
+        &self,
+        attached: Option<&Arc<Binding>>,
+        mut wait: impl FnMut() -> bool,
+    ) -> Result<(MutexGuard<'_, Control>, MutexGuard<'_, AppStateInner>)> {
+        loop {
+            let control = self.recheck_attachment(attached)?;
+            if let Some(inner) = self.state.try_lock_inner() {
+                return Ok((control, inner));
+            }
+            // The standalone's maintenance threads briefly take the document
+            // mutex. A terminal writer must still reach its control checkpoints.
+            drop(control);
+            if !self.host.standalone() || !wait() {
+                return Err(Error::Busy);
+            }
+        }
+    }
+
     fn recheck_attachment(
         &self,
         attached: Option<&Arc<Binding>>,
-    ) -> Result<std::sync::MutexGuard<'_, Control>> {
+    ) -> Result<MutexGuard<'_, Control>> {
         let control = self.host.control.lock().map_err(|_| Error::Busy)?;
         if control.stopping || control.running.is_some() {
             return Err(Error::Busy);

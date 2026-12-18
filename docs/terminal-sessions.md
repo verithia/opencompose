@@ -369,6 +369,8 @@ preserve the original host and revision and require current access.
   reply. `session cancel ID` requests cancellation before finalization.
   Check progress for the outcome. `too_late` leaves the result in place.
 - On `busy`, wait for the other request, gesture, preview or transaction.
+  The standalone host can wait briefly for background maintenance before
+  dispatch.
   On `pending_draft`, check the desktop editor. On `stale`, read the project
   again and plan a fresh edit. On `binding` or `wrong_host`, verify the open
   project and conversation again. There is no automatic fallback.
