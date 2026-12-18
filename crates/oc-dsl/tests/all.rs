@@ -78,6 +78,9 @@ mod clip_mapping;
 #[path = "suite/clip_ops.rs"]
 mod clip_ops;
 
+#[path = "suite/clip_trim.rs"]
+mod clip_trim;
+
 #[path = "suite/clip_preview.rs"]
 mod clip_preview;
 
