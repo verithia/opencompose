@@ -296,6 +296,16 @@ impl Editor {
 
     /// Apply a gesture and walk the result's session identities once.
     fn stage_session(&self, g: &Gesture, bytes: usize) -> Result<(Candidate, u64)> {
+        let candidate = self.apply_gesture(g, bytes)?;
+        let ids = candidate
+            .snapshot
+            .project
+            .walk_ids()
+            .map_err(|_| EditError::Invalid)?;
+        Ok((candidate, ids))
+    }
+
+    fn apply_gesture(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -319,12 +329,60 @@ impl Editor {
             candidate.snapshot.project.revision = actual;
         }
         candidate.snapshot.project.identity_high_water = candidate.ids.last;
-        let ids = candidate
-            .snapshot
-            .project
-            .walk_ids()
-            .map_err(|_| EditError::Invalid)?;
-        Ok((candidate, ids))
+        Ok(candidate)
+    }
+
+    /// Stage one same-row placement move or trim without reopening source or
+    /// repeating a walk of identities that this operation cannot change.
+    /// Semantic validation remains required before publication.
+    pub fn defer_placement(
+        &self,
+        gesture: &Gesture,
+        proof: &SessionProof,
+        row: usize,
+    ) -> Result<Option<Deferred<'_>>> {
+        let original = self.project();
+        let Some(ids) = proof.covered_ids(original) else {
+            return Ok(None);
+        };
+        let Some(track) = original.tracks.get(row) else {
+            return Ok(None);
+        };
+        let id = match gesture.edits.as_slice() {
+            [
+                Edit::Move {
+                    id,
+                    to,
+                    scope: Scope::Single,
+                    ..
+                },
+            ] if *to == track.id => *id,
+            [Edit::TrimBoundary { id, .. }] => *id,
+            _ => return Ok(None),
+        };
+        if !track.placements.iter().any(|placement| placement.id == id) {
+            return Ok(None);
+        }
+        let bytes = crate::source_map::SourceLimits::default()
+            .document
+            .max_decoded_bytes;
+        let candidate = self.apply_gesture(gesture, bytes)?;
+        let mut project = candidate.snapshot.project;
+        let changed = std::mem::replace(&mut project.tracks[row], track.clone());
+        let local = project.same_declarations(original) && candidate.ids.last == self.last_id;
+        project.tracks[row] = changed;
+        if !local {
+            return Ok(None);
+        }
+        let eager = !self.capabilities.is_unknown();
+        if eager {
+            self.check_semantics(&project)?;
+        }
+        Ok(Some(Deferred {
+            editor: self,
+            checked: lowering::Checked::from_walk(project, ids),
+            validated: eager,
+        }))
     }
 
     // Only the completed gesture is a publication candidate. Intermediate

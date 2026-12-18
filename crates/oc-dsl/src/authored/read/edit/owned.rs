@@ -80,6 +80,54 @@ impl OwnedEditSession {
         (self.text() == text).then(|| self.0.bind(text))
     }
 
+    /// Rebind cached syntax to byte-identical text for an edit that only needs spans.
+    pub fn source<'a>(&self, text: &'a str) -> Option<SourceTree<'a>> {
+        (self.text() == text).then(|| self.0.bind_source(text))
+    }
+
+    /// Inspect a snapshot using a temporary borrowed document. A fresh snapshot
+    /// can lend the document its project and maps without copying them.
+    pub fn with_document<T>(self, inspect: impl FnOnce(&Document<'_>) -> T) -> (Self, T) {
+        let snapshot = match Arc::try_unwrap(self.0) {
+            Ok(snapshot) => snapshot,
+            Err(shared) => {
+                let result = inspect(&shared.bind(&shared.text));
+                return (Self(shared), result);
+            }
+        };
+        let (result, project, warnings, comments, map, lines) = {
+            let document = Document {
+                source: SourceTree {
+                    text: &snapshot.text,
+                    blocks: snapshot.bind_blocks(&snapshot.text),
+                    comments: snapshot.comments,
+                    map: snapshot.map,
+                },
+                project: snapshot.project,
+                warnings: snapshot.warnings,
+                lines: snapshot.lines,
+            };
+            let result = inspect(&document);
+            (
+                result,
+                document.project,
+                document.warnings,
+                document.source.comments,
+                document.source.map,
+                document.lines,
+            )
+        };
+        let snapshot = Self(Arc::new(Snapshot {
+            project,
+            warnings,
+            comments,
+            map,
+            lines,
+            ..snapshot
+        }));
+        (snapshot, result)
+    }
+
     /// Reparse one changed declaration. The caller can reopen when the edit
     /// needs a full parse. Byte-identical input has no refresh.
     pub fn refresh(&self, text: &str) -> Option<Self> {
@@ -144,16 +192,24 @@ impl OwnedEditSession {
 }
 
 impl Snapshot {
+    fn bind_blocks<'a>(&self, text: &'a str) -> Vec<Line<'a>> {
+        LineSpan::bind(&self.blocks, text, 0, self.blocks.len())
+    }
+
+    fn bind_source<'a>(&self, text: &'a str) -> SourceTree<'a> {
+        SourceTree {
+            text,
+            blocks: self.bind_blocks(text),
+            comments: self.comments.clone(),
+            map: self.map.clone(),
+        }
+    }
+
     fn bind<'a>(&self, text: &'a str) -> Document<'a> {
         Document {
             project: self.project.clone(),
             warnings: self.warnings.clone(),
-            source: SourceTree {
-                text,
-                blocks: LineSpan::bind(&self.blocks, text, 0, self.blocks.len()),
-                comments: self.comments.clone(),
-                map: self.map.clone(),
-            },
+            source: self.bind_source(text),
             lines: self.lines.clone(),
         }
     }
@@ -180,9 +236,11 @@ mod tests {
 
     fn compare_with_open(session: &OwnedEditSession, source: &str) {
         let document = session.document(source).unwrap();
+        let syntax = session.source(source).unwrap();
         let fresh = EditSession::open(source, Default::default()).unwrap();
         let fresh = fresh.document();
         assert_eq!(document.source.text.as_ptr(), source.as_ptr());
+        assert_eq!(syntax.text.as_ptr(), source.as_ptr());
         assert_eq!(
             serde_json::to_vec(session.project()).unwrap(),
             serde_json::to_vec(&fresh.project).unwrap()
@@ -190,7 +248,9 @@ mod tests {
         assert_eq!(document.warnings, fresh.warnings);
         assert_eq!(document.lines, fresh.lines);
         assert_eq!(document.source.comments, fresh.source.comments);
+        assert_eq!(syntax.comments, fresh.source.comments);
         compare_lines(&document.source.blocks, &fresh.source.blocks);
+        compare_lines(&syntax.blocks, &fresh.source.blocks);
         for (byte, _) in source.char_indices() {
             let span = ByteSpan::checked(source, byte, byte).unwrap();
             assert_eq!(
@@ -215,11 +275,26 @@ mod tests {
         let third_text = next_text.replace("🎸", "🎹");
         let third = next.refresh(&third_text).unwrap();
         assert!(base.document(&next_text).is_none());
+        assert!(base.source(&next_text).is_none());
         assert!(next.document(&third_text).is_none());
         assert!(third.refresh(&third_text).is_none());
         for (snapshot, text) in [(&fork, SOURCE), (&next, &next_text), (&third, &third_text)] {
             compare_with_open(snapshot, text);
         }
+    }
+
+    #[test]
+    fn owned_editor_lends_fresh_document_and_preserves_shared_snapshots() {
+        let base = OwnedEditSession::open(SOURCE, Default::default()).unwrap();
+        let tracks = base.project().tracks.as_ptr();
+        let (base, hints) = base.with_document(|document| {
+            assert_eq!(document.project.tracks.as_ptr(), tracks);
+            document.warnings.clone()
+        });
+        let fork = base.clone();
+        let (fork, ()) = fork.with_document(|document| assert_eq!(document.warnings, hints));
+        assert!(Arc::ptr_eq(&base.0, &fork.0));
+        compare_with_open(&base, SOURCE);
     }
 
     #[test]

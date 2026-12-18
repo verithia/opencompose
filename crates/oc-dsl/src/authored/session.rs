@@ -376,7 +376,38 @@ impl std::fmt::Debug for SessionProof {
     }
 }
 
+/// The only shared declaration that a local edit is allowed to replace.
+#[derive(Clone, Copy, Debug)]
+pub enum EditOwner {
+    Clip(usize),
+    Track(usize),
+}
+
 impl SessionProof {
+    /// Require the original handles outside the edited slot. Value equality
+    /// alone would admit other edits such as a change from 0 to -0.
+    pub fn covers_local_edit(&self, project: &Project, owner: EditOwner) -> bool {
+        fn retained<T>(old: &[Shared<T>], new: &[Shared<T>], slot: Option<usize>) -> bool {
+            old.len() == new.len()
+                && slot.is_none_or(|i| i < old.len())
+                && old
+                    .iter()
+                    .zip(new)
+                    .enumerate()
+                    .all(|(i, (a, b))| Some(i) == slot || Shared::ptr_eq(a, b))
+        }
+        let (clip, track) = match owner {
+            EditOwner::Clip(i) => (Some(i), None),
+            EditOwner::Track(i) => (None, Some(i)),
+        };
+        let a = &self.checked;
+        a.same_unshared(project)
+            && retained(&a.clips, &project.clips, clip)
+            && retained(&a.tracks, &project.tracks, track)
+            && retained(&a.presets, &project.presets, None)
+            && retained(&a.buses, &project.buses, None)
+    }
+
     /// Walk the project once.
     pub fn new(project: &Project) -> Result<Self, &'static str> {
         let ids = project.walk_ids()?;
@@ -413,6 +444,14 @@ impl Project {
     /// declarations compare by handle first. Revision and allocation
     /// watermark are history, not declarations.
     pub fn same_declarations(&self, project: &Project) -> bool {
+        self.same_unshared(project)
+            && self.clips == project.clips
+            && self.tracks == project.tracks
+            && self.presets == project.presets
+            && self.buses == project.buses
+    }
+
+    fn same_unshared(&self, project: &Project) -> bool {
         // Destructure every field so a new one must be considered here.
         let Project {
             revision: _,
@@ -423,11 +462,11 @@ impl Project {
             export,
             sections,
             markers,
-            clips,
-            tracks,
+            clips: _,
+            tracks: _,
             placement_groups,
-            presets,
-            buses,
+            presets: _,
+            buses: _,
             master,
             controls,
             length_spellings,
@@ -438,11 +477,7 @@ impl Project {
             && *export == project.export
             && *sections == project.sections
             && *markers == project.markers
-            && *clips == project.clips
-            && *tracks == project.tracks
             && *placement_groups == project.placement_groups
-            && *presets == project.presets
-            && *buses == project.buses
             && *master == project.master
             && *controls == project.controls
             && *length_spellings == project.length_spellings

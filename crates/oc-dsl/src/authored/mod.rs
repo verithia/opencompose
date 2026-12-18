@@ -785,7 +785,7 @@ pub use identity::{
     reconcile_with_anchor as reconcile_identity_with_anchor,
 };
 mod session;
-pub use session::SessionProof;
+pub use session::{EditOwner, SessionProof};
 
 impl DeviceKind {
     fn token(self) -> &'static str {
