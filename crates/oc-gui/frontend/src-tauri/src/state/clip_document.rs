@@ -205,16 +205,15 @@ impl ClipDocument {
     // A mismatch rules out a formatting-only edit without writing both
     // documents under the workspace lock. A match never establishes equality.
     fn same_content(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest)
-            && a != b
-        {
-            return false;
-        }
-        // The canonical writer is a function of the declarations and their
-        // spellings, so equal declarations mean equal content without writing
-        // either document. Handles compare first.
-        if self.project.same_declarations(&other.project) {
-            return true;
+        if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest) {
+            if a != b {
+                return false;
+            }
+            // Float equality alone cannot distinguish signed zeros in an
+            // edited source. Use the fast path only with both writer stamps.
+            if self.project.same_declarations(&other.project) {
+                return true;
+            }
         }
         authored::serialize(&self.project) == authored::serialize(&other.project)
     }

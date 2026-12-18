@@ -1872,3 +1872,19 @@ fn edits_keep_comments_crlf_and_history_framing_and_refuse_a_forged_splice() {
     let err = Candidate::from_splice(edited, forged).err().unwrap();
     assert_eq!(err.code, "authored.roundtrip");
 }
+
+#[test]
+fn signed_zero_source_edit_installs_the_value_written_on_reopen() {
+    let source = format!("{SONG}@bus a | routes: [master: {{level: -6dB, pan: 0}}]\n");
+    let current = Candidate::parse(source.clone()).unwrap().document;
+    let edited = source.replace("pan: 0", "pan: -0");
+    let next = Candidate::parse_edit(edited.clone(), &current.project)
+        .unwrap()
+        .document;
+    let reopened = Candidate::parse(edited).unwrap().document;
+    assert_ne!(
+        authored::serialize(&current.project),
+        authored::serialize(&reopened.project)
+    );
+    assert!(!current.same_content(&next));
+}
