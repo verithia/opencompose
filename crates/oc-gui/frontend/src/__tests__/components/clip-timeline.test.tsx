@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { mountExternalProjectChanges } from "../../stores/externalProjectChanges";
+import { holdDocumentWrite } from "../../stores/documentAdmission";
 import { invokeMock, listenMock, makeSnapshot, TRANSPORT_STOPPED } from "../setup";
 import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
@@ -321,6 +322,31 @@ it("creates the first track from the empty authored arrangement", async () => {
   fireEvent.click(screen.getByRole("button", { name: "+ Add Track" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "01 Track" })).toHaveFocus());
   expect(store.selectedPlacementId()).toBeNull();
+});
+
+it("offers New clip on an empty arrangement and opens one creation request at the snapped cursor", async () => {
+  const empty = fixture(2);
+  empty.authored.project.tracks = [{ id: 7, name: "Empty", placements: [] }];
+  empty.authored.project.clips = [];
+  store.applyPreviewSnapshot(empty);
+  store.setSelectedTrackIndex(0);
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 2.5 });
+  render(() => <ClipTimeline />);
+  const empties = document.querySelectorAll(".clip-empty");
+  expect(empties).toHaveLength(1);
+  const create = within(empties[0] as HTMLElement).getByRole("button", { name: "New clip" });
+  fireEvent.click(create);
+  const division = gridDivision();
+  expect(newClipRequest()?.target).toEqual({ trackId: 7, start: `${Math.round(2.5 * division)}/${division}q` });
+  expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+  closeNewClip();
+  const release = holdDocumentWrite(() => true, "clip");
+  try {
+    expect(create).toBeDisabled();
+    fireEvent.click(create);
+    expect(newClipRequest()).toBeUndefined();
+  } finally { release(); }
+  expect(create).toBeEnabled();
 });
 
 it("pauses and resumes the same track preview from the header", async () => {
