@@ -72,7 +72,7 @@ pub(crate) async fn clip_sample_settings(
     apply(&state, request).await
 }
 
-async fn apply(
+pub(super) async fn apply(
     state: &AppState,
     request: SampleSettings,
 ) -> Result<super::clip_reply::EditReply, Issue> {

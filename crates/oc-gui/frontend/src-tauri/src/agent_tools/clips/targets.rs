@@ -299,6 +299,7 @@ impl TargetIndex {
     pub(crate) fn new(project: &Project) -> Self {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+        oc_dsl::probe::record(oc_dsl::probe::Stage::DocumentIndex);
         let mut labels = HashMap::<Arc<str>, ()>::new();
         let mut rows = Vec::new();
         let Ok(()) = visit_details(project, |kind, id, name, count, parent, clip_kind| {

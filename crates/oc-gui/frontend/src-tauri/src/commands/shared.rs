@@ -188,7 +188,9 @@ where
     T: std::marker::Send + 'static,
     F: FnOnce() -> Result<T, String> + std::marker::Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(work)
+    // Debug builds attribute whole-document work to the submitting test.
+    let probe = oc_dsl::probe::carry();
+    tauri::async_runtime::spawn_blocking(move || probe.run(work))
         .await
         .map_err(|error| format!("Background task failed: {error}"))?
 }

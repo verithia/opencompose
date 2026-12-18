@@ -483,6 +483,13 @@ pub async fn clip_operation(
     request: crate::agent_tools::clips::ClipOperation,
     state: State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, String> {
+    apply_clip_operation(&state, request).await
+}
+
+pub(crate) async fn apply_clip_operation(
+    state: &AppState,
+    request: crate::agent_tools::clips::ClipOperation,
+) -> Result<super::clip_reply::EditReply, String> {
     let revision = request.expected_revision.0;
     let ((project, source), epoch) = {
         let inner = state.lock_inner();

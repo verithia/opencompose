@@ -288,6 +288,14 @@ pub async fn clip_notes(
     base: Base,
     request: NoteRequest,
 ) -> Result<super::clip_reply::EditReply, Issue> {
+    apply(&state, base, request).await
+}
+
+pub(super) async fn apply(
+    state: &AppState,
+    base: Base,
+    request: NoteRequest,
+) -> Result<super::clip_reply::EditReply, Issue> {
     let label = match &request.change {
         Change::Insert { .. } => "Insert clip note",
         Change::Delete { .. } => "Delete clip event",
@@ -296,7 +304,7 @@ pub async fn clip_notes(
         Change::Channel { .. } => "Instrument MIDI channel",
     };
     clip_scoped::edit(
-        &state,
+        state,
         base,
         clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope)?,
         label,

@@ -14,6 +14,7 @@ mod content_programs;
 mod control_links;
 mod core;
 mod device_presets;
+mod edit_cost;
 mod edit_cursor;
 mod edit_media;
 mod edit_preview;

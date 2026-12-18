@@ -378,7 +378,7 @@ pub(crate) async fn clip_edit_mixer_node(
     apply(&state, request).await
 }
 
-async fn apply(
+pub(super) async fn apply(
     state: &AppState,
     request: MixerNodeEdit,
 ) -> Result<super::clip_reply::EditReply, Issue> {

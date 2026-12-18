@@ -684,6 +684,7 @@ fn run(
 }
 
 fn check(project: &Project, caps: &Capabilities, report: &mut Report) -> Check<bool> {
+    crate::probe::record(crate::probe::Stage::Validation);
     let mut context = Context::new(project, caps);
     context
         .check(report)

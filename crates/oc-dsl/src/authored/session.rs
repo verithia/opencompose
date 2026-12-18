@@ -87,6 +87,7 @@ impl Project {
     /// Check session identities and return their high-water mark. Editors
     /// allocate above this value with checked arithmetic before publication.
     pub fn checked_last_id(&self) -> Result<u64, &'static str> {
+        crate::probe::record(crate::probe::Stage::IdentityWalk);
         self.check_clock()?;
         let mut positions = read::LocalPositions::default();
         let lengths = &self.length_spellings;

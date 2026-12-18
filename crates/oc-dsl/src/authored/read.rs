@@ -67,6 +67,7 @@ fn read_document<'a>(
     limits: SourceLimits,
     reader: &mut Reader,
 ) -> Result<Document<'a>, Diagnostic> {
+    crate::probe::record(crate::probe::Stage::Parse);
     let source = scan(text, limits).map_err(|e| e.locate(text, &[]))?;
     let project = reader
         .project(&source.blocks)

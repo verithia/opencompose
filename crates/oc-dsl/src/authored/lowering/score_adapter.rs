@@ -236,6 +236,7 @@ impl CheckedProject<'_> {
         mut contributions: Option<&mut ContributionMap>,
         preview: Option<&projection::Scope<'_>>,
     ) -> Result<score::Project> {
+        crate::probe::record(crate::probe::Stage::Lowering);
         let project = self.document;
         let properties = project.properties();
         let swing = swing::Grid::from_properties(&properties);

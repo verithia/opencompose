@@ -52,7 +52,7 @@ identities!(
 // checks require the entire project, including definitions later in the file.
 macro_rules! project_fields {
     ($(pub $field:ident: $ty:ty,)+) => {
-        #[derive(Default,Clone,Debug,Serialize)]
+        #[derive(Default,Debug,Serialize)]
         pub struct Project {
             $(pub $field:$ty,)+
             #[serde(skip_serializing_if="LengthSpellings::is_empty")]
@@ -60,6 +60,13 @@ macro_rules! project_fields {
             /// Largest identity allocated on this editor lineage, including retired objects.
             #[serde(skip_serializing_if="identity::is_zero")]
             pub identity_high_water: u64,
+        }
+
+        impl Clone for Project {
+            fn clone(&self)->Self{
+                crate::probe::record(crate::probe::Stage::DeepClone);
+                Self { $($field:self.$field.clone(),)+ length_spellings:self.length_spellings.clone(), identity_high_water:self.identity_high_water }
+            }
         }
 
         // Spellings preserve bounded syntax. The exact numeric fields carry
@@ -221,7 +228,7 @@ pub enum GroupOperation {
     Range,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipDefinition {
     pub id: ClipId,
@@ -229,6 +236,19 @@ pub struct ClipDefinition {
     pub color: Option<String>,
     pub authored_length: Option<Rational>,
     pub content: ClipContent,
+}
+
+impl Clone for ClipDefinition {
+    fn clone(&self) -> Self {
+        crate::probe::record(crate::probe::Stage::DefinitionCopy);
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            color: self.color.clone(),
+            authored_length: self.authored_length,
+            content: self.content.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
