@@ -291,7 +291,7 @@ impl AppHost {
         });
         let next = closed
             .is_none()
-            .then(|| DesktopProjectBase::capture(&inner));
+            .then(|| DesktopProjectBase::capture_after(&inner, previous.as_ref(), clip_edit));
         let (closed, reply) = match closed {
             Some((close, reply)) => (Some(close), reply),
             None => (

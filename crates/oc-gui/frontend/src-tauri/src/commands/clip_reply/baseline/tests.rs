@@ -355,9 +355,12 @@ fn transaction_close_keeps_the_begin_scope_when_the_workspace_changes() {
 fn a_late_edit_uses_the_last_visible_document_instead_of_an_older_receipt() {
     let (_dir, state) = opened();
     let before = PublicationBase::capture(&state.lock_inner());
-    let stale = move_placement(&state, "2:1");
+    let stale = comment_clip(&state, None);
+    assert!(stale.previous.displaced_score().is_none());
     move_placement(&state, "3:1");
     let inner = state.lock_inner();
+    let next = PublicationBase::capture_after(&inner, Some(&before), Some(&stale));
+    assert!(!authored::Shared::ptr_eq(&before.score, &next.score));
     take_extent_calls();
     let reply =
         serde_json::to_value(PublicationBase::reply(&inner, Some(&before), Some(&stale))).unwrap();
@@ -371,7 +374,8 @@ fn a_captured_reply_projects_its_exact_edit_after_another_publication() {
     let before = PublicationBase::capture(&state.lock_inner());
     let edit = move_placement(&state, "2:1");
     let inner = state.lock_inner();
-    let next = PublicationBase::capture(&inner);
+    let next = PublicationBase::capture_after(&inner, Some(&before), Some(&edit));
+    assert!(!authored::Shared::ptr_eq(&before.score, &next.score));
     let reply = next.prepare(&inner, Some(&before), Some(&edit));
     drop(inner);
     move_placement(&state, "3:1");
@@ -389,18 +393,27 @@ fn a_captured_reply_projects_its_exact_edit_after_another_publication() {
 #[test]
 fn a_retained_score_stays_in_place_and_late_replies_use_proven_views() {
     let (_dir, state) = opened();
-    let (before, tracks) = {
+    let (before, mut other_source, tracks) = {
         let inner = state.lock_inner();
         (
+            PublicationBase::capture(&inner),
             PublicationBase::capture(&inner),
             inner.project.tracks.as_ptr(),
         )
     };
+    other_source.source = before.source.as_str().to_owned().into();
     let edit = comment_clip(&state, None);
     let mut inner = state.lock_inner();
     assert!(edit.previous.displaced_score().is_none());
     assert_eq!(inner.project.tracks.as_ptr(), tracks);
-    let next = PublicationBase::capture(&inner);
+    let next = PublicationBase::capture_after(&inner, Some(&before), Some(&edit));
+    assert!(authored::Shared::ptr_eq(&before.score, &next.score));
+    let from_other_source =
+        PublicationBase::capture_after(&inner, Some(&other_source), Some(&edit));
+    assert!(!authored::Shared::ptr_eq(
+        &other_source.score,
+        &from_other_source.score,
+    ));
     let prepared = next.prepare(&inner, Some(&before), Some(&edit));
     let wire = serde_json::to_value(EditReply::published(
         edit.base,
@@ -456,7 +469,7 @@ fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
     use crate::commands::mixer::{begin_mixer_touch_inner, update_mixer_touch_inner};
 
     let (_dir, state) = opened();
-    let (tracks, original_volume) = {
+    let (before, tracks, original_volume) = {
         let mut inner = state.lock_inner();
         let original_volume = inner.project.tracks[0].mix.volume_db;
         assert_eq!(original_volume, 0.0);
@@ -464,7 +477,11 @@ fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
         update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
         assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);
         let published = &inner.mixer_touch.as_ref().unwrap().old_project;
-        (published.tracks.as_ptr(), original_volume)
+        (
+            PublicationBase::capture(&inner),
+            published.tracks.as_ptr(),
+            original_volume,
+        )
     };
     take_extent_calls();
     let edit = comment_clip(&state, None);
@@ -477,11 +494,24 @@ fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
     assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
     assert_eq!(inner.project.tracks.as_ptr(), tracks);
     assert!(inner.mixer_touch.is_none());
+    let next = PublicationBase::capture_after(&inner, Some(&before), Some(&edit));
+    assert!(authored::Shared::ptr_eq(&before.score, &next.score));
+    assert_eq!(next.score.tracks[0].mix.volume_db, original_volume);
     assert_eq!(
         take_extent_calls(),
         1,
         "canceling the touch refreshes the graph"
     );
+
+    begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+    update_mixer_touch_inner(&mut inner, "track:0", Some(-9.0), None).unwrap();
+    let during_touch = PublicationBase::capture_after(&inner, Some(&before), Some(&edit));
+    assert!(!authored::Shared::ptr_eq(
+        &before.score,
+        &during_touch.score
+    ));
+    assert_eq!(during_touch.score.tracks[0].mix.volume_db, original_volume);
+    assert_eq!(inner.project.tracks[0].mix.volume_db, -9.0);
 
     inner.undo_step().unwrap();
     assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);

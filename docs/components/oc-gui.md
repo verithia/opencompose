@@ -143,8 +143,10 @@ restored text and prepares the playback score before publishing it.
 
 Panel and local `/call` notifications capture publication metadata and the
 document views under the state lock, then calculate their sparse replies
-after releasing it. An exact clip batch close updates the retained
-publication stamps and reuses its document views.
+after releasing it. When a source-only edit receipt ties the retained
+baseline to the installed publication, both views share the retained score.
+An exact clip batch close updates the retained publication stamps and
+reuses its document views.
 When the desktop only sees the final batch result, the commit transfers its
 pre-batch document, published score and shared source to the reply builder.
 Standalone commits release that base when they close. A batch that makes no

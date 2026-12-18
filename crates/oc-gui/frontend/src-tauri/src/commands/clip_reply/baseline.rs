@@ -15,7 +15,7 @@ pub(crate) struct PublicationBase {
     transaction_id: Option<u64>,
     dirty: bool,
     authored: Option<ClipDocument>,
-    score: ast::Project,
+    score: authored::Shared<ast::Project>,
     source: authored::Shared<String>,
 }
 
@@ -34,12 +34,29 @@ impl PreparedPublication<'_> {
 
 impl PublicationBase {
     pub(crate) fn capture(inner: &AppStateInner) -> Self {
+        Self::capture_after(inner, None, None)
+    }
+
+    pub(crate) fn capture_after(
+        inner: &AppStateInner,
+        before: Option<&Self>,
+        edit: Option<&ScopedClipEdit>,
+    ) -> Self {
+        let retained_score = before.zip(edit).and_then(|(before, edit)| {
+            if !before.matches_edit(edit) || edit.previous.displaced_score().is_some() {
+                return None;
+            }
+            // The live receipt proves the same published score spans both endpoints.
+            edit.previous.score_for(edit.base, inner)?;
+            Some(before.score.clone())
+        });
         Self {
             stamp: DocumentBase::capture(inner),
             transaction_id: inner.transaction.as_ref().map(|transaction| transaction.id),
             dirty: inner.dirty,
             authored: inner.authored.clone(),
-            score: published_score(inner, &inner.project).clone(),
+            score: retained_score
+                .unwrap_or_else(|| published_score(inner, &inner.project).clone().into()),
             source: inner.dsl_source.clone(),
         }
     }
@@ -50,7 +67,7 @@ impl PublicationBase {
             transaction_id: None,
             dirty: base.dirty,
             authored: base.authored,
-            score: base.project,
+            score: base.project.into(),
             source: base.source,
         }
     }
@@ -67,6 +84,10 @@ impl PublicationBase {
             score: &self.score,
             source: &self.source,
         }
+    }
+
+    fn matches_edit(&self, edit: &ScopedClipEdit) -> bool {
+        self.stamp == edit.base && authored::Shared::ptr_eq(&self.source, &edit.previous.source)
     }
 
     pub(crate) fn prepare<'a>(
@@ -89,9 +110,9 @@ impl PublicationBase {
             base.stamp.same_document(current) && base.authored.is_some() == inner.authored.is_some()
         });
         let exact = before.zip(edit).and_then(|(before, edit)| {
-            (edit.base == before.stamp
-                && authored::Shared::ptr_eq(&before.source, &edit.previous.source))
-            .then_some(edit)?;
+            if !before.matches_edit(edit) {
+                return None;
+            }
             let edits =
                 PublishedEdits::capture_for_source(edit.base, &edit.previous, inner, after.source)?;
             // Both endpoints outlive the document lock. The retained score

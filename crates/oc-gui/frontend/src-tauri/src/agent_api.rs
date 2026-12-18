@@ -1686,12 +1686,9 @@ fn dispatch_with_policy(
         if let Some(replaces_document) =
             external_project_update_kind(&inner, &tool, caller, &result, before.as_ref())
         {
-            let next = DesktopProjectBase::capture(&inner);
-            let reply = next.prepare(
-                &inner,
-                before.as_ref().filter(|_| !replaces_document),
-                clip_edit.as_deref(),
-            );
+            let before = before.as_ref().filter(|_| !replaces_document);
+            let next = DesktopProjectBase::capture_after(&inner, before, clip_edit.as_deref());
+            let reply = next.prepare(&inner, before, clip_edit.as_deref());
             drop(inner);
             Some(DesktopProjectNotification {
                 snapshot: reply.finish(),
