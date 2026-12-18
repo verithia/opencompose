@@ -1563,6 +1563,8 @@ pub struct AppStateInner {
     /// Snapshot captured by `transaction_begin`; `None` when no batch is open.
     pub transaction: Option<ProjectTransaction>,
     pub audio: AudioState,
+    /// The transport reads the installed document's clock between publications.
+    pub(crate) transport_clock: Option<oc_dsl::timing::ProjectClock>,
     pub presets: PresetRegistry,
     /// Live CLAP plugin instances, keyed by preset name.
     pub plugin_instances: HashMap<String, ClapInstance>,
@@ -1814,6 +1816,7 @@ impl AppState {
                 render_generation: 0,
                 transaction: None,
                 audio,
+                transport_clock: None,
                 presets,
                 plugin_instances: HashMap::new(),
                 plugin_gui_hints: HashMap::new(),
@@ -1920,6 +1923,7 @@ impl AppStateInner {
     /// A mutation is also a new answer on the quit prompt: a discard covers the
     /// document it was given for, not the one this edit makes.
     pub fn bump_revision(&mut self) {
+        self.transport_clock = None;
         self.retire_authored_audition();
         // Once a publication installs this score, a pending touch's saved
         // score no longer names its document stamp.
@@ -2204,6 +2208,7 @@ impl AppStateInner {
         self.audio.retire_owned_effect_touches();
         self.authored = transaction.authored;
         self.project = transaction.project;
+        self.transport_clock = None;
         self.dsl_source = transaction.dsl_source;
         self.dirty = transaction.dirty;
         self.file_path = transaction.file_path;

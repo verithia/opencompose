@@ -1,6 +1,7 @@
 //! Playback transport, previews, audio devices, and audio configuration.
 
 use oc_dsl::ast::BarBeat;
+use oc_dsl::timing::ProjectClock;
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use tauri::{Manager, State};
@@ -99,6 +100,26 @@ fn with_record(
             .values()
             .any(|editor| !editor.window_closed());
     snapshot
+}
+
+fn document_transport(
+    inner: &mut AppStateInner,
+) -> Result<(&mut audio::AudioState, &ProjectClock), String> {
+    if inner.transport_clock.is_none() {
+        inner.transport_clock = Some(ProjectClock::new(&inner.project.properties)?);
+    }
+    Ok((
+        &mut inner.audio,
+        inner
+            .transport_clock
+            .as_ref()
+            .expect("cached document clock"),
+    ))
+}
+
+fn document_transport_snapshot(inner: &mut AppStateInner) -> Result<TransportSnapshot, String> {
+    let (audio, clock) = document_transport(inner)?;
+    audio.transport_snapshot(clock)
 }
 
 /// Preview a preset — queues the audition and returns before rendering starts.
@@ -851,8 +872,7 @@ pub(super) fn pause_inner(state: &AppState) -> Result<TransportSnapshot, String>
     state.transport_pause_intent.store(true, Ordering::Release);
 
     inner.audio.pause();
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let snapshot = inner.audio.transport_snapshot(&clock)?;
+    let snapshot = document_transport_snapshot(&mut inner)?;
     Ok(with_record(snapshot, &inner))
 }
 
@@ -891,8 +911,7 @@ pub(crate) fn stop_inner(state: &AppState) -> Result<TransportSnapshot, String> 
     if let Some(error) = failure {
         return Err(error);
     }
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let mut snapshot = with_record(inner.audio.transport_snapshot(&clock)?, &inner);
+    let mut snapshot = with_record(document_transport_snapshot(&mut inner)?, &inner);
     // A take that wrote a clip or notes must reach the editors now, not on the
     // next project load.
     snapshot.project = take.finish(&inner);
@@ -924,8 +943,7 @@ pub fn arm_track(
         inner.audio.recorder.armed.clone()
     };
     let _ = armed;
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let snapshot = inner.audio.transport_snapshot(&clock)?;
+    let snapshot = document_transport_snapshot(&mut inner)?;
     Ok(with_record(snapshot, &inner))
 }
 
@@ -1017,12 +1035,12 @@ pub(super) fn seek_inner(beat: f64, state: &AppState) -> Result<TransportSnapsho
     let mut inner = state.lock_inner();
     inner.audio.refuse_during_take("moving the playhead")?;
 
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
+    let (audio, clock) = document_transport(&mut inner)?;
     if !beat.is_finite() || beat < 0.0 {
         return Err("Seek position must be a non-negative finite beat".into());
     }
-    inner.audio.seek(beat, &clock)?;
-    let snapshot = inner.audio.transport_snapshot(&clock)?;
+    audio.seek(beat, clock)?;
+    let snapshot = audio.transport_snapshot(clock)?;
     Ok(with_record(snapshot, &inner))
 }
 
@@ -1036,10 +1054,8 @@ pub fn set_loop_region(
     state: State<AppState>,
 ) -> Result<audio::LoopState, String> {
     let mut inner = state.lock_inner();
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    inner
-        .audio
-        .set_loop_region(start_beats, end_beats, enabled, &clock)
+    let (audio, clock) = document_transport(&mut inner)?;
+    audio.set_loop_region(start_beats, end_beats, enabled, clock)
 }
 
 /// Set or clear the punch range, in beats. A take keeps only the notes whose
@@ -1083,8 +1099,7 @@ pub(super) fn transport_state_inner(state: &AppState) -> Result<TransportSnapsho
     // runs, and a capture error finalises the take instead of losing it.
     crate::record::poll_before_failure(&mut inner, |inner| take.before_audio_finalizes(inner))?;
     crate::midi_record::poll_inner(&mut inner)?;
-    let clock = oc_dsl::timing::ProjectClock::new(&inner.project.properties)?;
-    let mut snapshot = inner.audio.transport_snapshot(&clock)?;
+    let mut snapshot = document_transport_snapshot(&mut inner)?;
     let mut audition = state.audition.snapshot();
     inner.audio.fill_audition_snapshot(&mut audition);
     snapshot.audition = Some(audition);
@@ -1206,4 +1221,59 @@ pub fn list_audio_devices(state: State<AppState>) -> Vec<AudioDeviceInfo> {
 pub fn get_audio_config(state: State<AppState>) -> Result<AudioConfig, String> {
     let inner = state.lock_inner();
     Ok(inner.audio.config())
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn transport_poll_tracks_provisional_clock_changes_and_rollback() {
+        let state = AppState::new();
+        let before = seek_inner(8.0, &state).unwrap();
+        assert_eq!(before.position_seconds, 4.0);
+        assert_eq!(before.position_beats, 8.0);
+        assert!(state.lock_inner().transport_clock.is_some());
+        assert_eq!(transport_state_inner(&state).unwrap().position_beats, 8.0);
+
+        {
+            let mut inner = state.lock_inner();
+            inner
+                .begin_transaction("tempo".into(), "test".into())
+                .unwrap();
+            inner.project.properties.tempo_map =
+                oc_dsl::parse("@project\n  tempo: 120\n    @2:1 60\n")
+                    .unwrap()
+                    .properties
+                    .tempo_map;
+            inner.bump_revision();
+            assert!(inner.transport_clock.is_none());
+        }
+        let provisional = transport_state_inner(&state).unwrap();
+        assert_eq!(provisional.position_seconds, before.position_seconds);
+        assert_eq!(provisional.position_beats, 6.0);
+        assert!(state.lock_inner().transport_clock.is_some());
+
+        {
+            let mut inner = state.lock_inner();
+            inner.rollback_transaction().unwrap();
+            assert!(inner.transport_clock.is_none());
+        }
+        let restored = transport_state_inner(&state).unwrap();
+        assert_eq!(restored.position_seconds, before.position_seconds);
+        assert_eq!(restored.position_beats, before.position_beats);
+    }
+
+    #[test]
+    fn transport_poll_still_rejects_an_invalid_installed_clock() {
+        let state = AppState::new();
+        transport_state_inner(&state).unwrap();
+        {
+            let mut inner = state.lock_inner();
+            inner.project.properties.tempo = 0.0;
+            inner.bump_revision();
+        }
+        assert!(transport_state_inner(&state).is_err());
+        assert!(state.lock_inner().transport_clock.is_none());
+    }
 }

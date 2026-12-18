@@ -1,6 +1,6 @@
 import { batch, createMemo, createSignal } from "solid-js";
 import type { BarBeat, Effect, Project, ProjectSnapshot } from "../types/project";
-import { createProjectClock } from "../utils/projectClock";
+import { projectClock } from "../utils/projectClock";
 import * as api from "./api";
 import type { AbSnapshot, AuditionSnapshot, TransportSnapshot } from "./api";
 import type { LoopState, SettledTransport } from "../types/transport";
@@ -109,7 +109,7 @@ export function createPlaybackStore(
   const [auditionOriginBeats, setAuditionOriginBeats] = createSignal<number | null>(null);
 
   const transportClock = createMemo(() => {
-    try { return createProjectClock(project.properties); }
+    try { return projectClock(project.properties); }
     catch { return null; } // Invalid authored clocks are rejected by the backend.
   });
 
@@ -508,7 +508,7 @@ export function createPlaybackStore(
 
   /** Jump the playhead to a marker and show the cursor. */
   async function seekToMarker(position: BarBeat) {
-    const clock = createProjectClock(project.properties);
+    const clock = projectClock(project.properties);
     setCursorActive(true);
     await seek(clock.quarterAt(position));
   }
@@ -861,9 +861,9 @@ export function createPlaybackStore(
 
   /** Project beats of the first clip or inline pattern that plays `patternName`. */
   function patternPlacementBeats(patternName: string): number | null {
-    let clock: ReturnType<typeof createProjectClock>;
+    let clock: ReturnType<typeof projectClock>;
     try {
-      clock = createProjectClock(project.properties);
+      clock = projectClock(project.properties);
     } catch {
       return null;
     }
@@ -942,7 +942,7 @@ export function createPlaybackStore(
     const seconds = auditionPositionSeconds();
     const kind = auditionKind();
     if (seconds === null || (kind !== "clip" && kind !== "pattern")) return null;
-    return createProjectClock(project.properties).quarterAtSeconds(seconds);
+    return projectClock(project.properties).quarterAtSeconds(seconds);
   });
 
   /** Project beats where the previewed content starts; null for a pattern
@@ -1210,7 +1210,7 @@ export function createPlaybackStore(
     const label = audioClipName ?? `Track ${trackIndex + 1}`;
     // The preview stream reports time from its window start, so the cursor needs
     // the block's own position to draw it on the arrangement.
-    setAuditionOriginBeats(createProjectClock(project.properties).quarterAt(start));
+    setAuditionOriginBeats(projectClock(project.properties).quarterAt(start));
     return startPrivatePreview("clip", target, label, () => api.previewBlock(trackIndex, start, end, true, audioClipName));
   }
 
