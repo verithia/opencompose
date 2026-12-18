@@ -137,3 +137,109 @@ fn a_master_automation_clip_creates_a_receiver_and_an_initial_point() {
         Some(Position::from_quarters(Rational::zero()))
     );
 }
+
+#[test]
+fn inserted_tracks_keep_order_and_identity_through_undo_redo_save_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Rows.ocp");
+    let source = "@project\n  tempo: 120\n@track Lead\n@track Bass\n";
+    let state = AppState::new();
+    let rows = |inner: &crate::state::AppStateInner| -> Vec<(TrackId, String)> {
+        inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .tracks
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect()
+    };
+    let (original, inserted, published) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        crate::commands::install_clip_project(
+            &mut inner,
+            path.clone(),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let original = rows(&inner);
+        let (lead, bass) = (original[0].0, original[1].0);
+        let mut inserted = Vec::new();
+        // First row, last row and between two rows.
+        for position in [
+            TrackPosition::Before(lead),
+            TrackPosition::After(bass),
+            TrackPosition::After(lead),
+        ] {
+            let request = Request {
+                base: Base::capture(&inner),
+                track_id: None,
+                start: None,
+                duration: None,
+                source: Source::Track {
+                    position,
+                    label: "Track".into(),
+                },
+            };
+            let base = request.base;
+            let project = inner.authored.as_ref().unwrap().project.clone();
+            let text = inner.dsl_source.clone();
+            let (next, track, placed) = stage(project, &text, request, None).unwrap();
+            assert_eq!(placed, None);
+            let level = inner.undo.applied_level();
+            base.publish(&mut inner, Some(next), "Add track").unwrap();
+            assert_eq!(
+                inner.undo.applied_level(),
+                level + 1,
+                "one undo step per row"
+            );
+            inserted.push(track);
+        }
+        let published = rows(&inner);
+        assert_eq!(
+            published,
+            [
+                (inserted[0], "Track".to_owned()),
+                (lead, "Lead".to_owned()),
+                (inserted[2], "Track 3".to_owned()),
+                (bass, "Bass".to_owned()),
+                (inserted[1], "Track 2".to_owned()),
+            ]
+        );
+        for _ in 0..3 {
+            inner.undo_step().unwrap();
+        }
+        assert_eq!(rows(&inner), original);
+        assert_eq!(inner.dsl_source, source);
+        for _ in 0..3 {
+            inner.redo_step().unwrap();
+        }
+        assert_eq!(
+            rows(&inner),
+            published,
+            "redo restores the same rows and ids"
+        );
+        (original, inserted, published)
+    };
+    assert_eq!(original.len() + inserted.len(), published.len());
+    crate::commands::project::save_document(None, &state, None).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, state.lock_inner().dsl_source);
+    drop(state);
+
+    let reopened = AppState::new();
+    let mut inner = reopened.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    crate::commands::install_clip_project(
+        &mut inner,
+        path.clone(),
+        Candidate::parse(saved).unwrap(),
+        false,
+    )
+    .unwrap();
+    let names: Vec<String> = rows(&inner).into_iter().map(|(_, name)| name).collect();
+    assert_eq!(names, ["Track", "Lead", "Track 3", "Bass", "Track 2"]);
+}
