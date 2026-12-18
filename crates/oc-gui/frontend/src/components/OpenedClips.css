@@ -7,10 +7,25 @@
   border-inline-end: 1px solid var(--border);
 }
 .ce-open-list { overflow: auto; overflow-anchor: none; flex: 1; min-width: 0; }
-.ce-open-rows { position: relative; }
+/* One row fits its label at every interface scale and font minimum. */
+.ce-open-rows {
+  --ce-open-row: max(23px, 1.9em);
+  position: relative;
+  height: calc(var(--ce-open-row) * var(--ce-open-count, 0));
+}
+.ce-open-probe {
+  position: absolute;
+  top: 0;
+  width: 0;
+  height: var(--ce-open-row);
+  visibility: hidden;
+  pointer-events: none;
+}
 .ce-open-row {
   position: absolute;
   inset-inline: 0;
+  top: calc(var(--ce-open-row) * var(--ce-open-index, 0));
+  height: var(--ce-open-row);
   display: flex;
   align-items: center;
   box-sizing: border-box;

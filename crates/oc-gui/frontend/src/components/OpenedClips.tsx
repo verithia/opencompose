@@ -10,14 +10,18 @@ import { ClipKindIcon } from "./ClipKindIcon";
 import "./OpenedClips.css";
 
 const t = i18n.t;
-const rowHeight = 23;
+// CSS owns the row height so it follows the interface font; this is only
+// the estimate the window uses until the probe reports a measurement.
+const estimatedRowHeight = 23;
 const overscan = 4;
 
 export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) => void }) {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [height, setHeight] = createSignal(240);
+  const [rowHeight, setRowHeight] = createSignal(estimatedRowHeight);
   const [focusedId, setFocusedId] = createSignal<number>();
   let list!: HTMLDivElement;
+  let probe!: HTMLDivElement;
   const catalogue = () => store.authoredClipUses();
   const opened = createMemo(() => new Map(store.openedClips().map(entry => [entry.clipId, entry.placement])));
   const order = createMemo(() => [...opened().keys()]);
@@ -27,8 +31,8 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
   const indices = createMemo(() => new Map(order().map((id, index) => [id, index])));
   const activeIndex = createMemo(() => indices().get(activeClip()!));
   const tabStop = createMemo(() => activeIndex() === undefined ? order()[0] : activeClip());
-  const firstVisible = createMemo(() => Math.max(0, Math.floor(scrollTop() / rowHeight) - overscan));
-  const afterVisible = createMemo(() => Math.ceil((scrollTop() + height()) / rowHeight) + overscan);
+  const firstVisible = createMemo(() => Math.max(0, Math.floor(scrollTop() / rowHeight()) - overscan));
+  const afterVisible = createMemo(() => Math.ceil((scrollTop() + height()) / rowHeight()) + overscan);
   const visible = createMemo(() => {
     const rows = order();
     const end = Math.min(rows.length, afterVisible());
@@ -48,14 +52,22 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
   }
   function reveal(index: number, viewport: number) {
     if (!viewport) return;
-    const top = index * rowHeight, bottom = top + rowHeight, from = untrack(scrollTop);
+    const row = untrack(rowHeight);
+    const top = index * row, bottom = top + row, from = untrack(scrollTop);
     if (top < from) scrollTo(top);
     else if (bottom > from + viewport) scrollTo(bottom - viewport);
   }
   onMount(() => {
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => setHeight(entry.contentRect.height));
+    const observer = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        const size = entry.contentRect.height;
+        if (entry.target === probe) { if (size > 0) setRowHeight(size); }
+        else setHeight(size);
+      }
+    });
     observer.observe(list);
+    observer.observe(probe);
     onCleanup(() => observer.disconnect());
   });
   createEffect(on([activeIndex, height], ([index, viewport]) => {
@@ -114,7 +126,8 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
         if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
         setFocusedId(undefined);
       }} onKeyDown={navigate}>
-      <div class="ce-open-rows" style={{ height: `${order().length * rowHeight}px` }}>
+      <div class="ce-open-rows" style={{ "--ce-open-count": order().length }}>
+        <div ref={probe} class="ce-open-probe" aria-hidden="true" />
         <For each={visible()}>{id => {
           const initial = untrack(() => useFor(id));
           const use = () => opened().get(id) === null ? undefined : useFor(id) ?? initial;
@@ -125,7 +138,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
           const suffix = createMemo(() => name().match(/\d+$/)?.[0] ?? "");
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
           return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
-            style={{ top: `${(indices().get(id) ?? 0) * rowHeight}px`, height: `${rowHeight}px`,
+            style={{ "--ce-open-index": indices().get(id) ?? 0,
               "--ce-ink": clipInk(use() ?? store.preferredClipUse(id), definition()?.color) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
               draggable={draggable()}
