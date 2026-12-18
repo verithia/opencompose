@@ -11,6 +11,7 @@ pub(in crate::state) struct Checkpoints<'a> {
     base: usize,
     due: usize,
     anchor: Option<(usize, u64)>,
+    following: Option<String>,
     scratch: Option<(usize, Replay)>,
 }
 
@@ -29,6 +30,18 @@ pub(in crate::state::clip_document) fn retained(
     Ok(prior_checkpoint(journal, level)?.map(|(at, entry)| (at, entry.id)))
 }
 
+fn recent_ancestor(anchor: Option<(usize, u64)>, cursor: usize) -> Option<u64> {
+    anchor
+        .filter(|(level, _)| cursor - level < CHECKPOINT_DISTANCE)
+        .map(|(_, id)| id)
+}
+
+fn snapshot_head(id: u64, watermark: u64, snapshot: &[u8]) -> String {
+    let mut head = format!("{INLINE_CHECKPOINT_PREFIX}{id}:{watermark}:");
+    append_snapshot(&mut head, snapshot);
+    head
+}
+
 impl<'a> Checkpoints<'a> {
     pub(in crate::state) fn new(
         doc: &'a ClipDocument,
@@ -44,8 +57,8 @@ impl<'a> Checkpoints<'a> {
         let end = cursor + redo.len();
         let prefix = base + common;
         let boundary = first.next_multiple_of(CHECKPOINT_DISTANCE);
-        // An anchor in redo covers subsequent rows, but cannot describe
-        // the applied cursor. Do not seed each flush into the same redo span.
+        // A checkpoint in redo covers subsequent rows. Only an ancestor can
+        // supply a retained row reference for the applied cursor.
         let anchor = retained(journal, cursor.min(prefix))?;
         let covered = if first <= end && cursor < prefix {
             retained(journal, prefix)?.is_some()
@@ -73,15 +86,19 @@ impl<'a> Checkpoints<'a> {
             base,
             due,
             anchor,
+            following: None,
             scratch,
         })
     }
 
-    fn snapshot_at(&mut self, level: usize) -> Result<(&authored::Project, &str), String> {
+    fn snapshot_at(
+        &mut self,
+        level: usize,
+    ) -> Result<(&authored::Project, &str, Option<authored::EditOwner>), String> {
         let cursor = self.undo.len();
         let local = level - self.base;
         if local == cursor {
-            return Ok((&self.doc.project, self.source));
+            return Ok((&self.doc.project, self.source, None));
         }
         // The writer requests checkpoints in increasing order. Start from
         // the cursor again when it is nearer than the last reconstructed level.
@@ -97,6 +114,7 @@ impl<'a> Checkpoints<'a> {
             *at -= 1;
             replay.apply(&self.undo[*at].inverse)?;
         }
+        let mut owner = None;
         while *at < local {
             let bytes = if *at < cursor {
                 &self.undo[*at].forward
@@ -104,10 +122,10 @@ impl<'a> Checkpoints<'a> {
                 // In-memory redo entries have swapped directions.
                 &self.redo[self.redo.len() - 1 - (*at - cursor)].inverse
             };
-            replay.apply(bytes)?;
+            owner = replay.apply(bytes)?.map(|(owner, _)| owner);
             *at += 1;
         }
-        Ok((&replay.project, &replay.source))
+        Ok((&replay.project, &replay.source, owner))
     }
 
     pub(in crate::state) fn forward<'b>(
@@ -115,33 +133,58 @@ impl<'a> Checkpoints<'a> {
         level: usize,
         id: u64,
         patch: &'b [u8],
+        inverse: &[u8],
     ) -> Result<Cow<'b, [u8]>, String> {
         let mut bytes = Cow::Borrowed(patch);
+        let mut scope = None;
         if level >= self.due && delta::is_delta(patch) {
-            let (project, source) = self.snapshot_at(level)?;
+            let (project, source, owner) = self.snapshot_at(level)?;
             if let Some(entry) = with_checkpoint(patch, project, source) {
                 bytes = Cow::Owned(entry);
+                scope = owner;
             }
         }
         // A large edit may leave insufficient room for its snapshot. Keep
         // the next row eligible until a restart point actually reaches disk.
-        if entry_snapshot(&bytes)?.is_some() {
+        if let Some(snapshot) = entry_snapshot(&bytes)? {
+            let cursor = self.base + self.undo.len();
             self.due = (level + 1).next_multiple_of(CHECKPOINT_DISTANCE);
-            if level <= self.base + self.undo.len() {
+            if level <= cursor {
                 self.anchor = Some((level, id));
+            } else if level - cursor == 1
+                && recent_ancestor(self.anchor, cursor).is_none()
+                && let Some(owner) = scope
+                && let Some((_, replay)) = &self.scratch
+                && let Some(from) = &replay.proof
+                && let Some(to) = self.doc.integrity()
+                && delta::verifies_local_reversal(
+                    inverse,
+                    owner,
+                    (&replay.project, &replay.source, from),
+                    (&self.doc.project, to),
+                )
+            {
+                // The pending row is recoverable from its own snapshot and
+                // verified inverse, even when a move re-emits a loaded row.
+                self.following = Some(snapshot_head(
+                    id,
+                    self.doc.project.identity_high_water,
+                    snapshot,
+                ));
             }
         }
         Ok(bytes)
     }
 
     pub(in crate::state) fn head(self) -> Result<String, String> {
-        if let Some((level, id)) = self.anchor
-            && self.base + self.undo.len() - level < CHECKPOINT_DISTANCE
-        {
+        if let Some(id) = recent_ancestor(self.anchor, self.base + self.undo.len()) {
             return Ok(checkpoint_reference(
                 id,
                 self.doc.project.identity_high_water,
             ));
+        }
+        if let Some(head) = self.following {
+            return Ok(head);
         }
         encode_head(self.doc, self.source)
     }

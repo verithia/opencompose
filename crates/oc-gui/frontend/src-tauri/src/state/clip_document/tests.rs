@@ -389,6 +389,7 @@ fn clip_undo_before_first_flush_stores_the_anchor_in_redo_direction() {
     assert!(inner.undo.redo[0].forward.starts_with(delta::HEADER));
     assert!(inner.undo.redo[0].inverse.starts_with(delta::HEADER));
     let journal = Journal::open(&path).unwrap();
+    assert!(journal.head().unwrap().starts_with("oc-clip-history-v1:"));
     assert_eq!(
         super::history::checkpoints::retained(&journal, 1)
             .unwrap()
@@ -406,6 +407,216 @@ fn clip_undo_before_first_flush_stores_the_anchor_in_redo_direction() {
     inner.redo_step().unwrap();
     inner.try_sync_history().unwrap();
     assert_eq!(read(), first);
+}
+
+fn edit_scoped_note(inner: &mut AppStateInner, replacement: &str) {
+    let current = inner.authored.as_ref().unwrap();
+    let start = inner.dsl_source.find("C4 q").unwrap();
+    let patch = SourcePatch::new(
+        &inner.dsl_source,
+        vec![(start..start + "C4 q".len(), replacement.into())],
+    )
+    .unwrap();
+    let next = Candidate::parse_edit_in_session(
+        patch,
+        current,
+        &inner.dsl_source,
+        |reader, owner| {
+            (owner == authored::EditOwner::Clip(0)).then_some((
+                authored::IdentityAnchor::Clip(
+                    current.project.clips[0].id,
+                    reader.project().clips[0].id,
+                ),
+                None,
+            ))
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(next.document.local_edit_from(current).is_some());
+    inner
+        .commit_clip(next, edit(), inner.revision, None)
+        .unwrap();
+}
+
+#[test]
+fn clip_scoped_undo_before_first_flush_encodes_one_snapshot() {
+    use super::history::{take_replay_bytes, take_snapshot_encodings};
+
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let first = SONG.replace("C4 q", "D4 q");
+    edit_scoped_note(&mut inner, "D4 q");
+    inner.undo_step().unwrap();
+    take_snapshot_encodings();
+    take_replay_bytes();
+    delta::take_proof_work();
+    inner.try_sync_history().unwrap();
+    assert_eq!(take_snapshot_encodings(), 1);
+    assert_eq!(take_replay_bytes(), SONG.len());
+    assert!(delta::take_proof_work().0 < SONG.len());
+    assert_eq!(inner.dsl_source, SONG);
+    let journal = Journal::open(&path).unwrap();
+    let id = inner.undo.redo[0].id;
+    let watermark = inner.authored.as_ref().unwrap().project.identity_high_water;
+    let head = journal.head().unwrap();
+    assert!(head.starts_with(&format!("oc-clip-history-v2:{id}:{watermark}:")));
+    assert_eq!(
+        super::history::checkpoints::retained(&journal, 1)
+            .unwrap()
+            .unwrap()
+            .0,
+        1
+    );
+    let read = || {
+        let journal = Journal::open(&path).unwrap();
+        journal_head(&journal, journal.head().unwrap())
+            .unwrap()
+            .source
+    };
+    assert_eq!(read(), SONG);
+    inner.redo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    assert_eq!(take_snapshot_encodings(), 0);
+    assert_eq!(read(), first);
+    assert_eq!(
+        checkpoint(Journal::open(&path).unwrap().head().unwrap())
+            .unwrap()
+            .0,
+        id
+    );
+
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    assert_eq!(take_snapshot_encodings(), 1);
+    assert_eq!(read(), SONG);
+    assert!(
+        Journal::open(&path)
+            .unwrap()
+            .head()
+            .unwrap()
+            .starts_with("oc-clip-history-v1:")
+    );
+}
+
+fn corrupt_durable_inverse(journal: &Journal) {
+    let mut row = journal.read_range(0..1).unwrap().pop().unwrap();
+    assert!(delta::is_delta(&row.inverse));
+    let entries = journal.dir().join("entries.jsonl");
+    let original = fs::read(&entries).unwrap();
+    assert_eq!(
+        &original[..original.len() - 1],
+        serde_json::to_vec(&row).unwrap()
+    );
+    // Keep the stored delta tag and the indexed row size intact.
+    row.inverse[delta::HEADER.len()] ^= 0xff;
+    let mut corrupt = serde_json::to_vec(&row).unwrap();
+    corrupt.push(b'\n');
+    assert_eq!(corrupt.len(), original.len());
+    fs::write(&entries, corrupt).unwrap();
+}
+
+#[test]
+fn clip_cursor_flush_avoids_a_corrupt_durable_inverse_after_live_undo() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let edited = format!("// edited\n{SONG}");
+    edit_source(&mut inner, edited.clone());
+    inner.try_sync_history().unwrap();
+
+    let journal = Journal::open(&path).unwrap();
+    let durable = journal.head().unwrap();
+    assert!(checkpoint(durable).is_some());
+    corrupt_durable_inverse(&journal);
+    assert_eq!(journal_head(&journal, durable).unwrap().source, edited);
+
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.try_sync_history().unwrap();
+    let reopened = Journal::open(&path).unwrap();
+    let head = reopened.head().unwrap();
+    assert!(head.starts_with("oc-clip-history-v1:"));
+    assert_eq!(journal_head(&reopened, head).unwrap().source, SONG);
+}
+
+#[test]
+fn clip_fresh_journal_rejects_a_reloaded_corrupt_inverse_for_the_head() {
+    use crate::state::history_journal::JournalHome;
+
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    edit_scoped_note(&mut inner, "D4 q");
+    inner.try_sync_history().unwrap();
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+
+    let journal = Journal::open(&path).unwrap();
+    corrupt_durable_inverse(&journal);
+    inner.undo.attach_journal(journal).unwrap();
+    assert!(delta::is_delta(&inner.undo.redo[0].forward));
+
+    let fresh = dir.path().join("Fresh.ocp");
+    inner
+        .undo
+        .adopt_journal(Journal::open(&fresh).unwrap(), JournalHome::Fresh);
+    inner.try_sync_history().unwrap();
+    let reopened = Journal::open(&fresh).unwrap();
+    assert_eq!(reopened.len(), 1);
+    let head = reopened.head().unwrap();
+    assert!(head.starts_with("oc-clip-history-v1:"));
+    assert_eq!(journal_head(&reopened, head).unwrap().source, SONG);
+    inner.redo_step().unwrap();
+    assert!(inner.undo_step().is_err());
+    assert_eq!(inner.dsl_source, SONG.replace("C4 q", "D4 q"));
+}
+
+#[test]
+fn clip_following_checkpoint_validates_recovery_and_survives_branch_truncation() {
+    let (dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let path = dir.path().join("Clip.ocp");
+    let initial_watermark = inner.authored.as_ref().unwrap().project.identity_high_water;
+    edit_scoped_note(&mut inner, "C4 q\n    F4 q");
+    let watermark = inner.authored.as_ref().unwrap().project.identity_high_water;
+    assert!(watermark > initial_watermark);
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+
+    let mut journal = Journal::open(&path).unwrap();
+    let saved = journal.head().unwrap().to_owned();
+    let id = journal.id_at(0).unwrap();
+    let prefix = format!("oc-clip-history-v2:{id}:{watermark}:");
+    let snapshot = saved.strip_prefix(&prefix).unwrap();
+    let recovered = journal_head(&journal, &saved).unwrap();
+    assert_eq!(recovered.source, SONG);
+    assert_eq!(recovered.document.project.identity_high_water, watermark);
+
+    let missing = format!("oc-clip-history-v2:0:{watermark}:{snapshot}");
+    assert!(journal_head(&journal, &missing).is_err());
+    let exhausted = format!("oc-clip-history-v2:{id}:{}:{snapshot}", u64::MAX);
+    assert!(journal_head(&journal, &exhausted).is_err());
+
+    // A valid snapshot from the wrong side cannot authenticate the inverse.
+    let base =
+        super::history::encode_head(inner.authored.as_ref().unwrap(), &inner.dsl_source).unwrap();
+    let corrupt = format!("{prefix}{base}");
+    journal.write_state(0, &corrupt).unwrap();
+    assert!(protect_clip_branch(&mut journal, 0).is_err());
+    let unchanged = Journal::open(&path).unwrap();
+    assert_eq!(unchanged.id_at(0), Some(id));
+    assert_eq!(unchanged.head(), Some(corrupt.as_str()));
+
+    journal.write_state(0, &saved).unwrap();
+    protect_clip_branch(&mut journal, 0).unwrap();
+    journal.truncate(0).unwrap();
+    let recovered = Journal::open(&path).unwrap();
+    assert_eq!(recovered.len(), 0);
+    let cursor = journal_head(&recovered, recovered.head().unwrap()).unwrap();
+    assert_eq!(cursor.source, SONG);
+    assert_eq!(cursor.document.project.identity_high_water, watermark);
 }
 
 #[test]
@@ -467,6 +678,15 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
     inner.try_sync_history().unwrap();
     let (anchor, _) = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap()).unwrap();
     assert!(inner.undo.journal.as_ref().unwrap().head().unwrap().len() < 100);
+
+    inner.undo_step().unwrap();
+    inner.try_sync_history().unwrap();
+    let opened = Journal::open(&path).unwrap();
+    let head = opened.head().unwrap();
+    assert!(head.starts_with("oc-clip-history-v1:"));
+    assert_eq!(journal_head(&opened, head).unwrap().source, SONG);
+    inner.redo_step().unwrap();
+    inner.try_sync_history().unwrap();
 
     let second = format!("// second\n{SONG}");
     edit_source(&mut inner, second.clone());

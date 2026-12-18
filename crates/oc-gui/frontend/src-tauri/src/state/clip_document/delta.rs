@@ -21,7 +21,7 @@ pub(super) use source::take_diff_bytes;
 pub(crate) use source::{MAX_TEXT_EDITS, source_edits};
 
 mod subtrees;
-use subtrees::{LocalEdit, ProjectEdit};
+use subtrees::{LocalEdit, ProjectEdit, StagedEdit};
 mod users;
 pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
@@ -561,6 +561,13 @@ impl LocalSource {
 
 pub(super) type ScopedHint = (EditOwner, Vec<SourceEdit>);
 
+struct CheckedLocalEdit {
+    staged: StagedEdit,
+    proof: Proof,
+    hint: ScopedHint,
+    source: LocalSource,
+}
+
 /// Apply the typed change only after both typed and text endpoints verify.
 /// The caller applies the returned text changes to that same base.
 pub(super) fn apply_local(
@@ -580,6 +587,36 @@ pub(super) fn apply_local(
         cold = cold_proof(project, source)?;
         &cold
     };
+    let checked = check_local_delta(delta, project, source, proof)?;
+    checked.staged.apply(project);
+    *cache = Some(checked.proof);
+    Ok(Some((checked.hint, checked.source)))
+}
+
+/// Verify a scoped reverse edit against the live cursor before a journal
+/// head can depend on it. The source proof covers retained bytes, so this
+/// check only materializes the edited declaration fragments.
+pub(super) fn verifies_local_reversal(
+    bytes: &[u8],
+    owner: EditOwner,
+    from: (&Project, &str, &Proof),
+    to: (&Project, &Proof),
+) -> bool {
+    let Ok(delta) = decode_local(bytes) else {
+        return false;
+    };
+    if delta.project.owner() != owner || to.1.project_stamp(to.0, owner).ok() != Some(delta.to) {
+        return false;
+    }
+    check_local_delta(delta, from.0, from.1, from.2).is_ok()
+}
+
+fn check_local_delta(
+    delta: Delta<String, LocalEdit>,
+    project: &Project,
+    source: &str,
+    proof: &Proof,
+) -> Result<CheckedLocalEdit> {
     let owner = delta.project.owner();
     if proof.source_len() != source.len() || proof.project_stamp(project, owner)? != delta.from {
         return Err("Clip history base changed".into());
@@ -644,9 +681,12 @@ pub(super) fn apply_local(
     if next.edited_stamp(&staged.declaration)? != delta.to {
         return Err(INVALID.into());
     }
-    staged.apply(project);
-    *cache = Some(next);
-    Ok(Some(((owner, ranges), LocalSource { spans, fragments })))
+    Ok(CheckedLocalEdit {
+        staged,
+        proof: next,
+        hint: (owner, ranges),
+        source: LocalSource { spans, fragments },
+    })
 }
 
 #[cfg(test)]

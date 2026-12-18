@@ -708,7 +708,7 @@ impl UndoStack {
                 let row = stored(entry, redo_side);
                 let forward = match &mut checkpoints {
                     Some(writer) => writer
-                        .forward(base + offset + 1, row.id, row.forward)
+                        .forward(base + offset + 1, row.id, row.forward, row.inverse)
                         .map_err(std::io::Error::other)?,
                     None => std::borrow::Cow::Borrowed(row.forward),
                 };

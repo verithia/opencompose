@@ -63,6 +63,8 @@ fn snapshot_into(
     source: &str,
     limits: oc_dsl::diff::compressed::CodecLimits,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    SNAPSHOT_ENCODINGS.set(SNAPSHOT_ENCODINGS.get() + 1);
     let remaining = limits.max_encoded_bytes.saturating_sub(bytes.len());
     let mut sink = Budget(&mut bytes, remaining);
     sink.write_all(HEADER).map_err(|e| e.to_string())?;
@@ -228,12 +230,15 @@ pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, St
 }
 
 fn encode_head_document(project: &authored::Project, source: &str) -> Result<String, String> {
+    let mut head = String::new();
+    append_snapshot(&mut head, &encode(project, source)?);
+    Ok(head)
+}
+
+fn append_snapshot(head: &mut String, data: &[u8]) {
     use base64::Engine;
-    let data = encode(project, source)?;
-    Ok(format!(
-        "{HEAD_PREFIX}{}",
-        base64::engine::general_purpose::STANDARD.encode(data)
-    ))
+    head.push_str(HEAD_PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(data, head);
 }
 
 fn decode_head(head: &str) -> Result<Snapshot, String> {
@@ -451,11 +456,17 @@ impl ReplayText {
 #[cfg(test)]
 thread_local! {
     static REPLAY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SNAPSHOT_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 pub(super) fn take_replay_bytes() -> usize {
     REPLAY_BYTES.replace(0)
+}
+
+#[cfg(test)]
+pub(super) fn take_snapshot_encodings() -> usize {
+    SNAPSHOT_ENCODINGS.replace(0)
 }
 
 fn replay_copy(text: &str) -> String {

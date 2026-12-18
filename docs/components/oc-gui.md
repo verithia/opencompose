@@ -217,6 +217,11 @@ between them at character boundaries. Both sides cap the offset table at
 span. The resulting groups can include unchanged text within each group. A distant
 history jump starts at the nearest eligible checkpoint before copying
 any live project data.
+If the next redo row is pending and supplies a new checkpoint, the journal
+head can reuse its compressed snapshot when no earlier checkpoint is
+available and its scoped inverse verifies against the live cursor. Recovery
+checks that inverse and preserves the current ID watermark. Branching writes
+a recoverable head before discarding the redo row.
 A save job holds either the authored document or the standalone playback
 score, according to which representation the writer uses.
 
