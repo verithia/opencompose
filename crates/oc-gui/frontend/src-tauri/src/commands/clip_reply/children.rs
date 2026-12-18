@@ -204,56 +204,53 @@ impl Slots {
         key: impl Fn(&'a T) -> K,
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
-        let mut slots = Self::between(old, new, &key, same_wire);
-        slots.descend(old, new, key);
-        slots
+        Self::classify(old, new, key, same_wire, |slots, from, to| {
+            slots.refine(old, new, from, to)
+        })
     }
 
-    /// Refine only the touched owners once a trusted receipt or a comparison
-    /// has identified them. Both paths use the same wire-level diff.
+    /// Refine only the touched owners identified by a trusted receipt.
     pub(super) fn descend<'a, T: Serialize, K: Eq + std::hash::Hash>(
         &mut self,
         old: &'a [T],
         new: &'a [T],
         key: impl Fn(&'a T) -> K,
     ) {
-        let slots = self;
         let mut positions = None;
-        let mut changed = std::mem::take(&mut slots.changed);
-        changed.retain(|&i| {
-            // A moved owner may also have a leaf edit. A rename can change
-            // generated keys, in which case positional descent still works.
-            let from = if old.get(i).is_some_and(|x| key(x) == key(&new[i])) {
-                i
-            } else {
-                let index = positions.get_or_insert_with(|| {
-                    old.iter()
-                        .enumerate()
-                        .map(|(j, row)| (key(row), j))
-                        .collect::<HashMap<_, _>>()
-                });
-                match index.get(&key(&new[i])) {
-                    Some(&j) => j,
-                    None if old.len() == new.len() => i,
-                    None => return true,
-                }
-            };
-            let previous = &old[from];
-            let (Ok(a), Ok(b)) = (
-                serde_json::to_value(previous),
-                serde_json::to_value(&new[i]),
-            ) else {
-                return true;
-            };
-            if let Some(edit) = change(&a, b) {
-                slots.edits.push(Edit(i, edit, (from != i).then_some(from)));
-            } else if from != i {
-                slots.shift(from, i);
-            }
-            false
+        let mut changed = std::mem::take(&mut self.changed);
+        changed.retain(|&to| {
+            let from = Self::source(old, &new[to], to, &key, &mut positions);
+            !self.refine(old, new, from, to)
         });
-        slots.changed = changed;
-        slots.shifted.sort_unstable_by_key(|run| run.1);
+        self.changed = changed;
+        self.shifted.sort_unstable_by_key(|run| run.1);
+    }
+
+    fn refine<T: Serialize>(
+        &mut self,
+        old: &[T],
+        new: &[T],
+        from: Option<usize>,
+        to: usize,
+    ) -> bool {
+        // A rename can change generated keys. When the length is unchanged,
+        // the old row at this position can still serve as a base.
+        let Some(from) = from.or_else(|| (old.len() == new.len()).then_some(to)) else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (
+            serde_json::to_value(&old[from]),
+            serde_json::to_value(&new[to]),
+        ) else {
+            return false;
+        };
+        if let Some(edit) = change(&a, b) {
+            self.edits
+                .push(Edit(to, edit, (from != to).then_some(from)));
+        } else {
+            self.shift(from, to);
+        }
+        true
     }
 }
 
@@ -261,6 +258,52 @@ impl Slots {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn changed_moved_owners_serialize_each_side_once() {
+        use std::cell::Cell;
+
+        #[derive(PartialEq)]
+        struct Row<'a> {
+            id: usize,
+            value: usize,
+            conversions: &'a Cell<usize>,
+        }
+
+        impl Serialize for Row<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.conversions.set(self.conversions.get() + 1);
+                (self.id, self.value).serialize(serializer)
+            }
+        }
+
+        let old_count = Cell::new(0);
+        let new_count = Cell::new(0);
+        let old = [
+            Row {
+                id: 1,
+                value: 9,
+                conversions: &old_count,
+            },
+            Row {
+                id: 2,
+                value: 10,
+                conversions: &old_count,
+            },
+        ];
+        let new = [Row {
+            id: 2,
+            value: 11,
+            conversions: &new_count,
+        }];
+        let slots = Slots::nested(&old, &new, |row| row.id, |_, _| true);
+        assert_eq!((old_count.get(), new_count.get()), (1, 1));
+        assert!(slots.changed.is_empty());
+        assert_eq!(
+            serde_json::to_value(slots).unwrap()["edits"],
+            json!([[0, {"Items": {"len": 2, "put": [[1, {"Set": 11}]]}}, 1]])
+        );
+    }
 
     #[test]
     fn renaming_a_lowered_row_does_not_copy_its_performance() {

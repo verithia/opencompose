@@ -69,51 +69,65 @@ impl Slots {
         }
     }
 
-    fn between<'a, T: PartialEq + Serialize, K: Eq + Hash>(
+    fn between<'a, T: PartialEq, K: Eq + Hash>(
         old: &'a [T],
         new: &'a [T],
         key: impl Fn(&'a T) -> K,
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
+        Self::classify(old, new, key, same_wire, |_, _, _| false)
+    }
+
+    fn classify<'a, T: PartialEq, K: Eq + Hash>(
+        old: &'a [T],
+        new: &'a [T],
+        key: impl Fn(&'a T) -> K,
+        same_wire: impl Fn(&T, &T) -> bool,
+        refine: impl Fn(&mut Self, Option<usize>, usize) -> bool,
+    ) -> Self {
+        let mut slots = Self::unchanged(new.len());
         // Metadata-only replies borrow both sides from one publication.
         if std::ptr::eq(old, new) {
-            return Self::unchanged(new.len());
+            return slots;
         }
-        let mut index = None;
-        let mut slots = Self::unchanged(new.len());
+        let mut positions = None;
         for (to, value) in new.iter().enumerate() {
             let matches = |before: &T| before == value && same_wire(before, value);
             if old.get(to).is_some_and(matches) {
                 continue;
             }
-            // The key only locates a candidate. Even with collisions we never
-            // reuse a slot without comparing the entire value and its spelling.
-            if old.get(to).is_some_and(|before| key(before) == key(value)) {
+            let from = Self::source(old, value, to, &key, &mut positions);
+            // A key locates a candidate. Reusing its payload still requires
+            // comparing the value and its spelling.
+            if let Some(from) = from.filter(|&i| i != to && matches(&old[i])) {
+                slots.shift(from, to);
+            } else if !refine(&mut slots, from, to) {
                 slots.changed.push(to);
-                continue;
             }
-            let positions = index.get_or_insert_with(|| {
-                old.iter()
-                    .enumerate()
-                    .map(|(i, v)| (key(v), i))
-                    .collect::<HashMap<_, _>>()
-            });
-            let Some(&from) = positions.get(&key(value)).filter(|&&i| {
-                // Internal clip pool ordinals may move while the visible score
-                // track is identical. Audio is a separate column on the wire.
-                matches(&old[i])
-                    || old[i] != *value
-                        && matches!(
-                            (serde_json::to_value(&old[i]), serde_json::to_value(value)),
-                            (Ok(a), Ok(b)) if children::wire_eq(&a, &b)
-                        )
-            }) else {
-                slots.changed.push(to);
-                continue;
-            };
-            slots.shift(from, to);
         }
         slots
+    }
+
+    fn source<'a, T, K: Eq + Hash>(
+        old: &'a [T],
+        value: &'a T,
+        to: usize,
+        key: impl Fn(&'a T) -> K,
+        positions: &mut Option<HashMap<K, usize>>,
+    ) -> Option<usize> {
+        let identity = key(value);
+        if old.get(to).is_some_and(|before| key(before) == identity) {
+            return Some(to);
+        }
+        positions
+            .get_or_insert_with(|| {
+                old.iter()
+                    .enumerate()
+                    .map(|(i, row)| (key(row), i))
+                    .collect()
+            })
+            .get(&identity)
+            .copied()
     }
 
     fn shift(&mut self, from: usize, to: usize) {
@@ -449,7 +463,7 @@ mod tests {
             Row { id: 2, pool: 1 },
             Row { id: 3, pool: 2 },
         ];
-        let new = [Row { id: 2, pool: 0 }, Row { id: 3, pool: 1 }];
+        let new = [Row { id: 2, pool: 0 }, Row { id: 3, pool: 2 }];
         let slots = Slots::nested(&old, &new, |row| row.id, |_, _| true);
         assert_eq!(slots.shifted, [(1, 0, 2)]);
         assert!(slots.changed.is_empty() && slots.edits.is_empty());
