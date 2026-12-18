@@ -872,7 +872,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
                       <ClipThumbnail placement={picture()} kind={picture().kind} file={picture().file} data={picture().data} start={picture().start}
                         stereoOffset={picture().stereoOffset} duration={picture().end - picture().start} pass={picture().pass}
-                        offset={picture().offset} clock={clock()} />
+                        offset={picture().offset} clock={clock()} pixelsPerQuarter={scale()} />
                     </div>
                   </Show>
                 </button>;

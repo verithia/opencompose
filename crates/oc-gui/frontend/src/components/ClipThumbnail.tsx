@@ -20,6 +20,8 @@ interface Props {
   stereoOffset?: number;
   start: number;
   clock: ProjectClock;
+  /** Timeline zoom; spaces automation dots in screen pixels. */
+  pixelsPerQuarter?: number;
 }
 
 type Point = Omit<AutomationPoint, "value"> & { value: { Level?: { Db?: number; Percent?: number }; [key: string]: unknown } };
@@ -27,7 +29,12 @@ type Automation = { step?: Step; points?: Point[] };
 const width = 192;
 const height = 32;
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
-type Stroke = { d: string; color: string; anchors?: string };
+type Anchor = { x: number; y: number };
+type Stroke = { d: string; color: string; anchors?: Anchor[] };
+/** Authored dots closer than this on screen merge into one. */
+const DOT_SPACING_PX = 4;
+/** Upper bound on drawn dots per pass, whatever the zoom. */
+const MAX_DOTS = 128;
 
 function notePaths(data: Score, props: Props, span: number): Stroke[] {
   let low = Infinity, high = -Infinity, padCount = 0;
@@ -130,17 +137,30 @@ function automationStrokes(data: Automation, props: Props, span: number): Stroke
   points.sort((a, b) => positions.get(a.position)! - positions.get(b.position)!);
   const scale = width / span;
   const line = lanePolyline({ points }, p => positions.get(p)!, scale, domain, height);
-  const anchors = new Set<string>();
+  const anchors: Anchor[] = [];
   for (const { position, value } of points) {
     const at = positions.get(position)!;
     if (at < 0 || at > span) continue;
-    const x = (at * scale).toFixed(2);
-    const y = valueToY(value.Number, domain, height).toFixed(2);
-    anchors.add(`M${x},${y}h0`);
+    anchors.push({ x: at * scale, y: valueToY(value.Number, domain, height) });
   }
   // Hold the outer anchors up to the edges, even for a one-point reset.
   const first = valueToY(points[0].value.Number, domain, height);
-  return [{ d: `M0,${first}L${line}H${width}`, color: "currentColor", anchors: [...anchors].join("") }];
+  return [{ d: `M0,${first}L${line}H${width}`, color: "currentColor", anchors }];
+}
+
+/** Dots for authored anchors only, thinned so none sit closer than the
+ * spacing on screen, and capped. `unit` is screen pixels per viewBox unit. */
+export function anchorDots(anchors: readonly Anchor[], unit: number): string {
+  const limit = Math.min(MAX_DOTS, Math.floor(width * unit / DOT_SPACING_PX) + 1);
+  let path = "", count = 0, last: Anchor | undefined;
+  for (const anchor of anchors) {
+    if (count >= limit) break;
+    if (last && Math.hypot((anchor.x - last.x) * unit, anchor.y - last.y) < DOT_SPACING_PX) continue;
+    path += `M${anchor.x.toFixed(2)},${anchor.y.toFixed(2)}h0`;
+    last = anchor;
+    count += 1;
+  }
+  return path;
 }
 
 // Visible placements often share media. Drop requests that scroll away before
@@ -250,6 +270,11 @@ export function ClipThumbnail(props: Props) {
     return strokes;
   });
   const repeats = () => props.pass > 0 && props.duration > props.pass ? props.duration / props.pass : 1;
+  // A pass spans `width` units; zoom decides how many pixels that is.
+  const unit = () => {
+    const span = Math.min(props.duration, props.pass);
+    return props.pixelsPerQuarter && span > 0 ? span * props.pixelsPerQuarter / width : 1;
+  };
   // Blend one translucent stroke per part. Overlapping pitches mix in place,
   // while retriggers within the same path keep the same weight.
   const layered = () => props.kind === "notes" && strokes().length > 1;
@@ -261,10 +286,10 @@ export function ClipThumbnail(props: Props) {
       stroke-linecap="round" stroke-linejoin="round"
       vector-effect="non-scaling-stroke" />
     {/* A round cap on a zero-length stroke stays circular in a stretched viewBox. */}
-    <Show when={stroke.anchors}>
-      <path class="clip-automation-anchors" d={stroke.anchors} fill="none" stroke={stroke.color}
+    <Show when={stroke.anchors?.length ? anchorDots(stroke.anchors, unit()) : ""}>{dots =>
+      <path class="clip-automation-anchors" d={dots()} fill="none" stroke={stroke.color}
         stroke-width="2.8" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-    </Show>
+    }</Show>
   </>}</For>;
   return (
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}

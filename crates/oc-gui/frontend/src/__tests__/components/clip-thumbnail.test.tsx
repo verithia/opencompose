@@ -233,3 +233,27 @@ it("keeps one shared mark budget across many dense parts", () => {
   expect(paths).toHaveLength(8);
   expect(paths.map(path => path.getAttribute("d")!).join("").match(/M/g)).toHaveLength(512);
 });
+
+it("thins authored dots closer than four screen pixels and bounds their count at any zoom", () => {
+  const dense = Array.from({ length: 400 }, (_, i) => ({ position: at(i / 200), value: { Number: (i % 2) * 0.001 } }));
+  const dots = (pixelsPerQuarter?: number) => {
+    const { container, unmount } = render(() => <ClipThumbnail {...placement} kind="automation"
+      data={{ points: dense }} pixelsPerQuarter={pixelsPerQuarter} />);
+    const d = container.querySelector(".clip-automation-anchors")?.getAttribute("d") ?? "";
+    unmount();
+    return [...d.matchAll(/M([\d.]+),([\d.]+)h0/g)].map(([, x, y]) => ({ x: Number(x), y: Number(y) }));
+  };
+  for (const zoom of [2, 12, 96, 4000]) {
+    const drawn = dots(zoom);
+    // A pass of two quarters spans 192 viewBox units.
+    const unit = 2 * zoom / 192;
+    expect(drawn.length).toBeGreaterThan(0);
+    expect(drawn.length).toBeLessThanOrEqual(Math.min(128, Math.floor(192 * unit / 4) + 1));
+    for (let i = 1; i < drawn.length; i++) {
+      expect(Math.hypot((drawn[i].x - drawn[i - 1].x) * unit, drawn[i].y - drawn[i - 1].y)).toBeGreaterThanOrEqual(4);
+    }
+  }
+  expect(dots(2).length).toBeLessThan(dots(96).length);
+  // Every dot is an authored anchor: x positions fall on the authored grid.
+  for (const { x } of dots(96)) expect(Math.abs(x / 0.48 - Math.round(x / 0.48))).toBeLessThan(0.02);
+});
