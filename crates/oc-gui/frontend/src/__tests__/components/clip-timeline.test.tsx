@@ -829,6 +829,57 @@ it("aligns ruler and track beats through meter changes and hides crowded ticks w
   expect(gridDivision()).toBe(snap);
 });
 
+it("bounds beat ticks to the scrolled window and keeps them on beats through pointer-centred zoom", async () => {
+  snapshot = fixture();
+  const row = snapshot.authored.project.tracks[0];
+  row.placements.push({ ...row.placements[0], id: 11, pass: {
+    start: { ...row.placements[0].pass.start, bar: 901, authored: "901:1" },
+    end: { ...row.placements[0].pass.end, bar: 1001, authored: "1001:1" },
+  } });
+  await store.initProject();
+  const root = render(() => <ClipTimeline />);
+  const viewport = root.container.querySelector<HTMLElement>(".clip-scroll")!;
+  const ruler = root.getByRole("slider");
+  // The ruler scrolls with the sheet, so its box moves left as the sheet scrolls.
+  vi.spyOn(ruler, "getBoundingClientRect").mockImplementation(() => new DOMRect(-viewport.scrollLeft, 0, 0, 0));
+  const total = 4000, size = 1024;
+  const layer = root.container.querySelector<HTMLElement>(".clip-ticks .clip-grid-span")!;
+  const scale = () => parseFloat(layer.style.width) / total;
+  const ticks = (selector: string) => Array.from(root.container.querySelectorAll<HTMLElement>(selector + " .clip-beat-tick"),
+    tick => parseFloat(tick.style.left) * total / 100);
+  const expectWindowedBeats = () => {
+    const beats = ticks(".clip-ticks");
+    expect(beats.length).toBeGreaterThan(0);
+    expect(ticks(".clip-lines")).toEqual(beats);
+    const left = (viewport.scrollLeft - size) / scale(), right = (viewport.scrollLeft + 2 * size) / scale();
+    for (const beat of beats) {
+      expect(beat).toBeGreaterThanOrEqual(left - 1e-6);
+      expect(beat).toBeLessThanOrEqual(right + 1e-6);
+      // In 4/4, a beat tick sits on a whole quarter that is not a bar line.
+      expect(Math.abs(beat - Math.round(beat))).toBeLessThan(1e-6);
+      expect(Math.round(beat) % 4).not.toBe(0);
+    }
+    return beats;
+  };
+  for (let i = 0; i < 25; i++) fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: 0 });
+  expect(scale()).toBeGreaterThanOrEqual(14);
+
+  viewport.scrollLeft = 50_000;
+  fireEvent.scroll(viewport);
+  const scrolled = expectWindowedBeats();
+  expect(scrolled[0]).toBeGreaterThan(40_000 / scale());
+
+  const pointer = 300;
+  const before = { scale: scale(), at: (viewport.scrollLeft + pointer) / scale() };
+  fireEvent.wheel(viewport, { ctrlKey: true, deltaY: -1, clientX: pointer });
+  expect(scale()).toBeCloseTo(before.scale * 1.2);
+  expect((viewport.scrollLeft + pointer) / scale()).toBeCloseTo(before.at, 6);
+  expectWindowedBeats();
+  fireEvent.wheel(viewport, { ctrlKey: true, deltaY: 1, clientX: pointer });
+  expect((viewport.scrollLeft + pointer) / scale()).toBeCloseTo(before.at, 6);
+  expect(expectWindowedBeats()).toEqual(scrolled);
+});
+
 it("rescales the ruler and grid without rewriting retained bar positions", async () => {
   snapshot = fixture();
   const row = snapshot.authored.project.tracks[0];
