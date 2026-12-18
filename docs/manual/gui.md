@@ -149,9 +149,11 @@ running or holds a batch, undo waits and the status bar says
 
 The **History** tab opens while it loads the newest entries. Select **Load older
 entries** to fetch another page of up to 64. Switching back to History in the
-same project revision keeps the entries you already loaded. Click an entry to
-move the project to the state after it. Undone entries stay in the list until a
-new edit replaces them.
+same project revision keeps the entries you already loaded. After an edit, undo
+or redo, the tab fetches only the entries it does not already hold. History
+opens over the clip editor without closing it, so switching back returns to the
+editor as you left it. Click an entry to move the project to the state after
+it. Undone entries stay in the list until a new edit replaces them.
 
 The tab also shows how much space the history uses. **Clear older history**
 keeps the number of newest entries you choose and drops the rest after asking.

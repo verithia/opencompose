@@ -151,6 +151,10 @@ removing files it created. See
 | `index.bin` | Fixed-size rows for the live linear history, oldest first. Dropping a redo branch truncates it. |
 | `state.json` | The cursor, the ID of its applied entry and its restorable state, written in one atomic replace. A score head can hold document text. A clip head can refer to a checkpoint in the journal. If a shorter index moved an entry's row, opening history follows its ID. |
 
+The size the History tab shows is the sum of these four files. The open journal
+keeps their lengths as it writes them, so showing the size never reads the
+folder.
+
 Clip history records forward and inverse changes to the authored document and
 its source. Periodic checkpoints keep complete authored state and source for
 recovery and for jumps away from the current cursor. The app restores a cursor
