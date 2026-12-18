@@ -1,3 +1,4 @@
+import { projectTokens } from "../utils/tokenEstimate";
 import { captureParameterAdmission, type ParameterRequestOwner } from "./parameterAdmission";
 /**
  * Global project store — SolidJS signals wrapping the project state.
@@ -13,7 +14,8 @@ import * as api from "./api";
 import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
-import { clipRows, reusableClips, type ClipRow, type ClipRowPlacement } from "../utils/clipRows";
+import { clipRows, reusableClips, type ClipRow } from "../utils/clipRows";
+import { indexClipUses } from "../utils/clipUses";
 import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
@@ -72,64 +74,6 @@ const authoredRows = createMemo<ClipRow[]>(previous => {
   const doc = authored();
   return doc ? clipRows(doc.project, projectClock(project.properties), previous) : noRows;
 });
-type ClipUse = { row: ClipRow; rowIndex: number; item: ClipRowPlacement };
-
-function indexClipUses() {
-  type IndexedRow = { row: ClipRow; index: number; clips: Map<number, ClipUse[]> };
-  let indexed = new Map<number, IndexedRow>();
-  const byPlacement = new Map<number, ClipUse>();
-  const byClip = new Map<number, ClipUse[]>();
-  const rowsByClip = new Map<number, Map<number, ClipUse[]>>();
-  return (rows: ClipRow[]) => {
-    const next = new Map<number, IndexedRow>();
-    const changed = new Set<number>();
-
-    // Retire old placements before adding new ones, since an ID can move rows.
-    for (const { row, index, clips } of indexed.values()) {
-      if (rows[index] === row) continue;
-      for (const item of row.placements) byPlacement.delete(item.id);
-      for (const clipId of clips.keys()) {
-        rowsByClip.get(clipId)?.delete(row.id);
-        changed.add(clipId);
-      }
-    }
-    rows.forEach((row, rowIndex) => {
-      const old = indexed.get(row.id);
-      if (old?.row === row && old.index === rowIndex) {
-        next.set(row.id, old);
-        return;
-      }
-      const clips = new Map<number, ClipUse[]>();
-      for (const item of row.placements) {
-        const use = { row, rowIndex, item };
-        byPlacement.set(item.id, use);
-        const uses = clips.get(item.clipId);
-        if (uses) uses.push(use);
-        else clips.set(item.clipId, [use]);
-      }
-      for (const [clipId, uses] of clips) {
-        const grouped = rowsByClip.get(clipId);
-        if (grouped) grouped.set(row.id, uses);
-        else rowsByClip.set(clipId, new Map([[row.id, uses]]));
-        changed.add(clipId);
-      }
-      next.set(row.id, { row, index: rowIndex, clips });
-    });
-    for (const clipId of changed) {
-      const groups = rowsByClip.get(clipId)!;
-      if (groups.size) {
-        const ordered = [...groups.values()].sort((a, b) => a[0].rowIndex - b[0].rowIndex);
-        byClip.set(clipId, ordered.flat());
-      } else {
-        rowsByClip.delete(clipId);
-        byClip.delete(clipId);
-      }
-    }
-    indexed = next;
-    return { byPlacement, byClip };
-  };
-}
-
 const clipUseIndex = indexClipUses();
 const authoredClipUses = createMemo(() => clipUseIndex(authoredRows()));
 const [documentRevision, setDocumentRevision] = createSignal(-1);
@@ -302,7 +246,7 @@ function preferredClipUse(clipId: number) {
   const { byClip, byPlacement } = authoredClipUses();
   const last = recentPlacements().get(clipId);
   const use = last != null ? byPlacement.get(last) : undefined;
-  return use?.item.clipId === clipId ? use : byClip.get(clipId)?.[0];
+  return use?.item.clipId === clipId ? use : byClip.first(clipId);
 }
 const [openedClipState, setOpenedClipState] = createSignal<{
   tabs: readonly ClipSelection[];
@@ -632,6 +576,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (replacing || snap.file_path !== filePath()) resetPeaks();
   });
   setDocumentRevision(appliedRevision);
+  projectTokens.install(snap, snap.dsl_source);
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
       dslDraft()?.source === snap.dsl_source) setDslDraft(null);
@@ -1458,7 +1403,7 @@ function reconcileOpenedClips(arranged: (id: number) => boolean) {
     // opened from Resources keeps its definition as placements come and go.
     const projected = tab.placement === null ? undefined : byPlacement.get(tab.placement);
     const survives = projected !== undefined || (tab.placement !== null && arranged(tab.placement));
-    const item = (projected ?? (survives || tab.placement === null ? undefined : byClip.get(tab.clipId)?.[0]))?.item;
+    const item = (projected ?? (survives || tab.placement === null ? undefined : byClip.first(tab.clipId)))?.item;
     if (!item && !survives && !definitions.has(tab.clipId)) continue;
     const clipId = item?.clipId ?? tab.clipId;
     const placement = item?.id ?? (survives ? tab.placement : null);

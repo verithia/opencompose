@@ -1,6 +1,7 @@
 import { namedInsertAutomationLabel } from "./automationTarget";
 import type { BarBeat, ProjectSnapshot } from "../types/project";
 import type { ProjectClock } from "./projectClock";
+import { changedSlots, rememberRetainedSlots, slotKey, slotReceipt } from "./retainedSlots";
 
 export interface ClipRow {
   id: number;
@@ -159,29 +160,66 @@ function describeReusable(clip: Definition) {
 
 const noDefinitions: Definition[] = [];
 const reusable = new WeakMap<Definition, ReturnType<typeof describeReusable>>();
-type Catalogue = {
-  byKey: ReadonlyMap<DefinitionKey, Definition>;
-  definitions: ReadonlyMap<number, ReturnType<typeof describeReusable>>;
-};
+type CatalogueKeys = { byKey: Map<DefinitionKey, number>; byId: Map<number, number> };
+const catalogueKeys = new WeakMap<object, CatalogueKeys>();
+type Catalogue = ReturnType<typeof makeCatalogue>;
 const catalogues = new WeakMap<Definition[], Catalogue>();
+
+function definitionView(clip: Definition) {
+  let item = reusable.get(clip);
+  if (!item) {
+    item = describeReusable(clip);
+    reusable.set(clip, item);
+  }
+  return item;
+}
+
+function makeCatalogue(clips: Definition[], keys: CatalogueKeys) {
+  return {
+    clips,
+    keys,
+    get(key: DefinitionKey) {
+      const index = keys.byKey.get(key);
+      return index === undefined ? undefined : clips[index];
+    },
+    definitions: {
+      size: keys.byId.size,
+      has: (id: number) => keys.byId.has(id),
+      get(id: number) {
+        const index = keys.byId.get(id);
+        return index === undefined ? undefined : definitionView(clips[index]);
+      },
+      *values() {
+        for (const index of keys.byId.values()) yield definitionView(clips[index]);
+      },
+    },
+  };
+}
+
+function indexDefinitions(clips: Definition[]): CatalogueKeys {
+  const byKey = new Map<DefinitionKey, number>();
+  const byId = new Map<number, number>();
+  clips.forEach((clip, index) => {
+    byKey.set(clip.id, index);
+    byKey.set(clip.name, index);
+    byId.set(clip.id, index);
+  });
+  return { byKey, byId };
+}
 
 function clipCatalogue(project: Project | undefined): Catalogue {
   const clips = (project as TimelineProject | undefined)?.clips ?? noDefinitions;
   const cached = catalogues.get(clips);
   if (cached) return cached;
-  const byKey = new Map<DefinitionKey, Definition>();
-  const definitions = new Map<number, ReturnType<typeof describeReusable>>();
-  for (const clip of clips) {
-    byKey.set(clip.id, clip);
-    byKey.set(clip.name, clip);
-    let item = reusable.get(clip);
-    if (!item) {
-      item = describeReusable(clip);
-      reusable.set(clip, item);
-    }
-    definitions.set(clip.id, item);
-  }
-  const catalogue = { byKey, definitions };
+  const receipt = slotReceipt(clips);
+  const prior = receipt && catalogueKeys.get(receipt.base);
+  const keepKeys = prior && receipt.slots.every(index => {
+    const clip = clips[index];
+    return prior.byId.get(clip.id) === index && prior.byKey.get(clip.name) === index;
+  });
+  const keys = keepKeys ? prior : indexDefinitions(clips);
+  const catalogue = makeCatalogue(clips, keys);
+  catalogueKeys.set(slotKey(clips), keys);
   catalogues.set(clips, catalogue);
   return catalogue;
 }
@@ -195,14 +233,49 @@ type Projection = {
   clock: ProjectClock;
   catalogue: Catalogue;
   source: AuthoredTrack[];
-  tracks: ReadonlyMap<number, ProjectedTrack>;
+  tracks: ProjectedTrack[];
+  users?: Map<DefinitionKey, number[]>;
 };
 const projections = new WeakMap<ClipRow[], Projection>();
 
+// A clip edit only invalidates its users. Reuse the reverse index across
+// revisions until a placement changes which definitions its track uses.
+function definitionUsers(projection: Projection) {
+  if (projection.users) return projection.users;
+  const users = new Map<DefinitionKey, number[]>();
+  projection.tracks.forEach(({ dependencies }, index) => {
+    for (const key of dependencies) {
+      const rows = users.get(key);
+      if (rows) rows.push(index);
+      else users.set(key, [index]);
+    }
+  });
+  return projection.users = users;
+}
+
+function sameBindings(a: ProjectedTrack, b: ProjectedTrack) {
+  if (a.source === b.source) return true;
+  if (a.dependencies.size !== b.dependencies.size) return false;
+  for (const key of a.dependencies) if (!b.dependencies.has(key)) return false;
+  return true;
+}
+
 function changedDefinitions(before: Catalogue, after: Catalogue) {
   const changes = new Set<DefinitionKey>();
-  for (const [key, definition] of before.byKey) if (after.byKey.get(key) !== definition) changes.add(key);
-  for (const key of after.byKey.keys()) if (!before.byKey.has(key)) changes.add(key);
+  const slots = changedSlots(before.clips, after.clips);
+  if (slots) {
+    for (const slot of slots) {
+      const a = before.clips[slot], b = after.clips[slot];
+      if (a === b) continue;
+      changes.add(a.id);
+      changes.add(a.name);
+      changes.add(b.id);
+      changes.add(b.name);
+    }
+    return changes;
+  }
+  for (const key of before.keys.byKey.keys()) if (after.get(key) !== before.get(key)) changes.add(key);
+  for (const key of after.keys.byKey.keys()) if (!before.keys.byKey.has(key)) changes.add(key);
   return changes;
 }
 
@@ -225,7 +298,7 @@ function projectTrack(track: AuthoredTrack, clock: ProjectClock, catalogue: Cata
       const key = content.Shared.id ?? content.Shared.name;
       // A missing clip can become available on a later publication.
       dependencies.add(key);
-      definition = catalogue.byKey.get(key);
+      definition = catalogue.get(key);
     }
     if (!definition) continue;
     const start = clipPosition(pass.start, clock);
@@ -268,14 +341,41 @@ export function clipRows(project: Project, clock: ProjectClock, previous?: ClipR
   const source = (project as TimelineProject).tracks;
   if (previous && prior?.source === source && prior.catalogue === catalogue && prior.clock === clock) return previous;
   const changes = prior && prior.catalogue !== catalogue ? changedDefinitions(prior.catalogue, catalogue) : undefined;
-  const tracks = new Map<number, ProjectedTrack>();
-  const next = source.map(track => {
-    const old = prior?.tracks.get(track.id);
-    const projected = old && old.source === track && prior?.clock === clock && (!changes || !affected(old.dependencies, changes))
+  const retained = prior?.clock === clock && changedSlots(prior.source, source);
+  if (previous && retained && retained.every(index => source[index].id === prior.source[index].id)) {
+    const dirty = new Set(retained);
+    if (changes?.size) {
+      const users = definitionUsers(prior);
+      for (const key of changes) {
+        for (const index of users.get(key) ?? []) dirty.add(index);
+      }
+    }
+    const tracks = dirty.size ? prior.tracks.slice() : prior.tracks;
+    const next = dirty.size ? previous.slice() : previous;
+    let users = prior.users;
+    const replaced: number[] = [];
+    for (const index of dirty) {
+      const old = prior.tracks[index];
+      const track = source[index];
+      const projected = old.source === track && (!changes || !affected(old.dependencies, changes))
+        ? old : projectTrack(track, clock, catalogue, old.row);
+      if (users && !sameBindings(old, projected)) users = undefined;
+      tracks[index] = projected;
+      next[index] = projected.row;
+      if (projected.row !== old.row) replaced.push(index);
+    }
+    const rows = replaced.length ? next : previous;
+    if (replaced.length) rememberRetainedSlots(previous, rows, replaced);
+    projections.set(rows, { clock, catalogue, source, tracks, users });
+    return rows;
+  }
+  const byId = new Map(prior?.tracks.map(track => [track.row.id, track] as const));
+  const tracks = source.map(track => {
+    const old = byId.get(track.id);
+    return old && old.source === track && prior?.clock === clock && (!changes || !affected(old.dependencies, changes))
       ? old : projectTrack(track, clock, catalogue, old?.row);
-    tracks.set(track.id, projected);
-    return projected.row;
   });
+  const next = tracks.map(track => track.row);
   const rows = previous?.length === next.length && next.every((row, index) => row === previous[index]) ? previous : next;
   projections.set(rows, { clock, catalogue, source, tracks });
   return rows;

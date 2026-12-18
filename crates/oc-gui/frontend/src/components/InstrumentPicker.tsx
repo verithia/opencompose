@@ -97,7 +97,7 @@ function Picker(props: { target: Target; close: () => void; added: () => void })
   const { placement, clip, scope, replace: replacing } = props.target;
   const sourceClip = locate(placement, clip)!;
   const count = sourceClip.score.instruments.length;
-  const uses = store.authoredClipUses().byClip.get(clip)?.length ?? 0;
+  const uses = store.authoredClipUses().byClip.count(clip) ?? 0;
   const namespace = path ? "project:" + path : "session:" + documentId;
   const project = source?.project as { name?: string; presets?: (Preset & { id: number })[] };
   const selectedPart = store.selectedClipPart();

@@ -396,6 +396,23 @@ a topology change or a live CLAP instrument requires a reload. A pending
 chain edit must land before the mixer can advance the worker's baseline.
 Preview and solo retain their own playback scopes.
 
+### Reusing timeline rows
+
+The store expands a sparse edit against the matching base and records
+which slots changed. Timeline rows index shared definitions by both name
+and ID, including unresolved names. A definition change refreshes its
+users. Changing a binding invalidates the reverse index. A move removes
+both old rows from the placement index before adding either new row.
+An unrelated snapshot or a different clock requires a fresh projection.
+Transport requests reuse the current project clock until the revision
+changes or a rollback replaces the document.
+
+The AI context meter measures the source when it is first needed.
+Verified text edits subtract the removed spans and add their replacements.
+The count belongs to the reply until the store accepts it. The transcript,
+source and draft have separate dependencies, so typing in the composer
+does not walk the project. A full replacement resets the cached count.
+
 ### Source checks and history
 
 The desktop and the agent use the installed clip session to check single-row
@@ -406,9 +423,22 @@ A local candidate keeps a weak link to the previous source snapshot when the
 canonical owner changed. This rules out a formatting-only edit without
 writing the entire project. No source cache is serialized.
 
-A changed declaration that would renumber later source identities, a move
-between tracks, or a missing proof uses complete readback. The editor still
-validates diagnostics in document order. Undo and redo verify history stamps
+Repeating a mute on an already muted placement returns the current warnings
+without preparing a score, adding a history entry or publishing a revision.
+The server still checks the transaction owner, revision and content epoch.
+
+The same mechanism handles a bus gain or a level on an existing send.
+The editor keeps the original route destination and tap. Changing either
+requires a new routing check. The shared reader is bound to a publication,
+so a replacement with the same byte length still invalidates old edits.
+
+A move between rows updates the source and destination together. The
+indexed reader checks the placement, its inline content and all retained
+siblings. The two splices stay separate even when they enclose a long
+stretch of unchanged source. The desktop converts their offsets with the
+UTF-16 index. Reordering or renaming unrelated objects invalidates the
+local proof and requires complete readback. The editor still validates
+diagnostics in document order. Undo and redo verify history stamps
 before attempting the same local check. Committed history and the desktop
 reply share source ranges only for identical endpoints. Inside a transaction
 the history entry spans the whole batch, while a step's inverse and its

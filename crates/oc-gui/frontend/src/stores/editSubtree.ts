@@ -1,3 +1,5 @@
+import { rememberRetainedSlots } from "../utils/retainedSlots";
+
 // These tags mirror commands/clip_reply/children.rs. Only the path being
 // replaced loses its identity. A bad path invalidates the entire receipt.
 export type Change =
@@ -42,7 +44,12 @@ export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[
       result.push(before[at]);
     } else return;
   }
-  if (edit === edits.length && change === changed.length && run === shifted.length) return result;
+  if (edit !== edits.length || change !== changed.length || run !== shifted.length) return;
+  if (length === before.length && changed.length + edits.length < length && !shifted.length &&
+      edits.every(entry => entry.length === 2 || entry[0] === entry[2])) {
+    rememberRetainedSlots(before, result, [...changed, ...edits.map(([index]) => index)]);
+  }
+  return result;
 }
 
 const MAX_SPLICE_RANGES = 4096;

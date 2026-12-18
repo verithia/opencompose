@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { clipPosition, clipRows, reusableClips } from "../../utils/clipRows";
 import { createProjectClock } from "../../utils/projectClock";
+import { expand } from "../../stores/editSubtree";
+import { indexClipUses } from "../../utils/clipUses";
 
 const at = (bar: number, beat: number, subdivision = 0) => ({ bar, beat, subdivision });
 const clock = createProjectClock({
@@ -98,6 +100,125 @@ describe("authored timeline rows", () => {
     expect(after[1]).toBe(before[1]);
     expect(reusableClips(changed).get(4)).toBe(reusableClips(initial).get(4));
     expect(clipRows(initial, clock, after)[0].placements.map(item => item.id)).toEqual([11]);
+  });
+
+  it("keeps the catalogue index for a sparse clip replacement and reprojects only its uses", () => {
+    const inspected = vi.fn();
+    const notes = { Instrument: { instruments: [{ name: "Lead" }] } };
+    const theme = { id: 1, name: "Theme", content: notes };
+    const clips = [theme, ...Array.from({ length: 512 }, (_, i) => new Proxy({
+      id: i + 2, name: `Spare ${i}`, content: notes,
+    }, {
+      get(target, key) {
+        if (key === "id" || key === "name") inspected();
+        return Reflect.get(target, key);
+      },
+    }))];
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const tracks = [
+      { id: 1000, name: "Lead", placements: [{ id: 5000, content: { Shared: { id: 1, name: "Theme" } }, pass }] },
+      { id: 1001, name: "Spare", placements: [{ id: 5001, content: { Shared: { id: 512, name: "Spare 510" } }, pass }] },
+    ];
+    const initial = { buses: [], tracks, clips };
+    const before = clipRows(initial, clock);
+    const beforeDefinitions = reusableClips(initial);
+    const spare = beforeDefinitions.get(512);
+    expect(inspected).toHaveBeenCalled();
+    inspected.mockClear();
+
+    const edited = { ...theme, content: { Instrument: { instruments: [{ name: "Harmony" }] } } };
+    const nextClips = expand(clips, [edited], { length: clips.length, changed: [0] })!;
+    const next = { ...initial, clips: nextClips };
+    const after = clipRows(next, clock, before);
+    const definitions = reusableClips(next);
+    expect(inspected).not.toHaveBeenCalled();
+    expect(after[0].placements[0].data).toBe(edited.content.Instrument);
+    expect(after[1]).toBe(before[1]);
+    expect(definitions.get(512)).toBe(spare);
+    expect(definitions.get(1)?.data).toBe(edited.content.Instrument);
+    expect(beforeDefinitions.get(1)?.data).toBe(notes.Instrument);
+    expect([...definitions.values()].map(clip => clip.id)).toEqual(clips.map(clip => clip.id));
+  });
+
+  it("updates both sparse move rows without ordering requested clip uses during publication", () => {
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const tracks = Array.from({ length: 128 }, (_, i) => ({
+      id: i + 1, name: `Row ${i}`, placements: [
+        { id: i + 10, content: { Shared: { id: 1, name: "Common" } }, pass },
+        { id: i + 1000, content: { Shared: { id: 2, name: "Other" } }, pass },
+      ],
+    }));
+    const clips = [
+      { id: 1, name: "Common", content: { Instrument: {} } },
+      { id: 2, name: "Other", content: { Instrument: {} } },
+    ];
+    const inspected = vi.fn();
+    const project = { buses: [], tracks, clips };
+    const before = clipRows(project, clock).map((row, index) =>
+      index === 63 ? new Proxy(row, {
+        get(target, key) {
+          inspected();
+          return Reflect.get(target, key);
+        },
+      }) : row);
+    const index = indexClipUses();
+    const retained = index(before).byPlacement.get(73);
+    inspected.mockClear();
+    const first = before[0];
+    const last = before[127];
+    const moved = first.placements[0];
+    const after = expand(before, [
+      { ...first, placements: first.placements.slice(1) },
+      { ...last, placements: [...last.placements, moved] },
+    ], { length: before.length, changed: [0, 127] })!;
+    const { uses, count, firstUse, sorts } = (() => {
+      const sort = vi.spyOn(Array.prototype, "sort");
+      try {
+        const uses = index(after);
+        const count = uses.byClip.count(1);
+        const firstUse = uses.byClip.first(1);
+        return { uses, count, firstUse, sorts: sort.mock.calls.length };
+      } finally {
+        sort.mockRestore();
+      }
+    })();
+    expect(sorts).toBe(0);
+    expect(inspected).not.toHaveBeenCalled();
+    expect(count).toBe(128);
+    expect(firstUse?.item.id).toBe(11);
+    expect(uses.byPlacement.get(73)).toBe(retained);
+    expect(uses.byPlacement.get(10)?.rowIndex).toBe(127);
+    expect(uses.byClip.get(1)?.at(-1)?.item).toBe(moved);
+
+    const reordered = index([after[127], ...after.slice(0, 127)]);
+    expect(reordered.byClip.first(1)?.rowIndex).toBe(0);
+    expect(reordered.byClip.get(1)?.slice(0, 2).map(use => use.item.id)).toEqual([137, 10]);
+  });
+
+  it("moves shared clip invalidation to the new row without changing an earlier snapshot", () => {
+    const clip = { id: 3, name: "Line", color: "#aaaaaa", content: { Instrument: {} } };
+    const pass = { start: at(1, 1), end: at(2, 1) };
+    const placement = { id: 4, content: { Shared: { id: 3, name: "Line" } }, pass };
+    const tracks = [
+      { id: 1, name: "A", placements: [placement] },
+      { id: 2, name: "B", placements: [] },
+    ];
+    const project = { tracks, clips: [clip], buses: [] };
+    const before = clipRows(project, clock);
+    const clips = expand(project.clips, [{ ...clip, color: "#bbbbbb" }], { length: 1, changed: [0] })!;
+    const revision = { ...project, clips };
+    const edited = clipRows(revision, clock, before);
+    const moved = expand(tracks, [
+      { ...tracks[0], placements: [] }, { ...tracks[1], placements: [placement] },
+    ], { length: 2, changed: [0, 1] })!;
+    const after = clipRows({ ...revision, tracks: moved }, clock, edited);
+    const recolored = expand(clips, [{ ...clip, color: "#cccccc" }], { length: 1, changed: [0] })!;
+    const alternative = { ...project, clips: recolored };
+    const latest = clipRows({ ...alternative, tracks: moved }, clock, after);
+    expect(latest[1].placements[0].color).toBe("#cccccc");
+    expect(latest[0]).toBe(after[0]);
+    expect(clipRows(alternative, clock, edited)[0].placements[0].color).toBe("#cccccc");
+    expect(edited[0].placements[0].color).toBe("#bbbbbb");
   });
 
   it("projects inline sample offsets backwards and total loop time forwards across tempo changes", () => {

@@ -80,6 +80,7 @@ import { i18n, type I18nKey } from "../stores/i18n";
 import { confirm } from "../stores/fileDialogs";
 import { bytesText } from "../utils/bytesText";
 import { authorName } from "../stores/historyText";
+import { CHARACTERS_PER_TOKEN, projectTokens, tokenUnits } from "../utils/tokenEstimate";
 import { aiLimits, effectiveLimits, type ModelLimitsView } from "../stores/aiLimits";
 import { aiSession, type QueuedMessage } from "../stores/aiSession";
 import { workspaceStore } from "../stores/workspace";
@@ -489,22 +490,21 @@ export function AiPanel(props: { onClose?: () => void }) {
   const modelBadge = () => currentModel()?.status === "deprecated" ? i18n.t("ai.model.deprecated") : undefined;
   /** The dialog and this header share one list and one update path. */
   const modelChoices = createMemo(() => listModelChoices(catalog()));
-  /** The transcript and the project text, not the draft: this half is counted
-   * once per change instead of once per keystroke. */
-  const estimateBase = createMemo(() =>
-    `${messages().map(message => message.content).join("\n")}\n${store.dslSource()}`);
-  const estimateBaseTokens = createMemo(() => textTokens(estimateBase()) + pager.olderTokens());
+  const historyUnits = createMemo(() => tokenUnits(messages().map(message => message.content).join("\n")));
+  const projectUnits = createMemo(() => projectTokens.read(store.dslSource()));
+  // One newline separates transcript and source in the prompt.
+  const estimateBaseTokens = createMemo(() =>
+    Math.ceil((historyUnits() + 1 + projectUnits()) / CHARACTERS_PER_TOKEN) + pager.olderTokens());
   /** The estimate for a draft: the floor the composer shows, and the send guard. */
   const estimateFor = (draft: string) => estimateFromBase(estimateBaseTokens(), draft);
   /** The same estimate split into the parts a compaction would remove or keep. */
   const contextBreakdown = createMemo<ContextBreakdown>(() => {
     const ratio = contextMeter.ratio();
-    const history = messages().map(message => message.content).join("\n");
     return {
       system: Math.round((contextMeter.systemChars() / 4) * ratio),
       tools: Math.round((contextMeter.toolChars() / 4) * ratio),
-      history: Math.round((textTokens(history) + pager.olderTokens()) * ratio),
-      project: Math.round(textTokens(store.dslSource()) * ratio),
+      history: Math.round((Math.ceil(historyUnits() / CHARACTERS_PER_TOKEN) + pager.olderTokens()) * ratio),
+      project: Math.round(Math.ceil(projectUnits() / CHARACTERS_PER_TOKEN) * ratio),
       draft: Math.round(textTokens(input()) * ratio),
       attachments: attachments().filter(item => !item.missing).length,
       attachmentBytes: attachments()

@@ -82,7 +82,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
     const placement = opened().get(id);
     if (placement === null) return;
     const use = placement != null ? catalogue().byPlacement.get(placement) : undefined;
-    return use?.item.clipId === id ? use : catalogue().byClip.get(id)?.[0];
+    return use?.item.clipId === id ? use : catalogue().byClip.first(id);
   }
 
   function close(id: number) {

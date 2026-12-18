@@ -6,6 +6,7 @@
  */
 import { createSignal } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
+import { CHARACTERS_PER_TOKEN, estimateTokens } from "../utils/tokenEstimate";
 import type { I18nKey } from "./i18n";
 
 export interface InputModalities {
@@ -46,18 +47,7 @@ export interface ModelLimitsView {
 /** Documented estimate: 4 characters per token for narrow (ASCII) text and one
  * token per wide (CJK) character. No tokenizer runs in the panel, so the
  * estimate is never presented as exact. */
-export const CHARACTERS_PER_TOKEN = 4;
-const WIDE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
-
-export function estimateTokens(text: string): number {
-  let narrow = 0;
-  let wide = 0;
-  for (const character of text) {
-    if (WIDE.test(character)) wide += 1;
-    else narrow += 1;
-  }
-  return Math.ceil(narrow / CHARACTERS_PER_TOKEN) + wide;
-}
+export { CHARACTERS_PER_TOKEN, estimateTokens };
 
 export interface ContextBudget {
   used: number;

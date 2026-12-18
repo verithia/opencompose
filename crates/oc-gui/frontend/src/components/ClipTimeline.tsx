@@ -535,7 +535,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     const x = keyboard ? rect.left : e.clientX;
     const y = keyboard ? rect.bottom : e.clientY;
     const labels = labelActions({
-      row, placement: p, uses: p ? uses().byClip.get(p.clipId)?.length ?? 1 : 0, anchor: opener,
+      row, placement: p, uses: p ? uses().byClip.count(p.clipId) ?? 1 : 0, anchor: opener,
       current: owner => current() && !blocked(owner), disabled: blocked(), rename: setRename,
       edit: (submit, owner) => edit(p?.id ?? { track: row.id }, submit, owner),
     });
@@ -609,7 +609,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     retainOpener(row.id, p.id);
   }
 
-  const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().byClip.get(p.clipId)?.length ?? 1);
+  const details = (row: ClipRow, p: ClipRowPlacement) => clipInfo(row, p, clock(), uses().byClip.count(p.clipId) ?? 1);
   onMount(() => {
     resizeViewport();
     // Register after the shared observer so both read scrollLeft before any writes.
