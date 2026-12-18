@@ -119,17 +119,29 @@ impl EditReply {
         previous: Option<&crate::state::PreviousDocument>,
         inner: &crate::state::AppStateInner,
     ) -> Self {
-        let before = previous.map(|doc| super::View {
-            authored: doc.authored.as_ref(),
-            score: &doc.project,
-            source: &doc.source,
-        });
-        let source_edits = match previous {
-            Some(doc) => PublishedEdits::capture(base, doc, inner),
-            None => Some(PublishedEdits::unchanged(&inner.dsl_source)),
+        let Some(doc) = previous else {
+            return Self::project(
+                base,
+                None,
+                inner,
+                Some(PublishedEdits::unchanged(&inner.dsl_source)),
+                None,
+            );
         };
-        let duration = previous.and_then(|doc| doc.duration_for(base, inner));
-        Self::project(base, before, inner, source_edits, duration)
+        let Some(score) = doc.score_for(base, inner) else {
+            return crate::commands::shared::snapshot_for_publication(inner).into();
+        };
+        Self::project(
+            base,
+            Some(super::View {
+                authored: doc.authored.as_ref(),
+                score,
+                source: &doc.source,
+            }),
+            inner,
+            PublishedEdits::capture(base, doc, inner),
+            doc.duration_for(base, inner),
+        )
     }
 
     #[cfg(test)]
@@ -335,7 +347,7 @@ mod tests {
                         base,
                         Some(super::super::View {
                             authored: previous.authored.as_ref(),
-                            score: &previous.project,
+                            score: previous.score_for(base, &inner).unwrap(),
                             source: &previous.source,
                         }),
                         &inner,
@@ -576,7 +588,7 @@ mod tests {
             step_base,
             Some(super::super::View {
                 authored: step_previous.authored.as_ref(),
-                score: &step_previous.project,
+                score: step_previous.score_for(step_base, &inner).unwrap(),
                 source: &step_previous.source,
             }),
             &inner,

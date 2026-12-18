@@ -1265,7 +1265,9 @@ pub(crate) enum TransactionAction {
 pub(crate) struct TransactionBase {
     pub(crate) stamp: crate::commands::DocumentBase,
     pub(crate) dirty: bool,
-    pub(crate) document: PreviousDocument,
+    pub(crate) authored: Option<clip_document::ClipDocument>,
+    pub(crate) project: Project,
+    pub(crate) source: oc_dsl::authored::Shared<String>,
 }
 
 impl AppStateInner {
@@ -1724,7 +1726,8 @@ pub(crate) type SourceEdit = (std::ops::Range<usize>, std::ops::Range<usize>);
 /// delta against these owned trees without cloning a publication baseline.
 pub(crate) struct PreviousDocument {
     pub(crate) authored: Option<clip_document::ClipDocument>,
-    pub(crate) project: Project,
+    /// None when the edit leaves the installed score in place.
+    score: Option<Project>,
     pub(crate) source: oc_dsl::authored::Shared<String>,
     publication: Option<ClipPublication>,
 }
@@ -1745,6 +1748,23 @@ impl PreviousDocument {
         self.publication.as_ref().filter(|publication| {
             publication.before == before
                 && publication.after == crate::commands::DocumentBase::capture(current)
+        })
+    }
+
+    pub(crate) fn displaced_score(&self) -> Option<&Project> {
+        self.score.as_ref()
+    }
+
+    /// Borrow a retained score only while this edit still names the live publication.
+    pub(crate) fn score_for<'a>(
+        &'a self,
+        before: crate::commands::DocumentBase,
+        current: &'a AppStateInner,
+    ) -> Option<&'a Project> {
+        self.displaced_score().or_else(|| {
+            self.publication_for(before, current)?;
+            (current.mixer_touch.is_none() && current.authored.is_some())
+                .then_some(&current.project)
         })
     }
 
@@ -1770,16 +1790,25 @@ impl AppStateInner {
     fn replace_document(
         &mut self,
         authored: Option<clip_document::ClipDocument>,
-        project: Project,
+        project: Option<Project>,
         source: oc_dsl::authored::Shared<String>,
     ) -> PreviousDocument {
-        let previous = std::mem::replace(&mut self.project, project);
+        let touched = self.mixer_touch.take().map(|touch| touch.old_project);
+        let score = match (project, touched) {
+            (Some(project), touched) => {
+                let previous = std::mem::replace(&mut self.project, project);
+                Some(touched.unwrap_or(previous))
+            }
+            (None, Some(published)) => {
+                // The retained score is the published one, before the uncommitted touch.
+                self.project = published;
+                None
+            }
+            (None, None) => None,
+        };
         PreviousDocument {
             authored: std::mem::replace(&mut self.authored, authored),
-            project: self
-                .mixer_touch
-                .take()
-                .map_or(previous, |touch| touch.old_project),
+            score,
             source: std::mem::replace(&mut self.dsl_source, source),
             publication: None,
         }
@@ -1821,12 +1850,9 @@ impl ProjectTransaction {
         TransactionBase {
             stamp: self.base_stamp,
             dirty: self.dirty,
-            document: PreviousDocument {
-                project: self.project.clone(),
-                authored: self.authored.clone(),
-                source: self.dsl_source.clone(),
-                publication: None,
-            },
+            project: self.project.clone(),
+            authored: self.authored.clone(),
+            source: self.dsl_source.clone(),
         }
     }
 }
@@ -2064,7 +2090,7 @@ impl AppStateInner {
 
     fn resync_after_document_edit(
         &mut self,
-        edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
+        edit: Option<(&PreviousDocument, &oc_dsl::authored::lowering::ScoreDelta)>,
     ) -> Option<f64> {
         self.audio.retire_owned_effect_touches();
         self.audio.end_live_synth();
@@ -2085,7 +2111,7 @@ impl AppStateInner {
 
     fn refresh_document_audio(
         &mut self,
-        edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
+        edit: Option<(&PreviousDocument, &oc_dsl::authored::lowering::ScoreDelta)>,
     ) -> Option<f64> {
         let edit = edit.filter(|_| self.audio.clip_track_solo.is_none());
         if let Some(document) = &self.authored {
@@ -2100,6 +2126,7 @@ impl AppStateInner {
             None
         } else if self.authored.is_some() {
             if let Some((previous, delta)) = edit {
+                let previous = previous.displaced_score().unwrap_or(&self.project);
                 self.audio
                     .refresh_edited_clip_graph(previous, &self.project, delta)
             } else {
@@ -2139,7 +2166,7 @@ impl AppStateInner {
         if let (Some(entry), Some(transaction)) = (base_entry, self.transaction.as_mut()) {
             transaction.base_undos.push(entry);
         }
-        let previous = self.replace_document(None, project, Default::default());
+        let previous = self.replace_document(None, Some(project), Default::default());
         self.resync_after_history();
         Ok((label, previous))
     }
@@ -2162,7 +2189,7 @@ impl AppStateInner {
             return Ok((label, previous));
         }
         let (label, project) = self.undo.redo_candidate(&self.project)?;
-        let previous = self.replace_document(None, project, Default::default());
+        let previous = self.replace_document(None, Some(project), Default::default());
         self.resync_after_history();
         Ok((label, previous))
     }
@@ -2192,7 +2219,7 @@ impl AppStateInner {
             return self.restore_clip_level(level).map(Some);
         }
         let (_, project) = self.undo.restore_candidate(level, &self.project)?;
-        let previous = self.replace_document(None, project, Default::default());
+        let previous = self.replace_document(None, Some(project), Default::default());
         self.resync_after_history();
         Ok(Some(previous))
     }
@@ -2307,12 +2334,9 @@ impl AppStateInner {
                 Some(TransactionBase {
                     stamp: base_stamp,
                     dirty,
-                    document: PreviousDocument {
-                        project,
-                        authored,
-                        source: dsl_source,
-                        publication: None,
-                    },
+                    project,
+                    authored,
+                    source: dsl_source,
                 })
             }
         };

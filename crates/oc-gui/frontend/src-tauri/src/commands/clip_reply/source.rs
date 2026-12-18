@@ -257,7 +257,7 @@ mod tests {
                 .unwrap();
             let before = View {
                 authored: previous.authored.as_ref(),
-                score: &previous.project,
+                score: previous.score_for(base, &inner).unwrap(),
                 source: &previous.source,
             };
             let after = View {

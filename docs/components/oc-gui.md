@@ -132,10 +132,13 @@ with the publication metadata outside the compressed body.
 When you edit a clip, move through history or rewind an agent turn, the
 desktop retains the displaced document until it has built the reply. It
 compares that base with the installed document, so a comment edit that keeps
-existing identities never advertises the parser's temporary IDs. External
-edits use the last publication visible to the desktop. All these paths copy
-only selected rows and header fields into the reply. A live mixer gesture
-uses its last published score as the base. History still validates the
+existing identities never advertises the parser's temporary IDs. A source-only
+edit can leave the score in place. Its reply can borrow that score while the
+publication stamps match and no mixer touch is active. A detached reply
+uses its captured baseline or sends a complete snapshot. External edits use
+the last publication visible to the desktop. A source-only install cancels a
+pending legacy mixer touch by restoring its last published score. Sparse
+replies copy selected rows and header fields. History still validates the
 restored text and prepares the playback score before publishing it.
 
 Panel and local `/call` notifications capture publication metadata and the

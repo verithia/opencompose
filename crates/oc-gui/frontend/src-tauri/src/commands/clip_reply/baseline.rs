@@ -49,9 +49,9 @@ impl PublicationBase {
             stamp: base.stamp,
             transaction_id: None,
             dirty: base.dirty,
-            authored: base.document.authored,
-            score: base.document.project,
-            source: base.document.source,
+            authored: base.authored,
+            score: base.project,
+            source: base.source,
         }
     }
 
@@ -94,11 +94,14 @@ impl PublicationBase {
             .then_some(edit)?;
             let edits =
                 PublishedEdits::capture_for_source(edit.base, &edit.previous, inner, after.source)?;
-            Some((edit, edits))
+            // Both endpoints outlive the document lock. The retained score
+            // can come from the baseline that already owns this exact edit base.
+            let score = edit.previous.displaced_score().unwrap_or(&before.score);
+            Some((edit, edit.previous_view(score), edits))
         });
-        let (before, edits, duration) = if let Some((edit, edits)) = exact {
+        let (before, edits, duration) = if let Some((edit, previous, edits)) = exact {
             (
-                Some((edit.base, edit.previous_view())),
+                Some((edit.base, previous)),
                 Some(edits),
                 edit.previous.duration_for(edit.base, inner),
             )
@@ -198,10 +201,10 @@ pub(crate) struct CommittingClipReply {
 }
 
 impl ScopedClipEdit {
-    fn previous_view(&self) -> View<'_> {
+    fn previous_view<'a>(&'a self, score: &'a ast::Project) -> View<'a> {
         View {
             authored: self.previous.authored.as_ref(),
-            score: &self.previous.project,
+            score,
             source: &self.previous.source,
         }
     }
@@ -240,7 +243,7 @@ impl ScopedClipEdit {
         let ranges = PublishedEdits::capture(base, &self.previous, inner)?;
         let patch = Patch::diff(
             base,
-            self.previous_view(),
+            self.previous_view(self.previous.score_for(base, inner)?),
             View {
                 authored: inner.authored.as_ref(),
                 score: &inner.project,

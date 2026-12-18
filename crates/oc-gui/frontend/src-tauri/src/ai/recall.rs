@@ -302,15 +302,24 @@ fn recall_with(
     if let Err(error) = cut_result {
         if let Some(base) = before {
             inner.authored = base.document.authored.clone();
-            inner.project = base.document.project.clone();
+            let displaced_score = base.document.displaced_score();
+            if let Some(score) = displaced_score {
+                inner.project.clone_from(score);
+            }
             inner.undo.put_back(base.history);
             inner.audio.clip_track_solo = base.solo;
             inner.resync_after_history();
             inner.dsl_source.clone_from(&base.document.source);
             inner.dirty = base.dirty;
             inner.discard_pending = base.discard_pending;
+            // A retained score never left the live document during this locked
+            // rewind, and its original authored source is back in place.
             *recovery = Some(DesktopProjectNotification {
-                snapshot: EditReply::published(base.stamp, Some(&base.document), &inner),
+                snapshot: EditReply::published(
+                    base.stamp,
+                    displaced_score.map(|_| &base.document),
+                    &inner,
+                ),
                 replaces_document: false,
             });
         }
@@ -854,6 +863,100 @@ mod tests {
             "the conversation is whole"
         );
         assert!(requests.active().unwrap().is_none(), "the slot is released");
+    }
+
+    #[test]
+    fn a_failed_source_only_recall_keeps_the_installed_score() {
+        use crate::state::{
+            UndoEdit, UndoScope,
+            clip_document::{Candidate, SourcePatch},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().join("sessions"));
+        let id = store.create(None, None, Some("Recall"), None).unwrap().id;
+        let state = AppState::new();
+        let source = concat!(
+            "@preset keys | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip line\n  - voice | preset: keys\n    C4 q\n",
+            "@track original\n  clip: line [0 - 1]\n",
+        );
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            crate::commands::install_clip_project(
+                &mut inner,
+                root.path().join("Clip.ocp"),
+                Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        record_user(&state, &store, &id, "Comment on the clip");
+        let (tracks, edited, applied) = {
+            let mut inner = state.lock_inner();
+            let current = inner.authored.as_ref().unwrap();
+            let start = source.find("    C4 q").unwrap();
+            let patch =
+                SourcePatch::new(source, vec![(start..start, "    // review\n".into())]).unwrap();
+            let next = Candidate::parse_edit_in_session(
+                patch,
+                current,
+                &inner.dsl_source,
+                |reader, owner| {
+                    (owner == oc_dsl::authored::EditOwner::Clip(0)).then_some((
+                        oc_dsl::authored::IdentityAnchor::Clip(
+                            current.project.clips[0].id,
+                            reader.project().clips[0].id,
+                        ),
+                        None,
+                    ))
+                },
+                |_| Ok(None),
+            )
+            .unwrap();
+            let revision = inner.revision;
+            let previous = inner
+                .commit_clip(
+                    next,
+                    UndoEdit::new("Comment", UndoScope::Project),
+                    revision,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(previous.displaced_score().is_none());
+            (
+                inner.project.tracks.as_ptr(),
+                inner.dsl_source.clone(),
+                inner.undo.applied_level(),
+            )
+        };
+        let mut recovery = None;
+        assert!(
+            recall_with(
+                &Requests::default(),
+                &state,
+                &store,
+                &id,
+                with_undo(&state, 0),
+                |_, _| Err(crate::ai::sessions::turns::CutFailure::Store(
+                    "Cut failed".into()
+                )),
+                &mut recovery,
+            )
+            .is_err()
+        );
+        let inner = state.lock_inner();
+        assert_eq!(inner.project.tracks.as_ptr(), tracks);
+        assert!(oc_dsl::authored::Shared::ptr_eq(&inner.dsl_source, &edited));
+        assert_eq!(inner.undo.applied_level(), applied);
+        let wire = serde_json::to_value(recovery.unwrap()).unwrap();
+        assert_eq!(
+            wire["snapshot"]["edit_patch"]["score"]["tracks"]["changed"],
+            json!([])
+        );
+        assert_eq!(wire["snapshot"]["dsl_source"], "");
     }
 
     #[test]

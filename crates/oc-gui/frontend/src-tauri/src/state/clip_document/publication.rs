@@ -365,24 +365,26 @@ impl AppStateInner {
             ranges,
             restores_batch_base,
         } = installation;
+        let Candidate {
+            mut document,
+            score,
+            source,
+            ..
+        } = next;
         let before = DocumentBase::capture(self);
-        let high_water = self
+        document.project.identity_high_water = self
             .authored
             .as_ref()
             .map_or(0, |previous| previous.project.identity_high_water)
-            .max(next.document.project.identity_high_water);
+            .max(document.project.identity_high_water);
         if let Some(batch) = &mut self.transaction
             && restores_batch_base
         {
             batch.clip_entry = None;
         }
-        let score = next.score.unwrap_or_else(|| self.project.clone());
-        let mut previous = self.replace_document(Some(next.document), score, next.source);
-        if let Some(document) = &mut self.authored {
-            document.project.identity_high_water = high_water;
-        }
+        let mut previous = self.replace_document(Some(document), score, source);
         let duration_seconds =
-            self.resync_after_document_edit(delta.as_ref().map(|delta| (&previous.project, delta)));
+            self.resync_after_document_edit(delta.as_ref().map(|delta| (&previous, delta)));
         if let Some(batch) = &mut self.transaction
             && batch.clip_entry.is_none()
         {

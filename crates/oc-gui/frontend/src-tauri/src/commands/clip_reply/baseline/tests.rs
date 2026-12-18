@@ -4,7 +4,8 @@ use crate::{
     commands::install_clip_project,
     project_extent::take_extent_calls,
     state::{
-        AppState, TransactionAction, TransactionBaseMode, WorkspaceChoice, clip_document::Candidate,
+        AppState, TransactionAction, TransactionBaseMode, UndoEdit, UndoScope, WorkspaceChoice,
+        clip_document::{Candidate, SourcePatch},
     },
     tool_registry::ToolId,
 };
@@ -40,6 +41,44 @@ fn move_placement(state: &AppState, start: &str) -> Box<ScopedClipEdit> {
     dispatched
         .clip_edit
         .unwrap_or_else(|| panic!("{}", dispatched.value))
+}
+
+fn comment_clip(state: &AppState) -> Box<ScopedClipEdit> {
+    let mut inner = state.lock_inner();
+    let base = DocumentBase::capture(&inner);
+    let current = inner.authored.as_ref().unwrap();
+    let start = inner.dsl_source.find("    C4 w").unwrap();
+    let patch = SourcePatch::new(
+        &inner.dsl_source,
+        vec![(start..start, "    // review\n".into())],
+    )
+    .unwrap();
+    let candidate = Candidate::parse_edit_in_session(
+        patch,
+        current,
+        &inner.dsl_source,
+        |reader, owner| {
+            (owner == authored::EditOwner::Clip(0)).then_some((
+                authored::IdentityAnchor::Clip(
+                    current.project.clips[0].id,
+                    reader.project().clips[0].id,
+                ),
+                None,
+            ))
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    let previous = inner
+        .commit_clip(
+            candidate,
+            UndoEdit::new("Comment", UndoScope::Project),
+            base.revision,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    ScopedClipEdit::capture(base, previous, &inner).unwrap()
 }
 
 fn dispatch_move(
@@ -94,7 +133,10 @@ fn assert_transfer_reply(state: &AppState, before: &PublicationBase, edit: &Scop
     };
     let bound = PublishedEdits::capture(before.stamp, &edit.previous, &inner)
         .unwrap()
-        .bind(&edit.previous_view(), &after)
+        .bind(
+            &edit.previous_view(edit.previous.score_for(before.stamp, &inner).unwrap()),
+            &after,
+        )
         .unwrap();
     assert_eq!(bound.owner, Some(authored::EditOwner::Tracks(0, 1)));
     take_extent_calls();
@@ -342,6 +384,109 @@ fn a_captured_reply_projects_its_exact_edit_after_another_publication() {
     );
     assert_source(&wire, &before.source, &next.source);
     assert_ne!(next.source, state.lock_inner().dsl_source);
+}
+
+#[test]
+fn a_retained_score_stays_in_place_and_late_replies_use_proven_views() {
+    let (_dir, state) = opened();
+    let (before, tracks) = {
+        let inner = state.lock_inner();
+        (
+            PublicationBase::capture(&inner),
+            inner.project.tracks.as_ptr(),
+        )
+    };
+    let edit = comment_clip(&state);
+    let mut inner = state.lock_inner();
+    assert!(edit.previous.displaced_score().is_none());
+    assert_eq!(inner.project.tracks.as_ptr(), tracks);
+    let next = PublicationBase::capture(&inner);
+    let prepared = next.prepare(&inner, Some(&before), Some(&edit));
+    let wire = serde_json::to_value(EditReply::published(
+        edit.base,
+        Some(&edit.previous),
+        &inner,
+    ))
+    .unwrap();
+    assert_source(&wire, &before.source, &next.source);
+    assert_eq!(wire["edit_patch"]["score"]["tracks"]["changed"], json!([]));
+
+    for undo in [true, false] {
+        let base = DocumentBase::capture(&inner);
+        let (_, previous) = if undo {
+            inner.undo_with_previous().unwrap()
+        } else {
+            inner.redo_with_previous().unwrap()
+        };
+        assert!(previous.displaced_score().is_none());
+        assert!(std::ptr::eq(
+            previous.score_for(base, &inner).unwrap(),
+            &inner.project
+        ));
+        assert_eq!(inner.project.tracks.as_ptr(), tracks);
+        assert_eq!(
+            inner.dsl_source.as_str(),
+            if undo { SONG } else { next.source.as_str() }
+        );
+    }
+    drop(inner);
+    move_placement(&state, "2:1");
+
+    let wire = serde_json::to_value(prepared.finish()).unwrap();
+    assert_source(&wire, &before.source, &next.source);
+    assert_eq!(wire["edit_patch"]["score"]["tracks"]["changed"], json!([]));
+    let inner = state.lock_inner();
+    assert!(edit.previous.score_for(edit.base, &inner).is_none());
+    let reply = serde_json::to_value(EditReply::published(
+        edit.base,
+        Some(&edit.previous),
+        &inner,
+    ))
+    .unwrap();
+    assert!(reply["edit_patch"].is_null());
+    assert_eq!(
+        reply["project"],
+        serde_json::to_value(&inner.project).unwrap()
+    );
+    assert_eq!(reply["dsl_source"], inner.dsl_source.as_str());
+}
+
+#[test]
+fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
+    use crate::commands::mixer::{begin_mixer_touch_inner, update_mixer_touch_inner};
+
+    let (_dir, state) = opened();
+    let (tracks, original_volume) = {
+        let mut inner = state.lock_inner();
+        let original_volume = inner.project.tracks[0].mix.volume_db;
+        assert_eq!(original_volume, 0.0);
+        begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+        update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+        assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);
+        let published = &inner.mixer_touch.as_ref().unwrap().old_project;
+        (published.tracks.as_ptr(), original_volume)
+    };
+    take_extent_calls();
+    let edit = comment_clip(&state);
+    let mut inner = state.lock_inner();
+    assert!(edit.previous.displaced_score().is_none());
+    assert!(std::ptr::eq(
+        edit.previous.score_for(edit.base, &inner).unwrap(),
+        &inner.project
+    ));
+    assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
+    assert_eq!(inner.project.tracks.as_ptr(), tracks);
+    assert!(inner.mixer_touch.is_none());
+    assert_eq!(
+        take_extent_calls(),
+        1,
+        "canceling the touch refreshes the graph"
+    );
+
+    inner.undo_step().unwrap();
+    assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
 }
 
 #[test]
