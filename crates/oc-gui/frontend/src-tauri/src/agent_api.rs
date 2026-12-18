@@ -27,11 +27,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::agent_tools::project_query::validation_value;
 use crate::agent_tools::separation::{SeparateStemsArgs, SeparateStemsMode};
 use crate::ai_service::AiError;
-use crate::commands::{
-    self,
-    clip_reply::EditReply,
-    shared::{DocumentBase, ProjectSnapshot},
-};
+pub(crate) use crate::commands::clip_reply::PublicationBase as DesktopProjectBase;
+use crate::commands::{self, clip_reply::EditReply};
 use crate::midi_commands;
 use crate::state::{AppState, HTTP_BATCH_OWNER};
 use crate::tool_registry::arguments::ToolArguments;
@@ -1432,17 +1429,27 @@ pub fn transaction_begin(
 }
 
 pub fn transaction_commit(state: &AppState, owner: &str) -> Result<Value, String> {
+    transaction_commit_with_publication(state, owner).map(|(receipt, _)| receipt)
+}
+
+pub(crate) fn transaction_commit_with_publication(
+    state: &AppState,
+    owner: &str,
+) -> Result<(Value, crate::state::TransactionPublication), String> {
     guard_batch_owner(state, owner)?;
-    let (label, snapshot, publish) = state.commit_owned_transaction(Some(owner))?;
-    Ok(json!({
-        "committed": true,
-        "publish":publish,
-        "label": label,
-        "revision": snapshot.revision,
-        "content_epoch": snapshot.content_epoch,
-        "dirty": snapshot.dirty,
-        "track_count": snapshot.track_count,
-    }))
+    let commit = state.commit_owned_transaction(Some(owner))?;
+    Ok((
+        json!({
+            "committed": true,
+            "publish": commit.publish,
+            "label": commit.label,
+            "revision": commit.snapshot.revision,
+            "content_epoch": commit.snapshot.content_epoch,
+            "dirty": commit.snapshot.dirty,
+            "track_count": commit.snapshot.track_count,
+        }),
+        commit.publication,
+    ))
 }
 
 pub fn transaction_rollback(state: &AppState, owner: &str) -> Result<Value, String> {
@@ -1656,6 +1663,7 @@ fn dispatch_with_policy(
         value: mut result,
         changes,
         written,
+        clip_edit,
     } = dispatch_tool(
         app,
         &tool,
@@ -1679,7 +1687,23 @@ fn dispatch_with_policy(
     crate::project_persist::after_tool(&state, &tool, &mut result);
     let update = if desktop {
         let inner = state.lock_inner();
-        capture_external_project_update(&inner, &tool, caller, &result, before.as_ref())
+        if let Some(replaces_document) =
+            external_project_update_kind(&inner, &tool, caller, &result, before.as_ref())
+        {
+            let next = DesktopProjectBase::capture(&inner);
+            let reply = next.prepare(
+                &inner,
+                before.as_ref().filter(|_| !replaces_document),
+                clip_edit.as_deref(),
+            );
+            drop(inner);
+            Some(DesktopProjectNotification {
+                snapshot: reply.finish(),
+                replaces_document,
+            })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1696,6 +1720,7 @@ fn dispatch_with_policy(
         value: result,
         changes,
         written,
+        clip_edit,
     })
 }
 
@@ -1710,40 +1735,6 @@ pub(crate) fn may_publish_project(tool: &str) -> bool {
             tool,
             "transaction_commit" | "transaction_rollback" | "project_save"
         )
-}
-
-/// The state the editor can reconcile an ordinary agent notification against.
-pub(crate) struct DesktopProjectBase {
-    stamp: DocumentBase,
-    snapshot: ProjectSnapshot,
-}
-
-impl DesktopProjectBase {
-    pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
-        Self::from_snapshot(commands::shared::snapshot_for_publication(inner))
-    }
-
-    fn from_snapshot(snapshot: ProjectSnapshot) -> Self {
-        Self {
-            stamp: DocumentBase::from_snapshot(&snapshot),
-            snapshot,
-        }
-    }
-
-    pub(crate) fn is_current(&self, inner: &crate::state::AppStateInner) -> bool {
-        self.stamp == DocumentBase::capture(inner)
-            && self.snapshot.transaction_id
-                == inner.transaction.as_ref().map(|transaction| transaction.id)
-            && self.snapshot.dirty == inner.dirty
-    }
-
-    pub(crate) fn reply_since(&self, before: Option<&Self>) -> EditReply {
-        if let Some(before) = before {
-            EditReply::between_borrowed(before.stamp, &before.snapshot, &self.snapshot)
-        } else {
-            self.snapshot.clone().into()
-        }
-    }
 }
 
 #[derive(serde::Serialize)]
@@ -1761,6 +1752,20 @@ fn capture_external_project_update(
     result: &Value,
     before: Option<&DesktopProjectBase>,
 ) -> Option<DesktopProjectNotification> {
+    let replaces_document = external_project_update_kind(inner, tool, caller, result, before)?;
+    Some(DesktopProjectNotification {
+        snapshot: DesktopProjectBase::reply(inner, before.filter(|_| !replaces_document), None),
+        replaces_document,
+    })
+}
+
+fn external_project_update_kind(
+    inner: &crate::state::AppStateInner,
+    tool: &str,
+    caller: &str,
+    result: &Value,
+    before: Option<&DesktopProjectBase>,
+) -> Option<bool> {
     let saved = tool == "project_save"
         && result["path"]["published"] == true
         && result["path"]["save_epoch"].as_u64() == Some(inner.save_epoch)
@@ -1779,15 +1784,7 @@ fn capture_external_project_update(
     if !replaces_document && before.is_some_and(|base| base.is_current(inner)) {
         return None;
     }
-    Some(DesktopProjectNotification {
-        snapshot: EditReply::since_snapshot(
-            before
-                .filter(|_| !replaces_document)
-                .map(|old| &old.snapshot),
-            inner,
-        ),
-        replaces_document,
-    })
+    Some(replaces_document)
 }
 
 /// Reject a mutation planned against an older project version, or one a caller
@@ -8463,7 +8460,7 @@ providers:
             let reply = json!(update);
             assert_eq!(
                 reply["snapshot"]["edit_patch"]["base"]["revision"],
-                base.snapshot.revision
+                base.stamp.revision
             );
             assert_eq!(reply["snapshot"]["revision"], inner.revision);
             assert_eq!(reply["snapshot"]["project"]["tracks"], json!([]));

@@ -49,6 +49,10 @@ impl DocumentBase {
         }
     }
 
+    pub(super) fn same_document(self, other: Self) -> bool {
+        self.document_start == other.document_start && self.workspace_epoch == other.workspace_epoch
+    }
+
     pub(super) fn matches(self, inner: &crate::state::AppStateInner) -> bool {
         let mut current = Self::capture(inner);
         if self.workspace_epoch.is_none() {
@@ -241,36 +245,93 @@ pub(super) fn snapshot_projection(
     patch: Option<&super::clip_reply::Patch>,
     installed_duration: Option<f64>,
 ) -> ProjectSnapshot {
-    ProjectSnapshot {
-        edit_patch: None,
-        document_start: inner.document_start,
-        save_epoch: inner.save_epoch,
-        content_epoch: inner.content_epoch,
-        workspace_epoch: inner.workspace_epoch,
-        workspace_scope: None,
-        transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
-        authored: authored.map(|doc| patch.map_or_else(|| doc.clone(), |p| p.authored_view(doc))),
-        clip_solo_tracks: inner
-            .audio
-            .clip_track_solo
-            .as_ref()
-            .map_or_else(Vec::new, |solo| solo.tracks.clone()),
-        track_count: authored.map_or(project.tracks.len(), |doc| doc.project.tracks.len()),
-        duration_seconds: installed_duration
+    SnapshotMetadata::capture(inner, project, authored, installed_duration)
+        .project(project, authored, source, patch)
+}
+
+/// Capture the live fields once. The document trees can then be projected
+/// from an owned publication view after releasing the document lock.
+pub(super) struct SnapshotMetadata {
+    stamp: DocumentBase,
+    transaction_id: Option<u64>,
+    clip_solo_tracks: Vec<oc_dsl::authored::TrackId>,
+    track_count: usize,
+    file_path: Option<String>,
+    dirty: bool,
+    parameter_target_stamp: Option<crate::state::ParameterTargetStamp>,
+    settled_transport: Option<crate::audio::SettledTransport>,
+    build_generation: u64,
+    installed_duration: Option<f64>,
+    authored_revision: Option<u64>,
+}
+
+impl SnapshotMetadata {
+    pub(super) fn capture(
+        inner: &crate::state::AppStateInner,
+        project: &Project,
+        authored: Option<&crate::state::clip_document::ClipDocument>,
+        installed_duration: Option<f64>,
+    ) -> Self {
+        Self {
+            stamp: DocumentBase::capture(inner),
+            transaction_id: inner.transaction.as_ref().map(|tx| tx.id),
+            clip_solo_tracks: inner
+                .audio
+                .clip_track_solo
+                .as_ref()
+                .map_or_else(Vec::new, |solo| solo.tracks.clone()),
+            track_count: authored.map_or(project.tracks.len(), |doc| doc.project.tracks.len()),
+            file_path: inner.file_path.as_ref().map(|p| p.display().to_string()),
+            dirty: inner.dirty,
+            parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
+            settled_transport: inner.audio.settled_transport(project),
+            build_generation: inner.audio.build_floor(),
             // A legacy mixer gesture can publish its original score.
-            .filter(|_| std::ptr::eq(project, &inner.project))
-            .unwrap_or_else(|| crate::project_extent::arrangement_seconds(project).unwrap_or(0.0)),
-        project: patch.map_or_else(|| project.clone(), |p| p.score_view(project)),
-        dsl_source: patch
-            .map_or(source, |p| &source[p.source.clone()])
-            .to_owned(),
-        file_path: inner.file_path.as_ref().map(|p| p.display().to_string()),
-        dirty: inner.dirty,
-        revision: inner.revision,
-        parameter_target_stamp: inner.undo.parameter_target_stamp().cloned(),
-        restored_from: None,
-        settled_transport: inner.audio.settled_transport(project),
-        build_generation: inner.audio.build_floor(),
+            installed_duration: installed_duration
+                .filter(|_| std::ptr::eq(project, &inner.project)),
+            authored_revision: authored.map(|doc| doc.project.revision),
+        }
+    }
+
+    pub(super) fn project(
+        self,
+        project: &Project,
+        authored: Option<&crate::state::clip_document::ClipDocument>,
+        source: &str,
+        patch: Option<&super::clip_reply::Patch>,
+    ) -> ProjectSnapshot {
+        ProjectSnapshot {
+            edit_patch: None,
+            document_start: self.stamp.document_start,
+            save_epoch: self.stamp.save_epoch,
+            content_epoch: self.stamp.content_epoch,
+            workspace_epoch: self.stamp.workspace_epoch.expect("captured workspace"),
+            workspace_scope: None,
+            transaction_id: self.transaction_id,
+            authored: authored.map(|doc| {
+                let mut view = patch.map_or_else(|| doc.clone(), |p| p.authored_view(doc));
+                if let Some(revision) = self.authored_revision {
+                    view.project.revision = revision;
+                }
+                view
+            }),
+            clip_solo_tracks: self.clip_solo_tracks,
+            project: patch.map_or_else(|| project.clone(), |p| p.score_view(project)),
+            dsl_source: patch
+                .map_or(source, |p| &source[p.source.clone()])
+                .to_owned(),
+            file_path: self.file_path,
+            dirty: self.dirty,
+            track_count: self.track_count,
+            revision: self.stamp.revision,
+            parameter_target_stamp: self.parameter_target_stamp,
+            duration_seconds: self.installed_duration.unwrap_or_else(|| {
+                crate::project_extent::arrangement_seconds(project).unwrap_or(0.0)
+            }),
+            restored_from: None,
+            settled_transport: self.settled_transport,
+            build_generation: self.build_generation,
+        }
     }
 }
 

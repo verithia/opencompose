@@ -10,10 +10,10 @@ pub(super) struct PublishedEdits<'a> {
 }
 
 impl<'a> PublishedEdits<'a> {
-    pub(super) fn unchanged(inner: &'a AppStateInner) -> Self {
+    pub(super) fn unchanged(source: &'a str) -> Self {
         Self {
-            before: &inner.dsl_source,
-            after: &inner.dsl_source,
+            before: source,
+            after: source,
             ranges: &[],
         }
     }
@@ -23,9 +23,21 @@ impl<'a> PublishedEdits<'a> {
         before: &'a PreviousDocument,
         after: &'a AppStateInner,
     ) -> Option<Self> {
+        Self::capture_for_source(base, before, after, &after.dsl_source)
+    }
+
+    pub(super) fn capture_for_source(
+        base: DocumentBase,
+        before: &'a PreviousDocument,
+        after: &AppStateInner,
+        source: &'a str,
+    ) -> Option<Self> {
+        if !std::ptr::eq(source, after.dsl_source.as_str()) {
+            return None;
+        }
         Some(Self {
             before: &before.source,
-            after: &after.dsl_source,
+            after: source,
             ranges: before.source_edits_for(base, after)?,
         })
     }

@@ -1,6 +1,9 @@
 //! An attended agent retains the last complete publication as the base of
 //! its next turn. Build the wire view from references, not a second baseline.
-use super::{DocumentBase, EditReply, Patch, ProjectSnapshot, Slots, source::PublishedEdits};
+#[cfg(test)]
+use super::ProjectSnapshot;
+use super::{DocumentBase, EditReply, Patch, Slots, source::PublishedEdits};
+use crate::commands::shared::SnapshotMetadata;
 use crate::state::clip_document::ClipDocument;
 use oc_dsl::{ast, authored};
 
@@ -123,12 +126,13 @@ impl EditReply {
         });
         let source_edits = match previous {
             Some(doc) => PublishedEdits::capture(base, doc, inner),
-            None => Some(PublishedEdits::unchanged(inner)),
+            None => Some(PublishedEdits::unchanged(&inner.dsl_source)),
         };
         let duration = previous.and_then(|doc| doc.duration_for(base, inner));
         Self::project(base, before, inner, source_edits, duration)
     }
 
+    #[cfg(test)]
     pub(crate) fn since_snapshot(
         before: Option<&ProjectSnapshot>,
         inner: &crate::state::AppStateInner,
@@ -149,7 +153,7 @@ impl EditReply {
         )
     }
 
-    fn project(
+    pub(super) fn project(
         base: DocumentBase,
         previous: Option<super::View<'_>>,
         inner: &crate::state::AppStateInner,
@@ -157,27 +161,33 @@ impl EditReply {
         installed_duration: Option<f64>,
     ) -> Self {
         let score = crate::commands::shared::published_score(inner, &inner.project);
-        let current = || super::View {
+        let current = super::View {
             authored: inner.authored.as_ref(),
             score,
             source: &inner.dsl_source,
         };
-        let before = previous.unwrap_or_else(current);
-        let patch = Patch::diff(base, before, current(), source_edits);
-        let snapshot = crate::commands::shared::snapshot_projection(
-            inner,
-            score,
-            inner.authored.as_ref(),
-            &inner.dsl_source,
-            Some(&patch),
-            installed_duration,
-        );
+        let before = previous.unwrap_or(current);
+        let metadata =
+            SnapshotMetadata::capture(inner, score, current.authored, installed_duration);
+        Self::project_views(metadata, Some((base, before)), current, source_edits)
+    }
+
+    pub(super) fn project_views(
+        metadata: SnapshotMetadata,
+        before: Option<(DocumentBase, super::View<'_>)>,
+        after: super::View<'_>,
+        source_edits: Option<PublishedEdits<'_>>,
+    ) -> Self {
+        let patch = before.map(|(base, before)| Patch::diff(base, before, after, source_edits));
+        let snapshot =
+            metadata.project(after.score, after.authored, after.source, patch.as_deref());
         Self {
             snapshot,
-            edit_patch: Some(patch),
+            edit_patch: patch,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn between_borrowed(
         base: DocumentBase,
         before: &ProjectSnapshot,
@@ -452,7 +462,7 @@ mod tests {
             let candidate = Candidate::parse(source.into()).unwrap();
             snapshot_view(
                 &inner,
-                &candidate.score,
+                candidate.prepared_score(),
                 Some(&candidate.document),
                 &candidate.source,
             )

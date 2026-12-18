@@ -3,7 +3,7 @@
 use super::warnings::WarningPage;
 use crate::{
     ai::agent_loop::{Dispatched, ReviewedWrite},
-    commands::clip_operation::ClipOperation,
+    commands::{clip_operation::ClipOperation, clip_reply::ScopedClipEdit},
     state::{
         AppState, AppStateInner, PreviousDocument, UndoEdit, UndoScope,
         clip_document::{Candidate, ClipDocument, Issue, PlaybackGap, placement::PlacementEdit},
@@ -366,6 +366,7 @@ fn execute(
                     .then(|| clip_changes(&inner, &previous))
                     .flatten(),
                 written: None,
+                clip_edit: None,
             });
         }
         _ => {}
@@ -488,6 +489,7 @@ fn execute(
     } else {
         CommitMode::Source
     };
+    let base = crate::commands::DocumentBase::capture(&inner);
     let previous = input.commit(&mut inner, next, caller, mode)?;
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
@@ -503,8 +505,10 @@ fn execute(
             .filter(|_| attach_changes)
             .and_then(|previous| ReviewedWrite::capture(&inner, caller, &previous.source)),
         changes: previous
+            .as_ref()
             .filter(|_| attach_changes)
-            .and_then(|previous| clip_changes(&inner, &previous)),
+            .and_then(|previous| clip_changes(&inner, previous)),
+        clip_edit: previous.and_then(|previous| ScopedClipEdit::capture(base, previous, &inner)),
     })
 }
 
@@ -616,6 +620,7 @@ impl PreparedProposal {
         if input.stamp.transaction.is_none() {
             input.stamp.transaction = expected.transaction_id;
         }
+        let base = crate::commands::DocumentBase::capture(&inner);
         let previous = input
             .commit(&mut inner, next, &owner, CommitMode::Source)
             .map_err(|error| error.message)?;
@@ -623,7 +628,11 @@ impl PreparedProposal {
             document: Document::capture(&inner),
             warnings,
             playback_gap,
-            changes: previous.and_then(|previous| clip_changes(&inner, &previous)),
+            changes: previous
+                .as_ref()
+                .and_then(|previous| clip_changes(&inner, previous)),
+            clip_edit: previous
+                .and_then(|previous| ScopedClipEdit::capture(base, previous, &inner)),
         })
     }
 }

@@ -6,12 +6,14 @@ use oc_dsl::{ast::AudioClip, authored::Shared};
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
 
+mod baseline;
 mod borrowed;
 mod children;
 mod coordinates;
 mod headers;
 mod source;
 mod transport;
+pub(crate) use baseline::{PublicationBase, ScopedClipEdit};
 pub(super) use transport::decode_source_edits;
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +137,7 @@ impl Slots {
     }
 }
 
+#[derive(Clone, Copy)]
 struct View<'a> {
     authored: Option<&'a crate::state::clip_document::ClipDocument>,
     score: &'a oc_dsl::ast::Project,

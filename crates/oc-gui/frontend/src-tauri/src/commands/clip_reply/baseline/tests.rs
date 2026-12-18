@@ -1,0 +1,188 @@
+use super::*;
+use crate::{
+    agent_tools::clips,
+    commands::install_clip_project,
+    project_extent::take_extent_calls,
+    state::{AppState, clip_document::Candidate},
+    tool_registry::ToolId,
+};
+use serde_json::{Value, json};
+
+const SONG: &str = concat!(
+    "// 🎼 retiming fixture\n",
+    "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+    "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
+    "@track row\n  clip: melody [0 - 4], name: moving\n",
+    "@track other\n  clip: melody [16 - 20], name: retained\n",
+);
+
+fn opened() -> (tempfile::TempDir, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        install_clip_project(
+            &mut inner,
+            dir.path().join("Publication.ocp"),
+            Candidate::parse(SONG.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+    }
+    (dir, state)
+}
+
+fn move_placement(state: &AppState, start: &str) -> Box<ScopedClipEdit> {
+    let args = {
+        let inner = state.lock_inner();
+        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
+        json!({
+            "action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,
+            "start":start,"expected_revision":inner.revision,"expected_content_epoch":inner.content_epoch,
+        })
+    };
+    let dispatched =
+        clips::dispatch_with_changes(state, ToolId::ClipOperation, &args, "agent", false).unwrap();
+    dispatched
+        .clip_edit
+        .unwrap_or_else(|| panic!("{}", dispatched.value))
+}
+
+fn assert_source(reply: &Value, before: &str, after: &str) {
+    let patch = &reply["edit_patch"];
+    if let Some(edits) = patch["text_edits"].as_array() {
+        let prior = before.encode_utf16().collect::<Vec<_>>();
+        let mut result = Vec::new();
+        let mut at = 0;
+        for edit in edits {
+            let kept = edit[0].as_u64().unwrap() as usize;
+            let removed = edit[1].as_u64().unwrap() as usize;
+            result.extend_from_slice(&prior[at..at + kept]);
+            result.extend(edit[2].as_str().unwrap().encode_utf16());
+            at += kept + removed;
+        }
+        result.extend_from_slice(&prior[at..]);
+        assert_eq!(String::from_utf16(&result).unwrap(), after);
+        return;
+    }
+    let prefix = patch["prefix"].as_u64().unwrap() as usize;
+    let suffix = patch["suffix"].as_u64().unwrap() as usize;
+    let mut text = before.encode_utf16().collect::<Vec<_>>();
+    text.splice(
+        prefix..text.len() - suffix,
+        reply["dsl_source"].as_str().unwrap().encode_utf16(),
+    );
+    assert_eq!(String::from_utf16(&text).unwrap(), after);
+}
+
+#[test]
+fn agent_publications_keep_a_sparse_baseline_through_two_edits_and_close() {
+    let (_dir, state) = opened();
+    let mut before = PublicationBase::capture(&state.lock_inner());
+    state
+        .begin_owned_transaction("Edit".into(), "agent".into())
+        .unwrap();
+    for start in ["2:1", "3:1"] {
+        let edit = move_placement(&state, start);
+        let inner = state.lock_inner();
+        take_extent_calls();
+        let reply =
+            serde_json::to_value(PublicationBase::reply(&inner, Some(&before), Some(&edit)))
+                .unwrap();
+        assert_eq!(take_extent_calls(), 0, "the exact edit supplies the extent");
+        assert_source(&reply, &before.source, &inner.dsl_source);
+        before = PublicationBase::capture(&inner);
+    }
+    let close = state
+        .commit_owned_transaction(Some("agent"))
+        .unwrap()
+        .publication;
+    let inner = state.lock_inner();
+    let revision = inner.revision;
+    let dirty = inner.dirty;
+    let tracks = before.score.tracks.as_ptr();
+    let reply = before.prepare_close(&inner, close).unwrap();
+    drop(inner);
+    let reply = serde_json::to_value(reply.finish()).unwrap();
+    assert_eq!(reply["dsl_source"], "");
+    assert_eq!(reply["transaction_id"], Value::Null);
+    assert_eq!(reply["authored"]["project"]["revision"], revision);
+    assert_eq!(reply["edit_patch"]["score"]["tracks"]["changed"], json!([]));
+    assert_source(&reply, &before.source, &before.source);
+    before.finish_close(close, dirty);
+    assert_eq!(before.score.tracks.as_ptr(), tracks);
+    assert_eq!(before.stamp, DocumentBase::capture(&state.lock_inner()));
+}
+
+#[test]
+fn a_late_edit_uses_the_last_visible_document_instead_of_an_older_receipt() {
+    let (_dir, state) = opened();
+    let before = PublicationBase::capture(&state.lock_inner());
+    let stale = move_placement(&state, "2:1");
+    move_placement(&state, "3:1");
+    let inner = state.lock_inner();
+    take_extent_calls();
+    let reply =
+        serde_json::to_value(PublicationBase::reply(&inner, Some(&before), Some(&stale))).unwrap();
+    assert_eq!(take_extent_calls(), 1, "the stale extent must be ignored");
+    assert_source(&reply, &before.source, &inner.dsl_source);
+}
+
+#[test]
+fn a_captured_reply_projects_its_exact_edit_after_another_publication() {
+    let (_dir, state) = opened();
+    let before = PublicationBase::capture(&state.lock_inner());
+    let edit = move_placement(&state, "2:1");
+    let inner = state.lock_inner();
+    let next = PublicationBase::capture(&inner);
+    let reply = next.prepare(&inner, Some(&before), Some(&edit));
+    drop(inner);
+    move_placement(&state, "3:1");
+    take_extent_calls();
+    let wire = serde_json::to_value(reply.finish()).unwrap();
+    assert_eq!(take_extent_calls(), 0);
+    assert_eq!(
+        wire["content_epoch"],
+        serde_json::to_value(next.stamp).unwrap()["content_epoch"]
+    );
+    assert_source(&wire, &before.source, &next.source);
+    assert_ne!(next.source, state.lock_inner().dsl_source);
+}
+
+#[test]
+fn a_terminal_edit_reuses_the_exact_patch_only_after_its_own_commit() {
+    let (_dir, state) = opened();
+    let base = DocumentBase::capture(&state.lock_inner());
+    state
+        .begin_owned_transaction("Edit".into(), "agent".into())
+        .unwrap();
+    let edit = move_placement(&state, "2:1");
+    let (reply, stale) = {
+        let inner = state.lock_inner();
+        assert!(
+            edit.stage_commit(DocumentBase::capture(&inner), &inner)
+                .is_none()
+        );
+        let stage = || edit.stage_commit(base, &inner).unwrap();
+        (stage(), stage())
+    };
+    let committed = state
+        .commit_owned_transaction(Some("agent"))
+        .unwrap()
+        .publication;
+    {
+        let inner = state.lock_inner();
+        take_extent_calls();
+        let wire = serde_json::to_value(reply.finish(&inner, committed).unwrap()).unwrap();
+        assert_eq!(take_extent_calls(), 0);
+        assert_eq!(
+            wire["edit_patch"]["base"],
+            serde_json::to_value(base).unwrap()
+        );
+        assert_eq!(wire["revision"], inner.revision);
+        assert_source(&wire, SONG, &inner.dsl_source);
+    }
+    move_placement(&state, "3:1");
+    assert!(stale.finish(&state.lock_inner(), committed).is_none());
+}

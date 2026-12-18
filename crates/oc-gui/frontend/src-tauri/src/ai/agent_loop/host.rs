@@ -26,7 +26,8 @@ use crate::ai::sessions::{SessionPermission, Store};
 use crate::ai::timing::TurnStatsHandle;
 use crate::ai_service::{AiError, Requests, TurnChannels, TurnRequest};
 use crate::commands::AiProviderEntry;
-use crate::state::AppState;
+use crate::commands::clip_reply::ScopedClipEdit;
+use crate::state::{AppState, TransactionPublication};
 use questions::{PENDING, Waiting, wait_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -268,7 +269,7 @@ impl AppHost {
     /// Publishes the document. The panel running the turn hears every change;
     /// for a headless turn the window hears the document once its batch
     /// is closed, as it does for any external edit.
-    fn publish(&self) {
+    fn publish(&self, clip_edit: Option<&ScopedClipEdit>, closed: Option<TransactionPublication>) {
         if !publishes_to_desktop(&self.app) {
             return;
         }
@@ -282,9 +283,29 @@ impl AppHost {
         {
             return;
         }
-        let next = DesktopProjectBase::capture(&inner);
+        let closed = closed.and_then(|close| {
+            previous
+                .as_ref()?
+                .prepare_close(&inner, close)
+                .map(|reply| (close, reply))
+        });
+        let next = closed
+            .is_none()
+            .then(|| DesktopProjectBase::capture(&inner));
+        let (closed, reply) = match closed {
+            Some((close, reply)) => (Some(close), reply),
+            None => (
+                None,
+                next.as_ref().expect("captured publication").prepare(
+                    &inner,
+                    previous.as_ref(),
+                    clip_edit,
+                ),
+            ),
+        };
+        let dirty = inner.dirty;
         drop(inner);
-        let reply = next.reply_since(previous.as_ref());
+        let reply = reply.finish();
         let published = if self.attended {
             self.app.emit(PROJECT_EVENT, &reply)
         } else {
@@ -297,7 +318,11 @@ impl AppHost {
             )
         };
         if published.is_ok() {
-            *previous = Some(next);
+            if let Some((base, close)) = previous.as_mut().zip(closed) {
+                base.finish_close(close, dirty);
+            } else {
+                *previous = next;
+            }
         }
     }
 
@@ -389,22 +414,22 @@ impl Host for AppHost {
             if let Err(reason) = stranded {
                 log::warn!("[ai] a stranded batch committed but was not saved: {reason}");
             }
-            self.publish();
+            self.publish(None, None);
         }
         Ok(())
     }
 
     async fn commit_batch(&self) -> Result<(), super::CommitError> {
         let owner = self.owner.clone();
-        let result = self
+        let closed = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
                 commit_batch_and_save(&state, &owner)
             })
             .await
             .map_err(super::CommitError::commit)?;
-        self.publish();
-        result
+        self.publish(None, closed.publication);
+        closed.outcome
     }
 
     async fn batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
@@ -461,7 +486,13 @@ impl Host for AppHost {
             .map_err(|error| refusal(&error))?
             .map_err(|error| refusal(&error));
         if publishes && publishes_revision(&result) {
-            self.publish();
+            self.publish(
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|result| result.clip_edit.as_deref()),
+                None,
+            );
         }
         result
     }
@@ -716,7 +747,7 @@ impl Host for AppHost {
                         proposal.apply(&app.state::<AppState>(), &expected)
                     })
                     .await??;
-                self.publish();
+                self.publish(edited.clip_edit.as_deref(), None);
                 return Ok(edited);
             }
             EditPreparation::Score { path, dsl } => (path, dsl),
@@ -742,12 +773,13 @@ impl Host for AppHost {
                 Ok::<_, String>((Document::capture(&inner), changes, warnings))
             })
             .await??;
-        self.publish();
+        self.publish(None, None);
         Ok(Edited {
             document,
             changes,
             warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
             playback_gap: None,
+            clip_edit: None,
         })
     }
 
@@ -785,7 +817,7 @@ impl Host for AppHost {
                 written.undo(&mut state.lock_inner(), &owner)
             })
             .await?;
-        self.publish();
+        self.publish(None, None);
         result
     }
 }
@@ -1099,7 +1131,7 @@ mod tests {
             inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.dirty = true;
         }
-        let error = commit_batch_and_save(&state, "owner").unwrap_err();
+        let error = commit_batch_and_save(&state, "owner").outcome.unwrap_err();
         assert_eq!(error.failure, super::super::CommitFailure::Save);
         assert!(
             error.message.contains("project file was not written"),
@@ -1113,7 +1145,7 @@ mod tests {
             .begin_transaction("Retry publication".into(), "owner".into())
             .unwrap();
         state.lock_inner().file_path = Some(working.clone());
-        commit_batch_and_save(&state, "owner").unwrap();
+        commit_batch_and_save(&state, "owner").outcome.unwrap();
         assert_eq!(
             std::fs::read_to_string(working).unwrap(),
             state.lock_inner().dsl_source

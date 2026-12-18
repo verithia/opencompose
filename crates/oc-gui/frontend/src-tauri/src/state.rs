@@ -1221,6 +1221,20 @@ pub(crate) struct TransactionSnapshot {
     pub track_count: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TransactionPublication {
+    pub(crate) before: crate::commands::DocumentBase,
+    pub(crate) after: crate::commands::DocumentBase,
+    pub(crate) batch: u64,
+}
+
+pub(crate) struct TransactionCommit {
+    pub(crate) label: String,
+    pub(crate) snapshot: TransactionSnapshot,
+    pub(crate) publish: bool,
+    pub(crate) publication: TransactionPublication,
+}
+
 impl AppStateInner {
     pub(crate) fn track_count(&self) -> usize {
         self.authored
@@ -1440,12 +1454,12 @@ impl AppState {
     #[cfg(test)]
     pub fn commit_transaction(&self) -> Result<(String, u64), String> {
         self.commit_owned_transaction(None)
-            .map(|(label, snapshot, _)| (label, snapshot.revision))
+            .map(|commit| (commit.label, commit.snapshot.revision))
     }
     pub(crate) fn commit_owned_transaction(
         &self,
         owner: Option<&str>,
-    ) -> Result<(String, TransactionSnapshot, bool), String> {
+    ) -> Result<TransactionCommit, String> {
         let committed = {
             let mut inner = self.lock_inner();
             let batch = inner.transaction.as_ref().ok_or("no active transaction")?;
@@ -1453,9 +1467,20 @@ impl AppState {
                 return Err("The transaction owner changed".into());
             }
             let publish = inner.authored.is_none() || batch.changed;
+            let batch = batch.id;
+            let before = crate::commands::DocumentBase::capture(&inner);
             let (label, _) = inner.commit_transaction()?;
             inner.sync_history();
-            (label, inner.transaction_snapshot(), publish)
+            TransactionCommit {
+                label,
+                snapshot: inner.transaction_snapshot(),
+                publish,
+                publication: TransactionPublication {
+                    before,
+                    after: crate::commands::DocumentBase::capture(&inner),
+                    batch,
+                },
+            }
         };
         *self.lock_range_cache_hold() = None;
         Ok(committed)

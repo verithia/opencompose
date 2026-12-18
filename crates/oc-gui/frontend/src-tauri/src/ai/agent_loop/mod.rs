@@ -156,6 +156,7 @@ pub struct Edited {
     pub changes: Option<oc_dsl::change::ChangeSet>,
     pub(crate) warnings: crate::agent_tools::warnings::WarningPage,
     pub(crate) playback_gap: Option<crate::state::clip_document::PlaybackGap>,
+    pub(crate) clip_edit: Option<Box<crate::commands::clip_reply::ScopedClipEdit>>,
 }
 
 /// One dispatched tool call: the payload the model reads, and the typed edit
@@ -164,6 +165,7 @@ pub struct Dispatched {
     pub value: Value,
     pub changes: Option<oc_dsl::change::ChangeSet>,
     pub(crate) written: Option<ReviewedWrite>,
+    pub(crate) clip_edit: Option<Box<crate::commands::clip_reply::ScopedClipEdit>>,
 }
 
 impl From<Value> for Dispatched {
@@ -172,6 +174,7 @@ impl From<Value> for Dispatched {
             value,
             changes: None,
             written: None,
+            clip_edit: None,
         }
     }
 }
@@ -1178,6 +1181,7 @@ impl<H: Host> Turn<'_, H> {
                 mut value,
                 changes,
                 written: publication,
+                ..
             }) => {
                 let paired = name == "audio_compare" && args.get("listen") == Some(&json!(true));
                 if paired && self.spec.audio.is_none() {
@@ -1429,6 +1433,7 @@ impl<H: Host> Turn<'_, H> {
                 changes,
                 warnings,
                 playback_gap,
+                ..
             }) => {
                 self.expected = document.clone();
                 let mut result = json!({

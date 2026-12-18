@@ -110,22 +110,31 @@ impl Rig {
         .handle(body.to_string().as_bytes())
     }
 
-    fn dispatch(&self, id: ToolId, args: &Value, owner: &str) -> Result<Value> {
+    fn dispatch(
+        &self,
+        id: ToolId,
+        args: &Value,
+        owner: &str,
+    ) -> Result<crate::ai::agent_loop::Dispatched> {
         let state = self.state();
-        if let Some(reply) = crate::agent_tools::clips::dispatch(state, id, args, owner) {
+        if let Some(reply) =
+            crate::agent_tools::clips::dispatch_with_changes(state, id, args, owner, false)
+        {
             return Ok(reply);
         }
         if let Some(reply) = super::super::dispatch_skill(id, args) {
-            return reply.map_err(|_| Error::ToolFailed);
+            return reply.map(Into::into).map_err(|_| Error::ToolFailed);
         }
         use crate::agent_tools::project_mutation::{Request, execute};
         let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
-        execute(self.app.state(), request).map_err(|_| Error::ToolFailed)
+        execute(self.app.state(), request)
+            .map(Into::into)
+            .map_err(|_| Error::ToolFailed)
     }
 
     fn client<'a>(
         &'a self,
-        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
+        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<crate::ai::agent_loop::Dispatched>,
         ready: &'a dyn Fn(permit::Preflight) -> bool,
         notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
     ) -> Client<'a> {
@@ -273,7 +282,7 @@ fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
         );
         let revision = rig.revision();
         resume.wait();
-        assert_eq!(reply.unwrap()["ok"], true);
+        assert_eq!(reply.unwrap().value["ok"], true);
         assert_eq!(read.join().unwrap()["tool_code"], "clip.stale");
         assert_eq!(rig.revision(), revision);
     });
@@ -1060,6 +1069,42 @@ fn desktop_terminal_edit_and_undo_publish_exact_base_patches() {
 }
 
 #[test]
+fn desktop_terminal_rolls_back_an_exact_edit_with_a_stale_publication() {
+    for saved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(dir.path(), true, None);
+        rig.as_desktop();
+        let source = rig.source();
+        let revision = rig.revision();
+        let request = json!({
+            "action":"invoke","binding":rig.binding,"id":"stale",
+            "calls":[placement_move(&rig,"2:1")]
+        });
+        let reply = rig
+            .client(
+                &|id, args, owner| {
+                    let result = rig.dispatch(id, args, owner)?;
+                    assert!(result.clip_edit.is_some());
+                    let mut inner = rig.state().lock_inner();
+                    if saved {
+                        inner.save_epoch += 1;
+                    } else {
+                        inner.content_epoch += 1;
+                    }
+                    Ok(result)
+                },
+                &|_| true,
+                &|_| panic!("a stale edit cannot publish"),
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(reply["code"], "stale", "{reply}");
+        assert_eq!(rig.source(), source);
+        assert_eq!(rig.revision(), revision);
+        assert!(rig.state().lock_inner().transaction.is_none());
+    }
+}
+
+#[test]
 fn batch_rolls_back_failed_edits_and_redo_and_notifies_once_on_success() {
     let dir = tempfile::tempdir().unwrap();
     let mut rig = Rig::new(dir.path(), false, None);
@@ -1422,7 +1467,9 @@ fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edi
                     }
                     let before = rig.dispatch(id, args, owner);
                     let edit = edit(CLIPS, &next, revision);
-                    let result = rig.dispatch(ToolId::ProjectEdit, &edit["args"], "http")?;
+                    let result = rig
+                        .dispatch(ToolId::ProjectEdit, &edit["args"], "http")?
+                        .value;
                     assert_ne!(result["ok"], false, "{result}");
                     assert_eq!(rig.source(), next);
                     if branch == "provisional" {

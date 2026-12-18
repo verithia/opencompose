@@ -6,7 +6,7 @@ use super::{
     outcome::{Commit, DocumentEvidence, Stage, archive_preview},
     policy, receipt,
 };
-use crate::{state, tool_registry::ToolId};
+use crate::{ai::agent_loop::Dispatched, commands::DocumentBase, state, tool_registry::ToolId};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -133,12 +133,13 @@ impl<'a> Batch<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<()> {
-        self.state
+    fn commit(mut self) -> Result<state::TransactionPublication> {
+        let commit = self
+            .state
             .commit_owned_transaction(Some(self.owner))
             .map_err(|_| Error::ToolFailed)?;
         self.history = None;
-        Ok(())
+        Ok(commit.publication)
     }
 }
 
@@ -266,7 +267,7 @@ impl Client<'_> {
         binding: &Binding,
         owner: &str,
         cancel: &AtomicBool,
-    ) -> Result<Value> {
+    ) -> Result<Dispatched> {
         use crate::{content_library, soundfont_store};
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -281,12 +282,13 @@ impl Client<'_> {
                         .map_err(|_| Error::ToolFailed)?
                 );
                 listing["discovered_soundfonts"] = json!([]);
-                Ok(listing)
+                Ok(listing.into())
             }
             ToolId::SoundfontsList => Ok(json!(
                 soundfont_store::registered_listing(&soundfont_store::dir(), &[])
                     .map_err(|_| Error::ToolFailed)?
-            )),
+            )
+            .into()),
             ToolId::AnalyzeNotes | ToolId::AudioAnalyze | ToolId::AudioCompare => {
                 let keys: &[&str] = if id == ToolId::AudioCompare {
                     &["reference", "candidate"]
@@ -307,6 +309,7 @@ impl Client<'_> {
                     scoped[key] = json!(retained);
                 }
                 crate::agent_tools::audio_analysis::dispatch_cancellable(id, &scoped, Some(cancel))
+                    .map(Dispatched::from)
                     .map_err(|_| Error::ToolFailed)
             }
             _ => (self.dispatch)(id, args, owner),
@@ -355,9 +358,12 @@ impl Client<'_> {
         }
         let writing = edit.then(|| self.state.terminal_edit());
         let desktop = !self.host.standalone();
-        let mut before = {
+        let (mut before, base) = {
             let inner = self.checked_document(binding, version, meta, false)?;
-            (history && desktop).then(|| super::super::DesktopProjectBase::capture(&inner))
+            (
+                (history && desktop).then(|| super::super::DesktopProjectBase::capture(&inner)),
+                DocumentBase::capture(&inner),
+            )
         };
         if edit && self.host.standalone() {
             drop(self.checked_destination(binding)?);
@@ -372,6 +378,8 @@ impl Client<'_> {
         let mut results = Vec::new();
         let mut size = 0usize;
         let mut staged_epoch = version.epoch;
+        let mut clip_edit = None;
+        let may_stage_reply = desktop && calls.len() == 1 && !history;
         for (index, call) in calls.iter_mut().enumerate() {
             let cancel = self.checkpoint(index, history)?;
             if placements {
@@ -391,17 +399,22 @@ impl Client<'_> {
                     &owner,
                     Some(cancel.clone()),
                 )
+                .map(Dispatched::from)
                 .map_err(|_| Error::ToolFailed)
             } else {
                 self.dispatch_scoped(call.id, &call.args, binding, &owner, &cancel)
             };
             if audition && let Ok(delivery) = &result {
-                handoff.0 = delivery["source_render"].as_str().map(Into::into);
+                handoff.0 = delivery.value["source_render"].as_str().map(Into::into);
             }
             if cancel.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
-            let mut result = result?;
+            let dispatched = result?;
+            if may_stage_reply {
+                clip_edit = dispatched.clip_edit;
+            }
+            let mut result = dispatched.value;
             if call.id == ToolId::ReadSkill && self.state.lock_inner().authored.is_some() {
                 let names = crate::tool_registry::catalog()
                     .into_iter()
@@ -446,18 +459,23 @@ impl Client<'_> {
         // Writers still hold the document guard through publication. Reads
         // keep the final validation lock until their revision and content
         // epoch are captured, so a later edit cannot stamp an older result.
+        let mut staged_reply = None;
+        let mut committed = None;
         let inner = if let Some(batch) = batch {
             let inner = self.checked_document(binding, version, meta, true)?;
+            if let Some(edit) = &clip_edit {
+                staged_reply = Some(edit.stage_commit(base, &inner).ok_or(Error::Stale)?);
+            }
             // The batch owns the GUI's base until it commits. A no-op does
             // not need to materialize an additional copy of the project.
-            if desktop && inner.content_epoch != version.epoch {
+            if desktop && inner.content_epoch != version.epoch && staged_reply.is_none() {
                 before = inner
                     .transaction_base_snapshot()
                     .map(super::super::DesktopProjectBase::from_snapshot);
             }
             drop(inner);
             receipt.start()?;
-            batch.commit()?;
+            committed = Some(batch.commit()?);
             self.state.lock_inner()
         } else if history {
             self.state.lock_inner()
@@ -493,6 +511,15 @@ impl Client<'_> {
         // Standalone edits never need to materialize a desktop snapshot.
         let update = (desktop && (changed || refresh_base))
             .then(|| {
+                if let Some(snapshot) = staged_reply
+                    .zip(committed)
+                    .and_then(|(reply, publication)| reply.finish(&inner, publication))
+                {
+                    return Some(super::super::DesktopProjectNotification {
+                        snapshot,
+                        replaces_document: false,
+                    });
+                }
                 super::super::capture_external_project_update(
                     &inner,
                     first.name(),

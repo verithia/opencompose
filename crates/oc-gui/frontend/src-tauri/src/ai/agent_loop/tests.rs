@@ -210,7 +210,7 @@ impl Host for Fake {
     async fn commit_batch(&self) -> Result<(), CommitError> {
         if let Some(state) = &self.clips {
             self.world().committed += 1;
-            return host::commit_batch_and_save(state, &self.owner());
+            return host::commit_batch_and_save(state, &self.owner()).outcome;
         }
         let failure = self.world().commit_failure;
         if let Some(failure) = failure {
@@ -326,6 +326,7 @@ impl Host for Fake {
                 epoch: world.revision,
                 batch: 0,
             }),
+            clip_edit: None,
         })
     }
 
@@ -474,6 +475,7 @@ impl Host for Fake {
             changes,
             warnings: crate::agent_tools::warnings::WarningPage::score_edit(&warnings),
             playback_gap: None,
+            clip_edit: None,
         })
     }
 

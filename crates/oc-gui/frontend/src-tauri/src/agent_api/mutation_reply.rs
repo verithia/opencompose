@@ -219,6 +219,7 @@ mod tests {
                 value: receipt,
                 changes: change,
                 written: None,
+                clip_edit: None,
             }
         )));
     }

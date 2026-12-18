@@ -137,6 +137,11 @@ only selected rows and header fields into the reply. A live mixer gesture
 uses its last published score as the base. History still validates the
 restored text and prepares the playback score before publishing it.
 
+Panel and local `/call` notifications capture publication metadata and the
+document views under the state lock, then calculate their sparse replies
+after releasing it. An exact clip batch close updates the retained
+publication stamps and reuses its document views.
+
 When an audio refresh checks the cursor against the written arrangement, its
 publication receipt carries the duration along with any source ranges. A
 desktop reply reuses the duration when the document stamps and published

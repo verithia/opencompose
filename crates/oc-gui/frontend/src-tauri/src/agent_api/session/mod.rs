@@ -453,7 +453,11 @@ struct Client<'a> {
     host: &'a Host,
     state: &'a AppState,
     requests: &'a Requests,
-    dispatch: &'a dyn Fn(crate::tool_registry::ToolId, &Value, &str) -> Result<Value>,
+    dispatch: &'a dyn Fn(
+        crate::tool_registry::ToolId,
+        &Value,
+        &str,
+    ) -> Result<crate::ai::agent_loop::Dispatched>,
     ready: &'a dyn Fn(permit::Preflight) -> bool,
     notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
 }
@@ -837,7 +841,6 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
                 None,
                 false,
             )
-            .map(|dispatched| dispatched.value)
             .map_err(|_| Error::ToolFailed)
         },
         ready: &|check| {
