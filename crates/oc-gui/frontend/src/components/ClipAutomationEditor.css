@@ -6,8 +6,28 @@
 }
 
 .ce-envelope-chart {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 4px;
   padding: 7px 8px 0;
   min-width: 0;
+}
+
+.ce-envelope-graph { grid-column: 2; grid-row: 1; }
+.ce-envelope-scale { grid-column: 2; grid-row: 2; }
+
+/* Value axis: the top, middle and bottom of the drawn range, in its unit. */
+.ce-envelope-axis {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  color: var(--text-secondary);
+  font: var(--font-size-xs) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .ce-envelope-graph {

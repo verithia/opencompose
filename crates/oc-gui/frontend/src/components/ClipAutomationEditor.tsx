@@ -9,6 +9,7 @@ import { store } from "../stores/project";
 import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationChange, type ClipAutomationShape,
   type ClipEditTarget } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
+import { automationValueBounds, clampToBounds } from "../utils/automationBounds";
 import { lanePolyline, valueToY, yToValue } from "../utils/automationRow";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
 import { clipPosition } from "../utils/clipRows";
@@ -24,7 +25,7 @@ type Anchor = ClipAutomationShape & {
   position?: Position | null;
   value: AuthoredAutomationValue;
 };
-type Lane = { points?: Anchor[]; step?: Step };
+type Lane = { target?: unknown; points?: Anchor[]; step?: Step };
 type TimedAnchor = Anchor & { quarter: number; time: string };
 type Fields = { position: string; value: string; frequency: string; silent: boolean; curve: AutomationCurve | "bezier"; shaping: string };
 type Draft = { point?: TimedAnchor; source: AuthoredAutomationValue; initial: Fields; fields: Fields };
@@ -197,21 +198,36 @@ export function ClipAutomationEditor(props: Props) {
 
   const end = createMemo(() => Math.max(.25, props.length,
     anchors().at(-1)?.quarter ?? 0));
+  const bounds = (value: AuthoredAutomationValue) => automationValueBounds(lane().target, value);
+  // A target with a known finite range draws that whole range, widened to any
+  // authored value outside it, so a drag can reach every value it accepts.
   const domain = createMemo(() => {
     let min = Infinity, max = -Infinity;
+    const first = anchors()[0];
+    const known = first && bounds(first.value);
+    const span = known && Number.isFinite(known.min) && Number.isFinite(known.max) ? known : undefined;
     for (const point of anchors()) {
       const n = scalar(point.value)?.value;
       if (n === -Infinity) {
-        min = Math.min(min, -60);
-        max = Math.max(max, 0);
+        min = Math.min(min, span?.min ?? -60);
+        max = Math.max(max, span ? span.min : 0);
       }
       if (n === undefined || !Number.isFinite(n)) continue;
       min = Math.min(min, n);
       max = Math.max(max, n);
     }
+    if (span) return { min: Math.min(min, span.min), max: Math.max(max, span.max) };
     if (!Number.isFinite(min) || (min >= 0 && max <= 1)) return { min: 0, max: 1 };
     const pad = Math.max((max - min) * .08, Math.abs(max) * .025, .001);
     return { min: min - pad, max: max + pad };
+  });
+  const axisUnit = () => {
+    const first = anchors()[0];
+    return first ? scalar(first.value)?.unit ?? "" : "";
+  };
+  const axis = createMemo(() => {
+    const { min, max } = domain();
+    return [max, (min + max) / 2, min].map(n => [compact(n), axisUnit()].filter(Boolean).join(" "));
   });
   const sampled = createMemo(() => {
     const points = anchors();
@@ -340,8 +356,10 @@ export function ClipAutomationEditor(props: Props) {
     if (event.target instanceof HTMLElement && event.target.closest("button")) return;
     const box = graph.getBoundingClientRect();
     if (!box.width || !box.height) return;
+    const source = selected()?.value;
+    const value = yToValue(event.clientY - box.top, domain(), box.height);
     startInsert(clamp((event.clientX - box.left) / box.width, 0, 1) * end(),
-      Number(compact(yToValue(event.clientY - box.top, domain(), box.height))));
+      Number(compact(source ? clampToBounds(value, bounds(source)) : value)));
   }
 
   function drag(point: TimedAnchor, event: PointerEvent & { currentTarget: HTMLButtonElement }) {
@@ -358,6 +376,7 @@ export function ClipAutomationEditor(props: Props) {
     const low = Math.floor(left * d) + 1, high = Math.ceil(right * d) - 1;
     const startX = event.clientX, startY = event.clientY;
     const y = codec ? valueToY(codec.value, scale, box.height) : 0;
+    const limits = bounds(point.value);
     const target = event.currentTarget;
     target.focus({ preventScroll: true });
     let patch: Extract<ClipAutomationChange, { action: "update" }> | undefined;
@@ -369,7 +388,7 @@ export function ClipAutomationEditor(props: Props) {
       }
       const snapped = Math.round((point.quarter + (x - startX) * span / box.width) * d);
       const quarter = low <= high && Math.abs(x - startX) >= 3 ? clamp(snapped, low, high) / d : point.quarter;
-      const amount = yToValue(y + nextY - startY, scale, box.height);
+      const amount = clampToBounds(yToValue(y + nextY - startY, scale, box.height), limits, codec?.value);
       const value = codec && Math.abs(nextY - startY) >= 3 ? codec.encode(Number(compact(amount))) : point.value;
       const position = quarter === point.quarter ? undefined : exactPosition(quarter, d);
       const adjustedValue = value !== point.value ? value : undefined;
@@ -416,6 +435,9 @@ export function ClipAutomationEditor(props: Props) {
             disabled={busy() || !!edit()} onPointerDown={event => drag(anchor(), event)}
             onClick={() => select(anchor())} />;
         }}</For>
+      </div>
+      <div class="ce-envelope-axis" data-value-axis aria-hidden="true">
+        <For each={axis()}>{label => <span>{label}</span>}</For>
       </div>
       <div class="ce-envelope-scale" aria-hidden="true"><span>0q</span><span>{compact(end())}q</span></div>
     </div>

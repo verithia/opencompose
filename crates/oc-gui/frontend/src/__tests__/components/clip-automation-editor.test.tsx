@@ -132,7 +132,39 @@ it("draws a dense envelope's off-stride spike without mounting every anchor", ()
   const graph = screen.getByRole("group", { name: "Automation curve" });
   expect(graph.querySelectorAll("button").length).toBeLessThan(181);
   const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d")!;
-  expect(path).toMatch(/L2\.22,13\.79/);
+  // The master level's range scales the graph, so +12 dB sits 72/84 of the way up.
+  expect(path).toMatch(/L2\.22,28\.57/);
+});
+
+it("labels the value axis with the target's range and clamps drags to it, keeping authored outliers", async () => {
+  const axis = () => Array.from(document.querySelectorAll("[data-value-axis] span"), span => span.textContent);
+  expect(axis()).toEqual(["24 dB", "-18 dB", "-60 dB"]);
+  const snapshot = structuredClone(arrangement(2));
+  const [first] = snapshot.authored.project.clips[0].content.Automation.points;
+  Object.assign(first, { value: { Level: { Db: 30 } } });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => arrangement(3);
+  expect(axis()).toEqual(["30 dB", "-15 dB", "-60 dB"]);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  // Dragging the -3 dB anchor to the top stops at the fader's +24 dB.
+  const anchor = button("Anchor at 2q");
+  synthPointer(anchor, "pointerdown", 4, 40, { clientX: 200 });
+  synthPointer(window, "pointermove", 4, -500, { clientX: 200 });
+  synthPointer(window, "pointerup", 4, -500, { clientX: 200 });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0].change).toEqual({ action: "update", point_id: 11, value: { Level: { Db: 24 } } });
+  // The authored 30 dB anchor keeps the room above the fader range it already uses.
+  await waitFor(() => expect(button("Anchor at 2q")).toBeEnabled());
+  store.applyPreviewSnapshot({ ...snapshot, revision: 4, content_epoch: 4 });
+  answer = () => arrangement(5);
+  const outlier = button("Anchor at 0q");
+  await waitFor(() => expect(outlier).toBeEnabled());
+  synthPointer(outlier, "pointerdown", 5, 0, { clientX: 0 });
+  synthPointer(window, "pointermove", 5, 5, { clientX: 0 });
+  synthPointer(window, "pointerup", 5, 5, { clientX: 0 });
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1].change).toEqual({ action: "update", point_id: 10, value: { Level: { Db: 25.5 } } });
 });
 
 it("uses the authored Bézier easing rather than a straight line between its endpoints", () => {
