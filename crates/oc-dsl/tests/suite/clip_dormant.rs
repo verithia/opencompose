@@ -263,3 +263,130 @@ fn a_failed_session_walk_returns_the_project_unchanged() {
     assert_eq!(*project, doc);
     assert!(matches!(doc.lower(), Err(LowerError::InvalidProject)));
 }
+
+const PINNED_AUX: &str = r##"@preset keys | source: clap, plugin: "org.opencompose.instrument"
+  effects:
+    out(main):
+      - filter | plugin("clap:org.opencompose.cutoff"):
+    out(2):
+      - filter | plugin("clap:org.opencompose.cutoff"):
+@clip melody
+  - keys | preset: keys, routes: [master]
+    C4 q
+  - keys.out2 | routes: [master]
+@clip sweep | automation: clip(melody).keys.out(out2).fx(filter)."Cutoff"#51, receiver: "clap:org.opencompose.cutoff", hold, length: 4q
+  @0 25%
+@track music
+  clip: melody [0 - 4]
+@track controls
+  clip: sweep [0 - 4]
+"##;
+
+#[test]
+fn a_pinned_secondary_insert_survives_session_restore_and_cannot_fall_back_to_main() {
+    use oc_dsl::ast::EffectType;
+    use oc_dsl::authored::serialize;
+
+    let authored = checked(PINNED_AUX);
+    let restored: Project =
+        serde_json::from_str(&serde_json::to_string(&authored).unwrap()).unwrap();
+    assert_eq!(
+        restored.checked_last_id().unwrap(),
+        authored.checked_last_id().unwrap()
+    );
+    let score = restored.lower().unwrap();
+    assert_eq!(score, authored.lower().unwrap());
+    assert_eq!(score, checked(&serialize(&restored)).lower().unwrap());
+
+    let instrument = &score.tracks[0];
+    let main = instrument.mix.output.as_deref().unwrap();
+    let aux = instrument
+        .mix
+        .sends
+        .iter()
+        .find(|send| {
+            send.source
+                .as_ref()
+                .is_some_and(|source| source.output == 2)
+        })
+        .unwrap();
+    assert!(score.buses.iter().any(|bus| bus.name == aux.target
+        && bus.automation.len() == 1
+        && bus.automation[0].param.starts_with("fx1.native_clap_")));
+    assert!(
+        score
+            .buses
+            .iter()
+            .any(|bus| bus.name == main && bus.automation.is_empty())
+    );
+
+    let mut replaced = restored;
+    replaced.presets[0].make_mut().effects[1].chain[0].device =
+        EffectType::Plugin("clap:org.opencompose.replacement".into());
+    assert!(replaced.validate().iter().any(|finding| {
+        finding.code() == "authored.hosted_receiver_changed"
+            && finding.severity() == Severity::Warning
+    }));
+    assert!(
+        replaced
+            .lower()
+            .unwrap()
+            .buses
+            .iter()
+            .all(|bus| bus.automation.is_empty())
+    );
+    assert!(serialize(&replaced).contains("receiver: \"clap:org.opencompose.cutoff\""));
+
+    assert!(parse(&PINNED_AUX.replace("fx(filter)", "fx1")).is_err());
+}
+
+#[test]
+fn a_pinned_named_output_waits_for_native_facts_before_comparing_the_receiver() {
+    use oc_dsl::address::OutputPortDeclaration;
+    use oc_dsl::authored::{
+        lowering::ScorePurpose,
+        validation::{Capabilities, FindingKind},
+    };
+    use oc_dsl::error::PlaybackGap;
+
+    let named = parse(&PINNED_AUX.replace(".out(out2).", ".out(room).")).unwrap();
+    let unresolved = named.validate();
+    assert!(
+        unresolved
+            .iter()
+            .any(|f| matches!(f.kind, FindingKind::OutputFacts { .. }))
+    );
+    assert!(
+        !unresolved
+            .iter()
+            .any(|f| f.code() == "authored.hosted_receiver_changed")
+    );
+    assert!(matches!(
+        named.lower(),
+        Err(LowerError::NotYetPlayable {
+            form: PlaybackGap::OutputSelector,
+            ..
+        })
+    ));
+
+    let mut caps = Capabilities::default();
+    caps.outputs.insert(
+        named.presets[0].id,
+        vec![
+            OutputPortDeclaration {
+                number: 1,
+                name: None,
+            },
+            OutputPortDeclaration {
+                number: 2,
+                name: Some("room".into()),
+            },
+        ],
+    );
+    assert!(named.validate_with(&caps).is_empty());
+    let resolved = named
+        .lower_with_capabilities(ScorePurpose::Playback, &caps)
+        .unwrap();
+    let reference = checked(PINNED_AUX).lower().unwrap();
+    assert_eq!(resolved, reference);
+}

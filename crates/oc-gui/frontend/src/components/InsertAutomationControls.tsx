@@ -28,8 +28,13 @@ export function InsertAutomationControls(props: Props) {
     props.plugin;
     if (props.authored) {
       props.authored.effect_id;
-      if (props.authored.kind === "clip") props.authored.placement_id;
-      else if (props.authored.kind === "bus") props.authored.bus_id;
+      if (props.authored.kind === "clip") {
+        props.authored.placement_id;
+        props.authored.clip_id;
+        props.authored.instrument_id;
+        props.authored.preset_id;
+        props.authored.output_id;
+      } else if (props.authored.kind === "bus") props.authored.bus_id;
       store.authored();
       store.filePath();
     }

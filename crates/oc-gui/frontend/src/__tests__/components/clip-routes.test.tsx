@@ -197,9 +197,12 @@ it.each([
   } });
 });
 
-it("opens the hosted insert picker from the authored main output", async () => {
+it.each([
+  { selector: "Main", output_id: undefined },
+  { selector: { Output: 3 }, output_id: 34 },
+])("opens the hosted insert picker from authored output $selector", async ({ selector, output_id }) => {
   const update = fixture(11);
-  Object.assign(update.authored.project.presets[0], { effects: [{ selector: "Main", chain: [
+  Object.assign(update.authored.project.presets[0], { effects: [{ selector, chain: [
     { id: 45, label: "Tone filter", device: { Plugin: "clap:org.opencompose.filter" } },
   ] }] });
   store.applyPreviewSnapshot(update);
@@ -211,15 +214,17 @@ it("opens the hosted insert picker from the authored main output", async () => {
     if (command === "close_insert_automation_editor") return;
     return previous(command, args);
   });
+  if (output_id !== undefined) fireEvent.click(button(/^out3/));
   const slot = screen.getByText("Tone filter · 1").closest("details")!;
   slot.open = true;
   fireEvent.click(within(slot).getByRole("button", { name: "List automation parameters" }));
   fireEvent.change(await within(slot).findByRole("combobox", { name: "Automation parameter" }), { target: { value: "3" } });
   fireEvent.click(within(slot).getByRole("button", { name: "Create automation clip" }));
   await waitFor(() => expect(store.documentRevision()).toBe(12));
-  expect(invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1])
-    .toMatchObject({ authored: { kind: "clip", preset_id: 11, effect_id: 45,
-      target: { placement_id: 2, clip_id: 8, instrument_id: 21, base: { revision: 11 } } }, editor: false });
+  const open = invokeMock.mock.calls.find(([command]) => command === "open_insert_automation_controls")?.[1];
+  expect(open).toMatchObject({ authored: { kind: "clip", preset_id: 11, effect_id: 45,
+    target: { placement_id: 2, clip_id: 8, instrument_id: 21, base: { revision: 11 } } }, editor: false });
+  expect(open.authored.output_id).toBe(output_id);
   expect(invokeMock.mock.calls.find(([command]) => command === "create_insert_automation_clip")?.[1])
     .toMatchObject({ request: { session: 87, parameter: 3 } });
 });

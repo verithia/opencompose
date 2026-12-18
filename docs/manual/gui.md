@@ -515,6 +515,11 @@ placement has no node; the inspector lists it with an explanation instead. The
 effects section lists the selected node's inserts, and supported plug-in
 inserts expose their automation controls there.
 
+To automate a plug-in on a secondary output, select that output in the
+mixer or the clip editor, then choose the control on its insert. The lane
+stays bound to that output and plug-in. An insert with the same name on
+the main output does not receive the automation.
+
 In a score project, the Mixer panel has the selected node's inspector on the
 left and the routing view on the right, with a project-level routing toolbar
 above the bus graph.

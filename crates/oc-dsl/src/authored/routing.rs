@@ -699,14 +699,13 @@ impl<'a> OutputLookup<'a> {
         if lane.receiver.is_none() {
             return true;
         }
-        let plugin =
-            |chain: &[Effect], selector: &EffectSelector| match &resolve_effect(chain, selector)?
-                .1
-                .device
-            {
-                EffectType::Plugin(selector) => HostedReceiver::parse(selector),
-                _ => None,
-            };
+        let plugin = |effect: &Effect| match &effect.device {
+            EffectType::Plugin(selector) => HostedReceiver::parse(selector),
+            _ => None,
+        };
+        let insert = |chain: &[Effect], selector: &EffectSelector| {
+            plugin(resolve_effect(chain, selector)?.1)
+        };
         let current = match &lane.target {
             Address::ClipParameter {
                 clip, instrument, ..
@@ -716,19 +715,31 @@ impl<'a> OutputLookup<'a> {
             Address::ClipOutputEffect {
                 clip,
                 instrument,
+                output,
                 effect,
                 ..
-            } => self
-                .instrument_preset(clip, instrument)
-                .and_then(main_effects)
-                .and_then(|chain| plugin(chain, effect)),
+            } => {
+                let Some(preset) = self.instrument_preset(clip, instrument) else {
+                    return false;
+                };
+                let Ok(port) = self.catalog.canonical(preset.id, output) else {
+                    return false;
+                };
+                match self.catalog.insert_effect(preset, &port, effect) {
+                    Ok((_, effect)) => plugin(effect),
+                    // The regular target resolver reports that port facts
+                    // are missing. A receiver change is not yet established.
+                    Err(RouteIssue::NeedsOutputFacts) => return true,
+                    Err(_) => None,
+                }
+            }
             Address::BusEffect { bus, effect, .. } => self
                 .buses
                 .get(bus.as_str())
-                .and_then(|bus| plugin(&bus.effects, effect)),
+                .and_then(|bus| insert(&bus.effects, effect)),
             Address::MasterEffect { effect, .. } => self
                 .master
-                .and_then(|master| plugin(&master.effects, effect)),
+                .and_then(|master| insert(&master.effects, effect)),
             _ => None,
         };
         lane.accepts_receiver(current)

@@ -9,7 +9,9 @@ use oc_dsl::{
     address::{EffectSelector, OutputSelector},
     ast::{self, EffectType},
     authored::{
-        BusId, Effect, EffectId, PresetId, lowering::insert_for_inspection, parse_document,
+        BusId, ClipContent, Effect, EffectId, OutputConfigurationId, PresetId,
+        lowering::insert_for_inspection, parse_document, routing::PortCatalog,
+        validation::Capabilities,
     },
 };
 
@@ -19,6 +21,7 @@ pub(crate) enum InsertTarget {
     Clip {
         target: ControlTarget,
         preset_id: PresetId,
+        output_id: Option<OutputConfigurationId>,
         effect_id: EffectId,
     },
     Bus {
@@ -77,7 +80,11 @@ impl Chain {
 }
 
 enum Owner<'a> {
-    Clip { clip: &'a str, part: &'a str },
+    Clip {
+        clip: &'a str,
+        part: &'a str,
+        output: OutputSelector,
+    },
     Bus(&'a str),
     Master,
 }
@@ -95,21 +102,28 @@ fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, 
         InsertTarget::Clip {
             target,
             preset_id,
+            output_id,
             effect_id,
         } => {
             let (clip, instrument, preset) = instrument(project, target)?;
-            if preset.id != preset_id
-                || (instrument.main_mix.is_none()
-                    && matches!(&clip.content, oc_dsl::authored::ClipContent::Instrument(score)
-                        if score.outputs.iter().any(|output| output.instrument == instrument.id)))
-            {
+            let ClipContent::Instrument(score) = &clip.content else {
+                return Err(unavailable());
+            };
+            if preset.id != preset_id {
                 return Err(unavailable());
             }
-            let mut groups = preset
-                .effects
-                .iter()
-                .enumerate()
-                .filter(|(_, group)| group.selector.is_main_port());
+            let catalog = PortCatalog::new(project, &Capabilities::default());
+            let output = catalog
+                .selected_outputs(score, instrument.id, preset.id)
+                .map_err(|_| unavailable())?
+                .into_iter()
+                .find(|output| output.configuration == output_id)
+                .ok_or_else(unavailable)?;
+            let mut groups = preset.effects.iter().enumerate().filter(|(_, group)| {
+                catalog
+                    .resolve(preset.id, &group.selector)
+                    .is_ok_and(|port| port.id == output.port.id)
+            });
             let (group, _) = groups.next().ok_or_else(unavailable)?;
             if groups.next().is_some() {
                 return Err(unavailable());
@@ -123,6 +137,7 @@ fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, 
                 Owner::Clip {
                     clip: &clip.name,
                     part: &instrument.name,
+                    output: output.selector,
                 },
                 Chain::Preset { preset, group },
                 effect_id,
@@ -235,12 +250,12 @@ fn stage_insert(
     });
     let effect = EffectSelector::Label(effect_label.clone());
     let (channel, address) = match chosen.owner {
-        Owner::Clip { clip, part } => (
+        Owner::Clip { clip, part, output } => (
             part,
             Address::ClipOutputEffect {
                 clip: clip.to_owned(),
                 instrument: part.to_owned(),
-                output: OutputSelector::Main,
+                output,
                 effect,
                 parameter: parameter_identity,
             },
@@ -339,6 +354,7 @@ mod tests {
                 instrument_id: score.instruments[0].id,
             },
             preset_id: preset.id,
+            output_id: None,
             effect_id,
         };
         let control = NativeControl {
@@ -397,6 +413,106 @@ mod tests {
                 .iter()
                 .flat_map(|bus| &bus.automation)
                 .any(|lane| lane.param.starts_with("fx1.native_clap_"))
+        );
+    }
+
+    #[test]
+    fn hosted_capture_addresses_the_selected_secondary_output() {
+        let source = r#"@preset keys | source: clap, plugin: "org.opencompose.instrument"
+  effects:
+    out(main):
+      - plugin("clap:org.opencompose.main"):
+    out(2):
+      - plugin("clap:org.opencompose.cutoff"): // Keep the secondary insert comment
+@clip melody
+  - keys | preset: keys, routes: [master]
+    C4 q
+  - keys.out2 | routes: [master]
+@track music
+  clip: melody [1:1 - 2:1]
+"#;
+        let project = oc_dsl::authored::parse(source).unwrap();
+        let preset = &project.presets[0];
+        let clip = &project.clips[0];
+        let ClipContent::Instrument(score) = &clip.content else {
+            panic!()
+        };
+        let state = AppState::new();
+        let target = ControlTarget {
+            base: Base::capture(&state.lock_inner()),
+            placement_id: project.tracks[0].placements[0].id,
+            clip_id: clip.id,
+            instrument_id: score.instruments[0].id,
+        };
+        let preset_id = preset.id;
+        let main_effect = preset.effects[0].chain[0].id;
+        let aux_effect = preset.effects[1].chain[0].id;
+        let aux = Some(score.outputs[0].id);
+        let request = |output_id, effect_id| InsertTarget::Clip {
+            target,
+            preset_id,
+            output_id,
+            effect_id,
+        };
+        assert!(selection(&project, request(None, aux_effect)).is_err());
+        assert!(selection(&project, request(aux, main_effect)).is_err());
+        assert!(
+            selection(
+                &project,
+                request(Some(OutputConfigurationId(u64::MAX)), aux_effect)
+            )
+            .is_err()
+        );
+
+        let next = stage_insert(
+            project,
+            source,
+            request(aux, aux_effect),
+            TimeRange {
+                start: Position::new(1, 1, 0),
+                end: Position::new(2, 1, 0),
+            },
+            51,
+            NativeControl {
+                key: oc_dsl::automation::clap_automation_key(
+                    "org.opencompose.cutoff",
+                    51,
+                    "Cutoff",
+                ),
+                label: "Cutoff".into(),
+                stepped: false,
+                value: 0.25,
+            },
+        )
+        .unwrap();
+        assert!(next.document.playback_gap.is_none());
+        let label = format!("hosted_fx_{}", aux_effect.0);
+        assert!(next.source.contains(&format!(
+            "out(2):\n      - {label} | plugin(\"clap:org.opencompose.cutoff\"): // Keep the secondary insert comment"
+        )));
+        assert!(
+            next.source
+                .contains("out(main):\n      - plugin(\"clap:org.opencompose.main\"):")
+        );
+        assert!(next.source.contains(&format!(
+            "clip(melody).keys.out(out2).fx({label}).\"Cutoff\"#51"
+        )));
+
+        let automated: Vec<_> = next
+            .score
+            .buses
+            .iter()
+            .filter(|bus| !bus.automation.is_empty())
+            .collect();
+        assert_eq!(automated.len(), 1);
+        assert!(matches!(
+            &automated[0].effects[0].effect_type,
+            EffectType::Plugin(plugin) if plugin == "clap:org.opencompose.cutoff"
+        ));
+        assert!(
+            automated[0].automation[0]
+                .param
+                .starts_with("fx1.native_clap_")
         );
     }
 

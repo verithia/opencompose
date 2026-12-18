@@ -45,6 +45,53 @@ it.each([
   await waitFor(() => expect(store.documentRevision()).toBe(2));
 });
 
+it.each([{ Output: 2 }, { Port: "Aux keys" }])(
+  "uses the secondary output's authored ID for insert capture (%j)", async selector => {
+    const clip = { id: 3, name: "Phrase", content: { Instrument: {
+      instruments: [{ id: 13, name: "Voice", preset: "Keys", main_mix: {} }],
+      outputs: [{ id: 30, instrument: 13, selector, mix: {} }],
+    } } };
+    const pass = { start: { bar: 1, beat: 1, subdivision: 0 }, end: { bar: 2, beat: 1, subdivision: 0 } };
+    const use = (id: number, muted: boolean) => ({ id, muted, pass, content: { Shared: { id: clip.id, name: clip.name } } });
+    const snap = { ...makeSnapshot(), document_start: 4, content_epoch: 1, revision: 1, authored: {
+      playback_gap: null,
+      project: {
+        clips: [clip], buses: [],
+        presets: [{ id: 7, name: "Keys", effects: [
+          { selector: "Main", chain: [{ id: 81, label: "Main filter", device: { Plugin: "clap:org.opencompose.main" } }] },
+          { selector, chain: [{ id: 82, label: "Aux filter", device: { Plugin: "clap:org.opencompose.aux" } }] },
+        ] }],
+        tracks: [
+          { id: 1, name: "Muted first", placements: [use(19, true)] },
+          { id: 2, name: "Active second", placements: [use(20, false)] },
+        ],
+      },
+    } };
+    invokeMock.mockImplementation(async (command, args) => {
+      switch (command) {
+        case "get_project": return snap;
+        case "get_undo_state": return { can_undo: true, can_redo: false };
+        case "open_insert_automation_controls":
+          expect(args).toMatchObject({ editor: false, authored: {
+            kind: "clip", preset_id: 7, effect_id: 82, output_id: 30,
+            target: { base: { document_start: 4, revision: 1 }, placement_id: 20, clip_id: 3, instrument_id: 13 },
+          } });
+          return { session: 42, controls: [{ id: 7, title: "Cutoff" }], editor_open: false };
+        case "close_insert_automation_editor": return null;
+        default: throw new Error("Unexpected command " + command);
+      }
+    });
+    await store.initProject();
+    render(() => <AuthoredMixerInserts />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Channel" }), { target: { value: "output:3:13:30" } });
+    expect(screen.queryByText("Main filter · 1")).toBeNull();
+    const slot = screen.getByText("Aux filter · 1").closest("details")!;
+    slot.open = true;
+    fireEvent.click(within(slot).getByRole("button", { name: "List automation parameters" }));
+    expect(await within(slot).findByRole("option", { name: "Cutoff" })).toBeInTheDocument();
+  },
+);
+
 it("routes shared instrument outputs once and edits every fader through the mixer node command", async () => {
   const start = { bar: 1, beat: 1, subdivision: 0 };
   const end = { ...start, bar: 2 };

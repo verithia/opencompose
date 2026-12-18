@@ -243,7 +243,7 @@ impl Project {
                     check_address(&a.target)?;
                     if !a.has_valid_receiver_target() {
                         return Err(
-                            "receiver requires a hosted clip instrument or labelled main insert",
+                            "receiver requires a hosted clip instrument or labelled insert",
                         );
                     }
                     a.mapped_bounds()

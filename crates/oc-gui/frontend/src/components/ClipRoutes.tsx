@@ -59,8 +59,9 @@ export function ClipRoutes(props: Props) {
   const output = props.output;
   const part = props.part.name;
   const current = effectiveOutputRoutes(output.mix);
-  const hostedInserts = () => portKey(output.selector) === "out1" && props.preset?.id != null
-    ? props.preset.effects?.find(group => portKey(group.selector) === "out1")?.chain.flatMap((effect, slot) =>
+  const outputKey = portKey(output.selector);
+  const hostedInserts = () => (output.id != null || outputKey === "out1") && props.preset?.id != null
+    ? props.preset.effects?.find(group => portKey(group.selector) === outputKey)?.chain.flatMap((effect, slot) =>
       effect.id != null && isAutomationHostedInsert(effect.device)
         ? [{ id: effect.id, label: effect.label, plugin: effect.device.Plugin, slot }] : []) ?? []
     : [];
@@ -186,7 +187,7 @@ export function ClipRoutes(props: Props) {
       return <details class="cr-hosted-insert">
         <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
         <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
-          clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, effect_id: effect.id }} />
+          clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, output_id: output.id, effect_id: effect.id }} />
       </details>;
     }}</For>
     <Show when={!intent() && error()}><p role="alert">{error()}</p></Show>

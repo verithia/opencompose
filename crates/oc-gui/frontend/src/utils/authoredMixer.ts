@@ -93,8 +93,10 @@ export function authoredMixerGraph(project: Project) {
     if (!clip) continue;
     const muted = row.muted === true || placement.muted === true;
     const use = uses.get(clip.id);
-    if (use) use.muted &&= muted;
-    else uses.set(clip.id, { clip, placement: placement.id, muted });
+    if (use) {
+      if (use.muted && !muted) use.placement = placement.id;
+      use.muted &&= muted;
+    } else uses.set(clip.id, { clip, placement: placement.id, muted });
   }
 
   const outputsByAddress = new Map<string, AuthoredMixerNode>();
@@ -125,8 +127,9 @@ export function authoredMixerGraph(project: Project) {
         // The backend addresses the definition, so every placement hears the edit.
         const reference = { kind: "instrument", clip_id: clip.id, instrument_id: part.id,
           output_id: output.id ?? null } as const;
-        const automation = key === "out1" && preset?.id != null ? {
-          kind: "clip" as const, placement_id: placement, clip_id: clip.id, instrument_id: part.id, preset_id: preset.id,
+        const automation = preset?.id != null && (output.id != null || key === "out1") ? {
+          kind: "clip" as const, placement_id: placement, clip_id: clip.id, instrument_id: part.id,
+          preset_id: preset.id, output_id: output.id,
         } : undefined;
         const node: AuthoredMixerNode = { id: `output:${clip.id}:${part.id}:${output.id ?? "main"}`, kind: "output",
           name: `${clip.name} · ${part.name}`, port: port(output.selector), gain: output.mix.gain, muted,
