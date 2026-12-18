@@ -437,6 +437,10 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                 noSpacer: Math.abs(trackHeader.getBoundingClientRect().top - axis.getBoundingClientRect().bottom) <= .5,
                 axisActions: axisButtons.length === 2 && axisButtons.every(hit) &&
                   axisButtons[0].getBoundingClientRect().right < axisButtons[1].getBoundingClientRect().left,
+                // The labelled Add Track action keeps clear of Follow playhead.
+                addFollowGap: axisButtons.length === 2 && /Add Track/.test(axisButtons[0].textContent ?? "") &&
+                  axisButtons[1].hasAttribute("aria-pressed")
+                  ? axisButtons[1].getBoundingClientRect().left - axisButtons[0].getBoundingClientRect().right : -1,
                 rowActions: rowControls.length === 2 && rowControls.every(hit) &&
                   rowControls[1].matches('[data-track-action="mute"][aria-haspopup="menu"]') &&
                   rowName.scrollWidth > rowName.clientWidth && getComputedStyle(rowName).textOverflow === "ellipsis",
@@ -452,6 +456,7 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
             expect(geometry.dockVisible).toBe(open);
             expect(geometry.noSpacer).toBe(true);
             expect(geometry.axisActions, JSON.stringify({ width, open, geometry })).toBe(true);
+            expect(geometry.addFollowGap).toBeGreaterThanOrEqual(4);
             expect(geometry.rowActions).toBe(true);
             expect(geometry.noteHeight).toBeGreaterThanOrEqual(32);
             expect(Math.max(...geometry.originOffsets)).toBeLessThanOrEqual(0.5);
