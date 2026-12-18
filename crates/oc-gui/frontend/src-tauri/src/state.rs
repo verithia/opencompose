@@ -1658,25 +1658,43 @@ pub(crate) struct PreviousDocument {
     pub(crate) authored: Option<clip_document::ClipDocument>,
     pub(crate) project: Project,
     pub(crate) source: oc_dsl::authored::Shared<String>,
-    source_edits: Option<SourceEditReceipt>,
+    publication: Option<ClipPublication>,
 }
 
-struct SourceEditReceipt {
+struct ClipPublication {
     before: crate::commands::DocumentBase,
     after: crate::commands::DocumentBase,
-    ranges: Vec<SourceEdit>,
+    ranges: Option<Vec<SourceEdit>>,
+    duration_seconds: Option<f64>,
 }
 
 impl PreviousDocument {
+    fn publication_for(
+        &self,
+        before: crate::commands::DocumentBase,
+        current: &AppStateInner,
+    ) -> Option<&ClipPublication> {
+        self.publication.as_ref().filter(|publication| {
+            publication.before == before
+                && publication.after == crate::commands::DocumentBase::capture(current)
+        })
+    }
+
     pub(crate) fn source_edits_for(
         &self,
         before: crate::commands::DocumentBase,
         current: &AppStateInner,
     ) -> Option<&[SourceEdit]> {
-        self.source_edits.as_ref().and_then(|edit| {
-            (edit.before == before && edit.after == crate::commands::DocumentBase::capture(current))
-                .then_some(edit.ranges.as_slice())
-        })
+        self.publication_for(before, current)?.ranges.as_deref()
+    }
+
+    /// The extent calculated while refreshing the installed score for this edit.
+    pub(crate) fn duration_for(
+        &self,
+        before: crate::commands::DocumentBase,
+        current: &AppStateInner,
+    ) -> Option<f64> {
+        self.publication_for(before, current)?.duration_seconds
     }
 }
 
@@ -1695,7 +1713,7 @@ impl AppStateInner {
                 .take()
                 .map_or(previous, |touch| touch.old_project),
             source: std::mem::replace(&mut self.dsl_source, source),
-            source_edits: None,
+            publication: None,
         }
     }
 }
@@ -1964,7 +1982,7 @@ impl AppStateInner {
     fn resync_after_document_edit(
         &mut self,
         edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
-    ) {
+    ) -> Option<f64> {
         self.audio.retire_owned_effect_touches();
         self.audio.end_live_synth();
         self.audio.resource_root = self
@@ -1977,14 +1995,15 @@ impl AppStateInner {
             self.dsl_source = oc_dsl::serialize(&self.project).into();
         }
         self.dirty = true;
-        self.refresh_document_audio(edit);
+        let duration = self.refresh_document_audio(edit);
         self.bump_revision();
+        duration
     }
 
     fn refresh_document_audio(
         &mut self,
         edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
-    ) {
+    ) -> Option<f64> {
         let edit = edit.filter(|_| self.audio.clip_track_solo.is_none());
         if let Some(document) = &self.authored {
             self.audio
@@ -1995,16 +2014,18 @@ impl AppStateInner {
             // arrangement audible or resumable.
             self.retire_authored_audition();
             self.audio.reset_project();
+            None
         } else if self.authored.is_some() {
             if let Some((previous, delta)) = edit {
                 self.audio
-                    .refresh_edited_clip_graph(previous, &self.project, delta);
+                    .refresh_edited_clip_graph(previous, &self.project, delta)
             } else {
-                self.audio.refresh_clip_graph(&self.project);
+                self.audio.refresh_clip_graph(&self.project)
             }
         } else {
             self.audio.mark_dirty();
             self.audio.preload_project(&self.project);
+            None
         }
     }
 
@@ -2096,10 +2117,17 @@ impl AppStateInner {
     /// The project an open batch started from. The commit leaves the document
     /// as it is, so the batch is described from this base to the document.
     pub(crate) fn clip_batch_changes(&self) -> Option<oc_dsl::change::ChangeSet> {
-        let base = self.transaction.as_ref()?.authored.as_ref()?;
-        let current = self.authored.as_ref()?;
-        let changes = clip_document::changes(&base.project, &current.project);
-        (!changes.is_empty()).then_some(changes)
+        let transaction = self.transaction.as_ref()?;
+        if oc_dsl::authored::Shared::ptr_eq(&self.dsl_source, &transaction.dsl_source) {
+            return None;
+        }
+        self.authored
+            .as_ref()?
+            .changes_from(transaction.authored.as_ref()?)
+    }
+
+    pub(crate) fn transaction_base_clip(&self) -> Option<&clip_document::ClipDocument> {
+        self.transaction.as_ref()?.authored.as_ref()
     }
 
     pub(crate) fn transaction_base_project(&self) -> Option<&Project> {

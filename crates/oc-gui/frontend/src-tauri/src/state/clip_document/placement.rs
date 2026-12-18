@@ -103,7 +103,7 @@ impl PlacementOperation {
             && let Some(session) = session
             && let Some(next) = local_placement(op, &editor, &gesture, session, source, id)
         {
-            return Ok(PlacementEdit::prepared(next));
+            return next.map(PlacementEdit::prepared);
         }
         let index = |doc: &authored::Project| {
             doc.tracks
@@ -143,24 +143,21 @@ fn local_placement(
     session: &ClipSession,
     source: &str,
     id: PlacementId,
-) -> Option<Candidate> {
+) -> Option<Result<Candidate, Issue>> {
     let original = editor.project();
     let readback = session.readback(source)?;
     let (row, slot) = ClipSession::placement_slot(Some(session), original, id)?;
     let before = &original.tracks[row].placements[slot];
-    let staged = editor.defer_placement(gesture, session, row, slot).ok()??;
+    let staged = match editor.defer_placement(gesture, session, row, slot) {
+        Ok(staged) => staged?,
+        Err(error) => return Some(Err(error.into())),
+    };
     let next = staged.project();
-    if let Edit::Move { to, .. } = op
-        && *to != original.tracks[row].id
-    {
-        let destination = next.tracks.iter().position(|row| row.id == *to)?;
-        let after = next.tracks[destination]
-            .placements
-            .last()
-            .filter(|p| p.id == id)?;
+    if let Some((from, (destination, slot))) = staged.transfer_slots() {
+        let after = next.tracks.get(destination)?.placements.get(slot)?;
         let changes =
-            splice::move_local_placement(readback, (row, slot), destination, next, after).ok()?;
-        return Candidate::from_pair_deferred(staged, session, row, destination, changes);
+            splice::move_local_placement(readback, from, destination, next, after).ok()?;
+        return Candidate::from_pair_deferred(staged, session, changes);
     }
     let after = next.tracks.get(row)?.placements.get(slot)?;
     if after.id != before.id {
@@ -218,7 +215,9 @@ pub(crate) fn stage_placement_mute(
         && let Some(next) =
             Candidate::from_subtree(&project, session, &patch, EditOwner::Track(row), Some(slot))
     {
-        return Ok(PlacementEdit::prepared(next));
+        return next
+            .map(PlacementEdit::prepared)
+            .map_err(PlacementMuteError::Edit);
     }
     Candidate::from_splice_reusing(
         project,

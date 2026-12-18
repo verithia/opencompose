@@ -39,6 +39,16 @@ impl DocumentBase {
             workspace_epoch: Some(inner.workspace_epoch),
         }
     }
+
+    /// One provisional edit advances content but keeps the batch's document
+    /// and published revision.
+    pub(crate) fn after_provisional_edit(self) -> Self {
+        Self {
+            content_epoch: self.content_epoch.wrapping_add(1),
+            ..self
+        }
+    }
+
     pub(super) fn matches(self, inner: &crate::state::AppStateInner) -> bool {
         let mut current = Self::capture(inner);
         if self.workspace_epoch.is_none() {
@@ -220,7 +230,7 @@ pub(crate) fn snapshot_view(
     authored: Option<&crate::state::clip_document::ClipDocument>,
     source: &str,
 ) -> ProjectSnapshot {
-    snapshot_projection(inner, project, authored, source, None)
+    snapshot_projection(inner, project, authored, source, None, None)
 }
 
 pub(super) fn snapshot_projection(
@@ -229,6 +239,7 @@ pub(super) fn snapshot_projection(
     authored: Option<&crate::state::clip_document::ClipDocument>,
     source: &str,
     patch: Option<&super::clip_reply::Patch>,
+    installed_duration: Option<f64>,
 ) -> ProjectSnapshot {
     ProjectSnapshot {
         edit_patch: None,
@@ -245,7 +256,10 @@ pub(super) fn snapshot_projection(
             .as_ref()
             .map_or_else(Vec::new, |solo| solo.tracks.clone()),
         track_count: authored.map_or(project.tracks.len(), |doc| doc.project.tracks.len()),
-        duration_seconds: crate::project_extent::arrangement_seconds(project).unwrap_or(0.0),
+        duration_seconds: installed_duration
+            // A legacy mixer gesture can publish its original score.
+            .filter(|_| std::ptr::eq(project, &inner.project))
+            .unwrap_or_else(|| crate::project_extent::arrangement_seconds(project).unwrap_or(0.0)),
         project: patch.map_or_else(|| project.clone(), |p| p.score_view(project)),
         dsl_source: patch
             .map_or(source, |p| &source[p.source.clone()])

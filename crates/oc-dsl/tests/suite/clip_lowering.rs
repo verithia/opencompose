@@ -730,12 +730,19 @@ fn repeated_passes_stay_on_one_performance() {
 
 #[test]
 fn separate_controlled_placements_keep_independent_sustain_streams() {
-    let doc = fixture("@0 cc64 127\n    @0 C4 q", "[0 - 2]\n  clip: a [3 - 5]");
-    let score = doc.lower().unwrap();
-    assert_eq!(score.tracks.len(), 2);
-    for track in &score.tracks {
-        assert_eq!(track.phrases[0].controllers.len(), 2);
-    }
+    let doc = fixture(
+        "@0 cc64 127\n    @1 C4 q",
+        "[3 - 5], offset: 1q, loop: 5q\n  clip: a [0 - 2], offset: 1q",
+    );
+    let mut streams = sustain_streams(&doc);
+    streams.sort_by(|a, b| a[0].0.total_cmp(&b[0].0));
+    assert_eq!(
+        streams,
+        [
+            vec![(0.0, 1, 127), (2.0, 1, 0)],
+            vec![(3.0, 1, 127), (8.0, 1, 0)]
+        ]
+    );
     // The refusal remains for a receiver whose controller behavior is not
     // representable, not because another placement uses the same clip.
     let hosted = parse("@preset p | source: clap, plugin: \"instrument\"\n@clip a\n  - x | preset: p\n    @0 cc64 127\n    @0 C4 q\n@track t\n  clip: a [0 - 1]\n  clip: a [3 - 4]").unwrap();

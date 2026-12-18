@@ -58,7 +58,13 @@ fn measure(name: &str, text: &str) {
     let semantic = median(|| validate(black_box(&doc)));
     let resolve = median(|| {
         black_box(p)
-            .resolve_schedule(None, None, None, None)
+            .resolve_schedule(
+                &window::Clock::new(&p.properties()).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap()
     });
     let format = median(|| serialize(black_box(p)));

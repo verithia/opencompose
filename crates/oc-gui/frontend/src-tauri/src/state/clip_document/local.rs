@@ -8,8 +8,29 @@ use std::{
 };
 
 use crate::state::SourceEdit;
-use authored::validation::PlacementValidation;
+use authored::{ops::Deferred, validation::PlacementValidation};
 pub(super) type Readback = (Vec<Issue>, Option<PlacementValidation>);
+
+pub(super) enum StagedEdit<'a> {
+    Source(Checked),
+    Gesture(Deferred<'a>),
+}
+
+impl StagedEdit<'_> {
+    fn checked(&self) -> &Checked {
+        match self {
+            Self::Source(checked) => checked,
+            Self::Gesture(gesture) => gesture.checked(),
+        }
+    }
+
+    fn into_validated(self) -> Checked {
+        match self {
+            Self::Source(checked) => checked.validated(),
+            Self::Gesture(gesture) => gesture.into_validated(),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ClipSession {
@@ -88,6 +109,13 @@ impl ClipSession {
         Candidate::report_warnings(diagnostics, snapshot.reader.text()).ok()
     }
 
+    pub(crate) fn validated_source(&self, text: &authored::Shared<String>) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.validation.is_some()
+                && authored::Shared::ptr_eq(&snapshot.reader.shared_text(), text)
+        })
+    }
+
     /// A formatting-only edit keeps the live IDs but replaces the byte map.
     pub(super) fn rebind(&mut self, fresh: Option<Self>, installed: &authored::Project) {
         self.snapshot = fresh.and_then(|s| s.snapshot).map(|snapshot| {
@@ -160,10 +188,21 @@ impl super::ClipDocument {
     }
 
     pub(crate) fn local_changes_from(&self, previous: &Self) -> Option<oc_dsl::change::ChangeSet> {
-        let (owner, _) = self.local_edit_from(previous)?;
+        // Undo to a batch base restores the original reader. The displaced
+        // reader may be its direct local successor.
+        let (owner, _) = self
+            .local_edit_from(previous)
+            .or_else(|| previous.local_edit_from(self))?;
         previous
             .integrity()?
             .describe(&previous.project, &self.project, owner)
+    }
+
+    pub(crate) fn changes_from(&self, previous: &Self) -> Option<oc_dsl::change::ChangeSet> {
+        let changes = self
+            .local_changes_from(previous)
+            .unwrap_or_else(|| super::changes(&previous.project, &self.project));
+        (!changes.is_empty()).then_some(changes)
     }
 
     pub(crate) fn source_key(&self) -> Option<[u8; 32]> {
@@ -230,33 +269,31 @@ pub(super) fn ranges_between(
 
 impl Candidate {
     pub(crate) fn from_pair_deferred(
-        staged: authored::ops::Deferred<'_>,
+        staged: Deferred<'_>,
         previous: &ClipSession,
-        row: usize,
-        to: usize,
         changes: Vec<(std::ops::Range<usize>, String)>,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let [remove, insert] = changes.as_slice() else {
             return None;
         };
+        let (from, to) = staged.transfer_slots()?;
         Self::from_transfer(
-            staged.into_validated(),
+            StagedEdit::Gesture(staged),
             previous,
-            row.min(to),
-            row.max(to),
+            from,
+            to,
             [(remove.0.clone(), &remove.1), (insert.0.clone(), &insert.1)],
         )
     }
 
     fn from_transfer(
-        mut checked: Checked,
+        staged: StagedEdit<'_>,
         previous: &ClipSession,
-        a: usize,
-        b: usize,
+        from: (usize, usize),
+        to: (usize, usize),
         mut changes: [(std::ops::Range<usize>, &str); 2],
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let old = &previous.snapshot.as_ref()?.reader;
-        let (from, to) = checked.track_move_slots(previous, a, b)?;
         // History uses byte order. The reader always applies removal first.
         let from_first = old.owner_range(Owner::Track(from.0))?.start
             < old.owner_range(Owner::Track(to.0))?.start;
@@ -264,10 +301,11 @@ impl Candidate {
             changes.swap(0, 1);
         }
         let reader = old.refresh_track_move(from, to, changes)?;
+        let (a, b) = (from.0.min(to.0), from.0.max(to.0));
         let mut ranges = [reader.track_change(a)?, reader.track_change(b)?];
         ranges.sort_by_key(|(old, new)| (old.start, new.start));
         Self::finish_local(
-            checked,
+            staged,
             previous,
             reader,
             Owner::Tracks(a, b),
@@ -288,18 +326,20 @@ impl Candidate {
                 && let [first, second] = ranges.as_slice()
                 && let Some(left) = source.get(first.1.clone())
                 && let Some(right) = source.get(second.1.clone())
-                && let Ok(checked) =
+                && let Ok(mut checked) =
                     Checked::from_subtree(project.clone(), session, Owner::Tracks(*a, *b))
             {
                 delta::check_watermark(checked.last_id())?;
-                if let Some(next) = Self::from_transfer(
-                    checked,
-                    session,
-                    *a,
-                    *b,
-                    [(first.0.clone(), left), (second.0.clone(), right)],
-                ) {
-                    return Ok(next);
+                if let Some((from, to)) = checked.track_move_slots(session, *a, *b)
+                    && let Some(next) = Self::from_transfer(
+                        StagedEdit::Source(checked),
+                        session,
+                        from,
+                        to,
+                        [(first.0.clone(), left), (second.0.clone(), right)],
+                    )
+                {
+                    return next.map_err(|issue| issue.message);
                 }
             }
             return super::history::prepare_step(
@@ -337,8 +377,10 @@ impl Candidate {
                 .or_else(|p| Checked::new(*p))
                 .map_err(|_| "Invalid history project")?;
             delta::check_watermark(checked.last_id())?;
-            if let Some(next) = Self::from_patch(checked, session, &patch, owner, slot) {
-                return Ok(next);
+            if let Some(next) =
+                Self::from_patch(StagedEdit::Source(checked), session, &patch, owner, slot)
+            {
+                return next.map_err(|issue| issue.message);
             }
         }
         super::history::prepare_step(current, text, project, source.into_complete(text))
@@ -369,7 +411,7 @@ impl Candidate {
         patch: &SourcePatch,
         owner: Owner,
         slot: Option<usize>,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let checked = match Checked::from_subtree(project.clone(), previous, owner) {
             Ok(checked) => checked,
             // New local IDs can require a full watermark walk. A change in
@@ -379,7 +421,7 @@ impl Candidate {
             }
             Err(_) => return None,
         };
-        Self::from_patch(checked, previous, patch, owner, slot)
+        Self::from_patch(StagedEdit::Source(checked), previous, patch, owner, slot)
     }
 
     #[cfg(test)]
@@ -394,18 +436,19 @@ impl Candidate {
             previous,
             &source,
             Owner::Track(index),
-        )
+        )?
+        .ok()
     }
 
     pub(crate) fn from_local_deferred(
-        staged: authored::ops::Deferred<'_>,
+        staged: Deferred<'_>,
         previous: &ClipSession,
         patch: &SourcePatch,
         index: usize,
         slot: usize,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         Self::from_patch(
-            staged.into_validated(),
+            StagedEdit::Gesture(staged),
             previous,
             patch,
             Owner::Track(index),
@@ -414,14 +457,14 @@ impl Candidate {
     }
 
     fn from_patch(
-        checked: Checked,
+        staged: StagedEdit<'_>,
         previous: &ClipSession,
         patch: &SourcePatch,
         owner: Owner,
         slot: Option<usize>,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let reader = patch.refresh(&previous.snapshot.as_ref()?.reader)?;
-        Self::finish_local(checked, previous, reader, owner, slot, Some(&patch.ranges))
+        Self::finish_local(staged, previous, reader, owner, slot, Some(&patch.ranges))
     }
 
     pub(super) fn replay_local(
@@ -429,7 +472,7 @@ impl Candidate {
         text: &str,
         project: &authored::Project,
         source: &str,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let session = current.session.as_ref()?;
         session.readback(text)?;
         let old = &current.project;
@@ -458,20 +501,30 @@ impl Candidate {
         previous: &ClipSession,
         source: &str,
         owner: Owner,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let reader = previous.snapshot.as_ref()?.reader.refresh(source)?;
-        Self::finish_local(checked, previous, reader, owner, None, None)
+        Self::finish_local(
+            StagedEdit::Source(checked),
+            previous,
+            reader,
+            owner,
+            None,
+            None,
+        )
     }
 
+    /// Return `None` when scope cannot be proven. Once the canonical text
+    /// matches the typed candidate, propagate its validation result directly.
     pub(super) fn finish_local(
-        checked: Checked,
+        staged: StagedEdit<'_>,
         previous: &ClipSession,
         reader: authored::OwnedEditSession,
         owner: Owner,
         slot: Option<usize>,
         ranges: Option<&[SourceEdit]>,
-    ) -> Option<Self> {
+    ) -> Option<Result<Self, Issue>> {
         let old = previous.snapshot.as_ref()?;
+        let checked = staged.checked();
         if !reader.refreshed_from(&old.reader, owner) || !checked.covers_subtree(previous, owner) {
             return None;
         }
@@ -497,15 +550,26 @@ impl Candidate {
             }?;
             Some((Self::report_warnings(report, reader.text()), next))
         });
-        let (reader, warnings, validation) = if let Some((warnings, proof)) = validated {
-            (reader, warnings.ok()?, Some(proof))
+        let (reader, result) = if let Some((warnings, proof)) = validated {
+            (reader, warnings.map(|warnings| (warnings, Some(proof))))
         } else {
-            let (reader, result) = reader.with_document(Self::validated_reader);
-            let (warnings, proof) = result.ok()?;
-            (reader, warnings, proof)
+            reader.with_document(Self::validated_reader)
+        };
+        let (warnings, validation) = match result {
+            Ok(readback) => readback,
+            Err(issue) => {
+                // The source report orders findings by byte position and uses
+                // parser IDs. Use the editor's own precedence for gestures.
+                if let StagedEdit::Gesture(gesture) = staged
+                    && let Err(error) = gesture.validate()
+                {
+                    return Some(Err(error.into()));
+                }
+                return Some(Err(issue));
+            }
         };
         let mut next = Self::prepare_checked(
-            Ok(checked.validated().reusing(Some(previous))),
+            Ok(staged.into_validated().reusing(Some(previous))),
             reader.shared_text(),
             warnings,
         );
@@ -514,7 +578,7 @@ impl Candidate {
             .as_ref()
             .and_then(|proof| proof.revise(&next.document.project, &old.reader, &reader, owner))
             .or_else(|| delta::Proof::new(&next.document.project, &reader));
-        let session = next.document.session.as_mut()?;
+        let session = next.document.session.as_mut().expect("checked project");
         session.snapshot = Some(Arc::new(Snapshot {
             reader,
             canonical_bytes: bytes,
@@ -526,7 +590,7 @@ impl Candidate {
             session.changed_from = Arc::downgrade(old);
             session.edit = ranges.map(|spans| (owner, Arc::from(spans)));
         }
-        Some(next)
+        Some(Ok(next))
     }
 }
 

@@ -389,7 +389,7 @@ fn publishable(
         }
         && let Some(next) = Candidate::from_subtree(&project, session, &patch, target, None)
     {
-        return Ok(Some(next));
+        return next.map(Some);
     }
     Candidate::from_edit_reusing(project, previous.map(|s| &**s), |canonical| {
         mix_property(text, canonical, owner, key)

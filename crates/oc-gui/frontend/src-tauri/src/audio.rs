@@ -2918,8 +2918,9 @@ impl AudioState {
     /// A clip edit changes the graph within the same document. Keep the worker
     /// and device alive. While idle, Play is the next consumer of the new
     /// graph, so a series of edits needs only one plug-in initialization.
-    pub(crate) fn refresh_clip_graph(&mut self, project: &Project) {
-        self.refresh_clip_graph_with_edit(project, None);
+    /// Return the full score's extent when this refresh settles the cursor.
+    pub(crate) fn refresh_clip_graph(&mut self, project: &Project) -> Option<f64> {
+        self.refresh_clip_graph_with_edit(project, None)
     }
 
     pub(crate) fn refresh_edited_clip_graph(
@@ -2927,15 +2928,15 @@ impl AudioState {
         previous: &Project,
         project: &Project,
         delta: &ScoreDelta,
-    ) {
-        self.refresh_clip_graph_with_edit(project, Some((previous, delta)));
+    ) -> Option<f64> {
+        self.refresh_clip_graph_with_edit(project, Some((previous, delta)))
     }
 
     fn refresh_clip_graph_with_edit(
         &mut self,
         project: &Project,
         edit: Option<(&Project, &ScoreDelta)>,
-    ) {
+    ) -> Option<f64> {
         let track_preview = self.track_preview.is_some();
         if track_preview {
             self.stop();
@@ -2952,7 +2953,7 @@ impl AudioState {
         });
         if let Some((previous, delta)) = edit {
             if delta.is_empty() {
-                return;
+                return None;
             }
             let patch = clip_graph_patch(previous, project, delta);
             if let Some(cache) = &mut self.render_cache {
@@ -2984,21 +2985,26 @@ impl AudioState {
                     ClipGraphPatch::Chains => self.update_chains(project),
                 }
                 if !self.render_dirty {
-                    return;
+                    return None;
                 }
             }
             self.mark_stream_dirty();
         } else {
             self.mark_dirty();
         }
-        if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
-            self.preload_project(project);
-            // A valid clip document may still require an offline renderer.
-            // Only a queued replacement can take over from the playing graph.
-            if !self.render_dirty {
-                return;
-            }
-        }
+        let settled_duration =
+            if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
+                let duration = self.settle_cursor_on(project);
+                self.preload_settled_project(project, None);
+                // A valid clip document may still require an offline renderer.
+                // Only a queued replacement can take over from the playing graph.
+                if !self.render_dirty {
+                    return Some(duration);
+                }
+                Some(duration)
+            } else {
+                None
+            };
         if self.playback_state == PlaybackState::Playing {
             // The old document cannot continue playing when a new load is deferred.
             self.pause();
@@ -3009,8 +3015,9 @@ impl AudioState {
             self.parked_cursor = Some(ParkedCursor::Seek(self.timeline_cursor_frame()));
         }
         self.build_floor = crate::build_progress::retire();
-        self.settle_cursor_on(project);
+        let duration = settled_duration.unwrap_or_else(|| self.settle_cursor_on(project));
         self.retime_loop_on(&project.properties);
+        Some(duration)
     }
 
     fn loaded_clip_arrangement(&self) -> bool {
@@ -3060,6 +3067,14 @@ impl AudioState {
         // Before the early returns: whether the worker gets this document now
         // or on the next Play, the transport must not rest past its end.
         self.settle_cursor_on(project);
+        self.preload_settled_project(project, rack_macro);
+    }
+
+    fn preload_settled_project(
+        &mut self,
+        project: &Project,
+        rack_macro: Option<crate::render_thread::RackMacroEdit>,
+    ) {
         // Headless edits and file operations do not request hardware output.
         // Explicit transport commands prepare their own playback on demand.
         if !self.automatic_preload_allowed() {

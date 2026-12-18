@@ -129,7 +129,12 @@ fn shift_placement(
     Ok(())
 }
 
-fn move_row(project: &mut Project, row: usize, slot: usize, change: Change) -> Result<()> {
+fn move_row(
+    project: &mut Project,
+    row: usize,
+    slot: usize,
+    change: Change,
+) -> Result<(usize, usize)> {
     if let Change::Move(to) = change
         && project.tracks[row].id != to
     {
@@ -139,12 +144,12 @@ fn move_row(project: &mut Project, row: usize, slot: usize, change: Change) -> R
             .position(|t| t.id == to)
             .ok_or(EditError::Target)?;
         let placement = project.tracks[row].make_mut().placements.remove(slot);
-        project.tracks[destination]
-            .make_mut()
-            .placements
-            .push(placement);
+        let placements = &mut project.tracks[destination].make_mut().placements;
+        let slot = placements.len();
+        placements.push(placement);
+        return Ok((destination, slot));
     }
-    Ok(())
+    Ok((row, slot))
 }
 
 impl Candidate {
@@ -157,7 +162,7 @@ impl Candidate {
     ) -> Result<()> {
         let (row, slot) = self.snapshot.project.locate(id)?;
         if scope == Scope::Single {
-            return self.shift_single(row, slot, change, at);
+            return self.shift_single(row, slot, change, at).map(|_| ());
         }
         let project = &mut self.snapshot.project;
         let clock = &self.clock;
@@ -179,7 +184,7 @@ impl Candidate {
             let target = (p.id == id).then_some(at);
             shift_placement(clock, p, change, target, delta)?;
         }
-        move_row(project, row, slot, change)
+        move_row(project, row, slot, change).map(|_| ())
     }
 
     pub(super) fn shift_single(
@@ -188,7 +193,7 @@ impl Candidate {
         slot: usize,
         change: Change,
         at: &Position,
-    ) -> Result<()> {
+    ) -> Result<(usize, usize)> {
         let project = &mut self.snapshot.project;
         let track = &mut project.tracks[row];
         let delta = shift_delta(&self.clock, &track.placements[slot], change, at)?;

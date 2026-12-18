@@ -65,10 +65,13 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   keeps the checked declarations and ID watermark. `Editor::with_proof`
   binds an immutable editor snapshot to the proof after checking its
   declaration handles and metadata spelling. `defer_placement` checks
-  the placement ID at the requested slot for a single move or trim and
-  reuses the identity check when the binding matches. Committing a changed
-  project creates an unbound snapshot. Undo and redo can restore the
-  binding with its original snapshot.
+  the placement ID at the requested slot for a single move or trim. It
+  reuses a matching exact base check and keeps the scope and transfer slots
+  established by the mutation. Committing a changed project creates an
+  unbound snapshot. Undo and redo can restore the binding with its original
+  snapshot. An unbound gesture must check its exact base before it can
+  carry scope evidence. Other candidates without scope evidence check
+  retained declarations at publication.
   Use `Checked::from_subtree` for a typed replacement of one clip, track or
   bus, or a verified placement transfer between two tracks. Use
   `reconcile_local_checked` for refreshed text when live IDs must be paired
@@ -83,12 +86,15 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   so tests can bound an edit's work.
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
-  when its placement value, clip and preset handles and the project clock
-  are unchanged, and its budget charges are replayed in order. The scheduler
-  passes the resolved clip, preset and placement directly to the cache.
+  when its placement values and exact pass, clip and preset handles and
+  the project clock match, and its budget charges are replayed in order.
+  Each lowering compares the exact clock once for the reused performances.
+  Export settings come from the current project and stay subject to score
+  validation when the instrument fragments are reused.
   The scheduler reuses successful inferred-length checks by immutable
   definition handle. A cached performance keeps ordered chord and hit
-  spans, so a hit does not reconstruct or sort scheduled events. Only a
+  spans and reuses the resulting phrase without reconstructing scheduled
+  events or collecting its windows for score assembly. Only a
   successful check of the complete phrase, without a pitch lane or MPE,
   can skip note ownership checks on the next matching playback projection.
   Samples, automation, pedal conflicts and the mixer still run during score

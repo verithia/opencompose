@@ -107,6 +107,7 @@ impl EditReply {
             }),
             inner,
             None,
+            None,
         )
     }
 
@@ -124,7 +125,8 @@ impl EditReply {
             Some(doc) => PublishedEdits::capture(base, doc, inner),
             None => Some(PublishedEdits::unchanged(inner)),
         };
-        Self::project(base, before, inner, source_edits)
+        let duration = previous.and_then(|doc| doc.duration_for(base, inner));
+        Self::project(base, before, inner, source_edits, duration)
     }
 
     pub(crate) fn since_snapshot(
@@ -143,6 +145,7 @@ impl EditReply {
             Some(before.into()),
             inner,
             None,
+            None,
         )
     }
 
@@ -151,6 +154,7 @@ impl EditReply {
         previous: Option<super::View<'_>>,
         inner: &crate::state::AppStateInner,
         source_edits: Option<PublishedEdits<'_>>,
+        installed_duration: Option<f64>,
     ) -> Self {
         let score = crate::commands::shared::published_score(inner, &inner.project);
         let current = || super::View {
@@ -166,6 +170,7 @@ impl EditReply {
             inner.authored.as_ref(),
             &inner.dsl_source,
             Some(&patch),
+            installed_duration,
         );
         Self {
             snapshot,
@@ -238,6 +243,113 @@ mod tests {
         inner.workspace_epoch = old.workspace_epoch;
         inner.document_start += 1;
         assert!(wire(&inner).get("edit_patch").is_none());
+    }
+
+    #[test]
+    fn placement_moves_reuse_only_their_publication_extent() {
+        use crate::{
+            commands::{install_clip_project, shared::snapshot_for_publication},
+            project_extent::take_extent_calls,
+            state::{
+                AppStateInner, UndoEdit, UndoScope, clip_document::placement::PlacementOperation,
+            },
+        };
+        use oc_dsl::{
+            authored::ops::{Edit, Scope},
+            position::Position,
+            timing::ProjectClock,
+            units::Rational,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let song = concat!(
+            "@project Song\n  tempo: 120\n    @2:1 60\n",
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip melody | length: w\n  - voice | preset: p\n    C4 w\n",
+            "@track row\n  clip: melody [0 - 4], name: retained\n",
+            "  clip: melody [8 - 12], name: moving\n",
+        );
+        install_clip_project(
+            &mut inner,
+            dir.path().join("Move.ocp"),
+            Candidate::parse(song.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        // Opening defers warm-up, which establishes the cursor's original
+        // arrangement end. With automatic preload disabled this runs no worker.
+        let installed = inner.project.clone();
+        inner.audio.preload_project(&installed);
+        let clock = ProjectClock::new(&installed.properties).unwrap();
+        inner.audio.seek(10.0, &clock).unwrap();
+        take_extent_calls();
+
+        let move_to = |inner: &mut AppStateInner, quarter| {
+            let base = DocumentBase::capture(inner);
+            let doc = inner.authored.as_ref().unwrap();
+            let row = &doc.project.tracks[0];
+            let operation = PlacementOperation::Gesture(Edit::Move {
+                id: row.placements[1].id,
+                to: row.id,
+                start: Position::from_quarters(Rational::from_i128(quarter)),
+                scope: Scope::Single,
+            });
+            let next = operation
+                .stage(doc.project.clone(), doc.session.as_ref(), &inner.dsl_source)
+                .unwrap()
+                .into_candidate();
+            let previous = inner
+                .commit_playable_clip(
+                    next,
+                    UndoEdit::new("Move placement", UndoScope::Project),
+                    base.revision,
+                    None,
+                    PartialEq::eq,
+                )
+                .unwrap()
+                .unwrap();
+            let reply = EditReply::published(base, Some(&previous), inner);
+            assert!(reply.edit_patch.is_some());
+            assert_eq!(take_extent_calls(), 1);
+            assert_eq!(
+                reply.snapshot.duration_seconds,
+                snapshot_for_publication(inner).duration_seconds
+            );
+            assert_eq!(take_extent_calls(), 1);
+            (base, previous, reply.snapshot)
+        };
+
+        let (first_base, first_previous, earlier) = move_to(&mut inner, 4);
+        assert_eq!(earlier.duration_seconds, 6.0);
+        assert_eq!(
+            earlier
+                .settled_transport
+                .expect("the move shortens the arrangement past the cursor")
+                .position_seconds,
+            6.0
+        );
+        let earlier_score = inner.project.clone();
+        let (later_base, later_previous, later) = move_to(&mut inner, 12);
+        assert_eq!(later.duration_seconds, 14.0);
+        assert!(later.settled_transport.is_none());
+
+        let stale = EditReply::published(first_base, Some(&first_previous), &inner);
+        assert_eq!(take_extent_calls(), 1);
+        assert_eq!(stale.snapshot.duration_seconds, later.duration_seconds);
+
+        inner.mixer_touch = Some(crate::state::MixerTouch {
+            target: "master".into(),
+            old_project: earlier_score,
+        });
+        let displaced = EditReply::published(later_base, Some(&later_previous), &inner);
+        assert_eq!(take_extent_calls(), 1);
+        assert_eq!(
+            displaced.snapshot.duration_seconds,
+            earlier.duration_seconds
+        );
     }
 
     #[test]
@@ -314,6 +426,7 @@ mod tests {
                 source: &step_previous.source,
             }),
             &inner,
+            None,
             None,
         );
         assert_eq!(

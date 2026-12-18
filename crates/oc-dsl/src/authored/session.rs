@@ -496,6 +496,16 @@ impl SessionProof {
         }
     }
 
+    /// Bind a known mutation of one placement after admitting its exact base.
+    pub(super) fn placement_scope(&self, from: (usize, usize), to: (usize, usize)) -> SubtreeProof {
+        if from.0 == to.0 {
+            return self.subtree_proof(EditOwner::Track(from.0));
+        }
+        let mut scope = self.subtree_proof(EditOwner::Tracks(from.0.min(to.0), from.0.max(to.0)));
+        scope.transfer = Some((from, to));
+        scope
+    }
+
     /// Reconciliation copies this exact base and replaces only its named
     /// owner. Check the retained declarations here, while the owner is intact.
     pub(super) fn reconciliation_base(
@@ -548,7 +558,7 @@ impl SessionProof {
                     .all(|(i, (a, b))| slots.contains(&i) || Shared::ptr_eq(a, b))
         }
         let a = &self.checked;
-        a.same_unshared(project)
+        a.same_unshared(project, ProjectClockSpec::same_spelling)
             && a.same_metadata_spelling(project)
             && retained(&a.clips, &project.clips, clips)
             && retained(&a.tracks, &project.tracks, tracks)
@@ -574,10 +584,8 @@ impl SessionProof {
         first: usize,
         second: usize,
     ) -> Option<SubtreeProof> {
-        let transfer = self.covered_track_move(project, first, second)?;
-        let mut scope = self.subtree_proof(EditOwner::Tracks(first, second));
-        scope.transfer = Some(transfer);
-        Some(scope)
+        let (from, to) = self.covered_track_move(project, first, second)?;
+        Some(self.placement_scope(from, to))
     }
 
     pub(super) fn track_transfer_ids(
@@ -679,7 +687,8 @@ impl SessionProof {
     pub(super) fn track_edit_ids(&self, project: &Project, row: usize) -> Option<u64> {
         let mut check_pass = project.placement_pass_checker();
         self.track_ids(project, row, |a, b| {
-            same_placement_outside_pass(a, b) && (same_pass(a, b) || check_pass(&b.pass).is_ok())
+            same_placement_outside_pass(a, b)
+                && (a.pass.same_spelling(&b.pass) || check_pass(&b.pass).is_ok())
         })
     }
 
@@ -768,11 +777,13 @@ pub fn track_move_slots(
 }
 
 fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
-    same_placement_outside_pass(a, b) && same_pass(a, b)
+    same_placement_outside_pass(a, b) && a.pass.same_spelling(&b.pass)
 }
 
-fn same_pass(a: &Placement, b: &Placement) -> bool {
-    a.pass.start.same_spelling(&b.pass.start) && a.pass.end.same_spelling(&b.pass.end)
+impl ProjectRange {
+    pub(super) fn same_spelling(&self, other: &Self) -> bool {
+        self.start.same_spelling(&other.start) && self.end.same_spelling(&other.end)
+    }
 }
 
 fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
@@ -815,41 +826,70 @@ fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
         && *stereo_offset == b.stereo_offset
 }
 
+impl ProjectClockSpec {
+    /// Compare the authored coordinates that determine timing under this meter.
+    pub(super) fn same_spelling(&self, other: &Self) -> bool {
+        let Self {
+            tempo,
+            time_signature,
+            key,
+            swing,
+            swing_subdivision,
+            tempo_map,
+            time_sig_map,
+            key_map,
+        } = self;
+        // Preserve ordinary equality's rejection of NaN while comparing signed zeros.
+        let exact = |a: f64, b: f64| !a.is_nan() && a.to_bits() == b.to_bits();
+        let optional = |a, b| match (a, b) {
+            (Some(a), Some(b)) => exact(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        optional(*tempo, other.tempo)
+            && *time_signature == other.time_signature
+            && *key == other.key
+            && optional(*swing, other.swing)
+            && *swing_subdivision == other.swing_subdivision
+            && tempo_map.len() == other.tempo_map.len()
+            && tempo_map.iter().zip(&other.tempo_map).all(|(a, b)| {
+                a.position.same_spelling(&b.position)
+                    && exact(a.offset_quarters, b.offset_quarters)
+                    && exact(a.bpm, b.bpm)
+            })
+            && time_sig_map.len() == other.time_sig_map.len()
+            && time_sig_map.iter().zip(&other.time_sig_map).all(|(a, b)| {
+                a.position.same_spelling(&b.position)
+                    && a.numerator == b.numerator
+                    && a.denominator == b.denominator
+            })
+            && key_map.len() == other.key_map.len()
+            && key_map
+                .iter()
+                .zip(&other.key_map)
+                .all(|(a, b)| a.position.same_spelling(&b.position) && a.key == b.key)
+    }
+}
+
 impl Project {
     /// Compare declaration values, sharing the handle fast path. Equality
     /// can equate different spellings, such as signed zeros or position aliases.
     /// Revision and the allocation watermark are excluded.
     pub fn same_declarations(&self, project: &Project) -> bool {
-        self.same_unshared(project)
+        self.same_unshared(project, PartialEq::eq)
             && self.clips == project.clips
             && self.tracks == project.tracks
             && self.presets == project.presets
             && self.buses == project.buses
     }
 
-    // The caller has checked ordinary equality. Only position aliases and
-    // signed zero can still change the canonical spelling of these fields.
+    // The caller has checked the clock and ordinary declaration equality.
+    // Check the remaining metadata for position aliases and signed zero.
     fn same_metadata_spelling(&self, other: &Self) -> bool {
-        let a = &self.clock;
-        let b = &other.clock;
-        a.swing.map(f64::to_bits) == b.swing.map(f64::to_bits)
-            && a.tempo.map(f64::to_bits) == b.tempo.map(f64::to_bits)
-            && a.tempo_map.iter().zip(&b.tempo_map).all(|(a, b)| {
-                a.position.same_spelling(&b.position)
-                    && a.offset_quarters.to_bits() == b.offset_quarters.to_bits()
-                    && a.bpm.to_bits() == b.bpm.to_bits()
-            })
-            && a.time_sig_map
-                .iter()
-                .zip(&b.time_sig_map)
-                .all(|(a, b)| a.position.same_spelling(&b.position))
-            && a.key_map
-                .iter()
-                .zip(&b.key_map)
-                .all(|(a, b)| a.position.same_spelling(&b.position))
-            && self.sections.iter().zip(&other.sections).all(|(a, b)| {
-                a.pass.start.same_spelling(&b.pass.start) && a.pass.end.same_spelling(&b.pass.end)
-            })
+        self.sections
+            .iter()
+            .zip(&other.sections)
+            .all(|(a, b)| a.pass.same_spelling(&b.pass))
             && self
                 .markers
                 .iter()
@@ -873,7 +913,11 @@ impl Project {
                 })
     }
 
-    fn same_unshared(&self, project: &Project) -> bool {
+    fn same_unshared(
+        &self,
+        project: &Project,
+        same_clock: impl FnOnce(&ProjectClockSpec, &ProjectClockSpec) -> bool,
+    ) -> bool {
         // Destructure every field so a new one must be considered here.
         let Project {
             revision: _,
@@ -895,7 +939,7 @@ impl Project {
         } = self;
         *version == project.version
             && *name == project.name
-            && *clock == project.clock
+            && same_clock(clock, &project.clock)
             && *export == project.export
             && *sections == project.sections
             && *markers == project.markers
@@ -1199,6 +1243,28 @@ impl LengthSpellings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_owners_require_exact_clock_spelling() {
+        let base = parse(concat!(
+            "@project\n  time_signature: 3/4\n  tempo: 120\n    @2:1 60\n",
+            "@clip c | length: q\n@track row\n  clip: c [0 - 1]",
+        ))
+        .unwrap();
+        let proof = SessionProof::new(&base).unwrap();
+        let owner = EditOwner::Track(0);
+        assert!(proof.covers_local_edit(&base, owner));
+
+        let mut alias = base.clone();
+        alias.clock.tempo_map[0].position = Position::from_quarters(Rational::from_i128(4));
+        assert!(base.same_declarations(&alias));
+        assert!(!proof.covers_local_edit(&alias, owner));
+
+        let mut signed_zero = base.clone();
+        signed_zero.clock.tempo_map[0].offset_quarters = -0.0;
+        assert!(base.same_declarations(&signed_zero));
+        assert!(!proof.covers_local_edit(&signed_zero, owner));
+    }
 
     #[test]
     fn subtree_proof_requires_its_base_and_owner_and_reuses_the_sibling_check() {

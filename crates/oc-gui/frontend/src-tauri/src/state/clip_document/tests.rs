@@ -462,7 +462,7 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
     legacy.inverse = encode(&inner.authored.as_ref().unwrap().project, SONG).unwrap();
     legacy.forward = encode(&next.document.project, &first).unwrap();
     inner.undo.push_clip_entry(legacy);
-    inner.install_clip(next, None);
+    inner.install_clip(next, ClipInstallation::default());
     inner.try_sync_history().unwrap();
     let (anchor, _) = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap()).unwrap();
     assert!(inner.undo.journal.as_ref().unwrap().head().unwrap().len() < 100);
@@ -760,7 +760,7 @@ fn clip_journal_refuses_a_snapshot_that_disagrees_with_its_delta() {
     let mut entry = entry;
     entry.forward = super::history::with_checkpoint(&entry.forward, &old.project, SONG).unwrap();
     inner.undo.push_clip_entry(entry);
-    inner.install_clip(next, None);
+    inner.install_clip(next, ClipInstallation::default());
     inner.try_sync_history().unwrap();
 
     let journal = Journal::open(&path).unwrap();
@@ -1759,7 +1759,8 @@ fn a_staged_agent_edit_refuses_a_reopened_batch_or_intervening_provisional_chang
                 "agent",
                 crate::agent_tools::clips::CommitMode::Source,
             )
-            .unwrap_err();
+            .err()
+            .expect("a stale candidate must be refused");
         assert_eq!(refusal.code, "clip.stale");
         assert_eq!(inner.dsl_source, SONG);
         assert_eq!(inner.undo.applied_level(), 0);
@@ -2352,7 +2353,11 @@ fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
     let mut project = doc.project.clone();
     project.tracks[0].make_mut().placements[0].muted = true;
     let text = source.replace("name: first", "name: first, mute");
-    assert!(Candidate::replay_local(&doc, &source, &project, &text).is_some());
+    assert!(
+        Candidate::replay_local(&doc, &source, &project, &text)
+            .unwrap()
+            .is_ok()
+    );
     assert_eq!(project.clock.swing.unwrap().to_bits(), 0.0f64.to_bits());
     project.clock.swing = Some(-0.0);
     assert!(Candidate::replay_local(&doc, &source, &project, &text).is_none());
@@ -2484,7 +2489,7 @@ fn check_move_and_history(across: bool) {
         assert_eq!(counts.identity_walks, 0, "step {step}");
         assert_eq!(
             scope.work(Stage::RetainedOwners),
-            usize::from(probe::ENABLED),
+            usize::from(probe::ENABLED && step != 0),
             "step {step}"
         );
         // A cold parse numbers placements in row order. Retain live IDs

@@ -178,7 +178,7 @@ fn stage_label(
                 None,
             )
         {
-            return Ok(Some(next));
+            return next.map(Some);
         }
         Candidate::from_splice_reusing(project, session.map(|s| &**s), text.render(source))?
     } else {

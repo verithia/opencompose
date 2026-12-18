@@ -2,9 +2,10 @@
 //! to the same staged publication as the desktop editor.
 use super::warnings::WarningPage;
 use crate::{
+    ai::agent_loop::{Dispatched, ReviewedWrite},
     commands::clip_operation::ClipOperation,
     state::{
-        AppState, AppStateInner, UndoEdit, UndoScope,
+        AppState, AppStateInner, PreviousDocument, UndoEdit, UndoScope,
         clip_document::{Candidate, ClipDocument, Issue, PlaybackGap, placement::PlacementEdit},
     },
     tool_registry::{
@@ -150,6 +151,7 @@ impl ClipInput {
 
     pub(crate) fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
         targets::replacement_in_session(&self.document, &self.source, path, dsl)
+            .map(|(candidate, _)| candidate)
     }
 
     fn check_publication(&self, inner: &AppStateInner) -> Result<(), Issue> {
@@ -169,18 +171,21 @@ impl ClipInput {
         next: Candidate,
         owner: &str,
         mode: CommitMode,
-    ) -> Result<bool, Issue> {
+    ) -> Result<Option<PreviousDocument>, Issue> {
         self.check_publication(inner)?;
         if matches!(mode, CommitMode::Structured) {
             // current() above verified the live revision and content epoch
             // under the same lock. Keep source replacement available for repair.
-            return inner
-                .commit_playable_clip(next, edit(), inner.revision, Some(owner), PartialEq::eq)
-                .map(|previous| previous.is_some());
+            return inner.commit_playable_clip(
+                next,
+                edit(),
+                inner.revision,
+                Some(owner),
+                PartialEq::eq,
+            );
         }
         inner
             .commit_clip(next, edit(), self.stamp.revision, Some(owner))
-            .map(|previous| previous.is_some())
             .map_err(|message| Issue::refusal("clip.refused", message))
     }
 }
@@ -267,12 +272,23 @@ pub(crate) fn allowed(id: ToolId) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(state: &AppState, id: ToolId, args: &Value, caller: &str) -> Option<Value> {
+    dispatch_with_changes(state, id, args, caller, false).map(|dispatched| dispatched.value)
+}
+
+pub(crate) fn dispatch_with_changes(
+    state: &AppState,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+    attach_changes: bool,
+) -> Option<Dispatched> {
     let inner = state.lock_inner();
     inner.authored.as_ref()?;
     if !allowed(id) {
         return Some(
-            json!({"ok":false,"code":"clip.unsupported","error":"This tool is unavailable for clip projects. Use project_extract and project_validate.","tool":id.name(),"skill":"dsl-subtree-paths"}),
+            json!({"ok":false,"code":"clip.unsupported","error":"This tool is unavailable for clip projects. Use project_extract and project_validate.","tool":id.name(),"skill":"dsl-subtree-paths"}).into(),
         );
     }
     if !matches!(
@@ -293,11 +309,10 @@ pub(crate) fn dispatch(state: &AppState, id: ToolId, args: &Value, caller: &str)
     let expected = RevisionGuard::decode(id, args)
         .ok()
         .and_then(|g| g.expected());
-    let value=execute(state,inner,id,args,caller,expected).unwrap_or_else(|error|json!({
+    Some(execute(state,inner,id,args,caller,expected,attach_changes).unwrap_or_else(|error|json!({
         "ok":false,"valid":false,"code":error.code,"error":error.message,"diagnostic":error,"skill":"dsl-subtree-paths",
         "expected_revision":expected,"actual_revision":state.lock_inner().revision,"path":args["path"],"placement_id":args["placement_id"]
-    }));
-    Some(value)
+    }).into()))
 }
 
 fn execute(
@@ -307,7 +322,8 @@ fn execute(
     args: &Value,
     caller: &str,
     expected: Option<u64>,
-) -> Result<Value, Issue> {
+    attach_changes: bool,
+) -> Result<Dispatched, Issue> {
     use super::{project_mutation::EditArgs, project_query as query, search::SearchArgs};
     let invalid = |error: crate::tool_registry::arguments::ArgumentError| {
         Issue::refusal("clip.arguments", error.to_string())
@@ -339,13 +355,19 @@ fn execute(
     }
     match id {
         ToolId::Undo | ToolId::Redo => {
-            if id == ToolId::Undo {
-                inner.undo_step()
+            let (_, previous) = if id == ToolId::Undo {
+                inner.undo_with_previous()
             } else {
-                inner.redo_step()
+                inner.redo_with_previous()
             }
             .map_err(denied)?;
-            return Ok(json!(MutationReceipt::of(&inner)));
+            return Ok(Dispatched {
+                value: json!(MutationReceipt::of(&inner)),
+                changes: attach_changes
+                    .then(|| clip_changes(&inner, &previous))
+                    .flatten(),
+                written: None,
+            });
         }
         _ => {}
     };
@@ -355,7 +377,8 @@ fn execute(
             Issue::refusal(code, "Read project_get with view summary and pass its revision and content_epoch to each page.")
         })?;
         if view != query::View::Full {
-            return inspect::read(&inner, inner.authored.as_ref().unwrap(), view, &request);
+            return inspect::read(&inner, inner.authored.as_ref().unwrap(), view, &request)
+                .map(Dispatched::from);
         }
     }
     if id == ToolId::ProjectSearch {
@@ -370,7 +393,7 @@ fn execute(
         drop(inner);
         let result = inspect::search(&targets, args, stamp.revision, stamp.epoch)?;
         stamp.current(&state.lock_inner())?;
-        return Ok(result);
+        return Ok(result.into());
     }
     let provisional_edit = inner.clip_batch_edited();
     let mut input = ClipInput::capture(&inner).unwrap();
@@ -397,7 +420,7 @@ fn execute(
                 "The save status changed. Read the current document and retry.",
             ));
         }
-        return Ok(result);
+        return Ok(result.into());
     }
 
     let next = match id {
@@ -412,7 +435,7 @@ fn execute(
             )
             .attach(&mut reply);
             input.current(&state.lock_inner())?;
-            return Ok(reply);
+            return Ok(reply.into());
         }
         ToolId::ProjectEdit => {
             let args = EditArgs::decode(args).map_err(invalid)?;
@@ -453,7 +476,7 @@ fn execute(
                     receipt.publish = false;
                     receipt.placement_id = Some(request.placement_id);
                     receipt.warnings = WarningPage::issues(&warnings, 0);
-                    return Ok(json!(receipt));
+                    return Ok(json!(receipt).into());
                 }
             }
         }
@@ -466,15 +489,34 @@ fn execute(
     } else {
         CommitMode::Source
     };
-    let changed = input.commit(&mut inner, next, caller, mode)?;
+    let previous = input.commit(&mut inner, next, caller, mode)?;
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
-    receipt.publish = changed && inner.transaction.is_none();
+    receipt.publish = previous.is_some() && inner.transaction.is_none();
     receipt.warnings = warnings;
     receipt.placement_id = args["placement_id"]
         .as_u64()
         .filter(|_| id == ToolId::ClipOperation);
-    Ok(json!(receipt))
+    Ok(Dispatched {
+        value: json!(receipt),
+        written: previous
+            .as_ref()
+            .filter(|_| attach_changes)
+            .and_then(|previous| ReviewedWrite::capture(&inner, caller, &previous.source)),
+        changes: previous
+            .filter(|_| attach_changes)
+            .and_then(|previous| clip_changes(&inner, &previous)),
+    })
+}
+
+fn clip_changes(
+    inner: &AppStateInner,
+    previous: &PreviousDocument,
+) -> Option<oc_dsl::change::ChangeSet> {
+    inner
+        .authored
+        .as_ref()?
+        .changes_from(previous.authored.as_ref()?)
 }
 
 #[derive(serde::Serialize)]
@@ -512,6 +554,82 @@ impl<'a> MutationReceipt<'a> {
     }
 }
 
+pub(crate) struct PreparedProposal {
+    input: ClipInput,
+    next: Candidate,
+    original: std::ops::Range<usize>,
+    owner: String,
+}
+
+pub(crate) fn prepare_proposal(
+    state: &AppState,
+    path: &str,
+    dsl: &str,
+    expected: &crate::ai::agent_loop::Document,
+    owner: &str,
+) -> Result<PreparedProposal, Issue> {
+    let input = {
+        let inner = state.lock_inner();
+        if !expected.matches_clip(&inner, owner) {
+            return Err(stale_proposal());
+        }
+        ClipInput::capture(&inner).ok_or_else(stale_proposal)?
+    };
+    let (next, original) =
+        targets::replacement_in_session(&input.document, &input.source, path, dsl)?;
+    Ok(PreparedProposal {
+        input,
+        next,
+        original,
+        owner: owner.to_owned(),
+    })
+}
+
+fn stale_proposal() -> Issue {
+    Issue::refusal("clip.stale", "The project changed during approval.")
+}
+
+impl PreparedProposal {
+    pub(crate) fn original_text(&self) -> String {
+        self.input.source[self.original.clone()].to_owned()
+    }
+
+    pub(crate) fn apply(
+        self,
+        state: &AppState,
+        expected: &crate::ai::agent_loop::Document,
+    ) -> Result<crate::ai::agent_loop::Edited, String> {
+        use crate::ai::agent_loop::{Document, Edited};
+        let Self {
+            mut input,
+            next,
+            owner,
+            ..
+        } = self;
+        let warnings = WarningPage::clip_edit(&next.warnings);
+        let playback_gap = next.document.playback_gap.clone();
+        let mut inner = state.lock_inner();
+        if expected.transaction_id.is_none() || !expected.matches_clip(&inner, &owner) {
+            return Err(stale_proposal().message);
+        }
+        // The turn opens its batch only after approval. The original stamp
+        // still checks the document, source, revision and epoch at commit.
+        if input.stamp.transaction.is_none() {
+            input.stamp.transaction = expected.transaction_id;
+        }
+        let previous = input
+            .commit(&mut inner, next, &owner, CommitMode::Source)
+            .map_err(|error| error.message)?;
+        Ok(Edited {
+            document: Document::capture(&inner),
+            warnings,
+            playback_gap,
+            changes: previous.and_then(|previous| clip_changes(&inner, &previous)),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn apply_proposal(
     state: &AppState,
     path: &str,
@@ -519,38 +637,7 @@ pub(crate) fn apply_proposal(
     expected: &crate::ai::agent_loop::Document,
     owner: &str,
 ) -> Result<crate::ai::agent_loop::Edited, String> {
-    use crate::ai::agent_loop::{Document, Edited};
-    let input = {
-        let inner = state.lock_inner();
-        if expected.revision != inner.revision
-            || expected.dsl != inner.dsl_source
-            || expected.epoch != Some(inner.content_epoch)
-            || !inner
-                .transaction
-                .as_ref()
-                .is_some_and(|tx| Some(tx.id) == expected.transaction_id && tx.owner == owner)
-        {
-            return Err("The project changed during approval.".into());
-        }
-        ClipInput::capture(&inner).ok_or("Expected a clip project")?
-    };
-    let next = input.stage_replacement(path, dsl).map_err(|e| e.message)?;
-    let warnings = WarningPage::clip_edit(&next.warnings);
-    let playback_gap = next.document.playback_gap.clone();
-    let changes = next
-        .document
-        .local_changes_from(&input.document)
-        .unwrap_or_else(|| {
-            crate::state::clip_document::changes(&input.document.project, &next.document.project)
-        });
-    let mut inner = state.lock_inner();
-    input
-        .commit(&mut inner, next, owner, CommitMode::Source)
-        .map_err(|error| error.message)?;
-    Ok(Edited {
-        document: Document::capture(&inner),
-        warnings,
-        playback_gap,
-        changes: (!changes.is_empty()).then_some(changes),
-    })
+    prepare_proposal(state, path, dsl, expected, owner)
+        .map_err(|error| error.message)?
+        .apply(state, expected)
 }

@@ -242,13 +242,17 @@ impl Checked {
         }
     }
 
-    /// Reuse the scope established by an owner check. Full identity walks
-    /// and deferred edits still need to check the retained declarations.
+    /// Reuse the scope established during staging. Candidates without scope
+    /// evidence still need to check the retained declarations.
     pub fn covers_subtree(&self, proof: &SessionProof, owner: EditOwner) -> bool {
         match &self.subtree {
             Some(scope) => scope.matches(proof, owner),
             None => proof.covers_local_edit(&self.project, owner),
         }
+    }
+
+    pub(super) fn transfer_slots(&self) -> Option<super::session::TrackMoveSlots> {
+        self.subtree.as_ref()?.transfer
     }
 
     /// Resolve the source and destination slots once, and retain the scope
@@ -396,15 +400,7 @@ impl Checked {
             last_id,
             validated,
         };
-        let (score, lowering) = match &reuse {
-            Some(previous) => checked.playback_reusing(previous),
-            None => {
-                let empty = LoweringCache::default();
-                let mut fill = cache::Refill::new(&empty);
-                let score = checked.playback_with(Some(&mut fill));
-                (score, fill.finish())
-            }
-        };
+        let (score, lowering) = checked.playback_reusing(&reuse.unwrap_or_default());
         project.identity_high_water = last_id;
         let mut proof = SessionProof::from_walk(&project, ids);
         proof.lowering = lowering;
@@ -431,20 +427,24 @@ impl Project {
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
-        self.checked_for_lowering()?
-            .document
-            .resolve_schedule(None, None, None, None)
+        self.checked_for_lowering()?.document.resolve_schedule(
+            &Clock::new(&self.properties())?,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
     pub(super) fn resolve_schedule(
         &self,
+        clock: &Clock,
         mut contributions: Option<&mut ContributionMap>,
         excluded_instruments: Option<&BTreeSet<InstrumentId>>,
         swing: Option<swing::Grid>,
-        mut reuse: Option<(&mut cache::Refill<'_>, &score::ProjectProperties)>,
+        mut reuse: Option<&mut cache::Refill<'_>>,
     ) -> Result<Schedule<'_>> {
-        let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {
             instances: BTreeMap::new(),
@@ -464,7 +464,7 @@ impl Project {
             .collect::<BTreeMap<_, _>>();
         for c in self.definition_handles() {
             clips.insert(c.id, c);
-            cache::check_extent(c, reuse.as_mut().map(|(fill, _)| &mut **fill))?;
+            cache::check_extent(c, reuse.as_deref_mut())?;
         }
         for row in &self.tracks {
             if let Some(map) = contributions.as_deref_mut() {
@@ -555,13 +555,12 @@ impl Project {
                                         .get(entry.preset.as_str())
                                         .ok_or(LowerError::MissingPreset(entry.id))?;
                                     plan.names.insert(name.clone(), id);
-                                    if let Some((fill, properties)) = &reuse
-                                        && let Some(fragment) = fill.previous.reuse(cache::Key {
+                                    if let Some(fill) = &reuse
+                                        && let Some(fragment) = fill.reuse(cache::Key {
                                             id,
                                             placement: p,
                                             clip,
                                             preset,
-                                            properties,
                                         })
                                     {
                                         plan.reused.insert(id, fragment);
@@ -582,7 +581,7 @@ impl Project {
                                 plan.budget.charge(entry.events.len())?;
                             } else {
                                 instance.append(
-                                    &clock,
+                                    clock,
                                     content.step,
                                     &occurrence,
                                     &mut plan.budget,

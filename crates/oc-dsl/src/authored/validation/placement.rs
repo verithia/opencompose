@@ -305,8 +305,7 @@ impl PlacementValidation {
         if !old.muted && before.muted != after.muted {
             self.check_mute(id)?;
         }
-        let timing_changed = !before.pass.start.same_spelling(&after.pass.start)
-            || !before.pass.end.same_spelling(&after.pass.end)
+        let timing_changed = !before.pass.same_spelling(&after.pass)
             || before.offset != after.offset
             || before.loop_length != after.loop_length;
         if timing_changed {

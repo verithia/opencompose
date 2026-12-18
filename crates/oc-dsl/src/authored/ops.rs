@@ -397,15 +397,16 @@ impl Editor {
             .document
             .max_decoded_bytes;
         let mut candidate = self.gesture_candidate(gesture, bytes)?;
-        match edit {
+        let destination = match edit {
             Edit::Move { to, start, .. } => {
-                candidate.shift_single(row, slot, placement::Change::Move(*to), start)?;
+                candidate.shift_single(row, slot, placement::Change::Move(*to), start)?
             }
             Edit::TrimBoundary { boundary, .. } => {
-                candidate.trim_boundary_at(row, slot, boundary)?
+                candidate.trim_boundary_at(row, slot, boundary)?;
+                (row, slot)
             }
             _ => unreachable!("only a single move or boundary trim has a placement slot"),
-        }
+        };
         let mut project = candidate.snapshot.project;
         project.identity_high_water = candidate.ids.last;
         let eager = !self.capabilities.is_unknown();
@@ -414,7 +415,11 @@ impl Editor {
         }
         Ok(Some(Deferred {
             editor: self,
-            checked: lowering::Checked::from_walk(project, ids),
+            checked: lowering::Checked::from_owner_walk(
+                project,
+                ids,
+                proof.placement_scope((row, slot), destination),
+            ),
             validated: eager,
         }))
     }
@@ -563,6 +568,17 @@ pub struct Deferred<'a> {
 impl Deferred<'_> {
     pub fn project(&self) -> &Project {
         self.checked.project()
+    }
+
+    /// Inspect the identity proof while the source is still being verified.
+    pub fn checked(&self) -> &lowering::Checked {
+        &self.checked
+    }
+
+    /// The original and new slots of a placement that moved between rows.
+    /// Use the candidate's scope check before publishing any source change.
+    pub fn transfer_slots(&self) -> Option<((usize, usize), (usize, usize))> {
+        self.checked.transfer_slots()
     }
 
     /// Run the editor's own semantic validation. Call it before reporting
@@ -823,6 +839,12 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
             &original.tracks[0]
         ));
         assert_eq!(local.project().placement_groups, original.placement_groups);
+        assert_eq!(local.transfer_slots(), None);
+        assert!(
+            local
+                .into_validated()
+                .covers_subtree(&proof, EditOwner::Track(1))
+        );
     }
     let mut gesture = editor.begin();
     gesture.push(movement(Scope::Linked)).unwrap();
@@ -837,6 +859,69 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
     assert_eq!(linked.tracks[1].placements[1].pass.start, at(17));
     assert_eq!(linked.placement_groups, original.placement_groups);
     assert_eq!(work.work(Stage::SessionBase), usize::from(probe::ENABLED));
+    assert_eq!(work.work(Stage::RetainedOwners), 0);
+}
+
+#[test]
+fn deferred_track_transfer_keeps_the_verified_slots_and_rejects_a_changed_base() {
+    use crate::probe::{self, Stage};
+
+    let project = parse(concat!(
+        "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+        "@track a\n  clip: c [0 - 1]\n@track b\n  clip: c [2 - 3]\n@track spare\n",
+    ))
+    .unwrap();
+    let proof = SessionProof::new(&project).unwrap();
+    let mut changed = project.clone();
+    changed.tracks[2].make_mut().muted = true;
+    let stale = SessionProof::new(&changed).unwrap();
+    let editor = Editor::with_proof(project, 1, Some(&proof)).unwrap();
+    let before = editor.project();
+    let mut gesture = editor.begin();
+    gesture
+        .push(Edit::Move {
+            id: before.tracks[1].placements[0].id,
+            to: before.tracks[0].id,
+            start: Position::from_quarters(Rational::from_i128(4)),
+            scope: Scope::Single,
+        })
+        .unwrap();
+    assert!(
+        editor
+            .defer_placement(&gesture, &stale, 1, 0)
+            .unwrap()
+            .is_none()
+    );
+
+    let work = probe::scope();
+    let staged = editor
+        .defer_placement(&gesture, &proof, 1, 0)
+        .unwrap()
+        .unwrap();
+    let slots = Some(((1, 0), (0, 1)));
+    let owner = EditOwner::Tracks(0, 1);
+    assert_eq!(staged.transfer_slots(), slots);
+    let mut checked = staged.into_validated();
+    assert_eq!(checked.track_move_slots(&proof, 0, 1), slots);
+    assert!(checked.covers_subtree(&proof, owner));
+    assert!(!checked.covers_subtree(&stale, owner));
+    assert_eq!(checked.track_move_slots(&stale, 0, 1), None);
+    assert_eq!(work.work(Stage::SessionBase), 0);
+    assert_eq!(work.work(Stage::RetainedOwners), 0);
+    assert_eq!(work.counts().identity_walks, 0);
+    drop(work);
+
+    let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
+    assert_eq!(serialize(checked.project()), serialize(&full));
+    assert_eq!(checked.project(), &full);
+    let unbound = lowering::Checked::new(full).unwrap();
+    let work = probe::scope();
+    assert!(unbound.covers_subtree(&proof, owner));
+    assert!(!unbound.covers_subtree(&stale, owner));
+    assert_eq!(
+        work.work(Stage::RetainedOwners),
+        2 * usize::from(probe::ENABLED)
+    );
 }
 
 #[test]

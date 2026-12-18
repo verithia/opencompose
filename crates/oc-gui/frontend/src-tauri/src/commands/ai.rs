@@ -76,14 +76,18 @@ fn validate_clip(
         },
         Err(error) => oc_dsl::ai::ValidationResult {
             valid: false,
-            errors: vec![if error.message.contains(&*error.hint) {
-                format!("{}: {}", error.code, error.message)
-            } else {
-                format!("{}: {}. {}", error.code, error.message, error.hint)
-            }],
+            errors: vec![clip_validation_message(&error)],
             parsed_dsl: None,
             warnings: vec![],
         },
+    }
+}
+
+pub(crate) fn clip_validation_message(error: &crate::state::clip_document::Issue) -> String {
+    if error.message.contains(&*error.hint) {
+        format!("{}: {}", error.code, error.message)
+    } else {
+        format!("{}: {}. {}", error.code, error.message, error.hint)
     }
 }
 
@@ -172,6 +176,31 @@ pub(crate) fn clip_errors(after: String) -> Vec<String> {
         .map(|error| error.message)
         .into_iter()
         .collect()
+}
+
+pub(crate) fn reviewed_edit_errors(
+    state: &AppState,
+    before: &str,
+    after: &crate::ai::agent_loop::Document,
+    owner: &str,
+) -> Result<Vec<String>, String> {
+    let inner = state.lock_inner();
+    if after.epoch.is_none() {
+        return introduced_by_change(&inner, before, &after.dsl);
+    }
+    // Only the installed reader for this exact publication can supply the
+    // semantic result. Detached text still needs its own validation.
+    if after.matches_clip(&inner, owner)
+        && let Some(session) = inner
+            .authored
+            .as_ref()
+            .and_then(|clip| clip.session.as_ref())
+        && session.validated_source(&after.dsl)
+    {
+        return Ok(Vec::new());
+    }
+    drop(inner);
+    Ok(clip_errors(after.dsl.to_string()))
 }
 
 crate::commands::score_ipc::score_command! {[]

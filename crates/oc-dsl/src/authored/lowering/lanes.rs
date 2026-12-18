@@ -458,6 +458,7 @@ pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
+    clock: &Clock,
     options: Projection<'_>,
 ) -> Result<()> {
     let Projection {
@@ -471,58 +472,61 @@ pub(super) fn project(
     let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
         (scope.original, scope.omitted_end)
     });
-    let mut targets = Targets {
-        tracks: BTreeMap::new(),
-        nodes,
-        catalog: lookup.catalog(),
-        lookup,
-        presets: input
-            .presets
-            .iter()
-            .map(|preset| (preset.name.as_str(), preset.id))
-            .collect(),
-        track_presets: plan
-            .instances
-            .values()
-            .map(|instance| &**instance.preset)
-            .collect(),
-        ids: plan.instances.keys().copied().collect(),
-        inherited: BTreeMap::new(),
-    };
-    for (i, instance) in plan.instances.values().enumerate() {
-        targets
-            .tracks
-            .entry(instance.clip.name.as_str())
-            .or_default()
-            .entry(instance.instrument.name.as_str())
-            .or_default()
-            .push(i);
-    }
-    let local = input
-        .definitions()
-        .filter_map(|c| match &c.content {
-            ClipContent::Automation(a) if lookup.accepts_automation_receiver(a) => {
-                match &a.target {
-                    Address::ClipParameter {
-                        clip, instrument, ..
-                    } => Some((clip.as_str(), instrument.as_str())),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    for (i, instance) in plan.instances.values().enumerate() {
-        let key = (
-            instance.clip.name.as_str(),
-            instance.instrument.name.as_str(),
-        );
-        let ids = targets.inherited.entry(&instance.preset.name).or_default();
-        if !local.contains(&key) {
-            ids.push(i)
+    let targets = std::cell::LazyCell::new(|| {
+        crate::probe::record(crate::probe::Stage::AutomationTargets);
+        let mut targets = Targets {
+            tracks: BTreeMap::new(),
+            nodes,
+            catalog: lookup.catalog(),
+            lookup,
+            presets: input
+                .presets
+                .iter()
+                .map(|preset| (preset.name.as_str(), preset.id))
+                .collect(),
+            track_presets: plan
+                .instances
+                .values()
+                .map(|instance| &**instance.preset)
+                .collect(),
+            ids: plan.instances.keys().copied().collect(),
+            inherited: BTreeMap::new(),
+        };
+        for (i, instance) in plan.instances.values().enumerate() {
+            targets
+                .tracks
+                .entry(instance.clip.name.as_str())
+                .or_default()
+                .entry(instance.instrument.name.as_str())
+                .or_default()
+                .push(i);
         }
-    }
-    let clock = Clock::new(&output.properties)?;
+        let local = input
+            .definitions()
+            .filter_map(|c| match &c.content {
+                ClipContent::Automation(a) if lookup.accepts_automation_receiver(a) => {
+                    match &a.target {
+                        Address::ClipParameter {
+                            clip, instrument, ..
+                        } => Some((clip.as_str(), instrument.as_str())),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for (i, instance) in plan.instances.values().enumerate() {
+            let key = (
+                instance.clip.name.as_str(),
+                instance.instrument.name.as_str(),
+            );
+            let ids = targets.inherited.entry(&instance.preset.name).or_default();
+            if !local.contains(&key) {
+                ids.push(i)
+            }
+        }
+        targets
+    });
     let mut groups = BTreeMap::<Binding, Vec<Write>>::new();
     // Direct callers of lower() need not have validated the document.
     // Check references, effect selectors and point domains before treating
@@ -612,7 +616,7 @@ pub(super) fn project(
                 .then(|| crate::automation::decode_plugin_automation_param(&binding.parameter))
                 .flatten();
             let patch = name.as_deref().map(patch::PatchControl::new).transpose()?;
-            let mut lane = prepare(&clock, c, pass, patch.as_ref(), binding.hosted)?;
+            let mut lane = prepare(clock, c, pass, patch.as_ref(), binding.hosted)?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,

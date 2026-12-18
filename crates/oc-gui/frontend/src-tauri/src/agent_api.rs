@@ -1632,8 +1632,16 @@ fn baseline_project<'a>(
 
 /// The document and revision a tool call starts from.
 struct ChangeBaseline {
-    project: oc_dsl::ast::Project,
+    document: ChangeDocument,
     stamp: DocumentBase,
+    history_level: usize,
+    batch: Option<u64>,
+    source: oc_dsl::authored::Shared<String>,
+}
+
+enum ChangeDocument {
+    Score(Box<oc_dsl::ast::Project>),
+    Clip(Box<crate::state::clip_document::ClipDocument>),
 }
 
 /// The revision a tool's result reports publishing, read at the JSON boundary.
@@ -1646,7 +1654,10 @@ struct PublishedRevision {
 fn published_revision(result: &Value) -> Option<PublishedRevision> {
     Some(PublishedRevision {
         revision: result.get("revision")?.as_u64()?,
-        epoch: result.get("content_epoch").and_then(Value::as_u64),
+        epoch: match result.get("content_epoch") {
+            Some(epoch) => Some(epoch.as_u64()?),
+            None => None,
+        },
     })
 }
 
@@ -1657,11 +1668,71 @@ fn changes_baseline(state: &AppState, tool: &str, attach_changes: bool) -> Optio
     // The project and the revision that describes it come from one lock, so a
     // later comparison cannot mix a document with another revision.
     let inner = state.lock_inner();
-    let project = baseline_project(&inner, tool)?.clone();
+    let document = if let Some(clip) = &inner.authored {
+        let base = match tool {
+            "transaction_commit" => inner.transaction_base_clip()?,
+            "transaction_rollback" => clip,
+            // Clip writes and history steps already return their displaced
+            // document. Their adapter describes the edit at publication.
+            _ => return None,
+        };
+        ChangeDocument::Clip(Box::new(base.clone()))
+    } else {
+        ChangeDocument::Score(Box::new(baseline_project(&inner, tool)?.clone()))
+    };
     Some(ChangeBaseline {
-        project,
+        document,
         stamp: DocumentBase::capture(&inner),
+        history_level: inner.undo.applied_level(),
+        batch: inner.transaction.as_ref().map(|batch| batch.id),
+        source: inner.dsl_source.clone(),
     })
+}
+
+/// Score review requires exactly one provisional edit and one caller-authored
+/// undo step. That proof also covers tools whose receipt has only a revision.
+fn reviewed_score_write(
+    state: &AppState,
+    tool: &str,
+    caller: &str,
+    baseline: Option<&ChangeBaseline>,
+    published: Option<PublishedRevision>,
+) -> Option<crate::ai::agent_loop::ReviewedWrite> {
+    let (baseline, published) = (baseline?, published?);
+    if !matches!(&baseline.document, ChangeDocument::Score(_))
+        || matches!(
+            tool,
+            "undo" | "redo" | "transaction_begin" | "transaction_commit" | "transaction_rollback"
+        )
+    {
+        return None;
+    }
+    let inner = state.lock_inner();
+    let batch = inner.transaction.as_ref()?;
+    let next_level = baseline.history_level.checked_add(1)?;
+    if inner.authored.is_some()
+        || inner.revision != published.revision
+        || published
+            .epoch
+            .is_some_and(|epoch| epoch != inner.content_epoch)
+        || baseline.stamp.after_provisional_edit() != DocumentBase::capture(&inner)
+        || Some(batch.id) != baseline.batch
+        || batch.owner != caller
+        || inner.undo.applied_level() != next_level
+    {
+        return None;
+    }
+    let mut authored = false;
+    let author = crate::edit_history::Author::from_caller(caller);
+    inner
+        .undo
+        .for_each_applied_author(baseline.history_level, next_level, |entry| {
+            authored = *entry == author;
+        })
+        .ok()?;
+    authored
+        .then(|| crate::ai::agent_loop::ReviewedWrite::capture(&inner, caller, &baseline.source))
+        .flatten()
 }
 
 /// The typed facts between `baseline` and the current document. The loop puts
@@ -1671,23 +1742,35 @@ fn tool_changes(
     state: &AppState,
     baseline: Option<&ChangeBaseline>,
     published: Option<PublishedRevision>,
+    changes: Option<oc_dsl::change::ChangeSet>,
 ) -> Option<oc_dsl::change::ChangeSet> {
-    let (baseline, published) = (baseline?, published?);
+    let published = published?;
+    if baseline.is_none() && changes.is_none() {
+        return None;
+    }
     let inner = state.lock_inner();
     // A document that moved after the tool reported it is no longer the tool's
     // result, so its edit would be attributed to the wrong caller. A result
     // without a typed revision fails closed instead of skipping the check.
-    let current = DocumentBase::capture(&inner);
     if inner.revision != published.revision
-        || published.revision < baseline.stamp.revision
-        || published
-            .epoch
-            .is_some_and(|epoch| epoch != inner.content_epoch)
-        || current == baseline.stamp
+        || published.epoch.map_or(inner.authored.is_some(), |epoch| {
+            epoch != inner.content_epoch
+        })
     {
         return None;
     }
-    describe_edit(&baseline.project, &inner.project)
+    let Some(baseline) = baseline else {
+        return changes;
+    };
+    if published.revision < baseline.stamp.revision
+        || DocumentBase::capture(&inner) == baseline.stamp
+    {
+        return None;
+    }
+    match &baseline.document {
+        ChangeDocument::Score(project) => describe_edit(project, &inner.project),
+        ChangeDocument::Clip(clip) => inner.authored.as_ref()?.changes_from(clip),
+    }
 }
 
 /// The typed facts of the mutation from `before` to `after`, described from
@@ -1737,20 +1820,27 @@ fn dispatch_with_policy(
         })
         .flatten();
     let acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(caller));
-    let mut result = dispatch_tool(
+    let crate::ai::agent_loop::Dispatched {
+        value: mut result,
+        changes,
+        written,
+    } = dispatch_tool(
         app,
         &tool,
         args,
         caller,
         options.install_policy,
         options.cancel,
+        options.attach_changes,
     )?;
     drop(acting);
     if tool == "read_skill" && state.lock_inner().authored.is_some() {
         crate::agent_tools::reference::scope_clip_skill(&mut result, options.toolsets);
     }
     let published = published_revision(&result);
-    let changes = tool_changes(&state, baseline.as_ref(), published);
+    let written = written
+        .or_else(|| reviewed_score_write(&state, &tool, caller, baseline.as_ref(), published));
+    let changes = tool_changes(&state, baseline.as_ref(), published, changes);
     // A call that published a document leaves the project file stale, and the
     // file is the durable record the next process reads. A write that failed is
     // put into the result, so the model does not report a save that did not happen.
@@ -1773,6 +1863,7 @@ fn dispatch_with_policy(
     Ok(crate::ai::agent_loop::Dispatched {
         value: result,
         changes,
+        written,
     })
 }
 
@@ -3266,11 +3357,29 @@ fn dispatch_tool(
     caller: &str,
     install_policy: InstallPolicy,
     cancel: Option<&AtomicBool>,
-) -> Result<Value, ToolError> {
+    attach_changes: bool,
+) -> Result<crate::ai::agent_loop::Dispatched, ToolError> {
     let id = ToolId::parse(tool).ok_or_else(|| format!("unknown tool '{tool}'"))?;
-    if let Some(result) = crate::agent_tools::clips::dispatch(&state(app), id, args, caller) {
+    if let Some(result) = crate::agent_tools::clips::dispatch_with_changes(
+        &state(app),
+        id,
+        args,
+        caller,
+        attach_changes,
+    ) {
         return Ok(result);
     }
+    dispatch_builtin_tool(app, id, args, caller, install_policy, cancel).map(Into::into)
+}
+
+fn dispatch_builtin_tool(
+    app: &AppHandle,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+    install_policy: InstallPolicy,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value, ToolError> {
     match id {
         ToolId::ClipOperation => Err("Open a clip project first.".into()),
         ToolId::ListSkills | ToolId::ReadSkill => dispatch_skill(id, args)
@@ -6775,7 +6884,7 @@ providers:
         let state = panel_state(PRODUCER_PROJECT);
         let baseline = changes_baseline(&state, "project_set_tempo", true).unwrap();
         let unchanged = published_revision(&json!({"revision":0,"content_epoch":0}));
-        assert!(tool_changes(&state, Some(&baseline), unchanged).is_none());
+        assert!(tool_changes(&state, Some(&baseline), unchanged, None).is_none());
         {
             let mut inner = state.lock_inner();
             let old = inner.project.clone();
@@ -6789,7 +6898,7 @@ providers:
         }
         let changed = json!({"revision": 1});
         let published = published_revision(&changed);
-        let changes = tool_changes(&state, Some(&baseline), published).unwrap();
+        let changes = tool_changes(&state, Some(&baseline), published, None).unwrap();
         assert_eq!(
             serde_json::to_value(changes).unwrap()["changes"],
             json!([{"kind": "tempo", "from": 120.0, "to": 132.0}])
@@ -6799,14 +6908,14 @@ providers:
         // edit, so its facts are not attributed to that row.
         let stale = json!({"revision": 0});
         let published = published_revision(&stale);
-        assert!(tool_changes(&state, Some(&baseline), published).is_none());
+        assert!(tool_changes(&state, Some(&baseline), published, None).is_none());
 
         // A result without the typed revision fails closed instead of skipping
         // the comparison.
         let untyped = json!({});
         let published = published_revision(&untyped);
-        assert!(tool_changes(&state, Some(&baseline), published).is_none());
-        assert!(tool_changes(&state, None, None).is_none());
+        assert!(tool_changes(&state, Some(&baseline), published, None).is_none());
+        assert!(tool_changes(&state, None, None, None).is_none());
         assert!(changes_baseline(&state, "tracks_list", true).is_none());
         assert!(changes_baseline(&state, "project_set_tempo", true).is_some());
         // Only the panel path takes the baseline, so an external adapter's
@@ -6819,8 +6928,152 @@ providers:
             .begin_transaction("turn".into(), crate::state::panel_batch_owner(Some("s1")))
             .unwrap();
         let base = changes_baseline(&state, "transaction_commit", true).unwrap();
-        assert_eq!(base.project.properties.tempo, 132.0);
+        let ChangeDocument::Score(base) = base.document else {
+            panic!("a score batch needs a score baseline");
+        };
+        assert_eq!(base.properties.tempo, 132.0);
         state.rollback_transaction().unwrap();
+    }
+
+    #[test]
+    fn clip_tool_facts_use_the_displaced_document_and_follow_provisional_undo() {
+        use crate::agent_tools::clips;
+        use crate::state::clip_document::Candidate;
+        use oc_dsl::change::Change;
+
+        let state = AppState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let owner = crate::state::panel_batch_owner(Some("clip"));
+        let (revision, epoch, placement) = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            let source = concat!(
+                "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+                "@clip c\n  - v | preset: p\n    C4 q\n",
+                "@track keys\n  clip: c [0 - 1]\n",
+            );
+            commands::install_clip_project(
+                &mut inner,
+                dir.path().join("Agent.ocp"),
+                Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+            inner
+                .begin_transaction("Turn".into(), owner.clone())
+                .unwrap();
+            let placement = inner.authored.as_ref().unwrap().project.tracks[0].placements[0].id;
+            (inner.revision, inner.content_epoch, placement.0)
+        };
+        assert!(changes_baseline(&state, "clip_operation", true).is_none());
+        assert!(changes_baseline(&state, "undo", true).is_none());
+
+        let edited = clips::dispatch_with_changes(
+            &state,
+            ToolId::ClipOperation,
+            &json!({
+                "action":"mute","placement_id":placement,
+                "expected_revision":revision,"expected_content_epoch":epoch,
+            }),
+            &owner,
+            true,
+        )
+        .unwrap();
+        assert_eq!(edited.value["ok"], true, "{}", edited.value);
+        let written = published_revision(&edited.value);
+        let expected = [Change::ClipsEdited {
+            track: "keys".into(),
+            span: None,
+        }];
+        let facts = tool_changes(&state, None, written, edited.changes.clone()).unwrap();
+        assert_eq!(facts.changes.as_slice(), expected);
+        assert_eq!(state.lock_inner().clip_batch_changes(), Some(facts));
+
+        let undone = clips::dispatch_with_changes(
+            &state,
+            ToolId::Undo,
+            &json!({"expected_revision":revision}),
+            &owner,
+            true,
+        )
+        .unwrap();
+        assert_eq!(undone.value["ok"], true, "{}", undone.value);
+        assert_eq!(undone.value["revision"], revision);
+        assert!(tool_changes(&state, None, written, edited.changes).is_none());
+        let facts = tool_changes(
+            &state,
+            None,
+            published_revision(&undone.value),
+            undone.changes,
+        )
+        .unwrap();
+        assert_eq!(facts.changes.as_slice(), expected);
+        assert!(state.lock_inner().clip_batch_changes().is_none());
+    }
+
+    #[test]
+    fn score_review_binds_a_revision_only_tool_to_one_provisional_edit() {
+        let state = panel_state(PRODUCER_PROJECT);
+        let owner = crate::state::panel_batch_owner(Some("review"));
+        let before = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            inner
+                .begin_transaction("Review".into(), owner.clone())
+                .unwrap();
+            inner.dsl_source.clone()
+        };
+        let _acting = crate::edit_history::act_as(crate::edit_history::Author::from_caller(&owner));
+        let tool = "tempo_map_set";
+        let reviewed = |baseline: &ChangeBaseline, receipt: &Value| {
+            reviewed_score_write(
+                &state,
+                tool,
+                &owner,
+                Some(baseline),
+                published_revision(receipt),
+            )
+        };
+        for intervening_edit in [false, true] {
+            let baseline = changes_baseline(&state, tool, true).unwrap();
+            let revision_only = json!({"revision": baseline.stamp.revision});
+            assert!(reviewed(&baseline, &revision_only).is_none());
+
+            let receipt = tempo_map_set_request(
+                &state,
+                &json!({"points": [{"bar": 9, "beat": 1, "bpm": 90.0}]}),
+            )
+            .unwrap();
+            assert_eq!(receipt["revision"], revision_only["revision"]);
+            assert!(receipt.get("content_epoch").is_none());
+            let written = reviewed(&baseline, &receipt).unwrap();
+            let wrong_epoch = json!({
+                "revision": receipt["revision"],
+                "content_epoch": state.lock_inner().content_epoch.wrapping_add(1),
+            });
+            assert!(reviewed(&baseline, &wrong_epoch).is_none());
+            assert!(
+                reviewed_score_write(
+                    &state,
+                    tool,
+                    "different-caller",
+                    Some(&baseline),
+                    published_revision(&receipt),
+                )
+                .is_none()
+            );
+
+            if intervening_edit {
+                // Another transition can leave both the revision and history
+                // level untouched. The old receipt cannot review or undo it.
+                state.lock_inner().bump_revision();
+                assert!(reviewed(&baseline, &receipt).is_none());
+                assert!(written.undo(&mut state.lock_inner(), &owner).is_err());
+            } else {
+                let restored = written.undo(&mut state.lock_inner(), &owner).unwrap();
+                assert_eq!(restored.dsl, before);
+            }
+        }
     }
 
     /// A preview fixture: one pattern, one clip, and a proposal that bumps a note.

@@ -69,10 +69,8 @@ pub(super) fn project(
     if mpe.is_some_and(|m| m.enabled()) {
         return Err(unsupported());
     }
-    // Playlist order need not be chronological. A performance owns only its
-    // placement's windows; a second placement has its own receiver and tail.
-    let mut passes = passes.to_vec();
-    passes.sort_by_key(|p| p.window.start);
+    // The schedule appends each placement's windows in increasing start order.
+    // The adapter keeps that order when it groups windows by placement ID.
     if passes
         .iter()
         .any(|pass| pass.placement.id != instance.id.placement)

@@ -546,9 +546,10 @@ pub(super) fn replacement_in_session(
     source: &str,
     path: &str,
     text: &str,
-) -> Result<Candidate, Issue> {
+) -> Result<(Candidate, Range<usize>), Issue> {
     if path == "project" {
-        return Candidate::parse_edit(text.into(), &document.project);
+        return Candidate::parse_edit(text.into(), &document.project)
+            .map(|candidate| (candidate, 0..source.len()));
     }
     let readback = document.session.as_ref().and_then(|s| s.readback(source));
     let region = locate_for_edit(
@@ -558,14 +559,28 @@ pub(super) fn replacement_in_session(
         readback,
         document.session.as_ref(),
     )?;
-    let patch = replace_region(source, region.bytes.clone(), text)?;
-    Candidate::parse_edit_in_session(
+    let original = region.bytes.clone();
+    let patch = replace_region(source, original.clone(), text)?;
+    let candidate = Candidate::parse_edit_in_session(
         patch,
         document,
         source,
-        |reader, _| region.anchor(reader.project(), |id| Some(reader.line_span(id)?.start())),
+        |reader, owner| {
+            let anchor =
+                region.anchor(reader.project(), |id| Some(reader.line_span(id)?.start()))?;
+            let slot = match (owner, region.slot) {
+                (authored::EditOwner::Track(row), Slot::Placement(target, slot))
+                    if target == row =>
+                {
+                    Some(slot)
+                }
+                _ => None,
+            };
+            Some((anchor, slot))
+        },
         |parsed| region.anchor_in(parsed).map(Some),
-    )
+    )?;
+    Ok((candidate, original))
 }
 
 fn replace_region(
@@ -849,7 +864,7 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
         ),
     ] {
         let work = oc_dsl::probe::scope();
-        let next = replacement_in_session(current, &source, &key, replacement).unwrap();
+        let (next, before) = replacement_in_session(current, &source, &key, replacement).unwrap();
         assert!(
             next.document.local_edit_from(current).is_some(),
             "{key} {:?}",
@@ -863,6 +878,9 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
         assert!(work.parsed_bytes() < 512, "{key} {}", work.parsed_bytes());
         assert_eq!(work.counts().renders, 0, "{key}");
         assert_eq!(work.counts().identity_walks, 0, "{key}");
+        if key.starts_with("placement:") {
+            assert_eq!(work.counts().validations, 0, "{key}");
+        }
         drop(work);
         let validation_work = oc_dsl::probe::scope();
         let validation =
@@ -872,9 +890,70 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
         assert!(validation_work.parsed_bytes() < 512, "{key}");
         assert_eq!(validation_work.counts().renders, 0, "{key}");
         drop(validation_work);
-        let cold = replacement_in_session(&detached, &source, &key, replacement).unwrap();
+        let (cold, cold_before) =
+            replacement_in_session(&detached, &source, &key, replacement).unwrap();
+        assert_eq!(before, cold_before);
         assert_eq!(next.source, cold.source);
         assert_eq!(next.document.project, cold.document.project);
         assert_eq!(next.score, cold.score);
     }
+}
+
+#[test]
+fn local_replacement_refusal_does_not_validate_twice() {
+    let candidate = Candidate::parse(
+        concat!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip c\n  - v | preset: p\n    C4 q\n",
+            "@track row\n  clip: c [0 - 1]\n",
+        )
+        .into(),
+    )
+    .unwrap();
+    let clip = &candidate.document.project.clips[0];
+    let key = format!("clip:{}", clip.id.0);
+    let replacement = "@clip c\n  - v | preset: missing\n    C4 q";
+    let work = oc_dsl::probe::scope();
+    let indexed = replacement_in_session(&candidate.document, &candidate.source, &key, replacement)
+        .unwrap_err();
+    assert_eq!(indexed.code, "authored.missing_preset");
+    assert_eq!(
+        work.counts().validations,
+        usize::from(oc_dsl::probe::ENABLED)
+    );
+    assert_eq!(work.counts().renders, 0);
+    assert_eq!(work.counts().lowerings, 0);
+    drop(work);
+
+    let mut detached = candidate.document;
+    detached.session = None;
+    let cold = replacement_in_session(&detached, &candidate.source, &key, replacement).unwrap_err();
+    assert_eq!(indexed.code, cold.code);
+    assert_eq!(indexed.span, cold.span);
+    assert_eq!(indexed.message, cold.message);
+}
+
+#[test]
+fn placement_rename_rechecks_group_membership() {
+    let candidate = Candidate::parse(
+        concat!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip c\n  - v | preset: p\n    C4 q\n",
+            "@track row\n  clip: c [0 - 1], name: one\n  clip: c [1 - 2], name: two\n",
+            "@group linked | members: [one, two], link: [move]\n",
+        )
+        .into(),
+    )
+    .unwrap();
+    let placement = &candidate.document.project.tracks[0].placements[0];
+    let key = format!("placement:{}", placement.id.0);
+    let replacement = "clip: c [0 - 1], name: renamed";
+    let indexed = replacement_in_session(&candidate.document, &candidate.source, &key, replacement)
+        .unwrap_err();
+    let mut detached = candidate.document;
+    detached.session = None;
+    let cold = replacement_in_session(&detached, &candidate.source, &key, replacement).unwrap_err();
+    assert_eq!(indexed.code, cold.code);
+    assert_eq!(indexed.span, cold.span);
+    assert_eq!(indexed.message, cold.message);
 }

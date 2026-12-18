@@ -16,11 +16,12 @@ pub use questions::{AnswerError, ReplyError, answer, pending_questions, reply};
 
 use super::{
     ApprovalRequest, AudioShape, Cancel, Decision, Dispatched, Document, Edited, Host, Reply,
-    TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
+    ReviewedWrite, TurnEvent, TurnOutcome, TurnSpec, UserQuestion,
 };
 use crate::agent_api::{
     DesktopProjectBase, DesktopProjectNotification, may_publish_project, publishes_to_desktop,
 };
+use crate::agent_tools::clips::{PreparedProposal, prepare_proposal};
 use crate::ai::sessions::{SessionPermission, Store};
 use crate::ai::timing::TurnStatsHandle;
 use crate::ai_service::{AiError, Requests, TurnChannels, TurnRequest};
@@ -311,7 +312,16 @@ impl AppHost {
     }
 }
 
+pub struct PreparedEdit(pub(super) EditPreparation);
+
+pub(super) enum EditPreparation {
+    Score { path: String, dsl: String },
+    Clip(Box<PreparedProposal>),
+}
+
 impl Host for AppHost {
+    type PreparedEdit = PreparedEdit;
+
     fn checkpoint_steering(&self) -> bool {
         self.state().lock_inner().authored.is_some()
     }
@@ -434,12 +444,8 @@ impl Host for AppHost {
                     return Err(crate::state::clip_document::SCORE_ONLY.into());
                 }
                 if tool == "separate_stems" {
-                    return crate::agent_api::separate_stems_cancellable(&args, Some(&stop)).map(
-                        |value| Dispatched {
-                            value,
-                            changes: None,
-                        },
-                    );
+                    return crate::agent_api::separate_stems_cancellable(&args, Some(&stop))
+                        .map(Dispatched::from);
                 }
                 crate::agent_api::dispatch_panel(
                     &app,
@@ -666,46 +672,55 @@ impl Host for AppHost {
         self.document()
     }
 
-    async fn validate_edit(&self, path: &str, dsl: &str) -> Result<(), Vec<String>> {
-        let (path, dsl) = (path.to_owned(), dsl.to_owned());
-        let result = self
-            .blocking(move |app| {
-                let state = app.state::<AppState>();
-                crate::commands::validate_agent_edit(&state, dsl, path)
-            })
-            .await
-            .map_err(|error| vec![error])?;
-        if result.valid {
-            Ok(())
-        } else {
-            Err(result.errors)
-        }
-    }
-
-    async fn apply_edit(
+    async fn prepare_edit(
         &self,
         path: &str,
         dsl: &str,
         expected: &Document,
+    ) -> Result<PreparedEdit, Vec<String>> {
+        let (path, dsl) = (path.to_owned(), dsl.to_owned());
+        let (expected, owner) = (expected.clone(), self.owner.clone());
+        self.blocking(move |app| {
+            let state = app.state::<AppState>();
+            if expected.epoch.is_some() {
+                let prepared = prepare_proposal(&state, &path, &dsl, &expected, &owner)
+                    .map_err(|issue| vec![crate::commands::clip_validation_message(&issue)])?;
+                return Ok(PreparedEdit(EditPreparation::Clip(Box::new(prepared))));
+            }
+            let result = crate::commands::validate_agent_edit(&state, dsl.clone(), path.clone());
+            if result.valid {
+                Ok(PreparedEdit(EditPreparation::Score { path, dsl }))
+            } else {
+                Err(result.errors)
+            }
+        })
+        .await
+        .map_err(|error| vec![error])?
+    }
+
+    async fn apply_edit(
+        &self,
+        prepared: PreparedEdit,
+        expected: &Document,
     ) -> Result<Edited, String> {
         self.prepare_publication();
-        let (path, dsl, expected) = (path.to_owned(), dsl.to_owned(), expected.to_owned());
+        let expected = expected.clone();
         let owner = self.owner.clone();
-        if expected.epoch.is_some() {
-            let edited = self
-                .blocking(move |app| {
-                    let _acting = crate::edit_history::act_as(
-                        crate::edit_history::Author::from_caller(&owner),
-                    );
-                    let state = app.state::<AppState>();
-                    crate::agent_tools::clips::apply_proposal(
-                        &state, &path, &dsl, &expected, &owner,
-                    )
-                })
-                .await??;
-            self.publish();
-            return Ok(edited);
-        }
+        let (path, dsl) = match prepared.0 {
+            EditPreparation::Clip(proposal) => {
+                let edited = self
+                    .blocking(move |app| {
+                        let _acting = crate::edit_history::act_as(
+                            crate::edit_history::Author::from_caller(&owner),
+                        );
+                        proposal.apply(&app.state::<AppState>(), &expected)
+                    })
+                    .await??;
+                self.publish();
+                return Ok(edited);
+            }
+            EditPreparation::Score { path, dsl } => (path, dsl),
+        };
         let (document, changes, warnings) = self
             .blocking(move |app| {
                 let _acting =
@@ -736,46 +751,38 @@ impl Host for AppHost {
         })
     }
 
-    async fn subtree(&self, path: &str) -> String {
+    fn subtree(&self, prepared: &PreparedEdit) -> String {
+        let path = match &prepared.0 {
+            EditPreparation::Clip(proposal) => return proposal.original_text(),
+            EditPreparation::Score { path, .. } => path,
+        };
         let state = self.state();
         let inner = state.lock_inner();
-        if let Some(input) = crate::agent_tools::clips::ClipInput::capture(&inner) {
-            drop(inner);
-            return input
-                .extract(path)
-                .ok()
-                .and_then(|v| v["dsl_text"].as_str().map(str::to_owned))
-                .unwrap_or_default();
-        }
         oc_dsl::ops::extract(&inner.project, path)
             .map(|extract| extract.dsl_text)
             .unwrap_or_default()
     }
 
-    async fn introduced_errors(&self, before: &str, after: &str) -> Result<Vec<String>, String> {
-        let (before, after) = (before.to_owned(), after.to_owned());
+    async fn introduced_errors(
+        &self,
+        before: &oc_dsl::authored::Shared<String>,
+        after: &Document,
+    ) -> Result<Vec<String>, String> {
+        let (before, after, owner) = (before.clone(), after.clone(), self.owner.clone());
         self.blocking(move |app| {
             let state = app.state::<AppState>();
-            let inner = state.lock_inner();
-            if inner.authored.is_some() {
-                drop(inner);
-                return Ok(crate::commands::clip_errors(after));
-            }
-            crate::commands::introduced_by_change(&inner, &before, &after)
+            crate::commands::reviewed_edit_errors(&state, &before, &after, &owner)
         })
         .await?
     }
 
-    async fn undo(&self, written: u64) -> Result<(), String> {
+    async fn undo(&self, written: ReviewedWrite) -> Result<Document, String> {
         self.prepare_publication();
+        let owner = self.owner.clone();
         let result = self
             .blocking(move |app| {
                 let state = app.state::<AppState>();
-                let mut inner = state.lock_inner();
-                if inner.revision != written {
-                    return Err("the project changed after the edit".to_owned());
-                }
-                inner.undo_step().map(|_| ())
+                written.undo(&mut state.lock_inner(), &owner)
             })
             .await?;
         self.publish();

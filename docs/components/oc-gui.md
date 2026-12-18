@@ -137,6 +137,12 @@ only selected rows and header fields into the reply. A live mixer gesture
 uses its last published score as the base. History still validates the
 restored text and prepares the playback score before publishing it.
 
+When an audio refresh checks the cursor against the written arrangement, its
+publication receipt carries the duration along with any source ranges. A
+desktop reply reuses the duration when the document stamps and published
+score match that edit. A reply without matching evidence calculates the
+duration from the score it publishes.
+
 A score automation drag publishes its changes with the point updates. Closing
 the gesture confirms the latest revision with an empty edit. A client missing
 a point cannot apply that confirmation to an older revision.
@@ -421,6 +427,11 @@ a topology change or a live CLAP instrument requires a reload. A pending
 chain edit must land before the mixer can advance the worker's baseline.
 Preview and solo retain their own playback scopes.
 
+Undo, redo and history rewind use the same score delta when replay verifies a
+local source change against the installed document. Detached history restores
+and returns to a transaction's saved base take the full refresh path. Playback
+gaps keep the graph cleared until a playable document returns.
+
 ### Reusing timeline rows
 
 The store expands a sparse edit against the matching base and records
@@ -461,6 +472,18 @@ Structured desktop and agent edits check for a new playback gap and enforce
 transposition limits. Source replacement and recovery can retain text with a
 playback gap so you can edit it. The same installation path updates the
 authored document, source and score together.
+
+The agent holds the checked candidate and the original source region while
+an edit waits for approval. Publication rechecks the source handle, revision,
+content epoch and batch ownership. Automatic review reuses diagnostics from
+the matching installed reader and validates detached source separately.
+Provisional writes enter review when they advance the content epoch. Taking
+back a failed review requires that tool's source, revision, content epoch
+and owned batch to match under the project lock.
+Tool summaries compare the installed authored document and its displaced base.
+Local edits and their inverses use the verified owners. Structural changes
+use the authored change summary. The agent attaches the facts only while the
+tool's publication revision and content epoch still match.
 
 When the canonical owner changes, the local candidate records the preceding
 source snapshot with a weak reference. Known old and new byte ranges can then

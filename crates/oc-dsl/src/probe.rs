@@ -43,10 +43,16 @@ pub enum Stage {
     RetainedOwners,
     /// One comparison against a session proof's complete declarations.
     SessionBase,
+    /// One comparison of the clock shared by a generation of lowering fragments.
+    LoweringClock,
+    /// An instrument window collected to rebuild a performance.
+    InstrumentWindow,
+    /// An index of the receivers used to project active automation.
+    AutomationTargets,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 15;
+const STAGES: usize = 18;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

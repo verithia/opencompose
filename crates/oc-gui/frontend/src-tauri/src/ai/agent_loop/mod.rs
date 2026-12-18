@@ -135,6 +135,18 @@ impl Document {
             track_count: inner.track_count(),
         }
     }
+
+    pub(crate) fn matches_clip(&self, inner: &crate::state::AppStateInner, owner: &str) -> bool {
+        inner.authored.is_some()
+            && self.epoch == Some(inner.content_epoch)
+            && self.revision == inner.revision
+            && oc_dsl::authored::Shared::ptr_eq(&self.dsl, &inner.dsl_source)
+            && match (self.transaction_id, &inner.transaction) {
+                (Some(id), Some(batch)) => id == batch.id && batch.owner == owner,
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// An applied edit: the document it left and the typed facts of what it
@@ -151,6 +163,63 @@ pub struct Edited {
 pub struct Dispatched {
     pub value: Value,
     pub changes: Option<oc_dsl::change::ChangeSet>,
+    pub(crate) written: Option<ReviewedWrite>,
+}
+
+impl From<Value> for Dispatched {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            changes: None,
+            written: None,
+        }
+    }
+}
+
+/// The source and batch left by a tool that added an undo step.
+pub struct ReviewedWrite {
+    before: oc_dsl::authored::Shared<String>,
+    document: Document,
+    epoch: u64,
+    batch: u64,
+}
+
+impl ReviewedWrite {
+    pub(crate) fn capture(
+        inner: &crate::state::AppStateInner,
+        owner: &str,
+        before: &oc_dsl::authored::Shared<String>,
+    ) -> Option<Self> {
+        let batch = inner
+            .transaction
+            .as_ref()
+            .filter(|batch| batch.owner == owner)?;
+        Some(Self {
+            before: before.clone(),
+            document: Document::capture(inner),
+            epoch: inner.content_epoch,
+            batch: batch.id,
+        })
+    }
+
+    pub(crate) fn undo(
+        &self,
+        inner: &mut crate::state::AppStateInner,
+        owner: &str,
+    ) -> Result<Document, String> {
+        if inner.revision != self.document.revision
+            || inner.content_epoch != self.epoch
+            || !oc_dsl::authored::Shared::ptr_eq(&inner.dsl_source, &self.document.dsl)
+            || !inner
+                .transaction
+                .as_ref()
+                .is_some_and(|batch| batch.id == self.batch && batch.owner == owner)
+        {
+            return Err("the project changed after the edit".into());
+        }
+        inner.undo_step()?;
+        Ok(Document::capture(inner))
+    }
 }
 
 /// The audio a model can take in; `None` in [`TurnSpec`] means it cannot.
@@ -414,6 +483,8 @@ pub struct TurnSpec {
 /// Everything outside the loop. Every method that touches the project or
 /// the store is the same domain operation the panel and `/call` use.
 pub trait Host: Sync {
+    type PreparedEdit: Send;
+
     /// A running turn may accept user messages without interrupting its work.
     fn checkpoint_steering(&self) -> bool {
         false
@@ -476,29 +547,30 @@ pub trait Host: Sync {
     fn emit(&self, event: TurnEvent);
     /// The current document; a host with a view publishes it too.
     fn refresh(&self) -> impl Future<Output = Document> + Send;
-    fn validate_edit(
-        &self,
-        path: &str,
-        dsl: &str,
-    ) -> impl Future<Output = Result<(), Vec<String>>> + Send;
-    fn apply_edit(
+    fn prepare_edit(
         &self,
         path: &str,
         dsl: &str,
         expected: &Document,
+    ) -> impl Future<Output = Result<Self::PreparedEdit, Vec<String>>> + Send;
+    fn apply_edit(
+        &self,
+        prepared: Self::PreparedEdit,
+        expected: &Document,
     ) -> impl Future<Output = Result<Edited, String>> + Send;
-    /// A subtree's DSL, or an empty string when it is not there yet.
-    fn subtree(&self, path: &str) -> impl Future<Output = String> + Send;
+    /// The original subtree's DSL, or an empty string when it is not there yet.
+    fn subtree(&self, prepared: &Self::PreparedEdit) -> String;
     /// The errors the document `after` has that `before` did not. `Err` means
     /// there is no baseline to compare against.
     fn introduced_errors(
         &self,
-        before: &str,
-        after: &str,
+        before: &oc_dsl::authored::Shared<String>,
+        after: &Document,
     ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
     /// Takes back the last edit as one undo step, only while the document is
     /// still at `written`: a change after the reviewed one owns the top entry.
-    fn undo(&self, written: u64) -> impl Future<Output = Result<(), String>> + Send;
+    fn undo(&self, written: ReviewedWrite)
+    -> impl Future<Output = Result<Document, String>> + Send;
 }
 
 /// Why the rounds ended; the turn closes the same way for each.
@@ -1096,19 +1168,17 @@ impl<H: Host> Turn<'_, H> {
             return Ok(ran);
         }
         self.mark_started(call).await?;
-        // The document just before this call: a review takes back only what
-        // the call itself wrote.
-        let before = if gate.need == Need::Review {
-            Some(self.host.refresh().await)
-        } else {
-            None
-        };
+        let mut written = None;
         match self
             .host
             .call(name, &Value::Object(shaped), &self.cancel)
             .await
         {
-            Ok(Dispatched { mut value, changes }) => {
+            Ok(Dispatched {
+                mut value,
+                changes,
+                written: publication,
+            }) => {
                 let paired = name == "audio_compare" && args.get("listen") == Some(&json!(true));
                 if paired && self.spec.audio.is_none() {
                     value["listening"] = json!({ "status": "unsupported" });
@@ -1116,14 +1186,17 @@ impl<H: Host> Turn<'_, H> {
                 ran.failed = value.get("ok").and_then(Value::as_bool) == Some(false);
                 ran.result = value;
                 ran.changes = changes;
+                written = publication;
             }
             Err(refusal) => {
                 ran.result = refusal;
                 ran.failed = true;
             }
         }
-        if let Some(before) = before.filter(|_| !ran.failed)
-            && let Some(refusal) = self.check_written(&before).await
+        if gate.need == Need::Review
+            && !ran.failed
+            && let Some(written) = written
+            && let Some(refusal) = self.check_written(written).await
         {
             ran.result = refusal;
             ran.failed = true;
@@ -1300,14 +1373,17 @@ impl<H: Host> Turn<'_, H> {
                 false,
             ));
         }
-        if let Err(errors) = self.host.validate_edit(path, dsl).await {
-            return Ok((
-                json!({ "valid": false, "errors": errors, "tool_failed":true }),
-                None,
-                true,
-                false,
-            ));
-        }
+        let prepared = match self.host.prepare_edit(path, dsl, &self.expected).await {
+            Ok(prepared) => prepared,
+            Err(errors) => {
+                return Ok((
+                    json!({ "valid": false, "errors": errors, "tool_failed":true }),
+                    None,
+                    true,
+                    false,
+                ));
+            }
+        };
         match need {
             Need::Approval => {
                 let request = ApprovalRequest {
@@ -1315,7 +1391,7 @@ impl<H: Host> Turn<'_, H> {
                     tool: call.name.clone(),
                     args: args.clone(),
                     path: Some(path.to_owned()),
-                    before: Some(self.host.subtree(path).await),
+                    before: Some(self.host.subtree(&prepared)),
                     after: Some(dsl.to_owned()),
                 };
                 if let Some(decision) = self.ask(request).await?
@@ -1337,7 +1413,7 @@ impl<H: Host> Turn<'_, H> {
                 call_id: call.id.clone(),
                 tool: call.name.clone(),
                 path: Some(path.to_owned()),
-                before: self.host.subtree(path).await,
+                before: self.host.subtree(&prepared),
                 after: dsl.to_owned(),
             }),
             Need::None => {}
@@ -1347,7 +1423,7 @@ impl<H: Host> Turn<'_, H> {
             return Ok((refusal, None, true, false));
         }
         self.mark_started(call).await?;
-        match self.host.apply_edit(path, dsl, &self.expected).await {
+        match self.host.apply_edit(prepared, &self.expected).await {
             Ok(Edited {
                 document,
                 changes,
@@ -1371,34 +1447,33 @@ impl<H: Host> Turn<'_, H> {
     }
 
     /// Validates the document a reviewed call wrote, and takes the call back
-    /// as one undo step when it introduced errors. Only a call that moved the
-    /// revision wrote an undo entry, so a call that changed nothing never
-    /// undoes an earlier edit. Errors are compared between the document just
-    /// before the call and the one after it, without their positions, so
-    /// errors the project already had are not the call's.
-    async fn check_written(&mut self, before: &Document) -> Option<Value> {
-        let document = self.host.refresh().await;
-        if document.revision == before.revision
-            || document.dsl == before.dsl
-            || document.track_count == 0
+    /// as one undo step when it introduced errors. A provisional write can
+    /// advance the content epoch while retaining the same public revision.
+    async fn check_written(&mut self, written: ReviewedWrite) -> Option<Value> {
+        let document = &written.document;
+        // Clip writes carry the displaced source from a source-changing commit.
+        // A score can add undo state whose canonical text is unchanged.
+        if document.track_count == 0 || (document.epoch.is_none() && document.dsl == written.before)
         {
             return None;
         }
         let errors = self
             .host
-            .introduced_errors(&before.dsl, &document.dsl)
+            .introduced_errors(&written.before, document)
             .await
             .ok()?;
         if errors.is_empty() {
             return None;
         }
-        if let Err(error) = self.host.undo(document.revision).await {
-            return Some(json!({
-                "errors": errors,
-                "error": format!("the edit did not validate and could not be undone: {error}"),
-            }));
-        }
-        self.expected = self.host.refresh().await;
+        self.expected = match self.host.undo(written).await {
+            Ok(document) => document,
+            Err(error) => {
+                return Some(json!({
+                    "errors": errors,
+                    "error": format!("the edit did not validate and could not be undone: {error}"),
+                }));
+            }
+        };
         Some(json!({
             "undone": true,
             "error": format!("the edit did not validate and was undone: {}", errors.join("; ")),

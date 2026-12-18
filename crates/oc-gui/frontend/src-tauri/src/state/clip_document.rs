@@ -467,7 +467,7 @@ impl Candidate {
         identify: impl FnOnce(
             &authored::OwnedEditSession,
             authored::EditOwner,
-        ) -> Option<authored::IdentityAnchor>,
+        ) -> Option<(authored::IdentityAnchor, Option<usize>)>,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
         let session = previous.session.as_ref();
@@ -476,7 +476,7 @@ impl Candidate {
         if let (Some(reader), Some(prior), Some(session)) = (&snapshot, prior, session)
             && !patch.ranges.is_empty()
             && let Some(owner) = reader.refreshed_owner()
-            && let Some(anchor) = identify(reader, owner)
+            && let Some((anchor, slot)) = identify(reader, owner)
             && let Some(checked) = authored::reconcile_local_checked(
                 &previous.project,
                 prior,
@@ -486,15 +486,15 @@ impl Candidate {
                 session,
             )
             && let Some(local) = Self::finish_local(
-                checked,
+                local::StagedEdit::Source(checked),
                 session,
                 reader.clone(),
                 owner,
-                None,
+                slot,
                 Some(&patch.ranges),
             )
         {
-            return Ok(local);
+            return local;
         }
         let snapshot = match snapshot {
             Some(snapshot) => snapshot,
@@ -631,11 +631,11 @@ impl Candidate {
         let mut verified =
             Self::check_roundtrip(source.into(), warnings, &document.project, canonical, None)?;
         verified.snapshot = match preview {
-            PreviewSource::Indexed(session) => Some(local::Snapshot::new(
-                authored::OwnedEditSession::from_session(session),
-                canonical.len(),
-                validation,
-            )),
+            PreviewSource::Indexed(session) => {
+                let reader = authored::OwnedEditSession::from_session(session);
+                verified.source = reader.shared_text();
+                Some(local::Snapshot::new(reader, canonical.len(), validation))
+            }
             #[cfg(test)]
             PreviewSource::Reference(_) => None,
         };
@@ -859,6 +859,13 @@ pub(crate) fn changes(
     ChangeSet { changes, more }
 }
 
+#[derive(Default)]
+struct ClipInstallation {
+    delta: Option<ScoreDelta>,
+    ranges: Option<Vec<super::SourceEdit>>,
+    restores_batch_base: bool,
+}
+
 impl AppStateInner {
     pub(crate) fn require_score(&self) -> Result<(), String> {
         if self.authored.is_some() {
@@ -891,31 +898,18 @@ impl AppStateInner {
         owner: Option<&str>,
         same_gap: impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool,
     ) -> Result<Option<super::PreviousDocument>, Issue> {
-        let current = self
-            .authored
-            .as_ref()
-            .ok_or_else(|| Issue::refusal("clip.publication", "Expected a clip document"))?;
-        if let Some(gap) = &next.document.playback_gap
-            && !current
-                .playback_gap
-                .as_ref()
-                .is_some_and(|old| same_gap(old, gap))
-        {
-            return Err(Issue::refusal("clip.playback", gap.message.clone()));
-        }
+        self.commit_clip_with_policy(next, edit, expected, owner, Some(same_gap))
+    }
+
+    fn check_clip_transposition(
+        &self,
+        next: &Candidate,
+        delta: Option<&ScoreDelta>,
+    ) -> Result<(), Issue> {
         use oc_engine::stretch::{
             check_transposition_changes, check_transposition_changes_for_tracks,
         };
-        let delta = (current.playback_gap.is_none()
-            && next.document.playback_gap.is_none()
-            && self.mixer_touch.is_none()
-            && self.transaction.as_ref().is_none_or(|batch| {
-                !next
-                    .document
-                    .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
-            }))
-        .then(|| ScoreDelta::between(&self.project, &next.score));
-        let transposition = if let Some(delta) = delta.as_ref().filter(|delta| !delta.global) {
+        let transposition = if let Some(delta) = delta.filter(|delta| !delta.global) {
             let dirty: std::collections::HashSet<_> =
                 delta.changed.iter().chain(&delta.added).collect();
             if dirty.is_empty() {
@@ -933,9 +927,45 @@ impl AppStateInner {
         } else {
             check_transposition_changes(&self.project, &next.score, self.audio.sample_rate)
         };
-        transposition.map_err(|message| Issue::refusal("clip.playback", message))?;
-        self.commit_clip_with_delta(next, edit, expected, owner, delta)
-            .map_err(|message| Issue::refusal("clip.publication", message))
+        transposition.map_err(|message| Issue::refusal("clip.playback", message))
+    }
+
+    fn clip_score_delta(&self, next: &Candidate, unchanged_score: bool) -> Option<ScoreDelta> {
+        let current = self.authored.as_ref()?;
+        (current.playback_gap.is_none()
+            && next.document.playback_gap.is_none()
+            && self.mixer_touch.is_none())
+        .then(|| {
+            if unchanged_score {
+                ScoreDelta::default()
+            } else {
+                ScoreDelta::between(&self.project, &next.score)
+            }
+        })
+    }
+
+    fn restore_clip_batch_base(&self, next: &mut Candidate) -> bool {
+        let Some(batch) = &self.transaction else {
+            return false;
+        };
+        let Some(base) = &batch.authored else {
+            return false;
+        };
+        if !next
+            .document
+            .same_source(&next.source, Some(base), &batch.dsl_source)
+        {
+            return false;
+        }
+        // History and playback must see the same original identities and score
+        // when an edit within a batch returns to its starting text.
+        let high_water = next.document.project.identity_high_water;
+        next.document = base.clone();
+        next.document.project.identity_high_water =
+            next.document.project.identity_high_water.max(high_water);
+        next.source = batch.dsl_source.clone();
+        next.score = batch.project.clone();
+        true
     }
 
     pub(crate) fn commit_clip(
@@ -945,55 +975,74 @@ impl AppStateInner {
         expected: u64,
         owner: Option<&str>,
     ) -> Result<Option<super::PreviousDocument>, String> {
-        self.commit_clip_with_delta(next, edit, expected, owner, None)
+        self.commit_clip_with_policy(
+            next,
+            edit,
+            expected,
+            owner,
+            None::<fn(&PlaybackGap, &PlaybackGap) -> bool>,
+        )
+        .map_err(|issue| issue.message)
     }
 
-    fn commit_clip_with_delta(
+    fn commit_clip_with_policy(
         &mut self,
         mut next: Candidate,
         edit: UndoEdit,
         expected: u64,
         owner: Option<&str>,
-        mut delta: Option<ScoreDelta>,
-    ) -> Result<Option<super::PreviousDocument>, String> {
-        self.refuse_in_preview()?;
-        let current = self.authored.as_ref().ok_or("Expected a clip document")?;
+        same_gap: Option<impl FnOnce(&PlaybackGap, &PlaybackGap) -> bool>,
+    ) -> Result<Option<super::PreviousDocument>, Issue> {
+        let publication = |message| Issue::refusal("clip.publication", message);
+        self.refuse_in_preview().map_err(publication)?;
+        let current = self
+            .authored
+            .as_ref()
+            .ok_or_else(|| publication("Expected a clip document".into()))?;
         if expected != self.revision {
-            return Err("Document revision changed".into());
+            return Err(publication("Document revision changed".into()));
         }
         if let Some(batch) = &self.transaction
             && Some(batch.owner.as_str()) != owner
         {
-            return Err("Another editor owns the active transaction".into());
+            return Err(publication(
+                "Another editor owns the active transaction".into(),
+            ));
         }
         let local = next
             .document
             .local_edit_from(current)
             .map(|(owner, ranges)| (owner, ranges.to_vec()));
-        if local.is_none() && self.dsl_source == next.source {
+        let unchanged_source = local.is_none() && self.dsl_source == next.source;
+        let restores_batch_base = !unchanged_source && self.restore_clip_batch_base(&mut next);
+        let structured = same_gap.is_some();
+        if let Some(same_gap) = same_gap
+            && let Some(gap) = &next.document.playback_gap
+            && !current
+                .playback_gap
+                .as_ref()
+                .is_some_and(|old| same_gap(old, gap))
+        {
+            return Err(Issue::refusal("clip.playback", gap.message.clone()));
+        }
+        if unchanged_source {
             return Ok(None);
         }
-        // When a turn returns to its base, both the entry and its provisional
-        // inverse must name the same identities that installation restores.
-        if let Some(batch) = &self.transaction
-            && next
-                .document
-                .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
-        {
-            next.document = batch.authored.as_ref().ok_or("Workspace changed")?.clone();
-            next.source = batch.dsl_source.clone();
-            next.score = batch.project.clone();
-        } else if current.same_content(&next.document) {
+        let unchanged_score = !restores_batch_base && current.same_content(&next.document);
+        if unchanged_score {
             // Comments and formatting never replace the established identities.
-            if let Some(delta) = &mut delta {
-                *delta = Default::default();
-            }
             let fresh = next.document.session.take();
             next.document = current.clone();
             if let Some(session) = &mut next.document.session {
                 session.rebind(fresh, &next.document.project);
             }
             next.score = self.project.clone();
+        }
+        let delta = (!restores_batch_base && (structured || local.is_some() || unchanged_score))
+            .then(|| self.clip_score_delta(&next, unchanged_score))
+            .flatten();
+        if structured {
+            self.check_clip_transposition(&next, delta.as_ref())?;
         }
         next.document.project.identity_high_water = next
             .document
@@ -1002,7 +1051,10 @@ impl AppStateInner {
             .max(current.project.identity_high_water);
         let before = match &self.transaction {
             Some(batch) => (
-                batch.authored.as_ref().ok_or("Workspace changed")?,
+                batch
+                    .authored
+                    .as_ref()
+                    .ok_or_else(|| publication("Workspace changed".into()))?,
                 batch.dsl_source.as_str(),
             ),
             None => (current, self.dsl_source.as_str()),
@@ -1023,13 +1075,16 @@ impl AppStateInner {
                 })
                 .unwrap_or_else(|| source_edits(before.1, &next.source))
         });
-        let entry = self.undo.clip_entry_with_ranges(
-            before,
-            (&next.document, &next.source),
-            edit,
-            batch_ranges.as_deref().unwrap_or(&ranges),
-            owner,
-        )?;
+        let entry = self
+            .undo
+            .clip_entry_with_ranges(
+                before,
+                (&next.document, &next.source),
+                edit,
+                batch_ranges.as_deref().unwrap_or(&ranges),
+                owner,
+            )
+            .map_err(publication)?;
         if let Some(batch) = &mut self.transaction {
             let tip = (&next.document.project, next.source.as_str());
             let prior = (&current.project, self.dsl_source.as_str());
@@ -1043,24 +1098,27 @@ impl AppStateInner {
                         (next.document.integrity()?, current.integrity()?),
                     )
                 })
-                .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))?;
+                .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
+                .map_err(publication)?;
             let budget = SourceLimits::default().document.max_decoded_bytes;
             if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
-                return Err("Finish this transaction before making more edits.".into());
+                return Err(publication(
+                    "Finish this transaction before making more edits.".into(),
+                ));
             }
             batch.clip_steps.push(step);
             batch.clip_entry = Some(entry);
         } else {
             self.undo.push_clip_entry(entry);
         }
-        let before = DocumentBase::capture(self);
-        let mut previous = self.install_clip(next, delta.as_ref());
-        previous.source_edits = Some(super::SourceEditReceipt {
-            before,
-            after: DocumentBase::capture(self),
-            ranges,
-        });
-        Ok(Some(previous))
+        Ok(Some(self.install_clip(
+            next,
+            ClipInstallation {
+                delta,
+                ranges: Some(ranges),
+                restores_batch_base,
+            },
+        )))
     }
     pub(super) fn undo_clip_step(&mut self) -> Result<(String, super::PreviousDocument), String> {
         let batch = self.transaction.as_mut().ok_or("no active transaction")?;
@@ -1094,59 +1152,65 @@ impl AppStateInner {
         Ok((label, previous))
     }
 
-    fn install_history_step(&mut self, candidate: Candidate) -> super::PreviousDocument {
-        let before = DocumentBase::capture(self);
-        let changes = self
+    fn install_history_step(&mut self, mut candidate: Candidate) -> super::PreviousDocument {
+        let ranges = self
             .authored
             .as_ref()
             .and_then(|doc| candidate.document.local_edit_from(doc))
             .map(|(_, ranges)| ranges.to_vec());
-        let mut previous = self.install_clip(candidate, None);
-        previous.source_edits = changes.map(|ranges| super::SourceEditReceipt {
-            before,
-            after: DocumentBase::capture(self),
-            ranges,
-        });
-        previous
+        let restores_batch_base = self.restore_clip_batch_base(&mut candidate);
+        let delta = (ranges.is_some() && !restores_batch_base)
+            .then(|| self.clip_score_delta(&candidate, false))
+            .flatten();
+        self.install_clip(
+            candidate,
+            ClipInstallation {
+                delta,
+                ranges,
+                restores_batch_base,
+            },
+        )
     }
 
     fn install_clip(
         &mut self,
         next: Candidate,
-        delta: Option<&ScoreDelta>,
+        installation: ClipInstallation,
     ) -> super::PreviousDocument {
+        let ClipInstallation {
+            delta,
+            ranges,
+            restores_batch_base,
+        } = installation;
+        let before = DocumentBase::capture(self);
         let high_water = self
             .authored
             .as_ref()
             .map_or(0, |previous| previous.project.identity_high_water)
             .max(next.document.project.identity_high_water);
-        // An inverse proposal and an undo can both return to the base. Preserve
-        // its identities and leave earlier provisional steps available to undo.
-        let (authored, score, source) = if let Some(batch) = &mut self.transaction
-            && next
-                .document
-                .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
+        if let Some(batch) = &mut self.transaction
+            && restores_batch_base
         {
             batch.clip_entry = None;
-            (
-                batch.authored.clone(),
-                batch.project.clone(),
-                batch.dsl_source.clone(),
-            )
-        } else {
-            (Some(next.document), next.score, next.source)
-        };
-        let previous = self.replace_document(authored, score, source);
+        }
+        let mut previous = self.replace_document(Some(next.document), next.score, next.source);
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }
-        self.resync_after_document_edit(delta.map(|delta| (&previous.project, delta)));
+        let duration_seconds =
+            self.resync_after_document_edit(delta.as_ref().map(|delta| (&previous.project, delta)));
         if let Some(batch) = &mut self.transaction
             && batch.clip_entry.is_none()
         {
             batch.changed = false;
             self.dirty = batch.dirty;
         }
+        previous.publication = Some(super::ClipPublication {
+            before,
+            after: DocumentBase::capture(self),
+            ranges,
+            duration_seconds,
+        });
         previous
     }
     pub(super) fn restore_clip_level(

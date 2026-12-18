@@ -79,8 +79,8 @@ impl ClipInput {
                 // name pairing as full reconciliation, never force a rename.
                 let old = &previous.project;
                 let new = reader.project();
-                match owner {
-                    EditOwner::Tracks(..) => None,
+                let anchor = match owner {
+                    EditOwner::Tracks(..) => return None,
                     EditOwner::Bus(i) => {
                         let (a, b) = (old.buses.get(i)?, new.buses.get(i)?);
                         (a.name == b.name).then_some(IdentityAnchor::Bus(a.id, b.id))
@@ -93,7 +93,8 @@ impl ClipInput {
                         let (a, b) = (old.clips.get(i)?, new.clips.get(i)?);
                         (a.name == b.name).then_some(IdentityAnchor::Clip(a.id, b.id))
                     }
-                }
+                }?;
+                Some((anchor, None))
             },
             |_| Ok(None),
         )

@@ -217,7 +217,8 @@ mod tests {
         assert!(crate::ai::agent_loop::host::publishes_revision(&Ok(
             crate::ai::agent_loop::Dispatched {
                 value: receipt,
-                changes: change
+                changes: change,
+                written: None,
             }
         )));
     }

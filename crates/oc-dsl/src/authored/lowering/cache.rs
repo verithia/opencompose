@@ -1,9 +1,9 @@
 //! Instrument performances reused from an earlier lowering of the same
 //! document lineage. A fragment is keyed by the declarations it read: the
-//! placement value, the clip and preset handles and the project clock. Any
-//! other change, or another lowering purpose, builds the fragment again.
-//! Mixer, lanes, samples and score validation always run over the
-//! assembled tracks.
+//! placement value, the clip and preset handles and the project clock. Other
+//! lowering purposes build their own performances. The assembled score reads
+//! export settings from the current header and still validates them. Mixer,
+//! lanes and samples are assembled from the current document.
 use super::*;
 use std::sync::{Arc, OnceLock};
 
@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 pub struct LoweringCache {
     inferred: Arc<BTreeMap<ClipId, Shared<ClipDefinition>>>,
     fragments: Arc<BTreeMap<PerformanceId, Arc<Fragment>>>,
+    clock: Option<Arc<ProjectClockSpec>>,
     validation: crate::validator::ScoreValidation,
 }
 
@@ -24,13 +25,6 @@ impl LoweringCache {
     pub fn is_empty(&self) -> bool {
         self.fragments.is_empty()
     }
-
-    pub(super) fn reuse(&self, key: Key<'_>) -> Option<Arc<Fragment>> {
-        self.fragments
-            .get(&key.id)
-            .filter(|f| f.matches(&key))
-            .cloned()
-    }
 }
 
 /// What one performance read from the document.
@@ -39,7 +33,6 @@ pub(super) struct Key<'a> {
     pub placement: &'a Placement,
     pub clip: &'a ClipDefinition,
     pub preset: &'a PresetDefinition,
-    pub properties: &'a score::ProjectProperties,
 }
 
 #[derive(Debug)]
@@ -48,7 +41,6 @@ pub(super) struct Fragment {
     // Handles keep the allocations alive, so equal addresses are the same nodes.
     clip: Shared<ClipDefinition>,
     preset: Shared<PresetDefinition>,
-    properties: score::ProjectProperties,
     pub spans: Vec<ownership::Span>,
     /// Applies only to the full routed phrase without a pitch lane. The
     /// cache may survive a failed lowering, so creating it proves nothing.
@@ -63,8 +55,8 @@ impl Fragment {
     fn matches(&self, key: &Key<'_>) -> bool {
         std::ptr::eq(&*self.clip, key.clip)
             && std::ptr::eq(&*self.preset, key.preset)
+            && self.placement.pass.same_spelling(&key.placement.pass)
             && self.placement == *key.placement
-            && self.properties == *key.properties
     }
 }
 
@@ -98,16 +90,26 @@ pub(super) fn check_extent(
 
 /// Collects the fragments of the project being lowered.
 pub(in crate::authored) struct Refill<'a> {
-    pub(super) previous: &'a LoweringCache,
+    previous: &'a LoweringCache,
+    clock: Arc<ProjectClockSpec>,
+    same_clock: bool,
     inferred: BTreeMap<ClipId, Shared<ClipDefinition>>,
     pub(super) next: BTreeMap<PerformanceId, Arc<Fragment>>,
     validation: crate::validator::ScoreValidation,
 }
 
 impl<'a> Refill<'a> {
-    pub(super) fn new(previous: &'a LoweringCache) -> Self {
+    pub(super) fn new(previous: &'a LoweringCache, clock: &ProjectClockSpec) -> Self {
+        let retained_clock = previous.clock.as_ref().filter(|prior| {
+            crate::probe::record(crate::probe::Stage::LoweringClock);
+            prior.same_spelling(clock)
+        });
         Self {
             previous,
+            clock: retained_clock
+                .cloned()
+                .unwrap_or_else(|| Arc::new(clock.clone())),
+            same_clock: retained_clock.is_some(),
             inferred: BTreeMap::new(),
             next: BTreeMap::new(),
             validation: Default::default(),
@@ -118,6 +120,7 @@ impl<'a> Refill<'a> {
         LoweringCache {
             inferred: Arc::new(self.inferred),
             fragments: Arc::new(self.next),
+            clock: Some(self.clock),
             validation: self.validation,
         }
     }
@@ -125,9 +128,27 @@ impl<'a> Refill<'a> {
     /// Validate the assembled score, checking only tracks that may differ
     /// from the previous lowering.
     pub(super) fn validate(&mut self, score: &score::Project) -> Result<()> {
-        let (result, next) = self.previous.validation.validate(score);
+        // The validator compares value equality, which can equate distinct
+        // tempo and meter anchors.
+        let previous = if self.same_clock {
+            &self.previous.validation
+        } else {
+            &self.validation
+        };
+        let (result, next) = previous.validate(score);
         self.validation = next;
         result.map_err(LowerError::Score)
+    }
+
+    pub(super) fn reuse(&self, key: Key<'_>) -> Option<Arc<Fragment>> {
+        if !self.same_clock {
+            return None;
+        }
+        self.previous
+            .fragments
+            .get(&key.id)
+            .filter(|fragment| fragment.matches(&key))
+            .cloned()
     }
 
     pub(super) fn keep(&mut self, id: PerformanceId, fragment: &Arc<Fragment>) {
@@ -139,7 +160,6 @@ impl<'a> Refill<'a> {
             placement: instance.placement.clone(),
             clip: instance.clip.clone(),
             preset: instance.preset.clone(),
-            properties: built.properties,
             spans: instance
                 .events
                 .iter()
@@ -156,7 +176,6 @@ impl<'a> Refill<'a> {
 
 /// One freshly built performance, before the mixer and lanes change it.
 pub(super) struct Built {
-    pub properties: score::ProjectProperties,
     pub preset: score::PresetDef,
     pub track: score::Track,
     pub charge: (usize, usize),

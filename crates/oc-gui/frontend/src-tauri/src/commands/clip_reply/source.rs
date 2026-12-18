@@ -222,6 +222,7 @@ mod tests {
                 oc_dsl::authored::EditOwner::Track(0),
                 (!disjoint).then_some(0),
             )
+            .unwrap()
             .unwrap();
             let previous = inner
                 .commit_clip(

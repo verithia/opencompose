@@ -240,7 +240,7 @@ impl CheckedProject<'_> {
         &self,
         previous: &LoweringCache,
     ) -> (Result<score::Project>, LoweringCache) {
-        let mut fill = cache::Refill::new(previous);
+        let mut fill = cache::Refill::new(previous, &self.document.clock);
         let score = self.playback_with(Some(&mut fill));
         (score, fill.finish())
     }
@@ -268,6 +268,7 @@ impl CheckedProject<'_> {
         crate::probe::record(crate::probe::Stage::Lowering);
         let project = self.document;
         let properties = project.properties();
+        let clock = Clock::new(&properties)?;
         let swing = swing::Grid::from_properties(&properties);
         // Fragments describe ordinary playback only.
         let mut fill = fill.filter(|_| {
@@ -277,12 +278,12 @@ impl CheckedProject<'_> {
                 && contributions.is_none()
                 && preview.is_none()
         });
-        let reuse_properties = properties.clone();
         let mut plan = project.resolve_schedule(
+            &clock,
             contributions.as_deref_mut(),
             preview.map(|scope| &scope.excluded),
             swing,
-            fill.as_deref_mut().map(|fill| (fill, &reuse_properties)),
+            fill.as_deref_mut(),
         )?;
         let mut output = score::Project {
             name: project.name.clone(),
@@ -310,20 +311,21 @@ impl CheckedProject<'_> {
                 return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
             }
         }
-        // A pass may end in rests or contain no notes after a slip. Its
-        // authored end still counts towards the arrangement's written length.
-        // Passes belong to one placement's performance. Another placement of
-        // the same clip keeps a separate window list and instrument state.
-        let mut passes = BTreeMap::<(ClipId, PlacementId), Vec<&Occurrence>>::new();
+        // Rebuilt performances need their full windows, including rests and
+        // partial passes. Cached performances already contain that timing.
+        let mut passes: BTreeMap<PlacementId, Vec<&Occurrence>> = plan
+            .instances
+            .keys()
+            .filter(|id| !plan.reused.contains_key(id))
+            .map(|id| (id.placement, Vec::new()))
+            .collect();
         for occurrence in &plan.occurrences {
             if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
                 continue;
             }
-            if matches!(occurrence.clip.content, ClipContent::Instrument(_)) {
-                passes
-                    .entry((occurrence.clip.id, occurrence.placement.id))
-                    .or_default()
-                    .push(occurrence);
+            if let Some(windows) = passes.get_mut(&occurrence.placement.id) {
+                crate::probe::record(crate::probe::Stage::InstrumentWindow);
+                windows.push(occurrence);
             }
             let p = occurrence.placement;
             let f = &p.fades;
@@ -337,7 +339,6 @@ impl CheckedProject<'_> {
                 return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
         }
-        let mut clock = None;
         for instance in plan.instances.values() {
             if let Some(fragment) = plan.reused.get(&instance.id) {
                 plan.budget.charge(fragment.charge.0)?;
@@ -356,7 +357,7 @@ impl CheckedProject<'_> {
                 .presets
                 .push(preset(key, instance.preset, purpose, &mut plan.budget)?);
             let windows = passes
-                .get(&(instance.clip.id, instance.id.placement))
+                .get(&instance.id.placement)
                 .ok_or(LowerError::InvalidProject)?;
             let end = windows
                 .iter()
@@ -377,18 +378,13 @@ impl CheckedProject<'_> {
                 contributions.as_deref_mut(),
             )?;
             if controlled {
-                if clock.is_none() {
-                    clock = Some(Clock::new(&output.properties)?);
-                }
-                let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
-                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?.into();
+                    sustain::project(instance, windows, &clock, &mut plan.budget, mpe)?.into();
             }
             if let Some(fill) = fill.as_deref_mut() {
                 fill.store(
                     instance,
                     cache::Built {
-                        properties: reuse_properties.clone(),
                         preset: output
                             .presets
                             .last()
@@ -406,7 +402,8 @@ impl CheckedProject<'_> {
         let nodes = if purpose == ScorePurpose::Midi {
             mixer::Nodes::default()
         } else {
-            let samples = media::samples(&mut plan, &mut output, contributions.as_deref_mut())?;
+            let samples =
+                media::samples(&mut plan, &mut output, &clock, contributions.as_deref_mut())?;
             mixer::project(
                 project,
                 &mut plan,
@@ -421,6 +418,7 @@ impl CheckedProject<'_> {
             project,
             &mut plan,
             &mut output,
+            &clock,
             lanes::Projection {
                 nodes: &nodes,
                 lookup: &lookup,
@@ -765,6 +763,158 @@ pub(super) fn source_track(key: &str) -> score::Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::probe::{self, Stage};
+
+    #[test]
+    fn warm_trim_rebuilds_a_window_when_the_meter_distinguishes_aliased_passes() {
+        use crate::authored::ops::{Boundary, Edit, Editor};
+
+        let project = parse(concat!(
+            "@project\n  time_signature: 3/4\n",
+            "@preset p | source: builtin\n@clip c\n  - x | preset: p\n",
+            "    @0q D4 q\n    @7/2q C4 q\n",
+            "@track row\n  clip: c [1:1 - 2:1]",
+        ))
+        .unwrap();
+        let original = Checked::new(project).unwrap().prepare();
+        assert_eq!(original.score.unwrap().tracks[0].phrases[0].events.len(), 1);
+        let editor = Editor::with_proof(original.project, 1, Some(&original.proof)).unwrap();
+        let placement = &editor.project().tracks[0].placements[0];
+        let end = Position::from_quarters(Rational::from_i128(4));
+        assert_eq!(placement.pass.end, end);
+        assert!(!placement.pass.end.same_spelling(&end));
+        let mut gesture = editor.begin();
+        gesture
+            .push(Edit::TrimBoundary {
+                id: placement.id,
+                boundary: Boundary::End(end),
+            })
+            .unwrap();
+        let deferred = editor
+            .defer_placement(&gesture, &original.proof, 0, 0)
+            .unwrap()
+            .unwrap();
+        deferred.validate().unwrap();
+        let trimmed = deferred
+            .into_validated()
+            .reusing(Some(&original.proof))
+            .prepare();
+        let warm = trimmed.score.unwrap();
+        let cold = trimmed
+            .project
+            .checked_for_lowering()
+            .unwrap()
+            .playback()
+            .unwrap();
+        assert_eq!(warm.tracks[0].phrases[0].events.len(), 2);
+        assert_eq!(warm, cold);
+    }
+
+    #[test]
+    fn warm_lowering_rebuilds_after_a_value_equal_tempo_position_moves() {
+        let project = parse(concat!(
+            "@project\n  time_signature: 3/4\n  tempo: 120\n    @2:1 60\n",
+            "@preset p | source: builtin\n@clip c\n  - x | preset: p\n",
+            "    @0q D4 q\n    @15/4q C4 q\n",
+            "@track row\n  clip: c [0s - 2s]",
+        ))
+        .unwrap();
+        let (original, cache) = project
+            .checked_for_lowering()
+            .unwrap()
+            .playback_reusing(&LoweringCache::default());
+        assert_eq!(original.unwrap().tracks[0].phrases[0].events.len(), 1);
+
+        let mut changed = project.clone();
+        changed.clock.tempo_map[0].position = Position::from_quarters(Rational::from_i128(4));
+        assert_eq!(changed.clock, project.clock);
+        let checked = changed.checked_for_lowering().unwrap();
+        let work = probe::scope();
+        let warm = checked.playback_reusing(&cache).0.unwrap();
+        assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
+        assert_eq!(work.work(Stage::InferredExtent), 0);
+        assert_eq!(warm.tracks[0].phrases[0].events.len(), 2);
+        assert_eq!(warm, checked.playback().unwrap());
+    }
+
+    #[test]
+    fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
+        let project = parse(concat!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip c\n  - x | preset: p\n    @0 cc64 127\n    @1 C4 q\n    @3 cc64 0\n",
+            "@clip fade | automation: clip(c).x.mix.vol, hold, length: q\n  @0 50%\n",
+            "@track retained\n  clip: c [0 - 4], x32\n",
+            "@track row\n  clip: c [128 - 132]\n  clip: fade [0 - 1], mute",
+        ))
+        .unwrap();
+        let work = probe::scope();
+        let original = Checked::new(project).unwrap().prepare();
+        assert!(original.score.is_ok());
+        assert_eq!(
+            work.work(Stage::InstrumentWindow),
+            33 * usize::from(probe::ENABLED)
+        );
+        drop(work);
+
+        let owner = EditOwner::Track(1);
+        let mut moved = original.project.clone();
+        let pass = &mut moved.tracks[1].make_mut().placements[0].pass;
+        pass.start = Position::from_quarters(Rational::from_i128(132));
+        pass.end = Position::from_quarters(Rational::from_i128(136));
+        let work = probe::scope();
+        let moved = Checked::from_subtree(moved, &original.proof, owner)
+            .unwrap()
+            .reusing(Some(&original.proof))
+            .prepare();
+        let warm = moved.score.unwrap();
+        assert_eq!(
+            work.work(Stage::InstrumentWindow),
+            usize::from(probe::ENABLED)
+        );
+        assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
+        assert_eq!(work.work(Stage::AutomationTargets), 0);
+        drop(work);
+        assert_eq!(
+            warm,
+            moved
+                .project
+                .checked_for_lowering()
+                .unwrap()
+                .playback()
+                .unwrap()
+        );
+
+        let mut muted = moved.project;
+        let row = muted.tracks[1].make_mut();
+        row.placements[0].muted = true;
+        row.placements[1].muted = false;
+        let work = probe::scope();
+        let muted = Checked::from_subtree(muted, &moved.proof, owner)
+            .unwrap()
+            .reusing(Some(&moved.proof))
+            .prepare();
+        let warm = muted.score.unwrap();
+        assert_eq!(work.work(Stage::InstrumentWindow), 0);
+        assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
+        assert_eq!(
+            work.work(Stage::AutomationTargets),
+            usize::from(probe::ENABLED)
+        );
+        drop(work);
+        assert_eq!(
+            warm.tracks[0].gain_automation[0].time_range.end,
+            Position::from_quarters(Rational::from_i128(128)),
+        );
+        assert_eq!(
+            warm,
+            muted
+                .project
+                .checked_for_lowering()
+                .unwrap()
+                .playback()
+                .unwrap()
+        );
+    }
 
     #[test]
     fn warm_lowering_shares_phrase_payloads_and_preserves_score_wire_parity() {
@@ -780,6 +930,26 @@ mod tests {
         let cold = cold.unwrap();
         let mut warm = warm.unwrap();
         assert_eq!(warm, checked.playback().unwrap());
+
+        let mut exported = project.clone();
+        let settings = score::ExportSettings {
+            sample_rate: Some(48_000),
+            ..Default::default()
+        };
+        exported.export = Some(settings);
+        let checked = exported.checked_for_lowering().unwrap();
+        let work = probe::scope();
+        let refreshed = checked.playback_reusing(&cache).0.unwrap();
+        assert_eq!(work.counts().fragments, 0);
+        assert_eq!(refreshed.properties.export, Some(settings));
+        drop(work);
+        assert_eq!(refreshed, checked.playback().unwrap());
+        exported.export.as_mut().unwrap().sample_rate = Some(1);
+        let checked = exported.checked_for_lowering().unwrap();
+        assert!(matches!(
+            checked.playback_reusing(&cache).0,
+            Err(LowerError::Score(_))
+        ));
 
         let before = &cold.tracks[0].phrases[0];
         let after = &mut warm.tracks[0].phrases[0];

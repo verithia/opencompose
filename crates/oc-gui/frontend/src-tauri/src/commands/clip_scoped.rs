@@ -304,7 +304,7 @@ pub(super) fn stage(
         && let Some(index) = project.clips.iter().position(|clip| clip.id == selected)
         && let Some(candidate) = stage_local_clip(&project, session, source, index, &changes)
     {
-        return Ok(Some(candidate));
+        return candidate.map(Some);
     }
     Candidate::from_edit_reusing(project, proof, |canonical| {
         changes.merge(source, canonical, selection)
@@ -318,7 +318,7 @@ fn stage_local_clip(
     source: &str,
     index: usize,
     changes: &splice::Changes,
-) -> Option<Candidate> {
+) -> Option<Result<Candidate, Issue>> {
     let readback = session.readback(source)?;
     let text = serialize_clip(project, index).ok()?;
     let canonical = parse_document(&text).ok()?;

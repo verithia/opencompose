@@ -835,7 +835,9 @@ pub(super) fn route(app: &AppHandle, body: &[u8]) -> Value {
                 owner,
                 super::InstallPolicy::Panel,
                 None,
+                false,
             )
+            .map(|dispatched| dispatched.value)
             .map_err(|_| Error::ToolFailed)
         },
         ready: &|check| {
