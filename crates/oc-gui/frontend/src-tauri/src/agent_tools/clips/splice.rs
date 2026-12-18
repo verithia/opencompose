@@ -94,7 +94,7 @@ pub(crate) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String
     mute_in_tree(&tree, index, muted)
 }
 
-pub(super) fn mute_in_tree(
+pub(crate) fn mute_in_tree(
     tree: &SourceTree<'_>,
     index: usize,
     muted: bool,

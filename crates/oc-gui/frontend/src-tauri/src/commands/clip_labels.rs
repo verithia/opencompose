@@ -5,7 +5,7 @@ use super::{
 };
 use crate::state::{
     AppState, AppStateInner,
-    clip_document::{Candidate, Issue},
+    clip_document::{Candidate, ClipSession, Issue},
 };
 use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId};
 use serde::Deserialize;
@@ -81,11 +81,18 @@ impl LabelEdit {
         Ok(())
     }
 
-    fn stage(&self, mut p: Project, source: &str) -> Result<Option<Candidate>, Issue> {
+    fn stage(
+        &self,
+        mut p: Project,
+        source: &str,
+        session: Option<&ClipSession>,
+    ) -> Result<Option<Candidate>, Issue> {
         use LabelEdit::*;
         let track = |id| p.tracks.iter().position(|t| t.id == id).ok_or_else(target);
         let revision = p.revision;
         let mut placement_index = None;
+        let session =
+            session.filter(|s| s.readback(source).is_some() && s.last_id_for(&p).is_some());
         let (changed, track_index) = match self {
             TrackName { id, name } => {
                 let i = track(*id)?;
@@ -106,16 +113,17 @@ impl LabelEdit {
                 (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
             }
             PlacementMute { id, muted } => {
-                let (index, _) = p
+                let (index, (row, _)) = p
                     .tracks
                     .iter()
-                    .flat_map(|t| &t.placements)
                     .enumerate()
-                    .find(|(_, item)| item.id == *id)
+                    .flat_map(|(row, t)| t.placements.iter().map(move |p| (row, p)))
+                    .enumerate()
+                    .find(|(_, (_, item))| item.id == *id)
                     .ok_or_else(target)?;
                 let placement = p.placement_mut(*id).ok_or_else(target)?;
                 placement_index = Some((index, *muted));
-                (replace(&mut placement.muted, *muted), None)
+                (replace(&mut placement.muted, *muted), Some(row))
             }
             ClipColor { id, color } => {
                 let clip = definition(&mut p, *id)?;
@@ -137,13 +145,26 @@ impl LabelEdit {
             .checked_add(1)
             .ok_or_else(|| rename(RenameError::Revision))?;
         let candidate = if let Some(index) = track_index {
-            let text = crate::agent_tools::clips::track_metadata(source, &p.tracks[index], index)?;
-            Candidate::from_splice(p, text)?
-        } else if let Some((index, muted)) = placement_index {
-            let text = crate::agent_tools::clips::set_mute(source, index, muted)?;
-            Candidate::from_splice(p, text)?
+            let old = match session
+                .and_then(|s| s.readback(source))
+                .and_then(|r| r.source(source))
+            {
+                Some(old) => old,
+                None => oc_dsl::authored::scan_source(source)?,
+            };
+            let text = if let Some((slot, muted)) = placement_index {
+                crate::agent_tools::clips::mute_in_tree(&old, slot, muted)?
+            } else {
+                crate::agent_tools::clips::track_metadata(&old, &p.tracks[index], index)?
+            };
+            if let Some(session) = session
+                && let Some(next) = Candidate::from_local_track(&p, session, text.clone(), index)
+            {
+                return Ok(Some(next));
+            }
+            Candidate::from_splice_reusing(p, session.map(|s| &**s), text)?
         } else {
-            Candidate::from_edit(p, |canonical| {
+            Candidate::from_edit_reusing(p, session.map(|s| &**s), |canonical| {
                 crate::agent_tools::clips::labels(source, canonical)
             })?
         };
@@ -158,14 +179,18 @@ pub(crate) async fn clip_label(
     state: tauri::State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
     edit.validate()?;
-    let (project, source) = {
+    let (project, source, session) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
         let doc = inner.authored.as_ref().ok_or_else(target)?;
-        (doc.project.clone(), inner.dsl_source.clone())
+        (
+            doc.project.clone(),
+            inner.dsl_source.clone(),
+            doc.session.clone(),
+        )
     };
     let (edit, next) = run_blocking(move || {
-        let next = edit.stage(project, &source);
+        let next = edit.stage(project, &source, session.as_ref());
         Ok((edit, next))
     })
     .await

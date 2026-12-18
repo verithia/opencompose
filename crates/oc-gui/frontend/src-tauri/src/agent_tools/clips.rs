@@ -28,7 +28,8 @@ mod splice;
 mod targets;
 pub(crate) use splice::{MixOwner, mix_property};
 pub(crate) use splice::{
-    append_definitions, append_placement, insert_track, isolate, labels, set_mute, track_metadata,
+    append_definitions, append_placement, insert_track, isolate, labels, mute_in_tree, set_mute,
+    track_metadata,
 };
 pub(crate) use targets::TargetIndex;
 pub(crate) use targets::replacement;

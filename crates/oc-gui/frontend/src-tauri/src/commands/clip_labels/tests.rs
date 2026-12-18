@@ -15,7 +15,11 @@ const SONG: &str = r##"@preset p | source: builtin, plugin: "builtin.open_synth"
 
 fn staged(input: &Candidate, edit: LabelEdit) -> Candidate {
     let candidate = edit
-        .stage(input.document.project.clone(), &input.source)
+        .stage(
+            input.document.project.clone(),
+            &input.source,
+            input.document.session.as_ref(),
+        )
         .unwrap()
         .unwrap();
     let parsed = Candidate::parse(candidate.source.clone()).unwrap();
@@ -234,7 +238,7 @@ fn label_publication_rechecks_the_owner_and_commits_one_undo() {
             id,
             name: "Intro".into(),
         }
-        .stage(project.clone(), SONG)
+        .stage(project.clone(), SONG, None)
         .unwrap()
     };
     for field in ["document_start", "revision", "content_epoch", "save_epoch"] {
@@ -254,14 +258,14 @@ fn label_publication_rechecks_the_owner_and_commits_one_undo() {
         id,
         name: "second".into(),
     }
-    .stage(project.clone(), SONG);
+    .stage(project.clone(), SONG, None);
     assert_eq!(dup.unwrap_err().code, "clip.duplicate");
     assert!(
         LabelEdit::PlacementName {
             id,
             name: "first".into()
         }
-        .stage(project.clone(), SONG)
+        .stage(project.clone(), SONG, None)
         .unwrap()
         .is_none()
     );
@@ -364,9 +368,13 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
     assert!(muted.document.project.tracks[1].placements[0].muted);
     assert_eq!(muted.document.project.tracks[1].placements[0].id, id);
     assert!(
-        edit.stage(muted.document.project.clone(), &muted.source)
-            .unwrap()
-            .is_none()
+        edit.stage(
+            muted.document.project.clone(),
+            &muted.source,
+            muted.document.session.as_ref()
+        )
+        .unwrap()
+        .is_none()
     );
     let unmuted = staged(&muted, LabelEdit::PlacementMute { id, muted: false });
     assert_eq!(unmuted.source, source);
@@ -489,4 +497,34 @@ fn formatting_edit_projects_the_installed_ids_and_preserves_unchanged_columns() 
     assert_eq!(wire["dsl_source"], "\n// outro");
     let expected = commands::clip_reply::EditReply::between(base, &before, after);
     assert_eq!(wire, serde_json::to_value(expected).unwrap());
+}
+
+#[test]
+fn timeline_mute_reuses_the_reader_for_both_track_and_placement() {
+    let input = Candidate::parse(SONG.into()).unwrap();
+    let row = &input.document.project.tracks[0];
+    let edits = [
+        LabelEdit::TrackMute {
+            id: row.id,
+            muted: false,
+        },
+        LabelEdit::PlacementMute {
+            id: row.placements[0].id,
+            muted: true,
+        },
+    ];
+    for edit in edits {
+        let stage = |session| {
+            edit.stage(input.document.project.clone(), &input.source, session)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = stage(None);
+        let scope = oc_dsl::probe::scope();
+        let actual = stage(input.document.session.as_ref());
+        assert_eq!(scope.counts().renders, 0);
+        assert_eq!(actual.source, expected.source);
+        assert_eq!(actual.document.project, expected.document.project);
+        assert_eq!(actual.score, expected.score);
+    }
 }
