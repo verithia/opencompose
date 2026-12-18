@@ -25,15 +25,6 @@ thread_local! {
     pub(crate) static BEFORE_WALK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn targets(project: &Project) -> Vec<Hit> {
-    let mut hits = Vec::new();
-    let Ok(()) = visit(project, |hit| {
-        hits.push(hit);
-        Ok::<(), std::convert::Infallible>(())
-    });
-    hits
-}
-
 /// Stream each target to the serializer, stopping as soon as its output is full.
 pub(super) struct TargetList<'a>(pub &'a Project);
 
@@ -350,6 +341,11 @@ pub(super) struct Region {
     pub owner: Option<Hit>,
 }
 
+fn source_start(document: &authored::Document<'_>, id: u64) -> Option<usize> {
+    let index = usize::try_from(id).ok()?.checked_sub(1)?;
+    Some(document.lines.get(index)?.start())
+}
+
 pub(super) fn locate(
     project: &Project,
     source: &str,
@@ -372,19 +368,46 @@ pub(super) fn locate(
             "Read project_get and use the current typed ID.",
         )
     };
-    let (owner, local) = targets(project)
-        .into_iter()
-        .zip(targets(&parsed.project))
-        .find(|(owner, _)| owner.path == path)
-        .ok_or_else(missing)?;
-    if owner.kind != local.kind || owner.name != local.name {
+    let (kind, id) = path.split_once(':').ok_or_else(missing)?;
+    // Accept the exact decimal spelling emitted by the target list.
+    if (id.len() > 1 && id.starts_with('0')) || !id.bytes().all(|b| b.is_ascii_digit()) {
         return Err(missing());
     }
-    let span = parsed
-        .lines
-        .get(local.id as usize - 1)
-        .ok_or_else(missing)?;
-    let bytes = block(&parsed.source.blocks, span.start()).ok_or_else(missing)?;
+    let id = id.parse::<u64>().map_err(|_| missing())?;
+    let mut ordinal = 0;
+    let owner = visit_details(
+        project,
+        |candidate_kind, candidate_id, name, count, _, _| {
+            if candidate_kind == kind && candidate_id == id {
+                return Err(Hit {
+                    kind: candidate_kind,
+                    id,
+                    path: path.into(),
+                    name: name.into(),
+                    affected_placements: count.owner,
+                });
+            }
+            ordinal += 1;
+            Ok(())
+        },
+    )
+    .err()
+    .ok_or_else(missing)?;
+    let start = visit_details(&parsed.project, |local_kind, local_id, name, _, _, _| {
+        if ordinal == 0 {
+            return Err(if owner.kind == local_kind && owner.name == name {
+                source_start(&parsed, local_id)
+            } else {
+                None
+            });
+        }
+        ordinal -= 1;
+        Ok(())
+    })
+    .err()
+    .flatten()
+    .ok_or_else(missing)?;
+    let bytes = block(&parsed.source.blocks, start).ok_or_else(missing)?;
     Ok(Region {
         bytes,
         owner: Some(owner),
@@ -451,43 +474,46 @@ fn replacement_anchor(
     owner: &Hit,
     start: usize,
 ) -> Result<authored::IdentityAnchor, Issue> {
-    let replacement = targets(&parsed.project)
-        .into_iter()
-        .find(|hit| hit.kind == owner.kind && parsed.lines[hit.id as usize - 1].start() == start)
-        .ok_or_else(|| {
-            Issue::refusal(
-                "clip.scope",
-                "The replacement must keep the same kind of owner.",
-            )
-        })?;
+    let replacement = visit_details(&parsed.project, |kind, id, _, _, _, _| {
+        if kind == owner.kind && source_start(parsed, id) == Some(start) {
+            return Err(id);
+        }
+        Ok(())
+    })
+    .err()
+    .ok_or_else(|| {
+        Issue::refusal(
+            "clip.scope",
+            "The replacement must keep the same kind of owner.",
+        )
+    })?;
     let anchor = match owner.kind {
         "clip" => authored::IdentityAnchor::Clip(
             authored::ClipId(owner.id),
-            authored::ClipId(replacement.id),
+            authored::ClipId(replacement),
         ),
         "track" => authored::IdentityAnchor::Track(
             authored::TrackId(owner.id),
-            authored::TrackId(replacement.id),
+            authored::TrackId(replacement),
         ),
         "placement" => authored::IdentityAnchor::Placement(
             authored::PlacementId(owner.id),
-            authored::PlacementId(replacement.id),
+            authored::PlacementId(replacement),
         ),
         "instrument" => authored::IdentityAnchor::Instrument(
             authored::InstrumentId(owner.id),
-            authored::InstrumentId(replacement.id),
+            authored::InstrumentId(replacement),
         ),
         "preset" => authored::IdentityAnchor::Preset(
             authored::PresetId(owner.id),
-            authored::PresetId(replacement.id),
+            authored::PresetId(replacement),
         ),
-        "bus" => authored::IdentityAnchor::Bus(
-            authored::BusId(owner.id),
-            authored::BusId(replacement.id),
-        ),
+        "bus" => {
+            authored::IdentityAnchor::Bus(authored::BusId(owner.id), authored::BusId(replacement))
+        }
         "effect" => authored::IdentityAnchor::Effect(
             authored::EffectId(owner.id),
-            authored::EffectId(replacement.id),
+            authored::EffectId(replacement),
         ),
         _ => {
             return Err(Issue::refusal(
@@ -497,4 +523,24 @@ fn replacement_anchor(
         }
     };
     Ok(anchor)
+}
+
+#[test]
+fn target_lookup_keeps_live_ids_and_exact_paths() {
+    let source = "@clip c | length: 1q\n@track Keys\n  clip: c [0 - 1]\n";
+    let mut live = authored::parse(source).unwrap();
+    let track = authored::TrackId(700);
+    live.tracks[0].make_mut().id = track;
+    let region = locate(&live, source, "track:700", None).unwrap();
+    assert_eq!(&source[region.bytes], "@track Keys\n  clip: c [0 - 1]");
+    let owner = region.owner.unwrap();
+    assert_eq!(owner.id, track.0);
+    assert_eq!(owner.path, "track:700");
+    assert_eq!(owner.affected_placements, 1);
+    for path in ["track:0700", "track:+700", "clip:700", "track:701"] {
+        assert_eq!(
+            locate(&live, source, path, None).err().unwrap().code,
+            "clip.target"
+        );
+    }
 }
