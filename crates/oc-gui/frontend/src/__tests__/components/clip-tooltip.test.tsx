@@ -4,6 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import {
   TRANSPORT_STOPPED,
   invokeMock,
@@ -17,7 +18,29 @@ import { store } from "../../stores/project";
 import { i18n } from "../../stores/i18n";
 import { peaksFor, resetPeaks } from "../../stores/audioPeaks";
 import { Timeline } from "../../components/Timeline";
-import { TooltipLayer } from "../../components/Tooltip";
+import { TooltipLayer, useTooltip } from "../../components/Tooltip";
+
+it("updates visible placement details after an edit or undo without re-entering the clip", () => {
+  const [position, setPosition] = createSignal("1.1 – 3.1");
+  function Clip() {
+    const tooltip = useTooltip(() => ({
+      title: "Pattern 25",
+      rows: [{ label: "Position", value: position() }],
+    }), { delay: 0 });
+    return <button {...tooltip}>Pattern 25</button>;
+  }
+  const view = render(() => <><Clip /><TooltipLayer /></>);
+  const clip = view.getByRole("button", { name: "Pattern 25" });
+  fireEvent.mouseEnter(clip);
+  const detail = () => document.querySelector(".oc-tooltip-value")?.textContent;
+  expect(detail()).toBe("1.1 – 3.1");
+  setPosition("2.1 – 4.1");
+  expect(detail()).toBe("2.1 – 4.1");
+  setPosition("1.1 – 3.1");
+  expect(detail()).toBe("1.1 – 3.1");
+  fireEvent.mouseLeave(clip);
+  expect(detail()).toBeUndefined();
+});
 
 const PROPERTIES = {
   tempo: 120,
