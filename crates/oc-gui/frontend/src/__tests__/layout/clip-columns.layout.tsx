@@ -163,6 +163,19 @@ for (const engine of [chromium, webkit]) {
                 const add = get(index === 1 ? ".ce-parts header button" : "[data-add-route]");
                 if (getComputedStyle(add).backgroundColor === getComputedStyle(header).backgroundColor) fail(column + " add tint");
               }
+              if (index === 2) {
+                // The route + sits centred in its square and on the routes heading row.
+                const add = get("[data-add-route]");
+                const heading = add.closest<HTMLElement>(".cr-heading")!;
+                const middle = (r: DOMRect) => [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+                const box = add.getBoundingClientRect();
+                const [bx, by] = middle(box);
+                const [ix, iy] = middle(add.querySelector("svg")!.getBoundingClientRect());
+                const [, ty] = middle(heading.querySelector("strong")!.getBoundingClientRect());
+                if (Math.abs(bx - ix) > .75 || Math.abs(by - iy) > .75) fail("route add icon off centre");
+                if (Math.abs(box.width - box.height) > .5) fail("route add not square");
+                if (Math.abs(by - ty) > 1 || box.right > heading.getBoundingClientRect().right + .5) fail("route add off its heading");
+              }
               for (const button of section.querySelectorAll<HTMLElement>("header button, [data-add-route]")) {
                 const box = button.getBoundingClientRect();
                 const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
