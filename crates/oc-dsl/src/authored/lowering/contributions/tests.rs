@@ -151,7 +151,7 @@ fn contributions_separate_instrument_placements_and_keep_each_pass() {
         },
         main: Some(Routing::ImplicitMaster),
     }));
-    doc.tracks[0].name = "renamed".into();
+    doc.tracks[0].make_mut().name = "renamed".into();
     doc.tracks.swap(0, 1);
     assert_eq!(map, export(&doc));
 }

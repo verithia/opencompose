@@ -38,6 +38,7 @@ fn run(
     };
     clip_scoped::stage(
         project,
+        None,
         source,
         clip_scoped::Target::request(request.placement_id, request.clip_id, scope)?,
         move |doc, id, ids| request.apply(doc, id, ids),
@@ -62,6 +63,7 @@ fn definition_note_edit_preserves_an_unplaced_source_and_other_clips() {
     let event = instrument.events[0].id;
     let updated = clip_scoped::stage(
         project,
+        None,
         &source,
         clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope).unwrap(),
         |doc, id, ids| request.apply(doc, id, ids),

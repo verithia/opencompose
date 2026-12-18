@@ -128,6 +128,7 @@ fn track_header(t: &TrackRow, out: &mut Output) -> fmt::Result {
 }
 
 fn render(p: &Project, out: &mut Output) -> fmt::Result {
+    crate::probe::record(crate::probe::Stage::Render);
     let lengths = &p.length_spellings;
     if let Some(version) = &p.version {
         writeln!(out, "@ocp {}\n", quote(version))?;

@@ -670,13 +670,17 @@ impl<'a> Context<'a> {
             presets: project
                 .presets
                 .iter()
-                .map(|p| (p.name.as_str(), p))
+                .map(|p| (p.name.as_str(), &**p))
                 .collect(),
             clips: project
                 .definitions()
                 .map(|c| (c.name.as_str(), c))
                 .collect(),
-            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            buses: project
+                .buses
+                .iter()
+                .map(|b| (b.name.as_str(), &**b))
+                .collect(),
             ports: routing::PortCatalog::new(project, caps),
             windows: HashMap::new(),
             active: HashSet::new(),

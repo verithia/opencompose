@@ -438,9 +438,9 @@ fn clip_and_part_headers_and_distant_event_deletions_store_only_changed_subtrees
 
     let before = many_events();
     let mut after = before.clone();
-    after.clips[0].name = "renamed".into();
-    after.clips[0].color = Some("blue".into());
-    let ClipContent::Instrument(clip) = &mut after.clips[0].content else {
+    after.clips[0].make_mut().name = "renamed".into();
+    after.clips[0].make_mut().color = Some("blue".into());
+    let ClipContent::Instrument(clip) = &mut after.clips[0].make_mut().content else {
         unreachable!()
     };
     clip.instruments[0].main_mix = Some(OutputMix {

@@ -140,7 +140,7 @@ mod tests {
             inner.audio.set_automatic_preload(false);
             let mut candidate = Candidate::parse(SONG.into()).unwrap();
             // An editor-created row need not have its parser-assigned identity.
-            candidate.document.project.tracks[0].id = oc_dsl::authored::TrackId(900);
+            candidate.document.project.tracks[0].make_mut().id = oc_dsl::authored::TrackId(900);
             install_clip_project(&mut inner, dir.path().join("Song.ocp"), candidate, true).unwrap();
         }
         (dir, state)

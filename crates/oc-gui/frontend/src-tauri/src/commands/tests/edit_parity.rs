@@ -13,23 +13,26 @@ use serde_json::{Value, json};
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    Accepted {
-        source: String,
-        warnings: Value,
-        project: authored::Project,
-        identity_high_water: u64,
-        spellings: LengthSpellings,
-        gap: Option<PlaybackGap>,
-        dormant: Vec<authored::ClipId>,
-        digest: Option<[u8; 32]>,
-        score: ast::Project,
-    },
+    Accepted(Box<Accepted>),
     Refused(Value),
+}
+
+#[derive(Debug, PartialEq)]
+struct Accepted {
+    source: String,
+    warnings: Value,
+    project: authored::Project,
+    identity_high_water: u64,
+    spellings: LengthSpellings,
+    gap: Option<PlaybackGap>,
+    dormant: Vec<authored::ClipId>,
+    digest: Option<[u8; 32]>,
+    score: ast::Project,
 }
 
 fn outcome(result: Result<Candidate, Issue>) -> Outcome {
     match result {
-        Ok(c) => Outcome::Accepted {
+        Ok(c) => Outcome::Accepted(Box::new(Accepted {
             warnings: serde_json::to_value(&c.warnings).unwrap(),
             identity_high_water: c.document.project.identity_high_water,
             spellings: c.document.project.length_spellings.clone(),
@@ -39,7 +42,7 @@ fn outcome(result: Result<Candidate, Issue>) -> Outcome {
             digest: c.document.canonical_digest,
             source: c.source,
             score: c.score,
-        },
+        })),
         Err(issue) => Outcome::Refused(serde_json::to_value(issue).unwrap()),
     }
 }
@@ -131,15 +134,21 @@ fn operations(project: &authored::Project, revision: u64) -> Vec<Value> {
 }
 
 fn compare(source: &str) -> Vec<String> {
-    let project = Candidate::parse(source.into()).unwrap().document.project;
+    let document = Candidate::parse(source.into()).unwrap().document;
+    let session = document.session.as_ref();
+    assert!(session.is_some());
+    let project = document.project.clone();
     let mut codes = vec![];
     for args in operations(&project, project.revision) {
         let request: ClipOperation = serde_json::from_value(args.clone()).unwrap();
-        let actual = outcome(request.stage_with::<Deferred>(project.clone(), source));
-        let reference = outcome(request.stage_with::<Reference>(project.clone(), source));
+        let actual = outcome(request.stage_with::<Deferred>(project.clone(), session, source));
+        let unproven = outcome(request.stage_with::<Deferred>(project.clone(), None, source));
+        let reference = outcome(request.stage_with::<Reference>(project.clone(), None, source));
         assert_eq!(actual, reference, "{args}");
+        assert_eq!(unproven, reference, "{args}");
         codes.push(match actual {
-            Outcome::Accepted { warnings, .. } => {
+            Outcome::Accepted(accepted) => {
+                let warnings = &accepted.warnings;
                 // Warnings carry spans in the published text.
                 let codes: Vec<_> = warnings
                     .as_array()

@@ -65,11 +65,12 @@ impl Chain {
                 &mut project
                     .presets
                     .get_mut(preset)?
+                    .make_mut()
                     .effects
                     .get_mut(group)?
                     .chain,
             ),
-            Self::Bus(index) => Some(&mut project.buses.get_mut(index)?.effects),
+            Self::Bus(index) => Some(&mut project.buses.get_mut(index)?.make_mut().effects),
             Self::Master => Some(&mut project.master.as_mut()?.effects),
         }
     }
@@ -388,7 +389,7 @@ mod tests {
                 .all(|bus| bus.automation.is_empty())
         );
         let mut authored = next.document.project;
-        authored.presets[0].effects[0].chain.swap(0, 1);
+        authored.presets[0].make_mut().effects[0].chain.swap(0, 1);
         let lowered = authored.lower().unwrap();
         assert!(
             lowered

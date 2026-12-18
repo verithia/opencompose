@@ -180,30 +180,32 @@ struct CheckedProject<'a> {
 #[derive(Debug)]
 pub struct Checked {
     project: Project,
-    last_id: u64,
+    /// The largest identity in use, excluding the allocation watermark.
+    ids: u64,
     validated: bool,
 }
 
 impl Checked {
     /// Walk the session identities once. A failure returns the project
-    /// unchanged with the error that lowering would report.
-    pub fn new(project: Project) -> std::result::Result<Self, (Project, LowerError)> {
-        match project.checked_last_id() {
-            Ok(last_id) => Ok(Self {
-                project,
-                last_id,
-                validated: false,
-            }),
-            Err(_) => Err((project, LowerError::InvalidProject)),
+    /// unchanged; lowering it reports [`LowerError::InvalidProject`].
+    pub fn new(project: Project) -> std::result::Result<Self, Box<Project>> {
+        match project.walk_ids() {
+            Ok(ids) => Ok(Self::from_walk(project, ids)),
+            Err(_) => Err(Box::new(project)),
         }
     }
 
-    pub(super) fn from_walk(project: Project, last_id: u64) -> Self {
+    pub(super) fn from_walk(project: Project, ids: u64) -> Self {
         Self {
             project,
-            last_id,
+            ids,
             validated: false,
         }
+    }
+
+    /// Keep this walk for the next edit of the same declarations.
+    pub fn proof(&self) -> SessionProof {
+        SessionProof::from_walk(&self.project, self.ids)
     }
 
     pub fn project(&self) -> &Project {
@@ -212,7 +214,7 @@ impl Checked {
 
     /// The validated allocation watermark, including retired identities.
     pub fn last_id(&self) -> u64 {
-        self.last_id
+        self.ids.max(self.project.identity_high_water)
     }
 
     pub fn into_project(self) -> Project {
@@ -231,10 +233,11 @@ impl Checked {
     /// Prepare an editor candidate as [`Project::prepare_playback`] does,
     /// reusing this proof instead of walking the identities again.
     pub fn prepare_playback(self) -> (Project, Result<score::Project>) {
+        let last_id = self.last_id();
         let Self {
             mut project,
-            last_id,
             validated,
+            ..
         } = self;
         let score = CheckedProject {
             document: &project,

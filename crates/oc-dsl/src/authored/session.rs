@@ -87,6 +87,20 @@ impl Project {
     /// Check session identities and return their high-water mark. Editors
     /// allocate above this value with checked arithmetic before publication.
     pub fn checked_last_id(&self) -> Result<u64, &'static str> {
+        self.walk_ids().map(|ids| ids.max(self.identity_high_water))
+    }
+
+    /// Like [`Self::checked_last_id`], but reuse a proof that still covers
+    /// this project instead of walking it again.
+    pub fn checked_last_id_with(&self, proof: Option<&SessionProof>) -> Result<u64, &'static str> {
+        match proof.and_then(|proof| proof.last_id_for(self)) {
+            Some(last_id) => Ok(last_id),
+            None => self.checked_last_id(),
+        }
+    }
+
+    /// Walk every session identity and return the largest one in use.
+    pub(crate) fn walk_ids(&self) -> Result<u64, &'static str> {
         crate::probe::record(crate::probe::Stage::IdentityWalk);
         self.check_clock()?;
         let mut positions = read::LocalPositions::default();
@@ -336,12 +350,98 @@ impl Project {
                 }
             }
         }
-        Ok(ids
-            .0
-            .into_iter()
-            .max()
-            .unwrap_or_default()
-            .max(self.identity_high_water))
+        Ok(ids.0.into_iter().max().unwrap_or_default())
+    }
+}
+
+/// The result of one session identity walk, kept with a copy of the
+/// declarations it checked. Copies share declarations, so keeping one costs
+/// a handle per declaration, and deciding whether a later project still has
+/// exactly those declarations compares handles before values. The revision
+/// and allocation watermark may change without invalidating the walk.
+#[derive(Clone)]
+pub struct SessionProof {
+    checked: Project,
+    ids: u64,
+}
+
+impl std::fmt::Debug for SessionProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionProof")
+            .field("ids", &self.ids)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionProof {
+    /// Walk the project once.
+    pub fn new(project: &Project) -> Result<Self, &'static str> {
+        let ids = project.walk_ids()?;
+        Ok(Self::from_walk(project, ids))
+    }
+
+    pub(crate) fn from_walk(project: &Project, ids: u64) -> Self {
+        Self {
+            checked: project.clone(),
+            ids,
+        }
+    }
+
+    /// The validated allocation watermark, if `project` has exactly the
+    /// declarations this walk checked.
+    pub fn last_id_for(&self, project: &Project) -> Option<u64> {
+        self.covered_ids(project)
+            .map(|ids| ids.max(project.identity_high_water))
+    }
+
+    pub(crate) fn covered_ids(&self, project: &Project) -> Option<u64> {
+        self.covers(project).then_some(self.ids)
+    }
+
+    fn covers(&self, project: &Project) -> bool {
+        self.checked.same_declarations(project)
+    }
+}
+
+impl Project {
+    /// Whether both projects have the same declarations and spellings, so
+    /// they write the same text and check the same identities. Shared
+    /// declarations compare by handle first. Revision and allocation
+    /// watermark are history, not declarations.
+    pub fn same_declarations(&self, project: &Project) -> bool {
+        // Destructure every field so a new one must be considered here.
+        let Project {
+            revision: _,
+            identity_high_water: _,
+            version,
+            name,
+            clock,
+            export,
+            sections,
+            markers,
+            clips,
+            tracks,
+            placement_groups,
+            presets,
+            buses,
+            master,
+            controls,
+            length_spellings,
+        } = self;
+        *version == project.version
+            && *name == project.name
+            && *clock == project.clock
+            && *export == project.export
+            && *sections == project.sections
+            && *markers == project.markers
+            && *clips == project.clips
+            && *tracks == project.tracks
+            && *placement_groups == project.placement_groups
+            && *presets == project.presets
+            && *buses == project.buses
+            && *master == project.master
+            && *controls == project.controls
+            && *length_spellings == project.length_spellings
     }
 }
 

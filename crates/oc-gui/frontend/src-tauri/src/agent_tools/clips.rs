@@ -126,17 +126,29 @@ impl ClipOperation {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn stage(
         &self,
         project: authored::Project,
         source: &str,
     ) -> Result<Candidate, Issue> {
-        self.stage_with::<Deferred>(project, source)
+        self.stage_with::<Deferred>(project, None, source)
+    }
+
+    /// Stage against the installed document, reusing its identity walk.
+    pub(crate) fn stage_in_session(
+        &self,
+        project: authored::Project,
+        session: Option<&authored::SessionProof>,
+        source: &str,
+    ) -> Result<Candidate, Issue> {
+        self.stage_with::<Deferred>(project, session, source)
     }
 
     pub(crate) fn stage_with<P: PreviewPath>(
         &self,
         mut project: authored::Project,
+        session: Option<&authored::SessionProof>,
         source: &str,
     ) -> Result<Candidate, Issue> {
         let id = authored::PlacementId(self.placement_id);
@@ -172,15 +184,15 @@ impl ClipOperation {
                 let muted = matches!(self.action, Action::Mute);
                 let (index, placement) = project
                     .tracks
-                    .iter_mut()
-                    .flat_map(|row| &mut row.placements)
+                    .iter()
+                    .flat_map(|row| &row.placements)
                     .enumerate()
                     .find(|(_, p)| p.id == id)
                     .ok_or_else(splice::missing)?;
                 if placement.muted == muted {
                     return Candidate::from_splice(project, source.to_owned());
                 }
-                placement.muted = muted;
+                project.placement_mut(id).ok_or_else(splice::missing)?.muted = muted;
                 project.revision = project.revision.checked_add(1).ok_or_else(|| {
                     Issue::refusal("clip.operation", "Placement revision overflow.")
                 })?;
@@ -198,7 +210,7 @@ impl ClipOperation {
                 ));
             }
         };
-        let editor = Editor::new(project, 1).map_err(Issue::from)?;
+        let editor = Editor::with_proof(project, 1, session).map_err(Issue::from)?;
         let mut gesture = editor.begin();
         gesture.push(op).map_err(Issue::from)?;
         let index = |doc: &authored::Project| {
@@ -661,7 +673,12 @@ fn execute(
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.stamp.revision, input.stamp.epoch, provisional_edit)?;
-            request.stage(std::mem::take(&mut input.document.project), &input.source)?
+            let session = input.document.session.take();
+            request.stage_in_session(
+                std::mem::take(&mut input.document.project),
+                session.as_ref(),
+                &input.source,
+            )?
         }
         _ => unreachable!(),
     };

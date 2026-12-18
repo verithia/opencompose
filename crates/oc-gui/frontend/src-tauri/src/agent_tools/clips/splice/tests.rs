@@ -245,7 +245,7 @@ fn alias_headers_use_source_ordinals_and_keep_reassigned_session_ids() {
     let source = "@track A\n  @pattern first [0 - 1] | length: q\n  @phrase second [1 - 3] | length: h // take\n@track B\n";
     let mut doc = Candidate::parse(source.to_owned()).unwrap();
     let id = PlacementId(doc.document.project.checked_last_id().unwrap() + 10);
-    doc.document.project.tracks[0].placements[1].id = id;
+    doc.document.project.tracks[0].make_mut().placements[1].id = id;
     let mut request = operation(&doc, Action::Move, 0);
     request.placement_id = id.0;
     request.track_id = Some(doc.document.project.tracks[1].id.0);

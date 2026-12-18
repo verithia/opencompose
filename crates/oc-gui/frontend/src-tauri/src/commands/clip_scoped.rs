@@ -9,6 +9,7 @@ use crate::state::{
 };
 use oc_dsl::authored::{
     ClipContent, ClipDefinition, ClipId, InstrumentClip, PlacedContent, PlacementId, Project,
+    SessionProof, Shared,
     ops::{Edit, EditError, Editor},
 };
 use serde::Deserialize;
@@ -124,10 +125,16 @@ pub(super) struct Ids {
 }
 
 impl Ids {
-    pub(super) fn for_project(project: &Project, original: ClipId) -> Result<Self, Issue> {
+    pub(super) fn for_project(
+        project: &Project,
+        original: ClipId,
+        session: Option<&SessionProof>,
+    ) -> Result<Self, Issue> {
         Ok(Self {
             original,
-            last: project.checked_last_id().map_err(|_| target())?,
+            last: project
+                .checked_last_id_with(session)
+                .map_err(|_| target())?,
         })
     }
 
@@ -141,21 +148,28 @@ impl Ids {
     }
 }
 
+/// Writing copies only this definition, and its row for an inline clip.
 pub(super) fn definition(project: &mut Project, id: ClipId) -> Result<&mut ClipDefinition, Issue> {
+    project.definition_mut(id).ok_or_else(target)
+}
+
+/// The current handle, so a later comparison can see whether an edit wrote it.
+fn handle(project: &Project, id: ClipId) -> Result<Shared<ClipDefinition>, Issue> {
     project
         .clips
-        .iter_mut()
+        .iter()
         .chain(
             project
                 .tracks
-                .iter_mut()
-                .flat_map(|row| &mut row.placements)
-                .filter_map(|p| match &mut p.content {
-                    PlacedContent::Inline(c) => Some(c.as_mut()),
+                .iter()
+                .flat_map(|row| &row.placements)
+                .filter_map(|p| match &p.content {
+                    PlacedContent::Inline(c) => Some(c),
                     _ => None,
                 }),
         )
         .find(|c| c.id == id)
+        .cloned()
         .ok_or_else(target)
 }
 
@@ -179,7 +193,11 @@ enum Source {
     Definition(usize),
 }
 
-pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepared, Issue> {
+pub(super) fn prepare(
+    mut project: Project,
+    session: Option<&SessionProof>,
+    selection: Target,
+) -> Result<Prepared, Issue> {
     let (id, clip, isolate) = match selection {
         Target::Placement { id, clip, isolate } => (id, clip, isolate),
         Target::Definition(id) => {
@@ -188,7 +206,7 @@ pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepare
                 .iter()
                 .position(|c| c.id == id)
                 .ok_or_else(target)?;
-            let ids = Ids::for_project(&project, id)?;
+            let ids = Ids::for_project(&project, id, session)?;
             return Ok(Prepared {
                 project,
                 selected: id,
@@ -231,7 +249,7 @@ pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepare
             })
             .find(|name| !names.contains(name.as_str()))
             .ok_or_else(target)?;
-        let editor = Editor::new(project, 1).map_err(operation)?;
+        let editor = Editor::with_proof(project, 1, session).map_err(operation)?;
         let mut gesture = editor.begin();
         gesture
             .push(Edit::MakeClipUnique { id, name })
@@ -239,7 +257,8 @@ pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepare
         project = editor.preview(&gesture).map_err(operation)?;
         selected = project.clips.last().ok_or_else(target)?.id;
     }
-    let ids = Ids::for_project(&project, original)?;
+    // An isolated copy has new declarations, so the proof no longer covers it.
+    let ids = Ids::for_project(&project, original, session)?;
     Ok(Prepared {
         project,
         selected,
@@ -250,6 +269,7 @@ pub(super) fn prepare(mut project: Project, selection: Target) -> Result<Prepare
 
 pub(super) fn stage(
     project: Project,
+    session: Option<&SessionProof>,
     source: &str,
     target: Target,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
@@ -259,16 +279,16 @@ pub(super) fn stage(
         selected,
         mut ids,
         source: selection,
-    } = prepare(project, target)?;
-    let before = definition(&mut project, selected)?.content.clone();
+    } = prepare(project, session, target)?;
+    let before = handle(&project, selected)?;
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
-    let after = &definition(&mut project, selected)?.content;
-    if *after == before && same_presets {
+    let after = handle(&project, selected)?;
+    if after.content == before.content && same_presets {
         return Ok(None);
     }
-    let changes = splice::Changes::between(&before, after)?;
+    let changes = splice::Changes::between(&before.content, &after.content)?;
     Candidate::from_edit(project, |canonical| {
         changes.merge(source, canonical, selection)
     })
@@ -297,19 +317,25 @@ pub(super) async fn edit_if<Permit>(
     + 'static,
     check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
 ) -> Result<EditReply, Issue> {
-    let (project, source, root) = {
+    let (project, session, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
+        let document = inner.authored.as_ref().ok_or_else(target)?;
         (
-            inner.authored.as_ref().ok_or_else(target)?.project.clone(),
+            document.project.clone(),
+            document.session.clone(),
             inner.dsl_source.clone(),
             project_root(&inner),
         )
     };
     let next = run_blocking(move || {
-        Ok(stage(project, &source, selection, |doc, clip, ids| {
-            apply(doc, clip, ids, root.as_deref())
-        }))
+        Ok(stage(
+            project,
+            session.as_ref(),
+            &source,
+            selection,
+            |doc, clip, ids| apply(doc, clip, ids, root.as_deref()),
+        ))
     })
     .await
     .map_err(publication)??;

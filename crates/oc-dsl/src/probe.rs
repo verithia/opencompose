@@ -18,17 +18,20 @@ pub enum Stage {
     Validation,
     /// A complete session identity walk.
     IdentityWalk,
-    /// A project copy that duplicates every clip definition.
-    DeepClone,
+    /// A project copy. Declarations are shared until an edit changes them,
+    /// so content copies appear as [`Stage::DefinitionCopy`].
+    ProjectClone,
     /// A copy of one clip definition's content.
     DefinitionCopy,
     /// A complete lowering of the authored project to a playback score.
     Lowering,
     /// A consumer-built index over the whole document.
     DocumentIndex,
+    /// A complete canonical rendering of the authored project as text.
+    Render,
 }
 
-const STAGES: usize = 7;
+const STAGES: usize = 8;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,10 +39,11 @@ pub struct Counts {
     pub parses: usize,
     pub validations: usize,
     pub identity_walks: usize,
-    pub deep_clones: usize,
+    pub project_clones: usize,
     pub definition_copies: usize,
     pub lowerings: usize,
     pub document_indexes: usize,
+    pub renders: usize,
 }
 
 impl Counts {
@@ -48,19 +52,21 @@ impl Counts {
             parses,
             validations,
             identity_walks,
-            deep_clones,
+            project_clones,
             definition_copies,
             lowerings,
             document_indexes,
+            renders,
         ] = values;
         Self {
             parses,
             validations,
             identity_walks,
-            deep_clones,
+            project_clones,
             definition_copies,
             lowerings,
             document_indexes,
+            renders,
         }
     }
 }
@@ -220,7 +226,10 @@ mod tests {
     fn a_scope_counts_its_own_and_carried_work_only() {
         let project = crate::authored::parse("@clip c\n  - x | preset: p\n    C4 q\n@preset p | source: builtin\n@track t\n  clip: c [0 - 1]").unwrap();
         let outer = scope();
-        let copy = project.clone();
+        let mut copy = project.clone();
+        // The copy shares its definitions until one is written.
+        copy.clips[0].make_mut().color = Some("red".into());
+        copy.clips[0].make_mut().color = Some("blue".into());
         let carried = carry();
         std::thread::spawn(move || carried.run(|| copy.checked_last_id().unwrap()))
             .join()
@@ -240,7 +249,7 @@ mod tests {
             Counts {
                 parses: 1,
                 identity_walks: 1,
-                deep_clones: 1,
+                project_clones: 1,
                 definition_copies: 1,
                 ..Counts::default()
             }

@@ -201,7 +201,7 @@ impl Reader {
                 name: n,
             })
         } else {
-            PlacedContent::Inline(Box::new(self.clip(symbol, props, line)?))
+            PlacedContent::Inline(Shared::new(self.clip(symbol, props, line)?))
         };
         let placement = Placement {
             id,

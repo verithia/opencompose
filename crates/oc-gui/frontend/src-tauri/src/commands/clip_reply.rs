@@ -2,7 +2,7 @@
 //! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
 use crate::state::clip_document::{same_clip, same_placement, source_edits};
-use oc_dsl::ast::AudioClip;
+use oc_dsl::{ast::AudioClip, authored::Shared};
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
 
@@ -202,15 +202,21 @@ impl Patch {
                     &new.tracks,
                     |x| x.id,
                     |a, b| {
-                        a.placements
-                            .iter()
-                            .zip(&b.placements)
-                            .all(|(a, b)| same_placement(a, b))
+                        Shared::ptr_eq(a, b)
+                            || a.placements
+                                .iter()
+                                .zip(&b.placements)
+                                .all(|(a, b)| same_placement(a, b))
                     },
                 ),
                 presets: Slots::nested(&old.presets, &new.presets, |x| x.id, |_, _| true),
                 buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
-                definitions: Slots::nested(&old.clips, &new.clips, |x| x.id, same_clip),
+                definitions: Slots::nested(
+                    &old.clips,
+                    &new.clips,
+                    |x| x.id,
+                    |a, b| Shared::ptr_eq(a, b) || same_clip(a, b),
+                ),
             };
             let mut track_index = None;
             let placements = authored
@@ -373,7 +379,7 @@ impl From<ProjectSnapshot> for EditReply {
                 }
                 let authored = &mut document.project;
                 for (row, slots) in &p.placements {
-                    slots.take(&mut authored.tracks[*row].placements);
+                    slots.take(&mut authored.tracks[*row].make_mut().placements);
                 }
                 columns.headers.omit_authored(authored);
                 columns.tracks.take(&mut authored.tracks);

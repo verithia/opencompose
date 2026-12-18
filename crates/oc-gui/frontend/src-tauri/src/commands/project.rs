@@ -491,17 +491,18 @@ pub(crate) async fn apply_clip_operation(
     request: crate::agent_tools::clips::ClipOperation,
 ) -> Result<super::clip_reply::EditReply, String> {
     let revision = request.expected_revision.0;
-    let ((project, source), epoch) = {
+    let ((project, source), session, epoch) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         (
             request.capture(&inner).map_err(|error| error.message)?,
+            inner.authored.as_ref().and_then(|doc| doc.session.clone()),
             inner.content_epoch,
         )
     };
     let next = run_blocking(move || {
         request
-            .stage(project, &source)
+            .stage_in_session(project, session.as_ref(), &source)
             .map_err(|error| error.message)
     })
     .await?;

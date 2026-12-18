@@ -195,23 +195,26 @@ fn counted(kind: Kind) -> Counts {
     counts
 }
 
-fn expect(
-    parses: usize,
-    validations: usize,
-    identity_walks: usize,
-    deep_clones: usize,
-    definition_copies: usize,
-    lowerings: usize,
-    document_indexes: usize,
-) -> Counts {
+fn expect(counts: [usize; 8]) -> Counts {
+    let [
+        parses,
+        validations,
+        identity_walks,
+        project_clones,
+        definition_copies,
+        lowerings,
+        document_indexes,
+        renders,
+    ] = counts;
     Counts {
         parses,
         validations,
         identity_walks,
-        deep_clones,
+        project_clones,
         definition_copies,
         lowerings,
         document_indexes,
+        renders,
     }
 }
 
@@ -221,15 +224,16 @@ fn expect(
     ignore = "whole-document probes count only in debug builds"
 )]
 fn ordinary_edits_do_bounded_whole_document_work() {
-    // parses, validations, identity walks, deep clones, definition copies,
-    // lowerings, document indexes
+    // parses, validations, identity walks, project clones, definition
+    // copies, lowerings, document indexes, canonical renders. A project
+    // clone shares its declarations; the edited clip is the only copy.
     let expected = [
-        (Kind::Move, expect(2, 1, 2, 3, 156, 1, 0)),
-        (Kind::Trim, expect(2, 1, 2, 3, 156, 1, 0)),
-        (Kind::Mute, expect(1, 1, 1, 2, 104, 1, 0)),
-        (Kind::LinkedNote, expect(3, 1, 2, 2, 104, 1, 0)),
-        (Kind::SampleSettings, expect(3, 1, 2, 2, 104, 1, 0)),
-        (Kind::RouteLevel, expect(3, 1, 1, 2, 104, 1, 0)),
+        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 4])),
+        (Kind::Trim, expect([2, 1, 1, 5, 0, 1, 0, 4])),
+        (Kind::Mute, expect([1, 1, 1, 4, 0, 1, 0, 4])),
+        (Kind::LinkedNote, expect([3, 1, 1, 4, 1, 1, 0, 4])),
+        (Kind::SampleSettings, expect([3, 1, 1, 4, 1, 1, 0, 4])),
+        (Kind::RouteLevel, expect([3, 1, 1, 3, 0, 1, 0, 4])),
     ];
     let actual: Vec<_> = expected
         .iter()

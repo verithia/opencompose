@@ -41,7 +41,7 @@ fn muting_the_last_use_releases_only_its_automation_and_unmute_restores_it() {
     assert_eq!(muted.tracks[0].phrases[0].events.len(), 1);
     assert!(muted.tracks[0].gain_automation.is_empty());
 
-    doc.tracks[0].placements[0].muted = false;
+    doc.tracks[0].make_mut().placements[0].muted = false;
     let live = doc.lower().unwrap();
     assert_eq!(live.tracks.len(), 2);
     let gain = &live.tracks[0].gain_automation;
@@ -49,9 +49,9 @@ fn muting_the_last_use_releases_only_its_automation_and_unmute_restores_it() {
     assert_eq!(gain[0].points[0].value.as_f64(), Some(0.5));
     assert!(live.tracks[1].gain_automation.is_empty());
 
-    doc.tracks[0].muted = true;
+    doc.tracks[0].make_mut().muted = true;
     assert_eq!(doc.lower().unwrap(), muted);
-    doc.tracks[0].muted = false;
+    doc.tracks[0].make_mut().muted = false;
     assert_eq!(doc.lower().unwrap(), live);
 }
 
@@ -88,7 +88,7 @@ fn instrument_and_insert_lanes_do_not_fall_back_to_a_same_named_bus() {
     assert_eq!(bus.gain_automation.len(), 1);
     assert_eq!(bus.gain_automation[0].points[0].value.as_f64(), Some(0.8));
 
-    doc.tracks[0].muted = false;
+    doc.tracks[0].make_mut().muted = false;
     let live = doc.lower().unwrap();
     assert_eq!(live.tracks[0].automation_count(), 1);
     let insert = live
@@ -128,7 +128,7 @@ fn preset_lanes_follow_the_set_of_active_inheritors() {
     assert!(muted.tracks.is_empty());
     assert!(muted.buses.is_empty());
     for n in 1..=2 {
-        doc.tracks[0].placements[n - 1].muted = false;
+        doc.tracks[0].make_mut().placements[n - 1].muted = false;
         let live = doc.lower().unwrap();
         assert_eq!(live.tracks.len(), n);
         assert!(live.tracks.iter().all(|t| t.automation_count() == 1));
@@ -233,7 +233,7 @@ fn a_validated_session_proof_lowers_like_a_fresh_walk_without_validating_again()
         // The muted target makes the lane dormant only after a validation.
         assert_eq!((unproven.identity_walks, unproven.validations), (1, 1));
         assert_eq!((proven.identity_walks, proven.validations), (1, 0));
-        assert_eq!((proven.lowerings, proven.deep_clones), (1, 0));
+        assert_eq!((proven.lowerings, proven.project_clones), (1, 0));
     }
 }
 
@@ -251,12 +251,13 @@ fn an_unvalidated_session_proof_still_refuses_an_invalid_dormant_receiver() {
 }
 
 #[test]
-fn a_failed_session_walk_returns_the_project_with_the_lowering_error() {
+fn a_failed_session_walk_returns_the_project_unchanged() {
     use oc_dsl::authored::{TrackId, lowering::Checked};
     let mut doc = checked(DORMANT);
-    doc.tracks[1].id = TrackId(doc.tracks[0].id.0);
-    let Err((project, LowerError::InvalidProject)) = Checked::new(doc.clone()) else {
+    doc.tracks[1].make_mut().id = TrackId(doc.tracks[0].id.0);
+    let Err(project) = Checked::new(doc.clone()) else {
         panic!("duplicate identities pass the session walk")
     };
-    assert_eq!(project, doc);
+    assert_eq!(*project, doc);
+    assert!(matches!(doc.lower(), Err(LowerError::InvalidProject)));
 }

@@ -470,7 +470,7 @@ fn formatting_edit_projects_the_installed_ids_and_preserves_unchanged_columns() 
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
     let mut live = Candidate::parse(SONG.into()).unwrap();
-    live.document.project.tracks[0].id = TrackId(900);
+    live.document.project.tracks[0].make_mut().id = TrackId(900);
     live.document.project.identity_high_water = 900;
     let before =
         commands::install_clip_project(&mut inner, dir.path().join("Song.ocp"), live, true)

@@ -464,7 +464,7 @@ fn stage_automation(
             "Choose a positive automation range.",
         ));
     }
-    let mut ids = Ids::for_project(&project, ClipId(0))?;
+    let mut ids = Ids::for_project(&project, ClipId(0), None)?;
     let track = TrackId(ids.next()?);
     let placement = PlacementId(ids.next()?);
     let clip_id = ClipId(ids.next()?);
@@ -497,7 +497,7 @@ fn stage_automation(
         amount: None,
         points: vec![point],
     };
-    project.tracks.push(TrackRow {
+    project.tracks.push(oc_dsl::authored::Shared::new(TrackRow {
         id: track,
         name: row_name,
         color: None,
@@ -505,7 +505,7 @@ fn stage_automation(
         placements: vec![Placement {
             id: placement,
             name: None,
-            content: PlacedContent::Inline(Box::new(ClipDefinition {
+            content: PlacedContent::Inline(oc_dsl::authored::Shared::new(ClipDefinition {
                 id: clip_id,
                 name: clip_name,
                 color: None,
@@ -531,7 +531,7 @@ fn stage_automation(
             stereo_offset: None,
             muted: false,
         }],
-    });
+    }));
     Candidate::from_edit(project, |canonical| append_row(source, canonical))
 }
 

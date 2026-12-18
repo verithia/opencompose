@@ -45,6 +45,10 @@ pub struct ClipDocument {
     pub playback_gap: Option<PlaybackGap>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dormant_hosted_automation: Vec<authored::ClipId>,
+    /// The identity walk from preparation, reused by the next edit while it
+    /// still covers the project's declarations.
+    #[serde(skip)]
+    pub(crate) session: Option<authored::SessionProof>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -206,6 +210,10 @@ impl ClipDocument {
         {
             return false;
         }
+        // Equal declarations, compared by handle first, write the same text.
+        if self.project.same_declarations(&other.project) {
+            return true;
+        }
         authored::serialize(&self.project) == authored::serialize(&other.project)
     }
 
@@ -331,9 +339,8 @@ impl VerifiedSource {
     }
 }
 
-/// A candidate after its single identity walk, or the project and the
-/// error that walk reported.
-type Session = Result<Checked, (authored::Project, LowerError)>;
+/// A candidate after its single identity walk, or the project that failed it.
+type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
@@ -535,11 +542,17 @@ impl Candidate {
     }
 
     fn prepare_checked(checked: Session, source: String, warnings: Vec<Issue>) -> Self {
-        let (project, lowered) = match checked {
-            Ok(checked) => checked.prepare_playback(),
-            Err((project, error)) => (project, Err(error)),
+        let (project, lowered, session) = match checked {
+            Ok(checked) => {
+                let session = checked.proof();
+                let (project, lowered) = checked.prepare_playback();
+                (project, lowered, Some(session))
+            }
+            Err(project) => (*project, Err(LowerError::InvalidProject), None),
         };
-        Self::prepare_lowered(project, lowered, source, warnings)
+        let mut candidate = Self::prepare_lowered(project, lowered, source, warnings);
+        candidate.document.session = session;
+        candidate
     }
 
     fn prepare_lowered(
@@ -587,6 +600,7 @@ impl Candidate {
             document: ClipDocument {
                 canonical_digest: None,
                 inspection_targets: Default::default(),
+                session: None,
                 project,
                 playback_gap,
                 dormant_hosted_automation,

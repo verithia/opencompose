@@ -57,13 +57,13 @@ impl Project {
             return Err(RenameError::Duplicate);
         }
         reserve_name(bytes, copies, new)?;
-        for p in self
-            .tracks
-            .iter_mut()
-            .flat_map(|track| &mut track.placements)
-        {
-            if p.id == id {
-                p.name = Some(new.into())
+        for row in &mut self.tracks {
+            if row.placements.iter().any(|p| p.id == id) {
+                for p in &mut row.make_mut().placements {
+                    if p.id == id {
+                        p.name = Some(new.into())
+                    }
+                }
             }
         }
         if let Some(old) = old {
@@ -122,10 +122,10 @@ impl Project {
         reserve_name(bytes, copies, new)?;
         for c in self.definitions_mut() {
             if c.id == id {
-                new.clone_into(&mut c.name)
+                new.clone_into(&mut c.make_mut().name)
             }
         }
-        for p in self.tracks.iter_mut().flat_map(|t| &mut t.placements) {
+        for p in self.placements_mut() {
             if let PlacedContent::Shared(r) = &mut p.content
                 && r.id == Some(id)
             {
@@ -143,7 +143,10 @@ impl Project {
 
     pub(super) fn visit_clip_references(&mut self, mut visit: impl FnMut(&mut String)) {
         for c in self.definitions_mut() {
-            let reference = match &mut c.content {
+            if matches!(c.content, ClipContent::Instrument(_)) {
+                continue;
+            }
+            let reference = match &mut c.make_mut().content {
                 ClipContent::Automation(a) => address_symbol(&mut a.target),
                 ClipContent::Sample(s) => s.tune.as_mut().and_then(|t| t.reference.as_mut()),
                 ClipContent::Instrument(_) => None,
@@ -180,26 +183,75 @@ impl Project {
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = &ClipDefinition> {
-        self.clips.iter().chain(
+        self.clips.iter().map(|c| &**c).chain(
             self.tracks
                 .iter()
                 .flat_map(|t| &t.placements)
                 .filter_map(|p| match &p.content {
-                    PlacedContent::Inline(c) => Some(c.as_ref()),
+                    PlacedContent::Inline(c) => Some(&**c),
                     _ => None,
                 }),
         )
     }
-    pub(super) fn definitions_mut(&mut self) -> impl Iterator<Item = &mut ClipDefinition> {
+    /// Every definition handle. Copying happens only where a caller
+    /// writes, but reaching an inline definition copies its track row.
+    pub(super) fn definitions_mut(&mut self) -> impl Iterator<Item = &mut Shared<ClipDefinition>> {
         self.clips.iter_mut().chain(
             self.tracks
                 .iter_mut()
-                .flat_map(|t| &mut t.placements)
+                .filter(|t| {
+                    t.placements
+                        .iter()
+                        .any(|p| matches!(p.content, PlacedContent::Inline(_)))
+                })
+                .flat_map(|t| &mut t.make_mut().placements)
                 .filter_map(|p| match &mut p.content {
-                    PlacedContent::Inline(c) => Some(c.as_mut()),
+                    PlacedContent::Inline(c) => Some(c),
                     _ => None,
                 }),
         )
+    }
+
+    /// The placement with this identity. Only its own track row is copied
+    /// when another project shares it.
+    pub fn placement_mut(&mut self, id: PlacementId) -> Option<&mut Placement> {
+        let row = self
+            .tracks
+            .iter()
+            .position(|row| row.placements.iter().any(|p| p.id == id))?;
+        self.tracks[row]
+            .make_mut()
+            .placements
+            .iter_mut()
+            .find(|p| p.id == id)
+    }
+
+    /// The clip definition with this identity. Only that definition and, for
+    /// an inline clip, its track row are copied when another project shares them.
+    pub fn definition_mut(&mut self, id: ClipId) -> Option<&mut ClipDefinition> {
+        if let Some(index) = self.clips.iter().position(|c| c.id == id) {
+            return Some(self.clips[index].make_mut());
+        }
+        let row = self.tracks.iter().position(|row| {
+            row.placements
+                .iter()
+                .any(|p| matches!(&p.content, PlacedContent::Inline(c) if c.id == id))
+        })?;
+        self.tracks[row]
+            .make_mut()
+            .placements
+            .iter_mut()
+            .find_map(|p| match &mut p.content {
+                PlacedContent::Inline(c) if c.id == id => Some(c.make_mut()),
+                _ => None,
+            })
+    }
+
+    /// Every placement. Each track row is copied if another project shares it.
+    pub(super) fn placements_mut(&mut self) -> impl Iterator<Item = &mut Placement> {
+        self.tracks
+            .iter_mut()
+            .flat_map(|t| &mut t.make_mut().placements)
     }
     pub(super) fn visit_routes(&mut self, mut visit: impl FnMut(&mut Route)) {
         self.route_lists(|routes| routes.iter_mut().for_each(&mut visit))
@@ -211,10 +263,10 @@ impl Project {
             }
         };
         for bus in &mut self.buses {
-            mix(&mut bus.mix)
+            mix(&mut bus.make_mut().mix)
         }
         for c in self.definitions_mut() {
-            match &mut c.content {
+            match &mut c.make_mut().content {
                 ClipContent::Instrument(i) => {
                     for m in i.instruments.iter_mut().filter_map(|d| d.main_mix.as_mut()) {
                         mix(m)

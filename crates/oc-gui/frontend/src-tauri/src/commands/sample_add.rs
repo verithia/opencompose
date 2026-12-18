@@ -259,7 +259,7 @@ impl Ticket {
                 source,
                 track,
             } => {
-                let mut ids = Ids::for_project(&project, ClipId(0))?;
+                let mut ids = Ids::for_project(&project, ClipId(0), None)?;
                 let row = clip_create::row(&mut project, &mut ids, track, "Samples")?;
                 let name = unique_name(sample_name(name), |name| {
                     project.definitions().any(|clip| clip.name == name)
@@ -292,10 +292,10 @@ impl Ticket {
                     })),
                 };
                 let placement = PlacementId(ids.next()?);
-                let track = &mut project.tracks[row];
+                let track = project.tracks[row].make_mut();
                 track.placements.push(clip_create::placement(
                     placement,
-                    authored::PlacedContent::Inline(Box::new(clip)),
+                    authored::PlacedContent::Inline(clip.into()),
                     authored::ProjectRange {
                         start: self.authored_position(range.start)?,
                         end: self.authored_position(range.end)?,

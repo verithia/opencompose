@@ -89,27 +89,31 @@ impl LabelEdit {
         let (changed, track_index) = match self {
             TrackName { id, name } => {
                 let i = track(*id)?;
-                (replace(&mut p.tracks[i].name, name.clone()), Some(i))
+                (
+                    replace(&mut p.tracks[i].make_mut().name, name.clone()),
+                    Some(i),
+                )
             }
             TrackColor { id, color } => {
                 let i = track(*id)?;
                 (
-                    replace(&mut p.tracks[i].color, Some(color.clone())),
+                    replace(&mut p.tracks[i].make_mut().color, Some(color.clone())),
                     Some(i),
                 )
             }
             TrackMute { id, muted } => {
                 let i = track(*id)?;
-                (replace(&mut p.tracks[i].muted, *muted), Some(i))
+                (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
             }
             PlacementMute { id, muted } => {
-                let (index, placement) = p
+                let (index, _) = p
                     .tracks
-                    .iter_mut()
-                    .flat_map(|t| &mut t.placements)
+                    .iter()
+                    .flat_map(|t| &t.placements)
                     .enumerate()
                     .find(|(_, item)| item.id == *id)
                     .ok_or_else(target)?;
+                let placement = p.placement_mut(*id).ok_or_else(target)?;
                 placement_index = Some((index, *muted));
                 (replace(&mut placement.muted, *muted), None)
             }

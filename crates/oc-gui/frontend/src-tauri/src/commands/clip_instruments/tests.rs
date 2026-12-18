@@ -343,7 +343,7 @@ fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
         .clone();
     let request = change_request(&state, "linked");
     let updated = change(&state, request.clone()).unwrap();
-    let ClipContent::Instrument(score) = &mut expected.clips[0].content else {
+    let ClipContent::Instrument(score) = &mut expected.clips[0].make_mut().content else {
         panic!()
     };
     score.instruments[1].preset = "new".into();

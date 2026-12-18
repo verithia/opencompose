@@ -9,6 +9,21 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   `Editor::with_preview_document` gives a source editor the staged project and
   the checked syntax of its canonical text. Take identities from the staged
   project. A syntax range applies only to the text that produced it.
+  `Editor::with_deferred_preview` stages the same way but leaves semantic
+  validation to the caller, who validates the reopened text once and calls
+  `Deferred::validate` before reporting any failure so the editor's refusal
+  keeps precedence.
+- **Shared declarations.** Clips, track rows, presets, buses and inline clips
+  are held in `authored::Shared`, a copy-on-write handle. Copying a project
+  shares every declaration; `make_mut` copies only the one being written.
+  Equality compares handles before values, and serialization is that of the
+  inner value. `Project::placement_mut` and `Project::definition_mut` copy
+  only the owning row or clip.
+- **Proofs.** `lowering::Checked` carries one identity walk, and optionally a
+  clean validation, from staging into `prepare_playback`. A `SessionProof`
+  keeps that walk for the next edit while `Project::same_declarations` still
+  holds. `probe` counts whole-document parses, validations, walks, copies,
+  renders and lowerings in debug builds so tests can bound an edit's work.
 - **Playback.** `authored::Project::schedule` computes occurrence windows and identifies each instrument performance by placement and instrument IDs. Output resolution uses a shared port catalog for named and numbered selectors, selected outputs, insert chains, and detector receivers. Native inventory can bind names while the authored document remains independent of local plugin availability. `lower` produces the score or an explicit error if a feature cannot be represented. Never serialize that projection to save the authored document.
 - **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the engine representation. Score fixtures exercise that representation independently of the project reader.
 - **Timing and automation** (`timing`, `automation`, `formula`, `performance`):

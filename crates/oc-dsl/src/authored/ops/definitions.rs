@@ -33,7 +33,7 @@ impl Project {
         let PlacedContent::Inline(owned) = std::mem::replace(&mut p.content, r) else {
             unreachable!()
         };
-        self.clips.push(*owned);
+        self.clips.push(owned);
         Ok(())
     }
     pub(super) fn inline(&mut self, id: PlacementId) -> Result<()> {
@@ -51,12 +51,12 @@ impl Project {
             return Err(dependency(Dependency::Placement(other.id)));
         }
         let clip = self.clips.remove(index);
-        self.placed_mut(id)?.content = PlacedContent::Inline(Box::new(clip));
+        self.placed_mut(id)?.content = PlacedContent::Inline(clip);
         Ok(())
     }
     fn preset_uses(&mut self, mut visit: impl FnMut(&mut String)) {
         for c in self.definitions_mut() {
-            match &mut c.content {
+            match &mut c.make_mut().content {
                 ClipContent::Instrument(i) => {
                     for d in &mut i.instruments {
                         visit(&mut d.preset)
@@ -103,7 +103,7 @@ impl Project {
         let mut copies = 1;
         self.preset_uses(|s| copies += usize::from(*s == old));
         super::super::rename::reserve_name(bytes, copies, name)?;
-        name.clone_into(&mut self.presets[index].name);
+        name.clone_into(&mut self.presets[index].make_mut().name);
         self.preset_uses(|s| {
             if *s == old {
                 name.clone_into(s)
@@ -135,7 +135,7 @@ impl Project {
             .find(|p| p.name == entry.preset)
             .ok_or(EditError::Target)?;
         ids.reserve(copy)?;
-        let mut copy = copy.clone();
+        let mut copy = PresetDefinition::clone(copy);
         let local=self.definitions().any(|c|matches!(&c.content,ClipContent::Automation(a) if matches!(&a.target,Address::ClipParameter{clip:n,instrument,..} if *n==clip && *instrument==entry.name)));
         for c in self.definitions() {
             if let ClipContent::Automation(a) = &c.content
@@ -151,9 +151,11 @@ impl Project {
         for e in copy.effects.iter_mut().flat_map(|g| &mut g.chain) {
             e.id = EffectId(ids.next()?);
         }
-        self.presets.push(copy);
+        self.presets.push(copy.into());
         for c in self.definitions_mut() {
-            if let ClipContent::Instrument(i) = &mut c.content
+            let owns = matches!(&c.content, ClipContent::Instrument(i) if i.instruments.iter().any(|d| d.id == id));
+            if owns
+                && let ClipContent::Instrument(i) = &mut c.make_mut().content
                 && let Some(d) = i.instruments.iter_mut().find(|d| d.id == id)
             {
                 name.clone_into(&mut d.preset);
@@ -194,12 +196,12 @@ impl Project {
             .find(|c| Some(c.id) == r.id)
             .ok_or(EditError::Target)?;
         ids.reserve(copy)?;
-        let mut copy = copy.clone();
+        let mut copy = ClipDefinition::clone(copy);
         let selected = placement.name.clone();
         let old = copy.name.clone();
         self.copy_clip(&mut copy, name, ids)?;
         self.placed_mut(id)?.content = reference(&copy);
-        self.clips.push(copy);
+        self.clips.push(copy.into());
         let mut budget = Ok(());
         self.route_lists(|routes| {
             let mut additions = Vec::new();

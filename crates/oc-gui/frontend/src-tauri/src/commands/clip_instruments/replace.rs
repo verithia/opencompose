@@ -149,6 +149,7 @@ fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, 
     let name = new.name.clone();
     clip_scoped::stage(
         project,
+        None,
         source,
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         |project, selected, _| {

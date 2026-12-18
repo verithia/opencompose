@@ -36,7 +36,9 @@ pub fn for_export(
     } else {
         let mut selected = document.clone();
         for (index, row) in selected.tracks.iter_mut().enumerate() {
-            row.muted |= !rows.contains(&index);
+            if !rows.contains(&index) {
+                row.make_mut().muted = true;
+            }
         }
         Cow::Owned(selected)
     };
@@ -196,12 +198,13 @@ fn with_controllers(document: &Project, plan: &Schedule<'_>, ppq: u16) -> Result
         notes
             .tracks
             .iter_mut()
-            .flat_map(|row| &mut row.placements)
+            .flat_map(|row| &mut row.make_mut().placements)
             .filter_map(|p| match &mut p.content {
-                PlacedContent::Inline(c) => Some(c.as_mut()),
+                PlacedContent::Inline(c) => Some(c),
                 _ => None,
             }),
     ) {
+        let clip = clip.make_mut();
         let ClipContent::Instrument(content) = &mut clip.content else {
             continue;
         };
@@ -373,7 +376,7 @@ mod tests {
         // The second placement's entry chase belongs to its own performance;
         // selecting the first row no longer drags that chase into the export.
         assert!(for_export(&document, 480, ExportScope::Track(0)).is_ok());
-        document.tracks[1].muted = true;
+        document.tracks[1].make_mut().muted = true;
         assert!(for_export(&document, 480, ExportScope::Track(0)).is_ok());
     }
 }

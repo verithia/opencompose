@@ -257,7 +257,9 @@ fn wide_rational_fields_keep_the_owner_without_panicking_or_rounding() {
     let wide = Rational::new(1, i128::from(u64::MAX) + 1).unwrap();
     {
         let mut inner = state.lock_inner();
-        let placement = &mut inner.authored.as_mut().unwrap().project.tracks[0].placements[0];
+        let placement = &mut inner.authored.as_mut().unwrap().project.tracks[0]
+            .make_mut()
+            .placements[0];
         placement.offset = Some(ClipOffset::Quarters(wide));
         placement.loop_length = Some(PlaybackLength::Quarters(wide));
     }
@@ -326,7 +328,7 @@ fn oversized_event_advances_and_multimegabyte_reads_stay_inline() {
     {
         let mut inner = state.lock_inner();
         let doc = inner.authored.as_mut().unwrap();
-        let ClipContent::Instrument(body) = &mut doc.project.clips[0].content else {
+        let ClipContent::Instrument(body) = &mut doc.project.clips[0].make_mut().content else {
             panic!()
         };
         let events = &mut body.instruments[0].events;

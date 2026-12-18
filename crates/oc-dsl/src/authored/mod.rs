@@ -64,7 +64,7 @@ macro_rules! project_fields {
 
         impl Clone for Project {
             fn clone(&self)->Self{
-                crate::probe::record(crate::probe::Stage::DeepClone);
+                crate::probe::record(crate::probe::Stage::ProjectClone);
                 Self { $($field:self.$field.clone(),)+ length_spellings:self.length_spellings.clone(), identity_high_water:self.identity_high_water }
             }
         }
@@ -96,11 +96,11 @@ project_fields! {
     pub export: Option<ExportSettings>,
     pub sections: Vec<Section>,
     pub markers: Vec<Marker>,
-    pub clips: Vec<ClipDefinition>,
-    pub tracks: Vec<TrackRow>,
+    pub clips: Vec<Shared<ClipDefinition>>,
+    pub tracks: Vec<Shared<TrackRow>>,
     pub placement_groups: Vec<PlacementGroup>,
-    pub presets: Vec<PresetDefinition>,
-    pub buses: Vec<Bus>,
+    pub presets: Vec<Shared<PresetDefinition>>,
+    pub buses: Vec<Shared<Bus>>,
     pub master: Option<Master>,
     pub controls: ControlDefinitions,
 }
@@ -171,7 +171,7 @@ pub struct Placement {
 #[serde(deny_unknown_fields)]
 pub enum PlacedContent {
     Shared(ClipReference),
-    Inline(Box<ClipDefinition>),
+    Inline(Shared<ClipDefinition>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -746,6 +746,8 @@ pub struct LinkTarget {
 }
 
 mod lengths;
+mod shared;
+pub use shared::Shared;
 mod mapping;
 pub use lengths::LengthSpellings;
 mod resolve;
@@ -780,6 +782,7 @@ pub use identity::{
     reconcile_with_anchor as reconcile_identity_with_anchor,
 };
 mod session;
+pub use session::SessionProof;
 
 impl DeviceKind {
     fn token(self) -> &'static str {

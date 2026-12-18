@@ -201,7 +201,7 @@ impl Reader {
             if !names.insert(preset.name.clone()) {
                 return Err(duplicate(line.text));
             }
-            p.presets.push(preset);
+            p.presets.push(preset.into());
             self.record(line, Owner::Preset(p.presets.len() - 1));
         }
         for line in clips {
@@ -211,11 +211,11 @@ impl Reader {
                 .ok_or_else(|| expected(head, "a clip name"))?;
             let clip = self.clip(n.trim(), props, line)?;
             self.clips.insert(clip.name.clone(), clip.id);
-            p.clips.push(clip);
+            p.clips.push(clip.into());
             self.record(line, Owner::Clip(p.clips.len() - 1));
         }
         for line in tracks {
-            p.tracks.push(self.track(line)?);
+            p.tracks.push(self.track(line)?.into());
             self.record(line, Owner::Track(p.tracks.len() - 1));
         }
         names.clear();
@@ -262,7 +262,7 @@ impl Reader {
             self.record(line, Owner::Group(p.placement_groups.len() - 1));
         }
         for line in buses {
-            p.buses.push(self.bus(line)?);
+            p.buses.push(self.bus(line)?.into());
             self.record(line, Owner::Bus(p.buses.len() - 1));
         }
         if let Some(line) = master {

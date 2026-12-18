@@ -371,6 +371,7 @@ fn placement_key(placement: &Placement) -> Placement {
         PlacedContent::Inline(clip) => {
             let mut ids = HashMap::new();
             let mut next = 0;
+            let clip = clip.make_mut();
             for_each_clip_id(clip, &mut |id| {
                 next += 1;
                 ids.insert(*id, next);

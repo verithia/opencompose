@@ -561,7 +561,7 @@ impl PlacementEdit {
         let PlacedContent::Inline(clip) = &mut placement.content else {
             return Err(INVALID.into());
         };
-        ClipEdit::apply(clip, edit)
+        ClipEdit::apply(clip.make_mut(), edit)
     }
 }
 
@@ -853,11 +853,11 @@ pub(super) struct ProjectEdit {
     export: Option<ValueEdit<Option<oc_dsl::ast::ExportSettings>>>,
     sections: Option<ListEdit<Section>>,
     markers: Option<ListEdit<Marker>>,
-    clips: Option<ListEdit<ClipDefinition, ClipEdit>>,
-    tracks: Option<ListEdit<TrackRow, TrackEdit>>,
+    clips: Option<ListEdit<Shared<ClipDefinition>, ClipEdit>>,
+    tracks: Option<ListEdit<Shared<TrackRow>, TrackEdit>>,
     groups: Option<ListEdit<PlacementGroup>>,
-    presets: Option<ListEdit<PresetDefinition>>,
-    buses: Option<ListEdit<Bus>>,
+    presets: Option<ListEdit<Shared<PresetDefinition>>>,
+    buses: Option<ListEdit<Shared<Bus>>>,
     master: Option<ValueEdit<Option<Master>>>,
     controls: Option<ValueEdit<ControlDefinitions>>,
     lengths: Option<ValueEdit<LengthSpellings>>,
@@ -896,15 +896,15 @@ impl ProjectEdit {
                 &a.clips,
                 &b.clips,
                 |clip| clip.id,
-                same_clip,
-                ClipEdit::between,
+                |a, b| Shared::ptr_eq(a, b) || same_clip(a, b),
+                |a, b| ClipEdit::between(a, b),
             ),
             tracks: keyed(
                 &a.tracks,
                 &b.tracks,
                 |track| track.id,
-                track,
-                TrackEdit::between,
+                |a, b| Shared::ptr_eq(a, b) || track(a, b),
+                |a, b| TrackEdit::between(a, b),
             ),
             groups: keyed_items(
                 &a.placement_groups,
@@ -932,8 +932,12 @@ impl ProjectEdit {
         apply_field(self.export, &mut project.export);
         apply_list(self.sections, &mut project.sections, replace)?;
         apply_list(self.markers, &mut project.markers, replace)?;
-        apply_list(self.clips, &mut project.clips, ClipEdit::apply)?;
-        apply_list(self.tracks, &mut project.tracks, TrackEdit::apply)?;
+        apply_list(self.clips, &mut project.clips, |clip, edit| {
+            ClipEdit::apply(clip.make_mut(), edit)
+        })?;
+        apply_list(self.tracks, &mut project.tracks, |row, edit| {
+            TrackEdit::apply(row.make_mut(), edit)
+        })?;
         apply_list(self.groups, &mut project.placement_groups, replace)?;
         apply_list(self.presets, &mut project.presets, replace)?;
         apply_list(self.buses, &mut project.buses, replace)?;

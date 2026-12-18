@@ -283,7 +283,7 @@ fn stage(
         }
         (Node::Bus { bus_id }, Change::Gain { db }) => {
             let index = bus(&project, bus_id)?;
-            let gain = &mut project.buses[index].mix.gain;
+            let gain = &mut project.buses[index].make_mut().mix.gain;
             let old = *gain;
             set_db(gain, db, &OUTPUT_GAIN_DB)?;
             (MixOwner::Bus(index), "vol", *gain != old)
@@ -310,7 +310,10 @@ fn stage(
             let (owner, routes) = match source {
                 Source::Bus { bus_id } => {
                     let bus = bus(&project, bus_id)?;
-                    (MixOwner::Bus(bus), &mut project.buses[bus].mix.routes)
+                    (
+                        MixOwner::Bus(bus),
+                        &mut project.buses[bus].make_mut().mix.routes,
+                    )
                 }
                 Source::Sample { clip_id } => {
                     let ordinal = sample_ordinal(&project, clip_id)?;

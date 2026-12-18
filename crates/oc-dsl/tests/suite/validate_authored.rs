@@ -821,9 +821,9 @@ fn hosted_assignments_bind_by_native_id_per_device() {
         let mut valid = parse(&body.replace("\"B\"#7", "\"B\"#8")).unwrap();
         assert!(valid.validate().is_empty());
         let assignments = if let Some(p) = valid.presets.first_mut() {
-            &mut p.params
+            &mut p.make_mut().params
         } else {
-            &mut valid.buses[0].effects[0].attributes
+            &mut valid.buses[0].make_mut().effects[0].attributes
         };
         let ParameterIdentity::Hosted { id, .. } = &mut assignments[1].0 else {
             panic!()
@@ -955,7 +955,7 @@ fn zero_elapsed_points_require_extent() {
         let explicit = s.replace("lane |", "lane | length: 1q,");
         let mut d = parse_document(&explicit).unwrap();
         assert!(validate(&d).is_empty());
-        d.project.clips[0].authored_length = None;
+        d.project.clips[0].make_mut().authored_length = None;
         assert!(matches!(
             d.project.validate()[0].kind,
             FindingKind::MissingExtent

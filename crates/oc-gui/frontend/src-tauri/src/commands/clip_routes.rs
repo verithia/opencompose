@@ -97,13 +97,13 @@ impl To {
                         "Choose an unused bus name.",
                     ));
                 }
-                project.buses.push(Bus {
+                project.buses.push(oc_dsl::authored::Shared::new(Bus {
                     id: BusId(ids.next()?),
                     name: name.clone(),
                     muted: false,
                     mix: OutputMix::default(),
                     effects: Vec::new(),
-                });
+                }));
                 RouteDestination::Bus(name)
             }
         })
@@ -411,6 +411,7 @@ fn inspect(
     let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
     let prepared = clip_scoped::prepare(
         project,
+        None,
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
     )?;
     let project = prepared.project;

@@ -36,9 +36,13 @@ impl<'a> Index<'a> {
             presets: project
                 .presets
                 .iter()
-                .map(|p| (p.name.as_str(), p))
+                .map(|p| (p.name.as_str(), &**p))
                 .collect(),
-            buses: project.buses.iter().map(|b| (b.name.as_str(), b)).collect(),
+            buses: project
+                .buses
+                .iter()
+                .map(|b| (b.name.as_str(), &**b))
+                .collect(),
             clips: project
                 .definitions()
                 .map(|c| (c.name.as_str(), c))

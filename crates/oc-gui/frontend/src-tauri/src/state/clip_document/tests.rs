@@ -55,7 +55,7 @@ fn checked_editor_preview_still_validates_and_compares_its_final_source() {
 #[test]
 fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids() {
     let mut project = authored::parse(SONG).unwrap();
-    project.tracks[0].id = authored::TrackId(1000);
+    project.tracks[0].make_mut().id = authored::TrackId(1000);
     let same = Candidate::from_edit(project.clone(), |document| {
         let track = &document.project.tracks[0];
         let span = document.lines[track.id.0 as usize - 1];
@@ -71,7 +71,7 @@ fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids
     });
     assert_eq!(changed.unwrap_err().code, "authored.roundtrip");
 
-    let authored::ClipContent::Instrument(clip) = &mut project.clips[0].content else {
+    let authored::ClipContent::Instrument(clip) = &mut project.clips[0].make_mut().content else {
         panic!("Expected an instrument clip");
     };
     clip.instruments[0].preset = "absent".into();
@@ -222,7 +222,7 @@ fn authored_delta_stores_a_note_subtree_and_restores_exact_source_and_ids() {
         serde_json::to_vec(&project).unwrap(),
         serde_json::to_vec(&before.document.project).unwrap()
     );
-    project.tracks[0].id = authored::TrackId(9999);
+    project.tracks[0].make_mut().id = authored::TrackId(9999);
     assert_eq!(
         apply_history(&entry.forward, &mut project, &mut source).unwrap_err(),
         "Clip history base changed"
@@ -1803,7 +1803,7 @@ fn canonical_receipts_only_reject_differences_and_never_authorize_identity_reuse
     assert!(typed.same_content(&parsed));
 
     let mut project = parsed.project.clone();
-    project.tracks[0].placements[0].muted = true;
+    project.tracks[0].make_mut().placements[0].muted = true;
     let muted = SONG.replace("name: first", "name: first, mute");
     let mut changed = Candidate::from_splice(project, muted).unwrap().document;
     assert_ne!(typed.canonical_digest, changed.canonical_digest);
@@ -1818,4 +1818,28 @@ fn canonical_receipts_only_reject_differences_and_never_authorize_identity_reuse
             .unwrap()
             .contains_key("canonical_digest")
     );
+}
+
+#[test]
+fn shared_declarations_prove_equal_content_without_writing_either_document() {
+    use oc_dsl::probe;
+    let parsed = Candidate::parse(SONG.to_owned()).unwrap().document;
+    let mut copy = parsed.clone();
+    copy.project.revision += 1;
+    copy.project.identity_high_water += 10;
+    let scope = probe::scope();
+    assert!(parsed.same_content(&copy));
+    if probe::ENABLED {
+        assert_eq!(scope.take().renders, 0);
+    }
+    // An equal value in a new allocation is still equal content.
+    let rebuilt = parsed.project.tracks[0].as_ref().clone();
+    copy.project.tracks[0] = rebuilt.into();
+    assert!(parsed.same_content(&copy));
+    // Any changed declaration falls back to comparing the written text.
+    copy.project.tracks[0].make_mut().placements[0].muted = true;
+    assert!(!parsed.same_content(&copy));
+    if probe::ENABLED {
+        assert_eq!(scope.take().renders, 2);
+    }
 }

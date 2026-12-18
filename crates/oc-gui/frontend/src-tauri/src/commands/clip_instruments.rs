@@ -334,16 +334,18 @@ pub(super) fn add(
     let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
     let id = PresetId(ids.next()?);
     append(project, clip, ids, name.clone())?;
-    project.presets.push(PresetDefinition {
-        id,
-        name,
-        source: new.1,
-        create_from: None,
-        state: None,
-        bend_range: None,
-        params: vec![],
-        effects: vec![],
-    });
+    project
+        .presets
+        .push(oc_dsl::authored::Shared::new(PresetDefinition {
+            id,
+            name,
+            source: new.1,
+            create_from: None,
+            state: None,
+            bend_range: None,
+            params: vec![],
+            effects: vec![],
+        }));
     Ok(())
 }
 

@@ -194,12 +194,38 @@ impl Editor {
         )
     }
 
+    /// Start from a project whose earlier identity walk may still cover it.
+    pub fn with_proof(
+        project: Project,
+        history_capacity: usize,
+        proof: Option<&SessionProof>,
+    ) -> Result<Self> {
+        let last_id = project
+            .checked_last_id_with(proof)
+            .map_err(|_| EditError::Invalid)?;
+        Self::checked(
+            project,
+            history_capacity,
+            validation::Capabilities::default(),
+            last_id,
+        )
+    }
+
     pub fn with_capabilities(
         project: Project,
         history_capacity: usize,
         capabilities: validation::Capabilities,
     ) -> Result<Self> {
         let last_id = project.checked_last_id().map_err(|_| EditError::Invalid)?;
+        Self::checked(project, history_capacity, capabilities, last_id)
+    }
+
+    fn checked(
+        project: Project,
+        history_capacity: usize,
+        capabilities: validation::Capabilities,
+        last_id: u64,
+    ) -> Result<Self> {
         if history_capacity == 0 {
             return Err(EditError::Limit);
         }
@@ -293,12 +319,12 @@ impl Editor {
             candidate.snapshot.project.revision = actual;
         }
         candidate.snapshot.project.identity_high_water = candidate.ids.last;
-        let last_id = candidate
+        let ids = candidate
             .snapshot
             .project
-            .checked_last_id()
+            .walk_ids()
             .map_err(|_| EditError::Invalid)?;
-        Ok((candidate, last_id))
+        Ok((candidate, ids))
     }
 
     // Only the completed gesture is a publication candidate. Intermediate
@@ -327,7 +353,7 @@ impl Editor {
         let bytes = crate::source_map::SourceLimits::default()
             .document
             .max_decoded_bytes;
-        let (candidate, last_id) = self.stage_session(gesture, bytes)?;
+        let (candidate, ids) = self.stage_session(gesture, bytes)?;
         let project = candidate.snapshot.project;
         let eager = !self.capabilities.is_unknown();
         if eager {
@@ -335,7 +361,7 @@ impl Editor {
         }
         let deferred = Deferred {
             editor: self,
-            checked: lowering::Checked::from_walk(project, last_id),
+            checked: lowering::Checked::from_walk(project, ids),
             validated: eager,
         };
         let project = deferred.checked.project();
@@ -498,7 +524,7 @@ impl Project {
     }
     fn placed_mut(&mut self, id: PlacementId) -> Result<&mut Placement> {
         let (t, i) = self.locate(id)?;
-        Ok(&mut self.tracks[t].placements[i])
+        Ok(&mut self.tracks[t].make_mut().placements[i])
     }
 }
 

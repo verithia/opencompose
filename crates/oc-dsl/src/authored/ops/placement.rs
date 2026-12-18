@@ -115,10 +115,12 @@ impl Candidate {
             GroupOperation::Range
         };
         let affected = affected(project, id, operation, scope)?;
+        // Copy only the rows that hold an affected placement.
         for p in project
             .tracks
             .iter_mut()
-            .flat_map(|t| &mut t.placements)
+            .filter(|t| t.placements.iter().any(|p| affected.contains(&p.id)))
+            .flat_map(|t| &mut t.make_mut().placements)
             .filter(|p| affected.contains(&p.id))
         {
             let (start, period, _) = clock.span(p)?;
@@ -146,12 +148,14 @@ impl Candidate {
         if let Change::Move(to) = change
             && project.tracks[row].id != to
         {
-            let placement = project.tracks[row].placements.remove(index);
-            project
+            let destination = project
                 .tracks
-                .iter_mut()
-                .find(|t| t.id == to)
-                .ok_or(EditError::Target)?
+                .iter()
+                .position(|t| t.id == to)
+                .ok_or(EditError::Target)?;
+            let placement = project.tracks[row].make_mut().placements.remove(index);
+            project.tracks[destination]
+                .make_mut()
                 .placements
                 .push(placement);
         }
@@ -267,7 +271,7 @@ impl Candidate {
             doc.share(id)?
         }
         let (t, i) = doc.locate(id)?;
-        let left = &mut doc.tracks[t].placements[i];
+        let left = &mut doc.tracks[t].make_mut().placements[i];
         let (start, period, total) = self.clock.span(left)?;
         let split = self.clock.at(at)?;
         let length = split.checked_sub(start)?;
@@ -310,7 +314,7 @@ impl Candidate {
         left.fades.fade_out_curve = None;
         right.fades.fade_in = None;
         right.fades.fade_in_curve = None;
-        doc.tracks[t].placements.insert(i + 1, right);
+        doc.tracks[t].make_mut().placements.insert(i + 1, right);
         Ok(())
     }
 
@@ -334,12 +338,12 @@ impl Candidate {
             }
             if let PlacedContent::Inline(c) = &mut copy.content {
                 let name = format!("{}_{}", c.name, copy.id.0);
-                doc.copy_clip(c, &name, &mut self.ids)?;
+                doc.copy_clip(c.make_mut(), &name, &mut self.ids)?;
             }
             for end in [&mut copy.pass.start, &mut copy.pass.end] {
                 *end = position(self.clock.at(end)?.checked_add(delta)?)?;
             }
-            doc.tracks[row].placements.push(copy)
+            doc.tracks[row].make_mut().placements.push(copy)
         }
         if scope == Scope::Linked {
             let mut groups = vec![];

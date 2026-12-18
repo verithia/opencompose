@@ -24,13 +24,13 @@ impl Patch {
                 let Some((_, slots)) = rows.next_if(|(index, _)| *index == i) else {
                     return row.clone();
                 };
-                authored::TrackRow {
+                oc_dsl::authored::Shared::new(authored::TrackRow {
                     id: row.id,
                     name: row.name.clone(),
                     color: row.color.clone(),
                     muted: row.muted,
                     placements: slots.selected(&row.placements),
-                }
+                })
             })
             .collect();
         let mut result = ClipDocument {
@@ -54,6 +54,7 @@ impl Patch {
                 clips: columns.definitions.selected(&project.clips),
             },
             inspection_targets: Default::default(),
+            session: None,
             playback_gap: doc.playback_gap.clone(),
             dormant_hosted_automation: if self.reuse_dormant {
                 vec![]

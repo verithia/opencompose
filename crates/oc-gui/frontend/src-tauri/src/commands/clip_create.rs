@@ -152,13 +152,13 @@ pub(super) fn row(
     }
     let names: HashSet<&str> = project.tracks.iter().map(|row| row.name.as_str()).collect();
     let name = unique_name(label, |name| names.contains(name));
-    project.tracks.push(TrackRow {
+    project.tracks.push(oc_dsl::authored::Shared::new(TrackRow {
         id: TrackId(ids.next()?),
         name,
         color: None,
         muted: false,
         placements: vec![],
-    });
+    }));
     Ok(project.tracks.len() - 1)
 }
 
@@ -240,7 +240,7 @@ pub(super) fn stage(
         source => source,
     };
     let start = musical_start(&project, start.as_deref().ok_or_else(target)?)?;
-    let mut ids = Ids::for_project(&project, ClipId(0))?;
+    let mut ids = Ids::for_project(&project, ClipId(0), None)?;
     let (presets, clips) = (project.presets.len(), project.clips.len());
     let mut add_master = false;
     let (clip_id, length, name) = if let Source::Reuse { clip_id } = source {
@@ -281,13 +281,15 @@ pub(super) fn stage(
             .collect();
         let name = unique_name(label, |name| names.contains(name));
         let clip_id = ClipId(ids.next()?);
-        project.clips.push(ClipDefinition {
-            id: clip_id,
-            name: name.clone(),
-            color: None,
-            authored_length: Some(length),
-            content,
-        });
+        project
+            .clips
+            .push(oc_dsl::authored::Shared::new(ClipDefinition {
+                id: clip_id,
+                name: name.clone(),
+                color: None,
+                authored_length: Some(length),
+                content,
+            }));
         if let Some(instrument) = instrument {
             clip_instruments::add(&mut project, clip_id, &mut ids, instrument, font)?;
         }
@@ -298,7 +300,7 @@ pub(super) fn stage(
     let end = start
         .checked_add(length)
         .map_err(|error| range_error(error.to_string()))?;
-    project.tracks[row].placements.push(placement(
+    project.tracks[row].make_mut().placements.push(placement(
         placement_id,
         PlacedContent::Shared(ClipReference {
             name,

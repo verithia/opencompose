@@ -45,16 +45,16 @@ pub(super) fn stage(
     };
     let names: HashSet<&str> = project.tracks.iter().map(|row| row.name.as_str()).collect();
     let name = super::sample_market::unique_name(label, |name| names.contains(name));
-    let track_id = TrackId(Ids::for_project(&project, ClipId(0))?.next()?);
+    let track_id = TrackId(Ids::for_project(&project, ClipId(0), None)?.next()?);
     project.tracks.insert(
         index,
-        TrackRow {
+        oc_dsl::authored::Shared::new(TrackRow {
             id: track_id,
             name,
             color: None,
             muted: false,
             placements: Vec::new(),
-        },
+        }),
     );
     project.revision = project
         .revision

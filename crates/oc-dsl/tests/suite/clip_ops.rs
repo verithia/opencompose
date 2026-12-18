@@ -750,3 +750,85 @@ fn a_deferred_preview_validates_only_when_asked_and_refuses_like_a_preview() {
         }
     }
 }
+
+#[test]
+fn a_session_proof_covers_only_the_declarations_it_walked() {
+    use oc_dsl::probe;
+    let mut project = parse(SHARED).unwrap();
+    project.identity_high_water = 0;
+    let proof = SessionProof::new(&project).unwrap();
+    let last = project.checked_last_id().unwrap();
+    assert_eq!(proof.last_id_for(&project), Some(last));
+
+    // Revision and watermark are not declarations.
+    let mut copy = project.clone();
+    copy.revision += 3;
+    copy.identity_high_water = last + 40;
+    assert_eq!(proof.last_id_for(&copy), Some(last + 40));
+
+    // An equal value in a separate allocation is still covered.
+    let row = copy.tracks[0].as_ref().clone();
+    copy.tracks[0] = row.into();
+    assert_eq!(proof.last_id_for(&copy), Some(last + 40));
+
+    // Any changed, added or respelled declaration needs a new walk.
+    let mut moved = project.clone();
+    moved.tracks[0].make_mut().placements[1].name = Some("c".into());
+    assert_eq!(proof.last_id_for(&moved), None);
+    let mut added = project.clone();
+    let clip = added.clips[0].as_ref().clone();
+    added.clips.push(clip.into());
+    assert_eq!(proof.last_id_for(&added), None);
+    let mut grouped = project.clone();
+    grouped.placement_groups.clear();
+    grouped.tracks.pop();
+    assert_eq!(proof.last_id_for(&grouped), None);
+
+    let scope = probe::scope();
+    Editor::with_proof(copy.clone(), 2, Some(&proof)).unwrap();
+    let covered = scope.take();
+    Editor::with_proof(moved, 2, Some(&proof)).unwrap();
+    let uncovered = scope.take();
+    if probe::ENABLED {
+        assert_eq!(covered.identity_walks, 0);
+        assert_eq!(uncovered.identity_walks, 1);
+    }
+
+    // A proof never certifies an invalid copy of the same shape.
+    let mut duplicate = project.clone();
+    let id = duplicate.tracks[0].placements[0].id;
+    duplicate.tracks[0].make_mut().placements[1].id = id;
+    assert_eq!(proof.last_id_for(&duplicate), None);
+    assert!(Editor::with_proof(duplicate, 2, Some(&proof)).is_err());
+}
+
+#[test]
+fn a_move_copies_only_the_rows_it_changes() {
+    use oc_dsl::probe;
+    let e = editor(SHARED);
+    let id = first(&e).id;
+    let to = e.project().tracks[1].id;
+    let g = gesture(
+        &e,
+        vec![Edit::Move {
+            id,
+            to,
+            start: at(20),
+            scope: Scope::Single,
+        }],
+    );
+    let scope = probe::scope();
+    let moved = e.preview(&g).unwrap();
+    let counts = scope.take();
+    assert!(Shared::ptr_eq(&moved.clips[0], &e.project().clips[0]));
+    assert!(!Shared::ptr_eq(&moved.tracks[0], &e.project().tracks[0]));
+    assert!(!Shared::ptr_eq(&moved.tracks[1], &e.project().tracks[1]));
+    if probe::ENABLED {
+        assert_eq!(counts.definition_copies, 0);
+        assert_eq!((counts.identity_walks, counts.validations), (1, 1));
+    }
+    assert_eq!(
+        serde_json::to_value(&moved).unwrap()["tracks"][1]["placements"][0]["id"],
+        serde_json::json!(id.0)
+    );
+}
