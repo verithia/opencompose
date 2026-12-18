@@ -115,8 +115,8 @@ impl Marker {
         }
     }
 
-    /// Record this marker in a history directory.
-    pub fn write(&self, dir: &Path) -> io::Result<()> {
+    /// Record this marker in a history directory. Returns the bytes written.
+    pub fn write(&self, dir: &Path) -> io::Result<u64> {
         write_marker(dir, self)
     }
 }
@@ -132,17 +132,28 @@ pub(crate) fn read_marker(dir: &Path) -> Option<Marker> {
         .filter(|marker| marker.version == MARKER_VERSION)
 }
 
-fn write_marker(dir: &Path, marker: &Marker) -> io::Result<()> {
+fn write_marker(dir: &Path, marker: &Marker) -> io::Result<u64> {
     crate::private_fs::ensure_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(marker).map_err(io::Error::other)?;
-    crate::private_fs::write_atomic(&dir.join(MARKER), &bytes)
+    crate::private_fs::write_atomic(&dir.join(MARKER), &bytes)?;
+    Ok(bytes.len() as u64)
+}
+
+/// The length of a file in a history directory; a missing one has none.
+fn file_len(path: &Path) -> io::Result<u64> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 /// Start an empty history at `project`'s directory. The marker carries no
 /// fingerprint, so an open never adopts another project's history by content.
 pub(crate) fn reset(project: &Path) -> io::Result<()> {
     discard(project)?;
-    Marker::new(project, None).write(&dir_for(project))
+    Marker::new(project, None).write(&dir_for(project))?;
+    Ok(())
 }
 
 /// Remove `project`'s history directory.
@@ -439,6 +450,10 @@ pub struct Journal {
     applied: usize,
     head: Option<String>,
     entries_len: u64,
+    /// Lengths of `state.json` and `project.json`, kept beside `entries_len`
+    /// so the space the history occupies never needs a directory walk.
+    state_len: u64,
+    marker_len: u64,
 }
 
 impl Journal {
@@ -450,6 +465,8 @@ impl Journal {
             applied: 0,
             head: None,
             entries_len: 0,
+            state_len: 0,
+            marker_len: 0,
         }
     }
 
@@ -460,14 +477,12 @@ impl Journal {
         let dir = dir_for(project);
         recover_and_sweep(&dir)?;
         crate::private_fs::ensure_dir(&dir)?;
-        if read_marker(&dir).is_none() {
-            write_marker(&dir, &Marker::new(project, None))?;
-        }
-        let entries_len = match std::fs::metadata(dir.join(ENTRIES)) {
-            Ok(meta) => meta.len(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
+        let marker_len = match read_marker(&dir) {
+            Some(_) => file_len(&dir.join(MARKER))?,
+            None => write_marker(&dir, &Marker::new(project, None))?,
         };
+        let entries_len = file_len(&dir.join(ENTRIES))?;
+        let state_len = file_len(&dir.join(STATE))?;
         let mut rows = Vec::new();
         match std::fs::read(dir.join(INDEX)) {
             Ok(bytes) => {
@@ -528,6 +543,8 @@ impl Journal {
             rows,
             head,
             entries_len,
+            state_len,
+            marker_len,
         })
     }
 
@@ -725,12 +742,24 @@ impl Journal {
         )?;
         self.applied = applied;
         self.head = Some(head.to_owned());
+        self.state_len = bytes.len() as u64;
         Ok(())
     }
 
-    /// Bytes the history directory occupies.
+    /// Record `marker` in this history, keeping its length current.
+    pub(crate) fn write_marker(&mut self, marker: &Marker) -> io::Result<()> {
+        self.marker_len = write_marker(&self.dir, marker)?;
+        Ok(())
+    }
+
+    /// Bytes the history occupies, from the lengths this journal wrote: the
+    /// entries file (including lines a dropped redo branch left behind), the
+    /// index, the cursor state and the marker.
     pub fn bytes(&self) -> u64 {
-        crate::project_data::dir_bytes(&self.dir)
+        self.entries_len
+            .saturating_add((self.rows.len() * ROW) as u64)
+            .saturating_add(self.state_len)
+            .saturating_add(self.marker_len)
     }
 
     /// Keep only the newest `keep` entries, never dropping one above the
@@ -755,7 +784,7 @@ impl Journal {
                 at = end;
             }
             if let Some(marker) = read_marker(&self.dir) {
-                write_marker(&staging, &marker)?;
+                fresh.marker_len = write_marker(&staging, &marker)?;
             }
             fresh.write_state(self.applied - drop, &head)
         })();
