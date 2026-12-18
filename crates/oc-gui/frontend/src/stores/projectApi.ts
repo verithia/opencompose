@@ -262,11 +262,13 @@ export const clipDetectorPorts = (base: ClipBase, receiver: DetectorReceiver) =>
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
 type ClipNoteMemberUpdate = { action: "update"; event_id: number; member: number } & ClipNoteUpdate;
-export type ClipNoteMemberChange = ClipNoteMemberUpdate | { action: "delete"; event_id: number; member: number };
+type ClipNoteInsert = { action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey;
+// A batch appends its inserts after the edited events, in request order.
+export type ClipNoteMemberChange = ClipNoteMemberUpdate | { action: "delete"; event_id: number; member: number } | ClipNoteInsert;
 export type ClipNoteChange =
   | { action: "channel"; channel: number | null }
   | { action: "delete"; event_id: number }
-  | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
+  | ClipNoteInsert
   | ClipNoteMemberUpdate
   | { action: "batch"; changes: ClipNoteMemberChange[] };
 

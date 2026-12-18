@@ -317,7 +317,7 @@ export function ClipEditor() {
           </div>
         </Show>
         <Show when={selected()}>{voice => <ClipRoll target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
-          clock={clock()} origin={origin()} length={length()} />}</Show>
+          clock={clock()} origin={origin()} length={length()} placement={item() && { id: item()!.id, start: item()!.start, end: item()!.end }} />}</Show>
       </Show>
     </div>
     </div>

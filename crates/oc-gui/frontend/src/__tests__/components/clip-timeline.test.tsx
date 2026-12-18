@@ -1173,6 +1173,8 @@ it("keeps the timeline move prompt open during composing Escape", async () => {
 
 it("keeps an inline rename while other clip edits wait, then admits Enter", async () => {
   render(() => <><Toolbar /><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  // Exact note fields describe an explicit selection.
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
   const captured = store.captureLabelEdit();
   fireEvent.contextMenu(placement(6));
   fireEvent.click(await screen.findByRole("menuitem", { name: i18n.t("arrangement.placementLabel") }));
@@ -1470,6 +1472,8 @@ it("keeps stable swatch IDs and announces and reveals each focused option separa
 it("protects the edited note from placement commands until the field is clean", async () => {
   store.setSelectedPlacementId(4);
   render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  // Exact note fields describe an explicit selection.
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
   const captured = store.captureLabelEdit();
   const field = screen.getByLabelText("Velocity");
   fireEvent.input(field, { target: { value: "86" } });
@@ -1522,6 +1526,8 @@ it("protects the edited note from placement commands until the field is clean", 
 it("allows the note form to apply and keeps its write reserved across navigation", async () => {
   store.setSelectedPlacementId(4);
   render(() => <><ClipTimeline /><ContextMenuLayer /><ClipEditor /></>);
+  // Exact note fields describe an explicit selection.
+  fireEvent.click(document.querySelector<HTMLButtonElement>(".ce-grid .ce-key")!);
   fireEvent.click(screen.getByRole("button", { name: "Note details" }));
   fireEvent.input(screen.getByLabelText("Velocity"), { target: { value: "86" } });
   let finish!: () => void;

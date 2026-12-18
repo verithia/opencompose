@@ -3,7 +3,8 @@ import { isSecondaryClick } from "../stores/gesture";
 import { gridDivision, snapQuarterToGrid } from "../stores/grid";
 import { beginPointerDrag } from "../utils/pointerDrag";
 import { holdDocumentWrite } from "../stores/documentAdmission";
-import type { ClipNoteChange, ClipNoteUpdate } from "../stores/projectApi";
+import { store } from "../stores/project";
+import type { ClipNoteChange, ClipNoteMemberChange, ClipNoteUpdate } from "../stores/projectApi";
 import { boundedQuarterText, combineQuarters, type QuarterFraction } from "../utils/clipMusic";
 
 export type Lane = string | number;
@@ -11,10 +12,17 @@ type Key = { event: number; member: number };
 type Block = { lane: Lane; start: number; duration: number };
 type Sound = Key & Block & { count: number; exactStart: QuarterFraction; exactDuration: QuarterFraction };
 type Hit = { lane: Lane; q: number };
-type Move = Block & { patch: ClipNoteUpdate };
+/** A preview block. `source` names the note it replaces so the roll can dim it. */
+export type Ghost = Block & { source?: Key };
+/** Builds a change from the roll as it is when the edit is actually sent. */
+export type Build = () => ClipNoteChange | undefined;
 export const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
+export const soundKey = (note: Key) => note.event + ":" + note.member;
+const zero: QuarterFraction = { num: 0n, den: 1n };
+const compare = (a: QuarterFraction, b: QuarterFraction) => a.num * b.den - b.num * a.den;
+export const quarters = (value: QuarterFraction) => Number(value.num) / Number(value.den);
 
-function quarterText(time: QuarterFraction, division: bigint) {
+export function quarterText(time: QuarterFraction, division: bigint) {
   const bounded = boundedQuarterText(time);
   if (bounded !== undefined) return bounded;
   const ticks = time.num * division;
@@ -23,46 +31,71 @@ function quarterText(time: QuarterFraction, division: bigint) {
   return units % division ? units + "/" + division + "q" : units / division + "q";
 }
 
-// The editor owns selection and publication. A gesture holds only local geometry
-// until release, and always settles with at most one document operation.
+/** One note edit stays a plain update only when it cannot split a chord. A
+ * position, gate or velocity belongs to the whole event, so an edited chord
+ * member moves into its own event through a batch. */
+export function settle(edits: { note: Sound; patch: ClipNoteUpdate }[]): ClipNoteChange | undefined {
+  const real = edits.filter(({ patch }) => Object.keys(patch).length);
+  if (!real.length) return;
+  const changes = real.map(({ note, patch }) =>
+    ({ action: "update" as const, event_id: note.event, member: note.member, ...patch }));
+  const [{ note, patch }] = real;
+  const shared = patch.start !== undefined || patch.duration !== undefined || patch.velocity !== undefined;
+  return real.length === 1 && (note.count === 1 || !shared) ? changes[0] : { action: "batch", changes };
+}
+
+export function removal(notes: Sound[]): ClipNoteChange | undefined {
+  if (!notes.length) return;
+  if (notes.length === 1 && notes[0].count === 1) return { action: "delete", event_id: notes[0].event };
+  return { action: "batch", changes: notes.map((n): ClipNoteMemberChange => ({
+    action: "delete", event_id: n.event, member: n.member,
+  })) };
+}
+
+// The editor owns selection and publication. A gesture holds only local
+// geometry until release. It then hands one build to the editor's queue, which
+// sends it after any earlier write and settles it as one document operation.
 export function createRollGestures<N extends Sound>(editor: {
   grid: () => HTMLElement;
   cell: (x: number, y: number) => Hit | undefined;
   roll: () => { notes: N[]; indices: Map<Lane, number>; lanes: Lane[]; end: number };
-  context: () => { generation: number };
+  /** Changes when a running gesture no longer describes the visible part. */
+  scope: () => string;
   blocked: () => boolean;
   stale: () => boolean;
   highlight: (notes: N[]) => void;
   chosen: () => N[];
   moveKey: (note: N, lane: Lane) => ClipNoteUpdate | undefined;
-  insert: (at: Hit, length: number) => ClipNoteChange;
-  submit: (change: ClipNoteChange) => Promise<void>;
+  insert: (lane: Lane, start: string, duration: string) => ClipNoteChange;
+  /** Maps notes captured now to the notes present when their edit is sent. */
+  resolve: (notes: N[]) => () => N[] | undefined;
+  submit: (build: Build) => Promise<boolean>;
 }) {
   const [tool, setTool] = createSignal<"draw" | "select">("draw");
-  const [ghosts, preview] = createSignal<Block[]>([]);
+  const [ghosts, preview] = createSignal<Ghost[]>([]);
+  const [hover, setHover] = createSignal<Block>();
   const [dragging, setDragging] = createSignal(false);
   const [erasing, erase] = createSignal(new Set<N>());
   const [box, marquee] = createSignal<{ left: string; width: string; top: string; height: string }>();
+  // The last drawn, resized or pressed length, reused by the next drawn note.
+  const [brush, setBrush] = createSignal<QuarterFraction>();
   let cancel: (() => void) | undefined;
   let pending = 0;
 
   function remove(notes: N[]) {
     if (!notes.length || editor.blocked()) return;
-    if (notes.length === 1 && notes[0].count === 1) {
-      void editor.submit({ action: "delete", event_id: notes[0].event });
-    } else {
-      void editor.submit({ action: "batch", changes: notes.map(n => ({
-        action: "delete", event_id: n.event, member: n.member,
-      })) });
-    }
+    const later = editor.resolve(notes);
+    void editor.submit(() => { const current = later(); return current && removal(current); });
   }
 
   function start(e: PointerEvent, cursor: string, move: (hit: Hit, x: number, y: number) => void,
-    finish: () => ClipNoteChange | undefined) {
-    const owner = editor.context();
-    const unlock = holdDocumentWrite(() => owner.generation === editor.context().generation);
+    finish: () => Build | undefined) {
+    const owner = editor.scope();
+    const generation = store.documentIdentity().generation;
+    const unlock = holdDocumentWrite(() => generation === store.documentIdentity().generation);
     setDragging(true);
-    const current = () => owner === editor.context() && !editor.stale();
+    setHover(undefined);
+    const current = () => owner === editor.scope() && !editor.stale();
     cancel = beginPointerDrag({
       element: e.currentTarget as Element, pointerId: e.pointerId, cursor,
       onMove(x, y) {
@@ -78,13 +111,30 @@ export function createRollGestures<N extends Sound>(editor: {
         setDragging(false);
         const epoch = ++pending;
         try {
-          const change = hit && finish();
-          if (change) {
-            void editor.submit(change).finally(() => { if (epoch === pending) preview([]); });
-          } else preview([]);
+          const build = hit ? finish() : undefined;
+          // The ghost stays until the queued edit settles, so the result
+          // never flickers back to the old position before publication.
+          if (build) void editor.submit(build).then(() => { if (epoch === pending) preview([]); });
+          else preview([]);
         } finally { erase(new Set<N>()); marquee(undefined); unlock(); }
       },
     });
+  }
+
+  function cellStart(q: number, end: number, division: number) {
+    return Math.max(0, Math.min(Math.floor(q * division + 1e-9), Math.ceil(end * division - 1e-9) - 1));
+  }
+
+  function track(e: PointerEvent) {
+    if (tool() !== "draw" || dragging() || e.buttons || editor.blocked() || e.target !== editor.grid()) {
+      setHover(undefined);
+      return;
+    }
+    const hit = editor.cell(e.clientX, e.clientY);
+    if (!hit) { setHover(undefined); return; }
+    const division = gridDivision();
+    const length = brush() ?? { num: 1n, den: BigInt(division) };
+    setHover({ lane: hit.lane, start: cellStart(hit.q, editor.roll().end, division) / division, duration: quarters(length) });
   }
 
   function down(e: PointerEvent, note?: N) {
@@ -104,7 +154,11 @@ export function createRollGestures<N extends Sound>(editor: {
         const n = notes.find(n => n.lane === lane && n.start <= q && n.start + n.duration > q);
         if (n && !marked.has(n)) { marked.add(n); erase(new Set(marked)); }
       };
-      start(e, "not-allowed", mark, () => { remove([...marked]); return undefined; });
+      start(e, "not-allowed", mark, () => {
+        if (!marked.size) return;
+        const later = editor.resolve([...marked]);
+        return () => { const current = later(); return current && removal(current); };
+      });
       return;
     }
     const selected = editor.chosen();
@@ -131,65 +185,96 @@ export function createRollGestures<N extends Sound>(editor: {
       return;
     }
     const division = gridDivision();
-    const snap = (q: number) => snapQuarterToGrid(q, division);
+    const den = BigInt(division);
+    const step: QuarterFraction = { num: 1n, den };
     if (!note) {
-      const length = 1 / division;
-      const draw = (hit: Hit) => preview([{ lane: hit.lane, start: Math.min(snap(hit.q), Math.max(0, end - length)), duration: length }]);
-      draw(from);
-      start(e, "crosshair", draw, () => {
-        const block = ghosts()[0];
-        return editor.insert({ lane: block.lane, q: block.start }, length);
+      // A press writes one note at the grid cell under the pointer with the
+      // last length. Dragging sideways sets the length; vertically, the key.
+      const units = cellStart(from.q, end, division);
+      let lane = from.lane;
+      let length = brush() ?? step;
+      let stretched = false;
+      const show = () => preview([{ lane, start: units / division, duration: quarters(length) }]);
+      show();
+      start(e, "crosshair", (hit, x) => {
+        lane = hit.lane;
+        if (stretched || Math.abs(x - e.clientX) >= 3) {
+          stretched = true;
+          const last = Math.max(units + 1, Math.ceil(hit.q * division - 1e-9));
+          length = { num: BigInt(last - units), den };
+        }
+        show();
+      }, () => {
+        if (stretched) setBrush(length);
+        const change = editor.insert(lane, fraction(units, division), quarterText(length, den));
+        return () => change;
       });
       return;
     }
     const group = selected.includes(note) ? [note, ...selected.filter(n => n !== note)] : [note];
     editor.highlight(group);
-    const resize = (e.target as Element).classList.contains("ce-resize");
-    let moves: Move[] = [];
-    let timing: { target: number; anchor: QuarterFraction } | undefined;
-    const measurement = (n: N) => resize ? n.duration : n.start;
-    const exact = (n: N) => resize ? n.exactDuration : n.exactStart;
-    const first = group.reduce((min, n) => measurement(n) < measurement(min) ? n : min);
-    const floor = resize ? 1 / division : 0;
-    start(e, resize ? "ew-resize" : "move", (hit, x, y) => {
-      moves = [];
-      timing = undefined;
+    const classes = (e.target as Element).classList;
+    const edge = classes.contains("ce-resize") ? "end" : classes.contains("ce-resize-start") ? "start" : undefined;
+    if (!edge) setBrush(note.exactDuration);
+    const later = editor.resolve(group);
+    const measured = (n: N) => edge === "end" ? n.duration : n.start;
+    const exact = (n: N) => edge === "end" ? n.exactDuration : n.exactStart;
+    const first = group.reduce((min, n) => measured(n) < measured(min) ? n : min);
+    const shortest = group.reduce((min, n) => n.duration < min.duration ? n : min);
+    let plan: { delta?: QuarterFraction; dy: number } | undefined;
+    start(e, edge ? "ew-resize" : "move", (hit, x, y) => {
+      plan = undefined;
       if (Math.hypot(e.clientX - x, e.clientY - y) < 4) { preview([]); return; }
       const dx = Math.abs(e.clientX - x) < 3 ? 0 : hit.q - from.q;
-      const target = snap(measurement(note) + dx);
-      const snappedDelta = target - measurement(note);
-      const limit = floor - measurement(first);
-      const delta = !dx ? 0 : Math.max(limit, snappedDelta);
-      const dy = resize ? 0 : row(hit.lane) - row(from.lane);
+      const dy = edge ? 0 : row(hit.lane) - row(from.lane);
+      let delta: QuarterFraction | undefined;
+      if (dx) {
+        const target = snapQuarterToGrid(measured(note) + dx, division);
+        delta = combineQuarters({ num: BigInt(Math.round(target * division)), den }, exact(note), -1n);
+        // Keep every onset at or after the clip start and every gate at
+        // least one grid step long, preserving the group's exact offsets.
+        const low = combineQuarters(edge === "end" ? step : zero, exact(first), -1n);
+        if (compare(delta, low) < 0) delta = low;
+        if (edge === "start") {
+          const high = combineQuarters(shortest.exactDuration, step, -1n);
+          if (compare(delta, high) > 0) delta = high;
+        }
+        if (!delta.num) delta = undefined;
+      }
       if (!delta && !dy) { preview([]); return; }
-      if (delta) timing = snappedDelta < limit
-        ? { target: Math.round(floor * division), anchor: exact(first) }
-        : { target: Math.round(target * division), anchor: exact(note) };
+      const shift = delta ? quarters(delta) : 0;
+      const blocks: Ghost[] = [];
       for (const n of group) {
         const lane = lanes[row(n.lane) + dy];
-        const patch = lane != null ? editor.moveKey(n, lane) : undefined;
-        if (!patch) { moves = []; preview([]); return; }
-        const start = n.start + (resize ? 0 : delta), duration = n.duration + (resize ? delta : 0);
-        moves.push({ lane, start, duration, patch });
+        if (lane == null || !editor.moveKey(n, lane)) { preview([]); return; }
+        blocks.push({ lane, source: n,
+          start: n.start + (edge === "end" ? 0 : shift),
+          duration: n.duration + (edge === "end" ? shift : edge === "start" ? -shift : 0) });
       }
-      preview(moves);
+      plan = { delta, dy };
+      preview(blocks);
     }, () => {
-      if (!moves.length) return;
-      const den = BigInt(division);
-      const delta = timing ? combineQuarters({ num: BigInt(timing.target), den }, timing.anchor, -1n) : undefined;
-      const changes = moves.map(({ patch }, index) => {
-        const member = group[index];
-        if (delta) {
-          const value = quarterText(combineQuarters(exact(member), delta), den);
-          if (resize) patch.duration = value;
-          else patch.start = value;
+      if (!plan) return;
+      const { delta, dy } = plan;
+      if (edge && delta) setBrush(combineQuarters(note.exactDuration, delta, edge === "end" ? 1n : -1n));
+      return () => {
+        const current = later();
+        if (!current) return;
+        const { lanes: rows, indices: index } = editor.roll();
+        const edits: { note: N; patch: ClipNoteUpdate }[] = [];
+        for (const n of current) {
+          const lane = rows[index.get(n.lane)! + dy];
+          const patch = lane == null ? undefined : editor.moveKey(n, lane);
+          if (!patch) return;
+          if (delta && edge !== "end") patch.start = quarterText(combineQuarters(n.exactStart, delta), den);
+          if (delta && edge) patch.duration = quarterText(combineQuarters(n.exactDuration, delta, edge === "end" ? 1n : -1n), den);
+          edits.push({ note: n, patch });
         }
-        return { action: "update" as const, event_id: member.event, member: member.member, ...patch };
-      });
-      return changes.length === 1 && (note.count === 1 || (!changes[0].start && !changes[0].duration))
-        ? changes[0] : { action: "batch", changes };
+        return settle(edits);
+      };
     });
   }
-  return { down, dragging, ghosts, box, erasing, remove, tool, setTool,
-    cancel() { cancel?.(); pending++; preview([]); } };
+  return { down, track, leave: () => setHover(undefined), hover, dragging, ghosts, box, erasing, remove, tool, setTool,
+    brush, setBrush,
+    cancel() { cancel?.(); pending++; preview([]); setHover(undefined); } };
 }

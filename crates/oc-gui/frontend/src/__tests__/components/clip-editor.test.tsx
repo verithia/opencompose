@@ -1026,6 +1026,13 @@ it("keeps routing accessible and preserves only surviving picks after a source e
 
 const edits = () => invokeMock.mock.calls.filter(([command]) => command === "clip_notes").map(([, args]) => args);
 function showNoteDetails() {
+  // Exact fields describe an explicit selection. Pick the first note as a
+  // keyboard user would when nothing is chosen yet.
+  const roll = document.querySelector(".ce-grid");
+  if (roll && !roll.querySelector(".ce-key[aria-pressed=true]")) {
+    const first = roll.querySelector<HTMLButtonElement>(".ce-key");
+    if (first) fireEvent.click(first);
+  }
   const toggle = button(/^Note details$/);
   if (toggle.getAttribute("aria-pressed") !== "true") fireEvent.click(toggle);
 }
@@ -1145,9 +1152,12 @@ it.each([false, true])("drops reused note IDs on direct project replacement (pen
   expect(screen.getByLabelText("MIDI channel")).toBeEnabled();
   expect(store.acceptsTerminalEdit(1)).toBe(true);
   if (pending) reply(fixture(2, true));
-  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  // A replaced document keeps no selection, so no event action can guess one.
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByRole("button", { name: /^Delete event$/ })).toBeNull();
   expect(store.documentRevision()).toBe(1);
+  fireEvent.click(button(/^C4 ·/));
   fireEvent.click(button(/^Delete event$/));
   expect(edits().at(-1).request.change).toEqual({ action: "delete", event_id: 20 });
   await waitFor(() => expect(store.documentRevision()).toBe(2));
@@ -1213,7 +1223,7 @@ it("keeps keyboard focus on a newly chosen instrument while an earlier note edit
   expect(button(/^Groove/)).toHaveFocus();
   await finish();
   expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
-  expect(button(/^Rim ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Rim ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^Groove/)).toHaveFocus();
 });
 
@@ -1300,8 +1310,10 @@ it("keeps triplet grid timing exact and keyboard edits local to the intended fie
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowDown", shiftKey: true });
   await waitFor(() => expect(store.documentRevision()).toBe(4));
   const target = { action: "update", event_id: 20, member: 0 };
+  // Onset and velocity belong to the whole chord, so editing one member splits it.
   expect(edits().map(args => args.request.change)).toEqual([
-    { ...target, start: "1/3q" }, { ...target, pitch: 61 }, { ...target, velocity: 74 },
+    { action: "batch", changes: [{ ...target, start: "1/3q" }] }, { ...target, pitch: 61 },
+    { action: "batch", changes: [{ ...target, velocity: 74 }] },
   ]);
 });
 
@@ -1320,6 +1332,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
     await waitFor(() => expect(terminalEditing()).toBe(false));
   };
   const root = render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   screen.getByLabelText("Velocity").focus();
   await probe(true);
   enter("Velocity", "128");
@@ -1353,6 +1366,7 @@ it("refuses terminal edits for unsent, rejected and seeded note or drum changes"
 
 it("keeps invalid pitch drafts editable without showing a misleading note name", () => {
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   const field = screen.getByLabelText("MIDI pitch");
   const label = field.closest("label")!;
   expect(label).toHaveTextContent("C4");
@@ -1453,6 +1467,7 @@ it("cancels inserts and unsent fields when the edit target, scope, draft or revi
   fireEvent.click(button(/^Insert note$/));
   fireEvent.click(button(/^Groove/));
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  fireEvent.click(button(/^Rim ·/));
   store.editDraft("work in progress");
   expect(button(/^Delete event$/)).toBeDisabled();
   fireEvent.keyDown(button(/^Rim ·/), { key: "Backspace" });
@@ -1525,6 +1540,7 @@ it("prevents fresh pad drags until a cancelled terminal edit releases", async ()
   const down = { button: 0, pointerId: 7, clientX: 10, clientY: 10 };
   const move = { pointerId: 7, clientX: 110, clientY: 30 };
   const { release } = await reserveEditor();
+  fireEvent.click(key);
   fireEvent.pointerDown(key, down);
   fireEvent.pointerMove(window, move);
   expect(grid.querySelector(".ce-ghost")).toBeNull();
@@ -1580,6 +1596,7 @@ it.each(["save_file", "move_project"])("reserves note editing throughout %s and 
   invokeMock.mockResolvedValueOnce({ ...fixture(), file_path: "/original.ocp" });
   await store.initProject();
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   let refuse!: (error: Error) => void;
   invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
   const saving = command === "save_file" ? store.saveFile("/copy.ocp") : store.moveProject("/copy.ocp");
@@ -1794,6 +1811,7 @@ it("reveals the latest instrument's note when its hidden column opens, then resp
     fireEvent.click(button(/^Groove/));
     fireEvent.click(button(/^Upper/));
     const key = button(/^C4 ·/);
+    fireEvent.click(key);
     const viewport = show(key);
     expect(key).toHaveAttribute("aria-pressed", "true");
     expect(viewport.scrollLeft).toBeLessThanOrEqual(950);
@@ -2032,8 +2050,10 @@ it("does not guess a member by ordinal after an unrelated replacement with match
   render(() => <ClipEditor />);
   fireEvent.click(button(/^E4 ·/));
   store.applyPreviewSnapshot(isolatedOutput());
-  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "true");
+  // Nothing is selected rather than a guessed or default note.
+  expect(button(/^C4 ·/)).toHaveAttribute("aria-pressed", "false");
   expect(button(/^E4 ·/)).toHaveAttribute("aria-pressed", "false");
+  expect(screen.queryByRole("button", { name: /^Delete event$/ })).toBeNull();
   expect(edits()).toHaveLength(0);
 });
 
@@ -2083,6 +2103,7 @@ it("finishes a spelling-only note correction locally so it cannot hold routing",
 
 it("allows note navigation but no new edits while a routing request is pending", async () => {
   render(() => <ClipEditor />);
+  fireEvent.click(button(/^C4 ·/));
   const finish = delayNoteEdit();
   fireEvent.click(button(/^Remove send to Master/));
   expect(screen.getByLabelText("MIDI pitch")).toBeDisabled();
@@ -2093,6 +2114,7 @@ it("allows note navigation but no new edits while a routing request is pending",
   fireEvent.keyDown(button(/^E4 ·/), { key: "ArrowUp" });
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   fireEvent.click(button(/^Groove/));
+  fireEvent.click(button(/^Rim ·/));
   expect(screen.getByLabelText("Pad")).toBeDisabled();
   expect(button(/^Delete event$/)).toBeDisabled();
   await finish(fixture(2));
@@ -2300,7 +2322,7 @@ it("draws from a single press, moves before release and keeps precise entry opti
   fireEvent.pointerMove(window, at(2.24, 63));
   expect(edits()).toHaveLength(0);
   fireEvent.pointerUp(window, at(2.24, 63));
-  expect(edits()[0].request.change).toEqual({ action: "insert", pitch: 63, velocity: 96, start: "9/4q", duration: "1/4q" });
+  expect(edits()[0].request.change).toEqual({ action: "insert", pitch: 63, velocity: 96, start: "2q", duration: "1/4q" });
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   fireEvent.doubleClick(button(/^D4 ·/));
   expect(screen.getByRole("spinbutton", { name: "MIDI pitch" })).toHaveValue(62);

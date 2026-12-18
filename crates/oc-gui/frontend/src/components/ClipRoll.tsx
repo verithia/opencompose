@@ -1,19 +1,20 @@
 import { focusEditorSelection } from "../utils/editorFocus";
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSelector, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
-import { createRollGestures, fraction, type Lane } from "./ClipRollGestures";
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
+import { createRollGestures, fraction, quarterText, settle, soundKey, type Build, type Lane } from "./ClipRollGestures";
 import { createClipRollGrid } from "./ClipRollGrid";
 import "./ClipRoll.css";
 import { type DraftReader, hasClipDraft, useDocumentDraft } from "../stores/documentAdmission";
-import { gridDivision, setGridDivision, GRID_OPTIONS, gridOptionLabel, snapQuarterToGrid } from "../stores/grid";
+import { gridDivision, setGridDivision, GRID_OPTIONS, gridOptionLabel, snapQuarterToGrid, snappedQuarterText } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { presetOccurrence } from "../stores/clipInstruments";
 import { terminalEditing } from "../stores/externalProjectChanges";
-import { editClipNote, type ClipEditTarget, type ClipNoteChange, type ClipNoteUpdate } from "../stores/projectApi";
+import { editClipNote, type ClipEditTarget, type ClipNoteChange, type ClipNoteMemberChange, type ClipNoteUpdate } from "../stores/projectApi";
 import { pitchToMidi, pitchToString } from "../types/project";
-import { quarterFraction, timedSounds, type Part, type Preset, type QuarterFraction, type Step } from "../utils/clipMusic";
+import { combineQuarters, quarterFraction, timedSounds, type Part, type Preset, type QuarterFraction, type Step } from "../utils/clipMusic";
 import { midiNoteName, pitchLabel } from "../utils/keyswitches";
+import { beginPointerDrag } from "../utils/pointerDrag";
 
 import type { ProjectClock } from "../utils/projectClock";
 import { ClipNoteFields, type NoteFields } from "./ClipNoteFields";
@@ -21,12 +22,19 @@ import { ClipNoteFields, type NoteFields } from "./ClipNoteFields";
 const t = i18n.t;
 const fmt = (n: number) => Number(n.toFixed(5));
 const snapped = (q: number) => fraction(Math.round(q * gridDivision()), gridDivision());
+// Black keys sit on these semitones; the white keys around them share their rows.
+const BLACK = new Set([1, 3, 6, 8, 10]);
+const TOOL_KEYS = { draw: "D", select: "S" } as const;
 
 type Note = NoteFields & {
   event: number; member: number; count: number; lane: Lane; label: string;
   start: number; duration: number; channel?: number;
   exactStart: QuarterFraction; exactDuration: QuarterFraction;
 };
+// Copied notes keep their key and their exact offset from the earliest copy.
+type Copied = { pitch?: number; pad?: string; offset: QuarterFraction; duration: QuarterFraction; velocity?: number };
+let clipboard: Copied[] = [];
+
 interface Props {
   target: ClipEditTarget;
   part: Part;
@@ -35,6 +43,8 @@ interface Props {
   clock: ProjectClock;
   origin: number;
   length: number;
+  /** The edited placement in project quarters, when the roll shows one. */
+  placement?: { id: number; start: number; end: number };
 }
 
 function performance(props: Props) {
@@ -89,7 +99,9 @@ export function ClipRoll(props: Props) {
   const roll = createMemo(() => performance(props));
   type NotePick = Pick<Note, "event" | "member">;
   const [pick, setPick] = createSignal<NotePick & { generation: number }>();
-  const [selection, setSelection] = createSignal<{ roll: ReturnType<typeof performance>; notes: Note[] }>();
+  // A group selection names notes by identity, so it survives every
+  // republication of the same document and never outlives a replacement.
+  const [selection, setSelection] = createSignal<{ generation: number; keys: Set<string> }>();
   const select = ({ event, member }: NotePick) => {
     setSelection(undefined);
     setPick({ event, member, generation: store.documentIdentity().generation });
@@ -112,10 +124,12 @@ export function ClipRoll(props: Props) {
       if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))
         select({ event: event.id, member: current.member });
     }));
+  // Without an explicit pick nothing is selected, so Delete and the event
+  // actions never fall back to an arbitrary note.
   const selected = createMemo(() => {
     const current = pick();
-    if (!current || current.generation !== store.documentIdentity().generation) return roll().notes[0];
-    return roll().notes.find(note => note.event === current.event && note.member === current.member) ?? roll().notes[0];
+    if (!current || current.generation !== store.documentIdentity().generation) return;
+    return roll().notes.find(note => note.event === current.event && note.member === current.member);
   });
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
   const [insertion, insert] = createSignal<NoteFields>();
@@ -123,17 +137,26 @@ export function ClipRoll(props: Props) {
   const [inspecting, setInspecting] = createSignal(false);
   const chosen = createMemo(() => {
     const group = selection();
-    return group && group.roll === roll() ? group.notes : selected() ? [selected()!] : [];
+    if (group && group.generation === store.documentIdentity().generation) return roll().notes.filter(n => group.keys.has(soundKey(n)));
+    return selected() ? [selected()!] : [];
   });
   const chosenSet = createMemo(() => new Set(chosen()));
   function highlight(notes: Note[]) {
     if (notes.length) select(notes[0]);
-    setSelection({ roll: roll(), notes });
+    else setPick(undefined);
+    setSelection({ generation: store.documentIdentity().generation, keys: new Set(notes.map(soundKey)) });
   }
+  // Edits leave the roll through one queue. While an earlier edit is being
+  // published the roll still previews new gestures and sends them afterwards.
+  const [busy, setBusy] = createSignal(false);
+  const queue: { build: Build; done: (ok: boolean) => void }[] = [];
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
-  const blocked = () => terminalEditing() || store.clipMenuPending() || !!store.dslDraft() || store.documentLoadPending;
+  const hardBlocked = () => terminalEditing() || !!store.dslDraft() || store.documentLoadPending;
+  const foreignWrite = () => store.clipMenuPending() && !busy();
+  const blocked = () => hardBlocked() || store.clipMenuPending();
   const mutationBlocked = () => blocked() || hasClipDraft();
+  const editBlocked = () => hardBlocked() || foreignWrite() || hasClipDraft();
   const context = createMemo(() => ({
     // A published Save As can change only the path. Retire the old fields
     // and pointer gesture before scopedEdit reads the new publication epoch.
@@ -141,21 +164,42 @@ export function ClipRoll(props: Props) {
     target: props.target,
     part: props.part, note: selected(), draft: store.dslDraft(), division: gridDivision(),
   }));
+  // A revision published by the roll's own queue keeps the running gesture.
+  const [foreign, setForeign] = createSignal(0);
+  createEffect(on(() => store.documentRevision(), () => { if (!busy()) setForeign(v => v + 1); }, { defer: true }));
+  const scope = createMemo(() => [store.documentIdentity().generation, store.filePath(), props.target.scope,
+    props.target.placement_id, props.target.clip_id, props.part.name, gridDivision(), foreign()].join("|"));
   let viewport!: HTMLDivElement;
   let lanes!: HTMLDivElement;
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
   const gestures = createRollGestures<Note>({
-    grid: () => grid, roll, context, cell, highlight, chosen, moveKey,
-    blocked: mutationBlocked, stale: () => !!blocked() || store.documentDecisionActive(),
-    insert: ({ lane, q }, length) => ({
-      action: "insert", ...noteKey(lane), start: snapped(q), duration: snapped(length), velocity: 96,
-    }),
-    submit: commit,
+    grid: () => grid, roll, scope, cell, highlight, chosen, moveKey, resolve,
+    blocked: editBlocked, stale: () => hardBlocked() || foreignWrite() || store.documentDecisionActive(),
+    insert: (lane, start, duration) => ({ action: "insert", ...noteKey(lane), start, duration, velocity: 96 }),
+    submit,
   });
-  const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, () => roll().end);
-  useDocumentDraft(() => gestures.dragging() || undefined, "note");
-  const currentLane = createSelector(() => gestures.ghosts()[0]?.lane ?? insertion()?.pad ?? insertion()?.pitch ?? chosen()[0]?.lane);
+  const placementEnd = () => {
+    const placement = props.placement;
+    if (!placement || props.target.placement_id !== placement.id) return;
+    return { end: placement.end, min: placement.start + 1 / gridDivision(), trim: (end: number) => void trimEnd(placement.id, end) };
+  };
+  const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, () => roll().end, placementEnd);
+  const dragDraft = useDocumentDraft(() => gestures.dragging() || undefined, "note");
+  const [pressedKey, setPressedKey] = createSignal<Lane>();
+  const activeLanes = createMemo(() => {
+    const lanes = new Set<Lane>();
+    for (const ghost of gestures.ghosts()) lanes.add(ghost.lane);
+    const field = insertion();
+    if (field) lanes.add(field.pad ?? field.pitch!);
+    for (const note of chosen()) lanes.add(note.lane);
+    const hover = gestures.hover();
+    if (hover) lanes.add(hover.lane);
+    const key = pressedKey();
+    if (key != null) lanes.add(key);
+    return lanes;
+  });
+  const dragged = createMemo(() => new Set(gestures.ghosts().flatMap(ghost => ghost.source ? [soundKey(ghost.source)] : [])));
   const cancel = gestures.cancel;
   const zoom = createRollZoom(
     () => ({ viewport, grid, lanes }),
@@ -164,11 +208,16 @@ export function ClipRoll(props: Props) {
     () => cancel?.(),
   );
   const defaultLane = () => roll().pads[0] ?? 60;
+  // Roving focus follows the selection; with none, Tab reaches the grid.
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[tabindex='0']");
-  const focusNote = () => (active() ?? add)?.focus({ preventScroll: true });
-  createEffect(on(context, () => { cancel?.(); insert(undefined); }));
+  const focusNote = () => (active() ?? add ?? grid)?.focus({ preventScroll: true });
+  createEffect(on(context, () => insert(undefined)));
+  createEffect(on(scope, () => cancel?.(), { defer: true }));
   createEffect(() => { if (terminalEditing()) cancel?.(); });
-  onCleanup(() => cancel?.());
+  onCleanup(() => {
+    cancel?.();
+    for (const job of queue.splice(0)) job.done(false);
+  });
   createEffect(() => {
     const note = selected();
     // Empty parts open at the same pad or pitch as Insert.
@@ -230,7 +279,7 @@ export function ClipRoll(props: Props) {
     return roll().notes.filter(n => picked.get(n.event)?.has(n.member));
   }
   async function commit(change: ClipNoteChange, owner?: DraftReader) {
-    if (blocked() || store.documentDecisionActive()) return;
+    if (blocked() || store.documentDecisionActive()) return false;
     const before = context();
     let latest = before;
     const opener = document.activeElement;
@@ -247,35 +296,100 @@ export function ClipRoll(props: Props) {
           !!opener?.matches(":disabled") && !!panel?.contains(opener));
         return next;
       }, owner);
-      if (!ok || !viewport.isConnected || store.documentIdentity().generation !== before.generation ||
+      if (!ok) return false;
+      if (!viewport.isConnected || store.documentIdentity().generation !== before.generation ||
         latest.revision !== before.revision || props.target.placement_id !== latest.target.placement_id ||
         (latest.target.scope === "definition" && props.target.clip_id !== latest.target.clip_id) ||
-        props.part.name !== latest.part.name) return;
+        props.part.name !== latest.part.name) return true;
       // Navigation remains available during an edit. Resolve the latest pick
       // by authored order because isolating a placement replaces every ID.
       const note = latest.note;
       const prior = latest.part.events;
       const events = props.part.events;
-      if (latest === before && change.action === "batch") {
+      const inserted = change.action === "batch" && change.changes.every(op => op.action === "insert") ? change.changes.length : 0;
+        if (inserted) {
+        // A batch appends its inserts in request order after every other event.
+        const added = new Set(events.slice(-inserted).map(event => event.id));
+        highlight(roll().notes.filter(n => added.has(n.event)));
+      } else if (latest === before && change.action === "batch") {
         highlight(movedSelection(latest.part, change));
       } else if (latest === before && change.action === "insert") {
         const added = events.at(-1);
         if (added) select({ event: added.id, member: 0 });
-      } else if (note && (change.action !== "delete" || note.event !== change.event_id)) {
+      } else if (note) {
+        const deleted = deletedEvents(change, latest.part);
         let index = prior.findIndex(e => e.id === note.event);
-        // Delete either leaves a rest in place or removes one event.
-        if (change.action === "delete" && events.length < prior.length &&
-          prior.findIndex(e => e.id === change.event_id) < index) index--;
-        if (events[index]) select({ event: events[index].id, member: note.member });
+        // Delete either leaves rests in place or removes whole events.
+        if (deleted.size && events.length === prior.length - deleted.size)
+          index -= prior.slice(0, index).filter(e => deleted.has(e.id)).length;
+        if (!deleted.has(note.event) && events[index]) select({ event: events[index].id, member: note.member });
       }
       insert(undefined);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
+      return true;
     } catch (error) {
-      if (context() === before) store.setError((error as { message?: string })?.message ?? String(error));
+      // A later selection or queued gesture does not hide this refusal.
+      const current = context();
+      if (current.generation === before.generation && current.path === before.path && current.part.id === before.part.id)
+        store.setError((error as { message?: string })?.message ?? String(error));
+      return false;
     }
   }
-  function update(note: Note, patch: ClipNoteUpdate) {
-    if (Object.keys(patch).length) void commit({ action: "update", event_id: note.event, member: note.member, ...patch });
+  function deletedEvents(change: ClipNoteChange, part: Part) {
+    if (change.action === "delete") return new Set([change.event_id]);
+    const members = new Map<number, number>();
+    if (change.action !== "batch" || change.changes.some(op => op.action !== "delete")) return new Set<number>();
+    for (const op of change.changes) if (op.action === "delete") members.set(op.event_id, (members.get(op.event_id) ?? 0) + 1);
+    return new Set(part.events.filter(e => members.get(e.id) === (e.kind.Notes?.pitches.length ?? e.kind.Hits?.pads.length))
+      .map(e => e.id));
+  }
+  // Each build reads the roll when its turn comes, so a queued gesture lands
+  // on the notes as the earlier edit published them. A refused edit drops
+  // the gestures queued behind it, whose premise no longer holds.
+  let sending = 0, sentAt = 0;
+  function submit(build: Build) {
+    return new Promise<boolean>(done => {
+      queue.push({ build, done });
+      pump();
+    });
+  }
+  // A build is sent once the previous edit has published, even while that
+  // edit still restores its selection. A refused edit publishes nothing, so
+  // the queue waits for its answer and then drops what was built on it.
+  function pump() {
+    while (queue.length && !store.clipMenuPending() && (!sending || store.documentRevision() !== sentAt)) {
+      const job = queue.shift()!;
+      // A gesture started meanwhile does not hold back the edits before it.
+      const change = hardBlocked() || hasClipDraft(dragDraft) ? undefined : job.build();
+      if (!change) { job.done(false); continue; }
+      sending++;
+      sentAt = store.documentRevision();
+      setBusy(true);
+      void commit(change, dragDraft).then(ok => {
+        job.done(ok);
+        if (!ok) for (const rest of queue.splice(0)) rest.done(false);
+        if (--sending === 0) setBusy(false);
+        pump();
+      });
+    }
+  }
+  createEffect(on(() => store.clipMenuPending(), pending => { if (!pending && queue.length) queueMicrotask(pump); }));
+  // Identities survive ordinary edits. Isolating a placement copies every
+  // event in order, so an unchanged event count maps a note by position.
+  function resolve(notes: Note[]) {
+    const part = props.part;
+    const captured = notes.map(note => ({ note, index: part.events.findIndex(e => e.id === note.event) }));
+    return () => {
+      const current = roll().notes, events = props.part.events;
+      const found: Note[] = [];
+      for (const { note, index } of captured) {
+        const find = (event: number) => current.find(n => n.event === event && n.member === note.member);
+        const match = find(note.event) ?? (events.length === part.events.length && events[index] ? find(events[index].id) : undefined);
+        if (!match) return;
+        found.push(match);
+      }
+      return found;
+    };
   }
   function mappedPitch(lane: string) {
     const pad = props.preset?.source.Kit?.pads.find(p => p.name === lane);
@@ -283,7 +397,9 @@ export function ClipRoll(props: Props) {
   }
   function noteKey(key: Lane) {
     // Pitched kit notes and authored pad names belong to distinct event families.
-    const pitch = typeof key === "number" ? key : selected()?.pitch != null ? mappedPitch(key) : undefined;
+    // Without a selection the part's first note tells which family it writes.
+    const family = selected() ?? roll().notes[0];
+    const pitch = typeof key === "number" ? key : family?.pitch != null ? mappedPitch(key) : undefined;
     return pitch != null ? { pitch } : { pad: String(key) };
   }
   function beginInsert(lane?: Lane, start?: number) {
@@ -301,6 +417,95 @@ export function ClipRoll(props: Props) {
     const pitch = mappedPitch(lane);
     return pitch != null ? { pitch } : undefined;
   }
+  // Keyboard edits act on the whole selection as one batch and one undo step.
+  function shift(notes: Note[], kind: "key" | "velocity" | "time", direction: number) {
+    if (!notes.length || editBlocked()) return;
+    const division = gridDivision(), den = BigInt(division);
+    const later = resolve(notes);
+    void submit(() => {
+      const current = later();
+      if (!current) return;
+      const { lanes, indices } = roll();
+      if (kind === "key") {
+        const edits = [];
+        for (const note of current) {
+          const lane = lanes[indices.get(note.lane)! + direction];
+          const patch = lane == null ? undefined : moveKey(note, lane);
+          if (!patch) return;
+          edits.push({ note, patch });
+        }
+        return settle(edits);
+      }
+      if (kind === "velocity") return settle(current.map(note => {
+        const velocity = Math.max(1, Math.min(127, (note.velocity ?? 96) - direction));
+        return { note, patch: velocity === note.velocity ? {} : { velocity } };
+      }));
+      // The first note lands on the grid and the rest keep their exact offsets.
+      const anchor = current.reduce((min, n) => n.start < min.start ? n : min);
+      const target = snapQuarterToGrid(anchor.start + direction / division, division);
+      const delta = combineQuarters({ num: BigInt(Math.round(target * division)), den }, anchor.exactStart, -1n);
+      if (!delta.num || current.some(n => n.start + Number(delta.num) / Number(delta.den) < -1e-9)) return;
+      return settle(current.map(note => ({ note, patch: { start: quarterText(combineQuarters(note.exactStart, delta), den) } })));
+    });
+  }
+  function copy(picked: Note[]) {
+    // Keep authored order so pasted notes follow the original sequence.
+    const set = new Set(picked);
+    const notes = roll().notes.filter(note => set.has(note));
+    if (!notes.length) return;
+    const first = notes.reduce((min, n) => n.start < min.start ? n : min).exactStart;
+    clipboard = notes.map(note => ({
+      ...(note.pitch != null ? { pitch: note.pitch } : { pad: note.pad }),
+      offset: combineQuarters(note.exactStart, first, -1n), duration: note.exactDuration, velocity: note.velocity,
+    }));
+  }
+  function place(entries: Copied[], at: QuarterFraction) {
+    if (!entries.length || editBlocked()) return;
+    const den = BigInt(gridDivision());
+    void submit(() => ({ action: "batch", changes: entries.map((entry): ClipNoteMemberChange => ({
+      action: "insert", ...(entry.pitch != null ? { pitch: entry.pitch } : { pad: entry.pad! }),
+      start: quarterText(combineQuarters(at, entry.offset), den), duration: quarterText(entry.duration, den),
+      velocity: entry.velocity ?? 96,
+    })) }));
+  }
+  // Paste starts at the play cursor when it is inside the clip, on the grid
+  // cell under it; otherwise at the clip start.
+  function paste() {
+    const division = gridDivision();
+    const local = store.transport().position_beats - props.origin;
+    const units = local >= 0 && local < roll().end ? Math.floor(local * division + 1e-9) : 0;
+    place(clipboard, { num: BigInt(units), den: BigInt(division) });
+  }
+  // A duplicate follows the selection, rounded up to whole grid steps.
+  function duplicate(notes: Note[]) {
+    if (!notes.length) return;
+    const division = gridDivision();
+    const first = notes.reduce((min, n) => n.start < min.start ? n : min);
+    const span = Math.max(...notes.map(n => n.start + n.duration)) - first.start;
+    const units = Math.max(1, Math.ceil(span * division - 1e-9));
+    copy(notes);
+    const entries = clipboard;
+    place(entries, combineQuarters(first.exactStart, { num: BigInt(units), den: BigInt(division) }));
+  }
+  // A key pressed on a focused note outside the selection acts on that note
+  // alone and makes it the selection, so the result stays selected.
+  function targets(note?: Note) {
+    if (!note || chosenSet().has(note)) return chosen();
+    select(note);
+    return [note];
+  }
+  function editKey(event: KeyboardEvent, note?: Note) {
+    const key = event.key;
+    const direction = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+    if (key === "Delete" || key === "Backspace") {
+      if (!event.repeat) gestures.remove(targets(note));
+    } else if (key === "ArrowUp" || key === "ArrowDown") {
+      shift(targets(note), event.shiftKey ? "velocity" : "key", direction);
+    } else if (event.shiftKey && (key === "ArrowLeft" || key === "ArrowRight")) {
+      shift(targets(note), "time", direction);
+    } else return false;
+    return true;
+  }
   function navigate(event: KeyboardEvent, index: number) {
     if (terminalEditing() || event.altKey || event.metaKey || event.ctrlKey) return;
     const notes = roll().notes;
@@ -314,18 +519,7 @@ export function ClipRoll(props: Props) {
       setInspecting(true);
       viewport.parentElement?.querySelector<HTMLElement>(".ce-note-fields :is(input,select)")?.focus();
     } else if (key === "Insert") beginInsert();
-    else if (key === "Delete" || key === "Backspace") {
-      if (!event.repeat && chosen().length) gestures.remove(chosenSet().has(note) ? chosen() : [note]);
-    } else if (key === "ArrowUp" || key === "ArrowDown") {
-      if (event.shiftKey) update(note, { velocity: Math.max(1, Math.min(127, (note.velocity ?? 96) - direction)) });
-      else {
-        const lane = roll().lanes[roll().indices.get(note.lane)! + direction];
-        if (lane != null) update(note, moveKey(note, lane) ?? {});
-      }
-    } else if (event.shiftKey && key.startsWith("Arrow")) {
-      const q = snapQuarterToGrid(note.start + direction / gridDivision(), gridDivision());
-      if (q !== note.start) update(note, { start: snapped(q) });
-    } else {
+    else if (!editKey(event, note)) {
       const next = key === "Home" ? 0 : key === "End" ? notes.length - 1 : index + direction;
       if (notes[next]) {
         select(notes[next]);
@@ -341,18 +535,75 @@ export function ClipRoll(props: Props) {
     const lane = roll().lanes[Math.floor((y - rect.top) / row)];
     if (lane != null) return { lane, q: (x - rect.left) / rect.width * roll().end };
   }
+  function chooseTool(mode: "draw" | "select") {
+    gestures.setTool(mode);
+    gestures.leave();
+    grid.focus({ preventScroll: true });
+  }
   function shortcuts(e: KeyboardEvent) {
-    if (e.isComposing || terminalEditing() || mutationBlocked()) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
+    if (e.isComposing || terminalEditing()) return;
+    const command = e.metaKey || e.ctrlKey;
+    const letter = e.key.toLowerCase();
+    if (command && !e.altKey && !e.shiftKey && letter === "a") {
       highlight(roll().notes);
-    } else if (e.key === "Delete" || e.key === "Backspace") {
-      if (!e.repeat) gestures.remove(chosen());
+    } else if (command && !e.altKey && !e.shiftKey && letter === "c") {
+      copy(chosen());
+    } else if (command && !e.altKey && !e.shiftKey && letter === "v") {
+      paste();
+    } else if (command && !e.altKey && !e.shiftKey && letter === "d") {
+      duplicate(chosen());
     } else if (e.key === "Escape") {
       highlight([]);
       grid.focus({ preventScroll: true });
-    } else return;
+    } else if (!command && !e.altKey && !e.shiftKey && (letter === "d" || letter === "s")) {
+      chooseTool(letter === "d" ? "draw" : "select");
+    } else if (command || e.altKey || !editKey(e)) {
+      // From the grid, the horizontal keys enter the notes at either end.
+      const notes = roll().notes;
+      const edge = e.key === "Home" || e.key === "ArrowRight" ? notes[0] : e.key === "End" || e.key === "ArrowLeft" ? notes.at(-1) : undefined;
+      if (command || e.altKey || e.shiftKey || e.target !== grid || !edge) return;
+      select(edge);
+      focusNote();
+    }
     e.stopPropagation();
     e.preventDefault();
+  }
+  async function trimEnd(placement: number, end: number) {
+    if (editBlocked()) return;
+    try {
+      await store.trimPlacement(placement, "end", snappedQuarterText(end, gridDivision()), store.documentRevision());
+    } catch (error) {
+      store.setError((error as { message?: string })?.message ?? String(error));
+    }
+  }
+  // Pressing a key auditions its pitch through the instrument's existing
+  // preview path. Shift selects every note on that key instead.
+  function pressKey(e: PointerEvent) {
+    const row = (e.target as Element).closest<HTMLElement>("[data-lane]")?.dataset.lane;
+    const lane = row == null ? undefined : roll().lanes[Number(row)];
+    if (lane == null || e.button !== 0) return;
+    e.preventDefault();
+    if (e.shiftKey) {
+      highlight(roll().notes.filter(note => note.lane === lane));
+      return;
+    }
+    const release = audition(lane);
+    setPressedKey(lane);
+    beginPointerDrag({ element: e.currentTarget as Element, pointerId: e.pointerId, onMove() {},
+      onEnd() { setPressedKey(undefined); release?.(); } });
+  }
+  function audition(lane: Lane) {
+    const preset = props.preset;
+    if (!preset) return;
+    const pitch = typeof lane === "number" ? lane : mappedPitch(lane);
+    if (pitch == null) return;
+    if (preset.source.Kit) {
+      void store.previewDrumPad(preset.name, pitch, 100);
+      return;
+    }
+    if (preset.source.Device?.plugin !== "builtin.open_synth") return;
+    void store.openSynthNoteOn(preset.name, pitch);
+    return () => void store.openSynthNoteOff(preset.name, pitch);
   }
   const geometry = (note: { lane: Lane; start: number; duration: number }) => ({
     left: 100 * note.start / roll().end + "%",
@@ -364,12 +615,14 @@ export function ClipRoll(props: Props) {
     <header><strong>{title()}</strong>
       <For each={["draw", "select"] as const}>{mode => {
         const label = () => t(mode === "draw" ? "pianoroll.drawTool" : "pianoroll.selectTool");
-        return <button type="button" class="ce-tool" aria-label={label()} title={label()}
-          aria-pressed={gestures.tool() === mode} onClick={() => { gestures.setTool(mode); grid.focus({ preventScroll: true }); }}>
+        const hint = () => t(mode === "draw" ? "clipEditor.drawToolHint" : "clipEditor.selectToolHint", { key: TOOL_KEYS[mode] });
+        return <button type="button" class="ce-tool" aria-label={label()} title={hint()} aria-keyshortcuts={TOOL_KEYS[mode]}
+          aria-pressed={gestures.tool() === mode} onClick={() => chooseTool(mode)}>
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d={mode === "draw" ? "M2 12l1-3 7-7 2 2-7 7-3 1zM8 4l2 2" : "M2 1l4.5 12 1.5-4.5L12.5 7 2 1z"}
               stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
           </svg>
+          <kbd aria-hidden="true">{TOOL_KEYS[mode]}</kbd>
         </button>;
       }}</For>
       <select aria-label={t("menu.grid.grid")} value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
@@ -403,24 +656,29 @@ export function ClipRoll(props: Props) {
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-ruler-corner" aria-hidden="true" />
         <timeline.Ruler />
-        <div class="ce-lanes" ref={lanes}>
-          <For each={roll().lanes}>{lane => {
-            if (typeof lane === "string") return <div title={lane} classList={{ "ce-current": currentLane(lane) }}>{lane}</div>;
+        <div class="ce-lanes" ref={lanes} onPointerDown={pressKey}>
+          <For each={roll().lanes}>{(lane, row) => {
+            if (typeof lane === "string")
+              return <div data-lane={row()} title={lane} classList={{ "ce-current": activeLanes().has(lane) }}>{lane}</div>;
             const midi = midiNoteName(lane);
             const flat = () => roll().flats.get(lane);
             const name = () => pitchLabel(flat() ?? midi);
             const hint = () => flat() ? name() + " / " + pitchLabel(midi) : name();
             // A drum map can omit pitches, so only a contiguous chromatic roll
-            // can share seven equal white key faces over twelve hit lanes.
+            // draws a keyboard.
             if (props.preset?.source.Kit)
-              return <div title={hint()} classList={{ "ce-current": currentLane(lane) }}>{name()}</div>;
-            const accidental = midi.includes("#");
-            const degree = "CDEFGAB".indexOf(midi[0]);
-            const offset = lane % 12 + 1 - (degree + 1) * 12 / 7;
-            return <div class="ce-pitch" classList={{ accidental,
-              "ce-octave": lane % 12 === 0, "ce-current": currentLane(lane),
+              return <div data-lane={row()} title={hint()} classList={{ "ce-current": activeLanes().has(lane) }}>{name()}</div>;
+            const accidental = BLACK.has(lane % 12);
+            // A white key covers its own row and half of each neighbouring
+            // black row, so C, E, F and B span 1.5 rows and D, G and A span
+            // 2 rows. The E–F and B–C seams then fall on row lines.
+            const above = BLACK.has((lane + 1) % 12), below = BLACK.has((lane + 11) % 12);
+            const face = accidental ? undefined
+              : { top: above ? "-50%" : "0", height: 100 + (above ? 50 : 0) + (below ? 50 : 0) + "%" };
+            return <div class="ce-pitch" data-lane={row()} classList={{ accidental,
+              "ce-octave": lane % 12 === 0, "ce-current": activeLanes().has(lane),
             }} title={hint()}>
-              <span style={accidental ? undefined : { top: offset * 100 + "%" }}>{name()}</span>
+              <span style={face}>{name()}</span>
             </div>;
           }}</For>
         </div>
@@ -428,6 +686,7 @@ export function ClipRoll(props: Props) {
           data-tool={gestures.tool()} style={{ "--ce-snap": timeline.subdivision() }}
           onContextMenu={e => e.preventDefault()}
           onPointerDown={e => { if (e.target === grid) gestures.down(e); }}
+          onPointerMove={gestures.track} onPointerLeave={gestures.leave}
           onDblClick={e => {
             if (e.target !== grid || e.detail > 0) return;
             const hit = cell(e.clientX, e.clientY);
@@ -436,17 +695,20 @@ export function ClipRoll(props: Props) {
           <timeline.Grid />
           <For each={roll().notes}>{(note, i) =>
             <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
-              aria-pressed={chosenSet().has(note)} classList={{ "ce-erasing": gestures.erasing().has(note) }} tabIndex={note === selected() ? 0 : -1}
+              aria-pressed={chosenSet().has(note)} tabIndex={note === selected() ? 0 : -1}
+              classList={{ "ce-erasing": gestures.erasing().has(note), "ce-dragged": dragged().has(soundKey(note)) }}
               onClick={e => {
                 if (!e.detail && !gestures.dragging()) { select(note); insert(undefined); }
                 focusEditorSelection(e);
               }}
               onDblClick={() => { if (!mutationBlocked()) { select(note); setInspecting(true); } }} onKeyDown={event => navigate(event, i())}
               onPointerDown={e => gestures.down(e, note)} style={geometry(note)}>
+              <span class="ce-resize-start" />
               <span class="ce-key-name">{typeof note.lane === "number" ? pitchLabel(note.label) : note.label}</span>
               <span class="ce-resize" />
             </button>
           }</For>
+          <Show when={gestures.hover()}>{block => <div class="ce-ghost ce-hover" style={geometry(block())} />}</Show>
           <Index each={gestures.ghosts()}>{preview => <div class="ce-ghost" style={geometry(preview())} />}</Index>
           <Show when={gestures.box()}>{box => <div class="ce-marquee" style={box()} />}</Show>
         </div>
@@ -457,7 +719,7 @@ export function ClipRoll(props: Props) {
     </Show>
     <footer hidden={!inspecting()}>
       <Show when={fields()} keyed>{field =>
-        <Show when={field.data} fallback={t("clipEditor.noNotes")}>{data =>
+        <Show when={field.data} fallback={t(roll().notes.length ? "clipEditor.noNoteSelected" : "clipEditor.noNotes")}>{data =>
           <ClipNoteFields initial={data()} selected={field.insert ? undefined : field.owner.note} pads={roll().pads} disabled={blocked()}
             submit={(change, owner) => { if (fields() === field) void commit(change, owner); }}
             cancel={() => { insert(undefined); setReset(v => v + 1); focusNote(); }} />}

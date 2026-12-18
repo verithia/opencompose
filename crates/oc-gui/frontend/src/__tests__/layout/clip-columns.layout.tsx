@@ -101,7 +101,8 @@ for (const engine of [chromium, webkit]) {
               const box = (name: string) => get('.ce-lanes > [title="' + name + '4"] > span').getBoundingClientRect();
               const whites = Array.from("CDEFGAB", box);
               for (const [n, white] of whites.entries()) {
-                if (Math.abs(white.height - unit * 12 / 7) > 1) fail("white key spacing");
+                // C, E, F and B span 1.5 rows; D, G and A span 2.
+                if (Math.abs(white.height - unit * ("DGA".includes("CDEFGAB"[n]) ? 2 : 1.5)) > 1) fail("white key spacing");
                 if (n && Math.abs(white.bottom - whites[n - 1].top) > 1) fail("white key seam");
               }
               for (const [name, semitone] of [["C♯", 1], ["D♯", 3], ["F♯", 6], ["G♯", 8], ["A♯", 10]] as const) {
