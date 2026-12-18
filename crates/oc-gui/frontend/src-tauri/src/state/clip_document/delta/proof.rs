@@ -3,7 +3,7 @@ use super::{INVALID, Result, Stamp, subtrees::EditedDeclaration, users::Users};
 use oc_dsl::{
     authored::{
         Bus, ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent,
-        Project, TrackRow,
+        PlacementId, Project, TrackRow,
     },
     change::{Change, ChangeSet, MAX_CHANGES},
 };
@@ -280,7 +280,15 @@ fn identity_tree(project: &Project) -> Arc<Node> {
 }
 
 #[derive(Debug)]
+struct OriginalPlacement {
+    ordinal: usize,
+    row: usize,
+    slot: usize,
+}
+
+#[derive(Debug)]
 struct Layout {
+    placements: HashMap<PlacementId, OriginalPlacement>,
     tracks: Vec<usize>,
     clips: Vec<usize>,
     buses: Vec<usize>,
@@ -320,6 +328,7 @@ impl Layout {
             .map(|(slot, clip)| (clip.name.clone(), slot))
             .collect();
         Some(Self {
+            placements: HashMap::new(),
             tracks,
             clips,
             buses: (0..project.buses.len())
@@ -339,9 +348,19 @@ impl Layout {
         }
     }
 
-    fn users(&self, project: &Project) -> Option<Users> {
+    fn index_rows(&mut self, project: &Project) -> Option<Users> {
         let mut users = vec![Vec::new(); project.clips.len()];
         for (row, track) in project.tracks.iter().enumerate() {
+            for (slot, placement) in track.placements.iter().enumerate() {
+                let ordinal = self.placements.len();
+                if self
+                    .placements
+                    .insert(placement.id, OriginalPlacement { ordinal, row, slot })
+                    .is_some()
+                {
+                    return None;
+                }
+            }
             for clip in row_references(track, &self.clip_by_name) {
                 users[clip].push(row);
             }
@@ -362,6 +381,7 @@ pub(in crate::state::clip_document) struct Proof {
     identities: Arc<Node>,
     layout: Arc<Layout>,
     users: Users,
+    transfers: Users,
     reader: Option<OwnedEditSession>,
 }
 
@@ -377,8 +397,10 @@ impl Proof {
         }
         let text = reader.text();
         let ranges: Vec<_> = reader.declaration_ranges().collect();
-        let layout = Arc::new(Layout::new(project, reader, &ranges)?);
-        let users = layout.users(project)?;
+        let mut layout = Layout::new(project, reader, &ranges)?;
+        let users = layout.index_rows(project)?;
+        let transfers = Users::empty(project.tracks.len(), layout.placements.len())?;
+        let layout = Arc::new(layout);
         let mut end = 0;
         let mut leaves = Vec::with_capacity(ranges.len().max(1));
         for range in ranges {
@@ -399,6 +421,7 @@ impl Proof {
             identities: identity_tree(project),
             layout,
             users,
+            transfers,
             reader: Some(reader.clone()),
         })
     }
@@ -416,6 +439,12 @@ impl Proof {
             return None;
         }
         let mut proof = self.clone();
+        if matches!(owner, EditOwner::Tracks(..)) {
+            let (row, slot) = new_reader.transfer_destination()?;
+            let id = project.tracks.get(row)?.placements.get(slot)?.id;
+            let key = self.layout.placements.get(&id)?;
+            proof.transfers.transfer(key.ordinal, key.row, row);
+        }
         let (mut old_end, mut new_end) = (0, 0);
         for (part, old) in self.source_parts(owner)? {
             let new = new_reader.owner_range(part)?;
@@ -426,11 +455,20 @@ impl Proof {
             new_end = new.end;
             let ids = match part {
                 EditOwner::Bus(i) => bus_leaf(project.buses.get(i)?),
-                EditOwner::Track(row) => proof.revise_track(
-                    row,
-                    old_reader.project().tracks.get(row)?,
-                    project.tracks.get(row)?,
-                ),
+                EditOwner::Track(row) => {
+                    let old = old_reader.project().tracks.get(row)?;
+                    let new = project.tracks.get(row)?;
+                    // A new placement identity requires a fresh layout.
+                    if matches!(owner, EditOwner::Track(_))
+                        && new
+                            .placements
+                            .iter()
+                            .any(|p| !self.layout.placements.contains_key(&p.id))
+                    {
+                        return None;
+                    }
+                    proof.revise_track(row, old, new)
+                }
                 EditOwner::Clip(slot) => self.layout.clip_leaf(slot, project.clips.get(slot)?)?,
                 EditOwner::Tracks(..) => return None,
             };
@@ -635,6 +673,23 @@ impl Proof {
         self.source = self.source.replace(source, source_leaf(text));
         self.identities = self.identities.replace(identity, ids);
         Some(())
+    }
+
+    pub(in crate::state::clip_document) fn placement_slot(
+        &self,
+        project: &Project,
+        id: PlacementId,
+    ) -> Option<(usize, usize)> {
+        let key = self.layout.placements.get(&id)?;
+        let row = self.transfers.row(key.ordinal).unwrap_or(key.row);
+        let placements = &project.tracks.get(row)?.placements;
+        // Neighbours may have moved into or out of this row since opening.
+        let slot = if placements.get(key.slot).is_some_and(|p| p.id == id) {
+            key.slot
+        } else {
+            placements.iter().position(|p| p.id == id)?
+        };
+        Some((row, slot))
     }
 
     fn revise_track(&mut self, row: usize, old: &TrackRow, new: &TrackRow) -> Arc<Node> {

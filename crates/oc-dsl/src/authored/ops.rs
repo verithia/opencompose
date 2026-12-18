@@ -340,11 +340,13 @@ impl Editor {
     /// Stage one single-placement move or trim without reopening source or
     /// repeating a walk of identities that this operation cannot change.
     /// Semantic validation remains required before publication.
+    /// Check the caller's placement slot against the gesture ID before use.
     pub fn defer_placement(
         &self,
         gesture: &Gesture,
         proof: &SessionProof,
         row: usize,
+        slot: usize,
     ) -> Result<Option<Deferred<'_>>> {
         let original = self.project();
         let Some(ids) = proof.covered_ids(original) else {
@@ -365,13 +367,13 @@ impl Editor {
             Edit::TrimBoundary { id, .. } => *id,
             _ => return Ok(None),
         };
-        let Some(slot) = track
+        if track
             .placements
-            .iter()
-            .position(|placement| placement.id == id)
-        else {
+            .get(slot)
+            .is_none_or(|placement| placement.id != id)
+        {
             return Ok(None);
-        };
+        }
         let bytes = crate::source_map::SourceLimits::default()
             .document
             .max_decoded_bytes;
@@ -768,12 +770,18 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
         gesture.push(edit).unwrap();
         assert!(
             editor
-                .defer_placement(&gesture, &proof, 0)
+                .defer_placement(&gesture, &proof, 0, 0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            editor
+                .defer_placement(&gesture, &proof, 1, 0)
                 .unwrap()
                 .is_none()
         );
         let local = editor
-            .defer_placement(&gesture, &proof, 1)
+            .defer_placement(&gesture, &proof, 1, 1)
             .unwrap()
             .unwrap();
         let full = editor.stage_typed(&gesture).unwrap().snapshot.project;
@@ -790,7 +798,7 @@ fn one_placement_stages_at_its_slot_without_changing_linked_rows() {
     gesture.push(movement(Scope::Linked)).unwrap();
     assert!(
         editor
-            .defer_placement(&gesture, &proof, 1)
+            .defer_placement(&gesture, &proof, 1, 1)
             .unwrap()
             .is_none()
     );

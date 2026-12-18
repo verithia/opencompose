@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct Transfer {
     previous: Weak<()>,
     rows: [usize; 2],
+    destination: (usize, usize),
     changes: [(Range<usize>, Range<usize>); 2],
 }
 
@@ -99,6 +100,12 @@ pub(super) fn assign(
 }
 
 impl OwnedEditSession {
+    /// Destination row and slot verified by the most recent two-row transfer.
+    /// Resolve the live placement ID there, independently of the parser IDs.
+    pub fn transfer_destination(&self) -> Option<(usize, usize)> {
+        Some(self.0.transfer.as_ref()?.destination)
+    }
+
     /// Exact old and new byte ranges of a row in a two-row transfer.
     pub fn track_change(&self, row: usize) -> Option<(Range<usize>, Range<usize>)> {
         let t = self.0.transfer.as_ref()?;
@@ -188,6 +195,7 @@ impl OwnedEditSession {
         snapshot.transfer = Some(Transfer {
             previous: Arc::downgrade(&self.0.identity),
             rows: [a, b],
+            destination: to,
             changes: if from.0 == a {
                 [change_from, change_to]
             } else {

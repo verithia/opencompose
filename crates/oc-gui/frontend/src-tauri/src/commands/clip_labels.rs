@@ -113,7 +113,8 @@ impl LabelEdit {
                 (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
             }
             PlacementMute { id, muted } => {
-                let (row, slot) = p.placement_slot(*id).ok_or_else(target)?;
+                let (row, slot) =
+                    ClipSession::placement_slot(session, &p, *id).ok_or_else(target)?;
                 let placement = &mut p.tracks[row].make_mut().placements[slot];
                 placement_index = Some((slot, *muted));
                 (replace(&mut placement.muted, *muted), Some(row))

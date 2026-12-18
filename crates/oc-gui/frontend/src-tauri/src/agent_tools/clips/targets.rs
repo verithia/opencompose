@@ -1,6 +1,6 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
-use super::{Candidate, ClipDocument, Issue};
+use super::{Candidate, ClipDocument, ClipSession, Issue};
 use oc_dsl::authored::{self, ClipContent, Line, OutputSelector, PlacedContent, Project};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use slots::{Slot, Target};
@@ -358,6 +358,7 @@ pub(super) fn locate(
     source: &str,
     path: &str,
     readback: Option<&authored::OwnedEditSession>,
+    session: Option<&ClipSession>,
 ) -> Result<Region, Issue> {
     if path == "project" {
         return Ok(Region {
@@ -370,7 +371,7 @@ pub(super) fn locate(
     if let Some(reader) = readback
         && matches!(kind, "track" | "placement" | "clip" | "instrument")
     {
-        let slot = Slot::find(project, kind, id).ok_or_else(missing)?;
+        let slot = Slot::find(project, kind, id, session).ok_or_else(missing)?;
         if let Some((owner, local_id)) = matching_target(slot, project, reader.project())
             && let Some(bytes) = indexed_range(slot, reader, local_id)
             && let Some(count) = slot.extract_count(project)
@@ -440,9 +441,10 @@ fn locate_for_edit(
     source: &str,
     path: &str,
     readback: Option<&authored::OwnedEditSession>,
+    session: Option<&ClipSession>,
 ) -> Result<EditRegion, Issue> {
     let (kind, id) = target_key(path).ok_or_else(missing)?;
-    let slot = Slot::find(project, kind, id).ok_or_else(missing)?;
+    let slot = Slot::find(project, kind, id, session).ok_or_else(missing)?;
     if let Some(reader) = matching_source(readback, source)
         && let Some((_, local_id)) = matching_target(slot, project, reader.project())
         && let Some(bytes) = indexed_range(slot, reader, local_id)
@@ -548,7 +550,13 @@ pub(super) fn replacement_in_session(
         return Candidate::parse_edit(text.into(), &document.project);
     }
     let readback = document.session.as_ref().and_then(|s| s.readback(source));
-    let region = locate_for_edit(&document.project, source, path, readback)?;
+    let region = locate_for_edit(
+        &document.project,
+        source,
+        path,
+        readback,
+        document.session.as_ref(),
+    )?;
     let patch = replace_region(source, region.bytes.clone(), text)?;
     Candidate::parse_edit_in_session(
         patch,
@@ -618,7 +626,7 @@ fn target_lookup_keeps_live_ids_and_exact_paths() {
     let mut live = authored::parse(source).unwrap();
     let track = authored::TrackId(700);
     live.tracks[0].make_mut().id = track;
-    let region = locate(&live, source, "track:700", None).unwrap();
+    let region = locate(&live, source, "track:700", None, None).unwrap();
     assert_eq!(&source[region.bytes], "@track Keys\n  clip: c [0 - 1]");
     let owner = region.owner.unwrap();
     assert_eq!(owner.id, track.0);
@@ -626,7 +634,7 @@ fn target_lookup_keeps_live_ids_and_exact_paths() {
     assert_eq!(owner.affected_placements, 1);
     for path in ["track:0700", "track:+700", "clip:700", "track:701"] {
         assert_eq!(
-            locate(&live, source, path, None).err().unwrap().code,
+            locate(&live, source, path, None, None).err().unwrap().code,
             "clip.target"
         );
     }
@@ -695,10 +703,10 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
         ),
         ("instrument:701", 2, "- voice | preset: p\r\n    C4 q"),
     ] {
-        let old = locate(&live, source, path, None).unwrap();
+        let old = locate(&live, source, path, None, None).unwrap();
         let fallbacks = LOCATE_FALLBACKS.get();
-        let extracted = locate(&live, source, path, Some(&reader)).unwrap();
-        let edited = locate_for_edit(&live, source, path, Some(&reader)).unwrap();
+        let extracted = locate(&live, source, path, Some(&reader), None).unwrap();
+        let edited = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
         assert_eq!(LOCATE_FALLBACKS.get(), fallbacks);
         assert_eq!(extracted.bytes, old.bytes);
         assert_eq!(edited.bytes, extracted.bytes);
@@ -714,7 +722,7 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     let fallbacks = LOCATE_FALLBACKS.get();
     for path in ["clip:0700", "track:+702", "placement:700", "instrument:707"] {
         assert_eq!(
-            locate(&live, source, path, Some(&reader))
+            locate(&live, source, path, Some(&reader), None)
                 .err()
                 .unwrap()
                 .code,
@@ -724,7 +732,7 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     assert_eq!(LOCATE_FALLBACKS.get(), fallbacks);
     let changed = source.replace("Preamble", "Detached");
     assert_eq!(changed.len(), source.len());
-    let detached = locate(&live, &changed, "track:702", Some(&reader)).unwrap();
+    let detached = locate(&live, &changed, "track:702", Some(&reader), None).unwrap();
     assert_eq!(LOCATE_FALLBACKS.get(), fallbacks + 1);
     assert_eq!(&changed[detached.bytes], track_text);
 }
@@ -762,9 +770,9 @@ fn mixer_edit_lookup_uses_the_exact_indexed_subtree() {
         ("effect:703", "- compression: ratio=3:1"),
         ("effect:704", "- limiter: ceiling=-1dB"),
     ] {
-        let cold = locate_for_edit(&live, source, path, None).unwrap();
+        let cold = locate_for_edit(&live, source, path, None, None).unwrap();
         let before = LOCATE_FALLBACKS.get();
-        let warm = locate_for_edit(&live, source, path, Some(&reader)).unwrap();
+        let warm = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
         assert_eq!(LOCATE_FALLBACKS.get(), before, "{path}");
         assert_eq!(warm.bytes, cold.bytes, "{path}");
         assert_eq!(&source[warm.bytes], expected, "{path}");

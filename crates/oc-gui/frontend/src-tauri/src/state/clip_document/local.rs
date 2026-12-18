@@ -69,6 +69,19 @@ impl ClipSession {
         (std::ptr::eq(reader.text(), text) || reader.text() == text).then_some(reader)
     }
 
+    /// Resolve a live ID on an admitted base. Only unindexed documents
+    /// require the general search across rows.
+    pub(crate) fn placement_slot(
+        session: Option<&Self>,
+        project: &authored::Project,
+        id: authored::PlacementId,
+    ) -> Option<(usize, usize)> {
+        match session.and_then(Self::integrity) {
+            Some(index) => index.placement_slot(project, id),
+            None => project.placement_slot(id),
+        }
+    }
+
     pub(crate) fn installed_warnings(&self) -> Option<Vec<Issue>> {
         let snapshot = self.snapshot.as_ref()?;
         let diagnostics = snapshot.validation.as_ref()?.diagnostics(&snapshot.reader);

@@ -1,4 +1,4 @@
-//! Persistent reverse references for descriptions of shared clip edits.
+//! Persistent row references for shared clip uses and transferred placements.
 use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 #[derive(Clone, Debug)]
@@ -125,18 +125,61 @@ impl Users {
         })
     }
 
+    /// An initially empty index for placements that leave their original row.
+    pub(super) fn empty(row_count: usize, placements: usize) -> Option<Self> {
+        let row_width = row_count.checked_next_power_of_two()?;
+        placements.checked_mul(row_width)?;
+        Some(Self {
+            root: None,
+            row_width,
+        })
+    }
+
+    /// A placement can be on at most one row. A missing override uses the
+    /// row from the original immutable layout.
+    pub(super) fn row(&self, ordinal: usize) -> Option<usize> {
+        let start = ordinal * self.row_width;
+        let mut node = self.root.as_ref()?;
+        while let Some((left, right)) = &node.children {
+            node = if start <= left.last { left } else { right };
+        }
+        (start..start + self.row_width)
+            .contains(&node.first)
+            .then(|| node.first - start)
+    }
+
+    pub(super) fn transfer(&mut self, ordinal: usize, original: usize, row: usize) {
+        let current = self.row(ordinal);
+        if current.unwrap_or(original) == row {
+            return;
+        }
+        let start = ordinal * self.row_width;
+        if let Some(previous) = current {
+            self.remove(start + previous);
+        }
+        if row != original {
+            self.insert(start + row);
+        }
+    }
+
+    fn remove(&mut self, key: usize) {
+        self.root = self.root.as_ref().and_then(|root| Node::remove(root, key));
+    }
+
+    fn insert(&mut self, key: usize) {
+        self.root = Some(
+            self.root
+                .as_ref()
+                .map_or_else(|| Node::leaf(key), |root| Node::insert(root, key)),
+        );
+    }
+
     pub(super) fn update(&mut self, row: usize, old: &BTreeSet<usize>, new: &BTreeSet<usize>) {
         for clip in old.difference(new) {
-            let key = clip * self.row_width + row;
-            self.root = self.root.as_ref().and_then(|root| Node::remove(root, key));
+            self.remove(clip * self.row_width + row);
         }
         for clip in new.difference(old) {
-            let key = clip * self.row_width + row;
-            self.root = Some(
-                self.root
-                    .as_ref()
-                    .map_or_else(|| Node::leaf(key), |root| Node::insert(root, key)),
-            );
+            self.insert(clip * self.row_width + row);
         }
     }
 
@@ -162,4 +205,27 @@ fn reverse_references_update_only_changed_keys_and_report_in_order() {
     assert_eq!(after.query(1, 10), (vec![0, 2], 2));
     assert_eq!(after.query(2, 2), (vec![0, 3], 5));
     assert_eq!(before.query(2, 10), (vec![0, 2, 3, 5, 6], 5));
+}
+
+#[test]
+fn transferred_rows_are_sparse_and_do_not_mutate_earlier_snapshots() {
+    let mut rows = Users::empty(7, 40).unwrap();
+    rows.transfer(12, 0, 5);
+    rows.transfer(37, 4, 0);
+    rows.transfer(2, 2, 6);
+    let prior = rows.clone();
+    rows.transfer(12, 0, 2);
+    rows.transfer(37, 4, 4);
+    for index in 0..40 {
+        assert_eq!(
+            rows.row(index),
+            match index {
+                2 => Some(6),
+                12 => Some(2),
+                _ => None,
+            }
+        );
+    }
+    assert_eq!(prior.row(12), Some(5));
+    assert_eq!(prior.row(37), Some(0));
 }

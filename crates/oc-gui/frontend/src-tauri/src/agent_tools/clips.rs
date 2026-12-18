@@ -206,13 +206,14 @@ impl ClipOperation {
             }
             (Action::Mute | Action::Unmute, None, None, None, None, None) => {
                 let muted = matches!(self.action, Action::Mute);
-                let (row, slot) = project.placement_slot(id).ok_or_else(splice::missing)?;
-                let placement = &project.tracks[row].placements[slot];
                 let local = session.filter(|session| {
                     P::LOCAL
                         && session.last_id_for(&project).is_some()
                         && session.readback(source).is_some()
                 });
+                let (row, slot) =
+                    ClipSession::placement_slot(local, &project, id).ok_or_else(splice::missing)?;
+                let placement = &project.tracks[row].placements[slot];
                 if placement.muted == muted {
                     if let Some(warnings) = local.and_then(ClipSession::installed_warnings) {
                         return Ok(PlacementEdit::Unchanged(warnings));
@@ -295,9 +296,9 @@ impl ClipOperation {
         let original = editor.project();
         session.last_id_for(original)?;
         let readback = session.readback(source)?;
-        let (row, slot) = original.placement_slot(id)?;
+        let (row, slot) = ClipSession::placement_slot(Some(session), original, id)?;
         let before = &original.tracks[row].placements[slot];
-        let staged = editor.defer_placement(gesture, session, row).ok()??;
+        let staged = editor.defer_placement(gesture, session, row, slot).ok()??;
         let next = staged.project();
         if let Some(track) = self.track_id
             && track != original.tracks[row].id.0
@@ -477,7 +478,13 @@ impl ClipInput {
             .session
             .as_ref()
             .and_then(|s| s.readback(&self.source));
-        let region = targets::locate(&self.document.project, &self.source, path, readback)?;
+        let region = targets::locate(
+            &self.document.project,
+            &self.source,
+            path,
+            readback,
+            self.document.session.as_ref(),
+        )?;
         Ok(self.with_base(
             json!({"content_epoch":self.stamp.epoch,"revision":self.stamp.revision,"path":path,"owner":region.owner,
                   "dsl_text":self.source[region.bytes],"playback_gap":self.document.playback_gap}),

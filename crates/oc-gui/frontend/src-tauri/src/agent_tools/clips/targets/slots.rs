@@ -1,4 +1,4 @@
-use super::clip_uses;
+use super::{ClipSession, clip_uses};
 use oc_dsl::authored::{
     self, ClipContent, ClipDefinition, Effect, IdentityAnchor, PlacedContent, PlacementId, Project,
 };
@@ -93,7 +93,12 @@ impl ClipSlot {
 }
 
 impl Slot {
-    pub(super) fn find(project: &Project, kind: &str, id: u64) -> Option<Self> {
+    pub(super) fn find(
+        project: &Project,
+        kind: &str,
+        id: u64,
+        session: Option<&ClipSession>,
+    ) -> Option<Self> {
         match kind {
             "track" => project
                 .tracks
@@ -101,7 +106,7 @@ impl Slot {
                 .position(|track| track.id.0 == id)
                 .map(Self::Track),
             "placement" => {
-                let (row, slot) = project.placement_slot(PlacementId(id))?;
+                let (row, slot) = ClipSession::placement_slot(session, project, PlacementId(id))?;
                 Some(Self::Placement(row, slot))
             }
             "clip" => clips(project)

@@ -2390,6 +2390,20 @@ fn check_move_and_history(across: bool) {
     let shared_source = |inner: &AppStateInner| {
         let capture = super::EditSource::capture_indexed(inner).expect("installed reader");
         assert!(std::ptr::eq(&*capture, inner.dsl_source.as_str()));
+        let doc = inner.authored.as_ref().unwrap();
+        let proof = doc.integrity().unwrap();
+        for (row, track) in doc.project.tracks.iter().enumerate() {
+            for (slot, placement) in track.placements.iter().enumerate() {
+                assert_eq!(
+                    proof.placement_slot(&doc.project, placement.id),
+                    Some((row, slot))
+                );
+            }
+        }
+        assert_eq!(
+            proof.placement_slot(&doc.project, authored::PlacementId(u64::MAX)),
+            None
+        );
     };
     shared_source(&inner);
     for step in 0..6 {

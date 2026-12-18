@@ -173,6 +173,13 @@ head, undo to the batch base and rollback must restore the source paired
 with the selected reader. Equal length does not establish that pairing.
 The desktop checks allocation identity before using the index.
 
+The same reverse index that records which tracks use a clip records the
+original row and slot of each placement ID. A transfer changes only its
+destination entry. The lookup verifies the requested ID at the saved slot
+and, if a neighbour shifted it, searches that row alone. Resolve live IDs
+from the checked document, even when parser IDs differ after a move.
+A new placement identity requires rebuilding the layout.
+
 Agent extraction and external commit evidence share a lazy SHA-256 of the
 exact source for one indexed publication. A formatting-only edit creates a
 new cache. Capture the immutable reader under the state lock and compute
