@@ -622,3 +622,21 @@
     grid-template-rows: var(--toolbar-height) 1fr;
   }
 }
+
+/* The clip editor stays mounted under History; the cover keeps its layout
+   and scroll positions while skipping its paint and input. */
+.bottom-kept {
+  position: relative;
+  height: 100%;
+}
+.bottom-kept-editor {
+  height: 100%;
+}
+.bottom-kept-editor.covered {
+  visibility: hidden;
+}
+.bottom-kept-cover {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-primary);
+}

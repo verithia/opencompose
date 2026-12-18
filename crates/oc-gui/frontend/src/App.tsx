@@ -883,10 +883,28 @@ export default function App() {
 }
 
 // ── Bottom panel router ──
-function BottomPanelContent(props: { mode: BottomMode }) {
+export function BottomPanelContent(props: { mode: BottomMode }) {
+  // The clip editor is costly to mount. History opened over it covers it
+  // instead of unmounting it, so returning keeps its state and does no work.
+  const keepClips = createMemo<boolean>(kept => !!store.authored()
+    && (props.mode === "clips" || (kept && props.mode === "history")), false);
+  return (
+    <Show when={keepClips()} fallback={<BottomPanelSwitch mode={props.mode} />}>
+      <div class="bottom-kept">
+        <div class="bottom-kept-editor" classList={{ covered: props.mode !== "clips" }} inert={props.mode !== "clips"}>
+          <ClipEditor />
+        </div>
+        <Show when={props.mode === "history"}>
+          <div class="bottom-kept-cover"><HistoryPanel /></div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+function BottomPanelSwitch(props: { mode: BottomMode }) {
   return (
     <Switch>
-      <Match when={store.authored() && props.mode === "clips"}><ClipEditor /></Match>
       <Match when={store.authored() && props.mode === "mixer"}><AuthoredMixerInserts /></Match>
       <Match when={store.authored() && props.mode !== "history"}>
         <div class="clip-empty">
