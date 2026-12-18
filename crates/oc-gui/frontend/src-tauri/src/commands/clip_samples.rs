@@ -25,11 +25,17 @@ struct Changes {
     invert: Option<bool>,
     pitch_st: Option<f64>,
     keep_pitch: Option<bool>,
-    source_tempo: Option<f64>,
+    /// Absent keeps the authored tempo; `null` clears it back to unset.
+    #[serde(default, deserialize_with = "present")]
+    source_tempo: Option<Option<f64>>,
     tempo_follow: Option<bool>,
     formant: Option<f64>,
     preserve_formants: Option<bool>,
     bypass_processing: Option<bool>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::<f64>::deserialize(d).map(Some)
 }
 
 impl Changes {
@@ -48,7 +54,9 @@ impl Changes {
         sample.reverse = self.reverse.or(sample.reverse);
         sample.invert = self.invert.or(sample.invert);
         sample.keep_pitch = self.keep_pitch.or(sample.keep_pitch);
-        sample.source_tempo = self.source_tempo.or(sample.source_tempo);
+        if let Some(tempo) = self.source_tempo {
+            sample.source_tempo = tempo;
+        }
         sample.tempo_follow = self.tempo_follow.or(sample.tempo_follow);
         sample.formant = self.formant.or(sample.formant);
         sample.preserve_formants = self.preserve_formants.or(sample.preserve_formants);

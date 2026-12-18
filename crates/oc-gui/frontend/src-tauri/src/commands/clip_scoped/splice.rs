@@ -181,7 +181,15 @@ impl Changes {
             if let Self::Sample(keys) = self {
                 let mut additions = Vec::new();
                 for key in keys {
-                    let value = &canonical[new_line.property_range(key).ok_or_else(target)?];
+                    let Some(updated) = new_line.property_range(key) else {
+                        // The edit cleared an optional setting back to unset.
+                        edits.push((
+                            removal(source, original, key).ok_or_else(target)?,
+                            String::new(),
+                        ));
+                        continue;
+                    };
+                    let value = &canonical[updated];
                     if let Some(range) = original.property_range(key) {
                         edits.push((range, value.to_owned()));
                     } else {
@@ -298,6 +306,42 @@ impl Changes {
         }
         Ok(output)
     }
+}
+
+/// Source bytes that hold `key: value` with one separator, or the whole
+/// indented line when the property stands alone on it. The staged parse
+/// rejects any result that does not read back as the edited clip.
+fn removal(source: &str, line: &Line<'_>, key: &str) -> Option<Range<usize>> {
+    let value = line.property_range(key)?;
+    let before = source[..value.start].trim_end_matches([' ', '\t']);
+    let before = before.strip_suffix(':')?.trim_end_matches([' ', '\t']);
+    let start = before.strip_suffix(key).map(str::len)?;
+    let prefix = source[..start].trim_end_matches([' ', '\t']);
+    let rest = &source[value.end..];
+    let tail = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    if let Some(after) = rest[tail..].strip_prefix(',') {
+        let gap = after.len() - after.trim_start_matches([' ', '\t']).len();
+        return Some(start..value.end + tail + 1 + gap);
+    }
+    if prefix.ends_with(',') {
+        return Some(prefix.len() - 1..value.end);
+    }
+    if prefix.ends_with('|') {
+        return Some(prefix.len() - 1..value.end);
+    }
+    let line_start = prefix.rfind('\n').map_or(0, |n| n + 1);
+    if prefix.len() != line_start {
+        return None;
+    }
+    let rest = &rest[tail..];
+    let end = if rest.starts_with("\r\n") {
+        2
+    } else if rest.starts_with('\n') || rest.is_empty() {
+        rest.len().min(1)
+    } else {
+        return Some(start..value.end);
+    };
+    Some(line_start..value.end + tail + end)
 }
 
 fn patched(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {

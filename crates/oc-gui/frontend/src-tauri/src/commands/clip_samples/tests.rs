@@ -225,3 +225,54 @@ fn separate_unplayable_samples_can_be_repaired_one_at_a_time() {
     }
     assert_eq!(state.lock_inner().undo.applied_level(), 2);
 }
+
+#[test]
+fn a_set_source_tempo_clears_back_to_unset_on_its_own_line_or_header() {
+    let tempo = |state: &AppState| {
+        let inner = state.lock_inner();
+        match &inner.authored.as_ref().unwrap().project.clips[0].content {
+            ClipContent::Sample(sample) => sample.source_tempo,
+            _ => panic!("expected a sample"),
+        }
+    };
+    for text in [
+        SONG.replace(
+            "  pitch: 1st+25ct\n",
+            "  source_tempo: 96\n  pitch: 1st+25ct\n",
+        ),
+        SONG.replace("speed: 1.25 //", "source_tempo: 96, speed: 1.25 //"),
+        SONG.replace("speed: 1.25 //", "speed: 1.25, source_tempo: 96 //"),
+    ] {
+        let (_dir, state) = opened(&text);
+        assert_eq!(tempo(&state), Some(96.0));
+        // An absent field keeps the tempo; null clears it.
+        submit(&state, request(&state, "linked", json!({"speed": 1.5}))).unwrap();
+        assert_eq!(tempo(&state), Some(96.0));
+        submit(
+            &state,
+            request(&state, "linked", json!({"source_tempo": null})),
+        )
+        .unwrap();
+        assert_eq!(tempo(&state), None);
+        let mut inner = state.lock_inner();
+        let cleared = inner.dsl_source.clone();
+        assert!(!cleared.contains("source_tempo"), "{cleared}");
+        for token in [
+            "speed: 1.5",
+            "// time",
+            "gain: 80% // level",
+            "pitch: 1st+25ct",
+        ] {
+            assert!(cleared.contains(token), "{cleared}");
+        }
+        let reopened = Candidate::parse(cleared.clone()).unwrap();
+        let ClipContent::Sample(sample) = &reopened.document.project.clips[0].content else {
+            panic!("expected a sample")
+        };
+        assert_eq!(sample.source_tempo, None);
+        inner.undo_step().unwrap();
+        assert!(inner.dsl_source.contains("source_tempo: 96"));
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, cleared);
+    }
+}
