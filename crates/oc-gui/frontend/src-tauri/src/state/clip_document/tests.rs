@@ -1799,7 +1799,8 @@ fn canonical_receipts_only_reject_differences_and_never_authorize_identity_reuse
         .document;
     assert!(typed.canonical_digest.is_some());
     let parsed = Candidate::parse(SONG.to_owned()).unwrap().document;
-    assert!(parsed.canonical_digest.is_none());
+    // Opening a file writes its canonical form once for the receipt.
+    assert_eq!(parsed.canonical_digest, typed.canonical_digest);
     assert!(typed.same_content(&parsed));
 
     let mut project = parsed.project.clone();
@@ -1842,4 +1843,32 @@ fn shared_declarations_prove_equal_content_without_writing_either_document() {
     if probe::ENABLED {
         assert_eq!(scope.take().renders, 2);
     }
+}
+
+#[test]
+fn edits_keep_comments_crlf_and_history_framing_and_refuse_a_forged_splice() {
+    let source = SONG.replace('\n', "\r\n") + "// trailing note\r\n";
+    let project = authored::parse(&source).unwrap();
+    let before = project.clone();
+    let mut edited = project.clone();
+    edited.tracks[0].make_mut().placements[0].muted = true;
+    // A splice that changes only a declaration keeps the surrounding bytes.
+    let spliced = source.replacen("name: first", "name: first, mute", 1);
+    let candidate = Candidate::from_splice(edited.clone(), spliced.clone()).unwrap();
+    assert_eq!(candidate.source, spliced);
+    assert!(candidate.source.contains("\r\n// trailing note\r\n"));
+    assert!(candidate.source.contains("// étude\r\n"));
+    // History framing keeps the stamp byte and the CRLF source.
+    let head = super::history::encode(&candidate.document.project, &candidate.source).unwrap();
+    let decoded = super::history::decode(&head).unwrap();
+    assert_eq!(decoded.source, spliced);
+    assert_eq!(decoded.document.project, candidate.document.project);
+    let framed =
+        super::delta::pair((&before, &source), (&candidate.document.project, &spliced)).unwrap();
+    assert!(framed.0.starts_with(b"OC-CLIP\x02"));
+    assert!(framed.1.starts_with(b"OC-CLIP\x02"));
+    // A forged splice whose text disagrees with the staged declarations is refused.
+    let forged = spliced.replacen("name: first, mute", "name: first", 1);
+    let err = Candidate::from_splice(edited, forged).err().unwrap();
+    assert_eq!(err.code, "authored.roundtrip");
 }

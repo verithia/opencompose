@@ -233,13 +233,13 @@ fn ordinary_edits_do_bounded_whole_document_work() {
     // performances rebuilt, score tracks validated. A project clone shares its declarations; the
     // edited clip is the only copy. The fixture has 50 performances.
     let expected = [
-        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 4, 1, 1])),
-        (Kind::Trim, expect([2, 1, 1, 5, 0, 1, 0, 4, 1, 1])),
+        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 2, 1, 1])),
+        (Kind::Trim, expect([2, 1, 1, 5, 0, 1, 0, 2, 1, 1])),
         // Muting removes a score track, so every track is checked again.
-        (Kind::Mute, expect([1, 1, 1, 4, 0, 1, 0, 4, 0, 50])),
-        (Kind::LinkedNote, expect([3, 1, 1, 4, 1, 1, 0, 4, 2, 2])),
-        (Kind::SampleSettings, expect([3, 1, 1, 4, 1, 1, 0, 4, 0, 1])),
-        (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 4, 0, 0])),
+        (Kind::Mute, expect([1, 1, 1, 4, 0, 1, 0, 2, 0, 50])),
+        (Kind::LinkedNote, expect([3, 1, 1, 4, 1, 1, 0, 2, 2, 2])),
+        (Kind::SampleSettings, expect([3, 1, 1, 4, 1, 1, 0, 2, 0, 1])),
+        (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 2, 0, 0])),
     ];
     let actual: Vec<_> = expected
         .iter()

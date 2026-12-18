@@ -210,7 +210,9 @@ impl ClipDocument {
         {
             return false;
         }
-        // Equal declarations, compared by handle first, write the same text.
+        // The canonical writer is a function of the declarations and their
+        // spellings, so equal declarations mean equal content without writing
+        // either document. Handles compare first.
         if self.project.same_declarations(&other.project) {
             return true;
         }
@@ -347,7 +349,10 @@ type Session = Result<Checked, Box<authored::Project>>;
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
         let (project, warnings) = Self::read(&source)?;
-        Ok(Self::prepare_validated(project, source, warnings))
+        let digest = Sha256::digest(authored::serialize(&project)).into();
+        let mut candidate = Self::prepare_validated(project, source, warnings);
+        candidate.document.canonical_digest = Some(digest);
+        Ok(candidate)
     }
 
     /// Restore identities when the copy exactly matches a typed predecessor.
