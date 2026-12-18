@@ -14,25 +14,30 @@
 }
 
 .resources-controls {
-  display: grid;
-  gap: 6px;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
   padding: 8px 10px 4px;
 }
+.resources-controls input { flex: 1 1 auto; }
+/* A square icon action that shares the search field's height. */
 .resources-new {
-  width: 100%;
-  min-height: 26px;
-  padding: 2px 8px;
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 30px;
+  min-height: 30px;
+  aspect-ratio: 1;
+  padding: 0;
   border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--bg-surface) 76%, var(--accent) 24%);
   color: var(--text-primary);
-  font: inherit;
-  font-size: var(--font-size-sm);
-  font-weight: 600;
   cursor: pointer;
 }
 .resources-new:enabled:hover {
-  background: color-mix(in srgb, var(--bg-surface) 68%, var(--accent) 32%);
+  background: color-mix(in srgb, var(--bg-surface) 64%, var(--accent) 36%);
 }
 .resources-new:disabled { opacity: .55; cursor: default; }
 
@@ -138,6 +143,12 @@ button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
 button.resource-list-row:not(:disabled)[aria-pressed="true"] {
   background: color-mix(in srgb, var(--bg-surface) 80%, var(--resource-ink, var(--accent)) 20%);
 }
+/* Hover stays visible on the selected row without hiding the selection. */
+button.resource-list-row:not(:disabled)[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--bg-surface) 68%, var(--resource-ink, var(--accent)) 32%);
+}
+.resource-provider[data-state="needs-setup"] .resource-list-labels small { color: var(--accent); }
+.resource-provider[data-state="unavailable"] { opacity: .6; }
 .resource-list-row[draggable="false"]:enabled { cursor: pointer; }
 
 .clip-resources :is(button, input):focus-visible,

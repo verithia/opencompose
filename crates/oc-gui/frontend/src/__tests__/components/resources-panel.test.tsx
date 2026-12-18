@@ -1,11 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { OpenedClips } from "../../components/OpenedClips";
 import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
 import { localSampleAdd } from "../../stores/api";
-import { closeNewClip, openNewClip, resourceDrag } from "../../stores/clipResources";
+import {
+  closeNewClip, closeProviderSearch, newClipRequest, openNewClip, providerSearchRequest, recentResourceSamples,
+  rememberSampleUse, resourceDrag,
+} from "../../stores/clipResources";
 import { i18n } from "../../stores/i18n";
-import { dispatchKeydown } from "../../stores/keymap";
+import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
+import { parseBinding } from "../../stores/commands";
+import { notifySampleCredentialsChanged } from "../../stores/sampleCredentials";
 import { panelStore } from "../../stores/panels";
 import { preferencesUi } from "../../stores/preferencesUi";
 import { store } from "../../stores/project";
@@ -52,10 +57,14 @@ function placementReply(track: ReturnType<typeof row>, added: (typeof dawn)[] = 
 let opened = snapshot(1, []);
 const localSample = { name: "Kick.wav", path: "/library/Kick.wav", relative: "Drums/Kick.wav", format: "WAV", duration_seconds: null };
 let catalogue = { folders: 1, items: [localSample] };
+const provider = (id: string, label: string, state: { available: boolean; requires_key: boolean; search: boolean }) =>
+  ({ id, label, license: "CC0", kinds: [], download: true, default_search: true, reason: null, ...state });
+let providers = [provider("library", "Open Library", { available: true, requires_key: false, search: true })];
 beforeEach(async () => {
   i18n.setLocale("en");
   opened = snapshot(1, [row()]);
   catalogue = { folders: 1, items: [localSample] };
+  providers = [provider("library", "Open Library", { available: true, requires_key: false, search: true })];
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd, args) => {
     if (cmd === "get_project" || cmd === "clip_project") return opened;
@@ -63,9 +72,9 @@ beforeEach(async () => {
     if (cmd === "list_recoveries") return [];
     if (cmd === "clip_instrument_sources") return { plugins: [], programs: [], inventory_stamp: null };
     if (cmd === "local_sample_search") return catalogue;
-    if (cmd === "sample_market_providers") return [{ label: "Open Library", license: "CC0", available: true }];
+    if (cmd === "sample_market_providers") return providers;
     if (cmd === "local_sample_add") return { ticket: "sample-1" };
-    if (cmd === "sample_add_finish") return { status: "ok", snapshot: placementReply(row([placed(12, dawn)])), track: "Keys" };
+    if (cmd === "sample_add_finish") return { status: "ok", snapshot: placementReply(row([placed(12, dawn)])), track: "Keys", placement_id: 12 };
     if (cmd === "clip_create") {
       const request = (args as { request: { source: { kind: string } } }).request;
       const clip = request.source.kind === "reuse" ? dawn : { ...dawn, id: 7, name: "New pattern" };
@@ -80,6 +89,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   closeNewClip();
+  closeProviderSearch();
   if (preferencesUi.open()) preferencesUi.close();
   if (panelStore.resourcesOpen()) panelStore.toggleResources();
   panelStore.closeBottom();
@@ -384,4 +394,127 @@ it("opens an unplaced project clip as a definition without adding a timeline pla
   expect(store.openedClips()).toContainEqual(expect.objectContaining({ clipId: dawn.id, placement: null }));
   expect(store.documentRevision()).toBe(1);
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_create")).toBe(false);
+});
+
+const calls = (command: string) => invokeMock.mock.calls.filter(([name]) => name === command).length;
+
+it("puts New clip as a labelled icon beside search and keeps one creation action in the dock", () => {
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const panel = within(screen.getByRole("complementary", { name: "Resources" }));
+  const create = panel.getByRole("button", { name: "New clip" });
+  expect(panel.getAllByRole("button", { name: "New clip" })).toEqual([create]);
+  expect(create).toHaveAttribute("title", "New clip");
+  expect(create.textContent).toBe("");
+  expect(create.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+  const search = panel.getByRole("searchbox");
+  expect(create.parentElement).toBe(search.parentElement);
+  expect(search.compareDocumentPosition(create) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(create);
+  expect(newClipRequest()?.target.trackId).toBe(9);
+  closeNewClip();
+  i18n.setLocale("zh-Hans");
+  expect(create).toHaveAccessibleName("新建片段");
+  expect(create).toHaveAttribute("title", "新建片段");
+});
+
+it("builds the toggle's tooltip and shortcut from the command binding", () => {
+  onTestFinished(() => { resetBinding("view.togglePianoRoll"); });
+  render(() => <ResourcesToggle />);
+  const toggle = screen.getByRole("button", { name: "Resources" });
+  expect(toggle).toHaveAttribute("title", "Resources (R)");
+  expect(toggle).toHaveAttribute("aria-keyshortcuts", "R");
+  expect(setBinding("view.togglePianoRoll", parseBinding("Mod+Shift+J")!).ok).toBe(true);
+  expect(toggle).toHaveAttribute("title", "Resources (Cmd/Ctrl+Shift+J)");
+  expect(toggle).toHaveAttribute("aria-keyshortcuts", "Meta+Shift+J Control+Shift+J");
+  i18n.setLocale("ja");
+  expect(toggle).toHaveAttribute("title", "リソース（Cmd/Ctrl+Shift+J）");
+});
+
+it("opens a searchable provider, sends an unconfigured one to its settings and marks the rest", async () => {
+  providers = [
+    provider("library", "Open Library", { available: true, requires_key: false, search: true }),
+    provider("keyed", "Keyed Sounds", { available: false, requires_key: true, search: true }),
+    provider("pages", "Page Only", { available: false, requires_key: false, search: false }),
+  ];
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  const ready = await screen.findByRole("button", { name: "Open Library, CC0" });
+  const keyed = screen.getByRole("button", { name: /^Keyed Sounds,/ });
+  const inert = screen.getByRole("button", { name: /^Page Only,/ });
+  expect([ready, keyed, inert].map(row => row.dataset.state)).toEqual(["ready", "needs-setup", "unavailable"]);
+  expect(inert).toBeDisabled();
+  ready.focus();
+  expect(ready).toHaveFocus();
+  fireEvent.click(ready);
+  expect(providerSearchRequest()).toEqual({ provider: "library", from: ready });
+  closeProviderSearch();
+  fireEvent.click(keyed);
+  expect(providerSearchRequest()).toBeUndefined();
+  expect(preferencesUi.open()).toBe(true);
+  expect(preferencesUi.page()).toBe("sources");
+  expect(calls("sample_market_search")).toBe(0);
+});
+
+it("keeps visited categories mounted so switching never repeats the folder or provider queries", async () => {
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  expect(calls("local_sample_search") + calls("sample_market_providers")).toBe(0);
+  fireEvent.click(screen.getByRole("button", { name: "Samples" }));
+  const sample = await screen.findByRole("button", { name: /Kick\.wav, WAV/ });
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  await screen.findByRole("button", { name: /^Open Library,/ });
+  for (const category of ["Clips", "Samples", "Providers", "Samples", "Clips", "Providers"]) {
+    fireEvent.click(screen.getByRole("button", { name: category }));
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Samples" }));
+  expect(screen.getByRole("button", { name: /Kick\.wav, WAV/ })).toBe(sample);
+  expect(calls("local_sample_search")).toBe(1);
+  expect(calls("sample_market_providers")).toBe(1);
+  notifySampleCredentialsChanged();
+  await waitFor(() => expect(calls("sample_market_providers")).toBe(2));
+});
+
+it("ranks a local sample first after any surface uses it", async () => {
+  const snare = { ...localSample, name: "Snare.wav", path: "/library/Snare.wav", relative: "Drums/Snare.wav" };
+  const zap = { ...localSample, name: "Zap.wav", path: "/library/Zap.wav", relative: "Fx/Zap.wav" };
+  catalogue = { folders: 1, items: [zap, snare, localSample] };
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Samples" }));
+  const panel = within(screen.getByRole("region", { name: "Sound folders" }));
+  const order = () => panel.getAllByRole("button", { name: /\.wav, WAV/ }).map(row => row.getAttribute("title")?.split(" · ")[0]);
+  await waitFor(() => expect(order()).toEqual(["Kick.wav", "Snare.wav", "Zap.wav"]));
+  fireEvent.click(panel.getByRole("button", { name: /^Zap\.wav,/ }));
+  fireEvent.click(panel.getByRole("button", { name: "Add to project" }));
+  await waitFor(() => expect(order()).toEqual(["Zap.wav", "Kick.wav", "Snare.wav"]));
+  rememberSampleUse(snare.path);
+  expect(order()).toEqual(["Snare.wav", "Zap.wav", "Kick.wav"]);
+  expect(recentResourceSamples().slice(0, 2)).toEqual([snare.path, zap.path]);
+});
+
+it("opens the placement the import returned when two tracks share a name", async () => {
+  const twin = { ...row([placed(20, wind)]), id: 30 };
+  opened = snapshot(1, [row(), twin]);
+  await store.initProject();
+  const fallback = invokeMock.getMockImplementation()!;
+  // Both rows are named Keys and each gains a placement at its end; only the
+  // returned ID identifies the new one on the second row.
+  const reply = placementReply(twin);
+  reply.authored.project.tracks = [row([placed(10, dawn), placed(11, wind, 2), placed(12, dawn, 4)]),
+    { ...twin, placements: [placed(20, wind), placed(21, dawn, 3)] }];
+  reply.edit_patch.authored.tracks = { length: 2, changed: [0, 1] };
+  invokeMock.mockImplementation(async (command, args) => command === "sample_add_finish"
+    ? { status: "ok", track: "Keys", placement_id: 21, file: "media/local-samples/Kick.wav", snapshot: reply }
+    : fallback(command, args));
+  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  openNewClip({ trackId: twin.id, start: "3q" });
+  const dialog = within(await screen.findByRole("dialog", { name: "New clip" }));
+  fireEvent.click(dialog.getByRole("button", { name: "Sample" }));
+  await dialog.findByRole("option", { name: /Kick.wav/ });
+  fireEvent.change(dialog.getByRole("listbox", { name: "Sample" }), { target: { value: localSample.path } });
+  fireEvent.click(dialog.getByRole("button", { name: "Place clip" }));
+  await waitFor(() => expect(store.selectedPlacementId()).toBe(21));
+  expect(store.authoredRows().map(entry => entry.name)).toEqual(["Keys", "Keys"]);
 });

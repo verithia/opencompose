@@ -410,10 +410,16 @@ describe("the brand corner leaves the actual timeline controls reachable", () =>
                   bottom <= document.querySelector(".clip-footer")!.getBoundingClientRect().bottom + .5 && width >= 20 && height >= 18 &&
                   button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
               };
+              const createActions = dock ? [...document.querySelectorAll<HTMLButtonElement>(".clip-resources button")]
+                .filter(button => button.getAttribute("aria-label") === "New clip" || button.textContent?.includes("New clip")) : [];
               return {
+                // New clip is a square icon on the search row, inside the dock.
                 dockVisible: !!(dock && search && categories && create && createButton) &&
-                  dock.top >= brand.getBoundingClientRect().bottom - .5 && create.top >= dock.top &&
-                  create.bottom <= search.top && search.bottom <= categories.top + .5 &&
+                  dock.top >= brand.getBoundingClientRect().bottom - .5 && createActions.length === 1 &&
+                  createActions[0] === createButton && createButton.textContent === "" &&
+                  Math.abs(create.top - search.top) <= .5 && Math.abs(create.bottom - search.bottom) <= .5 &&
+                  Math.abs(create.width - create.height) <= 1 && create.left >= search.right &&
+                  create.right <= dock.right && search.bottom <= categories.top + .5 &&
                   categories.bottom <= dock.bottom + .5 && hit(createButton),
                 originOffsets: [
                   center, line.left + line.width / 2, beatZero,

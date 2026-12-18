@@ -22,6 +22,7 @@ const rows = {
   "resources.placeFailed": ["Could not place the clip. {message}", "无法放置片段。{message}", "無法放置片段。{message}", "クリップを配置できませんでした。{message}", "No se pudo colocar el clip. {message}"],
   "resources.loadFailed": ["Could not load resources. {message}", "无法加载资源。{message}", "無法載入資源。{message}", "リソースを読み込めませんでした。{message}", "No se pudieron cargar los recursos. {message}"],
   "resources.busLevel": ["{name} level", "{name} 电平", "{name} 電平", "{name} のレベル", "Nivel de {name}"],
+  "resources.titleShortcut": ["Resources ({key})", "资源（{key}）", "資源（{key}）", "リソース（{key}）", "Recursos ({key})"],
   "sample.error.sourceDenied": [
     "Access to the source sample was denied.", "无权读取原始采样。", "沒有權限讀取原始取樣。",
     "元のサンプルへのアクセスが拒否されました。", "Se denegó el acceso a la muestra original.",

@@ -16,6 +16,7 @@ interface PlacementTarget { trackId?: number | null; start: string }
 const [drag, setDrag] = createSignal<{ resource: ClipResource; current: () => boolean }>();
 const [newClip, setNewClip] = createSignal<{ target: PlacementTarget; current: () => boolean }>();
 const [recentSamples, setRecentSamples] = createSignal<readonly string[]>([]);
+const [providerSearch, setProviderSearch] = createSignal<{ provider: string; from?: HTMLElement }>();
 let defaultedDocument: number | undefined;
 
 export function initializeResources(generation: number) {
@@ -30,6 +31,14 @@ export function initializeResources(generation: number) {
 export const newClipRequest = newClip;
 export const closeNewClip = () => setNewClip(undefined);
 export const recentResourceSamples = recentSamples;
+export const providerSearchRequest = providerSearch;
+/** Every surface that places a local file reports it here, so one list ranks it. */
+export function rememberSampleUse(path: string) {
+  setRecentSamples(recent => recent[0] === path ? recent : [path, ...recent.filter(item => item !== path)].slice(0, 64));
+}
+/** Hand one provider to the sample browser, which owns market search. */
+export const openProviderSearch = (provider: string, from?: HTMLElement) => setProviderSearch({ provider, from });
+export const closeProviderSearch = () => setProviderSearch(undefined);
 export const endResourceDrag = () => setDrag(undefined);
 
 function documentGuard() {
@@ -114,10 +123,9 @@ export async function importResourceSample(path: string, target: PlacementTarget
     base => localSampleAdd(path, null, base, { track_id: target.trackId, start: target.start }), current,
   );
   if (!result) return false;
-  setRecentSamples(recent => [path, ...recent.filter(item => item !== path)].slice(0, 64));
-  const row = store.authoredRows().find(row => row.name === result.track);
-  const placement = row?.placements.at(-1);
-  if (placement) showClipEditor(placement.id);
+  rememberSampleUse(path);
+  // Track names need not be unique, so only the committed placement ID is trusted.
+  if (result.placement_id != null) showClipEditor(result.placement_id);
   return true;
 }
 

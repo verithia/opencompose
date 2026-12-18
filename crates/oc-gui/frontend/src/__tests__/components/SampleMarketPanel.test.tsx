@@ -14,6 +14,7 @@ import { store } from "../../stores/project";
 import { workspaceStore } from "../../stores/workspace";
 import { preferencesUi } from "../../stores/preferencesUi";
 import { SampleMarketPanel } from "../../components/SampleMarketPanel";
+import { recentResourceSamples } from "../../stores/clipResources";
 import { ContextMenuLayer } from "../../components/ContextMenu";
 
 const PROVIDERS = [
@@ -313,6 +314,20 @@ describe("SampleMarketPanel", () => {
 
     fireEvent.click(toggle);
     expect(container.querySelector(".sample-market-sources-list")).toBeNull();
+  });
+
+  it("starts with only the requested market included", async () => {
+    const { container } = render(() => <SampleMarketPanel provider="wikimedia-commons" />);
+    await waitFor(() =>
+      expect(container.querySelector(".sample-market-sources-count")?.textContent).toBe("1"),
+    );
+    openSources(container);
+    expect(sourceBox(container, "openverse").checked).toBe(false);
+    expect(sourceBox(container, "wikimedia-commons").checked).toBe(true);
+    await search(container);
+    expect(invokeMock).toHaveBeenCalledWith("sample_market_search", {
+      args: expect.objectContaining({ providers: ["wikimedia-commons"] }),
+    });
   });
 
   it("greys out a source without a key and says where the key goes", async () => {
@@ -925,6 +940,8 @@ describe("local samples", () => {
     );
     await waitFor(() => expect(getByText("Added to Samples")).toBeInTheDocument());
     expect(store.project.tracks.length).toBe(1);
+    // The Resources sample list ranks this file first after the add.
+    expect(recentResourceSamples()[0]).toBe(LOCAL_ITEMS[0].path);
   });
 
   it.each([

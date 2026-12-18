@@ -1,4 +1,5 @@
 import { ResourcesToggle } from "./ResourcesPanel";
+import { closeProviderSearch, providerSearchRequest } from "../stores/clipResources";
 /**
  * Main application toolbar — transport, file ops, tempo, panels.
  *
@@ -255,9 +256,13 @@ export function Toolbar() {
 
   const closePreferences = () => preferencesUi.close();
 
+  // A Resources provider row opens Browse on that provider's sample search.
+  createEffect(on(providerSearchRequest, request => { if (request) setBrowseOpen(true); }));
+  createEffect(on(browseOpen, open => { if (!open) closeProviderSearch(); }, { defer: true }));
   const closeBrowse = () => {
+    const from = providerSearchRequest()?.from;
     setBrowseOpen(false);
-    queueMicrotask(() => browseButtonRef?.focus());
+    queueMicrotask(() => (from?.isConnected ? from : browseButtonRef)?.focus());
   };
 
   return (
@@ -869,7 +874,7 @@ export function Toolbar() {
     </div>
 
     <PreferencesHost onClose={closePreferences} />
-    <ResourceBrowser open={browseOpen()} onClose={closeBrowse} />
+    <ResourceBrowser open={browseOpen()} provider={providerSearchRequest()?.provider} onClose={closeBrowse} />
 
     <WindowControls />
     </div>

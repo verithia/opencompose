@@ -2,9 +2,12 @@ import { type JSX, createEffect, createMemo, createResource, createSignal, For, 
 import { Portal } from "solid-js/web";
 import { pluginFormatLabel } from "../devices/labels";
 import { instrumentSources, localSampleSearch, sampleMarketProviders, type ClipCreateSource, type InstrumentSource } from "../stores/api";
+import { commandAriaKeyShortcuts, commandBindingLabel } from "../stores/keymap";
+import { sampleCredentialsChanged } from "../stores/sampleCredentials";
 import {
   closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
-  initializeResources, newClipRequest, openNewClip, openResourceClip, placeResource, recentResourceSamples, resourcesBlocked,
+  initializeResources, newClipRequest, openNewClip, openProviderSearch, openResourceClip, placeResource, recentResourceSamples,
+  resourcesBlocked,
   type ClipResource,
 } from "../stores/clipResources";
 import { i18n } from "../stores/i18n";
@@ -194,7 +197,8 @@ function SampleResources(props: { query: string; selection: ResourceSelection })
 }
 
 function ProviderResources(props: { query: string }) {
-  const [providers] = createResource(async () => {
+  // Credentials change availability, so a new key refreshes the cached list.
+  const [providers] = createResource(sampleCredentialsChanged, async () => {
     try { return { items: await sampleMarketProviders() }; }
     catch (error) { return { items: [], error: String(error) }; }
   });
@@ -203,20 +207,35 @@ function ProviderResources(props: { query: string }) {
     ? t("resources.loadFailed", { message: providers()!.error! }) : t("resources.noProviders");
   return <Show when={matching().length} fallback={<p role="status">{status()}</p>}>
     <For each={matching()}>{provider => {
-      const detail = () => provider.available ? provider.license : provider.requires_key
+      // A searchable market opens its search; a missing key opens the source
+      // settings; a market the app cannot search stays listed but inert.
+      const searchable = () => provider.available && provider.search;
+      const configurable = () => !searchable() && provider.requires_key;
+      const detail = () => searchable() ? provider.license : provider.requires_key
         ? t("sample.source.needsKey", { provider: provider.label })
         : t("sample.source.unavailable", { provider: provider.label });
-      return <div class="resource-list-row" title={provider.label + " · " + detail()}>
+      return <button type="button" class="resource-list-row resource-provider" data-provider={provider.id}
+        data-state={searchable() ? "ready" : configurable() ? "needs-setup" : "unavailable"}
+        disabled={!searchable() && !configurable()} draggable={false}
+        aria-label={provider.label + ", " + detail()} title={provider.label + " · " + detail()}
+        onClick={event => {
+          if (searchable()) openProviderSearch(provider.id, event.currentTarget);
+          else if (configurable()) preferencesUi.openOn("sources", undefined, event.currentTarget);
+        }}>
         <ResourceDetails kind="provider" label={provider.label} detail={detail()} />
-      </div>;
+      </button>;
     }}</For>
   </Show>;
 }
 
 export function ResourcesToggle() {
+  // The panel answers to whatever key the user bound to the command.
+  const command = "view.togglePianoRoll";
+  const shortcut = () => commandBindingLabel(command);
   return <button type="button" class="toolbar-btn text-btn" aria-expanded={panelStore.resourcesOpen()}
-    aria-controls="resources-panel" aria-keyshortcuts="R" aria-label={t("resources.title")}
-    title={t("resources.title") + " (R)"} classList={{ active: panelStore.resourcesOpen() }}
+    aria-controls="resources-panel" aria-keyshortcuts={commandAriaKeyShortcuts(command)} aria-label={t("resources.title")}
+    title={shortcut() ? t("resources.titleShortcut", { key: shortcut()! }) : t("resources.title")}
+    classList={{ active: panelStore.resourcesOpen() }}
     onClick={panelStore.toggleResources}>
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"
       stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
@@ -237,6 +256,9 @@ export function ResourcesDock() {
 
 function ResourcesPanel() {
   const [category, setCategory] = createSignal<Category>("clips");
+  // A visited category stays mounted while hidden, so switching back never
+  // repeats the folder or provider queries.
+  const [visited, setVisited] = createSignal<ReadonlySet<Category>>(new Set(["clips"]));
   const [queries, setQueries] = createSignal({ clips: "", samples: "", providers: "" });
   const query = () => queries()[category()];
   const [picked, setPicked] = createSignal<{ generation: number; key: ResourceKey }>();
@@ -247,25 +269,35 @@ function ResourcesPanel() {
     },
     select: key => setPicked({ generation: store.documentIdentity().generation, key }),
   };
+  function show(next: Category) {
+    setCategory(next);
+    if (!visited().has(next)) setVisited(new Set([...visited(), next]));
+  }
   onCleanup(endResourceDrag);
   return <aside class="clip-resources" id="resources-panel" aria-label={t("resources.title")}>
     <div class="resources-controls">
-      <button type="button" class="resources-new" disabled={resourcesBlocked()} onClick={() => openNewClip()}>
-        {t("resources.newClip")}
-      </button>
       <input type="search" value={query()} aria-label={t("resources.search")} placeholder={t("resources.search")}
         onInput={event => setQueries({ ...queries(), [category()]: event.currentTarget.value })} />
+      <button type="button" class="resources-new" disabled={resourcesBlocked()} aria-label={t("resources.newClip")}
+        title={t("resources.newClip")} onClick={() => openNewClip()}>
+        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
+          stroke-width="1.6" stroke-linecap="round"><path d="M8 3v10M3 8h10" /></svg>
+      </button>
     </div>
     <div class="resources-categories" role="group" aria-label={t("resources.title")}>
       <For each={categories}>{item => <button type="button" aria-pressed={category() === item}
-        onClick={() => setCategory(item)}>{t(categoryKey[item])}</button>}</For>
+        onClick={() => show(item)}>{t(categoryKey[item])}</button>}</For>
     </div>
     <div class="resources-results">
-      <Switch>
-        <Match when={category() === "clips"}><ClipResources query={query()} selection={selection} /></Match>
-        <Match when={category() === "samples"}><SampleResources query={query()} selection={selection} /></Match>
-        <Match when={category() === "providers"}><ProviderResources query={query()} /></Match>
-      </Switch>
+      <For each={categories}>{item => <Show when={visited().has(item)}>
+        <div class="resources-page" data-category={item} hidden={category() !== item}>
+          <Switch>
+            <Match when={item === "clips"}><ClipResources query={queries().clips} selection={selection} /></Match>
+            <Match when={item === "samples"}><SampleResources query={queries().samples} selection={selection} /></Match>
+            <Match when={item === "providers"}><ProviderResources query={queries().providers} /></Match>
+          </Switch>
+        </div>
+      </Show>}</For>
     </div>
   </aside>;
 }
