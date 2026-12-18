@@ -922,6 +922,7 @@ fn clip_command(name: &str) -> bool {
                 | "clip_notes"
                 | "clip_edit_output"
                 | "clip_edit_mixer_node"
+                | "clip_read_output_ports"
                 | "clip_route_options"
                 | "clip_detector_ports"
                 | "clip_hosted_automation_controls"

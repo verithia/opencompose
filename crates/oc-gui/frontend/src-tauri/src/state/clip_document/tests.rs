@@ -2447,6 +2447,7 @@ fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_o
     for name in [
         "clip_route_options",
         "clip_detector_ports",
+        "clip_read_output_ports",
         "clip_hosted_automation_controls",
         "create_clip_hosted_automation",
         "open_plugin_gui",

@@ -5,6 +5,7 @@ use super::{
     unavailable, unique_name,
 };
 use crate::commands::{clip_scoped::Base, plugin_host::NativeControl};
+use crate::state::clip_document::RouteFactsRead;
 use oc_dsl::{
     address::{EffectSelector, OutputSelector},
     ast::{self, EffectType},
@@ -97,7 +98,11 @@ struct Selection<'a> {
     slot_binding: super::listed::InsertBinding<'a>,
 }
 
-fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, Issue> {
+fn selection<'a>(
+    project: &'a Project,
+    request: InsertTarget,
+    capabilities: &Capabilities,
+) -> Result<Selection<'a>, Issue> {
     let (owner, chain, id) = match request {
         InsertTarget::Clip {
             target,
@@ -112,22 +117,16 @@ fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, 
             if preset.id != preset_id {
                 return Err(unavailable());
             }
-            let catalog = PortCatalog::new(project, &Capabilities::default());
+            let catalog = PortCatalog::for_preset(preset, capabilities);
             let output = catalog
                 .selected_outputs(score, instrument.id, preset.id)
                 .map_err(|_| unavailable())?
                 .into_iter()
                 .find(|output| output.configuration == output_id)
                 .ok_or_else(unavailable)?;
-            let mut groups = preset.effects.iter().enumerate().filter(|(_, group)| {
-                catalog
-                    .resolve(preset.id, &group.selector)
-                    .is_ok_and(|port| port.id == output.port.id)
-            });
-            let (group, _) = groups.next().ok_or_else(unavailable)?;
-            if groups.next().is_some() {
-                return Err(unavailable());
-            }
+            let group = catalog
+                .editable_insert_group(preset, &output.port)
+                .ok_or_else(unavailable)?;
             let preset = project
                 .presets
                 .iter()
@@ -179,7 +178,8 @@ pub(crate) fn authored_insert(
 ) -> Result<ast::Effect, Issue> {
     target.base().check(inner)?;
     let doc = inner.authored.as_ref().ok_or_else(unavailable)?;
-    insert_for_inspection(selection(&doc.project, target)?.effect)
+    let facts = RouteFactsRead::capture(inner);
+    insert_for_inspection(selection(&doc.project, target, facts.capabilities())?.effect)
         .map_err(|error| publication(error.to_string()))
 }
 
@@ -191,7 +191,7 @@ pub(crate) async fn publish_insert(
     parameter: u32,
     capture: NativeControl,
 ) -> Result<crate::commands::clip_reply::EditReply, Issue> {
-    let (project, source) = {
+    let (project, source, facts) = {
         let inner = state.lock_inner();
         request.base().check(&inner)?;
         if inner.insert_editor_serial != Some(session) {
@@ -205,16 +205,26 @@ pub(crate) async fn publish_insert(
                 .project
                 .clone(),
             inner.dsl_source.clone(),
+            RouteFactsRead::capture(&inner),
         )
     };
+    let captured = facts.clone();
     let next = run_blocking(move || {
         Ok(stage_insert(
-            project, &source, request, range, parameter, capture,
+            project,
+            &source,
+            request,
+            range,
+            parameter,
+            capture,
+            captured.capabilities(),
         ))
     })
     .await
     .map_err(publication)??;
     let mut inner = state.lock_inner();
+    request.base().check(&inner)?;
+    facts.check(&inner)?;
     if inner.insert_editor_serial != Some(session) {
         return Err(unavailable());
     }
@@ -232,8 +242,9 @@ fn stage_insert(
     range: TimeRange,
     parameter: u32,
     control: NativeControl,
+    capabilities: &Capabilities,
 ) -> Result<Candidate, Issue> {
-    let chosen = selection(&project, request)?;
+    let chosen = selection(&project, request, capabilities)?;
     let (parameter_identity, receiver) = chosen.slot_binding.parameter(parameter, &control)?;
     let name = label(parameter, &control.label);
     let chain = chosen.chain;
@@ -373,6 +384,7 @@ mod tests {
             },
             51,
             control,
+            &Capabilities::default(),
         )
         .unwrap();
         let selected = format!("hosted_fx_{}", effect_id.0);
@@ -454,15 +466,44 @@ mod tests {
             output_id,
             effect_id,
         };
-        assert!(selection(&project, request(None, aux_effect)).is_err());
-        assert!(selection(&project, request(aux, main_effect)).is_err());
         assert!(
             selection(
                 &project,
-                request(Some(OutputConfigurationId(u64::MAX)), aux_effect)
+                request(None, aux_effect),
+                &Capabilities::default()
             )
             .is_err()
         );
+        assert!(
+            selection(
+                &project,
+                request(aux, main_effect),
+                &Capabilities::default()
+            )
+            .is_err()
+        );
+        assert!(
+            selection(
+                &project,
+                request(Some(OutputConfigurationId(u64::MAX)), aux_effect),
+                &Capabilities::default(),
+            )
+            .is_err()
+        );
+        let named = oc_dsl::authored::parse(&source.replace("keys.out2", "keys.Snare")).unwrap();
+        let mut facts = Capabilities::default();
+        assert!(selection(&named, request(aux, aux_effect), &facts).is_err());
+        use oc_dsl::authored::routing::NativeOutputPort;
+        facts.native_outputs.insert(
+            preset_id,
+            vec![
+                NativeOutputPort::declared(1, None),
+                NativeOutputPort::declared(2, Some("Snare".into())),
+            ],
+        );
+        let selected = selection(&named, request(aux, aux_effect), &facts).unwrap();
+        assert_eq!(selected.effect.id, aux_effect);
+        assert!(selection(&named, request(aux, main_effect), &facts).is_err());
 
         let next = stage_insert(
             project,
@@ -483,6 +524,7 @@ mod tests {
                 stepped: false,
                 value: 0.25,
             },
+            &Capabilities::default(),
         )
         .unwrap();
         assert!(next.document.playback_gap.is_none());
@@ -569,6 +611,7 @@ mod tests {
                 },
                 51,
                 control,
+                &Capabilities::default(),
             )
             .unwrap();
             assert!(next.source.contains("// Bus insert"));

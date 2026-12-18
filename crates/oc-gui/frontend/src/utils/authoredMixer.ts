@@ -2,8 +2,8 @@ import type { AuthoredInsert } from "../stores/clipHostedAutomationApi";
 import type { MixerInputSource, MixerNode } from "../stores/projectApi";
 import type { ProjectSnapshot } from "../types/project";
 import { port } from "./clipInfo";
-import { effectiveOutputRoutes, isAutomationHostedInsert, portKey, selectedOutputs,
-  type ClipEffect, type Level, type Mix, type Output, type Preset, type Score, type Send } from "./clipMusic";
+import { effectChainLookup, effectPortNeedsProof, effectiveOutputRoutes, indexEffectPorts, indexOutputPorts, isAutomationHostedInsert, isNamedPort, portKey, resolvedPortKey, selectedOutputs,
+  type ClipEffect, type Level, type Mix, type NamedPort, type Output, type Port, type PortNumber, type Preset, type Score, type Send } from "./clipMusic";
 
 type Project = NonNullable<ProjectSnapshot["authored"]>["project"];
 type Definition = { id: number; name: string; content: { Instrument: Score } | { Sample: { mix?: Mix } } | { Automation: unknown } };
@@ -27,7 +27,8 @@ export interface AuthoredMixerNode {
   gain?: Level;
   muted?: boolean;
   /** The node every fader on this channel edits. */
-  owner: MixerNode;
+  owner?: MixerNode;
+  canVerify?: boolean;
   /** How this node appears as the source of a send; the master has none. */
   source?: MixerInputSource;
   effects: MixerEffect[];
@@ -42,7 +43,9 @@ export interface AuthoredMixerEdge {
   route: Send;
 }
 
-function effects(chain: ClipEffect[] = [], target?: Omit<Extract<AuthoredInsert, {kind: "clip"}>, "effect_id"> | InsertOwner): MixerEffect[] {
+type InsertTarget = Omit<Extract<AuthoredInsert, { kind: "clip" }>, "effect_id"> | InsertOwner;
+
+function effects(chain: ClipEffect[] = [], target?: InsertTarget): MixerEffect[] {
   return chain.map((effect, index) => ({
     id: effect.id ?? index,
     label: effect.label,
@@ -60,9 +63,24 @@ export interface UnplacedSidechain {
   route: Send;
 }
 
+type IndexedPreset = {
+  preset: Preset;
+  slot: number;
+  effectPorts: ReturnType<typeof indexEffectPorts>;
+};
+type OutputNode = { output: Output; node: AuthoredMixerNode };
+type InstrumentOutputs = {
+  preset?: IndexedPreset;
+  outputs: Map<string, OutputNode>;
+  named: NamedPort[];
+};
+type EffectBinding = { node: string; preset: IndexedPreset; selector: Port; automation?: InsertTarget };
+type DetectorBinding = { edge: AuthoredMixerEdge; receiver?: InstrumentOutputs; selector: Port };
+type PortRequest = (slot: number, preset: number | undefined, selectors: readonly NamedPort[]) => void;
+
 /** The graph follows audio definitions and their authored routes. Shared
  * placements use one editable output, even when several timeline rows use it. */
-export function authoredMixerGraph(project: Project) {
+export function authoredMixerTopology(project: Project, request: PortRequest) {
   const model = project as MixerProject;
   const nodes: AuthoredMixerNode[] = [];
   const pending: { node: AuthoredMixerNode; mix?: Mix }[] = [];
@@ -83,7 +101,10 @@ export function authoredMixerGraph(project: Project) {
   const definitions = model.clips ?? [];
   const byId = new Map(definitions.map(clip => [clip.id, clip]));
   const byName = new Map(definitions.map(clip => [clip.name, clip]));
-  const presets = new Map(model.presets?.map(preset => [preset.name, preset]));
+  const presets = new Map<string, IndexedPreset>(model.presets?.map((preset, slot) => [
+    preset.name,
+    { preset, slot, effectPorts: indexEffectPorts(preset) },
+  ]));
   const uses = new Map<number, { clip: Definition; placement: number; muted: boolean }>();
   for (const row of model.tracks) for (const placement of row.placements) {
     const content = placement.content;
@@ -99,8 +120,11 @@ export function authoredMixerGraph(project: Project) {
     } else uses.set(clip.id, { clip, placement: placement.id, muted });
   }
 
-  const outputsByAddress = new Map<string, AuthoredMixerNode>();
-  const address = (clip: string, instrument: string, output: string) => JSON.stringify([clip, instrument, output]);
+  const instrumentOutputs = new Map<string, InstrumentOutputs>();
+  const pendingEffects: EffectBinding[] = [];
+  const requestedGroups = new Set<IndexedPreset>();
+  const requestedOutputs = new Set<InstrumentOutputs>();
+  const address = (clip: string, instrument: string) => JSON.stringify([clip, instrument]);
   for (const { clip, placement, muted } of uses.values()) {
     if ("Sample" in clip.content) {
       const mix = clip.content.Sample.mix;
@@ -120,8 +144,10 @@ export function authoredMixerGraph(project: Project) {
       else byInstrument.set(output.instrument, [output]);
     }
     for (const part of score.instruments) {
-      const preset = presets.get(part.preset);
-      const chains = new Map(preset?.effects?.map(group => [portKey(group.selector), group.chain]));
+      const indexed = presets.get(part.preset);
+      const preset = indexed?.preset;
+      const receivers: InstrumentOutputs = { preset: indexed, outputs: new Map(), named: [] };
+      instrumentOutputs.set(address(clip.name, part.name), receivers);
       for (const output of selectedOutputs(part, byInstrument.get(part.id) ?? [])) {
         const key = portKey(output.selector);
         // The backend addresses the definition, so every placement hears the edit.
@@ -133,21 +159,35 @@ export function authoredMixerGraph(project: Project) {
         } : undefined;
         const node: AuthoredMixerNode = { id: `output:${clip.id}:${part.id}:${output.id ?? "main"}`, kind: "output",
           name: `${clip.name} · ${part.name}`, port: port(output.selector), gain: output.mix.gain, muted,
-          owner: reference, source: reference, effects: effects(chains.get(key), automation) };
+          owner: reference, source: reference, effects: effects(indexed?.effectPorts.exact.get(key)?.chain, automation) };
+        if (indexed && effectPortNeedsProof(indexed.effectPorts, output.selector)) {
+          if (isNamedPort(output.selector)) request(indexed.slot, preset?.id, [output.selector]);
+          if (!requestedGroups.has(indexed)) {
+            request(indexed.slot, preset?.id, indexed.effectPorts.named);
+            requestedGroups.add(indexed);
+          }
+        }
+        if (indexed && (indexed.effectPorts.named.length || isNamedPort(output.selector)))
+          pendingEffects.push({ node: node.id, preset: indexed, selector: output.selector, automation });
         nodes.push(node);
         pending.push({ node, mix: output.mix });
-        outputsByAddress.set(address(clip.name, part.name, key), node);
+        receivers.outputs.set(key, { output, node });
+        if (isNamedPort(output.selector)) receivers.named.push(output.selector);
       }
     }
   }
 
   const edges: AuthoredMixerEdge[] = [];
   const unplaced: UnplacedSidechain[] = [];
+  const pendingDetectors: DetectorBinding[] = [];
+  const unverified = new Map<string, AuthoredMixerNode>();
+  const placedNames = new Set([...uses.values()].map(({ clip }) => clip.name));
   for (const { node, mix } of pending) {
     const source = node.source!;
     effectiveOutputRoutes(mix).forEach((route, index) => {
       const target = route.destination;
       let receiver: AuthoredMixerNode | undefined;
+      let detector: Omit<DetectorBinding, "edge"> | undefined;
       if (target === "Master") receiver = master;
       else if ("Bus" in target) receiver = buses.get(target.Bus);
       else {
@@ -156,13 +196,82 @@ export function authoredMixerGraph(project: Project) {
         else if ("Bus" in owner) receiver = buses.get(owner.Bus);
         else {
           const { clip, instrument, output } = owner.Clip;
-          receiver = outputsByAddress.get(address(clip, instrument, portKey(output)));
-          const definition = byName.get(clip);
-          if (!receiver && (!definition || !uses.has(definition.id))) unplaced.push({ id: `${node.id}:${index}`, from: node.id, clip, route });
+          const addresses = instrumentOutputs.get(address(clip, instrument));
+          const indexed = addresses?.preset;
+          receiver = addresses?.outputs.get(portKey(output))?.node;
+          if (!receiver && !placedNames.has(clip)) {
+            unplaced.push({ id: `${node.id}:${index}`, from: node.id, clip, route });
+            return;
+          }
+          if (!receiver) {
+            const canVerify = !!indexed && indexed.preset.id != null && (isNamedPort(output) || !!addresses?.named.length);
+            if (addresses && indexed && canVerify) {
+              if (isNamedPort(output)) request(indexed.slot, indexed.preset.id, [output]);
+              if (!requestedOutputs.has(addresses)) {
+                request(indexed.slot, indexed.preset.id, addresses.named);
+                requestedOutputs.add(addresses);
+              }
+            }
+            detector = { receiver: addresses, selector: output };
+            const id = `unverified:${JSON.stringify([clip, instrument, portKey(output)])}`;
+            receiver = unverified.get(id);
+            if (!receiver) {
+              receiver = { id, kind: "output", name: `${clip} · ${instrument}`, port: port(output), canVerify, effects: [] };
+              nodes.push(receiver);
+              unverified.set(id, receiver);
+            }
+          }
         }
       }
-      if (receiver) edges.push({ id: `${node.id}:${index}`, from: node.id, to: receiver.id, index, route, source });
+      if (receiver) {
+        const edge = { id: `${node.id}:${index}`, from: node.id, to: receiver.id, index, route, source };
+        edges.push(edge);
+        if (detector) pendingDetectors.push({ ...detector, edge });
+      }
     });
   }
-  return { nodes, edges, unplaced };
+  return { model: { nodes, edges, unplaced }, pendingEffects, pendingDetectors };
+}
+
+export function bindAuthoredMixerPorts(topology: ReturnType<typeof authoredMixerTopology>, number?: PortNumber) {
+  const { model, pendingEffects, pendingDetectors } = topology;
+  if (!number) return model;
+  const updatedEffects = new Map<string, MixerEffect[]>();
+  const chains = new Map<IndexedPreset, ReturnType<typeof effectChainLookup>>();
+  for (const { node, preset, selector, automation } of pendingEffects) {
+    let lookup = chains.get(preset);
+    if (!lookup) {
+      lookup = effectChainLookup(preset.effectPorts, number);
+      chains.set(preset, lookup);
+    }
+    const chain = lookup(selector);
+    if (chain !== preset.effectPorts.exact.get(portKey(selector))?.chain)
+      updatedEffects.set(node, effects(chain, automation));
+  }
+  const updatedEdges = new Map<string, AuthoredMixerEdge>();
+  const usedUnverified = new Set<string>();
+  const outputs = new Map<InstrumentOutputs, Map<string, OutputNode | null>>();
+  for (const { edge, receiver, selector } of pendingDetectors) {
+    const key = (port: Port) => resolvedPortKey(port, receiver?.preset?.preset.id, number);
+    let match: OutputNode | null | undefined;
+    if (receiver?.preset) {
+      let indexed = outputs.get(receiver);
+      if (!indexed) {
+        indexed = indexOutputPorts(receiver.outputs.values(), entry => entry.output.selector, key);
+        outputs.set(receiver, indexed);
+      }
+      match = indexed.get(key(selector));
+    }
+    if (match) updatedEdges.set(edge.id, { ...edge, to: match.node.id });
+    else usedUnverified.add(edge.to);
+  }
+  if (!updatedEffects.size && !updatedEdges.size) return model;
+  return {
+    nodes: model.nodes.filter(node => node.owner || usedUnverified.has(node.id)).map(node => {
+      const chain = updatedEffects.get(node.id);
+      return chain ? { ...node, effects: chain } : node;
+    }),
+    edges: model.edges.map(edge => updatedEdges.get(edge.id) ?? edge),
+    unplaced: model.unplaced,
+  };
 }

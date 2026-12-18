@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@solidjs/testing-lib
 import { expect, it } from "vitest";
 import { AuthoredMixerInserts } from "../../components/AuthoredMixerInserts";
 import { store } from "../../stores/project";
+import { outputPortRequests } from "../../stores/clipOutputPorts";
 import { invokeMock, makeSnapshot } from "../setup";
 
 it.each([
@@ -215,4 +216,112 @@ it("routes shared instrument outputs once and edits every fader through the mixe
   expect(scoped).toHaveAccessibleDescription("-9 dB");
   await step(scoped, "ArrowRight", { node: { kind: "instrument", clip_id: 4, instrument_id: 14, output_id: null },
     change: { kind: "input", source: { kind: "bus", bus_id: 9 }, index: 1, db: -8.5 } });
+});
+
+it("keeps an unverified authored sidechain selectable until current port facts bind its fader", async () => {
+  const start = { bar: 1, beat: 1, subdivision: 0 };
+  const named = { Port: "Snare" };
+  const clip = { id: 3, name: "Phrase", content: { Instrument: {
+    instruments: [{ id: 13, name: "Drums", preset: "Kit" }],
+    outputs: [{ id: 30, instrument: 13, selector: named, mix: {} }],
+  } } };
+  const snap = { ...makeSnapshot(), workspace_epoch: 4, document_start: 3, revision: 10, content_epoch: 11,
+    save_epoch: 4, authored: { playback_gap: null, project: {
+      clips: [clip],
+      presets: [{ id: 7, name: "Kit", effects: [
+        { selector: { Output: 2 }, chain: [{ id: 82, label: "Named duck", device: "Compression" }] },
+      ] }],
+      tracks: [{ id: 1, name: "Drums", placements: [{ id: 19,
+        content: { Shared: { id: clip.id, name: clip.name } }, pass: { start, end: { ...start, bar: 2 } },
+      }] }],
+      buses: [{ id: 8, name: "Key", mix: { routes: { Explicit: [{ tap: "pre_fx", level: { Db: -8 },
+        scope: { kind: "placement", name: "first" },
+        destination: { Sidechain: { owner: { Clip: { clip: "Phrase", instrument: "Drums", output: { Output: 2 } } },
+          effect: { Label: "Named duck" }, input: 1 } },
+      }] } } }, { id: 9, name: "Dry" }],
+    } } };
+  let read = 0;
+  let release = () => {};
+  let releaseRender = () => {};
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "get_project") return snap;
+    if (command === "get_undo_state") return { can_undo: false, can_redo: false };
+    if (command === "clip_read_output_ports") {
+      const { base, presets } = args.request;
+      expect(presets).toEqual([{ slot: 0, preset_id: 7, selectors: [named] }]);
+      const facts = { base, presets: [{ preset_id: 7, ports: [{ selector: named, number: 2 }] }] };
+      if (++read === 1) await new Promise<void>(done => { release = done; });
+      if (read === 3) throw { code: "clip.route_facts_stale" };
+      return facts;
+    }
+    if (command === "render_audio") {
+      await new Promise<void>(done => { releaseRender = done; });
+      return { scope: "mix", path: "silent.wav", files: [], stems: 0 };
+    }
+    if (command === "clip_edit_mixer_node") {
+      expect(args.request).toMatchObject({
+        base: { document_start: 3, revision: 11, content_epoch: 12 },
+        node: { kind: "instrument", clip_id: 3, instrument_id: 13, output_id: 30 },
+        change: { kind: "input", source: { kind: "bus", bus_id: 8 }, index: 0, db: -7.5 },
+      });
+      return { ...snap, revision: 12, content_epoch: 13, dsl_source: "// level edit" };
+    }
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const selectEdge = (container: HTMLElement) => fireEvent.click(container.querySelector('[data-edge-hit="bus:8:0"]')!);
+  const unrelated = (container: HTMLElement) => container.querySelectorAll('[data-edge-hit="bus:9:0"]');
+  const fader = () => screen.queryByRole("button", { name: /^Key · out1 · PRE FX.*Named duck.*first/ });
+  await store.initProject();
+  const first = render(() => <AuthoredMixerInserts />);
+  await waitFor(() => expect(read).toBe(1));
+  selectEdge(first.container);
+  expect(screen.getByLabelText("Authored send level")).toHaveTextContent("-8 dB");
+  expect(fader()).toBeNull();
+  expect(unrelated(first.container)).toHaveLength(1);
+
+  // The prior response arrives after another edit with the same port selectors.
+  store.applyPreviewSnapshot({ ...snap, revision: 11, content_epoch: 12, dsl_source: "// note edit" });
+  release();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(read).toBe(1);
+  expect(fader()).toBeNull();
+  expect(screen.getByLabelText("Authored send level")).toHaveTextContent("-8 dB");
+
+  expect(screen.getByText("Playback or rendering can discover the output mapping.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh output mapping" }));
+  await waitFor(() => expect(read).toBe(2));
+  await waitFor(() => expect(fader()).toHaveAccessibleDescription("-8 dB"));
+  expect(screen.getByRole("combobox", { name: "Channel" })).toHaveValue("output:3:13:30");
+  expect(unrelated(first.container)).toHaveLength(1);
+  expect(first.container.querySelectorAll('[data-edge-hit="bus:8:0"]')).toHaveLength(1);
+  const chain = within(screen.getByRole("region", { name: "Effects Chain" }));
+  expect(chain.getByText("Named duck")).toBeInTheDocument();
+
+  const rendering = store.renderAudio({ scope: "mix", options: {} });
+  expect(read).toBe(2);
+  releaseRender();
+  await rendering;
+  await waitFor(() => expect(read).toBe(3));
+  expect(fader()).toBeNull();
+  expect(screen.getByLabelText("Authored send level")).toHaveTextContent("-8 dB");
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh output mapping" }));
+  await waitFor(() => expect(fader()).toHaveAccessibleDescription("-8 dB"));
+  fireEvent.keyDown(fader()!, { key: "ArrowRight" });
+  await waitFor(() => expect(store.documentRevision()).toBe(12));
+  expect(read).toBe(4);
+  expect(fader()).toBeNull();
+  expect(screen.getByLabelText("Authored send level")).toBeInTheDocument();
+});
+
+it("bounds port requests by UTF-8 name bytes and deduplicates the ordered selectors", () => {
+  const requests = outputPortRequests();
+  const large = { Port: "🎵".repeat(16_382) };
+  requests.add(2, 9, [large, large, { Port: "unverified" }]);
+  requests.add(1, 7, [{ Port: "B" }, { Port: "A" }, { Port: "A" }]);
+  expect(requests.list()).toEqual([
+    { slot: 1, preset_id: 7, selectors: [{ Port: "A" }, { Port: "B" }] },
+    { slot: 2, preset_id: 9, selectors: [large] },
+  ]);
 });

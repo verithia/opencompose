@@ -365,6 +365,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::clip_sample_settings,
             commands::clip_edit_output,
             commands::clip_edit_mixer_node,
+            commands::clip_read_output_ports,
             commands::clip_route_options,
             commands::clip_instrument_sources,
             commands::clip_add_instrument,

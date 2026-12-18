@@ -9,6 +9,21 @@ const rows = {
   "mixer.levelRange": ["Choose a level within the fader's range.", "请选择推子范围内的电平。", "請選擇推桿範圍內的電平。", "フェーダーの範囲内のレベルを選んでください。", "Elige un nivel dentro del rango del fader."],
   "mixer.streamChanged": ["This stream changed. Select it again.", "此信号已更改，请重新选择。", "此串流已變更，請重新選擇。", "この信号は変更されました。もう一度選択してください。", "Esta señal cambió. Vuelve a seleccionarla."],
   "mixer.editFailed": ["The mixer change was not applied.", "混音器更改未应用。", "混音器變更未套用。", "ミキサーの変更は適用されませんでした。", "No se aplicó el cambio del mezclador."],
+  "routing.refreshOutputMapping": ["Refresh output mapping", "刷新输出映射", "重新整理輸出對應", "出力割り当てを更新", "Actualizar asignación de salida"],
+  "routing.prepareOutputMapping": [
+    "Playback or rendering can discover the output mapping.",
+    "播放或渲染可以发现输出映射。", "播放或算繪可以找出輸出對應。",
+    "再生またはレンダリングで出力の割り当てを確認できます。",
+    "La reproducción o la renderización pueden detectar la asignación de salida.",
+  ],
+  "mixer.unverifiedOutput": ["{output} (unverified)", "{output}（未验证）", "{output}（未驗證）", "{output}（未確認）", "{output} (sin verificar)"],
+  "mixer.unverifiedOutputHelp": [
+    "This sidechain names an output whose identity has not been verified. The authored send is shown below.",
+    "此侧链指向尚未验证的输出。下方显示原始发送。", "此側鏈指向尚未驗證的輸出。下方顯示原始傳送。",
+    "このサイドチェインは未確認の出力を指定しています。下に記述されたセンドを表示します。",
+    "Esta cadena lateral apunta a una salida sin verificar. Abajo se muestra el envío guardado.",
+  ],
+  "mixer.authoredSendLevel": ["Authored send level", "原始发送电平", "原始傳送電平", "記述されたセンドレベル", "Nivel de envío guardado"],
   "mixer.unplacedSidechains": ["Sidechains to unplaced clips", "送往未放置片段的侧链", "送往未放置片段的側鏈", "未配置クリップへのサイドチェイン", "Cadenas laterales a clips sin colocar"],
   "mixer.unplacedSidechain": [
     "{source} feeds a sidechain in {clip}, which is not on the timeline.", "{source} 送往 {clip} 的侧链，但该片段未放置在时间线上。",
@@ -37,6 +52,10 @@ const rows = {
   "clipEditor.fxAll": ["All preset uses", "所有使用此预设的乐器", "所有使用此預設的樂器", "このプリセットの全使用箇所", "Todos los usos del preajuste"],
   "clipEditor.addFx": ["+ FX", "+ 效果", "+ 效果", "+ FX", "+ FX"],
   "clipEditor.fxAppend": ["Add {name}", "添加 {name}", "新增 {name}", "{name} を追加", "Añadir {name}"],
+  "clipEditor.fxUnverifiedPort": [
+    "The effect chain needs verified output mapping.", "效果链需要已验证的输出映射。", "效果鏈需要已驗證的輸出對應。",
+    "エフェクトチェーンには確認済みの出力割り当てが必要です。", "La cadena de efectos requiere una asignación de salida verificada.",
+  ],
   "clipEditor.fxNamedPort": [
     "Adding effects requires a verified mapping for named outputs. Edit this chain in the project source.",
     "添加效果前，需要确认命名输出的端口映射。请在项目源码中编辑效果链。",

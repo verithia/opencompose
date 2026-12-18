@@ -172,55 +172,77 @@ struct PresetPorts {
     aux_support: PortSupport,
 }
 
-/// Port tables for every preset in one document.
+impl PresetPorts {
+    fn new(preset: &PresetDefinition, caps: &Capabilities) -> Self {
+        let (complete, ports) = if let Some(ports) = caps.native_outputs.get(&preset.id) {
+            (true, ports.to_vec())
+        } else if let Some(ports) = caps.outputs.get(&preset.id) {
+            (
+                true,
+                ports
+                    .iter()
+                    .map(|port| NativeOutputPort::declared(port.number, port.name.clone()))
+                    .collect(),
+            )
+        } else {
+            default_ports(preset)
+        };
+        let aux_support = default_aux_support(&preset.source);
+        let mut index = PortIndex::default();
+        let ports = ports
+            .into_iter()
+            .map(|mut port| {
+                if port.support.is_none() {
+                    port.support = Some(if port.number == 1 {
+                        PortSupport::Ready
+                    } else {
+                        aux_support
+                    });
+                }
+                index.add(port.number, port.name.as_deref());
+                (port.number, port)
+            })
+            .collect();
+        Self {
+            complete,
+            index,
+            ports,
+            aux_support,
+        }
+    }
+}
+
+/// Port tables for the selected authored presets.
 pub struct PortCatalog {
     presets: BTreeMap<PresetId, PresetPorts>,
 }
 
 impl PortCatalog {
     pub fn new(project: &Project, caps: &Capabilities) -> Self {
-        let mut presets = BTreeMap::new();
-        for preset in &project.presets {
-            let (complete, ports) = if let Some(ports) = caps.native_outputs.get(&preset.id) {
-                (true, ports.to_vec())
-            } else if let Some(ports) = caps.outputs.get(&preset.id) {
-                (
-                    true,
-                    ports
-                        .iter()
-                        .map(|port| NativeOutputPort::declared(port.number, port.name.clone()))
-                        .collect(),
-                )
-            } else {
-                default_ports(preset)
-            };
-            let aux_support = default_aux_support(&preset.source);
-            let mut index = PortIndex::default();
-            let ports = ports
-                .into_iter()
-                .map(|mut port| {
-                    if port.support.is_none() {
-                        port.support = Some(if port.number == 1 {
-                            PortSupport::Ready
-                        } else {
-                            aux_support
-                        });
-                    }
-                    index.add(port.number, port.name.as_deref());
-                    (port.number, port)
-                })
-                .collect();
-            presets.insert(
-                preset.id,
-                PresetPorts {
-                    complete,
-                    index,
-                    ports,
-                    aux_support,
-                },
-            );
+        Self {
+            presets: project
+                .presets
+                .iter()
+                .map(|preset| (preset.id, PresetPorts::new(preset, caps)))
+                .collect(),
         }
-        Self { presets }
+    }
+
+    /// Resolve selectors on a single qualified preset without indexing siblings.
+    pub fn for_preset(preset: &PresetDefinition, caps: &Capabilities) -> Self {
+        Self {
+            presets: [(preset.id, PresetPorts::new(preset, caps))].into(),
+        }
+    }
+
+    fn complete_entry(&self, preset: PresetId) -> Option<&PresetPorts> {
+        self.presets.get(&preset).filter(|entry| entry.complete)
+    }
+
+    /// Return a port only when its selector is verified against an inventory.
+    pub fn proven_number(&self, preset: PresetId, selector: &OutputSelector) -> Option<u32> {
+        // A passive lookup does not need the inventory-wide error diagnostic.
+        self.complete_entry(preset)?.index.lookup(selector)
     }
 
     /// Resolve one authored selector against the same table every consumer
@@ -230,10 +252,7 @@ impl PortCatalog {
         preset: PresetId,
         selector: &OutputSelector,
     ) -> Result<ResolvedPort, OutputSelectorError> {
-        let entry = self.presets.get(&preset);
-        if let Some(entry) = entry
-            && entry.complete
-        {
+        if let Some(entry) = self.complete_entry(preset) {
             let number = entry
                 .index
                 .lookup(selector)
@@ -254,6 +273,7 @@ impl PortCatalog {
                 support,
             });
         }
+        let entry = self.presets.get(&preset);
         match selector {
             OutputSelector::Main => Ok(ResolvedPort {
                 id: PortId::Number(1),
@@ -294,7 +314,7 @@ impl PortCatalog {
         preset: PresetId,
         selector: &OutputSelector,
     ) -> Result<CanonicalOutput, &PortIndex> {
-        match self.presets.get(&preset).filter(|entry| entry.complete) {
+        match self.complete_entry(preset) {
             Some(entry) => entry
                 .index
                 .lookup(selector)
@@ -397,11 +417,32 @@ impl PortCatalog {
         preset: &'a PresetDefinition,
         output: &CanonicalOutput,
     ) -> Option<&'a [Effect]> {
-        preset
-            .effects
-            .iter()
-            .find(|group| self.canonical(preset.id, &group.selector).as_ref().ok() == Some(output))
-            .map(|group| group.chain.as_slice())
+        self.insert_groups(preset, output)
+            .next()
+            .map(|(_, group)| group.chain.as_slice())
+    }
+
+    /// Identify an editable insert group only when the resolved output
+    /// addresses exactly one group in the qualified preset.
+    pub fn editable_insert_group(
+        &self,
+        preset: &PresetDefinition,
+        output: &ResolvedPort,
+    ) -> Option<usize> {
+        let port = output.canonical();
+        let mut groups = self.insert_groups(preset, &port);
+        let (index, _) = groups.next()?;
+        groups.next().is_none().then_some(index)
+    }
+
+    fn insert_groups<'a>(
+        &self,
+        preset: &'a PresetDefinition,
+        output: &CanonicalOutput,
+    ) -> impl Iterator<Item = (usize, &'a OutputEffects)> {
+        preset.effects.iter().enumerate().filter(move |(_, group)| {
+            self.canonical(preset.id, &group.selector).as_ref().ok() == Some(output)
+        })
     }
 
     /// Resolve which ports an instrument actually selects, including the

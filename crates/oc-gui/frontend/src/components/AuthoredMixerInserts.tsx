@@ -1,11 +1,12 @@
 import { batch, createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
-import { editMixerNode, type AuthoredInsert } from "../stores/api";
+import { editMixerNode, type AuthoredInsert, type MixerNode } from "../stores/api";
+import { outputPortRequests, staleOutputMapping, useOutputPorts } from "../stores/clipOutputPorts";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
 import { CLIP_CONTROLS } from "../data/clipControls.gen";
-import { authoredMixerGraph, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
+import { authoredMixerTopology, bindAuthoredMixerPorts, type AuthoredMixerEdge, type AuthoredMixerNode, type UnplacedSidechain } from "../utils/authoredMixer";
 import { level } from "../utils/clipInfo";
 import { clipLevelDb, type Level } from "../utils/clipMusic";
 import { BusGraph, type GraphModel } from "./BusGraph";
@@ -16,6 +17,7 @@ import { ParameterKnob } from "./ParameterKnob";
 const t = i18n.t;
 const name = (node: AuthoredMixerNode) => node.kind === "master" ? t("mixer.master") : node.name;
 const channel = (node: AuthoredMixerNode) => node.kind === "output" ? `${node.name} · ${node.port}` : name(node);
+const channelLabel = (node: AuthoredMixerNode) => node.owner ? channel(node) : t("mixer.unverifiedOutput", { output: channel(node) });
 
 function sidechain(edge: AuthoredMixerEdge) {
   const destination = edge.route.destination;
@@ -68,23 +70,32 @@ export function AuthoredMixerInserts() {
   const [mixer, setMixer] = createStore<{ nodes: AuthoredMixerNode[]; edges: AuthoredMixerEdge[]; unplaced: UnplacedSidechain[] }>({
     nodes: [], edges: [], unplaced: [] });
   const [graph, setGraph] = createStore<GraphModel>({ nodes: [], edges: [] });
-  createEffect(() => {
+  const authoredGraph = createMemo(() => {
     const project = store.authored()?.project;
     if (!project) return;
+    const requests = outputPortRequests();
+    const topology = authoredMixerTopology(project, requests.add);
+    return { topology, requests: requests.list() };
+  });
+  const portFacts = useOutputPorts(() => authoredGraph()?.requests ?? []);
+  createEffect(() => {
+    const authored = authoredGraph();
+    if (!authored) return;
+    const number = portFacts.number();
     // Reconciliation updates the presentation in place. Keep snapshot data
     // independent of the editable graph and its inspector.
-    const model = structuredClone(authoredMixerGraph(project));
+    const model = structuredClone(bindAuthoredMixerPorts(authored.topology, number));
     const nodes = new Map(model.nodes.map(node => [node.id, node]));
     const display: GraphModel = {
       nodes: model.nodes.map(node => ({ id: node.id, kind: node.kind,
-        label: node.kind === "output" ? `${node.port} · ${node.name}` : name(node), effects: [],
+        label: node.owner && node.kind === "output" ? `${node.port} · ${node.name}` : channelLabel(node), effects: [],
         authoredEffects: node.effects.map(effect => typeof effect.device === "object" ? { ...effect.device } : effect.device),
         volumeDb: clipLevelDb(node.gain), mute: node.muted })),
       edges: model.edges.map(edge => {
         const detector = sidechain(edge);
         return { id: edge.id, from: edge.from, to: edge.to, kind: detector ? "sidechain" : "main",
           target: detector ? detectorLabel(detector) : routeLabel(edge),
-          label: `${channel(nodes.get(edge.from)!)} → ${channel(nodes.get(edge.to)!)} · ${routeLabel(edge)} · ${tapLabel(edge)}` };
+          label: `${channel(nodes.get(edge.from)!)} → ${channelLabel(nodes.get(edge.to)!)} · ${routeLabel(edge)} · ${tapLabel(edge)}` };
       }),
     };
     batch(() => {
@@ -94,31 +105,45 @@ export function AuthoredMixerInserts() {
   });
 
   const nodes = createMemo(() => new Map(mixer.nodes.map(node => [node.id, node])));
-  const incoming = createMemo(() => {
-    const byNode = new Map<string, AuthoredMixerEdge[]>();
+  const routing = createMemo(() => {
+    const incoming = new Map<string, AuthoredMixerEdge[]>();
+    const edges = new Map<string, AuthoredMixerEdge>();
     for (const edge of mixer.edges) {
-      const entries = byNode.get(edge.to);
+      edges.set(edge.id, edge);
+      const entries = incoming.get(edge.to);
       if (entries) entries.push(edge);
-      else byNode.set(edge.to, [edge]);
+      else incoming.set(edge.to, [edge]);
     }
-    return byNode;
+    return { incoming, edges };
   });
+  const incoming = () => routing().incoming;
   const [picked, setPicked] = createSignal<{ generation: number; node: string; edge?: string }>();
   const pick = () => picked()?.generation === store.documentIdentity().generation ? picked() : undefined;
-  const selected = () => nodes().get(pick()?.node ?? "master") ?? nodes().get("master");
-  const select = (node: string, edge?: string) => setPicked({ generation: store.documentIdentity().generation, node, edge });
+  const selected = () => {
+    const target = pick();
+    const edge = target?.edge && routing().edges.get(target.edge);
+    return nodes().get((edge && edge.to) || target?.node || "master") ?? nodes().get("master");
+  };
+  const select = (node: string, edge?: string) => setPicked({
+    generation: store.documentIdentity().generation, node,
+    edge: edge ?? (nodes().get(node)?.owner ? undefined : incoming().get(node)?.[0]?.id),
+  });
 
-  function capture(node: AuthoredMixerNode, edge?: AuthoredMixerEdge) {
+  function capture(owner: MixerNode, edge?: AuthoredMixerEdge) {
     const current = store.captureDocumentAuthority();
     const revision = store.documentRevision();
-    const owner = node.owner;
     const input = edge && { source: edge.source, index: edge.index };
+    const endpoint = edge?.to;
     return async (db: number) => {
-      if (!current() || blocked()) return;
+      if (!current() || blocked() || (edge && routing().edges.get(edge.id)?.to !== endpoint)) return;
       try {
         await store.scopedEdit(revision, base => editMixerNode(base, { node: owner,
           change: input ? { kind: "input", ...input, db } : { kind: "gain", db } }));
-      } catch (error) { if (current()) store.setError(issueText(error)); }
+      } catch (error) {
+        if (!current()) return;
+        if (staleOutputMapping(error)) portFacts.invalidate();
+        store.setError(issueText(error));
+      }
     };
   }
 
@@ -128,15 +153,23 @@ export function AuthoredMixerInserts() {
         <label>{t("mixer.channel")}
           <select class="effect-control-input-select" value={selected()?.id ?? "master"}
             onChange={event => select(event.currentTarget.value)}>
-            <For each={mixer.nodes}>{node => <option value={node.id}>{channel(node)}</option>}</For>
+            <For each={mixer.nodes}>{node => <option value={node.id}>{channelLabel(node)}</option>}</For>
           </select>
         </label>
         <Show when={selected()} keyed>{node => <>
-          <div class="authored-mixer-output">
-            <h3>{t("mixer.outputLevel")}</h3>
-            <Fader label={t("mixer.outputFader", { name: channel(node) })} gain={node.gain}
-              output capture={() => capture(node)} />
-          </div>
+          <Show when={node.owner} fallback={<>
+            <p role="status">{t("mixer.unverifiedOutputHelp")}</p>
+            <Show when={node.canVerify && portFacts.canRefresh()}>
+              <small>{t("routing.prepareOutputMapping")}</small>
+              <button type="button" class="toolbar-btn text-btn" onClick={portFacts.refresh}>{t("routing.refreshOutputMapping")}</button>
+            </Show>
+          </>}>{owner =>
+            <div class="authored-mixer-output">
+              <h3>{t("mixer.outputLevel")}</h3>
+              <Fader label={t("mixer.outputFader", { name: channel(node) })} gain={node.gain}
+                output capture={() => capture(owner())} />
+            </div>
+          }</Show>
           <Show when={node.kind !== "output" || incoming().has(node.id)}>
             <section class="authored-mixer-inputs" aria-label={t("mixer.incomingStreams")}>
               <h3>{t("mixer.incomingStreams")}</h3>
@@ -149,13 +182,15 @@ export function AuthoredMixerInserts() {
                     classList={{ selected: pick()?.edge === edge.id, sidechain: !!sidechain(edge) }}>
                     <strong>{name(input())}</strong>
                     <small>{description()}</small>
-                    <Fader label={`${name(input())} · ${description()}`} gain={edge.route.level} capture={() => capture(node, edge)} />
+                    <Show when={node.owner} fallback={<output aria-label={t("mixer.authoredSendLevel")}>{level(edge.route.level)}</output>}>{owner =>
+                      <Fader label={`${name(input())} · ${description()}`} gain={edge.route.level} capture={() => capture(owner(), edge)} />
+                    }</Show>
                   </div>;
                 }}
               </For>
             </section>
           </Show>
-          <section class="authored-mixer-effects" aria-label={t("mixer.effectsChain")}>
+          <Show when={node.owner}><section class="authored-mixer-effects" aria-label={t("mixer.effectsChain")}>
             <h3>{t("mixer.effectsChain")}</h3>
             <For each={node.effects} fallback={<p>{t("mixer.noEffects")}</p>}>{(effect, index) =>
               <Show when={effect.automation} fallback={<p>{effect.label ?? effectLabel(effect.device)}</p>}>
@@ -166,7 +201,7 @@ export function AuthoredMixerInserts() {
                 </details>
               </Show>}
             </For>
-          </section>
+          </section></Show>
         </>}</Show>
         <Show when={mixer.unplaced.length}>
           <section class="authored-mixer-unplaced" aria-label={t("mixer.unplacedSidechains")}>

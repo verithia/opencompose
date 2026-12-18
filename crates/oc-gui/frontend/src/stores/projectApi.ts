@@ -10,7 +10,7 @@ import type { TextEdit } from "./editSubtree";
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { AutomationCurve, ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
-import type { Destination, Level } from "../utils/clipMusic";
+import type { Destination, Level, Port } from "../utils/clipMusic";
 import type { Decimal } from "../utils/clipRows";
 import type { InstrumentSource } from "./clipInstruments";
 import { startNativeAudio } from "./webAudioFocus";
@@ -260,6 +260,11 @@ export type RouteOptions = { choices: BusRouteOption[]; detectors: DetectorRoute
 export type RouteOptionsRequest = OutputTarget & { replace?: number };
 export const clipRouteOptions = (base: ClipBase, request: RouteOptionsRequest) =>
   invoke<{ base: ClipBase } & RouteOptions>("clip_route_options", { request: { base, ...request } });
+
+export type OutputPortRequest = { slot: number; preset_id: number; selectors: Port[] };
+export type OutputPortFacts = { base: ClipBase; presets: { preset_id: number; ports: { selector: Port; number: number }[] }[] };
+export const readOutputPorts = (base: ClipBase, presets: OutputPortRequest[]) =>
+  invoke<OutputPortFacts>("clip_read_output_ports", { request: { base, presets } });
 
 export const clipDetectorPorts = (base: ClipBase, receiver: DetectorReceiver) =>
   invoke<string[]>("clip_detector_ports", { request: { base, receiver } });

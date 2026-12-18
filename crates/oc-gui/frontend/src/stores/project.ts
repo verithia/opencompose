@@ -2858,6 +2858,7 @@ export const store = {
   buildFloor,
   dirty,
   loading,
+  rendering,
   playbackLoading,
   audition,
   auditionActive,

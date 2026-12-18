@@ -153,15 +153,51 @@ export function clipLevelDb(value?: Level): number {
 export const portKey = (port: Port) => port === "Main" ? "out1"
   : "Output" in port ? "out" + port.Output : "port:" + port.Port;
 
-export function outputEffectChain(preset: Preset | undefined, port: Port) {
-  return preset?.effects?.find(fx => portKey(fx.selector) === portKey(port))?.chain ?? [];
+export type NamedPort = Extract<Port, { Port: string }>;
+export type PortNumber = (preset: number, selector: NamedPort) => number | undefined;
+export const isNamedPort = (selector: Port): selector is NamedPort => selector !== "Main" && "Port" in selector;
+
+/** A physical output can bind a row only when that identity names it uniquely. */
+export function indexOutputPorts<T>(items: Iterable<T>, selector: (item: T) => Port, key = portKey) {
+  const index = new Map<string, T | null>();
+  for (const item of items) {
+    const id = key(selector(item));
+    index.set(id, index.has(id) ? null : item);
+  }
+  return index;
+}
+
+export function resolvedPortKey(selector: Port, preset?: number, number?: PortNumber): string {
+  const resolved = preset != null && isNamedPort(selector)
+    ? number?.(preset, selector) : undefined;
+  return portKey(resolved === undefined ? selector : { Output: resolved });
+}
+
+export function indexEffectPorts(preset?: Preset) {
+  const groups = preset?.effects ?? [];
+  return { presetId: preset?.id, groups, exact: indexOutputPorts(groups, group => group.selector),
+    named: groups.map(group => group.selector).filter(isNamedPort) };
+}
+
+type EffectPorts = ReturnType<typeof indexEffectPorts>;
+
+export function effectPortNeedsProof(ports: EffectPorts, selector: Port) {
+  return !!ports.groups.length && !ports.exact.has(portKey(selector)) && (isNamedPort(selector) || !!ports.named.length);
+}
+
+/** Resolve aliases at most once for this preset and proof. A proven collision has no editable chain. */
+export function effectChainLookup(ports: EffectPorts, number?: PortNumber) {
+  let aliases: EffectPorts["exact"] | undefined;
+  return (selector: Port): ClipEffect[] | undefined => {
+    const key = portKey(selector);
+    if (!number) return ports.exact.get(key)?.chain;
+    const resolve = (port: Port) => resolvedPortKey(port, ports.presetId, number);
+    aliases ??= indexOutputPorts(ports.groups, group => group.selector, resolve);
+    return aliases.get(resolve(selector))?.chain;
+  };
 }
 
 export function clipEffectName(effect: ClipEffect) {
   const device = effectDeviceId(effect.device);
   return effect.label ?? (device ? findDevice(devicesCatalog(), device)?.name : undefined) ?? effectLabel(effect.device);
-}
-
-export function outputEffects(preset: Preset | undefined, port: Port) {
-  return outputEffectChain(preset, port).map(clipEffectName);
 }

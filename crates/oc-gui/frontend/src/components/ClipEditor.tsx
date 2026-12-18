@@ -7,10 +7,11 @@ import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { clipContentInfo, clipInfo, level, port, positionLabel, routes, type Sample } from "../utils/clipInfo";
-import { outputs, outputEffects, portKey, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
+import { clipEffectName, effectChainLookup, effectPortNeedsProof, indexEffectPorts, isNamedPort, outputs, portKey, type NamedPort, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
 import { createInstrumentPicker } from "./InstrumentPicker";
 import { ClipHostedControls } from "./ClipHostedControls";
+import { outputPortRequests, useOutputPorts } from "../stores/clipOutputPorts";
 import { ClipRoutes } from "./ClipRoutes";
 import { ClipSampleSettings } from "./ClipSampleSettings";
 import { ClipRoll } from "./ClipRoll";
@@ -53,7 +54,7 @@ export function ClipEditor() {
     () => store.initializeOpenedClips()));
   const clock = createMemo(() => projectClock(store.project.properties));
   const project = () => store.authored()?.project as { presets?: Preset[] } | undefined;
-  const presets = createMemo(() => new Map(project()?.presets?.map(preset => [preset.name, preset])));
+  const presets = createMemo(() => new Map(project()?.presets?.map((preset, slot) => [preset.name, { preset, slot }])));
   const current = createMemo(() => store.authoredClipUses().byPlacement.get(store.selectedPlacementId()!));
   const item = () => current()?.item;
   const definition = createMemo(() => store.selectedPlacementId() === null
@@ -82,7 +83,7 @@ export function ClipEditor() {
   };
   const sourceKey = createMemo(() => `${store.documentIdentity().generation}/${placementId() ?? `clip-${clipId()}`}`);
   const instruments = createMemo(() => (score()?.instruments ?? []).map(part => ({
-    part, preset: presets().get(part.preset), ports: outputs(score()!, part),
+    part, preset: presets().get(part.preset)?.preset, ports: outputs(score()!, part),
   })));
   const saved = store.selectedClipPart;
   const selected = createMemo(() => {
@@ -107,6 +108,33 @@ export function ClipEditor() {
   const routeTarget = createMemo(() => {
     const voice = selected(), out = output(), name = clipName();
     return voice && out && { clipName: name, part: voice.part, preset: voice.preset, output: out };
+  });
+  const selectedPreset = createMemo(() => selected()?.preset);
+  const effectPorts = createMemo(() => indexEffectPorts(selectedPreset()));
+  const portFacts = useOutputPorts(() => {
+    const requests = outputPortRequests();
+    const voice = selected();
+    const indexed = voice && presets().get(voice.part.preset);
+    const ports = effectPorts();
+    if (!voice || !indexed || !ports.groups.length) return requests.list();
+    let named = ports.named;
+    for (const { selector } of voice.ports) if (effectPortNeedsProof(ports, selector)) {
+      if (isNamedPort(selector)) requests.add(indexed.slot, indexed.preset.id, [selector]);
+      requests.add(indexed.slot, indexed.preset.id, named);
+      named = [];
+    }
+    return requests.list();
+  });
+  const effectChain = createMemo(() => effectChainLookup(effectPorts(), portFacts.number()));
+  const fx = createMemo(() => {
+    const port = output()?.selector;
+    const ports = effectPorts();
+    const chain = port && effectChain()(port);
+    const number = portFacts.number();
+    const missing = (selector: NamedPort) => ports.presetId == null || number?.(ports.presetId, selector) === undefined;
+    const unverified = !!port && !chain && effectPortNeedsProof(ports, port)
+      && ((isNamedPort(port) && missing(port)) || ports.named.some(missing));
+    return { chain: chain || [], namedGroups: ports.named.length > 0, unverified };
   });
   // A named reference edits its definition by default. The local override
   // belongs to one placement and survives inspection of other parts or ports.
@@ -287,9 +315,12 @@ export function ClipEditor() {
               const source = () => sourceName(voice().preset);
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
                 onClick={() => { if (!active()) selectPart(voice().part); }}
-                {...useTooltip(() => ({ title: name, subtitle: voice().part.preset + " · " + source(),
-                  rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
-                    outputEffects(voice().preset, out.selector).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) }))}>
+                {...useTooltip(() => {
+                  const lookup = active() ? effectChain() : effectChainLookup(indexEffectPorts(voice().preset), portFacts.number());
+                  return { title: name, subtitle: voice().part.preset + " · " + source(),
+                    rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
+                      lookup(out.selector)?.map(clipEffectName).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) };
+                })}>
                 <strong>{name}</strong>
                 <span>{[voice().part.preset, sourceName(voice().preset, true)].filter(Boolean).join(" · ")}</span>
                 <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
@@ -318,7 +349,7 @@ export function ClipEditor() {
           </Show>
           <Show when={routeTarget()} keyed>{target =>
             <ClipRoutes {...target} target={editTarget()!} hostPlacement={placementContext()?.id} uses={uses().length}
-              fxScope={fxScope()} setFxScope={setFxScope} />
+              fxScope={fxScope()} setFxScope={setFxScope} fx={fx()} invalidatePorts={portFacts.invalidate} refreshPorts={portFacts.canRefresh() ? portFacts.refresh : undefined} />
           }</Show>
         </section>
         <Show when={!selected()}>

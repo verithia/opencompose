@@ -323,7 +323,7 @@ pub(crate) async fn clip_edit_output(
     apply_with_ports(&state, request, facts, ports).await
 }
 
-fn resolve_output(
+pub(super) fn resolve_output(
     source: &InstrumentClip,
     instrument: InstrumentId,
     output: Option<OutputConfigurationId>,
@@ -542,7 +542,7 @@ pub(super) async fn edit_mix(
     scope: Linked,
     (clip_id, instrument_id, output_id): (ClipId, InstrumentId, Option<OutputConfigurationId>),
     action: MixAction,
-    guard: impl FnOnce(&Project, &OutputMix) -> Result<(), Issue> + Send + 'static,
+    guard: impl FnOnce(&Project, &OutputMix, &Capabilities) -> Result<(), Issue> + Send + 'static,
 ) -> Result<super::clip_reply::EditReply, Issue> {
     let (placement_id, scope) = match scope {
         Linked::Definition => (None, Scope::Definition),
@@ -570,7 +570,7 @@ async fn apply_with_ports(
     facts: RouteFactsRead,
     ports: Option<detector::Ports>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
-    apply_guarded(state, request, facts, ports, |_, _| Ok(())).await
+    apply_guarded(state, request, facts, ports, |_, _, _| Ok(())).await
 }
 
 async fn apply_guarded(
@@ -578,7 +578,7 @@ async fn apply_guarded(
     request: OutputEdit,
     facts: RouteFactsRead,
     ports: Option<detector::Ports>,
-    guard: impl FnOnce(&Project, &OutputMix) -> Result<(), Issue> + Send + 'static,
+    guard: impl FnOnce(&Project, &OutputMix, &Capabilities) -> Result<(), Issue> + Send + 'static,
 ) -> Result<super::clip_reply::EditReply, Issue> {
     let (label, existing_destination) = match &request.action {
         Action::Add {
@@ -621,7 +621,7 @@ async fn apply_guarded(
                     .clone()
                     .unwrap_or_default(),
             };
-            guard(project, &mix)?;
+            guard(project, &mix, captured.capabilities())?;
             let before = mix.clone();
             change(&mut mix, request.action, project, ids, clip, inspected.as_ref(), captured.capabilities())?;
             if mix == before {

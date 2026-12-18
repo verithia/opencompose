@@ -1,3 +1,4 @@
+import { effectChainLookup, indexEffectPorts, type Preset } from "../../utils/clipMusic";
 import { CLIP_CONTROLS } from "../../data/clipControls.gen";
 import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
@@ -1029,4 +1030,53 @@ it("keeps the pending exact effect value read-only and restores editing after re
   expect(await screen.findByRole("alert")).toHaveTextContent("Insert update refused");
   expect(exact).not.toHaveAttribute("readonly");
   expect(exact).toHaveValue(2);
+});
+
+it("shows a numbered insert chain on its named output only with current port proof", async () => {
+  const snapshot = fixture(11);
+  const named = { Port: "Snare" };
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[0], { selector: named });
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: { Output: 2 }, chain: [{ id: 70, label: "Snare trim", device: "Gain" }],
+  }] });
+  const previous = invokeMock.getMockImplementation()!;
+  let finish = () => {};
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "clip_read_output_ports") return previous(command, args);
+    const { base, presets } = args.request;
+    expect(presets).toEqual([{ slot: 0, preset_id: 11, selectors: [named] }]);
+    await new Promise<void>(done => { finish = done; });
+    return { base, presets: [{ preset_id: 11, ports: [{ selector: named, number: 2 }] }] };
+  });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(button(/^Snare/));
+  expect(screen.getByText("The effect chain needs verified output mapping.")).toBeInTheDocument();
+  await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(1));
+  finish();
+  const effects = await screen.findByLabelText(i18n.t("clip.info.effects"));
+  effects.closest("details")!.open = true;
+  expect(button(/Bypass.*Snare trim/)).toBeEnabled();
+
+  store.applyPreviewSnapshot({ ...snapshot, revision: 12, content_epoch: 13, dsl_source: "// note edit" });
+  expect(screen.queryByRole("button", { name: /Bypass.*Snare trim/ })).toBeNull();
+  expect(screen.getByText("The effect chain needs verified output mapping.")).toBeInTheDocument();
+  expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(1);
+  fireEvent.click(button(/^Refresh output mapping$/));
+  await waitFor(() => expect(invokeMock.mock.calls.filter(([command]) => command === "clip_read_output_ports")).toHaveLength(2));
+  finish();
+  expect(await screen.findByLabelText(i18n.t("clip.info.effects"))).toBeInTheDocument();
+});
+
+it("does not expose an editable effect chain when two groups resolve to the same output", () => {
+  const named = { Port: "Snare" };
+  const numbered = { Output: 2 };
+  const preset: Preset = { id: 11, name: "Kit", source: {}, effects: [
+    { selector: named, chain: [{ id: 70, device: "Gain" }] },
+    { selector: numbered, chain: [{ id: 71, device: "Compression" }] },
+  ] };
+  const ports = indexEffectPorts(preset);
+  expect(effectChainLookup(ports)(numbered)?.[0].id).toBe(71);
+  const verified = effectChainLookup(ports, () => 2);
+  expect(verified(named)).toBeUndefined();
+  expect(verified(numbered)).toBeUndefined();
 });

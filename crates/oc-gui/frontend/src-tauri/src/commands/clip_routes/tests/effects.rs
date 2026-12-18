@@ -499,3 +499,85 @@ fn a_sole_placement_preset_copy_keeps_control_links_on_both_recipes() {
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
 }
+
+#[test]
+fn builtin_fx_settings_require_current_facts_to_join_named_and_numbered_outputs() {
+    use crate::state::clip_document::RouteFactsStamp;
+    use oc_dsl::authored::routing::NativeOutputPort;
+    use std::sync::Arc;
+
+    let source = r#"@preset p | source: clap, plugin: "instrument"
+  effects:
+    out(main):
+      - gain: factor=0.25
+    out(2):
+      - trim | gain: factor=0.5 // preserve
+@clip song
+  - i | preset: p, routes: [master]
+    C4 q
+  - i.Snare
+@track row
+  clip: song [0 - 1]
+"#;
+    let (_dir, state) = opened(source);
+    let (preset_id, main, aux, output_id) = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let preset = &project.presets[0];
+        (
+            preset.id,
+            preset.effects[0].chain[0].id,
+            preset.effects[1].chain[0].id,
+            score(project, 0).outputs[0].id,
+        )
+    };
+    let edit = |effect_id, setting: Value| {
+        let mut edit = request(
+            &state,
+            json!({
+                "kind": "effect", "preset_id": preset_id, "effect_id": effect_id, "setting": setting
+            }),
+        );
+        edit.output_id = Some(output_id);
+        edit
+    };
+    let factor = |id, value| edit(id, json!({"kind":"factor","value":value}));
+    let apply = |edit| tauri::async_runtime::block_on(super::apply(&state, edit));
+    assert_eq!(apply(factor(aux, 0.75)).unwrap_err().code, "clip.target");
+
+    let mut capabilities = Capabilities::default();
+    capabilities.native_outputs.insert(
+        preset_id,
+        vec![
+            NativeOutputPort::declared(1, None),
+            NativeOutputPort::declared(2, Some("Snare".into())),
+        ],
+    );
+    let capabilities = Arc::new(capabilities);
+    let prepare = || {
+        let mut inner = state.lock_inner();
+        let rate = inner.audio.sample_rate;
+        RouteFactsStamp::capture(&inner).publish(&mut inner, rate, &capabilities);
+    };
+    prepare();
+    assert_eq!(apply(factor(main, 0.75)).unwrap_err().code, "clip.target");
+    let stale_request = factor(aux, 0.6);
+    apply(factor(aux, 0.75)).unwrap();
+
+    let expected = source.replace("factor=0.5 // preserve", "factor=0.75 // preserve");
+    assert_eq!(state.lock_inner().dsl_source, expected.as_str());
+    assert_eq!(apply(stale_request).unwrap_err().code, "clip.stale");
+    assert_eq!(apply(factor(aux, 0.6)).unwrap_err().code, "clip.target");
+    assert_eq!(state.lock_inner().undo.applied_level(), 1);
+
+    prepare();
+    apply(edit(aux, json!({"kind":"bypass","value":true}))).unwrap();
+    let mut inner = state.lock_inner();
+    assert!(inner.dsl_source.contains("bypass=true"));
+    assert!(inner.dsl_source.contains("// preserve"));
+    assert_eq!(inner.undo.applied_level(), 2);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, expected.as_str());
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}

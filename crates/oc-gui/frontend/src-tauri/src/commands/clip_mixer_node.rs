@@ -20,6 +20,7 @@ use oc_dsl::{
     authored::{
         AuthoredRoutes, BusId, ClipContent, ClipId, InstrumentId, Master, OutputConfigurationId,
         OutputMix, PlacedContent, Project,
+        routing::PortCatalog,
         validation::{Capabilities, Severity},
     },
 };
@@ -144,6 +145,7 @@ enum Receiver {
     Clip {
         clip: String,
         instrument: String,
+        preset: String,
         output: OutputSelector,
     },
 }
@@ -167,24 +169,15 @@ impl Receiver {
                 let ClipContent::Instrument(score) = &clip.content else {
                     return Err(target());
                 };
-                let part = score
-                    .instruments
-                    .iter()
-                    .find(|part| part.id == instrument_id)
-                    .ok_or_else(target)?;
-                let output = match output_id {
-                    None => OutputSelector::Main,
-                    Some(id) => score
-                        .outputs
-                        .iter()
-                        .find(|output| output.id == id && output.instrument == instrument_id)
-                        .ok_or_else(target)?
-                        .selector
-                        .clone(),
-                };
+                let (part, output) = clip_routes::resolve_output(score, instrument_id, output_id)?;
+                let part = &score.instruments[part];
+                let output = output.map_or(OutputSelector::Main, |index| {
+                    score.outputs[index].selector.clone()
+                });
                 Ok(Self::Clip {
                     clip: clip.name.clone(),
                     instrument: part.name.clone(),
+                    preset: part.preset.clone(),
                     output,
                 })
             }
@@ -192,7 +185,12 @@ impl Receiver {
         }
     }
 
-    fn selects(&self, destination: &RouteDestination) -> bool {
+    fn selects(
+        &self,
+        destination: &RouteDestination,
+        project: &Project,
+        capabilities: &Capabilities,
+    ) -> bool {
         match (self, destination) {
             (
                 Self::Master,
@@ -214,6 +212,7 @@ impl Receiver {
                 Self::Clip {
                     clip,
                     instrument,
+                    preset,
                     output,
                 },
                 RouteDestination::Sidechain {
@@ -226,17 +225,41 @@ impl Receiver {
                     ..
                 },
             ) => {
-                clip == to_clip
-                    && instrument == to_instrument
-                    && (output == to_output || (output.is_main_port() && to_output.is_main_port()))
+                if clip != to_clip || instrument != to_instrument {
+                    return false;
+                }
+                if output == to_output || output.is_main_port() && to_output.is_main_port() {
+                    return true;
+                }
+                if !matches!(output, OutputSelector::Port(_))
+                    && !matches!(to_output, OutputSelector::Port(_))
+                {
+                    return false;
+                }
+                let Some(preset) = project.presets.iter().find(|entry| entry.name == *preset)
+                else {
+                    return false;
+                };
+                let catalog = PortCatalog::for_preset(preset, capabilities);
+                catalog
+                    .proven_number(preset.id, output)
+                    .is_some_and(|number| {
+                        catalog.proven_number(preset.id, to_output) == Some(number)
+                    })
             }
             _ => false,
         }
     }
 
-    fn receives(&self, routes: &AuthoredRoutes, index: usize) -> Result<(), Issue> {
+    fn receives(
+        &self,
+        routes: &AuthoredRoutes,
+        index: usize,
+        project: &Project,
+        capabilities: &Capabilities,
+    ) -> Result<(), Issue> {
         let send = routes.effective().get(index).ok_or_else(target)?;
-        if self.selects(&send.destination) {
+        if self.selects(&send.destination, project, capabilities) {
             Ok(())
         } else {
             Err(target())
@@ -244,14 +267,8 @@ impl Receiver {
     }
 }
 
-fn edit_level(
-    routes: &mut AuthoredRoutes,
-    receiver: &Receiver,
-    index: usize,
-    db: f64,
-) -> Result<bool, Issue> {
-    receiver.receives(routes, index)?;
-    let send = &routes.effective()[index];
+fn edit_level(routes: &mut AuthoredRoutes, index: usize, db: f64) -> Result<bool, Issue> {
+    let send = routes.effective().get(index).ok_or_else(target)?;
     let mut level = send.level;
     set_db(&mut level, db, &SEND_LEVEL_DB)?;
     if send.level == level {
@@ -321,13 +338,27 @@ fn stage_reusing(
             let (owner, routes) = match source {
                 Source::Bus { bus_id } => {
                     let bus = bus(&project, bus_id)?;
+                    receiver.receives(
+                        &project.buses[bus].mix.routes,
+                        index,
+                        &project,
+                        capabilities,
+                    )?;
                     (
                         MixOwner::Bus(bus),
                         &mut project.buses[bus].make_mut().mix.routes,
                     )
                 }
                 Source::Sample { clip_id } => {
-                    let ordinal = sample_ordinal(&project, clip_id)?;
+                    let (ordinal, clip) = project
+                        .definitions()
+                        .enumerate()
+                        .find(|(_, clip)| clip.id == clip_id)
+                        .ok_or_else(target)?;
+                    let ClipContent::Sample(sample) = &clip.content else {
+                        return Err(target());
+                    };
+                    receiver.receives(&sample.mix.routes, index, &project, capabilities)?;
                     (
                         MixOwner::Sample(ordinal),
                         &mut sample_mix(&mut project, clip_id)?.routes,
@@ -335,7 +366,7 @@ fn stage_reusing(
                 }
                 Source::Instrument { .. } => return Err(target()),
             };
-            (owner, "routes", edit_level(routes, &receiver, index, db)?)
+            (owner, "routes", edit_level(routes, index, db)?)
         }
     };
     publishable(project, previous, text, capabilities, owner, key, changed)
@@ -485,8 +516,10 @@ async fn edit_instrument(
         scope,
         (edit.clip_id, edit.instrument_id, edit.output_id),
         edit.action,
-        move |project, mix| match (receiver, index) {
-            (Some(node), Some(index)) => Receiver::of(project, node)?.receives(&mix.routes, index),
+        move |project, mix, capabilities| match (receiver, index) {
+            (Some(node), Some(index)) => {
+                Receiver::of(project, node)?.receives(&mix.routes, index, project, capabilities)
+            }
             _ => Ok(()),
         },
     )

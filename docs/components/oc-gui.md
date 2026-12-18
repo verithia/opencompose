@@ -326,6 +326,16 @@ IDs and positions so automation and detector addresses stay valid. Copied
 inserts receive fresh IDs. Direct edits splice the affected source entry or
 insert group and validate the result before publication.
 
+The clip editor and mixer use the authored output selectors for display.
+When different spellings may address the same port, the views request only
+the relevant selectors. The read uses the DSL port catalog and facts already
+prepared for the current document and device rate. It never opens a plug-in.
+A note edit invalidates the old proof without requesting another lookup for
+unchanged selectors. Opening the view or preparing playback can refresh it.
+An unmatched sidechain on a placed clip stays visible at a selectable
+unverified endpoint, with its authored level, tap and placement scope. Its
+fader becomes editable on the verified receiving channel.
+
 The authored instrument picker reads the selected placement's live instance.
 It publishes a definition-scoped automation clip with the lane and placement
 in one undo operation. Bus, master and instrument inserts share a capture

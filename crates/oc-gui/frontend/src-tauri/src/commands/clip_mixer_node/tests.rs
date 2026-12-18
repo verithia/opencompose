@@ -411,3 +411,85 @@ fn inline_instrument_and_sample_outputs_have_their_own_faders() {
         json!({"kind":"input","source":{"kind":"sample","clip_id":sample},"index":0,"db":0});
     assert_eq!(submit(&state, node, input).unwrap_err().code, "clip.target");
 }
+
+#[test]
+fn mixer_edits_only_the_qualified_receiver_with_current_output_facts() {
+    use crate::state::clip_document::RouteFactsStamp;
+    use oc_dsl::authored::routing::NativeOutputPort;
+    use std::sync::Arc;
+
+    let source = r#"@preset p | source: vst3, plugin: "instrument"
+  effects:
+    out(2):
+      - duck | compression: ratio=4:1
+@clip drums
+  - i | preset: p
+    C4 q
+  - i.Snare
+@clip other
+  - i | preset: p
+    C4 q
+  - i.Snare
+@bus key | routes: [clip(drums).i.out(out2).fx1.sidechain1]
+@track row
+  clip: drums [0 - 1]
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    crate::commands::install_clip_project(
+        &mut inner,
+        directory.path().join("Ports.ocp"),
+        Candidate::parse(source.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let project = inner.authored.as_ref().unwrap().project.clone();
+    let make_request = |entry: usize| {
+        let clip = &project.clips[entry];
+        let ClipContent::Instrument(score) = &clip.content else {
+            panic!("expected an instrument");
+        };
+        request(
+            json!({"kind":"instrument", "clip_id":clip.id,
+                "instrument_id":score.instruments[0].id, "output_id":score.outputs[0].id}),
+            json!({"kind":"input","source":{"kind":"bus","bus_id":project.buses[0].id},
+                "index":0,"db":-6.0}),
+        )
+    };
+    let apply = |inner: &crate::state::AppStateInner, entry| {
+        let facts = RouteFactsRead::capture(inner);
+        stage(
+            project.clone(),
+            source,
+            make_request(entry),
+            facts.capabilities(),
+        )
+    };
+    assert!(apply(&inner, 0).is_err());
+
+    let mut capabilities = Capabilities::default();
+    capabilities.native_outputs.insert(
+        project.presets[0].id,
+        vec![
+            NativeOutputPort::declared(1, None),
+            NativeOutputPort::declared(2, Some("Snare".into())),
+        ],
+    );
+    let rate = inner.audio.sample_rate;
+    RouteFactsStamp::capture(&inner).publish(&mut inner, rate, &Arc::new(capabilities));
+    assert!(apply(&inner, 1).is_err());
+    let next = apply(&inner, 0).unwrap().unwrap();
+    assert_eq!(
+        next.document.project.buses[0].mix.routes.effective()[0].level,
+        Some(Level::Db(-6.0))
+    );
+    assert_eq!(
+        next.document.project.buses[0].mix.routes.effective()[0].destination,
+        project.buses[0].mix.routes.effective()[0].destination
+    );
+
+    inner.audio.sample_rate += 1;
+    assert!(apply(&inner, 0).is_err());
+}

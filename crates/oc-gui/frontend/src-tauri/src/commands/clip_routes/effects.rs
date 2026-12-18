@@ -1,6 +1,6 @@
 //! An insert belongs to the named preset, independently of the output mix.
 //! A local sound edit may need both a new clip and a new preset in one undo.
-use super::{Action, OutputEdit, resolve_output};
+use super::{Action, OutputEdit, read_facts, resolve_output};
 use crate::{
     commands::{
         clip_reply::EditReply,
@@ -19,6 +19,8 @@ use oc_dsl::{
         SessionProof, Value,
         ops::{Edit, Editor},
         parse_document,
+        routing::PortCatalog,
+        validation::Capabilities,
     },
 };
 use serde::Deserialize;
@@ -146,6 +148,7 @@ fn stage(
     source: &str,
     selection: Target,
     request: OutputEdit,
+    capabilities: &Capabilities,
 ) -> Result<Option<Candidate>, Issue> {
     let preset_id = match &request.action {
         Action::Effect { preset_id, .. } | Action::AppendEffect { preset_id, .. } => *preset_id,
@@ -183,20 +186,22 @@ fn stage(
         .iter()
         .position(|p| p.id == preset_id && p.name == name)
         .ok_or_else(target)?;
-    let groups = &project.presets[preset].effects;
-    let group = groups
-        .iter()
-        .position(|g| {
-            g.selector == selector || (g.selector.is_main_port() && selector.is_main_port())
-        })
-        .unwrap_or(groups.len());
+    let recipe = &project.presets[preset];
+    let groups = &recipe.effects;
     // Resolve the slot against the original recipe. Copied inserts get fresh
     // IDs, while group and chain order stay intact across isolation.
-    let (slot, change) = match request.action {
+    let (group, slot, change) = match request.action {
         Action::Effect {
             effect_id, setting, ..
         } => {
-            let chain = &groups.get(group).ok_or_else(target)?.chain;
+            let catalog = PortCatalog::for_preset(recipe, capabilities);
+            let port = catalog
+                .resolve(preset_id, &selector)
+                .map_err(|_| target())?;
+            let group = catalog
+                .editable_insert_group(recipe, &port)
+                .ok_or_else(target)?;
+            let chain = &groups[group].chain;
             let slot = chain
                 .iter()
                 .position(|fx| fx.id == effect_id)
@@ -205,7 +210,7 @@ fn stage(
             if !setting.update(&mut next)? {
                 return Ok(None);
             }
-            (slot, Change::Attributes(next.attributes))
+            (group, slot, Change::Attributes(next.attributes))
         }
         Action::AppendEffect { device, .. } => {
             // A named port may alias a numbered one. The playback projection
@@ -217,7 +222,14 @@ fn stage(
             {
                 return Err(target());
             }
+            let group = groups
+                .iter()
+                .position(|g| {
+                    g.selector == selector || (g.selector.is_main_port() && selector.is_main_port())
+                })
+                .unwrap_or(groups.len());
             (
+                group,
                 groups.get(group).map_or(0, |g| g.chain.len()),
                 Change::Append(device),
             )
@@ -296,12 +308,23 @@ pub(super) async fn apply(state: &AppState, request: OutputEdit) -> Result<EditR
         "Edit preset effect"
     };
     let selection = Target::request(request.placement_id, Some(request.clip_id), request.scope)?;
+    let facts = read_facts(state, request.base)?;
+    let captured = facts.clone();
     clip_scoped::edit_staged(
         state,
         request.base,
         label,
-        move |project, session, source, _| stage(project, session, source, selection, request),
-        |_| Ok(()),
+        move |project, session, source, _| {
+            stage(
+                project,
+                session,
+                source,
+                selection,
+                request,
+                captured.capabilities(),
+            )
+        },
+        move |inner| facts.check(inner),
     )
     .await
 }

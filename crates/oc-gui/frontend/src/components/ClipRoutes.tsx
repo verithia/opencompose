@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { staleOutputMapping } from "../stores/clipOutputPorts";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { resolveBinding } from "../stores/keymap";
@@ -9,7 +10,7 @@ import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type ClipScope,
   type RouteOptions } from "../stores/projectApi";
 import { destination, level, port, routes } from "../utils/clipInfo";
 import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, portKey,
-  type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
+  type ClipEffect, type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
 import { InsertAutomationControls } from "./InsertAutomationControls";
@@ -35,7 +36,7 @@ type RouteProject = { buses: { id: number; name: string; mix?: Mix }[] };
 type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | { kind: "inspect_detector"; receiver: DetectorReceiver } };
 
 type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
-  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void };
+  fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; invalidatePorts?: () => void };
 
 const stamp = () => {
   const revision = store.documentRevision();
@@ -68,7 +69,7 @@ export function ClipRoutes(props: Props) {
   const current = effectiveOutputRoutes(output.mix);
   const outputKey = portKey(output.selector);
   const hostedInserts = () => (output.id != null || outputKey === "out1") && props.preset?.id != null
-    ? props.preset.effects?.find(group => portKey(group.selector) === outputKey)?.chain.flatMap((effect, slot) =>
+    ? props.fx.chain.flatMap((effect, slot) =>
       effect.id != null && isAutomationHostedInsert(effect.device)
         ? [{ id: effect.id, label: effect.label, plugin: effect.device.Plugin, slot }] : []) ?? []
     : [];
@@ -152,6 +153,7 @@ export function ClipRoutes(props: Props) {
     } catch (cause) {
       if (!same() || store.filePath() !== path || store.documentIdentity().generation !== generation) return false;
       const issue = cause as { code?: string; message?: string };
+      if (staleOutputMapping(cause)) props.invalidatePorts?.();
       const message = issue?.code === "clip.duplicate" ? t("clipEditor.duplicateBus")
         : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError")
         : issue?.code === "authored.output_facts" ? t("clipEditor.routeOutputFacts")
@@ -212,7 +214,7 @@ export function ClipRoutes(props: Props) {
     <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
     <strong>{t("clip.info.effects")}</strong>
     <ClipEffects output={output} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
-      fxScope={props.fxScope} setFxScope={props.setFxScope} />
+      fxScope={props.fxScope} setFxScope={props.setFxScope} fx={props.fx} refreshPorts={props.refreshPorts} />
     <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
       return <details class="cr-hosted-insert">
         <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>

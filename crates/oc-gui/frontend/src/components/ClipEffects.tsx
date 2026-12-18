@@ -4,27 +4,27 @@ import type { DraftReader } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import type { ClipEditTarget, ClipScope, EffectAction, EffectSetting } from "../stores/projectApi";
 import { port } from "../utils/clipInfo";
-import { clipEffectName, outputEffectChain, type ClipEffect, type Output, type Preset } from "../utils/clipMusic";
+import { clipEffectName, isNamedPort, type ClipEffect, type Output, type Preset } from "../utils/clipMusic";
 import { ParameterKnob } from "./ParameterKnob";
 
 const t = i18n.t;
 const attribute = (effect: ClipEffect, name: string) =>
   effect.attributes?.find(([key]) => key.SchemaPath?.join(".") === name)?.[1];
-const named = (selector: Output["selector"]) => selector !== "Main" && "Port" in selector;
 
 export function ClipEffects(props: {
-  output: Output; preset?: Preset; target: ClipEditTarget; fxScope: ClipScope; setFxScope: (scope: ClipScope) => void;
+  output: Output; preset?: Preset; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; target: ClipEditTarget; fxScope: ClipScope; setFxScope: (scope: ClipScope) => void;
   disabled: (owner?: DraftReader) => boolean;
   capture: (scope: ClipEditTarget["scope"], owner?: DraftReader) => (action: EffectAction) => Promise<boolean>;
 }) {
   const scope = () => props.target.scope === "definition" ? "definition" : props.fxScope;
   const preset = () => props.preset;
   const selector = () => props.output.selector;
-  const chain = createMemo(() => outputEffectChain(preset(), selector()));
+  const chain = () => props.fx.chain;
   const names = createMemo(() => chain().map(clipEffectName));
   const summary = createMemo(() => names().map((name, index) => attribute(chain()[index], "bypass")?.Bool
     ? name + " (" + t("effects.bypassed") + ")" : name).join(" → ") || t("effects.empty"));
-  const needsMapping = createMemo(() => named(selector()) || preset()?.effects?.some(group => named(group.selector)));
+  const needsMapping = () => isNamedPort(selector()) || props.fx.namedGroups;
+  const unverified = () => props.fx.unverified;
   const canAppend = () => preset()?.id != null && !needsMapping();
   const editable = (effect: ClipEffect) => preset()?.id != null && effect.id != null && typeof effect.device === "string"
     && (!attribute(effect, "bypass") || typeof attribute(effect, "bypass")?.Bool === "boolean");
@@ -35,6 +35,13 @@ export function ClipEffects(props: {
   };
   const blocked = () => props.disabled();
   return <Show when={canAppend() || chain().some(editable)} fallback={<div class="cr-fx">{summary()}
+    <Show when={unverified()}>
+      <small role="status">{t("clipEditor.fxUnverifiedPort")}</small>
+      <small>{t("routing.prepareOutputMapping")}</small>
+      <Show when={props.refreshPorts}><button type="button" onClick={() => props.refreshPorts?.()}>
+        {t("routing.refreshOutputMapping")}
+      </button></Show>
+    </Show>
     <Show when={preset()?.id != null && needsMapping()}><small>{t("clipEditor.fxNamedPort")}</small></Show>
   </div>}>
     <details class="cr-fx">
@@ -103,7 +110,7 @@ export function ClipEffects(props: {
           }</Show>
         }</For></div>
       </Show>
-      <small>{t(canAppend() ? "clipEditor.fxSource" : "clipEditor.fxNamedPort")}</small>
+      <small>{t(unverified() ? "clipEditor.fxUnverifiedPort" : canAppend() ? "clipEditor.fxSource" : "clipEditor.fxNamedPort")}</small>
     </details>
   </Show>;
 }
