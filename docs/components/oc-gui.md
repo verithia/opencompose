@@ -359,3 +359,21 @@ covers every changed field. A route change, a combined mixer and chain edit,
 a topology change or a live CLAP instrument requires a reload. A pending
 chain edit must land before the mixer can advance the worker's baseline.
 Preview and solo retain their own playback scopes.
+
+### Source checks and history
+
+The desktop and the agent use the installed clip session to check single-row
+placement edits. The same reader handles note, sample and anchor changes in a
+shared definition. It requires matching source bytes, the original declaration
+handles outside the edited slot and an exact canonical match for that slot.
+A local candidate keeps a weak link to the previous source snapshot when the
+canonical owner changed. This rules out a formatting-only edit without
+writing the entire project. No source cache is serialized.
+
+A changed declaration that would renumber later source identities, a move
+between tracks, or a missing proof uses complete readback. The editor still
+validates diagnostics in document order. Undo and redo verify history stamps
+before attempting the same local check. Committed history and the desktop
+reply share source ranges only for identical endpoints. Inside a transaction
+the history entry spans the whole batch, while a step's inverse and its
+desktop reply describe only that step.

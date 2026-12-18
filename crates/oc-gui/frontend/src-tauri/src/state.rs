@@ -1647,12 +1647,35 @@ pub struct MixerTouch {
     pub old_project: Project,
 }
 
+/// Matching byte ranges in the old and new source for one replacement.
+pub(crate) type SourceEdit = (std::ops::Range<usize>, std::ops::Range<usize>);
+
 /// The document displaced by a successful edit or history step. The desktop builds a
 /// delta against these owned trees without cloning a publication baseline.
 pub(crate) struct PreviousDocument {
     pub(crate) authored: Option<clip_document::ClipDocument>,
     pub(crate) project: Project,
     pub(crate) source: String,
+    source_edits: Option<SourceEditReceipt>,
+}
+
+struct SourceEditReceipt {
+    before: crate::commands::DocumentBase,
+    after: crate::commands::DocumentBase,
+    ranges: Vec<SourceEdit>,
+}
+
+impl PreviousDocument {
+    pub(crate) fn source_edits_for(
+        &self,
+        before: crate::commands::DocumentBase,
+        current: &AppStateInner,
+    ) -> Option<&[SourceEdit]> {
+        self.source_edits.as_ref().and_then(|edit| {
+            (edit.before == before && edit.after == crate::commands::DocumentBase::capture(current))
+                .then_some(edit.ranges.as_slice())
+        })
+    }
 }
 
 impl AppStateInner {
@@ -1670,6 +1693,7 @@ impl AppStateInner {
                 .take()
                 .map_or(previous, |touch| touch.old_project),
             source: std::mem::replace(&mut self.dsl_source, source),
+            source_edits: None,
         }
     }
 }

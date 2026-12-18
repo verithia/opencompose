@@ -4,7 +4,7 @@
 use super::Issue;
 use oc_dsl::authored::{
     ClipContent, Document, Line, OutputMix, Placement, Project, SourceTree, parse_document,
-    scan_source,
+    scan_source, serialize_placement,
 };
 use std::ops::Range;
 
@@ -91,9 +91,17 @@ fn placement_line<'a>(
 
 pub(crate) fn set_mute(source: &str, index: usize, muted: bool) -> Result<String, Issue> {
     let tree = scan_source(source)?;
-    let (_, row) = placement_line(&tree, index)?;
+    mute_in_tree(&tree, index, muted)
+}
+
+pub(super) fn mute_in_tree(
+    tree: &SourceTree<'_>,
+    index: usize,
+    muted: bool,
+) -> Result<String, Issue> {
+    let (_, row) = placement_line(tree, index)?;
     let (span, text) = row.placement_mute_edit(muted).ok_or_else(missing)?;
-    apply(source, vec![(span, text.into())])
+    apply(tree.text, vec![(span, text.into())])
 }
 
 type Patch = (Range<usize>, String);
@@ -286,17 +294,15 @@ pub(super) fn move_placement(
     let canonical = new.source.text;
     let (from, original) = placement_line(&old, before)?;
     let (to, updated) = selected(new, after)?;
-    let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
-    let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
-    let replacement = &canonical[next_pass];
+    let (pass, replacement) = placement_pass(canonical, original, updated)?;
     if from == to {
-        return apply(source, vec![(pass, replacement.to_owned())]);
+        return apply(source, vec![(pass, replacement)]);
     }
     let bytes = owned(source, original);
     let mut block = source[bytes.clone()].to_owned();
     block.replace_range(
         pass.start - bytes.start..pass.end - bytes.start,
-        replacement,
+        &replacement,
     );
     let destination = track_block(&old, to).ok_or_else(missing)?;
     let append = insert(source, destination, &block, margin(source, original).len())?;
@@ -315,11 +321,54 @@ pub(super) fn trim_placement(
     let (_, after) = placed(&new.project, index)?;
     let (_, original) = placement_line(&old, index)?;
     let updated = line(new, after.id.0)?;
+    trim(source, canonical, before, after, original, updated)
+}
+
+pub(super) fn edit_local_placement(
+    original: &SourceTree<'_>,
+    index: usize,
+    before: &Placement,
+    after: &Placement,
+    project: &Project,
+    trim_boundary: bool,
+) -> Result<String, Issue> {
+    // Scan the canonical track child with only the parent syntactic context
+    // it needs. A shared reference need not resolve in this fragment.
+    let canonical = format!("@track t\n{}", serialize_placement(project, after)?);
+    let tree = scan_source(&canonical)?;
+    let (_, updated) = placement_line(&tree, 0)?;
+    let (_, row) = placement_line(original, index)?;
+    if trim_boundary {
+        trim(original.text, &canonical, before, after, row, updated)
+    } else {
+        apply(
+            original.text,
+            vec![placement_pass(&canonical, row, updated)?],
+        )
+    }
+}
+
+fn placement_pass(
+    canonical: &str,
+    original: &Line<'_>,
+    updated: &Line<'_>,
+) -> Result<Patch, Issue> {
+    let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
+    let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
+    Ok((pass, canonical[next_pass].to_owned()))
+}
+
+fn trim(
+    source: &str,
+    canonical: &str,
+    before: &Placement,
+    after: &Placement,
+    original: &Line<'_>,
+    updated: &Line<'_>,
+) -> Result<String, Issue> {
     let mut patches = Vec::new();
     if before.pass != after.pass {
-        let (_, pass) = original.placement_tokens().ok_or_else(missing)?;
-        let (_, next_pass) = updated.placement_tokens().ok_or_else(missing)?;
-        patches.push((pass, canonical[next_pass].to_owned()));
+        patches.push(placement_pass(canonical, original, updated)?);
     }
     for (key, changed) in [
         ("loop", before.loop_length != after.loop_length),

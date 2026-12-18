@@ -106,6 +106,7 @@ impl EditReply {
                 source,
             }),
             inner,
+            None,
         )
     }
 
@@ -119,7 +120,8 @@ impl EditReply {
             score: &doc.project,
             source: &doc.source,
         });
-        Self::project(base, before, inner)
+        let source_edits = previous.and_then(|doc| doc.source_edits_for(base, inner));
+        Self::project(base, before, inner, source_edits)
     }
 
     pub(crate) fn since_snapshot(
@@ -137,6 +139,7 @@ impl EditReply {
             DocumentBase::from_snapshot(before),
             Some(before.into()),
             inner,
+            None,
         )
     }
 
@@ -144,6 +147,7 @@ impl EditReply {
         base: DocumentBase,
         previous: Option<super::View<'_>>,
         inner: &crate::state::AppStateInner,
+        source_edits: Option<&[crate::state::SourceEdit]>,
     ) -> Self {
         let score = crate::commands::shared::published_score(inner, &inner.project);
         let current = || super::View {
@@ -152,7 +156,7 @@ impl EditReply {
             source: &inner.dsl_source,
         };
         let before = previous.unwrap_or_else(current);
-        let patch = Patch::diff(base, before, current());
+        let patch = Patch::diff(base, before, current(), source_edits);
         let snapshot = crate::commands::shared::snapshot_projection(
             inner,
             score,
@@ -207,7 +211,10 @@ impl EditReply {
 mod tests {
     use super::*;
     use crate::commands::shared::snapshot_view;
-    use crate::state::{AppState, clip_document::Candidate};
+    use crate::state::{
+        AppState,
+        clip_document::{Candidate, source_edits},
+    };
 
     #[test]
     fn external_replies_reuse_only_the_same_document_and_workspace() {
@@ -228,6 +235,97 @@ mod tests {
         inner.workspace_epoch = old.workspace_epoch;
         inner.document_start += 1;
         assert!(wire(&inner).get("edit_patch").is_none());
+    }
+
+    #[test]
+    fn clip_transaction_replies_share_only_the_immediate_source_edit() {
+        use crate::state::{UndoEdit, UndoScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let source = concat!(
+            "@project \"Text\"\n",
+            "// first comment\n",
+            "// second comment: début 🎻\n",
+            "// This shared line is long enough to survive an edit on both sides.\n",
+            "// last comment: fin 🎹\n",
+        );
+        crate::commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Text.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        inner
+            .begin_transaction("Text edits".into(), "editor".into())
+            .unwrap();
+        let first = source.replace("first comment", "edited first comment");
+        let next = first
+            .replace("début 🎻", &"répétition 🎵 ".repeat(8))
+            .replace("fin 🎹", "fini 🪗");
+        let first_base = DocumentBase::capture(&inner);
+        let commit = |inner: &mut crate::state::AppStateInner, source: &str| {
+            let candidate =
+                Candidate::parse_edit(source.to_owned(), &inner.authored.as_ref().unwrap().project)
+                    .unwrap();
+            inner
+                .commit_clip(
+                    candidate,
+                    UndoEdit::new("Text edit", UndoScope::Project),
+                    inner.revision,
+                    Some("editor"),
+                )
+                .unwrap()
+                .unwrap()
+        };
+
+        let first_previous = commit(&mut inner, &first);
+        assert!(
+            first_previous
+                .source_edits_for(first_base, &inner)
+                .is_some()
+        );
+        let step_base = DocumentBase::capture(&inner);
+        let step_previous = commit(&mut inner, &next);
+        let step_ranges = source_edits(&first, &next);
+        assert!(step_ranges.len() > 1);
+        assert_eq!(
+            step_previous.source_edits_for(step_base, &inner),
+            Some(step_ranges.as_slice())
+        );
+        assert!(
+            first_previous
+                .source_edits_for(first_base, &inner)
+                .is_none()
+        );
+
+        let reply = EditReply::published(step_base, Some(&step_previous), &inner);
+        let fallback = EditReply::project(
+            step_base,
+            Some(super::super::View {
+                authored: step_previous.authored.as_ref(),
+                score: &step_previous.project,
+                source: &step_previous.source,
+            }),
+            &inner,
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::to_value(fallback).unwrap()
+        );
+
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, first);
+        commit(&mut inner, &next);
+        inner.commit_transaction().unwrap();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, next);
     }
 
     #[test]

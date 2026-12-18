@@ -21,11 +21,13 @@ use std::{
 
 mod delta;
 mod history;
+mod local;
 pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
-use history::{apply_history, decode, prepare_history};
+use history::{apply_history, decode};
 pub(super) use history::{
     entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
 };
+pub(crate) use local::ClipSession;
 
 pub(crate) const SCORE_ONLY: &str =
     "This operation edits a score. Use a clip document edit instead.";
@@ -48,7 +50,7 @@ pub struct ClipDocument {
     /// The identity walk from preparation, reused by the next edit while it
     /// still covers the project's declarations.
     #[serde(skip)]
-    pub(crate) session: Option<authored::SessionProof>,
+    pub(crate) session: Option<ClipSession>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,6 +207,11 @@ impl ClipDocument {
     // A mismatch rules out a formatting-only edit without writing both
     // documents under the workspace lock. A match never establishes equality.
     fn same_content(&self, other: &Self) -> bool {
+        if let (Some(previous), Some(next)) = (&self.session, &other.session)
+            && next.changed_from(previous)
+        {
+            return false;
+        }
         if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest) {
             if a != b {
                 return false;
@@ -324,6 +331,7 @@ struct VerifiedSource {
     source: String,
     warnings: Vec<Issue>,
     canonical_digest: [u8; 32],
+    snapshot: Option<local::Snapshot>,
 }
 
 impl VerifiedSource {
@@ -338,6 +346,7 @@ impl VerifiedSource {
     fn prepare_checked(self, checked: Session) -> Candidate {
         let mut candidate = Candidate::prepare_checked(checked, self.source, self.warnings);
         candidate.document.canonical_digest = Some(self.canonical_digest);
+        candidate.retain_snapshot(self.snapshot);
         candidate
     }
 }
@@ -347,10 +356,14 @@ type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
-        let (project, warnings) = Self::read(&source)?;
-        let digest = Sha256::digest(authored::serialize(&project)).into();
+        let snapshot = Self::open_snapshot(&source)?;
+        let (project, warnings) =
+            Self::validate(snapshot.document(&source).expect("opened source"))?;
+        let canonical = authored::serialize(&project);
+        let digest = Sha256::digest(&canonical).into();
         let mut candidate = Self::prepare_validated(project, source, warnings);
         candidate.document.canonical_digest = Some(digest);
+        candidate.retain_snapshot(Some(local::Snapshot::new(snapshot, canonical.len())));
         Ok(candidate)
     }
 
@@ -366,14 +379,13 @@ impl Candidate {
         Self::parse(source)
     }
 
-    fn read(source: &str) -> Result<(authored::Project, Vec<Issue>), Issue> {
-        let input = authored::parse_bytes(source.as_bytes(), Default::default())
-            .map_err(|error| Issue::from(error).located(source))?;
-        Self::validate(input)
+    fn validate(input: authored::Document<'_>) -> Result<(authored::Project, Vec<Issue>), Issue> {
+        let warnings = Self::warnings_for(&input)?;
+        Ok((input.project, warnings))
     }
 
-    fn validate(input: authored::Document<'_>) -> Result<(authored::Project, Vec<Issue>), Issue> {
-        let report = authored::validation::diagnostics(&input);
+    fn warnings_for(input: &authored::Document<'_>) -> Result<Vec<Issue>, Issue> {
+        let report = authored::validation::diagnostics(input);
         let mut warnings: Vec<_> = report
             .hints
             .iter()
@@ -392,12 +404,11 @@ impl Candidate {
             }
             warnings.push(finding.into());
         }
-        Ok((input.project, warnings))
+        Ok(warnings)
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        let checked = Self::read(&source)?;
-        Self::reconcile_edit(source, previous, checked, None)
+        Self::read_replacement(source, previous, |_| Ok(None))
     }
 
     /// Resolve the replacement owner from the same parse used for validation.
@@ -407,21 +418,25 @@ impl Candidate {
         previous: &authored::Project,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
     ) -> Result<Self, Issue> {
-        let input = authored::parse_document(&source)?;
-        let anchor = locate(&input)?;
-        let checked = Self::validate(input)?;
-        Self::reconcile_edit(source, previous, checked, Some(anchor))
+        Self::read_replacement(source, previous, |d| locate(d).map(Some))
     }
 
-    fn reconcile_edit(
+    fn read_replacement(
         source: String,
         previous: &authored::Project,
-        (parsed, warnings): (authored::Project, Vec<Issue>),
-        anchor: Option<authored::IdentityAnchor>,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        let project = authored::reconcile_identity_with_anchor(previous, &parsed, anchor)
-            .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
-        Ok(Self::prepare_validated(project, source, warnings))
+        let (snapshot, checked) = Self::open_snapshot(&source)?
+            .with_document(|input| Ok::<_, Issue>((locate(input)?, Self::warnings_for(input)?)));
+        let (anchor, warnings) = checked?;
+        let project =
+            authored::reconcile_identity_with_anchor(previous, snapshot.project(), anchor)
+                .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
+        let canonical = authored::serialize(&project);
+        let mut next = Self::prepare_validated(project, source, warnings);
+        next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
+        next.retain_snapshot(Some(local::Snapshot::new(snapshot, canonical.len())));
+        Ok(next)
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
@@ -462,9 +477,7 @@ impl Candidate {
         previous: Option<&SessionProof>,
         source: String,
     ) -> Result<Self, Issue> {
-        let (parsed, warnings) = Self::read(&source)?;
-        let verified =
-            Self::check_roundtrip(source, warnings, &parsed, &authored::serialize(&project))?;
+        let verified = Self::verify_splice(source, &authored::serialize(&project))?;
         Ok(verified.prepare(project, previous))
     }
 
@@ -517,14 +530,23 @@ impl Candidate {
     ) -> Result<VerifiedSource, Issue> {
         let source = edit(&document)?;
         let canonical = document.source.text;
-        let (parsed, warnings) = if source == canonical {
-            Self::validate(document)?
-        } else {
-            // Only the canonical text is needed for comparison.
+        if source != canonical {
             drop(document);
-            Self::read(&source)?
-        };
-        Self::check_roundtrip(source, warnings, &parsed, canonical)
+            return Self::verify_splice(source, canonical);
+        }
+        let (parsed, warnings) = Self::validate(document)?;
+        Self::check_roundtrip(source, warnings, &parsed, canonical, None)
+    }
+
+    fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {
+        let (snapshot, warnings) = Self::open_snapshot(&source)?.with_document(Self::warnings_for);
+        Self::check_roundtrip(
+            source,
+            warnings?,
+            snapshot.project(),
+            canonical,
+            Some(snapshot.clone()),
+        )
     }
 
     fn check_roundtrip(
@@ -532,6 +554,7 @@ impl Candidate {
         warnings: Vec<Issue>,
         parsed: &authored::Project,
         canonical: &str,
+        snapshot: Option<authored::OwnedEditSession>,
     ) -> Result<VerifiedSource, Issue> {
         if authored::serialize(parsed) != canonical {
             return Err(Issue::refusal(
@@ -543,6 +566,7 @@ impl Candidate {
             source,
             warnings,
             canonical_digest: Sha256::digest(canonical).into(),
+            snapshot: snapshot.map(|s| local::Snapshot::new(s, canonical.len())),
         })
     }
 
@@ -576,7 +600,7 @@ impl Candidate {
             Err(project) => (*project, Err(LowerError::InvalidProject), None),
         };
         let mut candidate = Self::prepare_lowered(project, lowered, source, warnings);
-        candidate.document.session = session;
+        candidate.document.session = session.map(Into::into);
         candidate
     }
 
@@ -831,7 +855,11 @@ impl AppStateInner {
             if let Some(delta) = &mut delta {
                 *delta = Default::default();
             }
+            let fresh = next.document.session.take();
             next.document = current.clone();
+            if let Some(session) = &mut next.document.session {
+                session.rebind(fresh);
+            }
             next.score = self.project.clone();
         }
         next.document.project.identity_high_water = next
@@ -848,13 +876,20 @@ impl AppStateInner {
         };
         // A turn retains its base-to-tip edit and a separate inverse for
         // each provisional step. Prepare both before updating the workspace.
-        let entry = self
-            .undo
-            .clip_entry(before, (&next.document, &next.source), edit)?;
+        let ranges = source_edits(&self.dsl_source, &next.source);
+        let batch_ranges = (self.transaction.is_some() && before.1 != self.dsl_source.as_str())
+            .then(|| source_edits(before.1, &next.source));
+        let entry = self.undo.clip_entry_with_ranges(
+            before,
+            (&next.document, &next.source),
+            edit,
+            batch_ranges.as_deref().unwrap_or(&ranges),
+        )?;
         if let Some(batch) = &mut self.transaction {
             let step = delta::inverse(
                 (&next.document.project, &next.source),
                 (&current.project, &self.dsl_source),
+                &ranges,
             )?;
             let budget = SourceLimits::default().document.max_decoded_bytes;
             if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
@@ -866,7 +901,14 @@ impl AppStateInner {
             self.undo
                 .push_clip_entry(entry, &next.document, &next.source);
         }
-        Ok(Some(self.install_clip(next, delta.as_ref())))
+        let before = DocumentBase::capture(self);
+        let mut previous = self.install_clip(next, delta.as_ref());
+        previous.source_edits = Some(super::SourceEditReceipt {
+            before,
+            after: DocumentBase::capture(self),
+            ranges,
+        });
+        Ok(Some(previous))
     }
     pub(super) fn undo_clip_step(&mut self) -> Result<(String, super::PreviousDocument), String> {
         let batch = self.transaction.as_mut().ok_or("no active transaction")?;
@@ -884,7 +926,12 @@ impl AppStateInner {
             .clone();
         let mut source = self.dsl_source.clone();
         apply_history(bytes, &mut project, &mut source)?;
-        let candidate = prepare_history(project, source)?;
+        let candidate = history::prepare_step(
+            self.authored.as_ref().ok_or("Workspace changed")?,
+            &self.dsl_source,
+            project,
+            source,
+        )?;
         let entry = self.undo.clip_entry(
             (
                 batch.authored.as_ref().ok_or("Workspace changed")?,

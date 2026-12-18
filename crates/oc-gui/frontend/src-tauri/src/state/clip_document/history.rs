@@ -1,5 +1,5 @@
 //! Authored journal checkpoints, bounded replay, and legacy snapshot decoding.
-use super::{Candidate, ClipDocument, Issue, changes, delta};
+use super::{Candidate, ClipDocument, VerifiedSource, changes, delta};
 use crate::{
     edit_history::journal::{Journal, StoredEntry},
     state::{UndoEdit, UndoEntry, UndoStack, fresh_entry_id},
@@ -183,7 +183,8 @@ pub(in crate::state) fn recoverable_branch_head(
         return Ok(None);
     };
     let (project, source) = journal_document(journal, head, level)?;
-    let (project, source, _) = checked_history(project, source)?;
+    let (project, verified) = checked_history(project, source)?;
+    let source = verified.source;
     encode_head_document(&project, &source).map(Some)
 }
 
@@ -199,7 +200,8 @@ pub(in crate::state) fn protect_clip_branch(
         let level = applied.min(retained);
         if let Some(head) = journal.head().filter(|head| typed_head(head)) {
             let (project, source) = journal_document(journal, head, level)?;
-            let (project, source, _) = checked_history(project, source)?;
+            let (project, verified) = checked_history(project, source)?;
+            let source = verified.source;
             let head = match prior_checkpoint(journal, level)? {
                 Some((anchor, entry)) => {
                     let (mut previous, mut text) = read_entry_checkpoint(&entry.forward)?;
@@ -260,22 +262,38 @@ pub(super) fn prepare_history(
     project: authored::Project,
     source: String,
 ) -> Result<Candidate, String> {
-    let (project, source, warnings) = checked_history(project, source)?;
-    Ok(Candidate::prepare_validated(project, source, warnings))
+    let (project, verified) = checked_history(project, source)?;
+    Ok(verified.prepare(project, None))
+}
+
+/// Called after the existing history stamps verified both endpoints. Never
+/// trust a local replay until its typed owner matches the refreshed source.
+pub(super) fn prepare_step(
+    current: &ClipDocument,
+    text: &str,
+    project: authored::Project,
+    source: String,
+) -> Result<Candidate, String> {
+    if let Some(local) = Candidate::replay_local(current, text, &project, &source) {
+        return Ok(local);
+    }
+    prepare_history(project, source)
 }
 
 fn checked_history(
     project: authored::Project,
     source: String,
-) -> Result<(authored::Project, String, Vec<Issue>), String> {
+) -> Result<(authored::Project, VerifiedSource), String> {
     delta::check_watermark(project.checked_last_id()?)?;
-    let (parsed, warnings) = Candidate::read(&source).map_err(|e| e.message)?;
-    if authored::serialize_checked(&project).map_err(|e| e.to_string())?
-        != authored::serialize(&parsed)
-    {
-        return Err("Clip history source and document disagree".into());
-    }
-    Ok((project, source, warnings))
+    let canonical = authored::serialize_checked(&project).map_err(|e| e.to_string())?;
+    let verified = Candidate::verify_splice(source, &canonical).map_err(|issue| {
+        if issue.code == "authored.roundtrip" {
+            "Clip history source and document disagree".to_string()
+        } else {
+            issue.message
+        }
+    })?;
+    Ok((project, verified))
 }
 
 pub(super) fn apply_history(
@@ -448,12 +466,25 @@ impl UndoStack {
         after: (&ClipDocument, &str),
         edit: UndoEdit,
     ) -> Result<UndoEntry, String> {
+        self.clip_entry_with_ranges(before, after, edit, &delta::source_edits(before.1, after.1))
+    }
+
+    pub(in crate::state) fn clip_entry_with_ranges(
+        &self,
+        before: (&ClipDocument, &str),
+        after: (&ClipDocument, &str),
+        edit: UndoEdit,
+        ranges: &[crate::state::SourceEdit],
+    ) -> Result<UndoEntry, String> {
         #[cfg(test)]
         if self.fail_encode {
             return Err("History encoding failed".into());
         }
-        let (forward, inverse) =
-            delta::pair((&before.0.project, before.1), (&after.0.project, after.1))?;
+        let (forward, inverse) = delta::pair_with_ranges(
+            (&before.0.project, before.1),
+            (&after.0.project, after.1),
+            ranges,
+        )?;
         Ok(UndoEntry {
             id: fresh_entry_id(),
             author: edit.author.unwrap_or_else(crate::edit_history::acting),
@@ -574,7 +605,7 @@ impl UndoStack {
                 apply(&entry.inverse)?;
             }
         }
-        let candidate = prepare_history(project, source)?;
+        let candidate = prepare_step(current, text, project, source)?;
         self.move_cursor(local);
         Ok(candidate)
     }

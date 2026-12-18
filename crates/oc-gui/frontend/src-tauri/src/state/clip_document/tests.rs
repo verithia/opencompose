@@ -1888,3 +1888,78 @@ fn signed_zero_source_edit_installs_the_value_written_on_reopen() {
     );
     assert!(!current.same_content(&next));
 }
+
+#[test]
+fn local_verification_rejects_a_second_owner_even_when_the_change_is_signed_zero() {
+    let source = format!("{SONG}@bus a | routes: [master: {{level: -6dB, pan: 0}}]\n");
+    let current = Candidate::parse(source.clone()).unwrap().document;
+    let session = current.session.as_ref().unwrap();
+    let mut edit = current.project.clone();
+    edit.tracks[0].make_mut().placements[0].muted = true;
+    let text = source.replace("name: first", "name: first, mute");
+    let good = Candidate::from_local_track(&edit, session, text.clone(), 0).unwrap();
+    assert!(!current.same_content(&good.document));
+    assert!(
+        good.document
+            .session
+            .as_ref()
+            .unwrap()
+            .readback(&text)
+            .is_some()
+    );
+    assert!(session.readback(&text).is_none());
+    assert!(
+        Candidate::from_local_track(
+            &edit,
+            session,
+            source.replace("name: second", "name: second, mute"),
+            0
+        )
+        .is_none()
+    );
+    edit.buses = authored::parse(&source.replace("pan: 0", "pan: -0"))
+        .unwrap()
+        .buses;
+    assert_eq!(current.project.buses, edit.buses);
+    assert!(Candidate::from_local_track(&edit, session, text.clone(), 0).is_none());
+    edit.name = Some("Forged".into());
+    edit.buses.clone_from(&current.project.buses);
+    assert!(Candidate::from_local_track(&edit, session, text, 0).is_none());
+}
+
+#[test]
+fn same_row_history_refreshes_the_published_source_and_keeps_the_local_reader() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let revision = inner.revision;
+    let current = inner.authored.as_ref().unwrap();
+    let text = SONG.replace("name: first", "name: first, mute");
+    let mut project = current.project.clone();
+    project.tracks[0].make_mut().placements[0].muted = true;
+    let next =
+        Candidate::from_local_track(&project, current.session.as_ref().unwrap(), text.clone(), 0)
+            .unwrap();
+    inner.commit_clip(next, edit(), revision, None).unwrap();
+    for expected in [SONG, text.as_str()] {
+        let counts = oc_dsl::probe::scope();
+        if expected == SONG {
+            inner.undo_step().unwrap();
+        } else {
+            inner.redo_step().unwrap();
+        }
+        let counts = counts.counts();
+        assert_eq!(inner.dsl_source, expected);
+        let current = inner.authored.as_ref().unwrap();
+        assert!(
+            current
+                .session
+                .as_ref()
+                .unwrap()
+                .readback(expected)
+                .is_some()
+        );
+        assert_eq!(counts.renders, 0, "{counts:?}");
+        let full = Candidate::parse(expected.into()).unwrap();
+        assert_eq!(full.score, inner.project);
+    }
+}

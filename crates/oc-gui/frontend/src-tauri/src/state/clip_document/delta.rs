@@ -1,4 +1,5 @@
 //! Reversible history for authored source and its session identities.
+use crate::state::SourceEdit;
 use oc_dsl::{
     authored::{ClipContent, Project},
     change::ChangeSet,
@@ -198,17 +199,26 @@ fn decode(bytes: &[u8]) -> Result<Delta<String>> {
     Ok(delta)
 }
 
+#[cfg(test)]
 pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<u8>, Vec<u8>)> {
+    pair_with_ranges(old, new, &source_edits(old.1, new.1))
+}
+
+pub(super) fn pair_with_ranges(
+    old: (&Project, &str),
+    new: (&Project, &str),
+    ranges: &[SourceEdit],
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let (a, before) = old;
     let (b, after) = new;
-    let ranges = source_edits(before, after);
     let forward = ranges
         .iter()
         .cloned()
         .map(|(a, b)| TextEdit::from_ranges(a, b, after))
         .collect();
     let inverse = ranges
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|(a, b)| TextEdit::from_ranges(b, a, before))
         .collect();
     let from = stamp(a, before);
@@ -228,12 +238,17 @@ pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<
     ))
 }
 
-pub(super) fn inverse(current: (&Project, &str), previous: (&Project, &str)) -> Result<Vec<u8>> {
+pub(super) fn inverse(
+    current: (&Project, &str),
+    previous: (&Project, &str),
+    forward_ranges: &[SourceEdit],
+) -> Result<Vec<u8>> {
     let (a, before) = current;
     let (b, after) = previous;
-    let text = source_edits(before, after)
-        .into_iter()
-        .map(|(a, b)| TextEdit::from_ranges(a, b, after))
+    let text = forward_ranges
+        .iter()
+        .cloned()
+        .map(|(old, new)| TextEdit::from_ranges(new, old, after))
         .collect();
     encode(&Delta {
         from: stamp(a, before),

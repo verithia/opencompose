@@ -420,7 +420,7 @@ pub(super) async fn apply(
     let next = run_blocking(move || {
         Ok(stage_reusing(
             project,
-            session.as_ref(),
+            session.as_deref(),
             &text,
             request,
             captured.capabilities(),

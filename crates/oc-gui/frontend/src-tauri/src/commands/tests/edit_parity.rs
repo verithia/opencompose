@@ -10,6 +10,7 @@ use oc_dsl::{
     authored::{self, LengthSpellings},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -36,10 +37,14 @@ fn outcome(result: Result<Candidate, Issue>) -> Outcome {
             warnings: serde_json::to_value(&c.warnings).unwrap(),
             identity_high_water: c.document.project.identity_high_water,
             spellings: c.document.project.length_spellings.clone(),
+            // Only complete writes cache a whole-text digest. Compute the
+            // reference stamp here for owner-only edits as well.
+            digest: Some(c.document.canonical_digest.unwrap_or_else(|| {
+                Sha256::digest(authored::serialize(&c.document.project)).into()
+            })),
             project: c.document.project,
             gap: c.document.playback_gap,
             dormant: c.document.dormant_hosted_automation,
-            digest: c.document.canonical_digest,
             source: c.source,
             score: c.score,
         })),
@@ -205,6 +210,7 @@ fn typed_edits_match_the_reference_path_for_accepted_and_refused_gestures() {
 fn ordinary_edits_on_the_large_project_lower_like_the_reference_path() {
     for kind in [
         Kind::Move,
+        Kind::SameTrack,
         Kind::Trim,
         Kind::Mute,
         Kind::LinkedNote,

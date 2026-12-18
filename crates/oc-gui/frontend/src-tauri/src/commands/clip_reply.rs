@@ -1,7 +1,10 @@
 //! A desktop edit can reuse unchanged array slots in the exact snapshot it edited.
 //! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
-use crate::state::clip_document::{same_clip, same_placement, source_edits};
+use crate::state::{
+    SourceEdit,
+    clip_document::{same_clip, same_placement, source_edits},
+};
 use oc_dsl::{ast::AudioClip, authored::Shared};
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
@@ -170,6 +173,7 @@ impl Patch {
                 score: new,
                 source: new_source,
             },
+            None,
         ))
     }
 
@@ -185,10 +189,15 @@ impl Patch {
         {
             return None;
         }
-        Some(Self::diff(base, before.into(), after.into()))
+        Some(Self::diff(base, before.into(), after.into(), None))
     }
 
-    fn diff(base: DocumentBase, before: View<'_>, after: View<'_>) -> Box<Self> {
+    fn diff(
+        base: DocumentBase,
+        before: View<'_>,
+        after: View<'_>,
+        known_source_edits: Option<&[SourceEdit]>,
+    ) -> Box<Self> {
         let documents = before.authored.zip(after.authored);
         let reuse_dormant = documents.is_some_and(|(old, new)| {
             !old.dormant_hosted_automation.is_empty()
@@ -290,9 +299,15 @@ impl Patch {
             ),
         };
         let (a, b) = (before.source, after.source);
-        let edits = source_edits(a, b);
+        let fallback;
+        let edits = if let Some(edits) = known_source_edits {
+            edits
+        } else {
+            fallback = source_edits(a, b);
+            &fallback
+        };
         let mut text_edits = Vec::new();
-        let source = match edits.as_slice() {
+        let source = match edits {
             [] => b.len()..b.len(),
             [(_, added)] => added.clone(),
             _ => {
@@ -301,7 +316,7 @@ impl Patch {
                     text_edits.push((
                         a[prev..old.start].encode_utf16().count(),
                         a[old.clone()].encode_utf16().count(),
-                        b[new].to_owned(),
+                        b[new.clone()].to_owned(),
                     ));
                     prev = old.end;
                 }

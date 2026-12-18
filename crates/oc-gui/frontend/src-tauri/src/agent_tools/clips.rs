@@ -4,7 +4,7 @@ use super::warnings::WarningPage;
 use crate::{
     state::{
         AppState, AppStateInner, UndoEdit, UndoScope,
-        clip_document::{Candidate, ClipDocument, Issue, PlaybackGap},
+        clip_document::{Candidate, ClipDocument, ClipSession, Issue, PlaybackGap},
     },
     tool_registry::{
         ToolId,
@@ -139,7 +139,7 @@ impl ClipOperation {
     pub(crate) fn stage_in_session(
         &self,
         project: authored::Project,
-        session: Option<&authored::SessionProof>,
+        session: Option<&ClipSession>,
         source: &str,
     ) -> Result<Candidate, Issue> {
         self.stage_with::<Deferred>(project, session, source)
@@ -148,9 +148,10 @@ impl ClipOperation {
     pub(crate) fn stage_with<P: PreviewPath>(
         &self,
         mut project: authored::Project,
-        session: Option<&authored::SessionProof>,
+        session: Option<&ClipSession>,
         source: &str,
     ) -> Result<Candidate, Issue> {
+        let proof = session.map(|session| &**session);
         let id = authored::PlacementId(self.placement_id);
         let at = |text| {
             parse_position(text, PositionContext::Project, Some(&project.properties()))
@@ -182,22 +183,37 @@ impl ClipOperation {
             }
             (Action::Mute | Action::Unmute, None, None, None, None, None) => {
                 let muted = matches!(self.action, Action::Mute);
-                let (index, placement) = project
+                let (index, (row, placement)) = project
                     .tracks
                     .iter()
-                    .flat_map(|row| &row.placements)
                     .enumerate()
-                    .find(|(_, p)| p.id == id)
+                    .flat_map(|(row, track)| track.placements.iter().map(move |p| (row, p)))
+                    .enumerate()
+                    .find(|(_, (_, p))| p.id == id)
                     .ok_or_else(splice::missing)?;
                 if placement.muted == muted {
                     return Candidate::from_splice(project, source.to_owned());
                 }
+                let local = session.filter(|session| {
+                    P::LOCAL
+                        && session.last_id_for(&project).is_some()
+                        && session.readback(source).is_some()
+                });
                 project.placement_mut(id).ok_or_else(splice::missing)?.muted = muted;
                 project.revision = project.revision.checked_add(1).ok_or_else(|| {
                     Issue::refusal("clip.operation", "Placement revision overflow.")
                 })?;
+                if let Some(session) = local
+                    && let Some(old) = session
+                        .readback(source)
+                        .and_then(|readback| readback.source(source))
+                    && let Ok(text) = splice::mute_in_tree(&old, index, muted)
+                    && let Some(next) = Candidate::from_local_track(&project, session, text, row)
+                {
+                    return Ok(next);
+                }
                 let text = set_mute(source, index, muted)?;
-                return Candidate::from_splice_reusing(project, session, text);
+                return Candidate::from_splice_reusing(project, proof, text);
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
@@ -210,9 +226,16 @@ impl ClipOperation {
                 ));
             }
         };
-        let editor = Editor::with_proof(project, 1, session).map_err(Issue::from)?;
+        let editor = Editor::with_proof(project, 1, proof).map_err(Issue::from)?;
         let mut gesture = editor.begin();
         gesture.push(op).map_err(Issue::from)?;
+        if P::LOCAL
+            && matches!(self.action, Action::Move | Action::Trim)
+            && let Some(session) = session
+            && let Some(next) = self.local_placement(&editor, &gesture, session, source, id)
+        {
+            return Ok(next);
+        }
         let index = |doc: &authored::Project| {
             doc.tracks
                 .iter()
@@ -220,7 +243,7 @@ impl ClipOperation {
                 .position(|placement| placement.id == id)
                 .ok_or_else(splice::missing)
         };
-        P::preview(&editor, &gesture, session, |next, canonical| {
+        P::preview(&editor, &gesture, proof, |next, canonical| {
             // Resolve source ordinals only after the typed operation has
             // accepted the target. Invalid IDs are operation errors.
             let before = index(editor.project())?;
@@ -234,10 +257,54 @@ impl ClipOperation {
             }
         })
     }
+
+    fn local_placement(
+        &self,
+        editor: &Editor,
+        gesture: &authored::ops::Gesture,
+        session: &ClipSession,
+        source: &str,
+        id: authored::PlacementId,
+    ) -> Option<Candidate> {
+        let original = editor.project();
+        session.last_id_for(original)?;
+        let readback = session.readback(source)?;
+        let (index, (row, slot, before)) = original
+            .tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(row, track)| {
+                track
+                    .placements
+                    .iter()
+                    .enumerate()
+                    .map(move |(slot, p)| (row, slot, p))
+            })
+            .enumerate()
+            .find(|(_, (_, _, p))| p.id == id)?;
+        let staged = editor.defer_placement(gesture, session, row).ok()??;
+        let next = staged.project();
+        let after = next.tracks.get(row)?.placements.get(slot)?;
+        if after.id != before.id {
+            return None;
+        }
+        let old = readback.source(source)?;
+        let text = splice::edit_local_placement(
+            &old,
+            index,
+            before,
+            after,
+            next,
+            matches!(self.action, Action::Trim),
+        )
+        .ok()?;
+        Candidate::from_local_deferred(staged, session, text, row)
+    }
 }
 
 /// How a typed gesture becomes a checked candidate.
 pub(crate) trait PreviewPath {
+    const LOCAL: bool = false;
     fn preview(
         editor: &Editor,
         gesture: &authored::ops::Gesture,
@@ -250,6 +317,8 @@ pub(crate) trait PreviewPath {
 pub(crate) struct Deferred;
 
 impl PreviewPath for Deferred {
+    const LOCAL: bool = true;
+
     fn preview(
         editor: &Editor,
         gesture: &authored::ops::Gesture,

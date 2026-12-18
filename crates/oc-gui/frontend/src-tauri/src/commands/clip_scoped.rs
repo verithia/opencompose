@@ -5,12 +5,13 @@ use super::{
 };
 use crate::state::{
     AppState, AppStateInner, UndoEdit, UndoScope,
-    clip_document::{Candidate, Issue, PlaybackGap},
+    clip_document::{Candidate, ClipSession, Issue, PlaybackGap},
 };
 use oc_dsl::authored::{
     ClipContent, ClipDefinition, ClipId, InstrumentClip, PlacedContent, PlacementId, Project,
     SessionProof, Shared,
     ops::{Edit, EditError, Editor},
+    parse_document, serialize_clip,
 };
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
@@ -269,17 +270,18 @@ pub(super) fn prepare(
 
 pub(super) fn stage(
     project: Project,
-    session: Option<&SessionProof>,
+    session: Option<&ClipSession>,
     source: &str,
     target: Target,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
 ) -> Result<Option<Candidate>, Issue> {
+    let proof = session.map(|session| &**session);
     let Prepared {
         mut project,
         selected,
         mut ids,
         source: selection,
-    } = prepare(project, session, target)?;
+    } = prepare(project, proof, target)?;
     let before = handle(&project, selected)?;
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
@@ -289,10 +291,39 @@ pub(super) fn stage(
         return Ok(None);
     }
     let changes = splice::Changes::between(&before.content, &after.content)?;
-    Candidate::from_edit_reusing(project, session, |canonical| {
+    // Isolating a shared use can create declarations and retarget references.
+    // Only an edit that leaves the selected top-level clip in place can
+    // splice against the cached source and reparse just that declaration.
+    if selected == ids.original
+        && changes.is_local()
+        && before.name == after.name
+        && before.color == after.color
+        && before.authored_length == after.authored_length
+        && let Some(session) = session
+        && let Some(index) = project.clips.iter().position(|clip| clip.id == selected)
+        && let Some(candidate) = stage_local_clip(&project, session, source, index, &changes)
+    {
+        return Ok(Some(candidate));
+    }
+    Candidate::from_edit_reusing(project, proof, |canonical| {
         changes.merge(source, canonical, selection)
     })
     .map(Some)
+}
+
+fn stage_local_clip(
+    project: &Project,
+    session: &ClipSession,
+    source: &str,
+    index: usize,
+    changes: &splice::Changes,
+) -> Option<Candidate> {
+    let readback = session.readback(source)?;
+    let text = serialize_clip(project, index).ok()?;
+    let canonical = parse_document(&text).ok()?;
+    let original = readback.document(source)?;
+    let source = changes.merge_local(&original, &canonical, index).ok()?;
+    Candidate::from_local_clip(project, session, source, index)
 }
 
 pub(super) async fn edit(
