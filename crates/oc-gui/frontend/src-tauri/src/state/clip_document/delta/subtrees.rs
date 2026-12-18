@@ -415,6 +415,94 @@ struct TrackEdit {
     header: Option<RowHeader>,
     placements: Option<ListEdit<Placement, PlacementEdit>>,
 }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+enum DeclarationEdit {
+    Track { row: usize, edit: TrackEdit },
+    Clip { index: usize, edit: ClipEdit },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocalEdit {
+    revision: u64,
+    identity_high_water: u64,
+    declaration: DeclarationEdit,
+}
+
+pub(super) enum EditedDeclaration {
+    Track(usize, Shared<TrackRow>),
+    Clip(usize, Shared<ClipDefinition>),
+}
+
+pub(super) struct StagedEdit {
+    revision: u64,
+    identity_high_water: u64,
+    pub(super) declaration: EditedDeclaration,
+}
+
+impl StagedEdit {
+    pub(super) fn apply(self, project: &mut Project) {
+        match self.declaration {
+            EditedDeclaration::Track(row, track) => project.tracks[row] = track,
+            EditedDeclaration::Clip(index, clip) => project.clips[index] = clip,
+        }
+        project.revision = self.revision;
+        project.identity_high_water = self.identity_high_water;
+    }
+}
+
+impl LocalEdit {
+    pub(super) fn between(a: &Project, b: &Project, owner: EditOwner) -> Option<Self> {
+        let declaration = match owner {
+            EditOwner::Track(row) => DeclarationEdit::Track {
+                row,
+                edit: TrackEdit::between(a.tracks.get(row)?, b.tracks.get(row)?),
+            },
+            EditOwner::Clip(index) => DeclarationEdit::Clip {
+                index,
+                edit: ClipEdit::between(a.clips.get(index)?, b.clips.get(index)?),
+            },
+        };
+        Some(Self {
+            revision: b.revision,
+            identity_high_water: b.identity_high_water,
+            declaration,
+        })
+    }
+
+    pub(super) fn owner(&self) -> EditOwner {
+        match self.declaration {
+            DeclarationEdit::Track { row, .. } => EditOwner::Track(row),
+            DeclarationEdit::Clip { index, .. } => EditOwner::Clip(index),
+        }
+    }
+
+    pub(super) fn validate_watermark(&self) -> Result<()> {
+        check_watermark(self.identity_high_water)
+    }
+
+    pub(super) fn stage(self, project: &Project) -> Result<StagedEdit> {
+        let declaration = match self.declaration {
+            DeclarationEdit::Track { row, edit } => {
+                let mut track = project.tracks.get(row).ok_or(INVALID)?.clone();
+                TrackEdit::apply(track.make_mut(), edit)?;
+                EditedDeclaration::Track(row, track)
+            }
+            DeclarationEdit::Clip { index, edit } => {
+                let mut clip = project.clips.get(index).ok_or(INVALID)?.clone();
+                ClipEdit::apply(clip.make_mut(), edit)?;
+                EditedDeclaration::Clip(index, clip)
+            }
+        };
+        Ok(StagedEdit {
+            revision: self.revision,
+            identity_high_water: self.identity_high_water,
+            declaration,
+        })
+    }
+}
 impl TrackEdit {
     fn between(a: &TrackRow, b: &TrackRow) -> Self {
         let header = (!same_track_header(a, b)).then(|| RowHeader {
@@ -461,13 +549,21 @@ struct PlacementHeader {
     muted: bool,
 }
 fn same_placement_header(a: &Placement, b: &Placement) -> bool {
+    let curve = |curve: Option<Bezier>| curve.map(|Bezier(values)| values.map(f64::to_bits));
+    let trim = |trim: Option<Level>| match trim {
+        Some(Level::Db(value) | Level::Percent(value)) => Some(value.to_bits()),
+        Some(Level::Silence) | None => None,
+    };
     a.id == b.id
         && a.name == b.name
         && range(&a.pass, &b.pass)
         && a.offset == b.offset
         && a.loop_length == b.loop_length
         && a.fades == b.fades
+        && curve(a.fades.fade_in_curve) == curve(b.fades.fade_in_curve)
+        && curve(a.fades.fade_out_curve) == curve(b.fades.fade_out_curve)
         && a.trim == b.trim
+        && trim(a.trim) == trim(b.trim)
         && a.take_group == b.take_group
         && a.take == b.take
         && a.stereo_offset == b.stereo_offset

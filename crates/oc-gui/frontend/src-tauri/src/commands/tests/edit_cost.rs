@@ -199,6 +199,18 @@ fn counted(kind: Kind) -> Counts {
     let scope = probe::scope();
     let after = run(&state, kind);
     let counts = scope.counts();
+    if matches!(
+        kind,
+        Kind::SameTrack | Kind::Trim | Kind::Mute | Kind::LinkedNote | Kind::SampleSettings
+    ) {
+        // The largest eligible declaration here is the 16-note shared clip.
+        // A parse-count check alone would also pass for a full-file read.
+        assert!(
+            scope.parsed_bytes() < 2048,
+            "{kind:?} read {} bytes",
+            scope.parsed_bytes()
+        );
+    }
     assert_ne!(before, after, "{kind:?} published no change");
     counts
 }
@@ -236,20 +248,20 @@ fn expect(counts: [usize; 10]) -> Counts {
     ignore = "whole-document probes count only in debug builds"
 )]
 fn ordinary_edits_do_bounded_whole_document_work() {
-    // Parser invocations (including single declarations), validations, identity walks, project clones, definition
-    // copies, lowerings, document indexes, canonical renders, instrument
-    // performances rebuilt, score tracks validated. A project clone shares its declarations; the
-    // edited clip is the only deep copy. Local edits count a refresh of one
+    // Parser invocations, validations, identity walks, project clones,
+    // definition copies, lowerings, document indexes, canonical renders,
+    // instrument performances rebuilt, score tracks validated. A project
+    // clone shares declarations. Local edits count a refresh of one
     // declaration and, for notes/samples, the standalone canonical clip.
     // Neither requires a full render. The fixture has 50 performances.
     let expected = [
         (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 2, 1, 1])),
-        (Kind::SameTrack, expect([1, 1, 0, 7, 0, 1, 0, 0, 1, 1])),
-        (Kind::Trim, expect([1, 1, 0, 7, 0, 1, 0, 0, 1, 1])),
+        (Kind::SameTrack, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
+        (Kind::Trim, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
         // Muting removes a score track, so every track is checked again.
-        (Kind::Mute, expect([1, 1, 1, 7, 0, 1, 0, 0, 0, 50])),
-        (Kind::LinkedNote, expect([2, 1, 1, 8, 1, 1, 0, 0, 2, 2])),
-        (Kind::SampleSettings, expect([2, 1, 1, 8, 1, 1, 0, 0, 0, 1])),
+        (Kind::Mute, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 50])),
+        (Kind::LinkedNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
+        (Kind::SampleSettings, expect([2, 0, 0, 6, 1, 1, 0, 0, 0, 1])),
         (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 2, 0, 0])),
     ];
     let actual: Vec<_> = expected

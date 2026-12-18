@@ -147,9 +147,10 @@ pub(crate) fn flush_checked(
     inner.project_file = Some(published.fingerprint);
     inner.record_written(&published.path, published.sha256.clone());
     if inner.authored.is_some() {
-        inner
-            .saved_clip
-            .replace(published.sha256.map(|hash| (published.path, hash)));
+        inner.saved_clip.record(
+            published.sha256.map(|hash| (published.path, hash)),
+            inner.authored.as_ref().and_then(|doc| doc.source_key()),
+        );
     }
     Ok(published.bytes)
 }
@@ -221,6 +222,7 @@ fn flush_worker(
     };
     let permit = Arc::new(Mutex::new(true));
     inner.pending_flush.0 = Some(permit.clone());
+    let key = inner.authored.as_ref().and_then(|doc| doc.source_key());
     inner.saved_clip.start_write();
     drop(inner);
 
@@ -248,7 +250,7 @@ fn flush_worker(
         .sha256
         .filter(|_| inner.authored.is_some())
         .map(|hash| (file.path, hash));
-    inner.saved_clip.finish_write(saved);
+    inner.saved_clip.finish_snapshot(saved, key);
     Ok(file.bytes)
 }
 

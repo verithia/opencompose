@@ -11,7 +11,7 @@ pub(in crate::state) struct Checkpoints<'a> {
     base: usize,
     due: usize,
     anchor: Option<(usize, u64)>,
-    scratch: Option<(usize, Snapshot)>,
+    scratch: Option<(usize, Replay)>,
 }
 
 /// Prefer the last durable cursor reference. Looking up an old anchor on
@@ -61,7 +61,7 @@ impl<'a> Checkpoints<'a> {
             && journal.applied() == prefix
             && let Some(head) = journal.head().filter(|head| typed_head(head))
         {
-            Some((common, journal_document(journal, head, prefix)?))
+            Some((common, journal_replay(journal, head, prefix)?))
         } else {
             None
         };
@@ -90,12 +90,12 @@ impl<'a> Checkpoints<'a> {
             .as_ref()
             .is_none_or(|(at, _)| at.abs_diff(local) > cursor.abs_diff(local))
         {
-            self.scratch = Some((cursor, (self.doc.project.clone(), self.source.to_owned())));
+            self.scratch = Some((cursor, Replay::live(self.doc, self.source)));
         }
-        let (at, (project, text)) = self.scratch.as_mut().expect("initialized above");
+        let (at, replay) = self.scratch.as_mut().expect("initialized above");
         while *at > local {
             *at -= 1;
-            apply_history(&self.undo[*at].inverse, project, text)?;
+            replay.apply(&self.undo[*at].inverse)?;
         }
         while *at < local {
             let bytes = if *at < cursor {
@@ -104,10 +104,10 @@ impl<'a> Checkpoints<'a> {
                 // In-memory redo entries have swapped directions.
                 &self.redo[self.redo.len() - 1 - (*at - cursor)].inverse
             };
-            apply_history(bytes, project, text)?;
+            replay.apply(bytes)?;
             *at += 1;
         }
-        Ok((project, text))
+        Ok((&replay.project, &replay.source))
     }
 
     pub(in crate::state) fn forward<'b>(
@@ -117,7 +117,7 @@ impl<'a> Checkpoints<'a> {
         patch: &'b [u8],
     ) -> Result<Cow<'b, [u8]>, String> {
         let mut bytes = Cow::Borrowed(patch);
-        if level >= self.due && patch.starts_with(delta::HEADER) {
+        if level >= self.due && delta::is_delta(patch) {
             let (project, source) = self.snapshot_at(level)?;
             if let Some(entry) = with_checkpoint(patch, project, source) {
                 bytes = Cow::Owned(entry);

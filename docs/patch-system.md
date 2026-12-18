@@ -389,6 +389,20 @@ The writer prepares the new rows and cursor before replacing a redo branch.
 A distant jump can start at a nearby journal checkpoint. A branch keeps the
 highest identity already allocated, even if it discards the edit that created
 that identity.
+
+A single-declaration journal entry (`OC-CLIP` version 4) carries the typed
+subtree change and the source edits in each direction. The installed reader
+indexes declaration byte counts, UTF-16 lengths and source fingerprints.
+A second tree covers session identities. Updating a declaration replaces
+the affected leaves and recomputes the paths to the roots. The endpoint
+fingerprint binds both roots, the declaration kind and index, and its typed
+value. Replay checks the base, stages both representations and verifies
+the result before publishing. Several edits to one declaration can reuse
+the original siblings when computing the transaction's net change.
+A structural change or a legacy row can invalidate the index. Version 2
+entries retain their original checks. The journal format is independent
+of the version of the project language.
+
 The [desktop reply](components/oc-gui.md#desktop-edit-publications) describes
 the change from the visible project to the destination in one publication.
 

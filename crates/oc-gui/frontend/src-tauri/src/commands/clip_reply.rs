@@ -1,10 +1,7 @@
 //! A desktop edit can reuse unchanged array slots in the exact snapshot it edited.
 //! Only the desktop wire adapter thins a document. Replacements stay self-contained.
 use super::shared::{DocumentBase, ProjectSnapshot};
-use crate::state::{
-    SourceEdit,
-    clip_document::{same_clip, same_placement, source_edits},
-};
+use crate::state::clip_document::{same_clip, same_placement};
 use oc_dsl::{ast::AudioClip, authored::Shared};
 use serde::Serialize;
 use std::{collections::HashMap, hash::Hash};
@@ -13,6 +10,7 @@ mod borrowed;
 mod children;
 mod coordinates;
 mod headers;
+mod source;
 mod transport;
 pub(super) use transport::decode_source_edits;
 
@@ -196,7 +194,7 @@ impl Patch {
         base: DocumentBase,
         before: View<'_>,
         after: View<'_>,
-        known_source_edits: Option<&[SourceEdit]>,
+        known_source_edits: Option<source::PublishedEdits<'_>>,
     ) -> Box<Self> {
         let documents = before.authored.zip(after.authored);
         let reuse_dormant = documents.is_some_and(|(old, new)| {
@@ -204,29 +202,54 @@ impl Patch {
                 && old.dormant_hosted_automation == new.dormant_hosted_automation
         });
         let (authored, placements) = if let Some((old, new)) = documents {
+            let local = known_source_edits.as_ref().and_then(|receipt| {
+                let (owner, ranges) = new.local_edit_from(old)?;
+                (receipt.ranges(&before, &after)? == ranges).then_some(owner)
+            });
             let (old, new) = (&old.project, &new.project);
-            let authored = Columns {
-                headers: headers::Headers::authored(old, new),
-                tracks: Slots::between(
-                    &old.tracks,
-                    &new.tracks,
-                    |x| x.id,
-                    |a, b| {
-                        Shared::ptr_eq(a, b)
-                            || a.placements
-                                .iter()
-                                .zip(&b.placements)
-                                .all(|(a, b)| same_placement(a, b))
-                    },
-                ),
-                presets: Slots::nested(&old.presets, &new.presets, |x| x.id, |_, _| true),
-                buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
-                definitions: Slots::nested(
-                    &old.clips,
-                    &new.clips,
-                    |x| x.id,
-                    |a, b| Shared::ptr_eq(a, b) || same_clip(a, b),
-                ),
+            let authored = if let Some(owner) = local {
+                use oc_dsl::authored::EditOwner;
+                let mut columns = Columns {
+                    headers: headers::Headers::authored(old, new),
+                    tracks: Slots::unchanged(new.tracks.len()),
+                    presets: Slots::unchanged(new.presets.len()),
+                    buses: Slots::unchanged(new.buses.len()),
+                    definitions: Slots::unchanged(new.clips.len()),
+                };
+                match owner {
+                    EditOwner::Track(i) => columns.tracks.changed.push(i),
+                    EditOwner::Clip(i) => {
+                        columns.definitions.changed.push(i);
+                        columns
+                            .definitions
+                            .descend(&old.clips, &new.clips, |c| c.id);
+                    }
+                }
+                columns
+            } else {
+                Columns {
+                    headers: headers::Headers::authored(old, new),
+                    tracks: Slots::between(
+                        &old.tracks,
+                        &new.tracks,
+                        |x| x.id,
+                        |a, b| {
+                            Shared::ptr_eq(a, b)
+                                || a.placements
+                                    .iter()
+                                    .zip(&b.placements)
+                                    .all(|(a, b)| same_placement(a, b))
+                        },
+                    ),
+                    presets: Slots::nested(&old.presets, &new.presets, |x| x.id, |_, _| true),
+                    buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
+                    definitions: Slots::nested(
+                        &old.clips,
+                        &new.clips,
+                        |x| x.id,
+                        |a, b| Shared::ptr_eq(a, b) || same_clip(a, b),
+                    ),
+                }
             };
             let mut track_index = None;
             let placements = authored
@@ -298,31 +321,7 @@ impl Patch {
                 coordinates::pattern,
             ),
         };
-        let (a, b) = (before.source, after.source);
-        let fallback;
-        let edits = if let Some(edits) = known_source_edits {
-            edits
-        } else {
-            fallback = source_edits(a, b);
-            &fallback
-        };
-        let mut text_edits = Vec::new();
-        let source = match edits {
-            [] => b.len()..b.len(),
-            [(_, added)] => added.clone(),
-            _ => {
-                let mut prev = 0;
-                for (old, new) in edits {
-                    text_edits.push((
-                        a[prev..old.start].encode_utf16().count(),
-                        a[old.clone()].encode_utf16().count(),
-                        b[new.clone()].to_owned(),
-                    ));
-                    prev = old.end;
-                }
-                0..0
-            }
-        };
+        let text = source::TextPatch::between(&before, &after, known_source_edits);
         Box::new(Self {
             base,
             authored,
@@ -331,14 +330,10 @@ impl Patch {
             score,
             audio,
             audio_clips,
-            prefix: b[..source.start].encode_utf16().count(),
-            suffix: if text_edits.is_empty() {
-                b[source.end..].encode_utf16().count()
-            } else {
-                0
-            },
-            source,
-            text_edits,
+            prefix: text.prefix,
+            suffix: text.suffix,
+            source: text.source,
+            text_edits: text.edits,
         })
     }
 }

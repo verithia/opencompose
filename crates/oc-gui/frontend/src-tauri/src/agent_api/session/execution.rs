@@ -503,11 +503,15 @@ impl Client<'_> {
             })
             .flatten();
         // Document evidence names the committed source, never a sparse reply fragment.
-        let source_hash = changed
+        let source = changed
+            .then(|| state::clip_document::EditSource::capture_indexed(&inner))
+            .flatten();
+        let fallback = (changed && source.is_none())
             .then(|| crate::project_data::content_sha256_bytes(inner.dsl_source.as_bytes()))
             .flatten();
         drop(inner);
         drop(before);
+        let source_hash = source.and_then(|text| text.source_sha256()).or(fallback);
         let mut reply = json!({
             "ok":true, "code":null, "host": binding.host, "revision":current.revision,
             "content_epoch":current.epoch, "changed":changed, "ui_synced":update.is_none()

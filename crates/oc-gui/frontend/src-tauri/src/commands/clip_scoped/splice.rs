@@ -1,6 +1,7 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
 use super::{ClipContent, InstrumentClip, Issue, PlacedContent, Source, target};
+use crate::state::clip_document::SourcePatch;
 use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
 use std::{collections::HashSet, ops::Range};
 
@@ -207,21 +208,32 @@ impl Changes {
         }
     }
 
-    /// Apply scoped changes using the original cached document and a canonical
-    /// view containing just the changed clip.
+    /// Bind only the selected declaration. Parser IDs for other owners
+    /// never need rebinding, even after earlier insertions shift this clip.
     pub(super) fn merge_local(
         &self,
-        old: &Document<'_>,
+        reader: &oc_dsl::authored::OwnedEditSession,
         new: &Document<'_>,
         index: usize,
-    ) -> Result<String, Issue> {
-        self.merge_selected(
-            old.source.text,
-            old,
+    ) -> Result<SourcePatch, Issue> {
+        let clip = reader.project().clips.get(index).ok_or_else(target)?;
+        let block = reader.clip_block(index).ok_or_else(target)?;
+        let source = reader.text();
+        let mut edits = Vec::new();
+        let (updated, content) = selected(new, Source::Definition(0))?;
+        let old_line = |id| {
+            let at = reader.line_span(id).ok_or_else(target)?.start();
+            line_at(std::slice::from_ref(&block), at)
+        };
+        self.collect(
+            (source, reader.newline()),
+            (&block, &clip.content),
+            old_line,
+            (updated, content),
             new,
-            Source::Definition(index),
-            Source::Definition(0),
-        )
+            &mut edits,
+        )?;
+        SourcePatch::new(source, edits).ok_or_else(target)
     }
 
     fn merge_selected(
@@ -232,14 +244,31 @@ impl Changes {
         previous: Source,
         replacement: Source,
     ) -> Result<String, Issue> {
-        let canonical = new.source.text;
-        let newline = newline(source);
         let mut edits = Vec::new();
         if new.project.presets.len() > old.project.presets.len() {
             crate::agent_tools::clips::copy_control_targets(old, new, &mut edits)?;
         }
-        let (original, before) = selected(old, previous)?;
-        let (new_line, after) = selected(new, replacement)?;
+        self.collect(
+            (source, newline(source)),
+            selected(old, previous)?,
+            |id| line(old, id),
+            selected(new, replacement)?,
+            new,
+            &mut edits,
+        )?;
+        Ok(patched(source, edits))
+    }
+
+    fn collect<'a>(
+        &self,
+        (source, newline): (&str, &str),
+        (original, before): (&Line<'_>, &ClipContent),
+        old_line: impl Fn(u64) -> Result<&'a Line<'a>, Issue>,
+        (new_line, after): (&Line<'_>, &ClipContent),
+        new: &Document<'_>,
+        edits: &mut Vec<(Range<usize>, String)>,
+    ) -> Result<(), Issue> {
+        let canonical = new.source.text;
         if let Self::Sample(keys) = self {
             let mut additions = Vec::new();
             for &key in keys {
@@ -261,7 +290,7 @@ impl Changes {
             if !additions.is_empty() {
                 edits.push(insert_lines(source, original, &additions, newline));
             }
-            return Ok(patched(source, edits));
+            return Ok(());
         }
         if let Self::Automation(changes) = self {
             let (ClipContent::Automation(before), ClipContent::Automation(after)) = (before, after)
@@ -273,25 +302,25 @@ impl Changes {
                     AnchorChange::Insert(index) => {
                         let next = line(new, after.points[index].id.0)?;
                         if let Some(anchor) = before.points.get(index) {
-                            let following = line(old, anchor.id.0)?;
+                            let following = old_line(anchor.id.0)?;
                             insert_before(source, following, next.text, newline)
                         } else {
                             insert(source, original, next.text, newline)
                         }
                     }
                     AnchorChange::Remove(index) => {
-                        let previous = line(old, before.points[index].id.0)?;
+                        let previous = old_line(before.points[index].id.0)?;
                         (span(previous), String::new())
                     }
                     AnchorChange::Replace(i, j) => {
-                        let previous = line(old, before.points[i].id.0)?;
+                        let previous = old_line(before.points[i].id.0)?;
                         let next = line(new, after.points[j].id.0)?;
                         (span(previous), next.text.to_owned())
                     }
                 };
                 edits.push(patch);
             }
-            return Ok(patched(source, edits));
+            return Ok(());
         }
         let (
             Self::Instruments(changes),
@@ -308,26 +337,26 @@ impl Changes {
                     insert(source, original, block(canonical, child), newline)
                 }
                 Change::Append(i, k) => {
-                    let parent = line(old, before.instruments[i].id.0)?;
+                    let parent = old_line(before.instruments[i].id.0)?;
                     let child = line(new, after.instruments[i].events[k].id.0)?;
                     insert(source, parent, child.text, newline)
                 }
                 Change::Insert(i, j, k) => {
-                    let following = line(old, before.instruments[i].events[j].id.0)?;
+                    let following = old_line(before.instruments[i].events[j].id.0)?;
                     let child = line(new, after.instruments[i].events[k].id.0)?;
                     insert_before(source, following, child.text, newline)
                 }
                 Change::Replace(i, j, k) => {
-                    let prev = line(old, before.instruments[i].events[j].id.0)?;
+                    let prev = old_line(before.instruments[i].events[j].id.0)?;
                     let next = line(new, after.instruments[i].events[k].id.0)?;
                     (span(prev), next.text.to_owned())
                 }
                 Change::Remove(i, j) => {
-                    let prev = line(old, before.instruments[i].events[j].id.0)?;
+                    let prev = old_line(before.instruments[i].events[j].id.0)?;
                     (span(prev), String::new())
                 }
                 Change::Preset(i) => {
-                    let prev = line(old, before.instruments[i].id.0)?;
+                    let prev = old_line(before.instruments[i].id.0)?;
                     let next = line(new, after.instruments[i].id.0)?;
                     let from = prev.property_range("preset").ok_or_else(target)?;
                     let to = next.property_range("preset").ok_or_else(target)?;
@@ -341,7 +370,7 @@ impl Changes {
                             score.instruments[i].id.0
                         }
                     };
-                    let prev = line(old, id(before))?;
+                    let prev = old_line(id(before))?;
                     let next = line(new, id(after))?;
                     // Canonical headers inline properties originally written
                     // on separate lines. Keep any trailing comments there.
@@ -357,7 +386,7 @@ impl Changes {
             };
             edits.push(patch);
         }
-        Ok(patched(source, edits))
+        Ok(())
     }
 }
 
@@ -448,7 +477,10 @@ fn selected<'a>(
 
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
     let at = doc.lines.get(id as usize - 1).ok_or_else(target)?.start();
-    let mut rows = &doc.source.blocks;
+    line_at(&doc.source.blocks, at)
+}
+
+fn line_at<'a>(mut rows: &'a [Line<'a>], at: usize) -> Result<&'a Line<'a>, Issue> {
     loop {
         let n = rows.partition_point(|line| line.span.start() <= at);
         let row = rows
@@ -659,7 +691,11 @@ fn local_clip_splice_matches_full_canonical_splice() {
             Source::Definition(1),
         )
         .unwrap();
-    let actual = changes.merge_local(&original, &canonical, 1).unwrap();
+    let reader = oc_dsl::authored::OwnedEditSession::open(source, Default::default()).unwrap();
+    let actual = changes
+        .merge_local(&reader, &canonical, 1)
+        .unwrap()
+        .render(source);
     assert_eq!(actual, expected);
     assert_ne!(replacement, "@0q C4 q");
     // Only the event token span changes, leaving both comments, all

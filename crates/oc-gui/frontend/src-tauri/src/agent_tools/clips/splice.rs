@@ -2,6 +2,7 @@
 //! Session IDs survive moves and copies. Parser IDs index only their own text,
 //! so the bridge between snapshots is the placement's current ordinal.
 use super::Issue;
+use crate::state::clip_document::SourcePatch;
 use oc_dsl::authored::{
     ClipContent, Document, Line, OutputMix, Placement, Project, SourceTree, parse_document,
     scan_source, serialize_placement,
@@ -95,7 +96,7 @@ pub(crate) fn set_mute(
     row: usize,
     slot: usize,
     muted: bool,
-) -> Result<String, Issue> {
+) -> Result<SourcePatch, Issue> {
     let tree;
     let header = reader.and_then(|r| r.placement_header(row, slot));
     let line = match &header {
@@ -112,7 +113,7 @@ pub(crate) fn set_mute(
         }
     };
     let (span, text) = line.placement_mute_edit(muted).ok_or_else(missing)?;
-    apply(source, vec![(span, text.into())])
+    SourcePatch::new(source, vec![(span, text.into())]).ok_or_else(missing)
 }
 
 type Patch = (Range<usize>, String);
@@ -332,7 +333,7 @@ pub(super) fn trim_placement(
     let (_, after) = placed(&new.project, index)?;
     let (_, original) = placement_line(&old, index)?;
     let updated = line(new, after.id.0)?;
-    trim(source, canonical, before, after, original, updated)
+    Ok(trim(source, canonical, before, after, original, updated)?.render(source))
 }
 
 pub(super) fn edit_local_placement(
@@ -342,7 +343,7 @@ pub(super) fn edit_local_placement(
     after: &Placement,
     project: &Project,
     trim_boundary: bool,
-) -> Result<String, Issue> {
+) -> Result<SourcePatch, Issue> {
     // Scan the canonical track child with only the parent syntactic context
     // it needs. A shared reference need not resolve in this fragment.
     let canonical = format!("@track t\n{}", serialize_placement(project, after)?);
@@ -351,7 +352,8 @@ pub(super) fn edit_local_placement(
     if trim_boundary {
         trim(source, &canonical, before, after, row, updated)
     } else {
-        apply(source, vec![placement_pass(&canonical, row, updated)?])
+        SourcePatch::new(source, vec![placement_pass(&canonical, row, updated)?])
+            .ok_or_else(missing)
     }
 }
 
@@ -372,7 +374,7 @@ fn trim(
     after: &Placement,
     original: &Line<'_>,
     updated: &Line<'_>,
-) -> Result<String, Issue> {
+) -> Result<SourcePatch, Issue> {
     let mut patches = Vec::new();
     if before.pass != after.pass {
         patches.push(placement_pass(canonical, original, updated)?);
@@ -389,7 +391,7 @@ fn trim(
             );
         }
     }
-    apply(source, patches)
+    SourcePatch::new(source, patches).ok_or_else(missing)
 }
 
 // MakeClipUnique may add a detector route or retarget a scoped sidechain.

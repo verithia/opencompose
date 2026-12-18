@@ -92,7 +92,7 @@ impl ClipOperation {
     pub(crate) fn capture(
         &self,
         inner: &AppStateInner,
-    ) -> Result<(authored::Project, String), Issue> {
+    ) -> Result<(authored::Project, crate::state::clip_document::EditSource), Issue> {
         let project = &inner
             .authored
             .as_ref()
@@ -103,7 +103,10 @@ impl ClipOperation {
             inner.content_epoch,
             inner.clip_batch_edited(),
         )?;
-        Ok((project.clone(), inner.dsl_source.clone()))
+        Ok((
+            project.clone(),
+            crate::state::clip_document::EditSource::capture(inner),
+        ))
     }
 
     fn check(
@@ -206,11 +209,11 @@ impl ClipOperation {
                 )?;
                 if let Some(session) = local
                     && let Some(next) =
-                        Candidate::from_local_track(&project, session, text.clone(), row)
+                        Candidate::from_track_patch(&project, session, &text, row, Some(slot))
                 {
                     return Ok(next);
                 }
-                return Candidate::from_splice_reusing(project, proof, text);
+                return Candidate::from_splice_reusing(project, proof, text.render(source));
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
@@ -284,7 +287,7 @@ impl ClipOperation {
             matches!(self.action, Action::Trim),
         )
         .ok()?;
-        Candidate::from_local_deferred(staged, session, text, row)
+        Candidate::from_local_deferred(staged, session, &text, row, slot)
     }
 }
 
@@ -393,7 +396,7 @@ impl ClipStamp {
 /// document mutex. Publishing requires the very same working copy.
 pub(crate) struct ClipInput {
     pub document: ClipDocument,
-    pub source: String,
+    pub source: crate::state::clip_document::EditSource,
     stamp: ClipStamp,
     published_epoch: u64,
     dirty: bool,
@@ -403,7 +406,7 @@ impl ClipInput {
     pub fn capture(inner: &AppStateInner) -> Option<Self> {
         Some(Self {
             document: inner.authored.clone()?,
-            source: inner.dsl_source.clone(),
+            source: crate::state::clip_document::EditSource::capture(inner),
             stamp: ClipStamp::capture(inner),
             published_epoch: inner.published_content_epoch(),
             dirty: inner.dirty,
@@ -418,7 +421,7 @@ impl ClipInput {
             document_start: self.stamp.document_start,
             revision: self.stamp.revision,
             content_epoch: self.stamp.epoch,
-            source_sha256: crate::project_data::content_sha256_bytes(self.source.as_bytes())?,
+            source_sha256: self.source.source_sha256()?,
         })
     }
 
@@ -456,9 +459,9 @@ impl ClipInput {
         next: Candidate,
         owner: &str,
         mode: CommitMode,
-    ) -> Result<(), Issue> {
+    ) -> Result<bool, Issue> {
         self.current(inner)?;
-        if self.source != inner.dsl_source {
+        if !self.source.still_installed(inner) {
             return Err(Issue::refusal(
                 "clip.stale",
                 "The source changed. Read the current document and retry.",
@@ -469,11 +472,11 @@ impl ClipInput {
             // under the same lock. Keep source replacement available for repair.
             return inner
                 .commit_playable_clip(next, edit(), inner.revision, Some(owner), PartialEq::eq)
-                .map(drop);
+                .map(|previous| previous.is_some());
         }
         inner
             .commit_clip(next, edit(), self.stamp.revision, Some(owner))
-            .map(drop)
+            .map(|previous| previous.is_some())
             .map_err(|message| Issue::refusal("clip.refused", message))
     }
 }
@@ -671,7 +674,7 @@ fn execute(
     let inspected = match id {
         ToolId::ProjectGet => Some(projection::full(&input)?),
         ToolId::ProjectDsl => Some(input.with_base(json!({
-            "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":input.source
+            "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":&*input.source
         }))),
         ToolId::ProjectExtract => {
             Some(input.extract(&query::ExtractArgs::decode(args).map_err(invalid)?.path)?)
@@ -711,7 +714,7 @@ fn execute(
             let args = EditArgs::decode(args).map_err(invalid)?;
             match (args.base, args.expected_dsl.as_deref()) {
                 (Some(base), None) if input.document_base().as_ref() == Some(&base) => {}
-                (None, Some(source)) if source == input.source => {}
+                (None, Some(source)) if source == &*input.source => {}
                 (Some(_), Some(_)) => {
                     return Err(Issue::refusal(
                         "clip.arguments",
@@ -741,13 +744,12 @@ fn execute(
     };
     let warnings = WarningPage::issues(&next.warnings, 0);
     let mut inner = state.lock_inner();
-    let changed = inner.dsl_source != next.source;
     let mode = if id == ToolId::ClipOperation {
         CommitMode::Structured
     } else {
         CommitMode::Source
     };
-    input.commit(&mut inner, next, caller, mode)?;
+    let changed = input.commit(&mut inner, next, caller, mode)?;
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
     receipt.publish = changed && inner.transaction.is_none();

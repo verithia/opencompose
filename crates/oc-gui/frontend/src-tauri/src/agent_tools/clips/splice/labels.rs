@@ -22,7 +22,7 @@ pub(crate) fn track_metadata(
     reader: Option<&oc_dsl::authored::OwnedEditSession>,
     track: &oc_dsl::authored::TrackRow,
     index: usize,
-) -> Result<String, Issue> {
+) -> Result<super::SourcePatch, Issue> {
     let tree;
     let block = reader.and_then(|r| r.track_block(index));
     let row = match &block {
@@ -53,7 +53,7 @@ pub(crate) fn track_metadata(
     if !fields.is_empty() {
         changes.push(insert(source, row, &fields, 0)?);
     }
-    apply(source, changes)
+    super::SourcePatch::new(source, changes).ok_or_else(missing)
 }
 
 pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> {

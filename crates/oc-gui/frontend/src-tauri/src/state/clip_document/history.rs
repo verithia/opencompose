@@ -2,7 +2,7 @@
 use super::{Candidate, ClipDocument, VerifiedSource, changes, delta};
 use crate::{
     edit_history::journal::{Journal, StoredEntry},
-    state::{UndoEdit, UndoEntry, UndoStack, fresh_entry_id},
+    state::{SourceEdit, UndoEdit, UndoEntry, UndoStack, fresh_entry_id},
 };
 use oc_dsl::{authored, source_map::SourceLimits};
 use std::{
@@ -82,6 +82,64 @@ const CHECKPOINT_ENTRY: &[u8] = b"OC-CLIP\x03";
 pub(super) const CHECKPOINT_DISTANCE: usize = 32;
 const MAX_REPLAY: usize = super::super::MAX_UNDO + CHECKPOINT_DISTANCE * 2;
 type Snapshot = (authored::Project, String);
+type ScopedHint = (authored::EditOwner, Vec<SourceEdit>);
+
+struct Replay {
+    project: authored::Project,
+    source: String,
+    proof: Option<delta::Proof>,
+}
+
+impl Replay {
+    fn from_snapshot((project, source): Snapshot) -> Self {
+        Self {
+            project,
+            source,
+            proof: None,
+        }
+    }
+
+    fn live(document: &ClipDocument, source: &str) -> Self {
+        Self {
+            project: document.project.clone(),
+            source: source.to_owned(),
+            proof: document.integrity().cloned(),
+        }
+    }
+
+    fn apply(&mut self, bytes: &[u8]) -> Result<Option<ScopedHint>, String> {
+        apply_cached(bytes, &mut self.project, &mut self.source, &mut self.proof)
+    }
+
+    fn hint_from(
+        &self,
+        current: &ClipDocument,
+        text: &str,
+        owner: authored::EditOwner,
+    ) -> Option<ScopedHint> {
+        let before = current.integrity()?;
+        let after = self.proof.as_ref()?;
+        if !before.same_except(after, owner) {
+            return None;
+        }
+        let old = before.range(owner)?;
+        let new = after.range(owner)?;
+        let ranges = delta::source_edits(text.get(old.clone())?, self.source.get(new.clone())?)
+            .into_iter()
+            .map(|(a, b)| {
+                (
+                    a.start + old.start..a.end + old.start,
+                    b.start + new.start..b.end + new.start,
+                )
+            })
+            .collect();
+        Some((owner, ranges))
+    }
+
+    fn into_snapshot(self) -> Snapshot {
+        (self.project, self.source)
+    }
+}
 
 pub(in crate::state) fn typed_head(head: &str) -> bool {
     [HEAD_PREFIX, INLINE_CHECKPOINT_PREFIX, CHECKPOINT_PREFIX]
@@ -138,7 +196,7 @@ fn entry_parts(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), String> {
     let (patch, snapshot) = rest[4..]
         .split_at_checked(size)
         .ok_or("Invalid clip history checkpoint length")?;
-    if !patch.starts_with(delta::HEADER) || !snapshot.starts_with(HEADER) {
+    if !delta::is_delta(patch) || !snapshot.starts_with(HEADER) {
         return Err("Invalid clip history checkpoint entry".into());
     }
     Ok((patch, Some(snapshot)))
@@ -151,15 +209,19 @@ fn entry_snapshot(bytes: &[u8]) -> Result<Option<&[u8]>, String> {
     Ok(entry_parts(bytes)?.1)
 }
 
-fn read_entry_checkpoint(bytes: &[u8]) -> Result<Snapshot, String> {
+fn read_entry_checkpoint(bytes: &[u8]) -> Result<Replay, String> {
     if bytes.starts_with(HEADER) {
-        return decode_snapshot(bytes);
+        return decode_snapshot(bytes).map(Replay::from_snapshot);
     }
     let (patch, snapshot) = entry_parts(bytes)?;
     let snapshot = snapshot.ok_or("Clip history entry has no checkpoint")?;
     let (project, source) = decode_snapshot(snapshot)?;
-    delta::verify_result(patch, &project, &source)?;
-    Ok((project, source))
+    let proof = delta::verify_result_cached(patch, &project, &source)?;
+    Ok(Replay {
+        project,
+        source,
+        proof,
+    })
 }
 
 pub(super) fn encode_head(doc: &ClipDocument, source: &str) -> Result<String, String> {
@@ -195,14 +257,26 @@ pub(in crate::state) fn journal_head(journal: &Journal, head: &str) -> Result<Ca
 }
 
 fn journal_document(journal: &Journal, head: &str, level: usize) -> Result<Snapshot, String> {
+    journal_replay(journal, head, level).map(Replay::into_snapshot)
+}
+
+fn journal_replay(journal: &Journal, head: &str, level: usize) -> Result<Replay, String> {
     let applied = journal.applied();
     let (anchor, watermark, snapshot) = if head.starts_with(HEAD_PREFIX) {
         let snapshot = decode_head(head)?;
-        (applied, snapshot.0.identity_high_water, snapshot)
+        (
+            applied,
+            snapshot.0.identity_high_water,
+            Replay::from_snapshot(snapshot),
+        )
     } else if let Some((id, watermark, saved)) = inline_checkpoint(head) {
         let anchor = checkpoint_level(applied, journal.len(), id, |at| journal.id_at(at))
             .ok_or("Missing clip history checkpoint entry")?;
-        (anchor, watermark, decode_head(saved)?)
+        (
+            anchor,
+            watermark,
+            Replay::from_snapshot(decode_head(saved)?),
+        )
     } else {
         let (id, watermark) = checkpoint(head).ok_or("Invalid clip history checkpoint")?;
         let anchor = ancestor_level(applied, id, |at| journal.id_at(at))
@@ -218,10 +292,10 @@ fn journal_document(journal: &Journal, head: &str, level: usize) -> Result<Snaps
         (anchor, watermark, read_entry_checkpoint(&entry.forward)?)
     };
     delta::check_watermark(watermark)?;
-    let (anchor, (mut project, mut source)) = seek_anchor(journal, anchor, level, || snapshot)?;
-    replay_journal(journal, anchor, level, &mut project, &mut source)?;
-    project.identity_high_water = watermark.max(project.identity_high_water);
-    Ok((project, source))
+    let (anchor, mut replay) = seek_replay_anchor(journal, anchor, level, || snapshot)?;
+    replay_journal(journal, anchor, level, &mut replay)?;
+    replay.project.identity_high_water = watermark.max(replay.project.identity_high_water);
+    Ok(replay)
 }
 
 pub(in crate::state) fn recoverable_branch_head(
@@ -253,8 +327,9 @@ pub(in crate::state) fn protect_clip_branch(
             let source = verified.source;
             let head = match prior_checkpoint(journal, level)? {
                 Some((anchor, entry)) => {
-                    let (mut previous, mut text) = read_entry_checkpoint(&entry.forward)?;
-                    replay_journal(journal, anchor, level, &mut previous, &mut text)?;
+                    let mut replay = read_entry_checkpoint(&entry.forward)?;
+                    replay_journal(journal, anchor, level, &mut replay)?;
+                    let (mut previous, text) = replay.into_snapshot();
                     // Moving the cursor can publish the same document with a new revision.
                     previous.revision = project.revision;
                     // Undo keeps IDs allocated on the discarded branch reserved.
@@ -349,17 +424,40 @@ fn checked_history(
     Ok((project, verified))
 }
 
+pub(super) fn apply_step(
+    bytes: &[u8],
+    current: &ClipDocument,
+    text: &str,
+) -> Result<(Candidate, Option<authored::EditOwner>), String> {
+    let mut replay = Replay::live(current, text);
+    let hint = replay.apply(bytes)?;
+    let owner = hint.as_ref().map(|(owner, _)| *owner);
+    let candidate = Candidate::replay_scoped(current, text, replay.project, replay.source, hint)?;
+    Ok((candidate, owner))
+}
+
+#[cfg(test)]
 pub(super) fn apply_history(
     bytes: &[u8],
     project: &mut authored::Project,
     source: &mut String,
 ) -> Result<(), String> {
+    apply_cached(bytes, project, source, &mut None).map(|_| ())
+}
+
+fn apply_cached(
+    bytes: &[u8],
+    project: &mut authored::Project,
+    source: &mut String,
+    proof: &mut Option<delta::Proof>,
+) -> Result<Option<ScopedHint>, String> {
     let (bytes, _) = entry_parts(bytes)?;
-    if bytes.starts_with(delta::HEADER) {
-        delta::apply(bytes, project, source)
+    if delta::is_delta(bytes) {
+        delta::apply_cached(bytes, project, source, proof)
     } else {
         (*project, *source) = decode_snapshot(bytes)?;
-        Ok(())
+        *proof = None;
+        Ok(None)
     }
 }
 
@@ -367,8 +465,7 @@ fn replay_journal(
     journal: &Journal,
     from: usize,
     to: usize,
-    project: &mut authored::Project,
-    source: &mut String,
+    replay: &mut Replay,
 ) -> Result<(), String> {
     if from.abs_diff(to) > MAX_REPLAY {
         return Err("Missing a nearby clip history checkpoint".into());
@@ -382,7 +479,7 @@ fn replay_journal(
                 .map_err(|error| error.to_string())?;
             for entry in rows.entries().rev() {
                 let entry = entry.map_err(|error| error.to_string())?;
-                apply_history(&entry.inverse, project, source)?;
+                replay.apply(&entry.inverse)?;
             }
             end = start;
         }
@@ -395,7 +492,7 @@ fn replay_journal(
                 .map_err(|error| error.to_string())?;
             for entry in rows.entries() {
                 let entry = entry.map_err(|error| error.to_string())?;
-                apply_history(&entry.forward, project, source)?;
+                replay.apply(&entry.forward)?;
             }
             start = end;
         }
@@ -403,12 +500,24 @@ fn replay_journal(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn seek_anchor(
     journal: &Journal,
     current: usize,
     target: usize,
     live: impl FnOnce() -> Snapshot,
 ) -> Result<(usize, Snapshot), String> {
+    let (level, replay) =
+        seek_replay_anchor(journal, current, target, || Replay::from_snapshot(live()))?;
+    Ok((level, replay.into_snapshot()))
+}
+
+fn seek_replay_anchor(
+    journal: &Journal,
+    current: usize,
+    target: usize,
+    live: impl FnOnce() -> Replay,
+) -> Result<(usize, Replay), String> {
     if current.abs_diff(target) > CHECKPOINT_DISTANCE
         && let Some(checkpoint) = nearest_checkpoint(journal, target)?
     {
@@ -417,10 +526,7 @@ pub(super) fn seek_anchor(
     Ok((current, live()))
 }
 
-fn nearest_checkpoint(
-    journal: &Journal,
-    target: usize,
-) -> Result<Option<(usize, Snapshot)>, String> {
+fn nearest_checkpoint(journal: &Journal, target: usize) -> Result<Option<(usize, Replay)>, String> {
     if let Some((level, entry)) = prior_checkpoint(journal, target)? {
         return Ok(Some((level, read_entry_checkpoint(&entry.forward)?)));
     }
@@ -465,7 +571,7 @@ pub(in crate::state) fn entry_changes(
 ) -> Option<oc_dsl::change::ChangeSet> {
     let (forward, _) = entry_parts(forward).ok()?;
     let (inverse, _) = entry_parts(inverse).ok()?;
-    if forward.starts_with(delta::HEADER) {
+    if delta::is_delta(forward) {
         return delta::describe(forward);
     }
     if !forward.starts_with(HEADER) {
@@ -509,7 +615,27 @@ impl UndoStack {
         after: (&ClipDocument, &str),
         edit: UndoEdit,
     ) -> Result<UndoEntry, String> {
-        self.clip_entry_with_ranges(before, after, edit, &delta::source_edits(before.1, after.1))
+        self.clip_entry_for_owner(before, after, edit, None)
+    }
+
+    pub(in crate::state) fn clip_entry_for_owner(
+        &self,
+        before: (&ClipDocument, &str),
+        after: (&ClipDocument, &str),
+        edit: UndoEdit,
+        owner: Option<authored::EditOwner>,
+    ) -> Result<UndoEntry, String> {
+        if let Some((owner, ranges)) = after.0.local_edit_from(before.0) {
+            return self.clip_entry_with_ranges(before, after, edit, ranges, Some(owner));
+        }
+        let ranges = owner
+            .and_then(|owner| {
+                after
+                    .0
+                    .local_ranges_since(before.0, before.1, after.1, owner)
+            })
+            .unwrap_or_else(|| delta::source_edits(before.1, after.1));
+        self.clip_entry_with_ranges(before, after, edit, &ranges, owner)
     }
 
     pub(in crate::state) fn clip_entry_with_ranges(
@@ -517,17 +643,21 @@ impl UndoStack {
         before: (&ClipDocument, &str),
         after: (&ClipDocument, &str),
         edit: UndoEdit,
-        ranges: &[crate::state::SourceEdit],
+        ranges: &[SourceEdit],
+        owner: Option<authored::EditOwner>,
     ) -> Result<UndoEntry, String> {
         #[cfg(test)]
         if self.fail_encode {
             return Err("History encoding failed".into());
         }
-        let (forward, inverse) = delta::pair_with_ranges(
-            (&before.0.project, before.1),
-            (&after.0.project, after.1),
-            ranges,
-        )?;
+        let (old, new) = ((&before.0.project, before.1), (&after.0.project, after.1));
+        let owner = owner.or_else(|| after.0.local_edit_from(before.0).map(|(owner, _)| owner));
+        let local = owner.and_then(|owner| {
+            let proofs = (before.0.integrity()?, after.0.integrity()?);
+            delta::local_pair(old, new, ranges, owner, proofs)
+        });
+        let (forward, inverse) =
+            local.unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges))?;
         Ok(UndoEntry {
             id: fresh_entry_id(),
             author: edit.author.unwrap_or_else(crate::edit_history::acting),
@@ -553,10 +683,9 @@ impl UndoStack {
         if bytes.starts_with(HEADER) {
             return Some(bytes.clone());
         }
-        let mut project = current.project.clone();
-        let mut source = text.to_owned();
-        apply_history(bytes, &mut project, &mut source).ok()?;
-        encode(&project, &source).ok()
+        let mut replay = Replay::live(current, text);
+        replay.apply(bytes).ok()?;
+        encode(&replay.project, &replay.source).ok()
     }
 
     pub(in crate::state) fn clip_head(&self) -> Result<Option<Candidate>, String> {
@@ -567,10 +696,10 @@ impl UndoStack {
             return Ok(None);
         }
         let applied = journal.applied();
-        let (anchor, (mut project, mut source)) = nearest_checkpoint(journal, applied)?
+        let (anchor, mut replay) = nearest_checkpoint(journal, applied)?
             .ok_or("Missing a nearby clip history checkpoint")?;
-        replay_journal(journal, anchor, applied, &mut project, &mut source)?;
-        prepare_history(project, source).map(Some)
+        replay_journal(journal, anchor, applied, &mut replay)?;
+        prepare_history(replay.project, replay.source).map(Some)
     }
 
     pub(super) fn clip_level(
@@ -583,7 +712,7 @@ impl UndoStack {
         if level > self.total_levels() || level == applied {
             return Err("No such history step".into());
         }
-        let live = || (current.project.clone(), text.to_owned());
+        let live = || Replay::live(current, text);
         let end = self.below + self.undo.len() + self.redo.len();
         let outside = level < self.below || level > end;
         let distant = applied.abs_diff(level) > CHECKPOINT_DISTANCE
@@ -594,9 +723,9 @@ impl UndoStack {
                 return Err("History is not synchronized".into());
             }
             let journal = self.journal.as_ref().ok_or("No history journal")?;
-            let (anchor, (mut project, mut source)) = seek_anchor(journal, applied, level, live)?;
-            replay_journal(journal, anchor, level, &mut project, &mut source)?;
-            let candidate = prepare_history(project, source)?;
+            let (anchor, mut replay) = seek_replay_anchor(journal, applied, level, live)?;
+            replay_journal(journal, anchor, level, &mut replay)?;
+            let candidate = prepare_history(replay.project, replay.source)?;
             self.reload_window(level).map_err(|e| e.to_string())?;
             self.dirty = true;
             return Ok(candidate);
@@ -604,8 +733,20 @@ impl UndoStack {
         if applied.abs_diff(level) > MAX_REPLAY {
             return Err("History is not synchronized".into());
         }
-        let (mut project, mut source) = live();
-        let mut apply = |bytes: &[u8]| apply_history(bytes, &mut project, &mut source);
+        let mut replay = live();
+        let mut hint = None;
+        let mut first = true;
+        let mut apply = |bytes: &[u8]| {
+            let next = replay.apply(bytes)?;
+            hint = if first {
+                next
+            } else {
+                hint.take()
+                    .and_then(|(owner, _)| next.filter(|(recent, _)| same_owner(owner, *recent)))
+            };
+            first = false;
+            Ok::<_, String>(())
+        };
         let local = level - self.below;
         if level < applied {
             for entry in self.undo[local..].iter().rev() {
@@ -617,9 +758,21 @@ impl UndoStack {
                 apply(&entry.inverse)?;
             }
         }
-        let candidate = prepare_step(current, text, project, source)?;
+        if applied.abs_diff(level) > 1 {
+            hint = hint.and_then(|(owner, _)| replay.hint_from(current, text, owner));
+        }
+        let candidate =
+            Candidate::replay_scoped(current, text, replay.project, replay.source, hint)?;
         self.move_cursor(local);
         Ok(candidate)
+    }
+}
+
+fn same_owner(a: authored::EditOwner, b: authored::EditOwner) -> bool {
+    use authored::EditOwner::{Clip, Track};
+    match (a, b) {
+        (Clip(a), Clip(b)) | (Track(a), Track(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -641,4 +794,58 @@ fn snapshot_writer_enforces_both_limits_including_the_row_prefix() {
     limits.max_encoded_bytes += 1;
     limits.max_decoded_bytes -= 1;
     assert!(snapshot_into(prefix, &project, source, limits).is_err());
+}
+
+#[test]
+fn verified_scoped_checkpoint_reuses_pull_forward_proof() {
+    let source = format!(
+        "@track line\r\n  clip: seed [0 - 1]\r\n@clip seed | length: 1q\r\n// {}\r\n",
+        "retained 🎼".repeat(1_000)
+    );
+    let reader = authored::OwnedEditSession::open(&source, Default::default()).unwrap();
+    let proof = delta::Proof::new(reader.project(), &reader).unwrap();
+    let owner = authored::EditOwner::Track(0);
+    let start = source.find("[0 - 1]").unwrap();
+    let step = |a: &authored::OwnedEditSession, proof: &delta::Proof, replacement: &str| {
+        let replaced = start..start + replacement.len();
+        let b = a.refresh_splice(replaced.clone(), replacement).unwrap();
+        let next = proof.revise(b.project(), a, &b, owner).unwrap();
+        let (forward, inverse) = delta::local_pair(
+            (a.project(), a.text()),
+            (b.project(), b.text()),
+            &[(replaced.clone(), replaced)],
+            owner,
+            (proof, &next),
+        )
+        .unwrap()
+        .unwrap();
+        (b, next, forward, inverse)
+    };
+    let (anchor, base, forward, _) = step(&reader, &proof, "[2 - 3]");
+    let (tip, tip_proof, forward_rest, backward_rest) = step(&anchor, &base, "[4 - 5]");
+    let bytes = with_checkpoint(&forward, anchor.project(), anchor.text()).unwrap();
+    assert_eq!(window_patch(bytes.clone()), forward);
+    assert!(entry_changes(&bytes, &[]).is_some());
+    let mut replay = read_entry_checkpoint(&bytes).unwrap();
+    let invalid = with_checkpoint(&forward, reader.project(), reader.text()).unwrap();
+    assert!(read_entry_checkpoint(&invalid).is_err());
+
+    delta::take_proof_work();
+    replay.apply(&forward_rest).unwrap();
+    assert_eq!(
+        (&replay.project, replay.source.as_str()),
+        (tip.project(), tip.text())
+    );
+    replay.apply(&backward_rest).unwrap();
+    assert_eq!(
+        (&replay.project, replay.source.as_str()),
+        (anchor.project(), anchor.text())
+    );
+    assert_eq!(
+        delta::take_proof_work(),
+        (
+            base.range(owner).unwrap().len() + tip_proof.range(owner).unwrap().len(),
+            2
+        )
+    );
 }

@@ -1,6 +1,6 @@
 //! An attended agent retains the last complete publication as the base of
 //! its next turn. Build the wire view from references, not a second baseline.
-use super::{DocumentBase, EditReply, Patch, ProjectSnapshot, Slots};
+use super::{DocumentBase, EditReply, Patch, ProjectSnapshot, Slots, source::PublishedEdits};
 use crate::state::clip_document::ClipDocument;
 use oc_dsl::{ast, authored};
 
@@ -120,7 +120,7 @@ impl EditReply {
             score: &doc.project,
             source: &doc.source,
         });
-        let source_edits = previous.and_then(|doc| doc.source_edits_for(base, inner));
+        let source_edits = previous.and_then(|doc| PublishedEdits::capture(base, doc, inner));
         Self::project(base, before, inner, source_edits)
     }
 
@@ -147,7 +147,7 @@ impl EditReply {
         base: DocumentBase,
         previous: Option<super::View<'_>>,
         inner: &crate::state::AppStateInner,
-        source_edits: Option<&[crate::state::SourceEdit]>,
+        source_edits: Option<PublishedEdits<'_>>,
     ) -> Self {
         let score = crate::commands::shared::published_score(inner, &inner.project);
         let current = || super::View {

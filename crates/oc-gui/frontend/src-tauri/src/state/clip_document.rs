@@ -22,14 +22,18 @@ use std::{
 mod delta;
 mod history;
 mod local;
+mod splice;
 pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
+#[cfg(test)]
+use history::apply_history;
 pub(super) use history::checkpoints::Checkpoints;
-use history::{apply_history, decode};
+use history::decode;
 pub(super) use history::{
     entry_changes, journal_head, protect_clip_branch, recoverable_branch_head, typed_head,
     window_patch,
 };
-pub(crate) use local::ClipSession;
+pub(crate) use local::{ClipSession, EditSource};
+pub(crate) use splice::SourcePatch;
 
 pub(crate) const SCORE_ONLY: &str =
     "This operation edits a score. Use a clip document edit instead.";
@@ -150,6 +154,9 @@ impl RouteFactsRead {
 #[derive(Default)]
 pub(crate) struct SavedClip {
     file: Option<(PathBuf, String)>,
+    // Independent of session IDs. Compare this cheap root only for snapshots
+    // whose source was verified at installation or save.
+    source_key: Option<[u8; 32]>,
     pending: usize,
     overlapped: bool,
 }
@@ -160,6 +167,12 @@ impl SavedClip {
             self.overlapped = true;
         }
         self.file = file;
+        self.source_key = None;
+    }
+
+    pub(crate) fn record(&mut self, file: Option<(PathBuf, String)>, key: Option<[u8; 32]>) {
+        self.replace(file);
+        self.source_key = key;
     }
 
     pub(crate) fn renamed(&mut self, from: &Path, to: &Path, digest: Option<&str>) {
@@ -168,7 +181,10 @@ impl SavedClip {
             .file
             .take()
             .filter(|(path, hash)| path == from && Some(hash.as_str()) == digest);
-        self.replace(prior.map(|(_, hash)| (to.to_owned(), hash)));
+        self.record(
+            prior.map(|(_, hash)| (to.to_owned(), hash)),
+            self.source_key,
+        );
     }
 
     // The exit writer releases the document mutex around disk I/O. A save,
@@ -180,15 +196,24 @@ impl SavedClip {
     }
 
     pub(crate) fn finish_write(&mut self, file: Option<(PathBuf, String)>) {
+        self.finish_snapshot(file, None);
+    }
+
+    pub(crate) fn finish_snapshot(
+        &mut self,
+        file: Option<(PathBuf, String)>,
+        key: Option<[u8; 32]>,
+    ) {
         self.pending -= 1;
         if self.overlapped {
             self.file = None;
         } else if file.is_some() {
             self.file = file;
+            self.source_key = key;
         }
     }
 
-    fn matches(&self, path: Option<&Path>, text: &str) -> bool {
+    fn matches(&self, path: Option<&Path>, text: &str, key: Option<[u8; 32]>) -> bool {
         let Some((saved, hash)) = &self.file else {
             return false;
         };
@@ -197,7 +222,13 @@ impl SavedClip {
         // that it is safe to close the restored document without saving.
         self.pending == 0
             && Some(saved.as_path()) == path
-            && crate::project_data::content_sha256_bytes(text.as_bytes()).as_ref() == Some(hash)
+            && self.source_key.zip(key).map_or_else(
+                || {
+                    crate::project_data::content_sha256_bytes(text.as_bytes()).as_ref()
+                        == Some(hash)
+                },
+                |(a, b)| a == b,
+            )
             && saved
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == text.len() as u64)
@@ -365,13 +396,18 @@ type Session = Result<Checked, Box<authored::Project>>;
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
         let snapshot = Self::open_snapshot(&source)?;
-        let (project, warnings) =
-            Self::validate(snapshot.document(&source).expect("opened source"))?;
+        let document = snapshot.document(&source).expect("opened source");
+        let (warnings, validation) = Self::validated_reader(&document)?;
+        let project = document.project;
         let canonical = authored::serialize(&project);
         let digest = Sha256::digest(&canonical).into();
         let mut candidate = Self::prepare_validated(project, source, warnings);
         candidate.document.canonical_digest = Some(digest);
-        candidate.retain_snapshot(Some(local::Snapshot::new(snapshot, canonical.len())));
+        candidate.retain_snapshot(Some(local::Snapshot::new(
+            snapshot,
+            canonical.len(),
+            validation,
+        )));
         Ok(candidate)
     }
 
@@ -387,13 +423,15 @@ impl Candidate {
         Self::parse(source)
     }
 
-    fn validate(input: authored::Document<'_>) -> Result<(authored::Project, Vec<Issue>), Issue> {
-        let warnings = Self::warnings_for(&input)?;
-        Ok((input.project, warnings))
+    fn validated_reader(input: &authored::Document<'_>) -> Result<local::Readback, Issue> {
+        let (report, proof) = authored::validation::diagnostics_for_placement_edits(input);
+        Ok((Self::report_warnings(report, input.source.text)?, proof))
     }
 
-    fn warnings_for(input: &authored::Document<'_>) -> Result<Vec<Issue>, Issue> {
-        let report = authored::validation::diagnostics(input);
+    fn report_warnings(
+        report: authored::validation::Diagnostics<'_>,
+        source: &str,
+    ) -> Result<Vec<Issue>, Issue> {
         let mut warnings: Vec<_> = report
             .hints
             .iter()
@@ -408,7 +446,7 @@ impl Candidate {
             .collect();
         for finding in report.findings {
             if finding.severity() == Severity::Error {
-                return Err(Issue::from(finding).located(input.source.text));
+                return Err(Issue::from(finding).located(source));
             }
             warnings.push(finding.into());
         }
@@ -432,24 +470,51 @@ impl Candidate {
     /// Reuse the installed reader only for the exact source and project it
     /// describes. Structural replacements still take the full parse path.
     pub(crate) fn parse_edit_in_session(
-        source: String,
+        patch: SourcePatch,
         previous: &ClipDocument,
         original: &str,
-        locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
+        identify: impl FnOnce(
+            &authored::OwnedEditSession,
+            authored::EditOwner,
+        ) -> Option<authored::IdentityAnchor>,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        let snapshot = previous
-            .session
+        let session = previous.session.as_ref();
+        let prior = session.and_then(|s| s.readback(original));
+        let snapshot = prior.and_then(|reader| {
+            if patch.ranges.is_empty() {
+                Some(reader.clone())
+            } else {
+                reader.refresh_splice(patch.old.clone(), &patch.replacement)
+            }
+        });
+        if let (Some(reader), Some(prior), Some(session)) = (&snapshot, prior, session)
+            && !patch.ranges.is_empty()
+            && let Some(owner) = reader.refreshed_owner()
+            && let Some(anchor) = identify(reader, owner)
+            && let Some(checked) = authored::reconcile_local_checked(
+                &previous.project,
+                prior,
+                reader,
+                anchor,
+                owner,
+                session,
+            )
+            && let Some(local) = Self::finish_local(
+                checked,
+                session,
+                reader.clone(),
+                owner,
+                None,
+                Some(&patch.ranges),
+            )
+        {
+            return Ok(local);
+        }
+        let source = snapshot
             .as_ref()
-            .filter(|session| session.last_id_for(&previous.project).is_some())
-            .and_then(|session| session.readback(original))
-            .and_then(|reader| {
-                if reader.text() == source {
-                    Some(reader.clone())
-                } else {
-                    reader.refresh(&source)
-                }
-            });
-        Self::read_replacement(source, &previous.project, snapshot, |d| locate(d).map(Some))
+            .map_or_else(|| patch.render(original), |reader| reader.text().to_owned());
+        Self::read_replacement(source, &previous.project, snapshot, locate)
     }
 
     fn read_replacement(
@@ -462,16 +527,21 @@ impl Candidate {
             Some(snapshot) => snapshot,
             None => Self::open_snapshot(&source)?,
         };
-        let (snapshot, checked) = snapshot
-            .with_document(|input| Ok::<_, Issue>((locate(input)?, Self::warnings_for(input)?)));
-        let (anchor, warnings) = checked?;
+        let (snapshot, checked) = snapshot.with_document(|input| {
+            Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
+        });
+        let (anchor, (warnings, validation)) = checked?;
         let project =
             authored::reconcile_identity_with_anchor(previous, snapshot.project(), anchor)
                 .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         let canonical = authored::serialize(&project);
         let mut next = Self::prepare_validated(project, source, warnings);
         next.document.canonical_digest = Some(Sha256::digest(&canonical).into());
-        next.retain_snapshot(Some(local::Snapshot::new(snapshot, canonical.len())));
+        next.retain_snapshot(Some(local::Snapshot::new(
+            snapshot,
+            canonical.len(),
+            validation,
+        )));
         Ok(next)
     }
 
@@ -575,13 +645,14 @@ impl Candidate {
             drop(preview);
             return Self::verify_splice(source, canonical);
         }
-        let warnings = Self::warnings_for(document)?;
+        let (warnings, validation) = Self::validated_reader(document)?;
         let mut verified =
             Self::check_roundtrip(source, warnings, &document.project, canonical, None)?;
         verified.snapshot = match preview {
             PreviewSource::Indexed(session) => Some(local::Snapshot::new(
                 authored::OwnedEditSession::from_session(session),
                 canonical.len(),
+                validation,
             )),
             #[cfg(test)]
             PreviewSource::Reference(_) => None,
@@ -590,13 +661,19 @@ impl Candidate {
     }
 
     fn verify_splice(source: String, canonical: &str) -> Result<VerifiedSource, Issue> {
-        let (snapshot, warnings) = Self::open_snapshot(&source)?.with_document(Self::warnings_for);
+        let (snapshot, result) =
+            Self::open_snapshot(&source)?.with_document(Self::validated_reader);
+        let (warnings, validation) = result?;
         Self::check_roundtrip(
             source,
-            warnings?,
+            warnings,
             snapshot.project(),
             canonical,
-            Some(snapshot.clone()),
+            Some(local::Snapshot::new(
+                snapshot.clone(),
+                canonical.len(),
+                validation,
+            )),
         )
     }
 
@@ -605,7 +682,7 @@ impl Candidate {
         warnings: Vec<Issue>,
         parsed: &authored::Project,
         canonical: &str,
-        snapshot: Option<authored::OwnedEditSession>,
+        snapshot: Option<local::Snapshot>,
     ) -> Result<VerifiedSource, Issue> {
         if authored::serialize(parsed) != canonical {
             return Err(Issue::refusal(
@@ -617,7 +694,7 @@ impl Candidate {
             source,
             warnings,
             canonical_digest: Sha256::digest(canonical).into(),
-            snapshot: snapshot.map(|s| local::Snapshot::new(s, canonical.len())),
+            snapshot,
         })
     }
 
@@ -666,11 +743,15 @@ impl Candidate {
             .filter(|issue| issue.code == "authored.hosted_receiver_changed")
             .filter_map(|issue| issue.owner.as_deref())
             .collect();
-        let dormant_hosted_automation = project
-            .definitions()
-            .filter(|clip| dormant.contains(clip.name.as_str()))
-            .map(|clip| clip.id)
-            .collect();
+        let dormant_hosted_automation = if dormant.is_empty() {
+            Vec::new()
+        } else {
+            project
+                .definitions()
+                .filter(|clip| dormant.contains(clip.name.as_str()))
+                .map(|clip| clip.id)
+                .collect()
+        };
         let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
@@ -839,10 +920,11 @@ impl AppStateInner {
         let delta = (current.playback_gap.is_none()
             && next.document.playback_gap.is_none()
             && self.mixer_touch.is_none()
-            && self
-                .transaction
-                .as_ref()
-                .is_none_or(|batch| batch.dsl_source != next.source))
+            && self.transaction.as_ref().is_none_or(|batch| {
+                !next
+                    .document
+                    .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
+            }))
         .then(|| ScoreDelta::between(&self.project, &next.score));
         let transposition = if let Some(delta) = delta.as_ref().filter(|delta| !delta.global) {
             let dirty: std::collections::HashSet<_> =
@@ -891,13 +973,19 @@ impl AppStateInner {
         {
             return Err("Another editor owns the active transaction".into());
         }
-        if self.dsl_source == next.source {
+        let local = next
+            .document
+            .local_edit_from(current)
+            .map(|(owner, ranges)| (owner, ranges.to_vec()));
+        if local.is_none() && self.dsl_source == next.source {
             return Ok(None);
         }
         // When a turn returns to its base, both the entry and its provisional
         // inverse must name the same identities that installation restores.
         if let Some(batch) = &self.transaction
-            && batch.dsl_source == next.source
+            && next
+                .document
+                .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
         {
             next.document = batch.authored.as_ref().ok_or("Workspace changed")?.clone();
             next.score = batch.project.clone();
@@ -909,7 +997,7 @@ impl AppStateInner {
             let fresh = next.document.session.take();
             next.document = current.clone();
             if let Some(session) = &mut next.document.session {
-                session.rebind(fresh);
+                session.rebind(fresh, &next.document.project);
             }
             next.score = self.project.clone();
         }
@@ -927,21 +1015,41 @@ impl AppStateInner {
         };
         // A turn retains its base-to-tip edit and a separate inverse for
         // each provisional step. Prepare both before updating the workspace.
-        let ranges = source_edits(&self.dsl_source, &next.source);
-        let batch_ranges = (self.transaction.is_some() && before.1 != self.dsl_source.as_str())
-            .then(|| source_edits(before.1, &next.source));
+        let owner = local.as_ref().map(|(owner, _)| *owner);
+        let ranges = local
+            .map(|(_, ranges)| ranges)
+            .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
+        let batch_ranges = (self.transaction.is_some()
+            && !current.same_source(&self.dsl_source, Some(before.0), before.1))
+        .then(|| {
+            owner
+                .and_then(|owner| {
+                    next.document
+                        .local_ranges_since(before.0, before.1, &next.source, owner)
+                })
+                .unwrap_or_else(|| source_edits(before.1, &next.source))
+        });
         let entry = self.undo.clip_entry_with_ranges(
             before,
             (&next.document, &next.source),
             edit,
             batch_ranges.as_deref().unwrap_or(&ranges),
+            owner,
         )?;
         if let Some(batch) = &mut self.transaction {
-            let step = delta::inverse(
-                (&next.document.project, &next.source),
-                (&current.project, &self.dsl_source),
-                &ranges,
-            )?;
+            let tip = (&next.document.project, next.source.as_str());
+            let prior = (&current.project, self.dsl_source.as_str());
+            let step = owner
+                .and_then(|owner| {
+                    delta::local_inverse(
+                        tip,
+                        prior,
+                        &ranges,
+                        owner,
+                        (next.document.integrity()?, current.integrity()?),
+                    )
+                })
+                .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))?;
             let budget = SourceLimits::default().document.max_decoded_bytes;
             if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
                 return Err("Finish this transaction before making more edits.".into());
@@ -968,21 +1076,12 @@ impl AppStateInner {
         let bytes = previous
             .or_else(|| base.map(|entry| &entry.inverse))
             .ok_or("Nothing to undo")?;
-        let mut project = self
-            .authored
-            .as_ref()
-            .ok_or("Workspace changed")?
-            .project
-            .clone();
-        let mut source = self.dsl_source.clone();
-        apply_history(bytes, &mut project, &mut source)?;
-        let candidate = history::prepare_step(
+        let (candidate, owner) = history::apply_step(
+            bytes,
             self.authored.as_ref().ok_or("Workspace changed")?,
             &self.dsl_source,
-            project,
-            source,
         )?;
-        let entry = self.undo.clip_entry(
+        let entry = self.undo.clip_entry_for_owner(
             (
                 batch.authored.as_ref().ok_or("Workspace changed")?,
                 &batch.dsl_source,
@@ -990,14 +1089,31 @@ impl AppStateInner {
             (&candidate.document, &candidate.source),
             UndoEdit::new(batch.label.clone(), super::UndoScope::Project)
                 .by(crate::edit_history::Author::from_caller(&batch.owner)),
+            owner,
         )?;
         if batch.clip_steps.pop().is_none() {
             batch.clip_undos += 1;
         }
         batch.clip_entry = Some(entry);
         let label = batch.label.clone();
-        let previous = self.install_clip(candidate, None);
+        let previous = self.install_history_step(candidate);
         Ok((label, previous))
+    }
+
+    fn install_history_step(&mut self, candidate: Candidate) -> super::PreviousDocument {
+        let before = DocumentBase::capture(self);
+        let changes = self
+            .authored
+            .as_ref()
+            .and_then(|doc| candidate.document.local_edit_from(doc))
+            .map(|(_, ranges)| ranges.to_vec());
+        let mut previous = self.install_clip(candidate, None);
+        previous.source_edits = changes.map(|ranges| super::SourceEditReceipt {
+            before,
+            after: DocumentBase::capture(self),
+            ranges,
+        });
+        previous
     }
 
     fn install_clip(
@@ -1013,7 +1129,9 @@ impl AppStateInner {
         // An inverse proposal and an undo can both return to the base. Preserve
         // its identities and leave earlier provisional steps available to undo.
         let (authored, score) = if let Some(batch) = &mut self.transaction
-            && next.source == batch.dsl_source
+            && next
+                .document
+                .same_source(&next.source, batch.authored.as_ref(), &batch.dsl_source)
         {
             batch.clip_entry = None;
             (batch.authored.clone(), batch.project.clone())
@@ -1045,12 +1163,14 @@ impl AppStateInner {
             self.authored.as_ref().ok_or("Workspace changed")?,
             &self.dsl_source,
         )?;
-        let previous = self.install_clip(candidate, None);
+        let previous = self.install_history_step(candidate);
         // Only committed history restores may clear the edit's dirty flag.
         // Transactions, recovery and discard have their own policy.
-        self.dirty = !self
-            .saved_clip
-            .matches(self.file_path.as_deref(), &self.dsl_source);
+        self.dirty = !self.saved_clip.matches(
+            self.file_path.as_deref(),
+            &self.dsl_source,
+            self.authored.as_ref().and_then(ClipDocument::source_key),
+        );
         Ok(previous)
     }
 }

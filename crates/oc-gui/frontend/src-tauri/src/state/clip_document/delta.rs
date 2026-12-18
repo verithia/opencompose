@@ -1,7 +1,7 @@
 //! Reversible history for authored source and its session identities.
 use crate::state::SourceEdit;
 use oc_dsl::{
-    authored::{ClipContent, Project},
+    authored::{ClipContent, EditOwner, OwnedEditSession, Project},
     change::ChangeSet,
     diff::compressed,
     source_map::SourceLimits,
@@ -10,14 +10,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
+mod proof;
+pub(super) use proof::Proof;
+#[cfg(test)]
+pub(super) use proof::probe::take as take_proof_work;
+
 mod source;
+#[cfg(test)]
+pub(super) use source::take_diff_bytes;
 pub(crate) use source::{MAX_TEXT_EDITS, source_edits};
 
 mod subtrees;
-use subtrees::ProjectEdit;
+use subtrees::{LocalEdit, ProjectEdit};
 pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
 pub(super) const HEADER: &[u8] = b"OC-CLIP\x02";
+const LOCAL_HEADER: &[u8] = b"OC-CLIP\x04";
 const INVALID: &str = "Invalid clip history delta";
 
 type Result<T> = std::result::Result<T, String>;
@@ -34,6 +42,8 @@ pub(super) fn check_watermark(watermark: u64) -> Result<()> {
 }
 
 fn stamp(project: &Project, source: &str) -> Stamp {
+    #[cfg(test)]
+    proof::probe::source_bytes(source.len());
     let mut digest = Sha256::new();
     digest.update((source.len() as u64).to_le_bytes());
     digest.update(source);
@@ -170,11 +180,11 @@ fn apply_text(edits: Vec<TextEdit<impl AsRef<str>>>, source: &mut String) -> Res
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Delta<T> {
+struct Delta<T, P = ProjectEdit> {
     from: Stamp,
     to: Stamp,
     text: Vec<TextEdit<T>>,
-    project: ProjectEdit,
+    project: P,
     description: ChangeSet,
 }
 
@@ -184,11 +194,27 @@ fn limits() -> compressed::CodecLimits {
     limits
 }
 fn encode(delta: &Delta<impl Serialize>) -> Result<Vec<u8>> {
+    encode_version(HEADER, delta)
+}
+
+fn encode_version(header: &[u8], delta: &Delta<impl Serialize, impl Serialize>) -> Result<Vec<u8>> {
     let data = compressed::encode_value(delta, limits()).map_err(|reason| reason.to_string())?;
-    let mut encoded = Vec::with_capacity(HEADER.len() + data.len());
-    encoded.extend_from_slice(HEADER);
+    let mut encoded = Vec::with_capacity(header.len() + data.len());
+    encoded.extend_from_slice(header);
     encoded.extend(data);
     Ok(encoded)
+}
+
+fn decode_local(bytes: &[u8]) -> Result<Delta<String, LocalEdit>> {
+    let delta: Delta<String, LocalEdit> =
+        compressed::decode_value(bytes.strip_prefix(LOCAL_HEADER).ok_or(INVALID)?, limits())
+            .map_err(|reason| reason.to_string())?;
+    delta.project.validate_watermark()?;
+    Ok(delta)
+}
+
+pub(super) fn is_delta(bytes: &[u8]) -> bool {
+    bytes.starts_with(HEADER) || bytes.starts_with(LOCAL_HEADER)
 }
 
 fn decode(bytes: &[u8]) -> Result<Delta<String>> {
@@ -262,17 +288,156 @@ pub(super) fn inverse(
     })
 }
 
+fn local_range(
+    old: (&Project, &str),
+    new: (&Project, &str),
+    owner: EditOwner,
+    (before, after): (&Proof, &Proof),
+) -> Option<(Range<usize>, Range<usize>)> {
+    let a = before.range(owner)?;
+    let b = after.range(owner)?;
+    (before.same_except(after, owner)
+        && a.start == b.start
+        && before.source_len() == old.1.len()
+        && after.source_len() == new.1.len()
+        && old.1.len().checked_sub(a.end)? == new.1.len().checked_sub(b.end)?)
+    .then_some((a, b))
+}
+
+fn local_ranges_cover(
+    ranges: &[SourceEdit],
+    (a, b): (&Range<usize>, &Range<usize>),
+    (before, after): (&str, &str),
+) -> bool {
+    let (mut old_cursor, mut new_cursor) = (a.start, b.start);
+    for (old, new) in ranges {
+        if old.end > a.end
+            || new.end > b.end
+            || before.get(old.clone()).is_none()
+            || after.get(new.clone()).is_none()
+            || before
+                .get(old_cursor..old.start)
+                .is_none_or(|retained| after.get(new_cursor..new.start) != Some(retained))
+        {
+            return false;
+        }
+        old_cursor = old.end;
+        new_cursor = new.end;
+    }
+    before
+        .get(old_cursor..a.end)
+        .is_some_and(|retained| after.get(new_cursor..b.end) == Some(retained))
+}
+
+pub(super) fn local_pair(
+    old: (&Project, &str),
+    new: (&Project, &str),
+    ranges: &[SourceEdit],
+    owner: EditOwner,
+    proofs: (&Proof, &Proof),
+) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    let (a, b) = local_range(old, new, owner, proofs)?;
+    if !local_ranges_cover(ranges, (&a, &b), (old.1, new.1)) {
+        return None;
+    }
+    let encode_direction = |from, to, text, a, b, proof: &Proof| {
+        encode_version(
+            LOCAL_HEADER,
+            &Delta {
+                from,
+                to,
+                text,
+                project: LocalEdit::between(a, b, owner).ok_or(INVALID)?,
+                description: proof.describe(a, b, owner).ok_or(INVALID)?,
+            },
+        )
+    };
+    let forward = ranges
+        .iter()
+        .cloned()
+        .map(|(a, b)| TextEdit::from_ranges(a, b, new.1))
+        .collect();
+    let inverse = ranges
+        .iter()
+        .cloned()
+        .map(|(a, b)| TextEdit::from_ranges(b, a, old.1))
+        .collect();
+    Some((|| {
+        let from = proofs.0.project_stamp(old.0, owner)?;
+        let to = proofs.1.project_stamp(new.0, owner)?;
+        Ok((
+            encode_direction(from, to, forward, old.0, new.0, proofs.0)?,
+            encode_direction(to, from, inverse, new.0, old.0, proofs.1)?,
+        ))
+    })())
+}
+
+pub(super) fn local_inverse(
+    current: (&Project, &str),
+    previous: (&Project, &str),
+    ranges: &[SourceEdit],
+    owner: EditOwner,
+    proofs: (&Proof, &Proof),
+) -> Option<Result<Vec<u8>>> {
+    let (current_span, previous_span) = local_range(current, previous, owner, proofs)?;
+    if !local_ranges_cover(
+        ranges,
+        (&previous_span, &current_span),
+        (previous.1, current.1),
+    ) {
+        return None;
+    }
+    let text = ranges
+        .iter()
+        .cloned()
+        .map(|(old, new)| TextEdit::from_ranges(new, old, previous.1))
+        .collect();
+    let project = LocalEdit::between(current.0, previous.0, owner)?;
+    Some((|| {
+        encode_version(
+            LOCAL_HEADER,
+            &Delta {
+                from: proofs.0.project_stamp(current.0, owner)?,
+                to: proofs.1.project_stamp(previous.0, owner)?,
+                text,
+                project,
+                description: ChangeSet {
+                    changes: Vec::new(),
+                    more: 0,
+                },
+            },
+        )
+    })())
+}
+
 pub(super) fn describe(bytes: &[u8]) -> Option<ChangeSet> {
     #[derive(Deserialize)]
     struct Description {
         description: ChangeSet,
     }
-    let stored: Description =
-        compressed::decode_value(bytes.strip_prefix(HEADER)?, limits()).ok()?;
+    let data = bytes
+        .strip_prefix(HEADER)
+        .or_else(|| bytes.strip_prefix(LOCAL_HEADER))?;
+    let stored: Description = compressed::decode_value(data, limits()).ok()?;
     Some(stored.description)
 }
 
-pub(super) fn apply(bytes: &[u8], project: &mut Project, source: &mut String) -> Result<()> {
+#[cfg(test)]
+fn apply(bytes: &[u8], project: &mut Project, source: &mut String) -> Result<()> {
+    apply_cached(bytes, project, source, &mut None).map(|_| ())
+}
+
+/// Reuse a receipt belonging to this exact project and source. A legacy edit
+/// can change the declaration layout and therefore drops the cached receipt.
+pub(super) fn apply_cached(
+    bytes: &[u8],
+    project: &mut Project,
+    source: &mut String,
+    proof: &mut Option<Proof>,
+) -> Result<Option<(EditOwner, Vec<SourceEdit>)>> {
+    if bytes.starts_with(LOCAL_HEADER) {
+        return apply_local(decode_local(bytes)?, project, source, proof).map(Some);
+    }
     let delta = decode(bytes)?;
     if delta.from != stamp(project, source) {
         return Err("Clip history base changed".into());
@@ -282,14 +447,104 @@ pub(super) fn apply(bytes: &[u8], project: &mut Project, source: &mut String) ->
     if delta.to != stamp(project, source) {
         return Err(INVALID.into());
     }
-    Ok(())
+    *proof = None;
+    Ok(None)
 }
 
-pub(super) fn verify_result(bytes: &[u8], project: &Project, source: &str) -> Result<()> {
-    if decode(bytes)?.to != stamp(project, source) {
+fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
+    let reader = OwnedEditSession::open(source, Default::default()).map_err(|e| e.to_string())?;
+    Proof::new(project, &reader).ok_or_else(|| INVALID.into())
+}
+
+fn apply_local(
+    mut delta: Delta<String, LocalEdit>,
+    project: &mut Project,
+    source: &mut String,
+    cache: &mut Option<Proof>,
+) -> Result<(EditOwner, Vec<SourceEdit>)> {
+    let cold;
+    let proof = if let Some(proof) = cache.as_ref() {
+        proof
+    } else {
+        cold = cold_proof(project, source)?;
+        &cold
+    };
+    let owner = delta.project.owner();
+    if proof.source_len() != source.len() || proof.project_stamp(project, owner)? != delta.from {
+        return Err("Clip history base changed".into());
+    }
+    let range = proof.range(owner).ok_or(INVALID)?;
+    if delta.text.len() > MAX_TEXT_EDITS {
+        return Err(INVALID.into());
+    }
+    let mut ranges = Vec::with_capacity(delta.text.len());
+    let (mut removed, mut added) = (0, 0);
+    let mut cursor = range.start;
+    for edit in &mut delta.text {
+        let end = edit.start.checked_add(edit.removed).ok_or(INVALID)?;
+        if edit.start < cursor || end > range.end {
+            return Err(INVALID.into());
+        }
+        let new_start = edit
+            .start
+            .checked_sub(removed)
+            .and_then(|start| start.checked_add(added))
+            .ok_or(INVALID)?;
+        let new_end = new_start.checked_add(edit.insert.len()).ok_or(INVALID)?;
+        ranges.push((edit.start..end, new_start..new_end));
+        cursor = end;
+        edit.start -= range.start;
+        removed += edit.removed;
+        added = added.checked_add(edit.insert.len()).ok_or(INVALID)?;
+    }
+    if source
+        .len()
+        .checked_sub(removed)
+        .and_then(|len| len.checked_add(added))
+        .is_none_or(|len| len > SourceLimits::default().max_source_bytes())
+    {
+        return Err(INVALID.into());
+    }
+    let mut fragment = source.get(range.clone()).ok_or(INVALID)?.to_owned();
+    apply_text(delta.text, &mut fragment)?;
+    let staged = delta.project.stage(project)?;
+    let next = proof
+        .replay(&staged.declaration, &fragment)
+        .ok_or(INVALID)?;
+    if next.edited_stamp(&staged.declaration)? != delta.to {
+        return Err(INVALID.into());
+    }
+    source.replace_range(range, &fragment);
+    staged.apply(project);
+    *cache = Some(next);
+    Ok((owner, ranges))
+}
+
+#[cfg(test)]
+mod scoped_tests;
+
+#[cfg(test)]
+fn verify_result(bytes: &[u8], project: &Project, source: &str) -> Result<()> {
+    verify_result_cached(bytes, project, source).map(|_| ())
+}
+
+pub(super) fn verify_result_cached(
+    bytes: &[u8],
+    project: &Project,
+    source: &str,
+) -> Result<Option<Proof>> {
+    let (expected, actual, proof) = if bytes.starts_with(LOCAL_HEADER) {
+        let delta = decode_local(bytes)?;
+        let proof = cold_proof(project, source)?;
+        let actual = proof.project_stamp(project, delta.project.owner())?;
+        (delta.to, actual, Some(proof))
+    } else {
+        (decode(bytes)?.to, stamp(project, source), None)
+    };
+    if expected != actual {
         return Err("Clip history checkpoint disagrees with its edit".into());
     }
-    Ok(())
+    Ok(proof)
 }
 
 #[test]

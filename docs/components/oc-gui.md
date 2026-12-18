@@ -158,6 +158,22 @@ its original slot when an instrument moves and its gain changes together.
 The projector verifies the complete wire value before reusing a candidate.
 For a moved track, both ends resolve its placements by the track ID.
 
+For edits with known byte ranges, the staging command borrows the installed
+reader and records replacements in both the old and new coordinate systems.
+Publication checks the document stamp, the previous reader and the edited
+declaration. History and the reply then use the same ranges. The reply
+translates the outer byte offsets through the reader's UTF-16 prefix counts.
+An unrelated snapshot, including one with the same byte length, cannot claim
+that receipt. A local authored change can still affect several playback
+tracks through automation and routing. Compute those changes independently.
+
+Agent extraction and external commit evidence share a lazy SHA-256 of the
+exact source for one indexed publication. A formatting-only edit creates a
+new cache. Capture the immutable reader under the state lock and compute
+the digest after releasing it. The history tree digest has a different
+contract and cannot serve as a file fingerprint.
+
+For source changes without that evidence, use the following fallback.
 The source editor and the desktop projector first look for nearby matching
 lines. For longer moves, each uses overlapping windows of up to 65,536
 lines per side. Equal-width edits within a long line can reuse the text

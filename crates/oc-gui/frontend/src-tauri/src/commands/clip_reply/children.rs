@@ -163,6 +163,19 @@ impl Slots {
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
         let mut slots = Self::between(old, new, &key, same_wire);
+        slots.descend(old, new, key);
+        slots
+    }
+
+    /// Refine only the touched owners once a trusted receipt or a comparison
+    /// has identified them. Both paths use the same wire-level diff.
+    pub(super) fn descend<'a, T: Serialize, K: Eq + std::hash::Hash>(
+        &mut self,
+        old: &'a [T],
+        new: &'a [T],
+        key: impl Fn(&'a T) -> K,
+    ) {
+        let slots = self;
         let mut positions = None;
         let mut changed = std::mem::take(&mut slots.changed);
         changed.retain(|&i| {
@@ -201,7 +214,6 @@ impl Slots {
         });
         slots.changed = changed;
         slots.shifted.sort_unstable_by_key(|run| run.1);
-        slots
     }
 }
 

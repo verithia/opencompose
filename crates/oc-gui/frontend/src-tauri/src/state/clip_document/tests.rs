@@ -31,6 +31,32 @@ fn edit() -> UndoEdit {
 }
 
 #[test]
+fn file_hash_is_lazy_and_bound_to_the_exact_publication() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let read = || EditSource::capture_indexed(&inner).unwrap();
+    let first = read();
+    let second = read();
+    let digest = crate::project_data::content_sha256_bytes(SONG.as_bytes());
+    assert_eq!(first.source_sha256(), digest);
+    assert_eq!(second.source_sha256(), digest);
+    let formatted = SONG.replace("étude", "étape");
+    assert_eq!(SONG.len(), formatted.len());
+    let next = Candidate::parse_edit(formatted.clone(), &inner.authored.as_ref().unwrap().project)
+        .unwrap();
+    let revision = inner.revision;
+    inner.commit_clip(next, edit(), revision, None).unwrap();
+    let fresh = EditSource::capture_indexed(&inner).unwrap();
+    assert!(!first.still_installed(&inner));
+    assert_eq!(first.source_sha256(), digest);
+    assert_ne!(fresh.source_sha256(), digest);
+    assert_eq!(
+        fresh.source_sha256(),
+        crate::project_data::content_sha256_bytes(formatted.as_bytes())
+    );
+}
+
+#[test]
 fn checked_editor_preview_still_validates_and_compares_its_final_source() {
     use authored::ops::Editor;
 
@@ -2303,4 +2329,88 @@ fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
     project.clock.swing = Some(-0.0);
     assert!(Candidate::replay_local(&doc, &source, &project, &text).is_none());
     assert!(history::prepare_step(&doc, &source, project, text).is_err());
+}
+
+#[test]
+fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
+    use crate::{
+        agent_tools::clips::{Action, ClipOperation},
+        tool_registry::arguments::ProjectRevision,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let text = format!("{}{SONG}", format!("// {}\n", "🎼".repeat(4096)).repeat(8));
+    commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Scoped.ocp"),
+        Candidate::parse(text).unwrap(),
+        true,
+    )
+    .unwrap();
+    for step in 0..6 {
+        let base = DocumentBase::capture(&inner);
+        let scope = oc_dsl::probe::scope();
+        delta::take_proof_work();
+        delta::take_diff_bytes();
+        let previous = match step {
+            0 | 1 => {
+                let current = inner.authored.as_ref().unwrap();
+                let row = &current.project.tracks[0];
+                let revision = inner.revision;
+                let request = ClipOperation {
+                    action: if step == 0 {
+                        Action::Move
+                    } else {
+                        Action::Mute
+                    },
+                    placement_id: row.placements[0].id.0,
+                    track_id: (step == 0).then_some(row.id.0),
+                    start: (step == 0).then(|| "3:1".to_owned()),
+                    edge: None,
+                    position: None,
+                    name: None,
+                    expected_revision: ProjectRevision(revision),
+                    expected_content_epoch: None,
+                };
+                let next = request
+                    .stage_in_session(
+                        current.project.clone(),
+                        current.session.as_ref(),
+                        &inner.dsl_source,
+                    )
+                    .unwrap();
+                assert!(next.document.local_edit_from(current).is_some());
+                inner
+                    .commit_playable_clip(next, edit(), revision, None, |_, _| false)
+                    .unwrap()
+                    .unwrap()
+            }
+            2 | 3 => inner.undo_with_previous().unwrap().1,
+            _ => inner.redo_with_previous().unwrap().1,
+        };
+        assert!(
+            previous.source_edits_for(base, &inner).is_some(),
+            "step {step}"
+        );
+        let counts = scope.counts();
+        let (bytes, leaves) = delta::take_proof_work();
+        assert!(
+            (1..1024).contains(&bytes) && leaves <= 2,
+            "step {step}: {bytes} bytes, {leaves} leaves"
+        );
+        assert_eq!(delta::take_diff_bytes(), 0, "step {step}");
+        assert_eq!(
+            (counts.renders, counts.validations),
+            (0, 0),
+            "step {step}: {counts:?}"
+        );
+        assert!(scope.parsed_bytes() < 1024, "step {step}: {counts:?}");
+        if step < 2 {
+            assert_eq!(counts.identity_walks, 0, "step {step}");
+        }
+        let reference = Candidate::parse(inner.dsl_source.clone()).unwrap();
+        assert_eq!(reference.score, inner.project);
+    }
 }

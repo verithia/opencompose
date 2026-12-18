@@ -165,6 +165,12 @@ by applying the required changes to the current state or a nearby checkpoint,
 then validates the reconstructed document before publishing it. History also
 reads entries stored as complete clip snapshots.
 
+A history entry for a single track or clip can verify the changed declaration
+using cached fingerprints for the rest of the document. Reopening a project
+rebuilds this index. The journal also accepts older whole-document patches.
+These fingerprints are internal to History. File conflict checks still use
+the file's SHA-256.
+
 The app looks up a history by path first. If the path has no history, it
 compares the file's content SHA-256 with the marker of every history. A
 history whose project file is gone follows a file with the same content, so a

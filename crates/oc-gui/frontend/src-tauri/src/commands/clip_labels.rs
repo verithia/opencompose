@@ -145,11 +145,17 @@ impl LabelEdit {
                 crate::agent_tools::clips::track_metadata(source, reader, &p.tracks[index], index)?
             };
             if let Some(session) = session
-                && let Some(next) = Candidate::from_local_track(&p, session, text.clone(), index)
+                && let Some(next) = Candidate::from_track_patch(
+                    &p,
+                    session,
+                    &text,
+                    index,
+                    placement_index.map(|(slot, _)| slot),
+                )
             {
                 return Ok(Some(next));
             }
-            Candidate::from_splice_reusing(p, session.map(|s| &**s), text)?
+            Candidate::from_splice_reusing(p, session.map(|s| &**s), text.render(source))?
         } else {
             Candidate::from_edit_reusing(p, session.map(|s| &**s), |canonical| {
                 crate::agent_tools::clips::labels(source, canonical)
@@ -172,7 +178,7 @@ pub(crate) async fn clip_label(
         let doc = inner.authored.as_ref().ok_or_else(target)?;
         (
             doc.project.clone(),
-            inner.dsl_source.clone(),
+            crate::state::clip_document::EditSource::capture(&inner),
             doc.session.clone(),
         )
     };

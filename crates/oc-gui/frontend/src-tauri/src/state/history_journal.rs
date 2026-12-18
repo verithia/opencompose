@@ -1132,8 +1132,10 @@ impl AppStateInner {
             && file_sha.is_some()
             && file_sha == crate::project_data::content_sha256_bytes(self.dsl_source.as_bytes())
         {
-            self.saved_clip
-                .replace(file_sha.clone().map(|hash| (path.clone(), hash)));
+            self.saved_clip.record(
+                file_sha.clone().map(|hash| (path.clone(), hash)),
+                self.authored.as_ref().and_then(|doc| doc.source_key()),
+            );
         }
         let dir = journal::dir_for(&path);
         let has_history = match journal::recover_owner(&dir) {

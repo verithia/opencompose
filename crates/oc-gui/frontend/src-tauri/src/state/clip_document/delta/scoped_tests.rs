@@ -1,0 +1,246 @@
+use super::*;
+use oc_dsl::authored::{EventId, Level, PlacedContent};
+
+fn fixture() -> String {
+    let notes = "    A4 q // 大きい unrelated payload 🎼\r\n".repeat(2_000);
+    format!(
+        "// session 🎸\r\n\
+         @preset p | source: builtin\r\n\
+         @track active\r\n  clip: lead [1:1 - 2:1], name: a\r\n\
+         @clip lead\r\n  - keys | preset: p\r\n    C4 q\r\n\
+         @track unrelated\r\n  @clip inline [0 - 4]\r\n    - pad | preset: p\r\n\
+         {}\
+         // exact tail 🎉\r\n",
+        notes.replace("    A4", "      A4")
+    )
+}
+
+fn refresh(old: &OwnedEditSession, from: &str, to: &str) -> (OwnedEditSession, [SourceEdit; 1]) {
+    let start = old.text().find(from).unwrap();
+    let end = start + from.len();
+    let new = old.refresh_splice(start..end, to).unwrap();
+    (new, [(start..end, start..start + to.len())])
+}
+
+#[test]
+fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() {
+    let source = fixture();
+    let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let first = Proof::new(initial.project(), &initial).unwrap();
+    let owner = EditOwner::Track(0);
+    let (middle, _) = refresh(&initial, "1:1 - 2:1", "3:1 - 4:1");
+    let (last, _) = refresh(&middle, "3:1 - 4:1", "10:1 - 11:1");
+    take_proof_work();
+    let second = first
+        .revise(middle.project(), &initial, &middle, owner)
+        .unwrap();
+    let third = second
+        .revise(last.project(), &middle, &last, owner)
+        .unwrap();
+    let a = (initial.project(), initial.text());
+    let b = (last.project(), last.text());
+    let start = a.1.find("1:1 - 2:1").unwrap();
+    let ranges = [(start..start + 9, start..start + 11)];
+    proof::probe::take_typed_bytes();
+    let (forward, inverse) = local_pair(a, b, &ranges, owner, (&first, &third))
+        .unwrap()
+        .unwrap();
+    assert!(forward.starts_with(LOCAL_HEADER) && is_delta(&inverse));
+    assert_eq!(
+        take_proof_work(),
+        (
+            second.range(owner).unwrap().len() + third.range(owner).unwrap().len(),
+            2
+        )
+    );
+    let typed_bytes = serde_json::to_vec(&a.0.tracks[0]).unwrap().len()
+        + serde_json::to_vec(&b.0.tracks[0]).unwrap().len();
+    assert_eq!(proof::probe::take_typed_bytes(), typed_bytes);
+    assert_eq!(describe(&forward).unwrap(), super::super::changes(a.0, b.0));
+    for text in [initial.text(), last.text()] {
+        let proof = if text == initial.text() {
+            &first
+        } else {
+            &third
+        };
+        for index in [0, 12, start, text.len() - 2, text.len()] {
+            assert_eq!(
+                proof.utf16_at(text, index),
+                text.get(..index).map(|s| s.encode_utf16().count())
+            );
+        }
+    }
+    let provisional = local_inverse(b, a, &ranges, owner, (&third, &first))
+        .unwrap()
+        .unwrap();
+    assert_eq!(describe(&provisional).unwrap().changes, []);
+    let unproven = OwnedEditSession::open(last.text(), Default::default()).unwrap();
+    assert!(
+        first
+            .revise(last.project(), &initial, &unproven, owner)
+            .is_none()
+    );
+
+    let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
+    proof::probe::take_typed_bytes();
+    let mut cached = Some(first);
+    let (_, applied_ranges) = apply_cached(&forward, &mut typed, &mut text, &mut cached)
+        .unwrap()
+        .unwrap();
+    assert_eq!(applied_ranges, ranges);
+    assert_eq!((typed.clone(), text.as_str()), (b.0.clone(), b.1));
+    let (_, restored_ranges) = apply_cached(&inverse, &mut typed, &mut text, &mut cached)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored_ranges,
+        [(ranges[0].1.clone(), ranges[0].0.clone())]
+    );
+    assert_eq!((typed, text.as_str()), (a.0.clone(), a.1));
+    assert_eq!(proof::probe::take_typed_bytes(), 2 * typed_bytes);
+    assert_eq!(
+        take_proof_work(),
+        (
+            third.range(owner).unwrap().len() + second.range(owner).unwrap().len(),
+            2
+        )
+    );
+}
+
+#[test]
+fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
+    let initial = OwnedEditSession::open(&fixture(), Default::default()).unwrap();
+    let a = (initial.project(), initial.text());
+    let (next, ranges) = refresh(&initial, "C4 q", "D4 q // retouch 🎵");
+    let b = (next.project(), next.text());
+    let owner = EditOwner::Clip(0);
+    let first = Proof::new(a.0, &initial).unwrap();
+    let second = first.revise(b.0, &initial, &next, owner).unwrap();
+    let (local, _) = local_pair(a, b, &ranges, owner, (&first, &second))
+        .unwrap()
+        .unwrap();
+    let (legacy, _) = pair_with_ranges(a, b, &ranges).unwrap();
+    assert_eq!(describe(&local), describe(&legacy));
+    let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
+    apply(&local, &mut typed, &mut text).unwrap();
+    assert_eq!((&typed, text.as_str()), b);
+    verify_result(&local, b.0, b.1).unwrap();
+    verify_result(&legacy, b.0, b.1).unwrap();
+    for bytes in [&local, &legacy] {
+        let mut typed = a.0.clone();
+        let PlacedContent::Inline(inline) = &mut typed.tracks[1].make_mut().placements[0].content
+        else {
+            unreachable!()
+        };
+        let ClipContent::Instrument(clip) = &mut inline.make_mut().content else {
+            unreachable!()
+        };
+        clip.instruments[0].events[1700].id = EventId(10_000);
+        let mut text = a.1.to_owned();
+        assert_eq!(
+            apply(bytes, &mut typed, &mut text).unwrap_err(),
+            "Clip history base changed"
+        );
+        let mut typed = a.0.clone();
+        let mut text = a.1.replace("exact tail", "other tail");
+        assert_eq!(
+            apply(bytes, &mut typed, &mut text).unwrap_err(),
+            "Clip history base changed"
+        );
+        assert!(verify_result(bytes, b.0, &b.1.replace("exact tail", "other tail")).is_err());
+    }
+
+    let mut bad = decode_local(&local).unwrap();
+    bad.text[0].insert = "E4 q".into();
+    let malformed = encode_version(LOCAL_HEADER, &bad).unwrap();
+    let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
+    let mut cached = Some(first);
+    assert!(apply_cached(&malformed, &mut typed, &mut text, &mut cached).is_err());
+    assert_eq!((&typed, text.as_str()), a);
+    assert!(cached.is_some());
+    assert!(
+        apply_cached(&legacy, &mut typed, &mut text, &mut cached)
+            .unwrap()
+            .is_none()
+    );
+    assert!(cached.is_none());
+    assert_eq!((&typed, text.as_str()), b);
+}
+
+#[test]
+fn scoped_history_rejects_typed_owner_corruption_even_when_source_and_ids_match() {
+    let source = fixture().replace("name: a", "name: a, trim: -0dB");
+    let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let (next, ranges) = refresh(&initial, "1:1 - 2:1", "3:1 - 4:1");
+    let old = initial.project();
+    let new = next.project();
+    assert!(matches!(
+        old.tracks[0].placements[0].trim,
+        Some(Level::Db(level)) if level.is_sign_negative()
+    ));
+    let owner = EditOwner::Track(0);
+    let first = Proof::new(old, &initial).unwrap();
+    let second = first.revise(new, &initial, &next, owner).unwrap();
+    let (forward, _) = local_pair(
+        (old, initial.text()),
+        (new, next.text()),
+        &ranges,
+        owner,
+        (&first, &second),
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut typed = old.clone();
+    typed.tracks[0].make_mut().placements[0].trim = Some(Level::Db(0.0));
+    assert_eq!(&typed, old);
+    let mut text = initial.text().to_owned();
+    let mut cache = Some(first);
+    assert_eq!(
+        apply_cached(&forward, &mut typed, &mut text, &mut cache).unwrap_err(),
+        "Clip history base changed"
+    );
+
+    let mut disguised = new.clone();
+    disguised.tracks[0].make_mut().name = "altered".into();
+    let mut patch = decode_local(&forward).unwrap();
+    patch.project = LocalEdit::between(old, &disguised, owner).unwrap();
+    let malformed = encode_version(LOCAL_HEADER, &patch).unwrap();
+    let mut typed = old.clone();
+    assert!(apply_cached(&malformed, &mut typed, &mut text, &mut cache).is_err());
+    assert_eq!((&typed, text.as_str()), (old, initial.text()));
+    assert!(verify_result(&forward, &disguised, next.text()).is_err());
+
+    apply_cached(&forward, &mut typed, &mut text, &mut cache).unwrap();
+    assert_eq!((&typed, text.as_str()), (new, next.text()));
+}
+
+#[test]
+fn scoped_placement_history_restores_signed_zero() {
+    let source = fixture().replace("name: a", "name: a, trim: -0dB");
+    let old = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let (new, ranges) = refresh(&old, "-0dB", "0dB");
+    let owner = EditOwner::Track(0);
+    let first = Proof::new(old.project(), &old).unwrap();
+    let second = first.revise(new.project(), &old, &new, owner).unwrap();
+    let (forward, inverse) = local_pair(
+        (old.project(), old.text()),
+        (new.project(), new.text()),
+        &ranges,
+        owner,
+        (&first, &second),
+    )
+    .unwrap()
+    .unwrap();
+    let mut typed = old.project().clone();
+    let mut source = old.text().to_owned();
+    let mut cache = Some(first);
+    for (bytes, negative, text) in [(&forward, false, new.text()), (&inverse, true, old.text())] {
+        apply_cached(bytes, &mut typed, &mut source, &mut cache).unwrap();
+        assert_eq!(source, text);
+        assert!(matches!(
+            typed.tracks[0].placements[0].trim,
+            Some(Level::Db(level)) if level.is_sign_negative() == negative
+        ));
+    }
+}

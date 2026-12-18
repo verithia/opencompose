@@ -126,8 +126,20 @@ fn retain_inside(old: &str, new: &str, span: Range<usize>, mut append: impl FnMu
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIFF_BYTES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+pub(in crate::state::clip_document) fn take_diff_bytes() -> usize {
+    DIFF_BYTES.replace(0)
+}
+
 /// Aligned UTF-8 byte ranges in both sources. Unlisted spans are identical.
 pub(crate) fn source_edits(old: &str, new: &str) -> Vec<Span> {
+    #[cfg(test)]
+    DIFF_BYTES.set(DIFF_BYTES.get() + old.len() + new.len());
     let (before, after) = trim_changed(old, new);
     let broad_cost = before.len() + after.len();
     if broad_cost == 0 {

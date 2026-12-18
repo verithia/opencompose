@@ -447,24 +447,20 @@ async fn apply_clip_source(
     expected_revision: u64,
     state: &AppState,
 ) -> Result<EditReply, String> {
-    let (base, previous, source) = {
+    let (base, previous, input) = {
         let inner = state.lock_inner();
         inner.refuse_in_transaction()?;
         if inner.revision != expected_revision {
             return Err(source_edit::STALE.into());
         }
-        let previous = &inner
+        let previous = inner
             .authored
             .as_ref()
-            .ok_or("Open a clip project first.")?
-            .project;
-        let source = source_edit::resolve(&inner, source, source_patch)?;
-        (DocumentBase::capture(&inner), previous.clone(), source)
+            .ok_or("Open a clip project first.")?;
+        let input = source_edit::ClipInput::capture(&inner, source, source_patch)?;
+        (DocumentBase::capture(&inner), previous.clone(), input)
     };
-    let next = run_blocking(move || {
-        crate::state::clip_document::Candidate::parse_edit(source, &previous).map_err(|e| e.message)
-    })
-    .await?;
+    let next = run_blocking(move || input.prepare(&previous)).await?;
     let mut inner = state.lock_inner();
     if !base.matches(&inner) {
         return Err(source_edit::STALE.into());
@@ -1520,11 +1516,12 @@ fn publish_locked(
     inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.project_file = request.published_fingerprint.clone();
     if request.is_authored() {
-        inner.saved_clip.replace(
+        inner.saved_clip.record(
             request
                 .file_sha
                 .clone()
                 .map(|hash| (request.save_path.clone(), hash)),
+            inner.authored.as_ref().and_then(|doc| doc.source_key()),
         );
     }
     if let Some(lock) = request.target_lock.take() {

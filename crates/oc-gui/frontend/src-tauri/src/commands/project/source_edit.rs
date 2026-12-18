@@ -4,7 +4,10 @@ use super::{AppStateInner, DocumentBase};
 use crate::project_ownership::project_source_limit;
 use serde::Deserialize;
 
-use crate::state::clip_document::MAX_TEXT_EDITS;
+use crate::state::clip_document::{
+    Candidate, ClipDocument, ClipSession, EditSource, MAX_TEXT_EDITS, SourcePatch as BytePatch,
+};
+use oc_dsl::authored::{EditOwner, IdentityAnchor};
 const INVALID: &str = "Invalid source edit";
 pub(super) const STALE: &str = "The document changed. Reload before applying.";
 
@@ -18,6 +21,72 @@ pub struct SourcePatch {
     edits: Vec<(usize, usize, String)>,
 }
 
+pub(super) enum ClipInput {
+    Whole(String),
+    Relative(EditSource, SourcePatch),
+}
+
+impl ClipInput {
+    pub(super) fn capture(
+        inner: &AppStateInner,
+        source: Option<String>,
+        patch: Option<SourcePatch>,
+    ) -> Result<Self, String> {
+        if let Some(patch) = patch {
+            if source.is_some() {
+                return Err(INVALID.into());
+            }
+            patch.check(inner)?;
+            return Ok(Self::Relative(EditSource::capture(inner), patch));
+        }
+        source.map(Self::Whole).ok_or_else(|| INVALID.into())
+    }
+
+    pub(super) fn prepare(self, previous: &ClipDocument) -> Result<Candidate, String> {
+        let (source, patch) = match self {
+            Self::Relative(source, patch) => (source, patch),
+            Self::Whole(text) => {
+                return Candidate::parse_edit(text, &previous.project).map_err(|e| e.message);
+            }
+        };
+        let session = previous
+            .session
+            .as_ref()
+            .filter(|s| s.readback(&source).is_some());
+        let (changes, _) = patch.ranges(&source, session)?;
+        if changes.is_empty() {
+            return Candidate::parse_edit(source.to_string(), &previous.project)
+                .map_err(|e| e.message);
+        }
+        let patch = BytePatch::new(&source, changes).ok_or(INVALID)?;
+        Candidate::parse_edit_in_session(
+            patch,
+            previous,
+            &source,
+            |reader, owner| {
+                // Free typing has no explicit identity anchor. Use the same
+                // name pairing as full reconciliation, never force a rename.
+                let old = &previous.project;
+                let new = reader.project();
+                match owner {
+                    EditOwner::Track(i) => {
+                        let (a, b) = (old.tracks.get(i)?, new.tracks.get(i)?);
+                        (a.name == b.name).then_some(IdentityAnchor::Track(a.id, b.id))
+                    }
+                    EditOwner::Clip(i) => {
+                        let (a, b) = (old.clips.get(i)?, new.clips.get(i)?);
+                        (a.name == b.name).then_some(IdentityAnchor::Clip(a.id, b.id))
+                    }
+                }
+            },
+            |_| Ok(None),
+        )
+        .map_err(|e| e.message)
+    }
+}
+
+type ByteChanges = Vec<(std::ops::Range<usize>, String)>;
+
 pub(super) fn resolve(
     inner: &AppStateInner,
     source: Option<String>,
@@ -26,11 +95,7 @@ pub(super) fn resolve(
     match (source, patch) {
         (Some(source), None) => Ok(source),
         (None, Some(patch)) => {
-            inner.refuse_in_transaction()?;
-            inner.refuse_in_preview()?;
-            if !patch.base.matches(inner) {
-                return Err(STALE.into());
-            }
+            patch.check(inner)?;
             patch.apply(&inner.dsl_source)
         }
         _ => Err(INVALID.into()),
@@ -38,7 +103,19 @@ pub(super) fn resolve(
 }
 
 impl SourcePatch {
-    fn apply(self, before: &str) -> Result<String, String> {
+    fn check(&self, inner: &AppStateInner) -> Result<(), String> {
+        inner.refuse_in_transaction()?;
+        inner.refuse_in_preview()?;
+        if !self.base.matches(inner) {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+    fn ranges(
+        self,
+        before: &str,
+        session: Option<&ClipSession>,
+    ) -> Result<(ByteChanges, usize), String> {
         if self.edits.len() > MAX_TEXT_EDITS {
             return Err(INVALID.into());
         }
@@ -47,6 +124,13 @@ impl SourcePatch {
         let mut units = 0;
         let mut original = before.chars();
         let mut advance = |target: usize| -> Result<usize, String> {
+            if let Some((prior, byte)) = session.and_then(|s| s.utf16_cursor(target))
+                && prior > units
+            {
+                units = prior;
+                cursor = byte;
+                original = before.get(cursor..).ok_or(INVALID)?.chars();
+            }
             while units < target {
                 let ch = original.next().ok_or(INVALID)?;
                 units += ch.len_utf16();
@@ -70,10 +154,17 @@ impl SourcePatch {
                 .ok_or(INVALID)?;
             scans.push((bytes, insert));
         }
-        if end + original.map(char::len_utf16).sum::<usize>() != self.source_units || length > limit
-        {
+        let total = session
+            .and_then(|s| s.utf16_at(before, before.len()))
+            .unwrap_or_else(|| end + original.map(char::len_utf16).sum::<usize>());
+        if total != self.source_units || length > limit {
             return Err(INVALID.into());
         }
+        Ok((scans, length))
+    }
+
+    fn apply(self, before: &str) -> Result<String, String> {
+        let (scans, length) = self.ranges(before, None)?;
         let mut source = String::with_capacity(length);
         let mut cursor = 0;
         for (bytes, insert) in scans {
@@ -90,6 +181,78 @@ impl SourcePatch {
 mod tests {
     use super::*;
     use crate::state::AppState;
+
+    #[test]
+    fn indexed_source_patch_uses_utf16_boundaries_and_the_existing_clip() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let before = format!(
+            "// {}\r\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n@clip c\r\n  - voice | preset: p\r\n    C4 q\r\n    D4 q\r\n@track Keys\r\n  clip: c [0 - 1]\r\n",
+            "🎼".repeat(4096)
+        );
+        crate::commands::install_clip_project(
+            &mut inner,
+            directory.path().join("Input.ocp"),
+            Candidate::parse(before.clone()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let make = |edits| SourcePatch {
+            base: DocumentBase::capture(&inner),
+            source_units: before.encode_utf16().count(),
+            edits,
+        };
+        let first = before.find("C4").unwrap();
+        let next = first + "C4 ".len();
+        let start = before[..first].encode_utf16().count();
+        let input = ClipInput::capture(
+            &inner,
+            None,
+            Some(make(vec![
+                (start, 1, "E".into()),
+                (next - first - 1, 1, "h".into()),
+            ])),
+        )
+        .unwrap();
+        let doc = inner.authored.as_ref().unwrap();
+        let work = oc_dsl::probe::scope();
+        let new = input.prepare(doc).unwrap();
+        assert_eq!(new.document.local_edit_from(doc).unwrap().1.len(), 2);
+        assert!(work.parsed_bytes() < 256);
+        let expected = before.replace("C4 q", "E4 h");
+        let cold = Candidate::parse_edit(expected.clone(), &doc.project).unwrap();
+        assert_eq!(new.source, expected);
+        assert_eq!(new.document.project, cold.document.project);
+        assert_eq!(new.score, cold.score);
+        // Two adjacent note replacements cannot be paired unambiguously.
+        // The indexed path must reject the same edit as the cold reader.
+        let ambiguous = before.replace("C4", "E4").replace("D4", "F4");
+        let cold_error = Candidate::parse_edit(ambiguous, &doc.project)
+            .err()
+            .unwrap();
+        let second = before.find("D4").unwrap();
+        let edit = make(vec![
+            (start, 1, "E".into()),
+            (second - first - 1, 1, "F".into()),
+        ]);
+        let indexed = ClipInput::capture(&inner, None, Some(edit)).unwrap();
+        assert_eq!(indexed.prepare(doc).err().unwrap(), cold_error.message);
+        for invalid in [4, usize::MAX] {
+            let bad = ClipInput::capture(&inner, None, Some(make(vec![(invalid, 1, "E".into())])))
+                .unwrap();
+            assert!(bad.prepare(doc).is_err());
+        }
+        let mut wrong = make(vec![(start, 1, "E".into())]);
+        wrong.source_units += 1;
+        assert!(
+            ClipInput::capture(&inner, None, Some(wrong))
+                .unwrap()
+                .prepare(doc)
+                .is_err()
+        );
+    }
 
     #[test]
     fn source_patch_applies_disjoint_utf16_splices_and_rejects_invalid_splits() {

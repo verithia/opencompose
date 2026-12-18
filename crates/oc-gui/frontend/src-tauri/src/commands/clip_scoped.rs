@@ -322,9 +322,8 @@ fn stage_local_clip(
     let readback = session.readback(source)?;
     let text = serialize_clip(project, index).ok()?;
     let canonical = parse_document(&text).ok()?;
-    let original = readback.document(source)?;
-    let source = changes.merge_local(&original, &canonical, index).ok()?;
-    Candidate::from_local_clip(project, session, source, index)
+    let patch = changes.merge_local(readback, &canonical, index).ok()?;
+    Candidate::from_local_clip(project, session, &patch, index)
 }
 
 pub(super) async fn edit(
@@ -384,7 +383,7 @@ pub(super) async fn edit_staged<Permit>(
         (
             document.project.clone(),
             document.session.clone(),
-            inner.dsl_source.clone(),
+            crate::state::clip_document::EditSource::capture(&inner),
             project_root(&inner),
         )
     };

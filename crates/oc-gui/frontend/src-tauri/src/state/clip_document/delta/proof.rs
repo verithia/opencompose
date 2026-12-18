@@ -1,0 +1,646 @@
+//! Persistent integrity stamps for exact source and authored identities.
+use super::{INVALID, Result, Stamp, subtrees::EditedDeclaration};
+use oc_dsl::{
+    authored::{
+        ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent, Project,
+        TrackRow,
+    },
+    change::{Change, ChangeSet, MAX_CHANGES},
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::{BufWriter, Write},
+    ops::Range,
+    sync::Arc,
+};
+
+struct HashWriter(Sha256);
+
+impl Write for HashWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        probe::typed_bytes(bytes.len());
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Size {
+    bytes: usize,
+    utf16: usize,
+}
+
+#[derive(Debug)]
+struct Node {
+    digest: Stamp,
+    size: Size,
+    count: usize,
+    children: Option<(Arc<Self>, Arc<Self>)>,
+}
+
+impl Node {
+    fn leaf(digest: Stamp, size: Size) -> Arc<Self> {
+        Arc::new(Self {
+            digest,
+            size,
+            count: 1,
+            children: None,
+        })
+    }
+
+    fn branch(left: Arc<Self>, right: Arc<Self>) -> Arc<Self> {
+        let mut digest = Sha256::new();
+        digest.update(b"branch");
+        digest.update(left.digest);
+        digest.update(right.digest);
+        Arc::new(Self {
+            digest: digest.finalize().into(),
+            size: Size {
+                bytes: left.size.bytes + right.size.bytes,
+                utf16: left.size.utf16 + right.size.utf16,
+            },
+            count: left.count + right.count,
+            children: Some((left, right)),
+        })
+    }
+
+    fn build(leaves: &[Arc<Self>]) -> Arc<Self> {
+        match leaves {
+            [leaf] => Arc::clone(leaf),
+            _ => {
+                let (left, right) = leaves.split_at(leaves.len() / 2);
+                Self::branch(Self::build(left), Self::build(right))
+            }
+        }
+    }
+
+    fn replace(&self, index: usize, leaf: Arc<Self>) -> Arc<Self> {
+        let Some((left, right)) = &self.children else {
+            return leaf;
+        };
+        if index < left.count {
+            Self::branch(left.replace(index, leaf), Arc::clone(right))
+        } else {
+            Self::branch(Arc::clone(left), right.replace(index - left.count, leaf))
+        }
+    }
+
+    fn range(&self, index: usize) -> Range<usize> {
+        fn start_and_len(node: &Node, index: usize) -> (usize, usize) {
+            let Some((left, right)) = &node.children else {
+                return (0, node.size.bytes);
+            };
+            if index < left.count {
+                start_and_len(left, index)
+            } else {
+                let (start, len) = start_and_len(right, index - left.count);
+                (left.size.bytes + start, len)
+            }
+        }
+        let (start, len) = start_and_len(self, index);
+        start..start + len
+    }
+
+    fn same_except(a: &Arc<Self>, b: &Arc<Self>, index: usize) -> bool {
+        if Arc::ptr_eq(a, b) {
+            return true;
+        }
+        match (&a.children, &b.children) {
+            (Some((al, ar)), Some((bl, br))) if index < al.count => {
+                Arc::ptr_eq(ar, br) && Self::same_except(al, bl, index)
+            }
+            (Some((al, ar)), Some((bl, br))) => {
+                Arc::ptr_eq(al, bl) && Self::same_except(ar, br, index - al.count)
+            }
+            (None, None) => index == 0,
+            _ => false,
+        }
+    }
+}
+
+fn source_leaf(text: &str) -> Arc<Node> {
+    #[cfg(test)]
+    probe::source_bytes(text.len());
+    let mut digest = Sha256::new();
+    digest.update(b"source");
+    digest.update((text.len() as u64).to_le_bytes());
+    digest.update(text);
+    let utf16 = if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    };
+    Node::leaf(
+        digest.finalize().into(),
+        Size {
+            bytes: text.len(),
+            utf16,
+        },
+    )
+}
+
+// Lengths and tags delimit each identity's owner and the ordered child lists.
+// Reference identities also affect replay, even when the spelling is unchanged.
+struct Ids(Sha256);
+
+impl Ids {
+    fn tag(&mut self, tag: u8) {
+        self.0.update([tag]);
+    }
+
+    fn number(&mut self, id: u64) {
+        self.0.update(id.to_le_bytes());
+    }
+
+    fn count(&mut self, count: usize) {
+        self.number(count as u64);
+    }
+
+    fn effects(&mut self, effects: &[Effect]) {
+        self.count(effects.len());
+        for effect in effects {
+            self.number(effect.id.0);
+        }
+    }
+
+    fn clip(&mut self, clip: &ClipDefinition) {
+        self.number(clip.id.0);
+        match &clip.content {
+            ClipContent::Instrument(clip) => {
+                self.tag(0);
+                self.count(clip.instruments.len());
+                for part in &clip.instruments {
+                    self.number(part.id.0);
+                    self.count(part.events.len());
+                    for event in &part.events {
+                        self.number(event.id.0);
+                    }
+                }
+                self.count(clip.outputs.len());
+                for output in &clip.outputs {
+                    self.number(output.id.0);
+                    self.number(output.instrument.0);
+                }
+            }
+            ClipContent::Automation(clip) => {
+                self.tag(1);
+                self.count(clip.points.len());
+                for point in &clip.points {
+                    self.number(point.id.0);
+                }
+            }
+            ClipContent::Sample(_) => self.tag(2),
+        }
+    }
+
+    fn track(&mut self, track: &TrackRow) {
+        self.number(track.id.0);
+        self.count(track.placements.len());
+        for placement in &track.placements {
+            self.number(placement.id.0);
+            match &placement.content {
+                PlacedContent::Shared(clip) => {
+                    self.tag(0);
+                    // Zero is reserved and cannot be assigned to a clip.
+                    self.number(clip.id.map_or(0, |id| id.0));
+                }
+                PlacedContent::Inline(clip) => {
+                    self.tag(1);
+                    self.clip(clip);
+                }
+            }
+        }
+    }
+}
+
+fn identity_leaf(domain: &[u8], write: impl FnOnce(&mut Ids)) -> Arc<Node> {
+    #[cfg(test)]
+    probe::identity_owner();
+    let mut ids = Ids(Sha256::new());
+    ids.0.update(b"identity");
+    ids.0.update(domain);
+    write(&mut ids);
+    Node::leaf(ids.0.finalize().into(), Size::default())
+}
+
+fn track_leaf(track: &TrackRow) -> Arc<Node> {
+    identity_leaf(b"track", |ids| ids.track(track))
+}
+
+fn clip_leaf(clip: &ClipDefinition) -> Arc<Node> {
+    identity_leaf(b"clip", |ids| ids.clip(clip))
+}
+
+fn identity_tree(project: &Project) -> Arc<Node> {
+    let mut leaves = Vec::new();
+    leaves.extend(project.tracks.iter().map(|track| track_leaf(track)));
+    leaves.extend(project.clips.iter().map(|clip| clip_leaf(clip)));
+    leaves.extend(project.presets.iter().map(|preset| {
+        identity_leaf(b"preset", |ids| {
+            ids.number(preset.id.0);
+            ids.count(preset.effects.len());
+            for group in &preset.effects {
+                ids.effects(&group.chain);
+            }
+        })
+    }));
+    leaves.extend(project.buses.iter().map(|bus| {
+        identity_leaf(b"bus", |ids| {
+            ids.number(bus.id.0);
+            ids.effects(&bus.effects);
+        })
+    }));
+    leaves.extend(project.placement_groups.iter().map(|group| {
+        identity_leaf(b"group", |ids| {
+            ids.number(group.id.0);
+            ids.count(group.members.len());
+            for id in &group.members {
+                ids.number(id.0);
+            }
+        })
+    }));
+    leaves.push(identity_leaf(b"master", |ids| {
+        ids.tag(u8::from(project.master.is_some()));
+        if let Some(master) = &project.master {
+            ids.effects(&master.effects);
+        }
+    }));
+    Node::build(&leaves)
+}
+
+#[derive(Debug)]
+struct Layout {
+    tracks: Vec<usize>,
+    clips: Vec<usize>,
+    clip_by_name: HashMap<String, usize>,
+    row_references: Vec<BTreeSet<usize>>,
+    clip_users: Vec<Vec<usize>>,
+}
+
+fn row_references(row: &TrackRow, clips: &HashMap<String, usize>) -> BTreeSet<usize> {
+    row.placements
+        .iter()
+        .filter_map(|placement| match &placement.content {
+            PlacedContent::Shared(reference) => clips.get(&reference.name).copied(),
+            PlacedContent::Inline(_) => None,
+        })
+        .collect()
+}
+
+impl Layout {
+    fn new(project: &Project, reader: &OwnedEditSession, ranges: &[Range<usize>]) -> Option<Self> {
+        let find = |owner| {
+            let span = reader.owner_range(owner)?;
+            let index = ranges
+                .binary_search_by_key(&span.start, |range| range.start)
+                .ok()?;
+            (ranges[index] == span).then_some(index)
+        };
+        let tracks = (0..project.tracks.len())
+            .map(|row| find(EditOwner::Track(row)))
+            .collect::<Option<_>>()?;
+        let clips = (0..project.clips.len())
+            .map(|slot| find(EditOwner::Clip(slot)))
+            .collect::<Option<_>>()?;
+        let clip_by_name = project
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(slot, clip)| (clip.name.clone(), slot))
+            .collect();
+        let mut clip_users = vec![Vec::new(); project.clips.len()];
+        let row_references = project
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let refs = row_references(row, &clip_by_name);
+                for &clip in &refs {
+                    clip_users[clip].push(index);
+                }
+                refs
+            })
+            .collect();
+        Some(Self {
+            tracks,
+            clips,
+            clip_by_name,
+            row_references,
+            clip_users,
+        })
+    }
+
+    fn slots(&self, owner: EditOwner) -> Option<(usize, usize)> {
+        match owner {
+            EditOwner::Track(row) => Some((*self.tracks.get(row)?, row)),
+            EditOwner::Clip(slot) => Some((*self.clips.get(slot)?, self.tracks.len() + slot)),
+        }
+    }
+
+    fn track_leaf(&self, row: usize, track: &TrackRow) -> Option<Arc<Node>> {
+        (row_references(track, &self.clip_by_name) == *self.row_references.get(row)?)
+            .then(|| track_leaf(track))
+    }
+
+    fn clip_leaf(&self, slot: usize, clip: &ClipDefinition) -> Option<Arc<Node>> {
+        (self.clip_by_name.get(&clip.name) == Some(&slot)).then(|| clip_leaf(clip))
+    }
+}
+
+/// An immutable receipt for the active reader's exact source and the session's
+/// typed identities. An edit shares every untouched branch with its base.
+#[derive(Clone, Debug)]
+pub(in crate::state::clip_document) struct Proof {
+    source: Arc<Node>,
+    identities: Arc<Node>,
+    layout: Arc<Layout>,
+    reader: Option<OwnedEditSession>,
+}
+
+impl Proof {
+    pub(in crate::state::clip_document) fn new(
+        project: &Project,
+        reader: &OwnedEditSession,
+    ) -> Option<Self> {
+        if project.tracks.len() != reader.project().tracks.len()
+            || project.clips.len() != reader.project().clips.len()
+        {
+            return None;
+        }
+        let text = reader.text();
+        let ranges: Vec<_> = reader.declaration_ranges().collect();
+        let layout = Arc::new(Layout::new(project, reader, &ranges)?);
+        let mut end = 0;
+        let mut leaves = Vec::with_capacity(ranges.len().max(1));
+        for range in ranges {
+            if range.start != end {
+                return None;
+            }
+            end = range.end;
+            leaves.push(source_leaf(text.get(range)?));
+        }
+        if end != text.len() {
+            return None;
+        }
+        if leaves.is_empty() {
+            leaves.push(source_leaf(""));
+        }
+        Some(Self {
+            source: Node::build(&leaves),
+            identities: identity_tree(project),
+            layout,
+            reader: Some(reader.clone()),
+        })
+    }
+
+    pub(in crate::state::clip_document) fn revise(
+        &self,
+        project: &Project,
+        old_reader: &OwnedEditSession,
+        new_reader: &OwnedEditSession,
+        owner: EditOwner,
+    ) -> Option<Self> {
+        if !self.reader.as_ref()?.same_snapshot(old_reader)
+            || !new_reader.refreshed_from(old_reader, owner)
+        {
+            return None;
+        }
+        let old = self.range(owner)?;
+        let new = new_reader.owner_range(owner)?;
+        if old.start != new.start
+            || old_reader.text().len().checked_sub(old.end)?
+                != new_reader.text().len().checked_sub(new.end)?
+        {
+            return None;
+        }
+        let ids = match owner {
+            EditOwner::Track(row) => self.layout.track_leaf(row, project.tracks.get(row)?)?,
+            EditOwner::Clip(slot) => self.layout.clip_leaf(slot, project.clips.get(slot)?)?,
+        };
+        let mut proof = self.replace(owner, new_reader.text().get(new)?, ids)?;
+        proof.reader = Some(new_reader.clone());
+        Some(proof)
+    }
+
+    pub(in crate::state::clip_document) fn range(&self, owner: EditOwner) -> Option<Range<usize>> {
+        Some(self.source.range(self.layout.slots(owner)?.0))
+    }
+
+    pub(in crate::state::clip_document) fn same_except(
+        &self,
+        other: &Self,
+        owner: EditOwner,
+    ) -> bool {
+        Arc::ptr_eq(&self.layout, &other.layout)
+            && self.layout.slots(owner).is_some_and(|(source, ids)| {
+                Node::same_except(&self.source, &other.source, source)
+                    && Node::same_except(&self.identities, &other.identities, ids)
+            })
+    }
+
+    pub(in crate::state::clip_document) fn same_source(&self, other: &Self) -> bool {
+        self.source.size.bytes == other.source.size.bytes
+            && self.source.digest == other.source.digest
+    }
+
+    pub(in crate::state::clip_document) fn source_key(&self) -> [u8; 32] {
+        self.source.digest
+    }
+
+    fn owner_stamp(&self, owner: EditOwner, value: &impl Serialize) -> Result<Stamp> {
+        let mut digest = Sha256::new();
+        digest.update(b"oc-clip-history-v4");
+        digest.update(self.source.digest);
+        digest.update(self.identities.digest);
+        let (tag, slot) = match owner {
+            EditOwner::Track(row) => (0, row),
+            EditOwner::Clip(slot) => (1, slot),
+        };
+        digest.update([tag]);
+        digest.update((slot as u64).to_le_bytes());
+        // The typed patch also commits the declaration's exact wire values.
+        // Semantic equality can hide signed zero and position spellings.
+        let mut writer = HashWriter(digest);
+        {
+            let mut buffer = BufWriter::new(&mut writer);
+            serde_json::to_writer(&mut buffer, value).map_err(|error| error.to_string())?;
+            buffer.flush().map_err(|error| error.to_string())?;
+        }
+        Ok(writer.0.finalize().into())
+    }
+
+    pub(super) fn project_stamp(&self, project: &Project, owner: EditOwner) -> Result<Stamp> {
+        match owner {
+            EditOwner::Track(row) => {
+                self.owner_stamp(owner, project.tracks.get(row).ok_or(INVALID)?)
+            }
+            EditOwner::Clip(slot) => {
+                self.owner_stamp(owner, project.clips.get(slot).ok_or(INVALID)?)
+            }
+        }
+    }
+
+    pub(super) fn edited_stamp(&self, edited: &EditedDeclaration) -> Result<Stamp> {
+        match edited {
+            EditedDeclaration::Track(row, track) => self.owner_stamp(EditOwner::Track(*row), track),
+            EditedDeclaration::Clip(slot, clip) => self.owner_stamp(EditOwner::Clip(*slot), clip),
+        }
+    }
+
+    pub(super) fn source_len(&self) -> usize {
+        self.source.size.bytes
+    }
+
+    pub(in crate::state::clip_document) fn utf16_at(
+        &self,
+        source: &str,
+        byte: usize,
+    ) -> Option<usize> {
+        if source.len() != self.source_len() || !source.is_char_boundary(byte) {
+            return None;
+        }
+        let mut node = &*self.source;
+        let mut offset = Size::default();
+        while let Some((left, right)) = &node.children {
+            let end = offset.bytes + left.size.bytes;
+            if byte < end {
+                node = left;
+            } else if byte == end {
+                return Some(offset.utf16 + left.size.utf16);
+            } else {
+                offset.bytes = end;
+                offset.utf16 += left.size.utf16;
+                node = right;
+            }
+        }
+        let units = if byte == offset.bytes + node.size.bytes {
+            node.size.utf16
+        } else {
+            source.get(offset.bytes..byte)?.encode_utf16().count()
+        };
+        Some(offset.utf16 + units)
+    }
+
+    /// Jump directly to the declaration containing a UTF-16 offset.
+    /// The caller may already have advanced inside it for a previous edit.
+    pub(in crate::state::clip_document) fn utf16_cursor(
+        &self,
+        units: usize,
+    ) -> Option<(usize, usize)> {
+        let mut node = &*self.source;
+        if units > node.size.utf16 {
+            return None;
+        }
+        let mut offset = Size::default();
+        while let Some((left, right)) = &node.children {
+            if units < offset.utf16 + left.size.utf16 {
+                node = left;
+            } else {
+                offset.bytes += left.size.bytes;
+                offset.utf16 += left.size.utf16;
+                node = right;
+            }
+        }
+        Some((offset.utf16, offset.bytes))
+    }
+
+    fn replace(&self, owner: EditOwner, text: &str, ids: Arc<Node>) -> Option<Self> {
+        let (source, identity) = self.layout.slots(owner)?;
+        Some(Self {
+            source: self.source.replace(source, source_leaf(text)),
+            identities: self.identities.replace(identity, ids),
+            layout: Arc::clone(&self.layout),
+            reader: None,
+        })
+    }
+
+    pub(super) fn replay(&self, edited: &EditedDeclaration, text: &str) -> Option<Self> {
+        let (owner, ids) = match edited {
+            EditedDeclaration::Track(row, track) => {
+                (EditOwner::Track(*row), self.layout.track_leaf(*row, track)?)
+            }
+            EditedDeclaration::Clip(slot, clip) => {
+                (EditOwner::Clip(*slot), self.layout.clip_leaf(*slot, clip)?)
+            }
+        };
+        self.replace(owner, text, ids)
+    }
+
+    pub(super) fn describe(&self, a: &Project, b: &Project, owner: EditOwner) -> Option<ChangeSet> {
+        let mut changes = Vec::new();
+        let mut more = 0;
+        match owner {
+            EditOwner::Track(row) => {
+                let (old, new) = (a.tracks.get(row)?, b.tracks.get(row)?);
+                if old.name != new.name {
+                    changes.push(Change::TrackRemoved {
+                        track: old.name.clone(),
+                    });
+                    changes.push(Change::TrackAdded {
+                        track: new.name.clone(),
+                    });
+                } else if old.placements != new.placements {
+                    changes.push(Change::ClipsEdited {
+                        track: new.name.clone(),
+                        span: None,
+                    });
+                } else if old != new {
+                    changes.push(Change::TrackChanged {
+                        track: new.name.clone(),
+                    });
+                }
+            }
+            EditOwner::Clip(slot) if a.clips.get(slot)? != b.clips.get(slot)? => {
+                let users = self.layout.clip_users.get(slot)?;
+                more = users.len().saturating_sub(MAX_CHANGES) as u32;
+                for &row in users.iter().take(MAX_CHANGES) {
+                    changes.push(Change::ClipsEdited {
+                        track: b.tracks.get(row)?.name.clone(),
+                        span: None,
+                    });
+                }
+            }
+            EditOwner::Clip(_) => {}
+        }
+        Some(ChangeSet { changes, more })
+    }
+}
+
+#[cfg(test)]
+pub(super) mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+        static TYPED_BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::state::clip_document) fn source_bytes(bytes: usize) {
+        let (source, owners) = WORK.get();
+        WORK.set((source + bytes, owners));
+    }
+
+    pub(super) fn identity_owner() {
+        let (source, owners) = WORK.get();
+        WORK.set((source, owners + 1));
+    }
+
+    pub(in crate::state::clip_document) fn take() -> (usize, usize) {
+        WORK.replace((0, 0))
+    }
+
+    pub(super) fn typed_bytes(bytes: usize) {
+        TYPED_BYTES.set(TYPED_BYTES.get() + bytes);
+    }
+
+    pub(in crate::state::clip_document) fn take_typed_bytes() -> usize {
+        TYPED_BYTES.replace(0)
+    }
+}
