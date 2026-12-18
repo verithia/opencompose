@@ -781,3 +781,80 @@ fn a_local_note_edit_keeps_external_detectors_and_control_links() {
         assert_eq!(pitches[0].to_midi(), [69, 75][index]);
     }
 }
+
+#[test]
+fn installed_definition_note_gesture_retains_playback_only_without_placement_uses() {
+    use crate::commands::install_clip_project;
+
+    let song = concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip spare\n  - voice | preset: p\n    C4 q\n",
+        "@clip playing\n  - voice | preset: p\n    G4 q\n",
+        "@track row\n  clip: playing [0 - 1]\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    for muted_use in [false, true] {
+        let source = if muted_use {
+            format!("{song}  clip: spare [1 - 2], mute\n")
+        } else {
+            song.to_owned()
+        };
+        let state = AppState::new();
+        let (base, request, tracks) = {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                dir.path().join(format!("Note-{muted_use}.ocp")),
+                Candidate::parse(source.clone()).unwrap(),
+                true,
+            )
+            .unwrap();
+            let project = &inner.authored.as_ref().unwrap().project;
+            let instrument = first(project);
+            let request = NoteRequest {
+                placement_id: None,
+                clip_id: Some(project.clips[0].id),
+                instrument_id: instrument.id,
+                scope: Scope::Definition,
+                change: Change::Update {
+                    event_id: instrument.events[0].id,
+                    member: 0,
+                    pitch: Some(62),
+                    pad: None,
+                    start: None,
+                    duration: None,
+                    velocity: None,
+                },
+            };
+            (
+                Base::capture(&inner),
+                request,
+                inner.project.tracks.as_ptr(),
+            )
+        };
+        let work = oc_dsl::probe::scope();
+        let expected_lowerings = usize::from(muted_use && oc_dsl::probe::ENABLED);
+        tauri::async_runtime::block_on(apply(&state, base, request)).unwrap();
+        assert_eq!(work.take().lowerings, expected_lowerings);
+
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.project.tracks.as_ptr() == tracks, !muted_use);
+        let edited = inner.dsl_source.clone();
+        assert!(edited.contains("D4"));
+        assert!(!edited.contains("C4"));
+
+        for (undo, expected) in [(true, source.as_str()), (false, edited.as_str())] {
+            let base = Base::capture(&inner);
+            let previous = if undo {
+                inner.undo_with_previous().unwrap().1
+            } else {
+                inner.redo_with_previous().unwrap().1
+            };
+            assert!(previous.source_edits_for(base, &inner).is_some());
+            assert_eq!(previous.displaced_score().is_none(), !muted_use);
+            assert_eq!(work.take().lowerings, expected_lowerings);
+            assert_eq!(inner.dsl_source, expected);
+        }
+    }
+}

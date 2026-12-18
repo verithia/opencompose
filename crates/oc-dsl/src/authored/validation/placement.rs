@@ -31,6 +31,7 @@ pub struct ScopedCanonicalEdit<'a> {
     previous: &'a OwnedEditSession,
     next: &'a OwnedEditSession,
     checked: &'a lowering::Checked,
+    base: &'a SessionProof,
     owner: EditOwner,
     previous_len: usize,
     next_len: usize,
@@ -42,7 +43,7 @@ impl<'a> ScopedCanonicalEdit<'a> {
         previous: &'a OwnedEditSession,
         next: &'a OwnedEditSession,
         checked: &'a lowering::Checked,
-        base: &SessionProof,
+        base: &'a SessionProof,
         owner: EditOwner,
     ) -> Option<Self> {
         if !next.refreshed_from(previous, owner) || !checked.covers_subtree(base, owner) {
@@ -57,6 +58,7 @@ impl<'a> ScopedCanonicalEdit<'a> {
             previous,
             next,
             checked,
+            base,
             owner,
             previous_len: before.len(),
             next_len: after.len(),
@@ -74,6 +76,23 @@ impl<'a> ScopedCanonicalEdit<'a> {
         self.equivalent
     }
 
+    /// After scoped validation and an indexed check for zero placement uses,
+    /// compare the exact typed headers against the successfully lowered base.
+    /// Dormant detector receivers still read headers and mixes.
+    pub fn retains_unplaced_instrument_playback(&self) -> bool {
+        let EditOwner::Clip(index) = self.owner else {
+            return false;
+        };
+        self.base.playable
+            && self
+                .base
+                .checked_project()
+                .clips
+                .get(index)
+                .zip(self.checked.project().clips.get(index))
+                .is_some_and(|(old, new)| only_instrument_events_changed(old, new))
+    }
+
     /// The editor can retain the installed typed owner only if the target
     /// has the same identities and needs no additional allocation watermark.
     pub fn retains_owner(&self, installed: &Project) -> bool {
@@ -81,6 +100,43 @@ impl<'a> ScopedCanonicalEdit<'a> {
             && self.checked.last_id() <= installed.identity_high_water
             && same_typed_owner(installed, self.checked.project(), self.owner)
     }
+}
+
+fn only_instrument_events_changed(old: &ClipDefinition, new: &ClipDefinition) -> bool {
+    let ClipDefinition {
+        id,
+        name,
+        color,
+        authored_length,
+        content,
+    } = old;
+    if *id != new.id
+        || *name != new.name
+        || *color != new.color
+        || *authored_length != new.authored_length
+    {
+        return false;
+    }
+    let (ClipContent::Instrument(old), ClipContent::Instrument(new)) = (content, &new.content)
+    else {
+        return false;
+    };
+    let InstrumentClip {
+        step,
+        instruments,
+        outputs,
+    } = old;
+    *step == new.step
+        && instruments.len() == new.instruments.len()
+        && instruments
+            .iter()
+            .zip(&new.instruments)
+            .all(|(a, b)| a.same_header(b))
+        && outputs.len() == new.outputs.len()
+        && outputs
+            .iter()
+            .zip(&new.outputs)
+            .all(|(a, b)| a.same_spelling(b))
 }
 
 fn canonical_owner(project: &Project, owner: EditOwner) -> Option<String> {

@@ -441,6 +441,8 @@ pub struct SessionProof {
     ids: u64,
     /// Instrument performances lowered for the checked declarations.
     pub(crate) lowering: super::lowering::LoweringCache,
+    /// A complete lowering succeeded for these declarations.
+    pub(super) playable: bool,
 }
 
 impl std::fmt::Debug for SessionProof {
@@ -480,6 +482,10 @@ impl SubtreeProof {
 }
 
 impl SessionProof {
+    pub(super) fn checked_project(&self) -> &Project {
+        &self.checked
+    }
+
     pub(super) fn base_handle(&self) -> Weak<Project> {
         Arc::downgrade(&self.checked)
     }
@@ -628,6 +634,7 @@ impl SessionProof {
             checked: Arc::new(project.clone()),
             ids,
             lowering: Default::default(),
+            playable: false,
         }
     }
 

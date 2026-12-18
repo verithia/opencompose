@@ -55,6 +55,7 @@ struct ScopedEdit {
     owner: Owner,
     ranges: Option<Arc<[SourceEdit]>>,
     unchanged: bool,
+    retains_playback: bool,
 }
 
 #[derive(Debug)]
@@ -196,16 +197,21 @@ impl ClipSession {
     pub(super) fn same_content_from(&self, previous: &Self) -> Option<bool> {
         Some(self.scoped_edit_from(previous)?.unchanged)
     }
+
+    fn retains_playback_from(&self, previous: &Self) -> bool {
+        self.scoped_edit_from(previous)
+            .is_some_and(|edit| edit.retains_playback)
+    }
 }
 
 use authored::EditOwner as Owner;
 
 impl super::ClipDocument {
-    pub(super) fn retains_content_from(&self, previous: &Self) -> bool {
+    pub(super) fn retains_playback_from(&self, previous: &Self) -> bool {
         self.session
             .as_ref()
             .zip(previous.session.as_ref())
-            .is_some_and(|(current, previous)| current.same_content_from(previous) == Some(true))
+            .is_some_and(|(current, previous)| current.retains_playback_from(previous))
     }
 
     pub(crate) fn local_edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
@@ -523,6 +529,7 @@ impl Candidate {
         let session = current.session.as_ref()?;
         let reader = session.readback(text)?.refresh(source)?;
         let owner = reader.refreshed_owner()?;
+        let ranges = [reader.refreshed_range()?];
         let checked = Self::checked_replay(project.clone(), session, owner).ok()?;
         Self::finish_local(
             StagedEdit::Source {
@@ -533,7 +540,7 @@ impl Candidate {
             reader,
             owner,
             None,
-            None,
+            Some(&ranges),
         )
     }
 
@@ -566,22 +573,22 @@ impl Candidate {
         if bytes > SourceLimits::default().max_source_bytes() {
             return None;
         }
-        let retained = match &staged {
+        let base = match &staged {
             StagedEdit::Source {
                 document: Some(document),
                 ..
             } if document
                 .session
                 .as_ref()
-                .is_some_and(|session| std::ptr::eq(session, previous))
-                && canonical.retains_owner(&document.project) =>
+                .is_some_and(|session| std::ptr::eq(session, previous)) =>
             {
                 Some(*document)
             }
             _ => None,
         };
+        let retained = base.filter(|document| canonical.retains_owner(&document.project));
         let validated = old.validation.as_ref().and_then(|proof| {
-            let (report, next) = if canonical.equivalent() {
+            let (report, proof) = if canonical.equivalent() {
                 proof.after_equivalent_source(&canonical)
             } else {
                 match owner {
@@ -593,8 +600,14 @@ impl Candidate {
                     Owner::Clip(index) => proof.after_clip_edit(&old.reader, &reader, index),
                 }
             }?;
-            Some((Self::report_warnings(report, reader.text()), next))
+            Some((Self::report_warnings(report, reader.text()), proof))
         });
+        // Scoped clip diagnostics check the edited events and extent. The
+        // admitted placement index counts muted and audible references alike.
+        let retains_playback = validated.is_some()
+            && !canonical.equivalent()
+            && matches!(owner, Owner::Clip(index) if previous.clip_user_rows(index) == Some(0))
+            && canonical.retains_unplaced_instrument_playback();
         let (reader, result) = if let Some((warnings, proof)) = validated {
             (reader, warnings.map(|warnings| (warnings, Some(proof))))
         } else {
@@ -614,10 +627,18 @@ impl Candidate {
             }
         };
         let source = reader.shared_text();
-        let mut next = if let Some(document) = retained {
-            let mut document = document.clone();
-            document.dormant_hosted_automation =
-                Self::reported_dormant(&document.project, &warnings);
+        let mut next = if retained.is_some() || retains_playback {
+            let document = if let Some(document) = retained {
+                let mut document = document.clone();
+                document.dormant_hosted_automation =
+                    Self::reported_dormant(&document.project, &warnings);
+                document
+            } else {
+                let (project, proof) = staged.into_validated().into_session_reusing(previous);
+                let mut document = ClipDocument::new(project, None, &warnings);
+                document.session = Some(proof.into());
+                document
+            };
             Self {
                 document,
                 score: None,
@@ -649,6 +670,7 @@ impl Candidate {
             owner,
             ranges: ranges.map(Arc::from),
             unchanged: retained.is_some(),
+            retains_playback: retained.is_some() || retains_playback,
         });
         Some(Ok(next))
     }

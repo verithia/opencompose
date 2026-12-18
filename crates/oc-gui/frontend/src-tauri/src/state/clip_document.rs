@@ -241,6 +241,22 @@ impl SavedClip {
 }
 
 impl ClipDocument {
+    fn new(
+        project: authored::Project,
+        playback_gap: Option<PlaybackGap>,
+        warnings: &[Issue],
+    ) -> Self {
+        let dormant_hosted_automation = Candidate::reported_dormant(&project, warnings);
+        Self {
+            project,
+            canonical_digest: None,
+            inspection_targets: Default::default(),
+            session: None,
+            playback_gap,
+            dormant_hosted_automation,
+        }
+    }
+
     // A mismatch rules out a formatting-only edit without writing both
     // documents under the workspace lock. A match never establishes equality.
     fn same_content(&self, other: &Self) -> bool {
@@ -359,7 +375,7 @@ impl From<Finding> for Issue {
 #[derive(Debug)]
 pub(crate) struct Candidate {
     pub document: ClipDocument,
-    /// A scoped rewrite of the same canonical text retains the installed score.
+    /// A scoped edit may prove that it retains the installed score.
     /// Its session must still identify the live predecessor at publication.
     score: Option<ast::Project>,
     pub source: authored::Shared<String>,
@@ -419,7 +435,7 @@ impl Candidate {
 
     fn check_retained_score(&self, current: &ClipDocument) -> Result<bool, &'static str> {
         let retained = self.score.is_none();
-        if retained && !self.document.retains_content_from(current) {
+        if retained && !self.document.retains_playback_from(current) {
             return Err("Document revision changed");
         }
         Ok(retained)
@@ -777,7 +793,6 @@ impl Candidate {
         source: authored::Shared<String>,
         warnings: Vec<Issue>,
     ) -> Self {
-        let dormant_hosted_automation = Self::reported_dormant(&project, &warnings);
         let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
@@ -804,14 +819,7 @@ impl Candidate {
             }
         };
         Self {
-            document: ClipDocument {
-                canonical_digest: None,
-                inspection_targets: Default::default(),
-                session: None,
-                project,
-                playback_gap,
-                dormant_hosted_automation,
-            },
+            document: ClipDocument::new(project, playback_gap, &warnings),
             score: Some(score),
             source,
             warnings,

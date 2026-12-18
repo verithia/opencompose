@@ -449,25 +449,29 @@ impl Checked {
         (project, score)
     }
 
-    /// Prepare the candidate and keep what the next edit can reuse.
-    pub fn prepare(self) -> Prepared {
-        let last_id = self.last_id();
-        let ids = self.ids;
-        let Self {
-            mut project,
-            validated,
-            reuse,
-            ..
-        } = self;
-        let checked = CheckedProject {
-            document: &project,
-            last_id,
-            validated,
-        };
-        let (score, lowering) = checked.playback_reusing(&reuse.unwrap_or_default());
-        project.identity_high_water = last_id;
-        let mut proof = SessionProof::from_walk(&project, ids);
+    /// Keep the checked authored changes and the previous lowering cache
+    /// when the edit has independently proved that playback is unchanged.
+    pub fn into_session_reusing(self, previous: &SessionProof) -> (Project, SessionProof) {
+        self.into_session(previous.lowering.clone(), previous.playable)
+    }
+
+    fn into_session(mut self, lowering: LoweringCache, playable: bool) -> (Project, SessionProof) {
+        self.project.identity_high_water = self.last_id();
+        let mut proof = SessionProof::from_walk(&self.project, self.ids);
         proof.lowering = lowering;
+        proof.playable = playable;
+        (self.project, proof)
+    }
+
+    /// Prepare the candidate and keep what the next edit can reuse.
+    pub fn prepare(mut self) -> Prepared {
+        let checked = CheckedProject {
+            document: &self.project,
+            last_id: self.last_id(),
+            validated: self.validated,
+        };
+        let (score, lowering) = checked.playback_reusing(&self.reuse.take().unwrap_or_default());
+        let (project, proof) = self.into_session(lowering, score.is_ok());
         Prepared {
             project,
             score,

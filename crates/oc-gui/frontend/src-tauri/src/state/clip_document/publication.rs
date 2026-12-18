@@ -192,9 +192,9 @@ impl AppStateInner {
         if unchanged_source {
             return Ok(None);
         }
-        let unchanged_score =
-            !restores_batch_base && (retains_score || current.same_content(&next.document));
-        if unchanged_score && !retains_score {
+        let formatting_only =
+            !restores_batch_base && !retains_score && current.same_content(&next.document);
+        if formatting_only {
             // Comments and formatting never replace the established identities.
             let fresh = next.document.session.take();
             next.document = current.clone();
@@ -203,7 +203,8 @@ impl AppStateInner {
             }
             next.score = None;
         }
-        let delta = (!restores_batch_base && (structured || local.is_some() || unchanged_score))
+        let delta = (!restores_batch_base
+            && (structured || local.is_some() || retains_score || formatting_only))
             .then(|| self.clip_score_delta(&next))
             .flatten();
         if structured {
@@ -342,7 +343,7 @@ impl AppStateInner {
             .and_then(|doc| candidate.document.local_edit_from(doc))
             .map(|(_, ranges)| ranges.to_vec());
         let restores_batch_base = self.restore_clip_batch_base(&mut candidate);
-        let delta = (ranges.is_some() && !restores_batch_base)
+        let delta = ((candidate.score.is_none() || ranges.is_some()) && !restores_batch_base)
             .then(|| self.clip_score_delta(&candidate))
             .flatten();
         self.install_clip(
@@ -583,4 +584,124 @@ fn scoped_source_and_history_invalidate_only_the_edited_track_render() {
     assert!(previous.source_edits_for(base, &inner).is_none());
     let cache = inner.audio.render_cache.as_ref().unwrap();
     assert!(cache.get_track_buffer(1).is_none());
+}
+
+#[test]
+fn unplaced_note_edits_and_history_retain_the_installed_playback_score() {
+    use crate::{
+        agent_tools::clips::{ClipInput, CommitMode},
+        commands::install_clip_project,
+        state::AppState,
+    };
+    use oc_dsl::{authored, probe};
+
+    let song = concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "  effects:\n    - compression: ratio=4:1\n",
+        "@clip spare\n  - voice | preset: p\n    C4 q\n",
+        "@clip playing\n  - voice | preset: p\n    G4 q\n",
+        "@bus key | routes: [clip(spare).voice.out(main).fx1.sidechain1]\n",
+        "@track lead\n  clip: playing [0 - 1]\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    install_clip_project(
+        &mut inner,
+        dir.path().join("History.ocp"),
+        Candidate::parse(song.into()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert!(!inner.project.buses.is_empty());
+    let tracks = inner.project.tracks.as_ptr();
+    let target = |inner: &AppStateInner, slot: usize| {
+        format!(
+            "clip:{}",
+            inner.authored.as_ref().unwrap().project.clips[slot].id.0
+        )
+    };
+    let path = target(&inner, 0);
+    let input = ClipInput::capture(&inner).unwrap();
+    let edited_clip = "@clip spare\n  - voice | preset: p\n    D4 q";
+    let edited_source = song.replace("    C4 q", "    D4 q");
+    let reference = Candidate::parse(edited_source.clone()).unwrap();
+
+    let work = probe::scope();
+    let candidate = input.stage_replacement(&path, edited_clip).unwrap();
+    assert!(candidate.score.is_none());
+    let previous = input
+        .commit(&mut inner, candidate, "agent", CommitMode::Source)
+        .unwrap()
+        .unwrap();
+    assert!(previous.displaced_score().is_none());
+    assert_eq!(work.take().lowerings, 0);
+    assert_eq!(&inner.project, reference.prepared_score());
+    assert!(
+        !previous
+            .authored
+            .as_ref()
+            .unwrap()
+            .same_content(inner.authored.as_ref().unwrap())
+    );
+
+    for (undo, expected) in [(true, song), (false, edited_source.as_str())] {
+        let previous = if undo {
+            inner.undo_with_previous().unwrap().1
+        } else {
+            inner.redo_with_previous().unwrap().1
+        };
+        assert!(previous.displaced_score().is_none());
+        assert_eq!(work.take().lowerings, 0);
+        assert_eq!(inner.project.tracks.as_ptr(), tracks);
+        assert_eq!(inner.dsl_source, expected);
+    }
+
+    let current = inner.authored.as_ref().unwrap();
+    let offset = inner.dsl_source.find("D4 q").unwrap();
+    let patch = super::SourcePatch::new(&inner.dsl_source, vec![(offset..offset + 2, "F4".into())])
+        .unwrap();
+    let desktop = Candidate::parse_edit_in_session(
+        patch,
+        current,
+        &inner.dsl_source,
+        |reader, owner| {
+            (owner == authored::EditOwner::Clip(0)).then_some((
+                authored::IdentityAnchor::Clip(
+                    current.project.clips[0].id,
+                    reader.project().clips[0].id,
+                ),
+                None,
+            ))
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(desktop.score.is_none());
+    assert_eq!(work.take().lowerings, 0);
+
+    let input = ClipInput::capture(&inner).unwrap();
+    for (path, replacement) in [
+        (
+            target(&inner, 1),
+            "@clip playing\n  - voice | preset: p\n    A4 q",
+        ),
+        (
+            target(&inner, 0),
+            "@clip spare\n  - voice | preset: p, vol: -6dB\n    D4 q",
+        ),
+        (
+            target(&inner, 0),
+            "@clip spare\n  - voice | preset: p\n    D4 q\n    @1 cc64 127",
+        ),
+    ] {
+        let candidate = input.stage_replacement(&path, replacement).unwrap();
+        assert!(candidate.score.is_some(), "{replacement}");
+    }
+    assert!(
+        input
+            .stage_replacement(&path, "@clip spare\n  - voice | preset: p\n    C999 q")
+            .is_err()
+    );
 }

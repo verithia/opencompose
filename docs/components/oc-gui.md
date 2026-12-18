@@ -139,7 +139,12 @@ uses its captured baseline or sends a complete snapshot. External edits use
 the last publication visible to the desktop. A source-only install cancels a
 pending legacy mixer touch by restoring its last published score. Sparse
 replies copy selected rows and header fields. History still validates the
-restored text and prepares the playback score before publishing it.
+restored text before publishing it and prepares a playback score when needed.
+
+A scoped note edit can retain the installed playback score when no placement
+uses the clip and the edit preserves its instrument headers, outputs and
+routes. The editor still validates the changed events and extent, and records
+the authored edit. Adjacent undo and redo use the same proof.
 
 Panel and local `/call` notifications capture publication metadata and the
 document views under the state lock, then calculate their sparse replies

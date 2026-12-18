@@ -90,6 +90,11 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   reader and the caller still verify that the text belongs to that edit and
   validate its meaning. An eligible clip or track replacement can take a
   full identity walk if its local check cannot establish the watermark.
+  A verified clip refresh can compare the typed instrument headers and mix
+  with its checked predecessor. After scoped validation confirms the events
+  and clip extent, a caller with an indexed proof of zero placement uses
+  can keep the successfully lowered score and its lowering cache. Dormant detector
+  receivers keep the same instrument, preset and output identities.
   `probe` counts whole-document parses, validations, walks, copies, renders,
   lowerings, rebuilt performances and checked score tracks in debug builds
   so tests can bound an edit's work.
