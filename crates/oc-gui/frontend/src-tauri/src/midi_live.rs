@@ -724,8 +724,9 @@ pub fn set_midi_config(
     view
 }
 
-#[tauri::command]
 /// Read live MIDI activity.
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn get_midi_activity(state: tauri::State<'_, AppState>) -> MidiActivityView {
     let mut inner = state.lock_inner();
     let _ = inner.audio.reap_live_synth_failure();

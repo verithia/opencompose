@@ -2782,44 +2782,58 @@ fn history_step(
     })
 }
 
+async fn run_history_step<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    kind: StepKind,
+    expected_revision: u64,
+) -> Result<HistoryStep, String> {
+    // A history step can materialize checkpoints and wait for the journal.
+    run_blocking(move || {
+        history_step(
+            app.state::<AppState>().inner(),
+            app.state::<crate::ai_service::Requests>().inner(),
+            kind,
+            expected_revision,
+        )
+    })
+    .await
+}
+
 /// Ctrl/Cmd+Z from the GUI.
 #[tauri::command]
-pub fn history_undo(
+pub async fn history_undo<R: tauri::Runtime>(
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Undo, expected_revision)
+    run_history_step(app, StepKind::Undo, expected_revision).await
 }
 
 /// Ctrl/Cmd+Shift+Z from the GUI.
 #[tauri::command]
-pub fn history_redo(
+pub async fn history_redo<R: tauri::Runtime>(
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(&state, &requests, StepKind::Redo, expected_revision)
+    run_history_step(app, StepKind::Redo, expected_revision).await
 }
 
 /// A click on a History entry: move the cursor so `level` entries are applied.
 #[tauri::command]
-pub fn history_jump(
+pub async fn history_jump<R: tauri::Runtime>(
     level: usize,
     expected_total: usize,
     expected_revision: u64,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryStep, String> {
-    history_step(
-        &state,
-        &requests,
+    run_history_step(
+        app,
         StepKind::Jump {
             level,
             total: expected_total,
         },
         expected_revision,
     )
+    .await
 }
 
 /// One page of the history, newest first: up to `limit` (at most 64) entries
@@ -2932,27 +2946,31 @@ pub async fn history_info(
 
 /// Drop all but the newest `keep` entries (never one that is undone).
 #[tauri::command]
-pub fn history_clear_older(
+pub async fn history_clear_older<R: tauri::Runtime>(
     keep: usize,
     expected_revision: u64,
     expected_total: usize,
     expected_applied: usize,
-    state: State<AppState>,
-    requests: State<crate::ai_service::Requests>,
+    app: tauri::AppHandle<R>,
 ) -> Result<HistoryClearOutcome, String> {
-    let mut inner = state.lock_inner();
-    if agent_editing(&inner, &requests) {
-        return Ok(HistoryClearOutcome::Refused {
-            reason: HistoryRefusal::AgentEditing,
-        });
-    }
-    clear_confirmed_history(
-        &mut inner,
-        keep,
-        expected_revision,
-        expected_total,
-        expected_applied,
-    )
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let requests = app.state::<crate::ai_service::Requests>();
+        let mut inner = state.lock_inner();
+        if agent_editing(&inner, &requests) {
+            return Ok(HistoryClearOutcome::Refused {
+                reason: HistoryRefusal::AgentEditing,
+            });
+        }
+        clear_confirmed_history(
+            &mut inner,
+            keep,
+            expected_revision,
+            expected_total,
+            expected_applied,
+        )
+    })
+    .await
 }
 
 fn clear_confirmed_history(
@@ -3023,7 +3041,8 @@ impl HistoryClearOutcome {
     }
 }
 
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn get_undo_state(state: State<AppState>) -> UndoState {
     let inner = state.lock_inner();
     UndoState {
@@ -3183,7 +3202,12 @@ mod history_step_tests {
 "#;
         let edited = source.replace("Opening", "Closing");
         let temporary = tempfile::tempdir().unwrap();
-        let state = AppState::new();
+        let app = tauri::test::mock_builder()
+            .manage(AppState::new())
+            .manage(crate::ai_service::Requests::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
         {
             let mut inner = state.lock_inner();
             inner.audio.set_automatic_preload(false);
@@ -3218,14 +3242,23 @@ mod history_step_tests {
         assert_eq!(wire["authored"]["project"]["tracks"], serde_json::json!([]));
         assert_eq!(wire["edit_patch"]["prefix"], "// 🎛 ".encode_utf16().count());
         assert_eq!(wire["dsl_source"], "Clos");
-        let requests = crate::ai_service::Requests::default();
         for (kind, expected) in [
             (StepKind::Undo, source),
             (StepKind::Redo, edited.as_str()),
             (StepKind::Jump { level: 0, total: 1 }, source),
         ] {
             let base = DocumentBase::capture(&state.lock_inner());
-            let reply = history_step(&state, &requests, kind, base.revision).unwrap();
+            let handle = app.handle().clone();
+            let reply = tauri::async_runtime::block_on(async {
+                match kind {
+                    StepKind::Undo => history_undo(base.revision, handle).await,
+                    StepKind::Redo => history_redo(base.revision, handle).await,
+                    StepKind::Jump { level, total } => {
+                        history_jump(level, total, base.revision, handle).await
+                    }
+                }
+            })
+            .unwrap();
             let wire = serde_json::to_value(reply).unwrap();
             assert_eq!(wire["status"], "applied");
             let after = &wire["snapshot"];
@@ -3354,20 +3387,44 @@ mod history_step_tests {
 
     #[test]
     fn confirmed_clear_requires_the_same_document_and_history_cursor() {
-        let state = edited();
-        let mut inner = state.lock_inner();
-        let revision = inner.revision;
-        // An external replacement can have the same number of entries.
-        inner.bump_revision();
-        assert!(clear_confirmed_history(&mut inner, 0, revision, 1, 1).is_err());
-        let current = inner.revision;
-        assert!(clear_confirmed_history(&mut inner, 0, current, 1, 0).is_err());
-        assert_eq!(inner.undo.total_levels(), 1);
-        assert_eq!(inner.undo.applied_level(), 1);
+        let app = tauri::test::mock_builder()
+            .manage(edited())
+            .manage(crate::ai_service::Requests::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let state = app.state::<AppState>();
+        let (revision, current) = {
+            let mut inner = state.lock_inner();
+            let revision = inner.revision;
+            // An external replacement can have the same number of entries.
+            inner.bump_revision();
+            (revision, inner.revision)
+        };
+        let clear = |revision, applied| {
+            tauri::async_runtime::block_on(history_clear_older(
+                0,
+                revision,
+                1,
+                applied,
+                app.handle().clone(),
+            ))
+        };
+        let status = || get_undo_state(app.state::<AppState>());
+        assert!(clear(revision, 1).is_err());
+        assert!(clear(current, 0).is_err());
+        {
+            let inner = state.lock_inner();
+            assert_eq!(inner.undo.total_levels(), 1);
+            assert_eq!(inner.undo.applied_level(), 1);
+        }
+        assert!(status().can_undo);
         assert!(matches!(
-            clear_confirmed_history(&mut inner, 0, current, 1, 1).unwrap(),
+            clear(current, 1).unwrap(),
             HistoryClearOutcome::Cleared { dropped: 1, .. }
         ));
+        let final_status = status();
+        assert!(!final_status.can_undo);
+        assert!(!final_status.can_redo);
     }
 
     #[test]

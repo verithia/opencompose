@@ -238,6 +238,14 @@ head can reuse its compressed snapshot when no earlier checkpoint is
 available and its scoped inverse verifies against the live cursor. Recovery
 checks that inverse and preserves the current ID watermark. Branching writes
 a recoverable head before discarding the redo row.
+
+Desktop Undo, Redo, Jump and history clearing run on the blocking pool. Their
+document checks, cursor changes and journal sync share the document lock.
+The desktop awaits the result before applying its reply. History status
+reads also wait off the native event loop. A first Undo can still prepare
+and sync the first pending checkpoint. Its request time includes this work
+along with restoring the document and building the reply.
+
 A save job holds either the authored document or the standalone playback
 score, according to which representation the writer uses.
 

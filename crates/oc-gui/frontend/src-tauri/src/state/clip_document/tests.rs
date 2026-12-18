@@ -2443,6 +2443,13 @@ fn a_failed_save_during_shutdown_keeps_the_captured_edit_eligible() {
 }
 
 #[test]
+fn desktop_dispatch_admits_status_reads_for_clip_projects() {
+    for name in ["get_audio_io", "get_midi_activity", "get_undo_state"] {
+        assert!(clip_command(name), "desktop blocked {name}");
+    }
+}
+
+#[test]
 fn desktop_dispatch_admits_clip_capture_and_detector_workflows_only_with_their_own_edit_paths() {
     for name in [
         "clip_route_options",

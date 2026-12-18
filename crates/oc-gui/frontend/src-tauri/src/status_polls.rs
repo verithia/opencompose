@@ -8,15 +8,18 @@
 //! on its own clock meanwhile.
 //!
 //! A command without `async` would also run its body on the main thread. The
-//! commands the panel polls many times a second only read shared state under
-//! the document lock, so they run on the async runtime and hand the main
-//! thread back as soon as the request has entered.
+//! panel's status readers may wait for the document lock, and some retire
+//! failed device streams. These operations run on the async runtime so the
+//! main thread can return as soon as the request enters.
 
 #[cfg(test)]
 mod tests {
     /// The polled commands, by the file that defines them.
     const POLLED: &[(&str, &str)] = &[
         ("commands/transport.rs", "get_transport_state"),
+        ("commands/transport.rs", "get_audio_io"),
+        ("midi_live.rs", "get_midi_activity"),
+        ("commands/project.rs", "get_undo_state"),
         ("commands/transport.rs", "project_build_progress"),
         ("commands/fx.rs", "meter_snapshot"),
     ];
@@ -25,6 +28,8 @@ mod tests {
         match file {
             "commands/transport.rs" => include_str!("commands/transport.rs"),
             "commands/fx.rs" => include_str!("commands/fx.rs"),
+            "commands/project.rs" => include_str!("commands/project.rs"),
+            "midi_live.rs" => include_str!("midi_live.rs"),
             other => panic!("no source registered for {other}"),
         }
     }

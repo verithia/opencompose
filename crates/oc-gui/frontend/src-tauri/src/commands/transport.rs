@@ -1144,7 +1144,8 @@ pub async fn list_audio_io(app: tauri::AppHandle) -> Result<audio::AudioIoView, 
 }
 
 /// Current device, negotiated format, notices and measured latency.
-#[tauri::command]
+// Off the main thread: see `crate::status_polls`.
+#[tauri::command(async)]
 pub fn get_audio_io(state: State<AppState>) -> audio::AudioIoView {
     let mut inner = state.lock_inner();
     inner.audio.reap_idle_monitor_failure();
