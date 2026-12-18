@@ -49,10 +49,12 @@ pub enum Stage {
     InstrumentWindow,
     /// An index of the receivers used to project active automation.
     AutomationTargets,
+    /// One whole-score preset inheritance resolution.
+    PresetResolution,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 18;
+const STAGES: usize = 19;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -24,6 +24,7 @@ struct Snapshot {
 pub(super) struct Units<'a> {
     project: &'a Project,
     previous: Option<&'a Snapshot>,
+    same_presets: bool,
     same_outlines: bool,
     retained_presets: Option<HashSet<&'a str>>,
     by_name: Option<HashMap<&'a str, &'a Arc<Track>>>,
@@ -31,6 +32,10 @@ pub(super) struct Units<'a> {
 }
 
 impl Units<'_> {
+    pub(super) fn retains_preset_inheritance(&self) -> bool {
+        self.same_presets
+    }
+
     pub(super) fn reuse(&mut self, index: usize) -> bool {
         let Some(previous) = self.previous else {
             return false;
@@ -103,6 +108,7 @@ impl ScoreValidation {
         let mut units = Units {
             project,
             previous: previous.filter(|_| same_context || retained_presets.is_some()),
+            same_presets: same_context,
             retained_presets,
             same_outlines,
             by_name: None,
@@ -283,4 +289,62 @@ fn same_outline(a: &Track, b: &Track) -> bool {
         && *output_port == b.output_port
         && *output_pair == b.output_pair
         && *input_routes == b.input_routes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probe::{self, Stage};
+
+    #[test]
+    fn preset_inheritance_reuses_a_successful_catalogue_and_keeps_error_order() {
+        let mut project = crate::parse(concat!(
+            "@project\n@preset base\n@preset child\n@preset other\n",
+            "@track t | instrument: synth/lead_square\n  @phrase a [1:1 - 2:1]\n    C4 q\n",
+        ))
+        .unwrap();
+        let work = probe::scope();
+        let (flat, cached) = ScoreValidation::default().validate(&project);
+        flat.unwrap();
+        assert_eq!(work.work(Stage::PresetResolution), 0);
+
+        project.presets[1].extends = Some("base".into());
+        let (inherited, cached) = cached.validate(&project);
+        inherited.unwrap();
+        let one = usize::from(probe::ENABLED);
+        assert_eq!(work.work(Stage::PresetResolution), one);
+
+        project.tracks[0].phrases[0].events[0].velocity = Some(64);
+        let (edited, cached) = cached.validate(&project);
+        edited.unwrap();
+        assert_eq!(work.work(Stage::PresetResolution), one);
+
+        project.presets[1].extends = Some("missing".into());
+        project.presets[2].extends = Some("absent".into());
+        let (refused, _) = cached.validate(&project);
+        let errors = refused.unwrap_err();
+        assert_eq!(work.work(Stage::PresetResolution), 2 * one);
+        let diagnostics = validate_diagnostics(&project);
+        for (error, diagnostic) in errors.iter().zip(&diagnostics) {
+            assert_eq!(error.to_string(), diagnostic.error.to_string());
+        }
+        assert_eq!(errors.len(), diagnostics.len());
+        assert!(matches!(
+            diagnostics.as_slice(),
+            [
+                ValidationDiagnostic {
+                    error: ValidationError::InvalidValue { field, .. },
+                    subject: DiagnosticSubject::Located(SourceSubject {
+                        owner: SourceOwner::Preset(1),
+                        part: SourcePart::Reference {
+                            kind: ReferenceKind::ParentPreset,
+                            occurrence: 0,
+                        },
+                    }),
+                },
+                ValidationDiagnostic { error: ValidationError::UnknownPreset { preset: missing, .. }, .. },
+                ValidationDiagnostic { error: ValidationError::UnknownPreset { preset: absent, .. }, .. },
+            ] if field == "preset.extends" && missing == "missing" && absent == "absent"
+        ));
+    }
 }

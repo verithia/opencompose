@@ -142,6 +142,7 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
             authored::EditOwner::Track(1)
         );
         assert!(work.parsed_bytes() < 512, "{}", work.parsed_bytes());
+        assert_eq!(work.counts().validations, 0);
         assert_eq!(work.counts().renders, 0);
         drop(work);
         let cold = edit(scope, None);
@@ -152,6 +153,10 @@ fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path()
         );
         assert_eq!(warm.document.project, cold.document.project);
         assert_eq!(warm.prepared_score(), cold.prepared_score());
+        assert_eq!(
+            serde_json::to_value(&warm.warnings).unwrap(),
+            serde_json::to_value(&cold.warnings).unwrap()
+        );
     }
 }
 

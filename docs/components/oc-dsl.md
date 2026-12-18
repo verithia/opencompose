@@ -39,7 +39,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   edited header, pass timing and automation dependencies all permit it.
   For an edit to an existing clip, check the owned ID set against its
   previous set and retain the external name and ID. Independent note edits
-  recheck local timing and transposed pitch bounds. Sample playback controls
+  recheck local timing and transposed pitch bounds. An inline instrument can
+  reuse those checks when the selected placement's header is unchanged and
+  both splice spans stay inside its body. Sample playback controls
   can reuse the report when routing, warp and gain points stay unchanged.
   A bus gain or existing send level can reuse the previous route checks
   when the receiver, tap, effects and other bindings are unchanged. Check
@@ -96,6 +98,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   Each lowering compares the exact clock once for the reused performances.
   Export settings come from the current project and stay subject to score
   validation when the instrument fragments are reused.
+  Score validation reuses preset inheritance checks for an unchanged,
+  successfully validated catalogue. Flat catalogues have no parent edges to
+  resolve.
   The scheduler reuses successful inferred-length checks by immutable
   definition handle. A cached performance keeps ordered chord and hit
   spans and reuses the resulting phrase without reconstructing scheduled

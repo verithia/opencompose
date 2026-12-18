@@ -165,10 +165,10 @@ impl PlacementValidation {
         self.shift_report(edit.next, None)
     }
 
-    /// Reuse this report after editing one placement's timing or mute flag, or
-    /// a track header's mute flag (`slot` is `None`). `previous` must be the
-    /// snapshot supplying the document for this proof. `next` is its direct
-    /// single-declaration refresh. A failed check requires full diagnostics.
+    /// Reuse this report after an independent edit to a placement header or
+    /// inline instrument, or a track header's mute flag (`slot` is `None`).
+    /// `previous` must supply the document for this proof and `next` must be
+    /// its direct single-declaration refresh.
     pub fn after_placement_edit<'a>(
         &self,
         previous: &OwnedEditSession,
@@ -195,15 +195,42 @@ impl PlacementValidation {
         };
         let old_span = header(previous)?;
         let new_span = header(next)?;
-        if !contains(old_span, &removed) || !contains(new_span, &inserted) {
+        if slot.is_some() && old_row.muted != new_row.muted {
             return None;
+        }
+        if !contains(old_span, &removed) || !contains(new_span, &inserted) {
+            let slot = slot?;
+            let before = old_row.placements.get(slot)?;
+            let after = new_row.placements.get(slot)?;
+            // Both spans must be inside the same inline body. In particular,
+            // a splice that changes indentation must stay in the placement
+            // after parsing, too. The retained header still owns the pass.
+            let in_body = |reader: &OwnedEditSession, span: ByteSpan, change: &Range<usize>| {
+                reader
+                    .subtree_range(before.id.0)
+                    .is_some_and(|body| span.end() < change.start && change.end <= body.end)
+            };
+            if before.id != after.id
+                || old_span.text(previous.text())? != new_span.text(next.text())?
+                || !in_body(previous, old_span, &removed)
+                || !in_body(next, new_span, &inserted)
+            {
+                return None;
+            }
+            let (PlacedContent::Inline(old), PlacedContent::Inline(new)) =
+                (&before.content, &after.content)
+            else {
+                return None;
+            };
+            if !matches!(old.content, ClipContent::Instrument(_)) {
+                return None;
+            }
+            self.check_clip(old, new)?;
+            return self.shift_report(next, None);
         }
 
         match slot {
             Some(slot) => {
-                if old_row.muted != new_row.muted {
-                    return None;
-                }
                 // An inline definition's properties share the placement
                 // header. Keep their spelling as well as their semantics.
                 if inline_properties(old_span.text(previous.text())?)
@@ -277,6 +304,11 @@ impl PlacementValidation {
         }
         let old = previous.project().clips.get(index)?;
         let new = next.project().clips.get(index)?;
+        self.check_clip(old, new)?;
+        self.shift_report(next, None)
+    }
+
+    fn check_clip(&self, old: &ClipDefinition, new: &ClipDefinition) -> Option<()> {
         if old.id != new.id || old.name != new.name || old.authored_length != new.authored_length {
             return None;
         }
@@ -325,7 +357,7 @@ impl PlacementValidation {
             }
             _ => return None,
         }
-        self.shift_report(next, None)
+        Some(())
     }
 
     /// Reuse the report when one bus changes only scalar mix settings and
@@ -608,6 +640,63 @@ mod tests {
     }
 
     #[test]
+    fn inline_instrument_checks_reuse_the_report_only_inside_the_selected_body() {
+        let text = format!(
+            concat!(
+                "@preset p | source: builtin\n@track t\n",
+                "  @clip take [0 - 1]\n    - v | preset: p, transpose: 12st\n      C4 q\n",
+                "  @clip other [1 - 2]\n    - v | preset: p\n      G4 q\n",
+                "{}",
+            ),
+            WARNING
+        );
+        let previous = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let proof = proof(&previous);
+        let next = replace(&previous, "C4 q", "[D4 F4] q");
+        let counted = crate::probe::scope();
+        let (report, _) = proof
+            .after_placement_edit(&previous, &next, 0, Some(0))
+            .unwrap();
+        assert_eq!(counted.counts().validations, 0);
+        assert_report(report, &next);
+        assert!(
+            proof
+                .after_placement_edit(&previous, &next, 0, None)
+                .is_none()
+        );
+        assert!(
+            proof
+                .after_placement_edit(&previous, &next, 0, Some(1))
+                .is_none()
+        );
+        let independent = OwnedEditSession::open(&text, Default::default()).unwrap();
+        assert!(
+            proof
+                .after_placement_edit(&independent, &next, 0, Some(0))
+                .is_none()
+        );
+
+        for (from, to) in [
+            ("C4 q", "C9 q"),
+            ("preset: p, transpose", "preset: missing, transpose"),
+        ] {
+            let next = replace(&previous, from, to);
+            assert!(
+                proof
+                    .after_placement_edit(&previous, &next, 0, Some(0))
+                    .is_none()
+            );
+            let cold = parse_document(next.text()).unwrap();
+            assert!(
+                diagnostics(&cold)
+                    .findings
+                    .iter()
+                    .any(|finding| finding.severity() == Severity::Error)
+            );
+        }
+    }
+
+    #[test]
     fn independent_output_levels_reuse_validation_until_a_route_changes() {
         let text = NOTES.replace(
             "preset: p",
@@ -739,6 +828,11 @@ mod tests {
             let independent = OwnedEditSession::open(reader.text(), Default::default()).unwrap();
             assert!(proof.after_track_move(&independent, &next, 0, 1).is_none());
             assert!(proof.after_track_move(&reader, &next, 1, 0).is_none());
+            assert!(
+                proof
+                    .after_placement_edit(&reader, &next, to.0, Some(to.1))
+                    .is_none()
+            );
             assert_eq!(next.transfer_slots_from(&reader, 0, 1), Some((from, to)));
             let counted = crate::probe::scope();
             let (report, updated) = proof.after_track_move(&reader, &next, 0, 1).unwrap();

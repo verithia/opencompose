@@ -358,11 +358,12 @@ fn stage_local_clip(
     changes: &splice::Changes,
 ) -> Option<Result<Candidate, Issue>> {
     let readback = session.readback(source)?;
-    let (text, scratch, owner) = match definition {
+    let (text, scratch, owner, slot) = match definition {
         DefinitionSlot::TopLevel { index, .. } => (
             serialize_clip(project, index).ok()?,
             Source::Definition(0),
             EditOwner::Clip(index),
+            None,
         ),
         DefinitionSlot::Inline { row, slot, .. } => (
             format!(
@@ -372,13 +373,14 @@ fn stage_local_clip(
             ),
             Source::Placement { row: 0, slot: 0 },
             EditOwner::Track(row),
+            Some(slot),
         ),
     };
     let canonical = parse_document(&text).ok()?;
     let patch = changes
         .merge_local(readback, &canonical, definition.into(), scratch)
         .ok()?;
-    Candidate::from_subtree(project, session, &patch, owner, None)
+    Candidate::from_subtree(project, session, &patch, owner, slot)
 }
 
 pub(super) async fn edit(

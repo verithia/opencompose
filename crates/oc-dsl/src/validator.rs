@@ -80,7 +80,17 @@ fn validate_inner(
     }
 
     let mut preset_names = HashSet::new();
-    if let Err(error) = crate::preset::resolve_checked(project) {
+    // Inheritance reads only the preset catalogue. Flat catalogues have no
+    // parent edges to resolve, even when a performance comes or goes.
+    if !units
+        .as_ref()
+        .is_some_and(|units| units.retains_preset_inheritance())
+        && project
+            .presets
+            .iter()
+            .any(|preset| preset.extends.is_some())
+        && let Err(error) = crate::preset::resolve_checked(project)
+    {
         let validation = ValidationError::InvalidValue {
             field: "preset.extends".into(),
             value: error.to_string(),
