@@ -408,7 +408,7 @@ impl Candidate {
     }
 
     pub(crate) fn parse_edit(source: String, previous: &authored::Project) -> Result<Self, Issue> {
-        Self::read_replacement(source, previous, |_| Ok(None))
+        Self::read_replacement(source, previous, None, |_| Ok(None))
     }
 
     /// Resolve the replacement owner from the same parse used for validation.
@@ -418,15 +418,43 @@ impl Candidate {
         previous: &authored::Project,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
     ) -> Result<Self, Issue> {
-        Self::read_replacement(source, previous, |d| locate(d).map(Some))
+        Self::read_replacement(source, previous, None, |d| locate(d).map(Some))
+    }
+
+    /// Reuse the installed reader only for the exact source and project it
+    /// describes. Structural replacements still take the full parse path.
+    pub(crate) fn parse_edit_in_session(
+        source: String,
+        previous: &ClipDocument,
+        original: &str,
+        locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
+    ) -> Result<Self, Issue> {
+        let snapshot = previous
+            .session
+            .as_ref()
+            .filter(|session| session.last_id_for(&previous.project).is_some())
+            .and_then(|session| session.readback(original))
+            .and_then(|reader| {
+                if reader.text() == source {
+                    Some(reader.clone())
+                } else {
+                    reader.refresh(&source)
+                }
+            });
+        Self::read_replacement(source, &previous.project, snapshot, |d| locate(d).map(Some))
     }
 
     fn read_replacement(
         source: String,
         previous: &authored::Project,
+        snapshot: Option<authored::OwnedEditSession>,
         locate: impl FnOnce(&authored::Document<'_>) -> Result<Option<authored::IdentityAnchor>, Issue>,
     ) -> Result<Self, Issue> {
-        let (snapshot, checked) = Self::open_snapshot(&source)?
+        let snapshot = match snapshot {
+            Some(snapshot) => snapshot,
+            None => Self::open_snapshot(&source)?,
+        };
+        let (snapshot, checked) = snapshot
             .with_document(|input| Ok::<_, Issue>((locate(input)?, Self::warnings_for(input)?)));
         let (anchor, warnings) = checked?;
         let project =

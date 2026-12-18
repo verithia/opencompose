@@ -1,6 +1,6 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
-use super::{Candidate, Issue};
+use super::{Candidate, ClipDocument, Issue};
 use oc_dsl::authored::{self, ClipContent, Line, OutputSelector, PlacedContent, Project};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use std::{
@@ -350,14 +350,22 @@ pub(super) struct Region {
     pub owner: Option<Hit>,
 }
 
-pub(super) fn locate(project: &Project, source: &str, path: &str) -> Result<Region, Issue> {
+pub(super) fn locate(
+    project: &Project,
+    source: &str,
+    path: &str,
+    readback: Option<&authored::OwnedEditSession>,
+) -> Result<Region, Issue> {
     if path == "project" {
         return Ok(Region {
             bytes: 0..source.len(),
             owner: None,
         });
     }
-    let parsed = authored::parse_document(source)?;
+    let parsed = match readback.and_then(|snapshot| snapshot.document(source)) {
+        Some(parsed) => parsed,
+        None => authored::parse_document(source)?,
+    };
     let missing = || {
         Issue::refusal(
             "clip.target",
@@ -392,7 +400,31 @@ pub(crate) fn replacement(
     if path == "project" {
         return Candidate::parse_edit(text.into(), project);
     }
-    let region = locate(project, source, path)?;
+    let region = locate(project, source, path, None)?;
+    let (updated, owner, start) = replace_region(source, region, text)?;
+    Candidate::parse_edit_with_anchor(updated, project, |parsed| {
+        replacement_anchor(parsed, &owner, start)
+    })
+}
+
+pub(super) fn replacement_in_session(
+    document: &ClipDocument,
+    source: &str,
+    path: &str,
+    text: &str,
+) -> Result<Candidate, Issue> {
+    if path == "project" {
+        return Candidate::parse_edit(text.into(), &document.project);
+    }
+    let readback = document.session.as_ref().and_then(|s| s.readback(source));
+    let region = locate(&document.project, source, path, readback)?;
+    let (updated, owner, start) = replace_region(source, region, text)?;
+    Candidate::parse_edit_in_session(updated, document, source, |parsed| {
+        replacement_anchor(parsed, &owner, start)
+    })
+}
+
+fn replace_region(source: &str, region: Region, text: &str) -> Result<(String, Hit, usize), Issue> {
     let owner = region.owner.unwrap();
     let start = region.bytes.start;
     let prefix = &source[..start];
@@ -411,9 +443,7 @@ pub(crate) fn replacement(
     }
     let mut updated = source.to_owned();
     updated.replace_range(region.bytes, text);
-    Candidate::parse_edit_with_anchor(updated, project, |parsed| {
-        replacement_anchor(parsed, &owner, start)
-    })
+    Ok((updated, owner, start))
 }
 
 fn replacement_anchor(

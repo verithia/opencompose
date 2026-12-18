@@ -449,11 +449,20 @@ impl ClipInput {
     }
 
     pub fn extract(&self, path: &str) -> Result<Value, Issue> {
-        let region = targets::locate(&self.document.project, &self.source, path)?;
+        let readback = self
+            .document
+            .session
+            .as_ref()
+            .and_then(|s| s.readback(&self.source));
+        let region = targets::locate(&self.document.project, &self.source, path, readback)?;
         Ok(self.with_base(
             json!({"content_epoch":self.stamp.epoch,"revision":self.stamp.revision,"path":path,"owner":region.owner,
                   "dsl_text":self.source[region.bytes],"playback_gap":self.document.playback_gap}),
         ))
+    }
+
+    fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
+        targets::replacement_in_session(&self.document, &self.source, path, dsl)
     }
 
     pub(crate) fn commit(
@@ -702,12 +711,7 @@ fn execute(
     let next = match id {
         ToolId::ProjectValidate => {
             let args = query::ValidateArgs::decode(args).map_err(invalid)?;
-            let next = replacement(
-                &input.document.project,
-                &input.source,
-                &args.path,
-                &args.dsl,
-            )?;
+            let next = input.stage_replacement(&args.path, &args.dsl)?;
             let mut reply = json!({"ok":true,"valid":true,"content_epoch":input.stamp.epoch,
                 "revision":input.stamp.revision,"warnings":[],"playback_gap":next.document.playback_gap});
             WarningPage::issues(
@@ -736,12 +740,7 @@ fn execute(
                     ));
                 }
             }
-            replacement(
-                &input.document.project,
-                &input.source,
-                &args.path,
-                &args.dsl,
-            )?
+            input.stage_replacement(&args.path, &args.dsl)?
         }
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
@@ -831,8 +830,7 @@ pub(crate) fn apply_proposal(
         }
         ClipInput::capture(&inner).ok_or("Expected a clip project")?
     };
-    let next =
-        replacement(&input.document.project, &input.source, path, dsl).map_err(|e| e.message)?;
+    let next = input.stage_replacement(path, dsl).map_err(|e| e.message)?;
     let warnings = WarningPage::clip_edit(&next.warnings);
     let playback_gap = next.document.playback_gap.clone();
     let changes =
