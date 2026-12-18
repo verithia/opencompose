@@ -1,6 +1,6 @@
 import { focusEditorSelection } from "../utils/editorFocus";
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, For, Index, on, onCleanup, Show, untrack } from "solid-js";
 import { createRollGestures, fraction, quarterText, settle, soundKey, type Build, type Lane } from "./ClipRollGestures";
 import { createClipRollGrid } from "./ClipRollGrid";
 import "./ClipRoll.css";
@@ -27,7 +27,7 @@ const BLACK = new Set([1, 3, 6, 8, 10]);
 const TOOL_KEYS = { draw: "D", select: "S" } as const;
 
 type Note = NoteFields & {
-  event: number; member: number; count: number; lane: Lane; label: string;
+  event: number; eventSlot: number; member: number; count: number; lane: Lane; label: string;
   start: number; duration: number; channel?: number;
   exactStart: QuarterFraction; exactDuration: QuarterFraction;
 };
@@ -54,14 +54,15 @@ function performance(props: Props) {
   const pads = new Set(kit?.pads.map(pad => pad.name));
   const keys = new Map(kit?.pads.filter(pad => pad.note).map(pad => [pitchToMidi(pad.note), pad.name]));
   let low = kit ? Infinity : 0, high = kit ? -Infinity : 127, end = props.length;
-  for (const { event, sound, start, duration, exactStart, exactDuration } of timedSounds(props.part, props.step, props.clock, props.origin, true)) {
+  for (const { event, eventSlot, sound, start, duration, exactStart, exactDuration }
+    of timedSounds(props.part, props.step, props.clock, props.origin, true)) {
     end = Math.max(end, start + duration);
     const gate = sound.performance.duration;
     const position = event.position as { authored?: string; exact?: { musical: { num: number; den: number }; has_time: boolean } } | undefined;
     const value = position?.exact?.musical;
     const startText = position?.authored ?? (value && !position?.exact?.has_time
       ? fraction(value.num, value.den) : fmt(start) + "q");
-    const data = { event: event.id, start, duration, channel: event.channel ?? props.part.midi_channel,
+    const data = { event: event.id, eventSlot, start, duration, channel: event.channel ?? props.part.midi_channel,
       exactStart: exactStart ?? quarterFraction(start), exactDuration: exactDuration ?? quarterFraction(duration),
       velocity: sound.performance.velocity, startText, gate: gate ? fraction(gate.num, gate.den) : "1q" };
     if ("pads" in sound) sound.pads.forEach((label, member) => {
@@ -94,43 +95,79 @@ function description(note: Note) {
   return details.join(" · ");
 }
 
+function sameNoteDisplay(a: Note, b: Note) {
+  return a.label === b.label && a.lane === b.lane && a.channel === b.channel && a.velocity === b.velocity &&
+    a.start === b.start && a.duration === b.duration;
+}
+
+const memberCount = (event: Part["events"][number]) => event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0;
+
 // The roll follows the instrument, independently of which audio port is inspected.
 export function ClipRoll(props: Props) {
   const roll = createMemo(() => performance(props));
-  type NotePick = Pick<Note, "event" | "member">;
+  const notesByKey = createMemo(() => {
+    const notes = new Map<string, Note>();
+    for (const note of roll().notes) notes.set(soundKey(note), note);
+    return notes;
+  });
+  const noteOrder = createMemo(() => [...notesByKey().keys()], [], {
+    equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
+  });
+  const rollEnd = createMemo(() => roll().end);
+  const generation = () => store.documentIdentity().generation;
+  type NotePick = Pick<Note, "event" | "member" | "count">;
   const [pick, setPick] = createSignal<NotePick & { generation: number }>();
   // A group selection names notes by identity, so it survives every
   // republication of the same document and never outlives a replacement.
   const [selection, setSelection] = createSignal<{ generation: number; keys: Set<string> }>();
-  const select = ({ event, member }: NotePick) => {
+  const select = ({ event, member, count }: NotePick) => {
     setSelection(undefined);
-    setPick({ event, member, generation: store.documentIdentity().generation });
+    setPick({ event, member, count, generation: generation() });
   };
-  // An isolated preset edit or routing change copies all events, including
-  // rests and controllers. Remap only a proven copy of the selected part.
-  createEffect(on(() => ({ part: props.part, placement: props.target.placement_id, source: store.authored() }),
-    ({ part, placement, source }, previous) => {
+  createEffect(on(() => ({ part: props.part, placement: props.target.placement_id, source: store.authored(), order: noteOrder() }),
+    ({ part, placement, source, order }, previous) => {
       const current = pick();
-      if (placement === undefined || !current || current.generation !== store.documentIdentity().generation || !previous ||
-        previous.source === source || previous.placement !== placement) return;
-      const old = previous.part;
-      if (old.id === part.id || old.name !== part.name || old.events.length !== part.events.length) return;
-      const swap = presetOccurrence(source);
-      const replaced = swap && swap.placement_id === placement && swap.instrument_id === old.id &&
-        props.preset?.id === swap.preset_id;
-      const routed = store.outputOccurrence(source) === placement;
-      if (!replaced && !routed) return;
-      const event = part.events[old.events.findIndex(e => e.id === current.event)];
-      if (event && current.member < (event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length ?? 0))
-        select({ event: event.id, member: current.member });
+      const old = previous?.part;
+      // Output and preset isolation can prove a copy, including unchanged
+      // rests and controllers that occupy authored event slots.
+      if (current?.generation === generation() && old && placement !== undefined &&
+        previous.placement === placement && previous.source !== source && old.id !== part.id &&
+        old.name === part.name && old.events.length === part.events.length) {
+        const swap = presetOccurrence(source);
+        const replaced = swap && swap.placement_id === placement && swap.instrument_id === old.id &&
+          props.preset?.id === swap.preset_id;
+        if (replaced || store.outputOccurrence(source) === placement) {
+          const event = part.events[old.events.findIndex(e => e.id === current.event)];
+          if (event && memberCount(event) === current.count) {
+            select({ event: event.id, member: current.member, count: current.count });
+            return;
+          }
+        }
+      }
+      if (previous?.order === order || old?.id !== part.id) return;
+      const notes = notesByKey();
+      if (current && !notes.has(soundKey(current))) setPick(undefined);
+      const group = selection();
+      if (group) {
+        const keys = [...group.keys].filter(key => notes.has(key));
+        if (keys.length !== group.keys.size) setSelection({ ...group, keys: new Set(keys) });
+      }
     }));
   // Without an explicit pick nothing is selected, so Delete and the event
   // actions never fall back to an arbitrary note.
-  const selected = createMemo(() => {
+  const selectedKey = createMemo(() => {
     const current = pick();
-    if (!current || current.generation !== store.documentIdentity().generation) return;
-    return roll().notes.find(note => note.event === current.event && note.member === current.member);
+    return current?.generation === generation() ? soundKey(current) : undefined;
   });
+  const selected = createMemo(() => {
+    const key = selectedKey();
+    return key === undefined ? undefined : notesByKey().get(key);
+  });
+  const isPrimary = createSelector(selectedKey);
+  const isChosen = createSelector(() => {
+    const group = selection();
+    return group?.generation === generation() ? group.keys : selectedKey();
+  }, (key: string, chosen) => typeof chosen === "string" ? key === chosen : chosen?.has(key) ?? false);
   const title = () => t(props.preset?.source.Kit ? "clipEditor.drums" : "clipEditor.roll");
   const [insertion, insert] = createSignal<NoteFields>();
   const [reset, setReset] = createSignal(0);
@@ -185,7 +222,7 @@ export function ClipRoll(props: Props) {
     return { id: placement.id, end: placement.end, min: placement.start + 1 / gridDivision(),
       trim: (end: number, revision: number) => void trimEnd(placement.id, end, revision) };
   };
-  const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, () => roll().end, placementEnd);
+  const timeline = createClipRollGrid(() => ({ viewport, grid }), () => props.clock, () => props.origin, rollEnd, placementEnd);
   const dragDraft = useDocumentDraft(() => gestures.dragging() || undefined, "note");
   const [pressedKey, setPressedKey] = createSignal<Lane>();
   const activeLanes = createMemo(() => {
@@ -200,11 +237,24 @@ export function ClipRoll(props: Props) {
     if (key != null) lanes.add(key);
     return lanes;
   });
-  const dragged = createMemo(() => new Set(gestures.ghosts().flatMap(ghost => ghost.source ? [soundKey(ghost.source)] : [])));
+  const dragged = createSelector(() => new Set(gestures.ghosts().flatMap(ghost => ghost.source ? [soundKey(ghost.source)] : [])),
+    (key: string, keys) => keys.has(key));
+  const erasing = createSelector(() => {
+    const marked = gestures.erasing();
+    if (!marked.size) return;
+    const current = notesByKey();
+    const keys = new Set<string>();
+    for (const note of marked) {
+      const key = soundKey(note);
+      // A chord deletion can give this member's ordinal to another note.
+      if (current.get(key) === note) keys.add(key);
+    }
+    return keys;
+  }, (key: string, keys) => keys?.has(key) ?? false);
   const cancel = gestures.cancel;
   const zoom = createRollZoom(
     () => ({ viewport, grid, lanes }),
-    () => roll().end,
+    rollEnd,
     () => roll().pads.length ? 96 : 52,
     () => cancel?.(),
   );
@@ -268,12 +318,10 @@ export function ClipRoll(props: Props) {
       const current = props.part.events[index++];
       const members = edited.get(event.id);
       if (!current || !members) continue;
-      const count = event.kind.Notes?.pitches.length ?? event.kind.Hits?.pads.length;
-      const retained = current.kind.Notes?.pitches.length ?? current.kind.Hits?.pads.length;
-      if (count === retained) picked.set(current.id, members);
+      if (memberCount(event) === memberCount(current)) picked.set(current.id, members);
       else {
         const split = props.part.events[index++];
-        if (!split || (split.kind.Notes?.pitches.length ?? split.kind.Hits?.pads.length) !== members.size) return [];
+        if (!split || memberCount(split) !== members.size) return [];
         picked.set(split.id, new Set(Array.from({ length: members.size }, (_, i) => i)));
       }
     }
@@ -316,14 +364,16 @@ export function ClipRoll(props: Props) {
         highlight(movedSelection(latest.part, change));
       } else if (latest === before && change.action === "insert") {
         const added = events.at(-1);
-        if (added) select({ event: added.id, member: 0 });
+        if (added) select({ event: added.id, member: 0, count: memberCount(added) });
       } else if (note) {
         const deleted = deletedEvents(change, latest.part);
-        let index = prior.findIndex(e => e.id === note.event);
+        let index = note.eventSlot;
         // Delete either leaves rests in place or removes whole events.
         if (deleted.size && events.length === prior.length - deleted.size)
           index -= prior.slice(0, index).filter(e => deleted.has(e.id)).length;
-        if (!deleted.has(note.event) && events[index]) select({ event: events[index].id, member: note.member });
+        const event = events[index];
+        if (!deleted.has(note.event) && event && memberCount(event) === note.count)
+          select({ event: event.id, member: note.member, count: note.count });
       }
       insert(undefined);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
@@ -341,7 +391,7 @@ export function ClipRoll(props: Props) {
     const members = new Map<number, number>();
     if (change.action !== "batch" || change.changes.some(op => op.action !== "delete")) return new Set<number>();
     for (const op of change.changes) if (op.action === "delete") members.set(op.event_id, (members.get(op.event_id) ?? 0) + 1);
-    return new Set(part.events.filter(e => members.get(e.id) === (e.kind.Notes?.pitches.length ?? e.kind.Hits?.pads.length))
+    return new Set(part.events.filter(e => members.get(e.id) === memberCount(e))
       .map(e => e.id));
   }
   // Each build reads the roll when its turn comes, so a queued gesture lands
@@ -381,15 +431,26 @@ export function ClipRoll(props: Props) {
   function resolve(notes: Note[]) {
     const part = props.part;
     const partId = part.id, eventCount = part.events.length;
-    const captured = notes.map(note => ({ note, index: part.events.findIndex(e => e.id === note.event) }));
+    // A held eraser can have captured its notes before an earlier edit was
+    // published. Only re-index when their source slots no longer match.
+    let slots: Map<number, number> | undefined;
+    if (notes.some(note => part.events[note.eventSlot]?.id !== note.event)) {
+      const refreshed = new Map<number, number>();
+      part.events.forEach((event, index) => refreshed.set(event.id, index));
+      slots = refreshed;
+    }
     return () => {
-      const current = roll().notes, events = props.part.events;
+      const current = notesByKey(), events = props.part.events;
       const copied = props.part.id !== partId && events.length === eventCount;
       const found: Note[] = [];
-      for (const { note, index } of captured) {
-        const find = (event: number) => current.find(n => n.event === event && n.member === note.member);
-        const match = find(note.event) ?? (copied && events[index] ? find(events[index].id) : undefined);
-        if (!match || match.count !== note.count) return;
+      for (const note of notes) {
+        let match = current.get(soundKey(note));
+        if (!match && copied) {
+          const slot = slots ? slots.get(note.event) : note.eventSlot;
+          const event = slot === undefined ? undefined : events[slot];
+          if (event) match = current.get(soundKey({ event: event.id, member: note.member, count: note.count }));
+        }
+        if (!match) return;
         found.push(match);
       }
       return found;
@@ -485,7 +546,7 @@ export function ClipRoll(props: Props) {
     if (!notes.length) return;
     const division = gridDivision();
     const first = notes.reduce((min, n) => n.start < min.start ? n : min);
-    const span = Math.max(...notes.map(n => n.start + n.duration)) - first.start;
+    const span = notes.reduce((end, note) => Math.max(end, note.start + note.duration), first.start) - first.start;
     const units = Math.max(1, Math.ceil(span * division - 1e-9));
     copy(notes);
     const entries = clipboard;
@@ -609,10 +670,10 @@ export function ClipRoll(props: Props) {
     void store.openSynthNoteOn(preset.name, pitch);
     return () => void store.openSynthNoteOff(preset.name, pitch);
   }
-  const geometry = (note: { lane: Lane; start: number; duration: number }) => ({
-    left: 100 * note.start / roll().end + "%",
-    width: 100 * note.duration / roll().end + "%",
-    top: "calc(" + roll().indices.get(note.lane) + " * var(--ce-height) + 2px)",
+  const geometry = (note: { lane: Lane; start: number; duration: number }, row = roll().indices.get(note.lane)) => ({
+    left: 100 * note.start / rollEnd() + "%",
+    width: 100 * note.duration / rollEnd() + "%",
+    top: "calc(" + row + " * var(--ce-height) + 2px)",
   });
   const fields = createMemo(() => ({ owner: context(), data: insertion() ?? selected(), insert: !!insertion(), reset: reset() }));
   return <section class="ce-performance" role="group" aria-label={title()}>
@@ -697,21 +758,32 @@ export function ClipRoll(props: Props) {
             if (hit) beginInsert(hit.lane, hit.q);
           }}>
           <timeline.Grid />
-          <For each={roll().notes}>{(note, i) =>
-            <button type="button" class="ce-key" title={description(note)} aria-label={description(note)}
-              aria-pressed={chosenSet().has(note)} tabIndex={note === selected() ? 0 : -1}
-              classList={{ "ce-erasing": gestures.erasing().has(note), "ce-dragged": dragged().has(soundKey(note)) }}
+          <Show when={generation() + 1} keyed>{_document => <For each={noteOrder()}>{(key, i) => {
+            const latest = () => notesByKey().get(key);
+            // Display equality keeps sibling attributes steady. Events always
+            // read the current authored address and the latest timing.
+            const display = createMemo<Note>(previous => latest() ?? previous, untrack(latest)!, { equals: sameNoteDisplay });
+            const row = createMemo(() => roll().indices.get(display().lane));
+            const label = createMemo(() => description(display()));
+            return <button type="button" class="ce-key" title={label()} aria-label={label()}
+              aria-pressed={isChosen(key)} tabIndex={isPrimary(key) ? 0 : -1}
+              classList={{ "ce-erasing": erasing(key), "ce-dragged": dragged(key) }}
               onClick={e => {
-                if (!e.detail && !gestures.dragging()) { select(note); insert(undefined); }
+                const note = latest();
+                if (note && !e.detail && !gestures.dragging()) { select(note); insert(undefined); }
                 focusEditorSelection(e);
               }}
-              onDblClick={() => { if (!mutationBlocked()) { select(note); setInspecting(true); } }} onKeyDown={event => navigate(event, i())}
-              onPointerDown={e => gestures.down(e, note)} style={geometry(note)}>
+              onDblClick={() => {
+                const note = latest();
+                if (note && !mutationBlocked()) { select(note); setInspecting(true); }
+              }} onKeyDown={event => { if (latest()) navigate(event, i()); }}
+              onPointerDown={e => { const note = latest(); if (note) gestures.down(e, note); }}
+              style={geometry(display(), row())}>
               <span class="ce-resize-start" />
-              <span class="ce-key-name">{typeof note.lane === "number" ? pitchLabel(note.label) : note.label}</span>
+              <span class="ce-key-name">{typeof display().lane === "number" ? pitchLabel(display().label) : display().label}</span>
               <span class="ce-resize" />
-            </button>
-          }</For>
+            </button>;
+          }}</For>}</Show>
           <Show when={gestures.hover()}>{block => <div class="ce-ghost ce-hover" style={geometry(block())} />}</Show>
           <Index each={gestures.ghosts()}>{preview => <div class="ce-ghost" style={geometry(preview())} />}</Index>
           <Show when={gestures.box()}>{box => <div class="ce-marquee" style={box()} />}</Show>

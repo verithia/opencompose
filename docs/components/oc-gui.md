@@ -448,11 +448,22 @@ gaps keep the graph cleared until a playable document returns.
 The store expands a sparse edit against the matching base and records
 which slots changed. Timeline rows index shared definitions by both name
 and ID, including unresolved names. A definition change refreshes its
-users. Changing a binding invalidates the reverse index. A move removes
-both old rows from the placement index before adding either new row.
-An unrelated snapshot or a different clock requires a fresh projection.
-Transport requests reuse the current project clock until the revision
-changes or a rollback replaces the document.
+users. Changing a binding invalidates the reverse index. With the same
+clock and shared bindings, a row can reproject just the changed placement
+slots when each authored slot still maps to the same visible placement.
+Insertions, removals and unresolved bindings can require reprojecting
+the whole row. A move removes both old rows from the placement index
+before adding either new row. An unrelated snapshot or a different clock
+requires a fresh projection. Transport requests reuse the current
+project clock until the revision changes or a rollback replaces the
+document.
+
+The piano roll recalculates note timing from the current part and clock.
+It retains note buttons within a document by event ID, member ordinal and
+chord size. Unchanged display values keep their DOM attributes, while
+keyboard and pointer handlers read each note's current timing and address.
+Bulk edits use the authored event slots from that timing pass to resolve
+selection after placement isolation changes event IDs.
 
 The AI context meter measures the source when it is first needed.
 Verified text edits subtract the removed spans and add their replacements.

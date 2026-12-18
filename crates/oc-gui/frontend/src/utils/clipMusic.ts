@@ -109,7 +109,8 @@ export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectC
   const fixed = exact && mode && mode !== "Follow" ? exactFraction(mode.Fixed, step!) : undefined;
   let cursor = 0;
   let exactCursor: QuarterFraction = { num: 0n, den: 1n };
-  for (const event of part.events) {
+  for (let eventSlot = 0; eventSlot < part.events.length; eventSlot++) {
+    const event = part.events[eventSlot];
     const { position, kind } = event;
     const sound = kind.Notes ?? kind.Hits;
     const start = position == null ? cursor : clipPosition(position, clock, origin);
@@ -122,7 +123,7 @@ export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectC
       exactDuration = exactFraction(sound?.performance.duration ?? kind.Rest?.duration, duration);
       exactCursor = combineQuarters(exactStart, fixed ?? exactDuration);
     }
-    if (sound) yield { event, sound, start, duration, exactStart, exactDuration };
+    if (sound) yield { event, eventSlot, sound, start, duration, exactStart, exactDuration };
   }
 }
 

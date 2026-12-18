@@ -10,7 +10,7 @@ import { invokeMock, makeSnapshot } from "../setup";
 // publishes the next revision, so a sequence of gestures can be checked end to end.
 type Fraction = { num: number; den: number };
 type Event = { id: number; position: unknown; kind: { Notes?: { pitches: unknown[]; performance: { velocity: number; duration: Fraction } };
-  Hits?: { pads: string[]; performance: { velocity: number; duration: Fraction } } } };
+  Hits?: { pads: string[]; performance: { velocity: number; duration: Fraction } }; Rest?: { duration: Fraction } } };
 type Insert = { action: "insert"; pitch?: number; pad?: string; start: string; duration: string; velocity: number };
 type Op = Insert | { action: "update"; event_id: number; member: number; pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number }
   | { action: "delete"; event_id: number; member?: number };
@@ -35,7 +35,7 @@ const note = (id: number, midi: number, start: string, duration: Fraction, veloc
 let model: { revision: number; next: number; parts: Map<number, Event[]>; refuse: number };
 const requests: { instrument_id: number; change: Change }[] = [];
 
-function snapshot() {
+function snapshot(upperId = 10) {
   const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
   const part = (id: number, name: string, preset: string) => ({ id, name, preset, events: structuredClone(model.parts.get(id)!) });
   const project = {
@@ -43,7 +43,7 @@ function snapshot() {
       { id: 3, name: "Intro", pass: { start: at(1), end: at(2) }, content: { Shared: { name: "Theme", id: 2 } } },
     ] }],
     clips: [{ id: 2, name: "Theme", content: { Instrument: {
-      instruments: [part(10, "Upper", "Keys"), part(11, "Groove", "Kit")], step: "Follow", outputs: [] } } }],
+      instruments: [part(upperId, "Upper", "Keys"), part(11, "Groove", "Kit")], step: "Follow", outputs: [] } } }],
     buses: [],
     presets: [
       { id: 1001, name: "Keys", source: { Device: { kind: "Builtin", plugin: "builtin.open_synth" } }, effects: [] },
@@ -200,6 +200,141 @@ it("transposes, nudges and changes velocity of the whole selection as one batch 
   expect(requests.every(request => request.instrument_id === 10)).toBe(true);
   expect(model.parts.get(11)![0].id).toBe(23);
   expect(pressed(grid)).toHaveLength(3);
+});
+
+it("retains note buttons and updates their geometry through repeat, undo and redo", async () => {
+  setGridDivision(2);
+  const { grid } = board();
+  const c4 = button(/^C4 ·/);
+  const e4 = button(/^E4 ·/);
+  const expectOrder = (first: HTMLElement, second: HTMLElement) => {
+    const keys = grid.querySelectorAll(".ce-key");
+    expect(keys[0]).toBe(first);
+    expect(keys[1]).toBe(second);
+  };
+  const original = structuredClone(model.parts.get(10)!);
+  c4.focus();
+  fireEvent.click(c4);
+  fireEvent.keyDown(c4, { key: "ArrowRight", shiftKey: true });
+  await settled(2);
+  expect(button(/^C4 ·/)).toBe(c4);
+  expect(c4.style.left).toBe("12.5%");
+  expect(c4).toHaveFocus();
+
+  // The retained element must edit its new position, even after it passes E4 in time.
+  fireEvent.keyDown(c4, { key: "ArrowRight", shiftKey: true, repeat: true });
+  await settled(3);
+  expect(requests.map(request => request.change)).toEqual([
+    { action: "update", event_id: 20, member: 0, start: "1/2q" },
+    { action: "update", event_id: 20, member: 0, start: "1q" },
+  ]);
+  expectOrder(e4, c4);
+  expect(c4.style.left).toBe("25%");
+  expect(c4).toHaveAttribute("aria-pressed", "true");
+  expect(c4).toHaveFocus();
+
+  const edited = structuredClone(model.parts.get(10)!);
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "history_undo" && command !== "history_redo") return fallback(command, args);
+    model.parts.set(10, command === "history_undo" ? original : edited);
+    model.revision++;
+    return { status: "applied", snapshot: snapshot() };
+  });
+  await store.undo();
+  expect(c4.style.left).toBe("0%");
+  expectOrder(c4, e4);
+  expect(c4).toHaveAttribute("aria-pressed", "true");
+  await store.redo();
+  expect(c4.style.left).toBe("25%");
+  expectOrder(e4, c4);
+});
+
+it("resolves a queued bulk edit by authored slot when event IDs change, including rests", async () => {
+  const [c4, e4, d4] = model.parts.get(10)!;
+  model.parts.set(10, [d4, { id: 24, position: position("0q"), kind: { Rest: { duration: { num: 1, den: 4 } } } }, c4, e4]);
+  const published = snapshot();
+  const events = published.authored.project.clips[0].content.Instrument.instruments[0].events;
+  const search = vi.spyOn(events, "findIndex");
+  store.applyPreviewSnapshot(published);
+  const { grid } = board();
+  let finish!: () => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "clip_notes") return fallback(command, args);
+    const { request } = args as { request: { instrument_id: number; change: Change } };
+    requests.push(structuredClone(request));
+    const next = structuredClone(model.parts.get(request.instrument_id)!);
+    apply(next, request.change);
+    if (requests.length === 1) return new Promise(resolve => {
+      finish = () => {
+        model.parts.set(110, next.map(event => ({ ...event, id: event.id + 1000 })));
+        model.revision++;
+        resolve(snapshot(110));
+      };
+    });
+    model.parts.set(request.instrument_id, next);
+    model.revision++;
+    return snapshot(110);
+  });
+  fireEvent.keyDown(grid, { key: "a", ctrlKey: true });
+  fireEvent.keyDown(grid, { key: "ArrowDown", shiftKey: true });
+  fireEvent.keyDown(grid, { key: "ArrowDown", shiftKey: true, repeat: true });
+  expect(requests).toHaveLength(1);
+  expect(search).not.toHaveBeenCalled();
+  finish();
+  await settled(3);
+  expect(requests[1]).toMatchObject({ instrument_id: 110, change: { action: "batch", changes: [1020, 1021, 1022].map(event_id =>
+    ({ action: "update", event_id, member: 0, velocity: 78 })) } });
+  expect(model.parts.get(110)![1].kind.Rest).toBeDefined();
+});
+
+it("drops focus and selection when a chord member's ordinal is reused", async () => {
+  const chord = model.parts.get(10)![0].kind.Notes!;
+  chord.pitches = [pitch(60), pitch(66)];
+  store.applyPreviewSnapshot(snapshot());
+  const { grid } = board();
+  const first = button(/^C4 ·/);
+  const second = button(/^F#4 ·/);
+  fireEvent.click(first);
+  first.focus();
+  expect(first).toHaveAttribute("aria-pressed", "true");
+
+  chord.pitches.shift();
+  model.revision++;
+  expect(store.applyExternalSnapshot(snapshot())).toBe(true);
+  expect(first).not.toBeInTheDocument();
+  const remaining = button(/^F#4 ·/);
+  expect(remaining).not.toBe(second);
+  expect(remaining).not.toHaveFocus();
+  expect(remaining).toHaveAttribute("aria-pressed", "false");
+  expect(remaining.tabIndex).toBe(-1);
+  fireEvent.keyDown(grid, { key: "Delete" });
+  expect(requests).toHaveLength(0);
+
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command !== "history_undo") return fallback(command, args);
+    chord.pitches.unshift(pitch(60));
+    model.revision++;
+    return { status: "applied", snapshot: snapshot() };
+  });
+  await store.undo();
+  expect(button(/^C4 ·/)).not.toBe(first);
+  expect(pressed(grid)).toEqual([]);
+});
+
+it("does not retain old note buttons when a replacement document reuses its event IDs", async () => {
+  const { grid } = board();
+  const c4 = button(/^C4 ·/);
+  fireEvent.click(c4);
+  const events = model.parts.get(10)!;
+  events[0] = note(events[0].id, 67, "0q", { num: 1, den: 2 });
+  model.revision++;
+  expect(store.applyExternalSnapshot({ ...snapshot(), document_start: 4 }, true)).toBe(true);
+  await waitFor(() => expect(button(/^G4 ·/)).toBeVisible());
+  expect(c4).not.toBeInTheDocument();
+  expect(pressed(grid)).toEqual([]);
 });
 
 it("copies, pastes at the play cursor and duplicates as one batch each", async () => {
@@ -459,7 +594,14 @@ it("writes, revises and erases a four-note phrase without any form input", async
   await settled(++revision);
   drag(button(/^C4 ·/).querySelector(".ce-resize")!, [0.24, 60], [0.98, 60]);
   await settled(++revision);
-  drag(button(/^E4 ·/), [2.1, 64], [2.1, 64], 2);
+  const eraseTarget = button(/^E4 ·/);
+  const pointer = { button: 2, ...at(2.1, 64) };
+  expect(grid.querySelector(".ce-erasing")).toBeNull();
+  fireEvent.pointerDown(eraseTarget, pointer);
+  expect(grid.querySelector(".ce-erasing")).toBe(eraseTarget);
+  fireEvent.pointerMove(window, pointer);
+  fireEvent.pointerUp(window, pointer);
+  expect(grid.querySelector(".ce-erasing")).toBeNull();
   await settled(++revision);
   noFields();
   expect(upper()).toEqual([
@@ -468,7 +610,6 @@ it("writes, revises and erases a four-note phrase without any form input", async
   ]);
   expect(requests.map(request => request.change.action)).toEqual(["insert", "insert", "insert", "insert", "update", "update", "delete"]);
   expect(requests.every(request => request.instrument_id === 10)).toBe(true);
-  void at;
 });
 
 it("trims the edited placement's end from the roll ruler as one placement edit", async () => {

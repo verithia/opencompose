@@ -1237,8 +1237,10 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
   localScope();
   const key = button(/^C4 ·/);
   key.focus();
+  fireEvent.click(key);
   const finish = delayNoteEdit();
-  fireEvent.keyDown(key, { key: "Delete" });
+  fireEvent.click(button(/^Delete event$/));
+  expect(edits()[0].request.change).toEqual({ action: "delete", event_id: 20 });
   fireEvent.keyDown(key, { key: "End" });
   expect(button(/^D4 ·/)).toHaveFocus();
   const next = fixture(2, true);

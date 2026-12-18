@@ -8,16 +8,17 @@ import type { ClipNoteChange, ClipNoteMemberChange, ClipNoteUpdate } from "../st
 import { boundedQuarterText, combineQuarters, type QuarterFraction } from "../utils/clipMusic";
 
 export type Lane = string | number;
-type Key = { event: number; member: number };
+type Key = { event: number; member: number; count: number };
 type Block = { lane: Lane; start: number; duration: number };
-type Sound = Key & Block & { count: number; exactStart: QuarterFraction; exactDuration: QuarterFraction };
+type Sound = Key & Block & { exactStart: QuarterFraction; exactDuration: QuarterFraction };
 type Hit = { lane: Lane; q: number };
 /** A preview block. `source` names the note it replaces so the roll can dim it. */
 export type Ghost = Block & { source?: Key };
 /** Builds a change from the roll as it is when the edit is actually sent. */
 export type Build = () => ClipNoteChange | undefined;
 export const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
-export const soundKey = (note: Key) => note.event + ":" + note.member;
+// Losing a chord member can put a different note at the same ordinal.
+export const soundKey = (note: Key) => note.event + ":" + note.member + ":" + note.count;
 const zero: QuarterFraction = { num: 0n, den: 1n };
 const compare = (a: QuarterFraction, b: QuarterFraction) => a.num * b.den - b.num * a.den;
 export const quarters = (value: QuarterFraction) => Number(value.num) / Number(value.den);
