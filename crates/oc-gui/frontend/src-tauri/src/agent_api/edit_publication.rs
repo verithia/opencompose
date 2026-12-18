@@ -384,7 +384,7 @@ mod tests {
                 assert!(written.undo(&mut state.lock_inner(), &owner).is_err());
             } else {
                 let restored = written.undo(&mut state.lock_inner(), &owner).unwrap();
-                assert_eq!(restored.dsl, before);
+                assert_eq!(restored.document.dsl, before);
             }
         }
     }

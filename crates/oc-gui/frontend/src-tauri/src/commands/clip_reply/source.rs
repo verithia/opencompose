@@ -86,14 +86,23 @@ impl TextPatch {
         if published.is_empty() && std::ptr::eq(before.source, after.source) {
             return Self::encode(before, after, &[], indexed_units, false);
         }
-        let (owner, local) = after.authored?.local_edit_from(before.authored?)?;
-        if local != published {
-            return None;
-        }
+        let (old, new) = (before.authored?, after.authored?);
+        let owner = new
+            .local_edit_from(old)
+            .and_then(|(owner, local)| (local == published).then_some(owner))
+            .or_else(|| {
+                // Returning to a batch base restores the original reader.
+                let (owner, inverse) = old.local_edit_from(new)?;
+                inverse
+                    .iter()
+                    .map(|(old, new)| (new, old))
+                    .eq(published.iter().map(|(old, new)| (old, new)))
+                    .then_some(owner)
+            })?;
         Self::encode(
             before,
             after,
-            local,
+            published,
             indexed_units,
             matches!(owner, oc_dsl::authored::EditOwner::Tracks(..)),
         )

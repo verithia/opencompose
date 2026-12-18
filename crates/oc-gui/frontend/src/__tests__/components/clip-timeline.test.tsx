@@ -1907,6 +1907,15 @@ it("rehydrates only changed slots, retaining unrelated rows and source comments"
   expect(store.dslSource()).toBe(source.replace("old", "new"));
 });
 
+function stalePlacementReply(key = "content_epoch") {
+  return {
+    ...fixture(2), dsl_source: "fragment", edit_patch: {
+      base: { revision: 1, content_epoch: 1, document_start: 1, save_epoch: 0, [key]: 33 },
+      prefix: 0, suffix: 0,
+    },
+  };
+}
+
 it.each(["revision", "content_epoch", "save_epoch", "document_start"])(
   "reconciles a stale %s patch without resubmitting or publishing fragments", async key => {
     const old = invokeMock.getMockImplementation()!;
@@ -1914,12 +1923,7 @@ it.each(["revision", "content_epoch", "save_epoch", "document_start"])(
     committed.authored.project.tracks[0].name = "Committed";
     invokeMock.mockClear();
     invokeMock.mockImplementation(async (cmd, args) => {
-      if (cmd === "clip_operation") return {
-        ...fixture(2), dsl_source: "fragment", edit_patch: {
-          base: { revision: 1, content_epoch: 1, document_start: 1, save_epoch: 0, [key]: 33 },
-          prefix: 0, suffix: 0,
-        },
-      };
+      if (cmd === "clip_operation") return stalePlacementReply(key);
       return cmd === "get_project" ? committed : old(cmd, args);
     });
     await store.movePlacement(4, 5, "2q", 1);
@@ -1928,3 +1932,52 @@ it.each(["revision", "content_epoch", "save_epoch", "document_start"])(
     expect(store.authoredRows()[0].name).toBe("Committed");
     expect(store.dslSource()).toBe(committed.dsl_source);
   });
+
+it.each([
+  { content_epoch: 3, transaction_id: 8 },
+  { content_epoch: 1 },
+  { document_start: 9 },
+])("rejects an unrelated recovery read and allows the next edit through (%j)", async stamps => {
+  const old = invokeMock.getMockImplementation()!;
+  const committed = fixture(2);
+  committed.authored.project.tracks[0].name = "Committed";
+  const unrelated = { ...fixture(2), ...stamps };
+  unrelated.authored.project.tracks[0].name = "Unrelated";
+  let read: ReturnType<typeof fixture> = unrelated;
+  invokeMock.mockClear();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "clip_operation") return stalePlacementReply();
+    return cmd === "get_project" ? read : old(cmd, args);
+  });
+
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(false);
+  expect(store.authoredRows()[0].name).toBe("Opening");
+  expect(store.documentRevision()).toBe(1);
+  expect(edits()).toHaveLength(1);
+  read = committed;
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(true);
+  expect(store.authoredRows()[0].name).toBe("Committed");
+  expect(edits()).toHaveLength(2);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "get_project")).toHaveLength(2);
+});
+
+it("reconciles the selected part when recovery adopts a later committed clip publication", async () => {
+  const old = invokeMock.getMockImplementation()!;
+  const later = { ...fixture(2), content_epoch: 3, dsl_source: snapshot.dsl_source + "// Later\n" };
+  later.authored.project.tracks[0].name = "Later";
+  later.authored.project.clips[0].content.Instrument.instruments.shift();
+  store.setSelectedClipPart({ clip: 3, placement: 4, part: 1, name: "Part 1" });
+  invokeMock.mockClear();
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd === "clip_operation") return stalePlacementReply();
+    return cmd === "get_project" ? later : old(cmd, args);
+  });
+
+  expect(await store.movePlacement(4, 5, "2q", 1)).toBe(false);
+  expect(store.authoredRows()[0].name).toBe("Later");
+  expect(store.selectedPlacementId()).toBe(4);
+  expect(store.authoredClipDefinitions().has(3)).toBe(true);
+  expect(store.selectedClipPart()).toBeUndefined();
+  expect(store.documentRevision()).toBe(2);
+  expect(edits()).toHaveLength(1);
+});

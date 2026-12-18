@@ -399,7 +399,7 @@ impl Client<'_> {
         let mut size = 0usize;
         let mut staged_epoch = version.epoch;
         let mut clip_edit = None;
-        let may_stage_reply = desktop && calls.len() == 1 && !history;
+        let keep_edit_receipt = desktop && calls.len() == 1;
         for (index, call) in calls.iter_mut().enumerate() {
             let cancel = self.checkpoint(index, history)?;
             if placements {
@@ -431,7 +431,7 @@ impl Client<'_> {
                 return Err(Error::Cancelled);
             }
             let dispatched = result?;
-            if may_stage_reply {
+            if keep_edit_receipt {
                 clip_edit = dispatched.clip_edit;
             }
             let mut result = dispatched.value;
@@ -548,7 +548,10 @@ impl Client<'_> {
                     first.name(),
                     &owner,
                     &result,
-                    before.as_ref(),
+                    super::super::DesktopEditBase {
+                        before: before.as_ref(),
+                        edit: clip_edit.as_deref(),
+                    },
                 )
             })
             .flatten();

@@ -1070,9 +1070,15 @@ fn desktop_terminal_edit_and_undo_publish_exact_base_patches() {
         let revision = rig.revision();
         let reply = rig
             .client(
-                &|id, args, owner| rig.dispatch(id, args, owner),
+                &|id, args, owner| {
+                    let dispatched = rig.dispatch(id, args, owner)?;
+                    assert!(dispatched.clip_edit.is_some());
+                    crate::project_extent::take_extent_calls();
+                    Ok(dispatched)
+                },
                 &|_| true,
                 &|event| {
+                    assert_eq!(crate::project_extent::take_extent_calls(), 0);
                     events.borrow_mut().push(json!(event));
                     true
                 },
@@ -1103,6 +1109,11 @@ fn desktop_terminal_edit_and_undo_publish_exact_base_patches() {
         "calls":[{"tool":"undo","args":{"expected_revision":rig.revision()}}]
     }));
     assert_eq!(rig.source(), initial);
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"redo",
+        "calls":[{"tool":"redo","args":{"expected_revision":rig.revision()}}]
+    }));
+    assert_ne!(rig.source(), initial);
 }
 
 #[test]

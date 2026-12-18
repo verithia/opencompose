@@ -354,6 +354,7 @@ fn execute(
     }
     match id {
         ToolId::Undo | ToolId::Redo => {
+            let base = crate::commands::DocumentBase::capture(&inner);
             let (_, previous) = if id == ToolId::Undo {
                 inner.undo_with_previous()
             } else {
@@ -366,7 +367,7 @@ fn execute(
                     .then(|| clip_changes(&inner, &previous))
                     .flatten(),
                 written: None,
-                clip_edit: None,
+                clip_edit: ScopedClipEdit::capture(base, previous, &inner),
             });
         }
         _ => {}

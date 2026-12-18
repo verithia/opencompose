@@ -182,8 +182,7 @@ impl PublicationBase {
     }
 }
 
-/// An ordinary edit whose one authored owner and byte ranges were verified
-/// against the document displaced at publication.
+/// An edit or history step with byte ranges issued for the exact publication.
 pub(crate) struct ScopedClipEdit {
     base: DocumentBase,
     batch: Option<u64>,
@@ -212,15 +211,7 @@ impl ScopedClipEdit {
         previous: PreviousDocument,
         inner: &AppStateInner,
     ) -> Option<Box<Self>> {
-        let (owner, ranges) = inner
-            .authored
-            .as_ref()?
-            .local_edit_from(previous.authored.as_ref()?)?;
-        if matches!(owner, authored::EditOwner::Tracks(..))
-            || previous.source_edits_for(base, inner)? != ranges
-        {
-            return None;
-        }
+        previous.source_edits_for(base, inner)?;
         Some(Box::new(Self {
             base,
             batch: inner.transaction.as_ref().map(|batch| batch.id),

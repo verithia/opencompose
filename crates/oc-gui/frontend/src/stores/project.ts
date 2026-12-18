@@ -1563,7 +1563,7 @@ async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Prom
 
 /** Recover a missed patch by reading the current publication. */
 function resolveEditReply(reply: EditReply) {
-  return expandClipReply(reply, replacementBase(documentRevision()), authored(), score(), dslSource()) ?? api.getProject();
+  return expandClipReply(reply, replacementBase(documentRevision()), authored(), score(), dslSource()) ?? recoverEditReply(reply);
 }
 
 type ScorePublication = Pick<ProjectSnapshot,
@@ -1585,6 +1585,20 @@ function scorePublicationAtLeast(candidate: ScorePublication, floor: ScorePublic
     (candidate.revision > floor.revision ||
       (candidate.revision === floor.revision && atLeast(candidate.content_epoch, floor.content_epoch))) &&
     atLeast(candidate.save_epoch, floor.save_epoch) && atLeast(candidate.workspace_epoch, floor.workspace_epoch);
+}
+
+function sameEditContent(candidate: ScorePublication, expected: ScorePublication) {
+  return candidate.document_start === expected.document_start && candidate.revision === expected.revision &&
+    candidate.content_epoch === expected.content_epoch;
+}
+
+async function recoverEditReply(reply: EditReply) {
+  const snapshot = await api.getProject();
+  if (snapshot.transaction_id != null || snapshot.document_start !== reply.document_start ||
+      !scorePublicationAtLeast(snapshot, reply) || !scorePublicationAtLeast(snapshot, scorePublication())) {
+    throw new StaleScoreEditReply();
+  }
+  return snapshot;
 }
 
 /** A missed move can recover a later committed edit at the same destination. */
@@ -1630,13 +1644,10 @@ export function captureScoreEditReply() {
         expandClipReply(plain, replacementBase(documentRevision()), authored(), score(), dslSource());
       if (expanded) return remember(expanded);
     }
-    return api.getProject().then(snapshot => {
-      if (!current() || snapshot.transaction_id != null || snapshot.document_start !== reply.document_start ||
-          !scorePublicationAtLeast(snapshot, reply) || !scorePublicationAtLeast(snapshot, scorePublication())) {
-        throw new StaleScoreEditReply();
-      }
+    return recoverEditReply(reply).then(snapshot => {
+      if (!current() || !scorePublicationAtLeast(snapshot, scorePublication())) throw new StaleScoreEditReply();
       remember(snapshot);
-      if (snapshot.revision === reply.revision && snapshot.content_epoch === reply.content_epoch) return snapshot;
+      if (sameEditContent(snapshot, reply)) return snapshot;
       // A newer committed publication can repair the view. Its contents cannot
       // serve as the original command's result or drive that command's selection.
       applyWithUndo(snapshot);
@@ -1646,12 +1657,17 @@ export function captureScoreEditReply() {
 }
 
 async function adoptClipEditReply(reply: EditReply, generation: number, origin?: SnapshotOrigin) {
-  if (generation !== documentIdentity().generation) return;
-  const resolved = resolveEditReply(reply);
-  const snapshot = resolved instanceof Promise ? await resolved : resolved;
-  if (generation !== documentIdentity().generation) return;
-  const adopted = applyWithUndo(snapshot, origin);
-  if (adopted && snapshot.document_start === reply.document_start && snapshot.revision === reply.revision) return snapshot;
+  if (reply.transaction_id != null || generation !== documentIdentity().generation) return;
+  try {
+    const resolved = resolveEditReply(reply);
+    const snapshot = resolved instanceof Promise ? await resolved : resolved;
+    if (generation !== documentIdentity().generation ||
+        (resolved instanceof Promise && !scorePublicationAtLeast(snapshot, scorePublication()))) return;
+    const exact = sameEditContent(snapshot, reply);
+    if (applyWithUndo(snapshot, exact ? origin : undefined) && exact) return snapshot;
+  } catch (error) {
+    if (!(error instanceof StaleScoreEditReply)) throw error;
+  }
 }
 
 async function placementEdit(expected: number, submit: () => Promise<EditReply>, owner?: DraftReader) {

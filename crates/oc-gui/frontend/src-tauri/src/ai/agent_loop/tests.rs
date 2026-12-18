@@ -530,7 +530,9 @@ impl Host for Fake {
 
     async fn undo(&self, written: ReviewedWrite) -> Result<Document, String> {
         if let Some(state) = &self.clips {
-            return written.undo(&mut state.lock_inner(), &self.owner());
+            return written
+                .undo(&mut state.lock_inner(), &self.owner())
+                .map(|rewound| rewound.document);
         }
         let mut world = self.world();
         if world.revision != written.document.revision || world.dsl != written.document.dsl {

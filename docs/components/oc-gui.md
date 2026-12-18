@@ -541,8 +541,12 @@ so a replacement with the same byte length still invalidates old edits.
 A move between rows updates the source and destination together. The
 indexed reader checks the placement, its inline content and all retained
 siblings. The two splices stay separate even when they enclose a long
-stretch of unchanged source. The desktop uses the UTF-16 index when its range
-receipt matches the source buffers and reader snapshots. It can scan the
-published ranges or compute a text diff when it cannot reuse the index.
+stretch of unchanged source. Agent moves, undo, redo and review rewind carry
+the same source range receipt as desktop edits. The desktop uses the UTF-16
+index when the receipt matches the source buffers and reader snapshots. It
+can scan the published ranges or compute a text diff when it cannot reuse the
+index. If a command reply misses its base, the desktop can recover a current
+committed snapshot of the same document. It applies the command's selection
+only when the recovered revision and content epoch match the reply.
 Inside a transaction the history entry spans the whole batch, while a step's
 inverse and its desktop reply describe only that step.

@@ -187,6 +187,11 @@ pub struct ReviewedWrite {
     batch: u64,
 }
 
+pub(crate) struct RewoundWrite {
+    pub(crate) document: Document,
+    pub(crate) clip_edit: Option<Box<crate::commands::clip_reply::ScopedClipEdit>>,
+}
+
 impl ReviewedWrite {
     pub(crate) fn capture(
         inner: &crate::state::AppStateInner,
@@ -209,7 +214,7 @@ impl ReviewedWrite {
         &self,
         inner: &mut crate::state::AppStateInner,
         owner: &str,
-    ) -> Result<Document, String> {
+    ) -> Result<RewoundWrite, String> {
         if inner.revision != self.document.revision
             || inner.content_epoch != self.epoch
             || !oc_dsl::authored::Shared::ptr_eq(&inner.dsl_source, &self.document.dsl)
@@ -220,8 +225,12 @@ impl ReviewedWrite {
         {
             return Err("the project changed after the edit".into());
         }
-        inner.undo_step()?;
-        Ok(Document::capture(inner))
+        let base = crate::commands::DocumentBase::capture(inner);
+        let (_, previous) = inner.undo_with_previous()?;
+        Ok(RewoundWrite {
+            document: Document::capture(inner),
+            clip_edit: crate::commands::clip_reply::ScopedClipEdit::capture(base, previous, inner),
+        })
     }
 }
 

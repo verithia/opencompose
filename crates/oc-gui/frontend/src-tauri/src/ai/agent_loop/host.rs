@@ -817,8 +817,12 @@ impl Host for AppHost {
                 written.undo(&mut state.lock_inner(), &owner)
             })
             .await?;
-        self.publish(None, None);
-        result
+        let edit = result
+            .as_ref()
+            .ok()
+            .and_then(|rewound| rewound.clip_edit.as_deref());
+        self.publish(edit, None);
+        result.map(|rewound| rewound.document)
     }
 }
 

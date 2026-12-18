@@ -36,19 +36,26 @@ fn opened() -> (tempfile::TempDir, AppState) {
 }
 
 fn move_placement(state: &AppState, start: &str) -> Box<ScopedClipEdit> {
-    let args = {
-        let inner = state.lock_inner();
-        let row = &inner.authored.as_ref().unwrap().project.tracks[0];
-        json!({
-            "action":"move","track_id":row.id.0,"placement_id":row.placements[0].id.0,
-            "start":start,"expected_revision":inner.revision,"expected_content_epoch":inner.content_epoch,
-        })
-    };
-    let dispatched =
-        clips::dispatch_with_changes(state, ToolId::ClipOperation, &args, "agent", false).unwrap();
+    let dispatched = dispatch_move(state, start, 0);
     dispatched
         .clip_edit
         .unwrap_or_else(|| panic!("{}", dispatched.value))
+}
+
+fn dispatch_move(
+    state: &AppState,
+    start: &str,
+    destination: usize,
+) -> crate::ai::agent_loop::Dispatched {
+    let args = {
+        let inner = state.lock_inner();
+        let rows = &inner.authored.as_ref().unwrap().project.tracks;
+        json!({
+            "action":"move","track_id":rows[destination].id.0,"placement_id":rows[0].placements[0].id.0,
+            "start":start,"expected_revision":inner.revision,"expected_content_epoch":inner.content_epoch,
+        })
+    };
+    clips::dispatch_with_changes(state, ToolId::ClipOperation, &args, "agent", true).unwrap()
 }
 
 fn assert_source(reply: &Value, before: &str, after: &str) {
@@ -76,6 +83,59 @@ fn assert_source(reply: &Value, before: &str, after: &str) {
         reply["dsl_source"].as_str().unwrap().encode_utf16(),
     );
     assert_eq!(String::from_utf16(&text).unwrap(), after);
+}
+
+fn assert_transfer_reply(state: &AppState, before: &PublicationBase, edit: &ScopedClipEdit) {
+    let inner = state.lock_inner();
+    take_extent_calls();
+    let wire =
+        serde_json::to_value(PublicationBase::reply(&inner, Some(before), Some(edit))).unwrap();
+    assert_eq!(take_extent_calls(), 0, "the exact edit supplies the extent");
+    assert_eq!(
+        wire["edit_patch"]["text_edits"].as_array().unwrap().len(),
+        2
+    );
+    assert_source(&wire, &before.source, &inner.dsl_source);
+}
+
+#[test]
+fn agent_transfer_undo_and_redo_keep_both_source_ranges() {
+    let (_dir, state) = opened();
+    let before = PublicationBase::capture(&state.lock_inner());
+    let moved = dispatch_move(&state, "2:1", 1);
+    assert_transfer_reply(&state, &before, moved.clip_edit.as_deref().unwrap());
+    for tool in [ToolId::Undo, ToolId::Redo] {
+        let before = PublicationBase::capture(&state.lock_inner());
+        let history = clips::dispatch_with_changes(
+            &state,
+            tool,
+            &json!({"expected_revision":before.stamp.revision}),
+            "agent",
+            true,
+        )
+        .unwrap();
+        assert_transfer_reply(&state, &before, history.clip_edit.as_deref().unwrap());
+    }
+}
+
+#[test]
+fn review_rewind_keeps_the_transfer_receipt_when_it_restores_the_batch_base() {
+    let (_dir, state) = opened();
+    state
+        .begin_owned_transaction("Edit".into(), "agent".into())
+        .unwrap();
+    let moved = dispatch_move(&state, "2:1", 1);
+    let before = PublicationBase::capture(&state.lock_inner());
+    let written = moved.written.unwrap();
+    assert!(
+        written
+            .undo(&mut state.lock_inner(), "other agent")
+            .is_err()
+    );
+    let rewound = written.undo(&mut state.lock_inner(), "agent").unwrap();
+    assert_eq!(rewound.document.dsl.as_str(), SONG);
+    assert_transfer_reply(&state, &before, rewound.clip_edit.as_deref().unwrap());
+    assert!(written.undo(&mut state.lock_inner(), "agent").is_err());
 }
 
 #[test]

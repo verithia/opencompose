@@ -28,7 +28,10 @@ use crate::agent_tools::project_query::validation_value;
 use crate::agent_tools::separation::{SeparateStemsArgs, SeparateStemsMode};
 use crate::ai_service::AiError;
 pub(crate) use crate::commands::clip_reply::PublicationBase as DesktopProjectBase;
-use crate::commands::{self, clip_reply::EditReply};
+use crate::commands::{
+    self,
+    clip_reply::{EditReply, ScopedClipEdit},
+};
 use crate::midi_commands;
 use crate::state::{
     AppState, ClosedTransaction, HTTP_BATCH_OWNER, TransactionAction, TransactionBase,
@@ -1736,6 +1739,12 @@ pub(crate) struct DesktopProjectNotification {
     pub(crate) replaces_document: bool,
 }
 
+#[derive(Default)]
+struct DesktopEditBase<'a> {
+    before: Option<&'a DesktopProjectBase>,
+    edit: Option<&'a ScopedClipEdit>,
+}
+
 /// External batches publish one committed edit; the panel publishes its own
 /// provisional edits after each tool and must not race a duplicate event.
 fn capture_external_project_update(
@@ -1743,11 +1752,15 @@ fn capture_external_project_update(
     tool: &str,
     caller: &str,
     result: &Value,
-    before: Option<&DesktopProjectBase>,
+    base: DesktopEditBase<'_>,
 ) -> Option<DesktopProjectNotification> {
-    let replaces_document = external_project_update_kind(inner, tool, caller, result, before)?;
+    let replaces_document = external_project_update_kind(inner, tool, caller, result, base.before)?;
     Some(DesktopProjectNotification {
-        snapshot: DesktopProjectBase::reply(inner, before.filter(|_| !replaces_document), None),
+        snapshot: DesktopProjectBase::reply(
+            inner,
+            base.before.filter(|_| !replaces_document),
+            base.edit,
+        ),
         replaces_document,
     })
 }
@@ -8374,8 +8387,14 @@ providers:
         let result = project_save_result(saved).unwrap();
         let mut inner = state.lock_inner();
         let notify = |inner: &crate::state::AppStateInner| {
-            capture_external_project_update(inner, "project_save", HTTP_BATCH_OWNER, &result, None)
-                .map(|update| json!(update))
+            capture_external_project_update(
+                inner,
+                "project_save",
+                HTTP_BATCH_OWNER,
+                &result,
+                DesktopEditBase::default(),
+            )
+            .map(|update| json!(update))
         };
         let event = notify(&inner).unwrap();
         assert_eq!(event["replaces_document"], false);
@@ -8401,12 +8420,24 @@ providers:
         let mut inner = state.lock_inner();
         let ok = json!({"revision":inner.revision});
         assert!(
-            capture_external_project_update(&inner, "tracks_mix", "panel:test", &ok, None)
-                .is_none()
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                "panel:test",
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_none()
         );
         assert!(
-            capture_external_project_update(&inner, "project_get", HTTP_BATCH_OWNER, &ok, None)
-                .is_none()
+            capture_external_project_update(
+                &inner,
+                "project_get",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_none()
         );
         assert!(
             capture_external_project_update(
@@ -8414,30 +8445,56 @@ providers:
                 "tracks_mix",
                 HTTP_BATCH_OWNER,
                 &json!({"ok":false}),
-                None,
+                DesktopEditBase::default(),
             )
             .is_none()
         );
-        let update =
-            capture_external_project_update(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok, None)
-                .unwrap();
+        let update = capture_external_project_update(
+            &inner,
+            "tracks_mix",
+            HTTP_BATCH_OWNER,
+            &ok,
+            DesktopEditBase::default(),
+        )
+        .unwrap();
         let edit = json!(update);
         assert_eq!(edit["snapshot"]["revision"], inner.revision);
         assert_eq!(edit["replaces_document"], false);
         // A client bound to a saved conversation is still external to the panel.
         let bound = crate::state::http_session_owner("abc123");
-        assert!(capture_external_project_update(&inner, "tracks_mix", &bound, &ok, None).is_some());
         assert!(
-            capture_external_project_update(&inner, "project_open", HTTP_BATCH_OWNER, &ok, None)
-                .unwrap()
-                .replaces_document
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                &bound,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_some()
+        );
+        assert!(
+            capture_external_project_update(
+                &inner,
+                "project_open",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .unwrap()
+            .replaces_document
         );
         inner
             .begin_transaction("batch".into(), HTTP_BATCH_OWNER.into())
             .unwrap();
         assert!(
-            capture_external_project_update(&inner, "tracks_mix", HTTP_BATCH_OWNER, &ok, None)
-                .is_none()
+            capture_external_project_update(
+                &inner,
+                "tracks_mix",
+                HTTP_BATCH_OWNER,
+                &ok,
+                DesktopEditBase::default()
+            )
+            .is_none()
         );
     }
 
@@ -8463,7 +8520,10 @@ providers:
                 "tracks_mix",
                 HTTP_BATCH_OWNER,
                 &json!({"revision":inner.revision}),
-                Some(&base),
+                DesktopEditBase {
+                    before: Some(&base),
+                    ..Default::default()
+                },
             )
             .is_none()
         );
@@ -8497,7 +8557,10 @@ providers:
                 tool,
                 HTTP_BATCH_OWNER,
                 &receipt,
-                Some(&base),
+                DesktopEditBase {
+                    before: Some(&base),
+                    ..Default::default()
+                },
             )
             .unwrap();
             let reply = json!(update);
