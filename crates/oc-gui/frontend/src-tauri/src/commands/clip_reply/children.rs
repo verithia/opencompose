@@ -5,6 +5,17 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::Slots;
+use std::collections::HashMap;
+
+mod sequence;
+
+/// Destination, recursive edit, optional displaced source in the immutable base.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct Edit(
+    usize,
+    Change,
+    #[serde(skip_serializing_if = "Option::is_none")] Option<usize>,
+);
 
 const MAX_SPLICE_RANGES: usize = 4096;
 
@@ -18,6 +29,11 @@ pub(super) enum Change {
     Items {
         len: usize,
         put: Vec<(usize, Self)>,
+    },
+    Order {
+        len: usize,
+        slots: Box<Slots>,
+        values: Vec<Value>,
     },
     Splice {
         len: usize,
@@ -77,16 +93,6 @@ pub(super) fn change(before: &Value, after: Value) -> Change {
                 .collect();
             Change::Fields { remove, put }
         }
-        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-            let put = a
-                .iter()
-                .zip(b)
-                .enumerate()
-                .filter(|(_, (x, y))| x != &y)
-                .map(|(i, (x, y))| (i, change(x, y)))
-                .collect();
-            Change::Items { len: a.len(), put }
-        }
         (Value::Array(a), Value::Array(mut b)) => {
             let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
             let tail = a[start..]
@@ -96,14 +102,28 @@ pub(super) fn change(before: &Value, after: Value) -> Change {
                 .take_while(|(x, y)| x == y)
                 .count();
             let old_middle = &a[start..a.len() - tail];
-            let new_middle = &b[start..b.len() - tail];
+            let end = b.len() - tail;
+            let new_middle = &b[start..end];
+            if old_middle.len() == new_middle.len() {
+                if new_middle.len() > 1 {
+                    return sequence::project(a, b, start, tail);
+                }
+                let put = b
+                    .drain(start..end)
+                    .map(|v| (start, change(&a[start], v)))
+                    .collect();
+                return Change::Items { len: a.len(), put };
+            }
             let removing = a.len() > b.len();
             let extra = if removing {
                 extra_ranges(old_middle, new_middle)
             } else {
                 extra_ranges(new_middle, old_middle)
             };
-            if let Some(extra) = extra.filter(|runs| runs.len() > 1) {
+            let Some(extra) = extra else {
+                return sequence::project(a, b, start, tail);
+            };
+            if extra.len() > 1 {
                 let mut inserted = 0;
                 let ranges = extra
                     .into_iter()
@@ -143,16 +163,27 @@ impl Slots {
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
         let mut slots = Self::between(old, new, &key, same_wire);
-        slots.changed.retain(|&i| {
-            // A rename changes generated keys but leaves the notes and device
-            // state intact. A positional diff is exact against the stamped base.
-            // When the row count changes, keep inserted owners self-contained.
-            let Some(previous) = old
-                .get(i)
-                .filter(|x| old.len() == new.len() || key(x) == key(&new[i]))
-            else {
-                return true;
+        let mut positions = None;
+        let mut changed = std::mem::take(&mut slots.changed);
+        changed.retain(|&i| {
+            // A moved owner may also have a leaf edit. A rename can change
+            // generated keys, in which case positional descent still works.
+            let from = if old.get(i).is_some_and(|x| key(x) == key(&new[i])) {
+                i
+            } else {
+                let index = positions.get_or_insert_with(|| {
+                    old.iter()
+                        .enumerate()
+                        .map(|(j, row)| (key(row), j))
+                        .collect::<HashMap<_, _>>()
+                });
+                match index.get(&key(&new[i])) {
+                    Some(&j) => j,
+                    None if old.len() == new.len() => i,
+                    None => return true,
+                }
             };
+            let previous = &old[from];
             let (Ok(a), Ok(b)) = (
                 serde_json::to_value(previous),
                 serde_json::to_value(&new[i]),
@@ -160,10 +191,16 @@ impl Slots {
                 return true;
             };
             if a != b {
-                slots.edits.push((i, change(&a, b)));
+                slots
+                    .edits
+                    .push(Edit(i, change(&a, b), (from != i).then_some(from)));
+            } else if from != i {
+                slots.shift(from, i);
             }
             false
         });
+        slots.changed = changed;
+        slots.shifted.sort_unstable_by_key(|run| run.1);
         slots
     }
 }
@@ -241,12 +278,8 @@ mod tests {
         let edited = change(&json!([1, 2, 3, 4]), json!([1, 20, 4]));
         assert!(matches!(
             edited,
-            Change::Splice {
-                len: 4,
-                start: 1,
-                remove: 2,
-                insert,
-            } if insert == vec![json!(20)]
+            Change::Order { len: 4, slots, values } if values.is_empty()
+                && slots.shifted == [(3, 2, 1)] && slots.edits.len() == 1
         ));
         let before: Vec<_> = (0..=MAX_SPLICE_RANGES)
             .flat_map(|_| [json!(0), json!(1)])

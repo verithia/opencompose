@@ -232,3 +232,46 @@ it("accepts an agent rollback to an earlier audio epoch only at a newer revision
   expect(store.applyAgentEditReply({ ...initial, revision: 12, content_epoch: 14 }, { provisional: true })).toBe(false);
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === "get_project")).toBe(false);
 });
+
+it.each([false, true])("moves and edits descendants against their original slots, packed=%s", compressed => {
+  const prev = old().project;
+  const notes = [{ pitch: 64 }];
+  const keep = { id: 2 };
+  Object.assign(prev.presets[0], { events: [{ notes, gain: 1 }, keep, 3] });
+  const packet = (from: number) => {
+    const p = reply();
+    p.edit_patch!.score.presets = { ...retain, edits: [[0, { Fields: {
+      remove: [], put: [["events", { Order: { len: 3, values: [5], slots: {
+        length: 4, shifted: [[1, 0, 1], [2, 3, 1]], changed: [1],
+        edits: [[2, { Fields: { remove: [], put: [["gain", { Set: 2 }]] } }, from]],
+      } } }]],
+    } }]] };
+    return compressed ? pack(p) : p;
+  };
+  const result = expandClipReply(packet(0), base, undefined, prev, source);
+  const events = Reflect.get(result!.project.presets[0], "events");
+  expect(events).toEqual([keep, 5, { notes, gain: 2 }, 3]);
+  expect(events[0]).toBe(keep);
+  expect(events[2].notes).toBe(notes);
+  for (const from of [-1, 0.5, 3]) {
+    expect(expandClipReply(packet(from), base, undefined, prev, source)).toBeUndefined();
+  }
+  expect(prev.presets[0]).toHaveProperty("events.0.gain", 1);
+});
+
+it("applies a moved track's placement changes to the original track ID", () => {
+  const first = { id: 1, name: "First", placements: [{ id: 11 }] };
+  const moved = { id: 2, name: "Second", placements: [{ id: 21 }, { id: 22 }] };
+  const project = { tracks: [first, moved], presets: [], clips: [], buses: [] };
+  const doc = { playback_gap: null, project };
+  const frame = reply();
+  const next = { ...project, tracks: [{ ...moved, placements: [] }] };
+  frame.authored = { ...doc, project: next };
+  frame.edit_patch!.authored = { tracks: { length: 2, changed: [0], shifted: [[0, 1, 1]] },
+    definitions: empty, presets: empty, buses: empty };
+  frame.edit_patch!.placements = [[0, { length: 1, changed: [], shifted: [[1, 0, 1]] }]];
+  const result = expandClipReply(frame, base, doc, old().project, source);
+  expect(result?.authored?.project.tracks[0].placements[0]).toBe(moved.placements[1]);
+  expect(result?.authored?.project.tracks[1]).toBe(first);
+  expect(moved.placements).toHaveLength(2);
+});

@@ -140,8 +140,18 @@ Deleting several groups of events in one gesture can leave long stretches
 untouched. For a pure deletion or insertion, the desktop can describe up to
 4,096 disjoint ranges in the original array. Undo uses the same coordinates
 relative to its own base. The editor checks lengths, order and bounds before
-publishing the result. Mixed changes or more ranges use a single replacement
-of the changed interval in that array.
+publishing the result. Mixed changes, permutations and longer lists of
+ranges reuse the same slot protocol as the outer columns. An edit can name
+its original slot when an instrument moves and its gain changes together.
+The projector verifies the complete wire value before reusing a candidate.
+For a moved track, both ends resolve its placements by the track ID.
+
+Source splices first look for nearby matching lines. For longer moves, the
+projector indexes up to 65,536 lines per side on demand. The source budget
+still limits the number of disjoint splices. A distant history jump starts
+at the nearest eligible checkpoint before copying any live project data.
+A save job holds either the authored document or the standalone playback
+score, according to which representation the writer uses.
 
 A terminal edit can deliver its acknowledgement before the window processes
 the change event. The editor keeps the write reservation until it sees the

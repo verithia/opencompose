@@ -7,7 +7,7 @@ use oc_dsl::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 mod subtrees;
 use subtrees::ProjectEdit;
@@ -160,6 +160,47 @@ fn next_matching_line(text: &str, line: &str) -> Option<usize> {
         .find_map(|(start, next)| (next == line).then_some(start))
 }
 
+struct LineOffsets<'a>(HashMap<&'a str, Vec<usize>>);
+
+impl<'a> LineOffsets<'a> {
+    fn index(text: &'a str, start: usize, end: usize) -> Self {
+        const MAX_INDEXED_LINES: usize = 65_536;
+        let mut lines = HashMap::<_, Vec<_>>::new();
+        let mut offset = start;
+        for line in text[start..end]
+            .split_inclusive('\n')
+            .take(MAX_INDEXED_LINES)
+        {
+            lines.entry(line).or_default().push(offset);
+            offset += line.len();
+        }
+        Self(lines)
+    }
+
+    fn skip_to(&self, line: &str, from: usize) -> Option<usize> {
+        let matches = self.0.get(line)?;
+        matches
+            .get(matches.partition_point(|offset| *offset <= from))
+            .map(|offset| *offset - from)
+    }
+}
+
+fn distant_alignment(
+    old: &LineOffsets<'_>,
+    new: &LineOffsets<'_>,
+    from: usize,
+    to: usize,
+    a: &str,
+    b: &str,
+) -> (usize, usize) {
+    match (old.skip_to(b, from), new.skip_to(a, to)) {
+        (Some(removed), Some(added)) if added < removed => (0, added),
+        (Some(removed), _) => (removed, 0),
+        (None, Some(added)) => (0, added),
+        (None, None) => (a.len(), b.len()),
+    }
+}
+
 /// Aligned UTF-8 byte ranges in both sources. Unlisted spans are identical.
 pub(crate) fn source_edits(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
     let (before, after) = trim_changed(old, new);
@@ -178,6 +219,7 @@ pub(crate) fn source_edits(old: &str, new: &str) -> Vec<(Range<usize>, Range<usi
     let mut changes = Vec::new();
     let mut cost: usize = 0;
     let (mut from, mut to) = (start, start);
+    let mut offsets = None;
     while from < old_end || to < new_end {
         let left = &old[from..old_end];
         let right = &new[to..new_end];
@@ -194,7 +236,16 @@ pub(crate) fn source_edits(old: &str, new: &str) -> Vec<(Range<usize>, Range<usi
         } else if a.is_empty() || b.is_empty() {
             (left, right)
         } else {
-            (a, b)
+            // A long insertion or move can put the next matching line beyond
+            // the local scan. Index once, sharing line text with the input.
+            let (old, new) = offsets.get_or_insert_with(|| {
+                (
+                    LineOffsets::index(old, from, old_end),
+                    LineOffsets::index(new, to, new_end),
+                )
+            });
+            let (remove, add) = distant_alignment(old, new, from, to, a, b);
+            (&left[..remove], &right[..add])
         };
         let (old_span, new_span) = trim_changed(removed, added);
         cost = cost.saturating_add(old_span.len() + new_span.len() + 64);
@@ -434,6 +485,35 @@ fn source_ranges_skip_unchanged_lines_after_distant_insertions_and_deletions() {
     .unwrap();
     assert_eq!(restored, before);
     assert!(source_edits(&before, &before).is_empty());
+}
+
+#[test]
+fn source_ranges_keep_distant_unchanged_blocks_out_of_insertions_and_moves() {
+    let moved = (0..24)
+        .map(|i| format!("// moved 🎸 {i}\r\n"))
+        .collect::<String>();
+    let retained = (0..400)
+        .map(|i| format!("// retained 🎧 {i}\r\n"))
+        .collect::<String>();
+    let before = format!("{moved}{retained}// old end\r\n");
+    for after in [
+        format!("{retained}// new end\r\n"),
+        format!("{retained}{moved}// new end\r\n"),
+    ] {
+        for (old, new) in [(&before, &after), (&after, &before)] {
+            let edits: Vec<_> = source_edits(old, new)
+                .into_iter()
+                .map(|(a, b)| TextEdit::from_ranges(a, b, new))
+                .collect();
+            assert!(edits.iter().all(|edit| {
+                !old[edit.start..edit.start + edit.removed].contains("retained")
+                    && !edit.insert.contains("retained")
+            }));
+            let mut text = old.to_string();
+            apply_text(edits, &mut text).unwrap();
+            assert_eq!(&text, new);
+        }
+    }
 }
 
 #[cfg(test)]

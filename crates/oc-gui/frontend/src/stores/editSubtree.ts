@@ -4,8 +4,46 @@ export type Change =
   | { Set: unknown }
   | { Fields: { remove: string[]; put: [string, Change][] } }
   | { Items: { len: number; put: [number, Change][] } }
+  | { Order: { len: number; slots: Slots; values: unknown[] } }
   | { Splice: { len: number; start: number; remove: number; insert: unknown[] } }
   | { SpliceRanges: { len: number; ranges: [start: number, remove: number, insert: unknown[]][] } };
+
+export interface Slots {
+  length: number;
+  changed: number[];
+  edits?: [index: number, change: Change, from?: number][];
+  shifted?: [from: number, to: number, count: number][];
+}
+/** Read retained and shifted slots from the immutable base, never from a partially patched array. */
+export function expand<T>(before: T[], values: T[], slots: Slots, depth = 0): T[] | undefined {
+  const { length, changed, edits = [], shifted = [] } = slots;
+  if (!Array.isArray(before) || !Array.isArray(values) || !Array.isArray(edits) || !Array.isArray(changed) || !Array.isArray(shifted) ||
+      values.length !== changed.length || !Number.isSafeInteger(length) ||
+      length < 0 || length > before.length + values.length) return;
+  if (!edits.length && !changed.length && !shifted.length && length === before.length) return before;
+  const result: T[] = [];
+  let change = 0, run = 0, edit = 0;
+  while (result.length < length) {
+    const at = result.length;
+    if (changed[change] === at) {
+      result.push(values[change++]);
+    } else if (shifted[run]?.[1] === at) {
+      const [from, , count] = shifted[run++];
+      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(count) || from < 0 || count <= 0 ||
+          from + count > before.length || at + count > length || changed[change] < at + count) return;
+      for (let j = 0; j < count; j++) result.push(before[from + j]);
+    } else if (edits[edit]?.[0] === at) {
+      const entry = edits[edit++];
+      if (!Array.isArray(entry) || (entry.length !== 2 && entry.length !== 3)) return;
+      const from = entry.length === 3 ? entry[2] : at;
+      if (typeof from !== "number" || !Number.isSafeInteger(from) || from < 0 || from >= before.length) return;
+      result.push(applyChange(before[from], entry[1], depth) as T);
+    } else if (at < before.length) {
+      result.push(before[at]);
+    } else return;
+  }
+  if (edit === edits.length && change === changed.length && run === shifted.length) return result;
+}
 
 const MAX_SPLICE_RANGES = 4096;
 
@@ -40,6 +78,13 @@ export function applyChange(before: unknown, change: Change, depth = 0): unknown
     return result;
   }
   check(Array.isArray(before));
+  if ("Order" in change) {
+    const { len, slots, values } = change.Order;
+    check(len === before.length);
+    const result = expand(before, values, slots, depth + 1);
+    check(result);
+    return result;
+  }
   if ("SpliceRanges" in change) {
     const { len, ranges } = change.SpliceRanges;
     check(len === before.length && Array.isArray(ranges) && ranges.length > 0 && ranges.length <= MAX_SPLICE_RANGES);

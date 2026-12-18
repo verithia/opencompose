@@ -52,7 +52,7 @@ struct Slots {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shifted: Vec<(usize, usize, usize)>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    edits: Vec<(usize, children::Change)>,
+    edits: Vec<children::Edit>,
 }
 
 impl Slots {
@@ -76,8 +76,7 @@ impl Slots {
             return Self::unchanged(new.len());
         }
         let mut index = None;
-        let mut changed = Vec::new();
-        let mut shifted: Vec<(usize, usize, usize)> = Vec::new();
+        let mut slots = Self::unchanged(new.len());
         for (to, value) in new.iter().enumerate() {
             let matches = |before: &T| before == value && same_wire(before, value);
             if old.get(to).is_some_and(matches) {
@@ -86,7 +85,7 @@ impl Slots {
             // The key only locates a candidate. Even with collisions we never
             // reuse a slot without comparing the entire value and its spelling.
             if old.get(to).is_some_and(|before| key(before) == key(value)) {
-                changed.push(to);
+                slots.changed.push(to);
                 continue;
             }
             let positions = index.get_or_insert_with(|| {
@@ -105,19 +104,21 @@ impl Slots {
                             (Ok(a), Ok(b)) if a == b
                         )
             }) else {
-                changed.push(to);
+                slots.changed.push(to);
                 continue;
             };
-            match shifted.last_mut() {
-                Some((src, dst, n)) if *src + *n == from && *dst + *n == to => *n += 1,
-                _ => shifted.push((from, to, 1)),
-            }
+            slots.shift(from, to);
         }
-        Self {
-            length: new.len(),
-            changed,
-            shifted,
-            edits: Vec::new(),
+        slots
+    }
+
+    fn shift(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        match self.shifted.last_mut() {
+            Some((src, dst, n)) if *src + *n == from && *dst + *n == to => *n += 1,
+            _ => self.shifted.push((from, to, 1)),
         }
     }
 
@@ -211,14 +212,25 @@ impl Patch {
                 buses: Slots::nested(&old.buses, &new.buses, |x| x.id, |_, _| true),
                 definitions: Slots::nested(&old.clips, &new.clips, |x| x.id, same_clip),
             };
+            let mut track_index = None;
             let placements = authored
                 .tracks
                 .changed
                 .iter()
                 .filter_map(|&i| {
-                    let before = old.tracks.get(i)?;
                     let after = &new.tracks[i];
-                    if before.id != after.id || before.placements.is_empty() {
+                    let before = old.tracks.get(i).filter(|t| t.id == after.id).or_else(|| {
+                        track_index
+                            .get_or_insert_with(|| {
+                                old.tracks
+                                    .iter()
+                                    .map(|t| (t.id, t))
+                                    .collect::<HashMap<_, _>>()
+                            })
+                            .get(&after.id)
+                            .copied()
+                    })?;
+                    if before.placements.is_empty() {
                         return None;
                     }
                     let slots = Slots::nested(

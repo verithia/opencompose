@@ -1,14 +1,8 @@
-import { applyChange, editText, type Change, type TextEdit } from "./editSubtree";
+import { applyChange, expand, type Slots, editText, type Change, type TextEdit } from "./editSubtree";
 import type { Project, ProjectProperties, ProjectSnapshot } from "../types/project";
 import type { ClipBase } from "./projectApi";
 import { isPackedEditReply, unpackEditReply, type PackedEditReply } from "./clipReplyTransport";
 
-interface Slots {
-  length: number;
-  changed: number[];
-  edits?: [index: number, change: Change][];
-  shifted?: [from: number, to: number, count: number][];
-}
 type Columns = Record<"tracks" | "buses" | "presets" | "definitions", Slots> & {
   headers?: [key: string, edit: Change | null][];
 };
@@ -34,34 +28,6 @@ const packedReceipts = new WeakMap<PackedEditReply, (authored: AuthoredReceipt) 
 export function associateEditAuthored(reply: EditReply, associate: (authored: AuthoredReceipt) => void) {
   if (isPackedEditReply(reply)) packedReceipts.set(reply, associate);
   else if (reply.authored) associate(reply.authored);
-}
-
-/** Read retained and shifted slots from the immutable base, never from a partially patched array. */
-function expand<T>(before: T[], values: T[], slots: Slots): T[] | undefined {
-  const { length, changed, edits = [], shifted = [] } = slots;
-  if (!Array.isArray(before) || !Array.isArray(values) || !Array.isArray(edits) || !Array.isArray(changed) || !Array.isArray(shifted) ||
-      values.length !== changed.length || !Number.isSafeInteger(length) ||
-      length < 0 || length > before.length + values.length) return;
-  if (!edits.length && !changed.length && !shifted.length && length === before.length) return before;
-  const result: T[] = [];
-  let change = 0, run = 0, edit = 0;
-  while (result.length < length) {
-    const at = result.length;
-    if (changed[change] === at) {
-      result.push(values[change++]);
-    } else if (shifted[run]?.[1] === at) {
-      const [from, , count] = shifted[run++];
-      if (!Number.isSafeInteger(from) || !Number.isSafeInteger(count) || from < 0 || count <= 0 ||
-          from + count > before.length || at + count > length || changed[change] < at + count) return;
-      for (let j = 0; j < count; j++) result.push(before[from + j]);
-    } else if (edits[edit]?.[0] === at) {
-      if (at >= before.length) return;
-      result.push(applyChange(before[at], edits[edit++][1]) as T);
-    } else if (at < before.length) {
-      result.push(before[at]);
-    } else return;
-  }
-  if (edit === edits.length && change === changed.length && run === shifted.length) return result;
 }
 
 function sameWireValue(a: unknown, b: unknown): boolean {
@@ -115,8 +81,15 @@ function expandAuthored(old: Authored, next: Authored, patch: EditPatch) {
   const presets = expand(old.presets, next.presets, columns.presets);
   if (!tracks || !clips || !buses || !presets) return false;
   let last = -1;
+  type Row = typeof old.tracks[number];
+  let byId: Map<Row["id"], Row> | undefined;
   for (const [row, slots] of patch.placements ?? []) {
-    const previous = old.tracks[row], track = tracks[row];
+    const track = tracks[row];
+    let previous: Row | undefined = old.tracks[row];
+    if (track && previous?.id !== track.id) {
+      byId ??= new Map(old.tracks.map(t => [t.id, t]));
+      previous = byId.get(track.id);
+    }
     if (!Number.isInteger(row) || row <= last || !track || !previous || previous.id !== track.id ||
         previous === track) return false;
     const placements = expand(previous.placements, track.placements, slots);
