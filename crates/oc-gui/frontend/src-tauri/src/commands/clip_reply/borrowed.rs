@@ -120,7 +120,10 @@ impl EditReply {
             score: &doc.project,
             source: &doc.source,
         });
-        let source_edits = previous.and_then(|doc| PublishedEdits::capture(base, doc, inner));
+        let source_edits = match previous {
+            Some(doc) => PublishedEdits::capture(base, doc, inner),
+            None => Some(PublishedEdits::unchanged(inner)),
+        };
         Self::project(base, before, inner, source_edits)
     }
 

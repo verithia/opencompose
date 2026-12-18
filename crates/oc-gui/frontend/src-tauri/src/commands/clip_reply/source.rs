@@ -10,6 +10,14 @@ pub(super) struct PublishedEdits<'a> {
 }
 
 impl<'a> PublishedEdits<'a> {
+    pub(super) fn unchanged(inner: &'a AppStateInner) -> Self {
+        Self {
+            before: &inner.dsl_source,
+            after: &inner.dsl_source,
+            ranges: &[],
+        }
+    }
+
     pub(super) fn capture(
         base: DocumentBase,
         before: &'a PreviousDocument,
@@ -63,6 +71,9 @@ impl TextPatch {
         // Only a state-issued publication receipt ties the supplied strings to
         // these documents. The local edit additionally ties their reader indices
         // and byte ranges to the exact snapshots in that publication.
+        if published.is_empty() && std::ptr::eq(before.source, after.source) {
+            return Self::encode(before, after, &[], indexed_units, false);
+        }
         let (owner, local) = after.authored?.local_edit_from(before.authored?)?;
         if local != published {
             return None;
@@ -188,6 +199,10 @@ mod tests {
             )
             .unwrap();
             let base = DocumentBase::capture(&inner);
+            let unchanged = EditReply::published(base, None, &inner);
+            let wire = unchanged.edit_patch.unwrap();
+            assert_eq!(wire.prefix, SONG.encode_utf16().count());
+            assert!(wire.source.is_empty() && wire.text_edits.is_empty());
             let current = inner.authored.as_ref().unwrap();
             let mut project = current.project.clone();
             let row = project.tracks[0].make_mut();

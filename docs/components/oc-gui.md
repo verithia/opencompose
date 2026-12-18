@@ -174,6 +174,11 @@ the digest after releasing it. The history tree digest has a different
 contract and cannot serve as a file fingerprint.
 
 For source changes without that evidence, use the following fallback.
+A relative draft that changes no bytes still has to match the current
+publication, source length and every character boundary. A verified no-op
+returns an empty edit using the installed UTF-16 index, without preparing
+another project or recording a history step.
+
 The source editor and the desktop projector first look for nearby matching
 lines. For longer moves, each uses overlapping windows of up to 65,536
 lines per side. Equal-width edits within a long line can reuse the text

@@ -4,6 +4,7 @@ use crate::{
     edit_history::journal::{Journal, StoredEntry},
     state::{SourceEdit, UndoEdit, UndoEntry, UndoStack, fresh_entry_id},
 };
+use delta::ScopedHint;
 use oc_dsl::{authored, source_map::SourceLimits};
 use std::{
     io::{Read, Write},
@@ -82,7 +83,6 @@ const CHECKPOINT_ENTRY: &[u8] = b"OC-CLIP\x03";
 pub(super) const CHECKPOINT_DISTANCE: usize = 32;
 const MAX_REPLAY: usize = super::super::MAX_UNDO + CHECKPOINT_DISTANCE * 2;
 type Snapshot = (authored::Project, String);
-type ScopedHint = (authored::EditOwner, Vec<SourceEdit>);
 
 struct Replay {
     project: authored::Project,
@@ -102,7 +102,7 @@ impl Replay {
     fn live(document: &ClipDocument, source: &str) -> Self {
         Self {
             project: document.project.clone(),
-            source: source.to_owned(),
+            source: replay_copy(source),
             proof: document.integrity().cloned(),
         }
     }
@@ -411,16 +411,64 @@ fn checked_history(
     Ok((project, verified))
 }
 
+pub(super) enum ReplayText {
+    Complete(String),
+    Local(delta::LocalSource),
+}
+
+impl ReplayText {
+    pub(super) fn get(&self, range: std::ops::Range<usize>) -> Option<&str> {
+        match self {
+            Self::Complete(text) => text.get(range),
+            Self::Local(parts) => parts.get(range),
+        }
+    }
+
+    pub(super) fn into_complete(self, original: &str) -> String {
+        match self {
+            Self::Complete(text) => text,
+            Self::Local(parts) => {
+                let mut text = replay_copy(original);
+                parts.apply(&mut text);
+                text
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLAY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_replay_bytes() -> usize {
+    REPLAY_BYTES.replace(0)
+}
+
+fn replay_copy(text: &str) -> String {
+    #[cfg(test)]
+    REPLAY_BYTES.set(REPLAY_BYTES.get() + text.len());
+    text.to_owned()
+}
+
 pub(super) fn apply_step(
     bytes: &[u8],
     current: &ClipDocument,
     text: &str,
 ) -> Result<(Candidate, Option<authored::EditOwner>), String> {
-    let mut replay = Replay::live(current, text);
-    let hint = replay.apply(bytes)?;
-    let owner = hint.as_ref().map(|(owner, _)| *owner);
-    let candidate = Candidate::replay_scoped(current, text, replay.project, replay.source, hint)?;
-    Ok((candidate, owner))
+    let mut project = current.project.clone();
+    let mut proof = current.integrity().cloned();
+    let (payload, _) = entry_parts(bytes)?;
+    if let Some((hint, parts)) = delta::apply_local(payload, &mut project, text, &mut proof)? {
+        let owner = hint.0;
+        let next =
+            Candidate::replay_scoped(current, text, project, ReplayText::Local(parts), Some(hint))?;
+        return Ok((next, Some(owner)));
+    }
+    let mut source = replay_copy(text);
+    apply_cached(bytes, &mut project, &mut source, &mut proof)?;
+    Ok((prepare_step(current, text, project, source)?, None))
 }
 
 #[cfg(test)]
@@ -720,6 +768,18 @@ impl UndoStack {
         if applied.abs_diff(level) > MAX_REPLAY {
             return Err("History is not synchronized".into());
         }
+        let local = level - self.below;
+        if applied.abs_diff(level) == 1 {
+            let entry = if level < applied {
+                self.undo.last()
+            } else {
+                self.redo.last()
+            }
+            .ok_or("No such history step")?;
+            let (candidate, _) = apply_step(&entry.inverse, current, text)?;
+            self.move_cursor(local);
+            return Ok(candidate);
+        }
         let mut replay = live();
         let mut hint = None;
         let mut first = true;
@@ -734,7 +794,6 @@ impl UndoStack {
             first = false;
             Ok::<_, String>(())
         };
-        let local = level - self.below;
         if level < applied {
             for entry in self.undo[local..].iter().rev() {
                 apply(&entry.inverse)?;
@@ -745,11 +804,14 @@ impl UndoStack {
                 apply(&entry.inverse)?;
             }
         }
-        if applied.abs_diff(level) > 1 {
-            hint = hint.and_then(|(owner, _)| replay.hint_from(current, text, owner));
-        }
-        let candidate =
-            Candidate::replay_scoped(current, text, replay.project, replay.source, hint)?;
+        hint = hint.and_then(|(owner, _)| replay.hint_from(current, text, owner));
+        let candidate = Candidate::replay_scoped(
+            current,
+            text,
+            replay.project,
+            ReplayText::Complete(replay.source),
+            hint,
+        )?;
         self.move_cursor(local);
         Ok(candidate)
     }

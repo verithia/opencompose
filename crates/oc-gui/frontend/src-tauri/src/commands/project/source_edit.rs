@@ -42,11 +42,13 @@ impl ClipInput {
         source.map(Self::Whole).ok_or_else(|| INVALID.into())
     }
 
-    pub(super) fn prepare(self, previous: &ClipDocument) -> Result<Candidate, String> {
+    pub(super) fn prepare(self, previous: &ClipDocument) -> Result<Option<Candidate>, String> {
         let (source, patch) = match self {
             Self::Relative(source, patch) => (source, patch),
             Self::Whole(text) => {
-                return Candidate::parse_edit(text, &previous.project).map_err(|e| e.message);
+                return Candidate::parse_edit(text, &previous.project)
+                    .map(Some)
+                    .map_err(|e| e.message);
             }
         };
         let session = previous
@@ -54,8 +56,17 @@ impl ClipInput {
             .as_ref()
             .filter(|s| s.readback(&source).is_some());
         let (changes, _) = patch.ranges(&source, session)?;
+        // Check the publication and every supplied coordinate even for an empty edit.
+        if session.is_some()
+            && changes
+                .iter()
+                .all(|(range, insert)| source.get(range.clone()) == Some(insert.as_str()))
+        {
+            return Ok(None);
+        }
         if changes.is_empty() {
             return Candidate::parse_edit(source.to_string(), &previous.project)
+                .map(Some)
                 .map_err(|e| e.message);
         }
         let patch = BytePatch::new(&source, changes).ok_or(INVALID)?;
@@ -86,6 +97,7 @@ impl ClipInput {
             },
             |_| Ok(None),
         )
+        .map(Some)
         .map_err(|e| e.message)
     }
 }
@@ -223,7 +235,16 @@ mod tests {
         .unwrap();
         let doc = inner.authored.as_ref().unwrap();
         let work = oc_dsl::probe::scope();
-        let new = input.prepare(doc).unwrap();
+        for changes in [vec![], vec![(start, 1, "C".into())]] {
+            let noop = ClipInput::capture(&inner, None, Some(make(changes))).unwrap();
+            assert!(noop.prepare(doc).unwrap().is_none());
+        }
+        let mut invalid = make(Vec::new());
+        invalid.source_units -= 1;
+        let bad = ClipInput::capture(&inner, None, Some(invalid)).unwrap();
+        assert!(bad.prepare(doc).is_err());
+        assert_eq!(work.parsed_bytes(), 0);
+        let new = input.prepare(doc).unwrap().unwrap();
         assert_eq!(new.document.local_edit_from(doc).unwrap().1.len(), 2);
         assert!(work.parsed_bytes() < 256);
         let expected = before.replace("C4 q", "E4 h");

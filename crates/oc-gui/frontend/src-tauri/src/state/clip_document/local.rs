@@ -283,8 +283,8 @@ impl Candidate {
         current: &super::ClipDocument,
         text: &str,
         project: authored::Project,
-        source: String,
-        hint: Option<(Owner, Vec<SourceEdit>)>,
+        source: super::history::ReplayText,
+        hint: Option<delta::ScopedHint>,
     ) -> Result<Self, String> {
         if let Some((Owner::Tracks(a, b), ranges)) = &hint {
             if let Some(session) = &current.session
@@ -305,7 +305,12 @@ impl Candidate {
                     return Ok(next);
                 }
             }
-            return super::history::prepare_step(current, text, project, source);
+            return super::history::prepare_step(
+                current,
+                text,
+                project,
+                source.into_complete(text),
+            );
         }
         if let Some((owner, ranges)) = hint
             && let Some(session) = &current.session
@@ -333,7 +338,12 @@ impl Candidate {
             };
             let checked = match owner {
                 Owner::Tracks(..) => {
-                    return super::history::prepare_step(current, text, project, source);
+                    return super::history::prepare_step(
+                        current,
+                        text,
+                        project,
+                        source.into_complete(text),
+                    );
                 }
                 Owner::Track(i) => Checked::from_track_header(project.clone(), session, i)
                     .or_else(|p| Checked::new(*p)),
@@ -348,7 +358,7 @@ impl Candidate {
                 return Ok(next);
             }
         }
-        super::history::prepare_step(current, text, project, source)
+        super::history::prepare_step(current, text, project, source.into_complete(text))
     }
 
     pub(super) fn open_snapshot(text: &str) -> Result<authored::OwnedEditSession, Issue> {

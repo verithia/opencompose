@@ -466,8 +466,9 @@ pub(super) fn apply_cached(
     source: &mut String,
     proof: &mut Option<Proof>,
 ) -> Result<Option<(EditOwner, Vec<SourceEdit>)>> {
-    if bytes.starts_with(LOCAL_HEADER) {
-        return apply_local(decode_local(bytes)?, project, source, proof).map(Some);
+    if let Some((hint, changes)) = apply_local(bytes, project, source, proof)? {
+        changes.apply(source);
+        return Ok(Some(hint));
     }
     let delta = decode(bytes)?;
     if delta.from != stamp(project, source) {
@@ -487,12 +488,49 @@ fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
     Proof::new(project, &reader).ok_or_else(|| INVALID.into())
 }
 
-fn apply_local(
-    delta: Delta<String, LocalEdit>,
+/// The verified replacement bodies are enough for one undo or redo.
+/// Longer seeks also need to materialize each intermediate source.
+pub(super) struct LocalSource {
+    spans: Vec<Range<usize>>,
+    fragments: Vec<String>,
+}
+
+impl LocalSource {
+    pub(super) fn get(&self, range: Range<usize>) -> Option<&str> {
+        let mut old_end = 0;
+        let mut new_end = 0usize;
+        for (span, fragment) in self.spans.iter().zip(&self.fragments) {
+            let start = new_end.checked_add(span.start.checked_sub(old_end)?)?;
+            new_end = start.checked_add(fragment.len())?;
+            if range.start >= start && range.end <= new_end {
+                return fragment.get(range.start - start..range.end - start);
+            }
+            old_end = span.end;
+        }
+        None
+    }
+
+    pub(super) fn apply(self, source: &mut String) {
+        for (span, fragment) in self.spans.into_iter().zip(self.fragments).rev() {
+            source.replace_range(span, &fragment);
+        }
+    }
+}
+
+pub(super) type ScopedHint = (EditOwner, Vec<SourceEdit>);
+
+/// Apply the typed change only after both typed and text endpoints verify.
+/// The caller applies the returned text changes to that same base.
+pub(super) fn apply_local(
+    bytes: &[u8],
     project: &mut Project,
-    source: &mut String,
+    source: &str,
     cache: &mut Option<Proof>,
-) -> Result<(EditOwner, Vec<SourceEdit>)> {
+) -> Result<Option<(ScopedHint, LocalSource)>> {
+    if !bytes.starts_with(LOCAL_HEADER) {
+        return Ok(None);
+    }
+    let delta = decode_local(bytes)?;
     let cold;
     let proof = if let Some(proof) = cache.as_ref() {
         proof
@@ -564,12 +602,9 @@ fn apply_local(
     if next.edited_stamp(&staged.declaration)? != delta.to {
         return Err(INVALID.into());
     }
-    for (span, fragment) in spans.into_iter().zip(fragments).rev() {
-        source.replace_range(span, &fragment);
-    }
     staged.apply(project);
     *cache = Some(next);
-    Ok((owner, ranges))
+    Ok(Some(((owner, ranges), LocalSource { spans, fragments })))
 }
 
 #[cfg(test)]

@@ -402,6 +402,10 @@ fingerprint binds both roots, the declaration kind and index, and its typed
 value. Replay checks the base, stages both representations and verifies
 the result before publishing. Several edits to one declaration can reuse
 the original siblings when computing the transaction's net change.
+For a single indexed undo or redo, the reader takes the replacement bytes
+directly from the verified declarations. It constructs a separate replay
+string only for general replay or when local readback fails. The cursor
+moves after the complete candidate passes verification.
 A structural change or a legacy row can invalidate the index. Version 2
 entries retain their original checks. The journal format is independent
 of the version of the project language.

@@ -2365,6 +2365,9 @@ fn check_move_and_history(across: bool) {
         let scope = oc_dsl::probe::scope();
         delta::take_proof_work();
         delta::take_diff_bytes();
+        let _unchanged = crate::commands::clip_reply::EditReply::published(base, None, &inner);
+        assert_eq!(delta::take_diff_bytes(), 0, "unchanged publication");
+        history::take_replay_bytes();
         let previous = match step {
             0 | 1 => {
                 let current = inner.authored.as_ref().unwrap();
@@ -2423,6 +2426,7 @@ fn check_move_and_history(across: bool) {
             "step {step}: {bytes} bytes, {leaves} leaves"
         );
         assert_eq!(delta::take_diff_bytes(), 0, "step {step}");
+        assert_eq!(history::take_replay_bytes(), 0, "step {step}");
         assert_eq!(
             (counts.renders, counts.validations),
             (0, 0),

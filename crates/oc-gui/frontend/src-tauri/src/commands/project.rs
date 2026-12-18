@@ -465,6 +465,11 @@ async fn apply_clip_source(
     if !base.matches(&inner) {
         return Err(source_edit::STALE.into());
     }
+    let Some(next) = next else {
+        inner.refuse_in_transaction()?;
+        inner.refuse_in_preview()?;
+        return Ok(EditReply::published(base, None, &inner));
+    };
     let previous = inner.commit_clip(
         next,
         UndoEdit::new("Clip source", UndoScope::Project),
