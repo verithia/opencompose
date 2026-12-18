@@ -99,6 +99,43 @@ fn cursor_refusal() -> Issue {
     )
 }
 
+// An inserted note carries its own position, so it never shifts a
+// sequential neighbour and can be appended after every existing event.
+fn new_event(
+    pitch: Option<u8>,
+    pad: Option<String>,
+    start: &str,
+    duration: &str,
+    velocity: u8,
+    ids: &mut Ids,
+) -> Result<InstrumentEvent, Issue> {
+    let performance = Performance {
+        duration: Some(gate(duration)?),
+        velocity: Some(checked_velocity(velocity)?),
+        dynamics: None,
+        articulation: None,
+        bend: None,
+        expression: vec![],
+    };
+    let kind = match (pitch, pad) {
+        (Some(key), None) => EventKind::Notes {
+            pitches: vec![Pitch::from_midi(key).ok_or_else(target)?],
+            performance,
+        },
+        (None, Some(name)) => EventKind::Hits {
+            pads: vec![name],
+            performance,
+        },
+        _ => return Err(target()),
+    };
+    Ok(InstrumentEvent {
+        id: EventId(ids.next()?),
+        position: Some(position(start)?),
+        channel: None,
+        kind,
+    })
+}
+
 // A sequential follower (including a controller or a rest) must stay at its
 // old onset. Never bake a tempo-dependent onset from one placement into all.
 fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position, Issue> {
@@ -172,33 +209,7 @@ impl NoteRequest {
                 start,
                 duration,
                 velocity,
-            } => {
-                let performance = Performance {
-                    duration: Some(gate(&duration)?),
-                    velocity: Some(checked_velocity(velocity)?),
-                    dynamics: None,
-                    articulation: None,
-                    bend: None,
-                    expression: vec![],
-                };
-                let kind = match (pitch, pad) {
-                    (Some(key), None) => EventKind::Notes {
-                        pitches: vec![Pitch::from_midi(key).ok_or_else(target)?],
-                        performance,
-                    },
-                    (None, Some(name)) => EventKind::Hits {
-                        pads: vec![name],
-                        performance,
-                    },
-                    _ => return Err(target()),
-                };
-                events.push(InstrumentEvent {
-                    id: EventId(ids.next()?),
-                    position: Some(position(&start)?),
-                    channel: None,
-                    kind,
-                });
-            }
+            } => events.push(new_event(pitch, pad, &start, &duration, velocity, ids)?),
             Change::Delete { .. } => {
                 let duration = match &events.get(at).ok_or_else(target)?.kind {
                     EventKind::Notes { performance, .. } | EventKind::Hits { performance, .. } => {

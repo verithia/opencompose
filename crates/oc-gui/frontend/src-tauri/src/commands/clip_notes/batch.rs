@@ -18,6 +18,13 @@ pub(super) enum MemberChange {
         event_id: EventId,
         member: usize,
     },
+    Insert {
+        pitch: Option<u8>,
+        pad: Option<String>,
+        start: String,
+        duration: String,
+        velocity: u8,
+    },
 }
 
 pub(super) fn locate(
@@ -238,12 +245,17 @@ pub(super) fn apply(
         return Ok(());
     }
     let mut edits = HashMap::<usize, Members>::new();
+    let mut inserts = Vec::new();
     for change in changes {
         let (event, member) = match &change {
             MemberChange::Update {
                 event_id, member, ..
             }
             | MemberChange::Delete { event_id, member } => (event_id, *member),
+            MemberChange::Insert { .. } => {
+                inserts.push(change);
+                continue;
+            }
         };
         let index = *indices.get(event).ok_or_else(target)?;
         if edits
@@ -318,6 +330,23 @@ pub(super) fn apply(
                 });
             }
         }
+    }
+    // Pasted and duplicated notes follow the edited events in request order,
+    // so the editor can select them as the trailing events of the part.
+    for change in inserts {
+        let MemberChange::Insert {
+            pitch,
+            pad,
+            start,
+            duration,
+            velocity,
+        } = change
+        else {
+            continue;
+        };
+        events.push(super::new_event(
+            pitch, pad, &start, &duration, velocity, ids,
+        )?);
     }
     Ok(())
 }

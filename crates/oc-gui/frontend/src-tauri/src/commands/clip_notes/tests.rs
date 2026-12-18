@@ -321,6 +321,90 @@ fn batch_member_delete_and_pitch_edit_isolate_and_undo_together() {
 }
 
 #[test]
+fn batch_inserts_paste_after_edits_on_one_instrument_as_one_undo_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    let song = SONG.replace("    cc1 32 // controller\n", "").replace(
+        "    D4 q\n",
+        "    D4 q\n  - y | preset: p\n    G4 q // other\n",
+    );
+    let snap = crate::commands::install_clip_project(
+        &mut inner,
+        dir.path().join("Song.ocp"),
+        Candidate::parse(song.clone()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let doc = snap.authored.unwrap().project;
+    let old = first(&doc).events.clone();
+    let ClipContent::Instrument(score) = &doc.clips[0].content else {
+        panic!("expected an instrument clip");
+    };
+    let other = score.instruments[1].clone();
+    let base = serde_json::from_value::<Base>(json!({
+        "document_start":snap.document_start, "revision":snap.revision,
+        "content_epoch":snap.content_epoch, "save_epoch":snap.save_epoch
+    }))
+    .unwrap();
+    let edit = |insert: Value| {
+        run(
+            doc.clone(),
+            &song,
+            Scope::Linked,
+            json!({"action":"batch", "changes":[
+                insert,
+                {"action":"update", "member":0, "event_id":old[2].id, "pitch":63},
+                {"action":"insert", "pitch":67, "start":"3q", "duration":"1/2q", "velocity":90}
+            ]}),
+        )
+    };
+    // One invalid insert refuses the whole batch, including the valid edits.
+    for invalid in [
+        json!({"action":"insert", "pitch":60, "start":"bad", "duration":"1q", "velocity":90}),
+        json!({"action":"insert", "pitch":60, "pad":"x", "start":"1q", "duration":"1q", "velocity":90}),
+        json!({"action":"insert", "pitch":60, "start":"1q", "duration":"0q", "velocity":90}),
+        json!({"action":"insert", "pitch":60, "start":"1q", "duration":"1q", "velocity":0}),
+    ] {
+        assert!(edit(invalid).is_err());
+    }
+    assert_eq!(inner.dsl_source, song);
+    let next = edit(
+        json!({"action":"insert", "pitch":60, "start":"5/2q", "duration":"1/2q", "velocity":96}),
+    )
+    .unwrap()
+    .unwrap();
+    let ClipContent::Instrument(score) = &next.document.project.clips[0].content else {
+        panic!("expected an instrument clip");
+    };
+    assert_eq!(score.instruments[1], other);
+    let events = &score.instruments[0].events;
+    assert_eq!(events.len(), old.len() + 2);
+    assert_eq!(events[..2], old[..2]);
+    assert_eq!(events[2].id, old[2].id);
+    let midi = |event: &InstrumentEvent| match &event.kind {
+        EventKind::Notes { pitches, .. } => pitches.iter().map(Pitch::to_midi).collect::<Vec<_>>(),
+        _ => vec![],
+    };
+    assert_eq!(midi(&events[2]), [63]);
+    assert_eq!(midi(&events[3]), [60]);
+    assert_eq!(midi(&events[4]), [67]);
+    assert_eq!(events[3].position, Some(position("5/2q").unwrap()));
+    assert_eq!(events[4].position, Some(position("3q").unwrap()));
+    assert!(
+        old.iter()
+            .all(|event| event.id != events[3].id && event.id != events[4].id)
+    );
+    assert!(next.source.contains("G4 q // other"));
+    base.publish(&mut inner, Some(next), "Edit clip notes")
+        .unwrap();
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, song);
+}
+
+#[test]
 fn one_occurrence_is_one_undo_and_stale_snapshots_cannot_commit() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
