@@ -450,6 +450,8 @@ pub(super) struct Projection<'a> {
     pub capabilities: &'a validation::Capabilities,
     pub purpose: ScorePurpose,
     pub preview: Option<&'a projection::Scope<'a>>,
+    /// The caller's proof that validation with these capabilities found no error.
+    pub validated: bool,
 }
 
 pub(super) fn project(
@@ -464,6 +466,7 @@ pub(super) fn project(
         capabilities,
         purpose,
         preview,
+        validated,
     } = options;
     let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
         (scope.original, scope.omitted_end)
@@ -526,6 +529,7 @@ pub(super) fn project(
     // an absent receiver as dormant. Do this at most once per lowering.
     let valid = std::cell::LazyCell::new(|| {
         preview.is_some()
+            || validated
             || input
                 .validate_with(capabilities)
                 .iter()

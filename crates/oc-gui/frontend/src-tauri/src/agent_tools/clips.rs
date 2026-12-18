@@ -128,6 +128,14 @@ impl ClipOperation {
 
     pub(crate) fn stage(
         &self,
+        project: authored::Project,
+        source: &str,
+    ) -> Result<Candidate, Issue> {
+        self.stage_with::<Deferred>(project, source)
+    }
+
+    pub(crate) fn stage_with<P: PreviewPath>(
+        &self,
         mut project: authored::Project,
         source: &str,
     ) -> Result<Candidate, Issue> {
@@ -200,7 +208,7 @@ impl ClipOperation {
                 .position(|placement| placement.id == id)
                 .ok_or_else(splice::missing)
         };
-        Candidate::from_preview(&editor, &gesture, |next, canonical| {
+        P::preview(&editor, &gesture, |next, canonical| {
             // Resolve source ordinals only after the typed operation has
             // accepted the target. Invalid IDs are operation errors.
             let before = index(editor.project())?;
@@ -213,6 +221,43 @@ impl ClipOperation {
                 Action::Mute | Action::Unmute => Err(splice::missing()),
             }
         })
+    }
+}
+
+/// How a typed gesture becomes a checked candidate.
+pub(crate) trait PreviewPath {
+    fn preview(
+        editor: &Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Candidate, Issue>;
+}
+
+/// Validate the reopened edit once and defer the editor's validation to refusals.
+pub(crate) struct Deferred;
+
+impl PreviewPath for Deferred {
+    fn preview(
+        editor: &Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Candidate, Issue> {
+        Candidate::from_preview(editor, gesture, edit)
+    }
+}
+
+/// The complete editor path that validates before and after reopening.
+#[cfg(test)]
+pub(crate) struct Reference;
+
+#[cfg(test)]
+impl PreviewPath for Reference {
+    fn preview(
+        editor: &Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Candidate, Issue> {
+        Candidate::from_preview_reference(editor, gesture, edit)
     }
 }
 
@@ -530,7 +575,12 @@ fn execute(
     if id == ToolId::ProjectSearch {
         let args = SearchArgs::decode(args).map_err(invalid)?;
         let stamp = ClipStamp::capture(&inner);
-        let targets = inner.authored.as_ref().unwrap().inspection_targets.clone();
+        let targets = inner
+            .authored
+            .as_ref()
+            .unwrap()
+            .inspection_targets()
+            .clone();
         drop(inner);
         let result = inspect::search(&targets, args, stamp.revision, stamp.epoch)?;
         stamp.current(&state.lock_inner())?;

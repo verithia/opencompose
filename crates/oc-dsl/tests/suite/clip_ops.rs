@@ -712,3 +712,41 @@ fn oversize_publication_preserves_selection_and_both_history_stacks() {
     e.redo().unwrap();
     assert_eq!(first(&e).name.as_deref(), Some("second"));
 }
+
+#[test]
+fn a_deferred_preview_validates_only_when_asked_and_refuses_like_a_preview() {
+    use oc_dsl::probe;
+    let lanes = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 w\n@clip fade | automation: clip(a).x.mix.vol\n  @0 50%\n  @2 25%\n@track row\n  clip: a [0 - 8]\n@track lanes\n  clip: fade [0 - 4], name: early\n  clip: fade [8 - 12], name: late\n";
+    let e = editor(lanes);
+    let late = e.project().tracks[1].placements[1].id;
+    let lane_row = e.project().tracks[1].id;
+    for (start, refused) in [(16, false), (2, true)] {
+        let g = gesture(
+            &e,
+            vec![Edit::Move {
+                id: late,
+                to: lane_row,
+                start: at(start),
+                scope: Scope::Single,
+            }],
+        );
+        let scope = probe::scope();
+        let (deferred, text) = e
+            .with_deferred_preview(&g, |_, document| document.source.text.to_owned())
+            .unwrap();
+        let staged = scope.take();
+        assert_eq!(text, serialize(deferred.project()));
+        if probe::ENABLED {
+            assert_eq!((staged.identity_walks, staged.validations), (1, 0));
+            assert_eq!(staged.parses, 1);
+        }
+        let preview = e.preview(&g);
+        assert_eq!(deferred.validate().err().as_ref(), preview.as_ref().err());
+        assert_eq!(preview.is_err(), refused);
+        if !refused {
+            let checked = deferred.into_validated();
+            assert_eq!(checked.project(), &preview.unwrap());
+            assert_eq!(checked.last_id(), e.project().checked_last_id().unwrap());
+        }
+    }
+}

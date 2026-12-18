@@ -17,6 +17,7 @@ mod device_presets;
 mod edit_cost;
 mod edit_cursor;
 mod edit_media;
+mod edit_parity;
 mod edit_preview;
 mod effect_chain;
 mod flow;

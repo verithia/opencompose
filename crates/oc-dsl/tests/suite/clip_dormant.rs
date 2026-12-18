@@ -196,3 +196,67 @@ fn an_active_unsupported_mixer_control_still_refuses_playback() {
         Err(LowerError::NotYetPlayable { .. })
     ));
 }
+
+const DORMANT: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip a
+  - lead | preset: keys
+    C4 q
+@clip fade | automation: clip(a).lead.mix.vol
+  @0 50%
+  @1 25%
+@track top
+  clip: a [0 - 1], mute
+@track rest
+  clip: fade [0 - 1]"#;
+
+#[test]
+fn a_validated_session_proof_lowers_like_a_fresh_walk_without_validating_again() {
+    use oc_dsl::{authored::lowering::Checked, probe};
+    let mut doc = checked(DORMANT);
+    doc.identity_high_water = 900;
+    let reference = {
+        let mut copy = doc.clone();
+        let score = copy.prepare_playback().unwrap();
+        (copy, score)
+    };
+    let scope = probe::scope();
+    let (project, score) = Checked::new(doc.clone()).unwrap().prepare_playback();
+    let unproven = scope.take();
+    let (validated, validated_score) = Checked::new(doc).unwrap().validated().prepare_playback();
+    let proven = scope.take();
+    for (project, score) in [(project, score), (validated, validated_score)] {
+        assert_eq!(score.unwrap(), reference.1);
+        assert_eq!(project, reference.0);
+        assert_eq!(project.identity_high_water, 900);
+    }
+    if probe::ENABLED {
+        // The muted target makes the lane dormant only after a validation.
+        assert_eq!((unproven.identity_walks, unproven.validations), (1, 1));
+        assert_eq!((proven.identity_walks, proven.validations), (1, 0));
+        assert_eq!((proven.lowerings, proven.deep_clones), (1, 0));
+    }
+}
+
+#[test]
+fn an_unvalidated_session_proof_still_refuses_an_invalid_dormant_receiver() {
+    use oc_dsl::authored::lowering::Checked;
+    let doc = parse(&DORMANT.replace("clip(a).lead.mix.vol", "clip(a).lead.unknown")).unwrap();
+    assert!(
+        doc.validate()
+            .iter()
+            .any(|finding| finding.severity() == Severity::Error)
+    );
+    let (_, score) = Checked::new(doc).unwrap().prepare_playback();
+    assert!(matches!(score, Err(LowerError::InvalidProject)));
+}
+
+#[test]
+fn a_failed_session_walk_returns_the_project_with_the_lowering_error() {
+    use oc_dsl::authored::{TrackId, lowering::Checked};
+    let mut doc = checked(DORMANT);
+    doc.tracks[1].id = TrackId(doc.tracks[0].id.0);
+    let Err((project, LowerError::InvalidProject)) = Checked::new(doc.clone()) else {
+        panic!("duplicate identities pass the session walk")
+    };
+    assert_eq!(project, doc);
+}

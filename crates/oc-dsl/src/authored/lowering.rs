@@ -169,6 +169,82 @@ impl Budget {
 struct CheckedProject<'a> {
     document: &'a Project,
     last_id: u64,
+    /// Semantic validation with unknown capabilities found no error.
+    validated: bool,
+}
+
+/// An owned project with the result of its single session identity walk.
+/// The proof moves with the value and ends when the project is released,
+/// so an editor can stage, verify and lower one candidate without walking
+/// its identities again.
+#[derive(Debug)]
+pub struct Checked {
+    project: Project,
+    last_id: u64,
+    validated: bool,
+}
+
+impl Checked {
+    /// Walk the session identities once. A failure returns the project
+    /// unchanged with the error that lowering would report.
+    pub fn new(project: Project) -> std::result::Result<Self, (Project, LowerError)> {
+        match project.checked_last_id() {
+            Ok(last_id) => Ok(Self {
+                project,
+                last_id,
+                validated: false,
+            }),
+            Err(_) => Err((project, LowerError::InvalidProject)),
+        }
+    }
+
+    pub(super) fn from_walk(project: Project, last_id: u64) -> Self {
+        Self {
+            project,
+            last_id,
+            validated: false,
+        }
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// The validated allocation watermark, including retired identities.
+    pub fn last_id(&self) -> u64 {
+        self.last_id
+    }
+
+    pub fn into_project(self) -> Project {
+        self.project
+    }
+
+    /// Record that semantic validation of this project, or of a copy reopened
+    /// from its canonical text, found no error with unknown capabilities.
+    /// Reopening only renumbers identities, which validation does not observe.
+    /// Lowering then skips its own check before treating a receiver as dormant.
+    pub fn validated(mut self) -> Self {
+        self.validated = true;
+        self
+    }
+
+    /// Prepare an editor candidate as [`Project::prepare_playback`] does,
+    /// reusing this proof instead of walking the identities again.
+    pub fn prepare_playback(self) -> (Project, Result<score::Project>) {
+        let Self {
+            mut project,
+            last_id,
+            validated,
+        } = self;
+        let score = CheckedProject {
+            document: &project,
+            last_id,
+            validated,
+        }
+        .playback();
+        project.identity_high_water = last_id;
+        (project, score)
+    }
 }
 
 impl Project {
@@ -179,6 +255,7 @@ impl Project {
         Ok(CheckedProject {
             document: self,
             last_id,
+            validated: false,
         })
     }
 

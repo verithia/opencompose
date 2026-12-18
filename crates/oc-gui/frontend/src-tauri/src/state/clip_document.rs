@@ -7,7 +7,7 @@ use oc_dsl::{
     ast,
     authored::{
         self,
-        lowering::LowerError,
+        lowering::{Checked, LowerError},
         validation::{Capabilities, Finding, Severity},
     },
     source_map::{ByteSpan, SourceLimits},
@@ -37,8 +37,9 @@ pub struct ClipDocument {
     /// A wire projection or a plain source read has no such receipt.
     #[serde(skip)]
     pub(crate) canonical_digest: Option<[u8; 32]>,
+    /// Built on the first inspection, never on the edit path.
     #[serde(skip)]
-    pub(crate) inspection_targets: crate::agent_tools::clips::TargetIndex,
+    pub(crate) inspection_targets: std::sync::OnceLock<crate::agent_tools::clips::TargetIndex>,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,
@@ -208,6 +209,11 @@ impl ClipDocument {
         authored::serialize(&self.project) == authored::serialize(&other.project)
     }
 
+    pub(crate) fn inspection_targets(&self) -> &crate::agent_tools::clips::TargetIndex {
+        self.inspection_targets
+            .get_or_init(|| crate::agent_tools::clips::TargetIndex::new(&self.project))
+    }
+
     /// Resolve the UI's media reference against the authored score, even when
     /// a different feature has prevented this document from being lowered.
     pub(crate) fn references_sample(&self, file: &str) -> bool {
@@ -312,17 +318,27 @@ struct VerifiedSource {
 }
 
 impl VerifiedSource {
+    /// The source validated without error and reopens to the same canonical
+    /// text as the project, so lowering need not validate it again.
     fn prepare(self, project: authored::Project) -> Candidate {
-        let mut candidate = Candidate::prepare(project, self.source, self.warnings);
+        self.prepare_checked(Checked::new(project).map(Checked::validated))
+    }
+
+    fn prepare_checked(self, checked: Session) -> Candidate {
+        let mut candidate = Candidate::prepare_checked(checked, self.source, self.warnings);
         candidate.document.canonical_digest = Some(self.canonical_digest);
         candidate
     }
 }
 
+/// A candidate after its single identity walk, or the project and the
+/// error that walk reported.
+type Session = Result<Checked, (authored::Project, LowerError)>;
+
 impl Candidate {
     pub fn parse(source: String) -> Result<Self, Issue> {
         let (project, warnings) = Self::read(&source)?;
-        Ok(Self::prepare(project, source, warnings))
+        Ok(Self::prepare_validated(project, source, warnings))
     }
 
     /// Restore identities when the copy exactly matches a typed predecessor.
@@ -392,7 +408,7 @@ impl Candidate {
     ) -> Result<Self, Issue> {
         let project = authored::reconcile_identity_with_anchor(previous, &parsed, anchor)
             .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
-        Ok(Self::prepare(project, source, warnings))
+        Ok(Self::prepare_validated(project, source, warnings))
     }
 
     pub fn from_project(project: authored::Project) -> Result<Self, Issue> {
@@ -422,7 +438,31 @@ impl Candidate {
         Ok(verified.prepare(project))
     }
 
+    /// Validate the reopened edit once. The editor's own validation runs
+    /// only when this fails, so its refusal keeps precedence.
     pub(crate) fn from_preview(
+        editor: &authored::ops::Editor,
+        gesture: &authored::ops::Gesture,
+        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
+        let (staged, result) = editor
+            .with_deferred_preview(gesture, |project, document| {
+                Self::verify_edit(document, |doc| edit(project, doc))
+            })
+            .map_err(Issue::from)?;
+        match result {
+            Ok(verified) => Ok(verified.prepare_checked(Ok(staged.into_validated()))),
+            Err(issue) => {
+                staged.validate().map_err(Issue::from)?;
+                Err(issue)
+            }
+        }
+    }
+
+    /// The editor path before deferred validation, kept as the reference
+    /// for differential tests.
+    #[cfg(test)]
+    pub(crate) fn from_preview_reference(
         editor: &authored::ops::Editor,
         gesture: &authored::ops::Gesture,
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
@@ -432,7 +472,10 @@ impl Candidate {
                 Self::verify_edit(document, |doc| edit(project, doc))
             })
             .map_err(Issue::from)?;
-        Ok(result?.prepare(project))
+        let verified = result?;
+        let mut candidate = Self::prepare_reference(project, verified.source, verified.warnings);
+        candidate.document.canonical_digest = Some(verified.canonical_digest);
+        Ok(candidate)
     }
 
     fn verify_edit(
@@ -470,7 +513,41 @@ impl Candidate {
         })
     }
 
-    fn prepare(mut project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+    /// The source itself, or a copy that reopens to the same canonical
+    /// text, passed semantic validation without error.
+    fn prepare_validated(project: authored::Project, source: String, warnings: Vec<Issue>) -> Self {
+        Self::prepare_checked(
+            Checked::new(project).map(Checked::validated),
+            source,
+            warnings,
+        )
+    }
+
+    /// Lower with a fresh identity walk and lowering's own validation.
+    #[cfg(test)]
+    pub(crate) fn prepare_reference(
+        mut project: authored::Project,
+        source: String,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        let lowered = project.prepare_playback();
+        Self::prepare_lowered(project, lowered, source, warnings)
+    }
+
+    fn prepare_checked(checked: Session, source: String, warnings: Vec<Issue>) -> Self {
+        let (project, lowered) = match checked {
+            Ok(checked) => checked.prepare_playback(),
+            Err((project, error)) => (project, Err(error)),
+        };
+        Self::prepare_lowered(project, lowered, source, warnings)
+    }
+
+    fn prepare_lowered(
+        project: authored::Project,
+        lowered: Result<ast::Project, LowerError>,
+        source: String,
+        warnings: Vec<Issue>,
+    ) -> Self {
         let dormant: std::collections::HashSet<_> = warnings
             .iter()
             .filter(|issue| issue.code == "authored.hosted_receiver_changed")
@@ -481,7 +558,7 @@ impl Candidate {
             .filter(|clip| dormant.contains(clip.name.as_str()))
             .map(|clip| clip.id)
             .collect();
-        let (score, playback_gap) = match project.prepare_playback() {
+        let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
                 let (code, owner, form) = match &error {
@@ -509,7 +586,7 @@ impl Candidate {
         Self {
             document: ClipDocument {
                 canonical_digest: None,
-                inspection_targets: crate::agent_tools::clips::TargetIndex::new(&project),
+                inspection_targets: Default::default(),
                 project,
                 playback_gap,
                 dormant_hosted_automation,

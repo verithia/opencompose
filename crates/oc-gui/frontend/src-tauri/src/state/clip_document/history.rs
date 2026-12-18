@@ -261,7 +261,7 @@ pub(super) fn prepare_history(
     source: String,
 ) -> Result<Candidate, String> {
     let (project, source, warnings) = checked_history(project, source)?;
-    Ok(Candidate::prepare(project, source, warnings))
+    Ok(Candidate::prepare_validated(project, source, warnings))
 }
 
 fn checked_history(

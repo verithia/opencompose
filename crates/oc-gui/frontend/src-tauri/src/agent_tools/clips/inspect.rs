@@ -214,7 +214,7 @@ pub(super) fn read(
             rows: vec![],
         };
         if view == View::Targets {
-            target_page(&doc.inspection_targets, &mut page);
+            target_page(doc.inspection_targets(), &mut page);
         } else {
             collect(p, view, args.owner_id, &mut page);
         }

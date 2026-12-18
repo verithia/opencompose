@@ -217,6 +217,26 @@ pub struct Capabilities {
     pub sidechain_inputs: BTreeMap<EffectId, u32>,
 }
 
+impl Capabilities {
+    /// No caller facts: the capabilities that source validation assumes.
+    pub fn is_unknown(&self) -> bool {
+        let Self {
+            max_expansion_bytes,
+            song_end,
+            outputs,
+            native_outputs,
+            hosted_parameters,
+            sidechain_inputs,
+        } = self;
+        max_expansion_bytes.is_none()
+            && song_end.is_none()
+            && outputs.is_empty()
+            && native_outputs.is_empty()
+            && hosted_parameters.is_empty()
+            && sidechain_inputs.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Device {
     Preset(PresetId),

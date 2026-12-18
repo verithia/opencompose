@@ -263,6 +263,13 @@ impl Editor {
         )
     }
     fn stage_with_limit(&self, g: &Gesture, bytes: usize) -> Result<Candidate> {
+        let (candidate, _) = self.stage_session(g, bytes)?;
+        self.check_semantics(&candidate.snapshot.project)?;
+        Ok(candidate)
+    }
+
+    /// Apply a gesture and walk the result's session identities once.
+    fn stage_session(&self, g: &Gesture, bytes: usize) -> Result<(Candidate, u64)> {
         if !Arc::ptr_eq(&self.owner, &g.owner) {
             return Err(EditError::ForeignEditor);
         }
@@ -286,18 +293,61 @@ impl Editor {
             candidate.snapshot.project.revision = actual;
         }
         candidate.snapshot.project.identity_high_water = candidate.ids.last;
-        let p = &candidate.snapshot.project;
-        p.check_session().map_err(|_| EditError::Invalid)?;
-        // Only the completed gesture is a publication candidate. Intermediate
-        // positions may overlap, and valid controller data may lack a player.
-        if let Some(issue) = p
+        let last_id = candidate
+            .snapshot
+            .project
+            .checked_last_id()
+            .map_err(|_| EditError::Invalid)?;
+        Ok((candidate, last_id))
+    }
+
+    // Only the completed gesture is a publication candidate. Intermediate
+    // positions may overlap, and valid controller data may lack a player.
+    fn check_semantics(&self, project: &Project) -> Result<()> {
+        if let Some(issue) = project
             .validate_with(&self.capabilities)
             .into_iter()
             .find(|f| f.severity() == validation::Severity::Error)
         {
             return Err(EditError::Validation(Box::new(issue)));
         }
-        Ok(candidate)
+        Ok(())
+    }
+
+    /// Stage a gesture for a source-preserving editor that validates a
+    /// reopened copy of the canonical text itself. The editor's semantic
+    /// validation runs only if that path fails, so a refusal keeps the code
+    /// and precedence of [`Self::with_preview_document`]. Editors with caller
+    /// capabilities validate eagerly, because the copy uses none.
+    pub fn with_deferred_preview<T>(
+        &self,
+        gesture: &Gesture,
+        read: impl FnOnce(&Project, Document<'_>) -> T,
+    ) -> Result<(Deferred<'_>, T)> {
+        let bytes = crate::source_map::SourceLimits::default()
+            .document
+            .max_decoded_bytes;
+        let (candidate, last_id) = self.stage_session(gesture, bytes)?;
+        let project = candidate.snapshot.project;
+        let eager = !self.capabilities.is_unknown();
+        if eager {
+            self.check_semantics(&project)?;
+        }
+        let deferred = Deferred {
+            editor: self,
+            checked: lowering::Checked::from_walk(project, last_id),
+            validated: eager,
+        };
+        let project = deferred.checked.project();
+        match with_serialized_document(project, Default::default(), |document| {
+            read(project, document)
+        }) {
+            Ok(result) => Ok((deferred, result)),
+            Err(error) => {
+                deferred.validate()?;
+                Err(EditError::Source(Box::new(error)))
+            }
+        }
     }
 
     /// Give a source-preserving editor the exact checked syntax tree. Use
@@ -356,6 +406,36 @@ impl Editor {
         self.undo
             .push_back(std::mem::replace(&mut self.active, next));
         Ok(revision)
+    }
+}
+
+/// A staged candidate whose identities are checked and whose semantic
+/// validation is still owed to the caller.
+#[derive(Debug)]
+pub struct Deferred<'a> {
+    editor: &'a Editor,
+    checked: lowering::Checked,
+    validated: bool,
+}
+
+impl Deferred<'_> {
+    pub fn project(&self) -> &Project {
+        self.checked.project()
+    }
+
+    /// Run the editor's own semantic validation. Call it before reporting
+    /// any failure of the deferred path so the editor's refusal wins.
+    pub fn validate(&self) -> Result<()> {
+        if self.validated {
+            return Ok(());
+        }
+        self.editor.check_semantics(self.checked.project())
+    }
+
+    /// Release the candidate after a reopened copy of its canonical text
+    /// validated without error, ready to lower without another identity walk.
+    pub fn into_validated(self) -> lowering::Checked {
+        self.checked.validated()
     }
 }
 

@@ -17,7 +17,7 @@ use std::fmt::Write;
 /// Rows of 64 notes each, plus shared, sample, bus and automation material.
 const ROWS: usize = 48;
 
-fn fixture() -> String {
+pub(super) fn fixture() -> String {
     let mut text = String::from(
         "@project \"Cost\"\n  tempo: 120\n@preset p | source: builtin\n\
          @bus drum | routes: [room: {level: -2dB}, master]\n@bus room\n\
@@ -46,7 +46,7 @@ fn fixture() -> String {
     text
 }
 
-fn open() -> (tempfile::TempDir, AppState) {
+pub(super) fn open() -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     {
@@ -80,7 +80,7 @@ fn base(state: &AppState) -> Value {
         "content_epoch":inner.content_epoch,"save_epoch":inner.save_epoch})
 }
 
-fn named(project: &Project, name: &str) -> (u64, u64, u64) {
+pub(super) fn named(project: &Project, name: &str) -> (u64, u64, u64) {
     project
         .tracks
         .iter()
@@ -97,7 +97,7 @@ fn named(project: &Project, name: &str) -> (u64, u64, u64) {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Move,
     Trim,
     Mute,
@@ -107,7 +107,7 @@ enum Kind {
 }
 
 /// Run one edit through its desktop command and return the published source.
-fn run(state: &AppState, kind: Kind) -> String {
+pub(super) fn run(state: &AppState, kind: Kind) -> String {
     let doc = project(state);
     let (revision, epoch) = {
         let inner = state.lock_inner();
@@ -224,12 +224,12 @@ fn ordinary_edits_do_bounded_whole_document_work() {
     // parses, validations, identity walks, deep clones, definition copies,
     // lowerings, document indexes
     let expected = [
-        (Kind::Move, expect(2, 3, 3, 3, 156, 1, 1)),
-        (Kind::Trim, expect(2, 3, 3, 3, 156, 1, 1)),
-        (Kind::Mute, expect(1, 2, 1, 2, 104, 1, 1)),
-        (Kind::LinkedNote, expect(3, 2, 2, 2, 104, 1, 1)),
-        (Kind::SampleSettings, expect(3, 2, 2, 2, 104, 1, 1)),
-        (Kind::RouteLevel, expect(3, 2, 1, 2, 104, 1, 1)),
+        (Kind::Move, expect(2, 1, 2, 3, 156, 1, 0)),
+        (Kind::Trim, expect(2, 1, 2, 3, 156, 1, 0)),
+        (Kind::Mute, expect(1, 1, 1, 2, 104, 1, 0)),
+        (Kind::LinkedNote, expect(3, 1, 2, 2, 104, 1, 0)),
+        (Kind::SampleSettings, expect(3, 1, 2, 2, 104, 1, 0)),
+        (Kind::RouteLevel, expect(3, 1, 1, 2, 104, 1, 0)),
     ];
     let actual: Vec<_> = expected
         .iter()

@@ -218,7 +218,7 @@ impl Project {
 }
 
 impl CheckedProject<'_> {
-    fn playback(&self) -> Result<score::Project> {
+    pub(super) fn playback(&self) -> Result<score::Project> {
         self.project_score(
             ScorePurpose::Playback,
             &validation::Capabilities::default(),
@@ -361,6 +361,7 @@ impl CheckedProject<'_> {
                 capabilities,
                 purpose,
                 preview,
+                validated: self.validated && capabilities.is_unknown(),
             },
         )?;
         for (i, instance) in plan.instances.values().enumerate() {
