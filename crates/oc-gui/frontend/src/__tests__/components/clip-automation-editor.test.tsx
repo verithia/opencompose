@@ -90,6 +90,46 @@ it("inspects graphic anchors and applies position, unit-preserving value and cur
   });
 });
 
+it("shows compact anchor values and restores exact precision on focus without editing", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  const point = snapshot.authored.project.clips[0].content.Automation.points[0];
+  Object.assign(point, { value: { Number: 0.2368421107530594 } });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => snapshot;
+
+  const value = input("Anchor value") as HTMLInputElement;
+  expect(value.value).toBe("0.236842");
+  value.focus();
+  expect(value.value).toBe("0.2368421107530594");
+  value.blur();
+  expect(value.value).toBe("0.236842");
+  expect(button("Apply")).toBeDisabled();
+  expect(requests()).toEqual([]);
+
+  update("Clip position", "1/4q");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, position: "1/4q",
+  }));
+});
+
+it("sends the exact typed anchor value even after the field loses focus", async () => {
+  const value = input("Anchor value (dB)") as HTMLInputElement;
+  const typed = "-6.123456789";
+  value.focus();
+  update("Anchor value (dB)", typed);
+  expect(value.value).toBe(typed);
+  value.blur();
+  expect(value.value).toBe("-6.12346");
+  value.focus();
+  expect(value.value).toBe(typed);
+  value.blur();
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, value: { Level: { Db: Number(typed) } },
+  }));
+});
+
 it("supports keyboard-friendly insertion and deletion in one occurrence", async () => {
   changeScope("occurrence");
   fireEvent.click(button(/Add anchor/));

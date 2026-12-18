@@ -192,6 +192,16 @@ export function ClipAutomationEditor(props: Props) {
     return { point, source: point.value, initial, fields: initial };
   });
   const change = createMemo(() => { const next = draft(); return next && changeFor(next); });
+  const [valueFocused, setValueFocused] = createSignal(false);
+  function displayedValue(draft: Draft) {
+    const { value, silent } = draft.fields;
+    if (silent) return "";
+    const numeric = Number(value);
+    // Only the unfocused presentation is compact. Editing and submission
+    // both use the original field string, including its full precision.
+    return !valueFocused() && scalar(draft.source) && value.trim() && Number.isFinite(numeric)
+      ? compact(numeric) : value;
+  }
   const owner = useDocumentDraft(() => edit() ?? ghost(), "clip");
   const blocked = () => busy() || terminalEditing() || !!store.dslDraft() || store.clipEditBlocked(owner)
     || store.documentLoadPending || store.documentDecisionActive();
@@ -466,8 +476,9 @@ export function ClipAutomationEditor(props: Props) {
         </label>
         <Show when={scalar(current().source) || "Symbol" in current().source || "Text" in current().source || "Ratio" in current().source}>
           <label>{t("clipEditor.automationValue")}{scalar(current().source)?.unit ? ` (${scalar(current().source)?.unit})` : ""}
-            <Show when={"Bool" in current().source} fallback={<input value={current().fields.silent ? "" : current().fields.value}
+            <Show when={"Bool" in current().source} fallback={<input value={displayedValue(current())}
               disabled={current().fields.silent}
+              onFocus={() => setValueFocused(true)} onBlur={() => setValueFocused(false)}
               type={scalar(current().source) ? "number" : "text"} step="any" onInput={e => update("value", e.currentTarget.value)} />}>
               <select value={current().fields.value} onChange={e => update("value", e.currentTarget.value)}>
                 <option value="0">0</option><option value="1">1</option>
