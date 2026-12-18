@@ -1,3 +1,4 @@
+import { installSourceEdit } from "../utils/sourcePublication";
 import { projectTokens } from "../utils/tokenEstimate";
 import { captureParameterAdmission, type ParameterRequestOwner } from "./parameterAdmission";
 /**
@@ -576,6 +577,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (replacing || snap.file_path !== filePath()) resetPeaks();
   });
   setDocumentRevision(appliedRevision);
+  installSourceEdit(snap, dslSource(), snap.dsl_source, !!replacing);
   projectTokens.install(snap, snap.dsl_source);
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&

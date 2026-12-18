@@ -1,3 +1,4 @@
+import { prepareSourceEdit } from "../utils/sourcePublication";
 import { projectTokens } from "../utils/tokenEstimate";
 import { applyChange, expand, type Slots, editText, type Change, type TextEdit } from "./editSubtree";
 import type { Project, ProjectProperties, ProjectSnapshot } from "../types/project";
@@ -147,9 +148,9 @@ function expandPlainReply(reply: PlainEditReply, base: ClipBase | undefined, doc
   else delete projected.properties.audio_clips;
   projected.properties = reuseProperties(score.properties, projected.properties);
   Object.assign(projected, { tracks: scoreTracks, patterns, buses: scoreBuses, presets: scorePresets });
-  projectTokens.prepare(reply, text, p.text_edits ?? [
-    [p.prefix, text.length - p.prefix - p.suffix, reply.dsl_source],
-  ]);
+  const edits: TextEdit[] = p.text_edits ?? [[p.prefix, text.length - p.prefix - p.suffix, reply.dsl_source]];
+  projectTokens.prepare(reply, text, edits);
+  prepareSourceEdit(reply, text, source, edits);
   reply.dsl_source = source;
   delete reply.edit_patch;
   return reply;

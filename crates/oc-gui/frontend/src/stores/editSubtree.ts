@@ -137,9 +137,10 @@ function boundary(text: string, pos: number) {
   return !(code >= 0xdc00 && code <= 0xdfff);
 }
 
-function changedSpan(before: string, after: string): [start: number, oldEnd: number, newEnd: number] {
+export function changedSpan(before: string, after: string, wholeLines = false): [start: number, oldEnd: number, newEnd: number] {
   let start = 0;
   while (start < Math.min(before.length, after.length) && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  if (wholeLines && start > 0) start = before.lastIndexOf("\n", start - 1) + 1;
   if (start > 0 && (!boundary(before, start) || !boundary(after, start))) start--;
   let oldEnd = before.length, newEnd = after.length;
   while (oldEnd > start && newEnd > start && before.charCodeAt(oldEnd - 1) === after.charCodeAt(newEnd - 1)) {

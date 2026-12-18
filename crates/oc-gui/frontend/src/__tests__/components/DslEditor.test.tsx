@@ -8,6 +8,7 @@ import { askDialogMock, invokeMock, makeSnapshot, makeSavedFile, expectInvoked }
 import { i18n } from "../../stores/i18n";
 import { store } from "../../stores/project";
 import { DslEditor } from "../../components/DslEditor";
+import { rememberRetainedSlots } from "../../utils/retainedSlots";
 
 beforeEach(async () => {
   invokeMock.mockClear();
@@ -40,6 +41,30 @@ describe("DslEditor", () => {
     // Simulate typing
     fireEvent.input(textarea, { target: { value: "new text content" } });
     expect(textarea.value).toBe("new text content");
+  });
+
+  it("retains highlighted lines around an edit and isolates incomplete quotes", () => {
+    const { container } = render(() => <DslEditor />);
+    const textarea = container.querySelector("textarea")!;
+    const pre = container.querySelector("pre")!;
+    fireEvent.input(textarea, { target: { value: '@project "乐谱"\n// comment\n@track "Keys"\n|' } });
+    const header = pre.querySelector(".syn-keyword");
+    const track = pre.querySelectorAll(".syn-keyword")[1];
+    const bar = pre.querySelector(".syn-barline");
+    expect(track.textContent).toBe("@track");
+    expect(bar?.textContent).toBe("|");
+
+    fireEvent.input(textarea, { target: { value: '@project "乐谱"\nlabel: "<unfinished\n\n@track "Keys"\n|' } });
+    expect(pre.querySelector(".syn-keyword")).toBe(header);
+    expect(pre.querySelectorAll(".syn-keyword")[1]).toBe(track);
+    expect(pre.querySelector(".syn-barline")).toBe(bar);
+    expect(pre.querySelectorAll(".syn-string")).toHaveLength(2);
+    expect(pre.textContent).toBe(textarea.value + "\n");
+
+    fireEvent.input(textarea, { target: { value: '@track "Keys"\n|' } });
+    expect(pre.querySelector(".syn-keyword")).toBe(track);
+    expect(pre.querySelector(".syn-barline")).toBe(bar);
+    expect(pre.textContent).toBe(textarea.value + "\n");
   });
 
   it("Tab key inserts two spaces", () => {
@@ -248,6 +273,29 @@ it("keeps the same placement and keyboard focus across consecutive moves", async
     ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "4:1", expected_revision: revision } }],
     ["clip_operation", { request: { action: "move", placement_id: 33, track_id: 7, start: "5:1", expected_revision: revision + 1 } }],
   ]);
+});
+
+it("updates retained placement slots without replacing unaffected options", () => {
+  const revision = store.projectRevision + 1;
+  const initial = twoUses(revision);
+  const first = initial.authored.project.tracks[0];
+  const second = { id: 8, name: "Other", placements: [{ id: 45, name: "Third" }] };
+  initial.authored.project.tracks.push(second);
+  store.applyPreviewSnapshot(initial);
+  const view = render(() => <DslEditor />);
+  const kept = view.container.querySelector('option[value="45"]')!;
+  const retained = view.container.querySelector('option[value="21"]')!;
+  expect(kept.textContent).toBe("Other / Third");
+  const nextTracks = [{ ...first, placements: [first.placements[0], { id: 33, name: "Renamed" }] }, second];
+  rememberRetainedSlots(initial.authored.project.tracks, nextTracks, [0]);
+  store.applyPreviewSnapshot({
+    ...initial, revision: revision + 1,
+    authored: { ...initial.authored, project: { ...initial.authored.project, tracks: nextTracks } },
+  });
+
+  expect(view.container.querySelector('option[value="45"]')).toBe(kept);
+  expect(view.container.querySelector('option[value="21"]')).toBe(retained);
+  expect(view.container.querySelector('option[value="33"]')?.textContent).toContain("Renamed");
 });
 
 it("requires a new choice when a source edit deletes the selected placement", async () => {
@@ -581,4 +629,43 @@ it("requires explicit draft discard before recovery replaces a project", async (
   expect(await store.restoreFromRecovery("/backup.ocp")).toBe(true);
   expect(input.value).toBe(store.dslSource());
   expect(store.dslDraft()).toBeNull();
+});
+
+it("keeps distant highlighted nodes through a validated agent publication", async () => {
+  const header = '@project "Demo"\n';
+  const gap = '  // retained 🎹\n'.repeat(400);
+  const documentSource = header + gap + '  tempo: 120';
+  const base = { document_start: 4, revision: 10, save_epoch: 2, content_epoch: 15, workspace_epoch: 9 };
+  const before = { ...makeSnapshot(), ...base, file_path: "/music/demo.ocp", dsl_source: documentSource };
+  invokeMock.mockImplementation(async command => {
+    if (command === "get_project") return before;
+    if (command === "get_undo_state") return { can_undo: false, can_redo: false };
+    throw new Error(String(command));
+  });
+  await store.initProject();
+  const { container } = render(() => <DslEditor />);
+  const pre = container.querySelector("pre")!;
+  const kept = pre.querySelectorAll(".syn-comment")[200];
+  const oldHeader = pre.querySelector(".syn-keyword");
+  expect(kept.textContent).toContain("retained");
+  const empty = { length: 0, changed: [] };
+  const first = '@project "'.length;
+  const second = header.length + gap.length + '  tempo: '.length;
+  const patch: import("../../stores/clipReply").PlainEditReply = {
+    ...before,
+    revision: 11,
+    content_epoch: 16,
+    dsl_source: "",
+    project: { ...before.project, presets: [] },
+    edit_patch: {
+      base, audio: empty, audio_clips: [], prefix: 0, suffix: 0, authored: null,
+      score: { tracks: empty, definitions: empty, presets: { length: 1, changed: [] }, buses: empty },
+      text_edits: [[first, 4, 'Changed"\n// added'], [second - first - 4, 3, "96"]],
+    },
+  };
+
+  expect(store.applyAgentEditReply(patch)).toBe(true);
+  expect(pre.textContent).toBe('@project "Changed"\n// added"\n' + gap + '  tempo: 96\n');
+  expect(pre.querySelector(".syn-keyword")).not.toBe(oldHeader);
+  expect(pre.querySelectorAll(".syn-comment")[201]).toBe(kept);
 });
