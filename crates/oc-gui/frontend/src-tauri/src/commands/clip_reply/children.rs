@@ -102,18 +102,34 @@ pub(super) fn wire_eq(before: &Value, after: &Value) -> bool {
 
 pub(super) fn change(before: &Value, after: Value) -> Option<Change> {
     match (before, after) {
-        (Value::Object(a), Value::Object(b)) => {
-            let remove: Vec<_> = a.keys().filter(|k| !b.contains_key(*k)).cloned().collect();
+        (Value::Object(a), Value::Object(mut b)) => {
+            let mut aligned = a.len() == b.len();
+            let mut previous = a.iter();
             let put: Vec<_> = b
-                .into_iter()
+                .iter_mut()
                 .filter_map(|(key, value)| {
-                    let edit = match a.get(&key) {
+                    let old = if aligned
+                        && let Some((old_key, old)) = previous.next()
+                        && old_key == key
+                    {
+                        Some(old)
+                    } else {
+                        aligned = false;
+                        a.get(key)
+                    };
+                    let value = value.take();
+                    let edit = match old {
                         Some(old) => change(old, value)?,
                         None => Change::Set(value),
                     };
-                    Some((key, edit))
+                    Some((key.clone(), edit))
                 })
                 .collect();
+            let remove = if aligned {
+                Vec::new()
+            } else {
+                a.keys().filter(|k| !b.contains_key(*k)).cloned().collect()
+            };
             (!remove.is_empty() || !put.is_empty()).then_some(Change::Fields { remove, put })
         }
         (Value::Array(a), Value::Array(mut b)) => {
@@ -335,5 +351,20 @@ mod tests {
             "{wire}"
         );
         assert!(!wire.contains("tail"), "{wire}");
+    }
+
+    #[test]
+    fn object_diff_keeps_the_same_leaves_across_a_key_set_change() {
+        let before = json!({"a": {"pan": -0.0, "keep": [1, 2]}, "b": "remove", "z": 4});
+        let after = json!({"a": {"pan": 0.0, "keep": [1, 2]}, "c": "insert", "z": 4});
+        let patch = serde_json::to_value(change(&before, after).unwrap()).unwrap();
+        assert_eq!(patch["Fields"]["remove"], json!(["b"]));
+        assert_eq!(patch["Fields"]["put"][1], json!(["c", {"Set": "insert"}]));
+        assert!(
+            patch["Fields"]["put"][0]
+                .to_string()
+                .contains(r#"["pan",{"Set":0.0}]"#)
+        );
+        assert!(!patch.to_string().contains("keep"));
     }
 }
