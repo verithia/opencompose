@@ -41,9 +41,13 @@ function useLocalSamples(query: () => string) {
     const timer = setTimeout(() => setTerm(value), 140);
     onCleanup(() => clearTimeout(timer));
   });
-  const [samples, { refetch }] = createResource(term, async value => {
+  const browseQuery = createMemo(() => {
+    const value = term();
+    return { value, recentPaths: value ? undefined : recentResourceSamples() };
+  });
+  const [samples, { refetch }] = createResource(browseQuery, async ({ value, recentPaths }) => {
     try {
-      const result = await localSampleSearch({ query: value }, { browse: true });
+      const result = await localSampleSearch({ query: value }, { browse: true, recentPaths });
       return { ...result, query: value };
     } catch (error) { return { query: value, items: [], error: String(error) }; }
   });

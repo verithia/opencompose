@@ -26,6 +26,8 @@ pub const MAX_LIMIT: usize = 200;
 const MAX_WORDS: usize = 8;
 /// Bound disk work after ranking, including busy folders and duration probes.
 const MAX_SEARCH_PROBES: usize = 400;
+const MAX_RECENT_PATHS: usize = 64;
+const MAX_RECENT_PATH_BYTES: usize = 16 * 1024;
 /// How long a walk of the sound folders answers repeated searches.
 const CATALOGUE_TTL: Duration = Duration::from_secs(30);
 /// Largest file an add copies into the project.
@@ -260,6 +262,7 @@ struct Entry {
 pub struct Catalogue {
     roots: Vec<PathBuf>,
     entries: Vec<Entry>,
+    by_path: Vec<usize>,
 }
 
 impl Catalogue {
@@ -312,9 +315,12 @@ impl Catalogue {
                 .cmp(&b.name_words)
                 .then_with(|| a.path.cmp(&b.path))
         });
+        let mut by_path: Vec<_> = (0..entries.len()).collect();
+        by_path.sort_unstable_by(|&a, &b| entries[a].path.cmp(&entries[b].path));
         Self {
             roots: canonical_roots,
             entries,
+            by_path,
         }
     }
 
@@ -322,26 +328,47 @@ impl Catalogue {
     /// all ranks before one that matches only through its folders; shorter
     /// names rank first within each group, then the path breaks ties.
     pub fn search(&self, query: &LocalQuery) -> LocalSearchResult {
-        let matching = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                query
-                    .words
-                    .iter()
-                    .all(|word| entry.haystack.contains(word.as_str()))
-            })
-            .filter(|entry| {
-                query
+        self.search_with_recents(query, &[])
+    }
+
+    /// Browse a bounded page with eligible recent catalogue entries first.
+    /// The supplied paths only rank files already known to this catalogue.
+    pub fn search_with_recents(&self, query: &LocalQuery, recent: &[PathBuf]) -> LocalSearchResult {
+        let eligible = |entry: &&Entry| {
+            query
+                .words
+                .iter()
+                .all(|word| entry.haystack.contains(word.as_str()))
+                && query
                     .kind
                     .is_none_or(|kind| classify(&entry.relative, &[]) == kind)
-            });
+        };
+        let matching = self.entries.iter().filter(eligible);
         if query.words.is_empty() {
-            return if query.browse {
-                self.visible(query, matching)
-            } else {
-                self.visible(query, std::iter::empty())
-            };
+            if !query.browse {
+                return self.visible(query, std::iter::empty());
+            }
+            let mut promoted = HashSet::new();
+            let front: Vec<_> = recent
+                .iter()
+                .take(MAX_RECENT_PATHS)
+                .filter(|path| path.as_os_str().len() <= MAX_RECENT_PATH_BYTES)
+                .filter_map(|path| {
+                    let found = self
+                        .by_path
+                        .binary_search_by(|&i| self.entries[i].path.cmp(path))
+                        .ok()?;
+                    self.entries.get(self.by_path[found])
+                })
+                .filter(eligible)
+                .filter(|entry| promoted.insert(&entry.path))
+                .collect();
+            return self.visible(
+                query,
+                front
+                    .into_iter()
+                    .chain(matching.filter(|entry| !promoted.contains(&entry.path))),
+            );
         }
         let mut matches: Vec<(bool, &Entry)> = matching
             .map(|entry| {
@@ -1116,6 +1143,12 @@ mod tests {
         assert_eq!(names(&page), ["hat.wav", "kick.wav"]);
         assert!(page.truncated);
         assert_eq!(page.folders, 1);
+        let recent = root.path().canonicalize().unwrap().join("snare.wav");
+        let recent_paths = [recent.clone(), recent, root.path().join("missing.wav")];
+        let page =
+            catalogue.search_with_recents(&LocalQuery::from_args(&browse).unwrap(), &recent_paths);
+        assert_eq!(names(&page), ["snare.wav", "hat.wav"]);
+        assert!(page.truncated);
         let search = LocalSearchArgs {
             query: "snare".into(),
             ..browse

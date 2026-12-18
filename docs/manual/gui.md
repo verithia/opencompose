@@ -46,7 +46,8 @@ even when the search is blank. Manage folders from that panel. Select a local
 file and choose **Add** to place it at the playhead on the selected track.
 Drag a reusable clip or local file onto a track to preview its snapped position,
 then drop it to place it. A local file you place from Resources, **New clip**
-or the Samples browser moves to the top of the list.
+or the Samples browser moves to the top of the blank-search list, even if
+it was outside the first page of files.
 
 **Providers** lists the online sample sources. Choose a source to open its
 sample search in **Browse** with only that source included. A source that needs

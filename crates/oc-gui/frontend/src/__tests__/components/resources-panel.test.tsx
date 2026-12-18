@@ -314,7 +314,9 @@ it("opens project samples with no sound folders and refreshes browse when folder
   expect(store.documentRevision()).toBe(1);
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_create" || command === "local_sample_add")).toBe(false);
   await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("No sound folders were found"));
-  expect(invokeMock).toHaveBeenCalledWith("local_sample_search", { args: expect.objectContaining({ browse: true, query: "" }) });
+  expect(invokeMock).toHaveBeenCalledWith("local_sample_search", expect.objectContaining({
+    args: expect.objectContaining({ browse: true, query: "" }),
+  }));
 
   fireEvent.click(screen.getByRole("button", { name: "Manage folders" }));
   expect(preferencesUi.open()).toBe(true);
@@ -492,6 +494,10 @@ it("ranks a local sample first after any surface uses it", async () => {
   rememberSampleUse(snare.path);
   expect(order()).toEqual(["Snare.wav", "Zap.wav", "Kick.wav"]);
   expect(recentResourceSamples().slice(0, 2)).toEqual([snare.path, zap.path]);
+  await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("local_sample_search", expect.objectContaining({
+    args: expect.objectContaining({ browse: true, query: "" }),
+    recentPaths: expect.arrayContaining([snare.path, zap.path]),
+  })));
 });
 
 it("opens the placement the import returned when two tracks share a name", async () => {
