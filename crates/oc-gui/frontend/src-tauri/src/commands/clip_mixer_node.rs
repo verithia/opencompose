@@ -267,8 +267,19 @@ fn edit_level(
     Ok(true)
 }
 
+#[cfg(test)]
 fn stage(
+    project: Project,
+    text: &str,
+    request: MixerNodeEdit,
+    capabilities: &Capabilities,
+) -> Result<Option<Candidate>, Issue> {
+    stage_reusing(project, None, text, request, capabilities)
+}
+
+fn stage_reusing(
     mut project: Project,
+    previous: Option<&oc_dsl::authored::SessionProof>,
     text: &str,
     request: MixerNodeEdit,
     capabilities: &Capabilities,
@@ -327,7 +338,7 @@ fn stage(
             (owner, "routes", edit_level(routes, &receiver, index, db)?)
         }
     };
-    publishable(project, text, capabilities, owner, key, changed)
+    publishable(project, previous, text, capabilities, owner, key, changed)
 }
 
 fn sample_ordinal(project: &Project, clip_id: ClipId) -> Result<usize, Issue> {
@@ -346,6 +357,7 @@ fn sample_mix(project: &mut Project, clip_id: ClipId) -> Result<&mut OutputMix, 
 
 fn publishable(
     mut project: Project,
+    previous: Option<&oc_dsl::authored::SessionProof>,
     text: &str,
     capabilities: &Capabilities,
     owner: MixOwner,
@@ -367,7 +379,7 @@ fn publishable(
         .revision
         .checked_add(1)
         .ok_or_else(|| Issue::refusal("clip.limit", "The clip revision limit was reached."))?;
-    Candidate::from_edit(project, |canonical| {
+    Candidate::from_edit_reusing(project, previous, |canonical| {
         mix_property(text, canonical, owner, key)
     })
     .map(Some)
@@ -393,20 +405,29 @@ pub(super) async fn apply(
         Change::Gain { .. } => "Edit mixer gain",
         Change::Input { .. } => "Edit input send level",
     };
-    let (project, text, facts) = {
+    let (project, session, text, facts) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
         let doc = inner.authored.as_ref().ok_or_else(target)?;
         (
             doc.project.clone(),
+            doc.session.clone(),
             inner.dsl_source.clone(),
             RouteFactsRead::capture(&inner),
         )
     };
     let captured = facts.clone();
-    let next = run_blocking(move || Ok(stage(project, &text, request, captured.capabilities())))
-        .await
-        .map_err(publication)??;
+    let next = run_blocking(move || {
+        Ok(stage_reusing(
+            project,
+            session.as_ref(),
+            &text,
+            request,
+            captured.capabilities(),
+        ))
+    })
+    .await
+    .map_err(publication)??;
     let mut inner = state.lock_inner();
     base.check(&inner)?;
     facts.check(&inner)?;

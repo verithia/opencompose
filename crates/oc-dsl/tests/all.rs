@@ -95,3 +95,6 @@ mod source_identity;
 
 #[path = "suite/clip_performance_timing.rs"]
 mod clip_performance_timing;
+
+#[path = "suite/incremental_parity.rs"]
+mod incremental_parity;

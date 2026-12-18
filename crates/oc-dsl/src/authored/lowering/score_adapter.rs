@@ -219,13 +219,43 @@ impl Project {
 
 impl CheckedProject<'_> {
     pub(super) fn playback(&self) -> Result<score::Project> {
-        self.project_score(
+        self.playback_with(None)
+    }
+
+    pub(super) fn playback_with(
+        &self,
+        fill: Option<&mut cache::Refill<'_>>,
+    ) -> Result<score::Project> {
+        self.project_score_filling(
             ScorePurpose::Playback,
             &validation::Capabilities::default(),
             None,
             None,
             None,
+            fill,
         )
+    }
+
+    pub(super) fn playback_reusing(
+        &self,
+        previous: &LoweringCache,
+    ) -> (Result<score::Project>, LoweringCache) {
+        let mut fill = cache::Refill::new(previous);
+        let score = self.playback_with(Some(&mut fill));
+        (score, fill.finish())
+    }
+
+    /// Every reused lowering must equal a complete one. Debug builds check
+    /// this on each edit without counting the reference as edit work.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_reuse_parity(&self, reused: &Result<score::Project>) {
+        let _pause = crate::probe::pause();
+        let full = self.playback();
+        match (&full, reused) {
+            (Ok(full), Ok(reused)) => assert!(full == reused, "reused lowering differs"),
+            (Err(full), Err(reused)) => assert_eq!(format!("{full:?}"), format!("{reused:?}")),
+            _ => panic!("reused lowering differs: {full:?} against {reused:?}"),
+        }
     }
 
     pub(super) fn project_score(
@@ -233,17 +263,39 @@ impl CheckedProject<'_> {
         purpose: ScorePurpose,
         capabilities: &validation::Capabilities,
         mpe: Option<score::MpeConfig>,
+        contributions: Option<&mut ContributionMap>,
+        preview: Option<&projection::Scope<'_>>,
+    ) -> Result<score::Project> {
+        self.project_score_filling(purpose, capabilities, mpe, contributions, preview, None)
+    }
+
+    fn project_score_filling(
+        &self,
+        purpose: ScorePurpose,
+        capabilities: &validation::Capabilities,
+        mpe: Option<score::MpeConfig>,
         mut contributions: Option<&mut ContributionMap>,
         preview: Option<&projection::Scope<'_>>,
+        fill: Option<&mut cache::Refill<'_>>,
     ) -> Result<score::Project> {
         crate::probe::record(crate::probe::Stage::Lowering);
         let project = self.document;
         let properties = project.properties();
         let swing = swing::Grid::from_properties(&properties);
+        // Fragments describe ordinary playback only.
+        let mut fill = fill.filter(|_| {
+            purpose == ScorePurpose::Playback
+                && capabilities.is_unknown()
+                && mpe.is_none()
+                && contributions.is_none()
+                && preview.is_none()
+        });
+        let reuse_properties = properties.clone();
         let mut plan = project.resolve_schedule(
             contributions.as_deref_mut(),
             preview.map(|scope| &scope.excluded),
             swing,
+            fill.as_ref().map(|fill| (fill.previous, &reuse_properties)),
         )?;
         let mut output = score::Project {
             name: project.name.clone(),
@@ -300,6 +352,18 @@ impl CheckedProject<'_> {
         }
         let mut clock = None;
         for instance in plan.instances.values() {
+            if let Some(fragment) = plan.reused.get(&instance.id) {
+                plan.budget.charge(fragment.charge.0)?;
+                plan.budget.payload(fragment.charge.1)?;
+                output.presets.push(fragment.preset_def.clone());
+                output.tracks.push(fragment.track.clone());
+                if let Some(fill) = fill.as_deref_mut() {
+                    fill.keep(instance.id, fragment);
+                }
+                continue;
+            }
+            crate::probe::record(crate::probe::Stage::Fragment);
+            let before = (plan.budget.work, plan.budget.payload);
             let key = instance.name.as_str();
             output
                 .presets
@@ -332,6 +396,22 @@ impl CheckedProject<'_> {
                 let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
                     sustain::project(instance, windows, clock, &mut plan.budget, mpe)?;
+            }
+            if let Some(fill) = fill.as_deref_mut() {
+                fill.store(
+                    project,
+                    instance,
+                    cache::Built {
+                        properties: reuse_properties.clone(),
+                        preset: output
+                            .presets
+                            .last()
+                            .cloned()
+                            .ok_or(LowerError::InvalidProject)?,
+                        track: source.clone(),
+                        charge: (before.0 - plan.budget.work, before.1 - plan.budget.payload),
+                    },
+                )?;
             }
             output.tracks.push(source);
         }

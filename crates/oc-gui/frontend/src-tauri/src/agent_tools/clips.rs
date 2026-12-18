@@ -197,7 +197,7 @@ impl ClipOperation {
                     Issue::refusal("clip.operation", "Placement revision overflow.")
                 })?;
                 let text = set_mute(source, index, muted)?;
-                return Candidate::from_splice(project, text);
+                return Candidate::from_splice_reusing(project, session, text);
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
@@ -220,7 +220,7 @@ impl ClipOperation {
                 .position(|placement| placement.id == id)
                 .ok_or_else(splice::missing)
         };
-        P::preview(&editor, &gesture, |next, canonical| {
+        P::preview(&editor, &gesture, session, |next, canonical| {
             // Resolve source ordinals only after the typed operation has
             // accepted the target. Invalid IDs are operation errors.
             let before = index(editor.project())?;
@@ -241,6 +241,7 @@ pub(crate) trait PreviewPath {
     fn preview(
         editor: &Editor,
         gesture: &authored::ops::Gesture,
+        previous: Option<&authored::SessionProof>,
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Candidate, Issue>;
 }
@@ -252,9 +253,10 @@ impl PreviewPath for Deferred {
     fn preview(
         editor: &Editor,
         gesture: &authored::ops::Gesture,
+        previous: Option<&authored::SessionProof>,
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Candidate, Issue> {
-        Candidate::from_preview(editor, gesture, edit)
+        Candidate::from_preview(editor, gesture, previous, edit)
     }
 }
 
@@ -267,6 +269,7 @@ impl PreviewPath for Reference {
     fn preview(
         editor: &Editor,
         gesture: &authored::ops::Gesture,
+        _: Option<&authored::SessionProof>,
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Candidate, Issue> {
         Candidate::from_preview_reference(editor, gesture, edit)

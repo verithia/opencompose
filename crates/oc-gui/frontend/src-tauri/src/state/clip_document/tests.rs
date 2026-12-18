@@ -37,13 +37,13 @@ fn checked_editor_preview_still_validates_and_compares_its_final_source() {
     let project = authored::parse(SONG).unwrap();
     let editor = Editor::new(project.clone(), 1).unwrap();
     let gesture = editor.begin();
-    let invalid = Candidate::from_preview(&editor, &gesture, |_, _| Ok("@track".into()));
+    let invalid = Candidate::from_preview(&editor, &gesture, None, |_, _| Ok("@track".into()));
     assert!(invalid.is_err());
-    let changed = Candidate::from_preview(&editor, &gesture, |_, doc| {
+    let changed = Candidate::from_preview(&editor, &gesture, None, |_, doc| {
         Ok(doc.source.text.replace("C4", "D4"))
     });
     assert_eq!(changed.unwrap_err().code, "authored.roundtrip");
-    let preserved = Candidate::from_preview(&editor, &gesture, |_, doc| {
+    let preserved = Candidate::from_preview(&editor, &gesture, None, |_, doc| {
         let text = doc.source.text;
         Ok(format!("// Preserved comment\n{text}"))
     })

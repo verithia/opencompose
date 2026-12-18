@@ -289,7 +289,7 @@ pub(super) fn stage(
         return Ok(None);
     }
     let changes = splice::Changes::between(&before.content, &after.content)?;
-    Candidate::from_edit(project, |canonical| {
+    Candidate::from_edit_reusing(project, session, |canonical| {
         changes.merge(source, canonical, selection)
     })
     .map(Some)

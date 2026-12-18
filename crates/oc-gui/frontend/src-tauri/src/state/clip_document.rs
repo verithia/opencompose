@@ -6,7 +6,7 @@ use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
     authored::{
-        self,
+        self, SessionProof,
         lowering::{Checked, LowerError},
         validation::{Capabilities, Finding, Severity},
     },
@@ -328,8 +328,10 @@ struct VerifiedSource {
 impl VerifiedSource {
     /// The source validated without error and reopens to the same canonical
     /// text as the project, so lowering need not validate it again.
-    fn prepare(self, project: authored::Project) -> Candidate {
-        self.prepare_checked(Checked::new(project).map(Checked::validated))
+    fn prepare(self, project: authored::Project, previous: Option<&SessionProof>) -> Candidate {
+        self.prepare_checked(
+            Checked::new(project).map(|checked| checked.validated().reusing(previous)),
+        )
     }
 
     fn prepare_checked(self, checked: Session) -> Candidate {
@@ -428,21 +430,38 @@ impl Candidate {
         project: authored::Project,
         edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
+        Self::from_edit_reusing(project, None, edit)
+    }
+
+    /// As [`Self::from_edit`], reusing what preparing the previous document built.
+    pub(crate) fn from_edit_reusing(
+        project: authored::Project,
+        previous: Option<&SessionProof>,
+        edit: impl FnOnce(&authored::Document<'_>) -> Result<String, Issue>,
+    ) -> Result<Self, Issue> {
         let verified =
             authored::with_serialized_document(&project, Default::default(), |document| {
                 Self::verify_edit(document, edit)
             })??;
-        Ok(verified.prepare(project))
+        Ok(verified.prepare(project, previous))
     }
 
     /// A source splice has already used the bounded writer for its owner.
     /// Reopen the final text exactly once and check the complete readback
     /// before preserving identities from the edited tree.
     pub(crate) fn from_splice(project: authored::Project, source: String) -> Result<Self, Issue> {
+        Self::from_splice_reusing(project, None, source)
+    }
+
+    pub(crate) fn from_splice_reusing(
+        project: authored::Project,
+        previous: Option<&SessionProof>,
+        source: String,
+    ) -> Result<Self, Issue> {
         let (parsed, warnings) = Self::read(&source)?;
         let verified =
             Self::check_roundtrip(source, warnings, &parsed, &authored::serialize(&project))?;
-        Ok(verified.prepare(project))
+        Ok(verified.prepare(project, previous))
     }
 
     /// Validate the reopened edit once. The editor's own validation runs
@@ -450,6 +469,7 @@ impl Candidate {
     pub(crate) fn from_preview(
         editor: &authored::ops::Editor,
         gesture: &authored::ops::Gesture,
+        previous: Option<&SessionProof>,
         edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
     ) -> Result<Self, Issue> {
         let (staged, result) = editor
@@ -458,7 +478,9 @@ impl Candidate {
             })
             .map_err(Issue::from)?;
         match result {
-            Ok(verified) => Ok(verified.prepare_checked(Ok(staged.into_validated()))),
+            Ok(verified) => {
+                Ok(verified.prepare_checked(Ok(staged.into_validated().reusing(previous))))
+            }
             Err(issue) => {
                 staged.validate().map_err(Issue::from)?;
                 Err(issue)
@@ -544,9 +566,8 @@ impl Candidate {
     fn prepare_checked(checked: Session, source: String, warnings: Vec<Issue>) -> Self {
         let (project, lowered, session) = match checked {
             Ok(checked) => {
-                let session = checked.proof();
-                let (project, lowered) = checked.prepare_playback();
-                (project, lowered, Some(session))
+                let prepared = checked.prepare();
+                (prepared.project, prepared.score, Some(prepared.proof))
             }
             Err(project) => (*project, Err(LowerError::InvalidProject), None),
         };

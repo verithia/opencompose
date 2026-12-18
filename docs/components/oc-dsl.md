@@ -23,7 +23,18 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   clean validation, from staging into `prepare_playback`. A `SessionProof`
   keeps that walk for the next edit while `Project::same_declarations` still
   holds. `probe` counts whole-document parses, validations, walks, copies,
-  renders and lowerings in debug builds so tests can bound an edit's work.
+  renders, lowerings and rebuilt performances in debug builds so tests can
+  bound an edit's work.
+- **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
+  performances an earlier preparation built. A performance is reused only
+  when its placement value, clip and preset handles and the project clock
+  are unchanged, and its budget charges are replayed in order. Samples,
+  automation, the mixer and score validation run in full. Debug builds
+  compare every reused lowering with a complete one. `ScoreDelta::between`
+  lists the score tracks an edit added, removed or changed and whether
+  only a mix, an insert chain, the buses or the master changed.
+  `tests/suite/incremental_parity.rs` runs seeded random edits over the
+  examples against a deep rebuilt copy.
 - **Playback.** `authored::Project::schedule` computes occurrence windows and identifies each instrument performance by placement and instrument IDs. Output resolution uses a shared port catalog for named and numbered selectors, selected outputs, insert chains, and detector receivers. Native inventory can bind names while the authored document remains independent of local plugin availability. `lower` produces the score or an explicit error if a feature cannot be represented. Never serialize that projection to save the authored document.
 - **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the engine representation. Score fixtures exercise that representation independently of the project reader.
 - **Timing and automation** (`timing`, `automation`, `formula`, `performance`):

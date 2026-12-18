@@ -29,9 +29,11 @@ pub enum Stage {
     DocumentIndex,
     /// A complete canonical rendering of the authored project as text.
     Render,
+    /// One instrument performance built during lowering rather than reused.
+    Fragment,
 }
 
-const STAGES: usize = 8;
+const STAGES: usize = 9;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub struct Counts {
     pub lowerings: usize,
     pub document_indexes: usize,
     pub renders: usize,
+    pub fragments: usize,
 }
 
 impl Counts {
@@ -57,6 +60,7 @@ impl Counts {
             lowerings,
             document_indexes,
             renders,
+            fragments,
         ] = values;
         Self {
             parses,
@@ -67,6 +71,7 @@ impl Counts {
             lowerings,
             document_indexes,
             renders,
+            fragments,
         }
     }
 }
@@ -152,6 +157,21 @@ mod imp {
         Carry(CURRENT.with(|current| current.borrow().clone()))
     }
 
+    /// Stop counting on this thread until the guard drops.
+    pub fn pause() -> Pause {
+        Pause(Some(install(None)))
+    }
+
+    pub struct Pause(Option<Option<Arc<Tally>>>);
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                install(previous);
+            }
+        }
+    }
+
     impl Carry {
         pub fn run<T>(self, work: impl FnOnce() -> T) -> T {
             struct Restore(Option<Option<Arc<Tally>>>);
@@ -191,6 +211,13 @@ mod imp {
 
     pub struct Carry;
 
+    pub struct Pause;
+
+    #[inline(always)]
+    pub fn pause() -> Pause {
+        Pause
+    }
+
     #[inline(always)]
     pub fn carry() -> Carry {
         Carry
@@ -204,7 +231,7 @@ mod imp {
     }
 }
 
-pub use imp::{Carry, Scope, carry, record};
+pub use imp::{Carry, Pause, Scope, carry, pause, record};
 
 impl Default for Scope {
     fn default() -> Self {

@@ -233,7 +233,9 @@ fn a_validated_session_proof_lowers_like_a_fresh_walk_without_validating_again()
         // The muted target makes the lane dormant only after a validation.
         assert_eq!((unproven.identity_walks, unproven.validations), (1, 1));
         assert_eq!((proven.identity_walks, proven.validations), (1, 0));
-        assert_eq!((proven.lowerings, proven.project_clones), (1, 0));
+        // The kept proof is one sharing copy of the declarations.
+        assert_eq!((proven.lowerings, proven.project_clones), (1, 1));
+        assert_eq!(proven.definition_copies, 0);
     }
 }
 

@@ -363,12 +363,15 @@ impl Project {
 pub struct SessionProof {
     checked: Project,
     ids: u64,
+    /// Instrument performances lowered for the checked declarations.
+    pub(crate) lowering: super::lowering::LoweringCache,
 }
 
 impl std::fmt::Debug for SessionProof {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionProof")
             .field("ids", &self.ids)
+            .field("performances", &self.lowering.len())
             .finish_non_exhaustive()
     }
 }
@@ -384,6 +387,7 @@ impl SessionProof {
         Self {
             checked: project.clone(),
             ids,
+            lowering: Default::default(),
         }
     }
 

@@ -83,6 +83,8 @@ pub fn performance_key(clip: &str, entry: &str, placement: PlacementId) -> Strin
 pub struct ScheduledEvent<'a> {
     pub placement: PlacementId,
     pub pass: usize,
+    /// Position of `event` in its instrument's event list.
+    pub index: usize,
     pub event: &'a InstrumentEvent,
     pub start: Rational,
     /// Exclusive note end. Controllers are instantaneous.
@@ -130,6 +132,8 @@ pub struct Schedule<'a> {
     names: BTreeMap<String, PerformanceId>,
     occurrences: Vec<Occurrence<'a>>,
     budget: Budget,
+    /// Performances whose events and score fragments come from a cache.
+    reused: BTreeMap<PerformanceId, std::sync::Arc<cache::Fragment>>,
 }
 
 impl<'a> Schedule<'a> {
@@ -183,6 +187,16 @@ pub struct Checked {
     /// The largest identity in use, excluding the allocation watermark.
     ids: u64,
     validated: bool,
+    reuse: Option<LoweringCache>,
+}
+
+/// A prepared editor candidate.
+#[derive(Debug)]
+pub struct Prepared {
+    pub project: Project,
+    pub score: Result<score::Project>,
+    /// The walk and the performances to reuse for the next edit.
+    pub proof: SessionProof,
 }
 
 impl Checked {
@@ -200,12 +214,20 @@ impl Checked {
             project,
             ids,
             validated: false,
+            reuse: None,
         }
     }
 
     /// Keep this walk for the next edit of the same declarations.
     pub fn proof(&self) -> SessionProof {
         SessionProof::from_walk(&self.project, self.ids)
+    }
+
+    /// Reuse the instrument performances that an earlier preparation of this
+    /// lineage built, wherever their declarations are unchanged.
+    pub fn reusing(mut self, previous: Option<&SessionProof>) -> Self {
+        self.reuse = previous.map(|proof| proof.lowering.clone());
+        self
     }
 
     pub fn project(&self) -> &Project {
@@ -233,20 +255,47 @@ impl Checked {
     /// Prepare an editor candidate as [`Project::prepare_playback`] does,
     /// reusing this proof instead of walking the identities again.
     pub fn prepare_playback(self) -> (Project, Result<score::Project>) {
+        let Prepared { project, score, .. } = self.prepare();
+        (project, score)
+    }
+
+    /// Prepare the candidate and keep what the next edit can reuse.
+    pub fn prepare(self) -> Prepared {
         let last_id = self.last_id();
+        let ids = self.ids;
         let Self {
             mut project,
             validated,
+            reuse,
             ..
         } = self;
-        let score = CheckedProject {
+        let checked = CheckedProject {
             document: &project,
             last_id,
             validated,
-        }
-        .playback();
+        };
+        let (score, lowering) = match &reuse {
+            Some(previous) => {
+                let (score, next) = checked.playback_reusing(previous);
+                #[cfg(debug_assertions)]
+                checked.assert_reuse_parity(&score);
+                (score, next)
+            }
+            None => {
+                let empty = LoweringCache::default();
+                let mut fill = cache::Refill::new(&empty);
+                let score = checked.playback_with(Some(&mut fill));
+                (score, fill.finish())
+            }
+        };
         project.identity_high_water = last_id;
-        (project, score)
+        let mut proof = SessionProof::from_walk(&project, ids);
+        proof.lowering = lowering;
+        Prepared {
+            project,
+            score,
+            proof,
+        }
     }
 }
 
@@ -267,7 +316,7 @@ impl Project {
     pub fn schedule(&self) -> Result<Schedule<'_>> {
         self.checked_for_lowering()?
             .document
-            .resolve_schedule(None, None, None)
+            .resolve_schedule(None, None, None, None)
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
@@ -276,6 +325,7 @@ impl Project {
         mut contributions: Option<&mut ContributionMap>,
         excluded_instruments: Option<&BTreeSet<InstrumentId>>,
         swing: Option<swing::Grid>,
+        reuse: Option<(&LoweringCache, &score::ProjectProperties)>,
     ) -> Result<Schedule<'_>> {
         let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
@@ -287,6 +337,7 @@ impl Project {
                 work: limits.max_index_entries,
                 payload: limits.document.max_decoded_bytes,
             },
+            reused: BTreeMap::new(),
         };
         let mut clips = BTreeMap::new();
         let presets = self
@@ -389,6 +440,17 @@ impl Project {
                                         .get(entry.preset.as_str())
                                         .ok_or(LowerError::MissingPreset(entry.id))?;
                                     plan.names.insert(name.clone(), id);
+                                    if let Some((cache, properties)) = reuse
+                                        && let Some(fragment) = cache.reuse(cache::Key {
+                                            id,
+                                            placement: p,
+                                            clip,
+                                            preset,
+                                            properties,
+                                        })
+                                    {
+                                        plan.reused.insert(id, fragment);
+                                    }
                                     slot.insert(Instance {
                                         id,
                                         name,
@@ -399,13 +461,18 @@ impl Project {
                                     })
                                 }
                             };
-                            instance.append(
-                                &clock,
-                                content.step,
-                                &occurrence,
-                                &mut plan.budget,
-                                swing,
-                            )?;
+                            if plan.reused.contains_key(&id) {
+                                // The cached events were built under the same charge.
+                                plan.budget.charge(entry.events.len())?;
+                            } else {
+                                instance.append(
+                                    &clock,
+                                    content.step,
+                                    &occurrence,
+                                    &mut plan.budget,
+                                    swing,
+                                )?;
+                            }
                         }
                     }
                     if let Some(map) = contributions.as_deref_mut() {
@@ -416,6 +483,17 @@ impl Project {
                     at = stop;
                 }
             }
+        }
+        for (id, fragment) in &plan.reused {
+            let instance = plan
+                .instances
+                .get_mut(id)
+                .ok_or(LowerError::InvalidProject)?;
+            instance.events = fragment
+                .events
+                .iter()
+                .map(|event| event.restore(id.placement, instance.instrument))
+                .collect::<Result<_>>()?;
         }
         for instance in plan.instances.values_mut() {
             // Stable ties preserve the source stream, including a selective
@@ -467,7 +545,7 @@ impl<'a> Instance<'a> {
             return Err(gap(self.label(), PlaybackGap::SwingWindow));
         }
         let mut cursor = w.origin;
-        for event in &self.instrument.events {
+        for (index, event) in self.instrument.events.iter().enumerate() {
             let (start, end) = event_time(clock, w.origin, step, &mut cursor, event)?;
             if matches!(event.kind, EventKind::Rest { .. })
                 || start >= w.end
@@ -482,6 +560,7 @@ impl<'a> Instance<'a> {
             self.events.push(ScheduledEvent {
                 placement: pass.placement.id,
                 pass: pass.index,
+                index,
                 window_end: w.end,
                 event,
                 start: start.max(w.start),
@@ -496,6 +575,10 @@ impl<'a> Instance<'a> {
     }
 }
 
+mod cache;
+pub use cache::LoweringCache;
+mod delta;
+pub use delta::ScoreDelta;
 pub mod contributions;
 mod ownership;
 mod patch;
