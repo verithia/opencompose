@@ -2769,3 +2769,17 @@ it("keeps distant references sparse on a widely shared clip rename", () => {
   expect(JSON.stringify(edits).length).toBeLessThan(12_000);
   expect(editText(before, 0, 0, "", edits)).toBe(after);
 });
+
+it("skips retained source across a long removal or move followed by a separate rename", () => {
+  const block = Array.from({ length: 24 }, (_, i) => `// moved 🎸 ${i}\r\n`).join("");
+  const kept = Array.from({ length: 6_800 }, (_, i) => `// kept ${i} ${"x".repeat(160)}\r\n`).join("");
+  const before = block + kept + "name A\n";
+  for (const next of [kept + "name B\n", kept + block + "name B\n"]) {
+    for (const [old, current] of [[before, next], [next, before]]) {
+      const edits = sourceSplices(old, current);
+      expect(editText(old, 0, 0, "", edits)).toBe(current);
+      expect(JSON.stringify(edits)).not.toContain("kept");
+      expect(JSON.stringify(edits).length).toBeLessThan(1_000);
+    }
+  }
+});

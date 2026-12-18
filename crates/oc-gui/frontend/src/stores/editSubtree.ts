@@ -163,6 +163,33 @@ function matchingLine(text: string, from: number, limit: number, line: string) {
   return 0;
 }
 
+// Use only after both local probes miss. Offsets stay in UTF-16 units.
+// A line can recur thousands of times, so locate its next occurrence by
+// binary search rather than scanning the same suffix for each mismatch.
+function lineIndex(text: string, from: number, limit: number) {
+  const offsets = new Map<string, number[]>();
+  const maxIndexedLines = 65_536;
+  for (let n = 0; n < maxIndexedLines && from < limit; n++) {
+    const end = lineEnd(text, from, limit);
+    const line = text.slice(from, end);
+    const positions = offsets.get(line);
+    if (positions) positions.push(from);
+    else offsets.set(line, [from]);
+    from = end;
+  }
+  return (line: string, start: number) => {
+    const positions = offsets.get(line);
+    if (!positions) return 0;
+    let lo = 0, hi = positions.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (positions[mid] <= start) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < positions.length ? positions[lo] - start : 0;
+  };
+}
+
 const MAX_TEXT_EDITS = 4096;
 
 /** Compact edits for a source publication, expressed in the editor's UTF-16 offsets. */
@@ -177,6 +204,8 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
   let from = start === 0 ? 0 : before.lastIndexOf("\n", start - 1) + 1;
   let to = from, prev = 0, cost = 0;
   const edits: TextEdit[] = [];
+  let oldIndex: ReturnType<typeof lineIndex> | undefined;
+  let newIndex: ReturnType<typeof lineIndex> | undefined;
   while (from < oldLimit || to < newLimit) {
     let a = before.slice(from, lineEnd(before, from, oldLimit));
     let b = after.slice(to, lineEnd(after, to, newLimit));
@@ -185,8 +214,15 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
       to += b.length;
       continue;
     }
-    const skipOld = matchingLine(before, from, oldLimit, b);
-    const skipNew = skipOld ? 0 : matchingLine(after, to, newLimit, a);
+    let skipOld = matchingLine(before, from, oldLimit, b);
+    let skipNew = skipOld ? 0 : matchingLine(after, to, newLimit, a);
+    if (!skipOld && !skipNew && a && b) {
+      oldIndex ??= lineIndex(before, from, oldLimit);
+      newIndex ??= lineIndex(after, to, newLimit);
+      skipOld = oldIndex(b, from);
+      skipNew = newIndex(a, to);
+      if (skipNew && skipNew < skipOld) skipOld = 0;
+    }
     if (skipOld) { a = before.slice(from, from + skipOld); b = ""; }
     else if (skipNew) { a = ""; b = after.slice(to, to + skipNew); }
     else if (!a || !b) { a = before.slice(from, oldLimit); b = after.slice(to, newLimit); }

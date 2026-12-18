@@ -146,10 +146,11 @@ its original slot when an instrument moves and its gain changes together.
 The projector verifies the complete wire value before reusing a candidate.
 For a moved track, both ends resolve its placements by the track ID.
 
-Source splices first look for nearby matching lines. For longer moves, the
-projector indexes up to 65,536 lines per side on demand. The source budget
-still limits the number of disjoint splices. A distant history jump starts
-at the nearest eligible checkpoint before copying any live project data.
+The source editor and the desktop projector first look for nearby matching
+lines. For longer moves, each indexes up to 65,536 lines per side on demand.
+The source budget still limits the number of disjoint splices. A distant
+history jump starts at the nearest eligible checkpoint before copying
+any live project data.
 A save job holds either the authored document or the standalone playback
 score, according to which representation the writer uses.
 
