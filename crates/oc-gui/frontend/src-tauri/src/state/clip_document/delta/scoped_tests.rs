@@ -42,9 +42,20 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
     let start = a.1.find("1:1 - 2:1").unwrap();
     let ranges = [(start..start + 9, start..start + 11)];
     proof::probe::take_typed_bytes();
-    let (forward, inverse) = local_pair(a, b, &ranges, owner, (&first, &third))
-        .unwrap()
-        .unwrap();
+    let EncodedPair {
+        forward,
+        inverse,
+        provisional,
+    } = local_pair(
+        a,
+        b,
+        &ranges,
+        owner,
+        (&first, &third),
+        PairMode::WithProvisionalInverse,
+    )
+    .unwrap()
+    .unwrap();
     assert!(forward.starts_with(LOCAL_HEADER) && is_delta(&inverse));
     assert_eq!(
         take_proof_work(),
@@ -70,10 +81,12 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
             );
         }
     }
-    let provisional = local_inverse(b, a, &ranges, owner, (&third, &first))
+    let expected_provisional = local_inverse(b, a, &ranges, owner, (&third, &first))
         .unwrap()
         .unwrap();
-    assert_eq!(describe(&provisional).unwrap().changes, []);
+    assert_eq!(proof::probe::take_typed_bytes(), typed_bytes);
+    assert_eq!(provisional.as_ref(), Some(&expected_provisional));
+    assert_eq!(describe(&expected_provisional).unwrap().changes, []);
     let unproven = OwnedEditSession::open(last.text(), Default::default()).unwrap();
     assert!(
         first
@@ -116,10 +129,13 @@ fn cold_scoped_replay_and_legacy_replay_reject_corrupted_endpoints() {
     let owner = EditOwner::Clip(0);
     let first = Proof::new(a.0, &initial).unwrap();
     let second = first.revise(b.0, &initial, &next, owner).unwrap();
-    let (local, _) = local_pair(a, b, &ranges, owner, (&first, &second))
-        .unwrap()
-        .unwrap();
-    let (legacy, _) = pair_with_ranges(a, b, &ranges).unwrap();
+    let EncodedPair { forward: local, .. } =
+        local_pair(a, b, &ranges, owner, (&first, &second), PairMode::Journal)
+            .unwrap()
+            .unwrap();
+    let EncodedPair {
+        forward: legacy, ..
+    } = pair_with_ranges(a, b, &ranges, PairMode::Journal).unwrap();
     assert_eq!(describe(&local), describe(&legacy));
     let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
     apply(&local, &mut typed, &mut text).unwrap();
@@ -181,12 +197,13 @@ fn scoped_history_rejects_typed_owner_corruption_even_when_source_and_ids_match(
     let owner = EditOwner::Track(0);
     let first = Proof::new(old, &initial).unwrap();
     let second = first.revise(new, &initial, &next, owner).unwrap();
-    let (forward, _) = local_pair(
+    let EncodedPair { forward, .. } = local_pair(
         (old, initial.text()),
         (new, next.text()),
         &ranges,
         owner,
         (&first, &second),
+        PairMode::Journal,
     )
     .unwrap()
     .unwrap();
@@ -223,12 +240,15 @@ fn scoped_placement_history_restores_signed_zero() {
     let owner = EditOwner::Track(0);
     let first = Proof::new(old.project(), &old).unwrap();
     let second = first.revise(new.project(), &old, &new, owner).unwrap();
-    let (forward, inverse) = local_pair(
+    let EncodedPair {
+        forward, inverse, ..
+    } = local_pair(
         (old.project(), old.text()),
         (new.project(), new.text()),
         &ranges,
         owner,
         (&first, &second),
+        PairMode::Journal,
     )
     .unwrap()
     .unwrap();
@@ -298,12 +318,24 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
         assert_eq!(take_proof_work(), (source_size(&next), 2));
         assert!(original.same_except(&next, owner));
         assert!(!original.same_except(&next, EditOwner::Track(2)));
-        let (forward, inverse) = local_pair(b, a, &ranges, owner, (&original, &next))
-            .unwrap()
-            .unwrap();
+        let EncodedPair {
+            forward,
+            inverse,
+            provisional,
+        } = local_pair(
+            b,
+            a,
+            &ranges,
+            owner,
+            (&original, &next),
+            PairMode::WithProvisionalInverse,
+        )
+        .unwrap()
+        .unwrap();
         let rollback = local_inverse(a, b, &ranges, owner, (&next, &original))
             .unwrap()
             .unwrap();
+        assert_eq!(provisional.as_ref(), Some(&rollback));
         assert_eq!(describe(&rollback).unwrap().changes, []);
         assert_eq!(describe(&forward).unwrap(), super::super::changes(b.0, a.0));
         assert_eq!(describe(&inverse).unwrap(), super::super::changes(a.0, b.0));

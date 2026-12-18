@@ -505,6 +505,10 @@ bytes require a fresh check. The candidate retains playback only when the
 typed owner and identity watermark fit the exact installed predecessor.
 History restores the target identities even when its canonical text matches.
 
+The first provisional edit prepares one typed reverse change for the
+journal entry and the description-free rollback entry. The batch tracks the
+encoded size of its retained rollback entries when adding or removing a step.
+
 Repeating a mute on an already muted placement returns the current warnings
 without preparing a score, adding a history entry or publishing a revision.
 The server still checks the transaction owner, revision and content epoch.

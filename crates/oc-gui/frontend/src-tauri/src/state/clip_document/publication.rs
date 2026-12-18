@@ -2,7 +2,10 @@
 use super::{Candidate, ClipDocument, Issue, PlaybackGap, delta, history, source_edits};
 use crate::{
     commands::DocumentBase,
-    state::{AppStateInner, ClipPublication, PreviousDocument, SourceEdit, UndoEdit, UndoScope},
+    state::{
+        AppStateInner, ClipPublication, PreviousDocument, ProjectTransaction, SourceEdit, UndoEdit,
+        UndoScope,
+    },
 };
 use oc_dsl::{authored::lowering::ScoreDelta, source_map::SourceLimits};
 
@@ -11,6 +14,27 @@ pub(super) struct ClipInstallation {
     delta: Option<ScoreDelta>,
     ranges: Option<Vec<SourceEdit>>,
     restores_batch_base: bool,
+}
+
+impl ProjectTransaction {
+    fn push_clip_step(&mut self, step: Vec<u8>, budget: usize) -> Result<(), String> {
+        let bytes = self
+            .clip_step_bytes
+            .checked_add(step.len())
+            .filter(|&bytes| bytes <= budget)
+            .ok_or_else(|| "Finish this transaction before making more edits.".to_owned())?;
+        self.clip_steps.push(step);
+        self.clip_step_bytes = bytes;
+        Ok(())
+    }
+
+    fn undo_last_clip_step(&mut self) {
+        if let Some(step) = self.clip_steps.pop() {
+            self.clip_step_bytes -= step.len();
+        } else {
+            self.clip_undos += 1;
+        }
+    }
 }
 
 impl AppStateInner {
@@ -190,7 +214,8 @@ impl AppStateInner {
             .project
             .identity_high_water
             .max(current.project.identity_high_water);
-        let before = match &self.transaction {
+        let batch = self.transaction.as_ref();
+        let before = match batch {
             Some(batch) => (
                 batch
                     .authored
@@ -206,48 +231,63 @@ impl AppStateInner {
         let ranges = local
             .map(|(_, ranges)| ranges)
             .unwrap_or_else(|| source_edits(&self.dsl_source, &next.source));
-        let batch_ranges = (self.transaction.is_some()
-            && !current.same_source(&self.dsl_source, Some(before.0), before.1))
-        .then(|| {
-            owner
-                .and_then(|owner| {
-                    next.document
-                        .local_ranges_since(before.0, before.1, &next.source, owner)
-                })
-                .unwrap_or_else(|| source_edits(before.1, &next.source))
-        });
-        let entry = self
+        // Only an unchanged epoch guarantees the batch base and immediate
+        // predecessor also agree on typed history metadata such as the watermark.
+        let (mode, batch_ranges) = match batch {
+            Some(batch) if batch.base_epoch == self.content_epoch => {
+                (delta::PairMode::WithProvisionalInverse, None)
+            }
+            Some(_) if !current.same_source(&self.dsl_source, Some(before.0), before.1) => (
+                delta::PairMode::Journal,
+                Some(
+                    owner
+                        .and_then(|owner| {
+                            next.document.local_ranges_since(
+                                before.0,
+                                before.1,
+                                &next.source,
+                                owner,
+                            )
+                        })
+                        .unwrap_or_else(|| source_edits(before.1, &next.source)),
+                ),
+            ),
+            _ => (delta::PairMode::Journal, None),
+        };
+        let history::PreparedClipEntry { entry, provisional } = self
             .undo
-            .clip_entry_with_ranges(
-                before,
-                (&next.document, &next.source),
+            .prepare_clip_entry(
+                history::ClipTransition {
+                    before,
+                    after: (&next.document, &next.source),
+                    ranges: batch_ranges.as_deref().unwrap_or(&ranges),
+                    owner,
+                },
                 edit,
-                batch_ranges.as_deref().unwrap_or(&ranges),
-                owner,
+                mode,
             )
             .map_err(publication)?;
         if let Some(batch) = &mut self.transaction {
             let tip = (&next.document.project, next.source.as_str());
             let prior = (&current.project, self.dsl_source.as_str());
-            let step = owner
-                .and_then(|owner| {
-                    delta::local_inverse(
-                        tip,
-                        prior,
-                        &ranges,
-                        owner,
-                        (next.document.integrity()?, current.integrity()?),
-                    )
-                })
-                .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
+            let step = match provisional {
+                Some(step) => step,
+                None => owner
+                    .and_then(|owner| {
+                        delta::local_inverse(
+                            tip,
+                            prior,
+                            &ranges,
+                            owner,
+                            (next.document.integrity()?, current.integrity()?),
+                        )
+                    })
+                    .unwrap_or_else(|| delta::inverse(tip, prior, &ranges))
+                    .map_err(publication)?,
+            };
+            batch
+                .push_clip_step(step, SourceLimits::default().document.max_decoded_bytes)
                 .map_err(publication)?;
-            let budget = SourceLimits::default().document.max_decoded_bytes;
-            if step.len() + batch.clip_steps.iter().map(Vec::len).sum::<usize>() > budget {
-                return Err(publication(
-                    "Finish this transaction before making more edits.".into(),
-                ));
-            }
-            batch.clip_steps.push(step);
             batch.clip_entry = Some(entry);
         } else {
             self.undo.push_clip_entry(entry);
@@ -288,9 +328,7 @@ impl AppStateInner {
             .transaction
             .as_mut()
             .expect("the batch stays open under the document lock");
-        if batch.clip_steps.pop().is_none() {
-            batch.clip_undos += 1;
-        }
+        batch.undo_last_clip_step();
         batch.clip_entry = Some(entry);
         let label = batch.label.clone();
         let previous = self.install_history_step(candidate);
@@ -381,6 +419,26 @@ impl AppStateInner {
         );
         Ok(previous)
     }
+}
+
+#[test]
+fn provisional_undo_budget_accounts_for_only_retained_steps() {
+    let state = crate::state::AppState::new();
+    let mut inner = state.lock_inner();
+    inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    let batch = inner.transaction.as_mut().unwrap();
+    batch.push_clip_step(vec![1, 2], 4).unwrap();
+    batch.push_clip_step(vec![3, 4], 4).unwrap();
+    assert!(batch.push_clip_step(vec![5], 4).is_err());
+    assert_eq!(batch.clip_step_bytes, 4);
+    assert_eq!(batch.clip_steps, [vec![1, 2], vec![3, 4]]);
+    assert_eq!(batch.clip_undos, 0);
+    batch.undo_last_clip_step();
+    batch.push_clip_step(vec![5], 4).unwrap();
+    assert_eq!(batch.clip_step_bytes, 3);
+    assert_eq!(batch.clip_steps, [vec![1, 2], vec![5]]);
 }
 
 #[test]

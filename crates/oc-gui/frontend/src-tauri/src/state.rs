@@ -1751,6 +1751,7 @@ pub struct ProjectTransaction {
     // Previous staged states and the number of undo steps taken before
     // the batch. The published cursor stays put until commit.
     clip_steps: Vec<Vec<u8>>,
+    clip_step_bytes: usize,
     clip_undos: usize,
     pub(crate) id: u64,
     pub(crate) handoff_media: Vec<crate::commands::HandoffMedia>,
@@ -2199,6 +2200,7 @@ impl AppStateInner {
             authored: self.authored.clone(),
             clip_entry: None,
             clip_steps: vec![],
+            clip_step_bytes: 0,
             clip_undos: 0,
             id: NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed),
             handoff_media: Vec::new(),

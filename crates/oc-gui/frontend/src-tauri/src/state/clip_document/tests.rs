@@ -1290,6 +1290,58 @@ fn clip_workspace_batch_stages_one_entry_checks_owner_and_preserves_redo_on_roll
 }
 
 #[test]
+fn first_clip_batch_step_shares_reverse_preparation_with_the_journal() {
+    use crate::edit_history::Author;
+
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let revision = inner
+        .begin_transaction("turn".into(), "agent".into())
+        .unwrap();
+    let author = Author::from_caller("agent");
+    let source = SONG.replace("C4", "D4");
+    let next = Candidate::parse(source.clone()).unwrap();
+    let prior = (&inner.authored.as_ref().unwrap().project, SONG);
+    let tip = (&next.document.project, source.as_str());
+    let ranges = delta::source_edits(prior.1, tip.1);
+    let (forward, inverse) = delta::pair(prior, tip).unwrap();
+    let step = delta::inverse(tip, prior, &ranges).unwrap();
+    delta::take_proof_work();
+
+    inner
+        .commit_clip(next, edit().by(author.clone()), revision, Some("agent"))
+        .unwrap();
+    assert_eq!(delta::take_proof_work(), (SONG.len() + source.len(), 0));
+    let batch = inner.transaction.as_ref().unwrap();
+    let pending = batch.clip_entry.as_ref().unwrap();
+    assert_eq!(pending.author, author);
+    assert_eq!((&pending.forward, &pending.inverse), (&forward, &inverse));
+    assert_eq!(batch.clip_steps, [step]);
+    assert_eq!(batch.clip_step_bytes, batch.clip_steps[0].len());
+
+    inner.undo_clip_step().unwrap();
+    let batch = inner.transaction.as_ref().unwrap();
+    assert!(batch.clip_steps.is_empty());
+    assert_eq!(batch.clip_step_bytes, 0);
+    assert_eq!(inner.dsl_source, SONG);
+
+    inner
+        .commit_clip(
+            Candidate::parse(source.clone()).unwrap(),
+            edit().by(author.clone()),
+            revision,
+            Some("agent"),
+        )
+        .unwrap();
+    inner.commit_transaction().unwrap();
+    assert_eq!(inner.undo.undo_entries().last().unwrap().author, author);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
 fn waveform_requests_use_only_current_clip_sample_references() {
     assert!(clip_command("audio_clip_peaks"));
     let source = r#"@clip loop1 | sample: "assets/loop.wav"

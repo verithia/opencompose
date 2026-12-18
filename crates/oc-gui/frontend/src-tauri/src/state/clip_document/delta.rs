@@ -189,6 +189,50 @@ struct Delta<T, P = ProjectEdit> {
     description: ChangeSet,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PairMode {
+    Journal,
+    WithProvisionalInverse,
+}
+
+pub(super) struct EncodedPair {
+    pub(super) forward: Vec<u8>,
+    pub(super) inverse: Vec<u8>,
+    pub(super) provisional: Option<Vec<u8>>,
+}
+
+fn empty_description() -> ChangeSet {
+    ChangeSet {
+        changes: Vec::new(),
+        more: 0,
+    }
+}
+
+fn encode_pair<'a, P: Serialize>(
+    header: &[u8],
+    forward: Delta<&str, P>,
+    inverse: impl FnOnce() -> Result<Delta<&'a str, P>>,
+    mode: PairMode,
+) -> Result<EncodedPair> {
+    let forward = encode_version(header, &forward)?;
+    let mut inverse = inverse()?;
+    let named_inverse = encode_version(header, &inverse)?;
+    let provisional = match mode {
+        PairMode::Journal => None,
+        PairMode::WithProvisionalInverse => {
+            // The rollback budget uses the description-free encoding. Both
+            // representations use the same typed reverse operation.
+            inverse.description = empty_description();
+            Some(encode_version(header, &inverse)?)
+        }
+    };
+    Ok(EncodedPair {
+        forward,
+        inverse: named_inverse,
+        provisional,
+    })
+}
+
 fn limits() -> compressed::CodecLimits {
     let mut limits = SourceLimits::default().document;
     limits.max_encoded_bytes -= HEADER.len();
@@ -228,14 +272,18 @@ fn decode(bytes: &[u8]) -> Result<Delta<String>> {
 
 #[cfg(test)]
 pub(super) fn pair(old: (&Project, &str), new: (&Project, &str)) -> Result<(Vec<u8>, Vec<u8>)> {
-    pair_with_ranges(old, new, &source_edits(old.1, new.1))
+    let EncodedPair {
+        forward, inverse, ..
+    } = pair_with_ranges(old, new, &source_edits(old.1, new.1), PairMode::Journal)?;
+    Ok((forward, inverse))
 }
 
 pub(super) fn pair_with_ranges(
     old: (&Project, &str),
     new: (&Project, &str),
     ranges: &[SourceEdit],
-) -> Result<(Vec<u8>, Vec<u8>)> {
+    mode: PairMode,
+) -> Result<EncodedPair> {
     let (a, before) = old;
     let (b, after) = new;
     let forward = ranges
@@ -250,19 +298,19 @@ pub(super) fn pair_with_ranges(
         .collect();
     let from = stamp(a, before);
     let to = stamp(b, after);
-    let encode_direction = |from, to, text, a, b| {
-        encode(&Delta {
-            from,
-            to,
-            text,
-            project: ProjectEdit::between(a, b),
-            description: super::changes(a, b),
-        })
+    let direction = |from, to, text, a, b| Delta {
+        from,
+        to,
+        text,
+        project: ProjectEdit::between(a, b),
+        description: super::changes(a, b),
     };
-    Ok((
-        encode_direction(from, to, forward, a, b)?,
-        encode_direction(to, from, inverse, b, a)?,
-    ))
+    encode_pair(
+        HEADER,
+        direction(from, to, forward, a, b),
+        || Ok(direction(to, from, inverse, b, a)),
+        mode,
+    )
 }
 
 pub(super) fn inverse(
@@ -282,10 +330,7 @@ pub(super) fn inverse(
         to: stamp(b, after),
         text,
         project: ProjectEdit::between(a, b),
-        description: ChangeSet {
-            changes: Vec::new(),
-            more: 0,
-        },
+        description: empty_description(),
     })
 }
 
@@ -374,20 +419,18 @@ pub(super) fn local_pair(
     ranges: &[SourceEdit],
     owner: EditOwner,
     proofs: (&Proof, &Proof),
-) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
+    mode: PairMode,
+) -> Option<Result<EncodedPair>> {
     let spans = local_spans(old, new, owner, proofs)?;
     let split = local_split(ranges, &spans, (old.1, new.1))?;
-    let encode_direction = |from, to, text, a, b, proof: &Proof| {
-        encode_version(
-            LOCAL_HEADER,
-            &Delta {
-                from,
-                to,
-                text,
-                project: LocalEdit::between_with_split(a, b, owner, split).ok_or(INVALID)?,
-                description: proof.describe(a, b, owner).ok_or(INVALID)?,
-            },
-        )
+    let direction = |from, to, text, a, b, proof: &Proof| {
+        Ok::<_, String>(Delta {
+            from,
+            to,
+            text,
+            project: LocalEdit::between_with_split(a, b, owner, split).ok_or(INVALID)?,
+            description: proof.describe(a, b, owner).ok_or(INVALID)?,
+        })
     };
     let forward = ranges
         .iter()
@@ -402,10 +445,12 @@ pub(super) fn local_pair(
     Some((|| {
         let from = proofs.0.project_stamp(old.0, owner)?;
         let to = proofs.1.project_stamp(new.0, owner)?;
-        Ok((
-            encode_direction(from, to, forward, old.0, new.0, proofs.0)?,
-            encode_direction(to, from, inverse, new.0, old.0, proofs.1)?,
-        ))
+        encode_pair(
+            LOCAL_HEADER,
+            direction(from, to, forward, old.0, new.0, proofs.0)?,
+            || direction(to, from, inverse, new.0, old.0, proofs.1),
+            mode,
+        )
     })())
 }
 
@@ -432,10 +477,7 @@ pub(super) fn local_inverse(
                 to: proofs.1.project_stamp(previous.0, owner)?,
                 text,
                 project,
-                description: ChangeSet {
-                    changes: Vec::new(),
-                    more: 0,
-                },
+                description: empty_description(),
             },
         )
     })())

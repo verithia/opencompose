@@ -15,6 +15,18 @@ pub(super) mod checkpoints;
 
 const HEADER: &[u8] = b"OC-CLIP\x01";
 
+pub(super) struct ClipTransition<'a> {
+    pub(super) before: (&'a ClipDocument, &'a str),
+    pub(super) after: (&'a ClipDocument, &'a str),
+    pub(super) ranges: &'a [SourceEdit],
+    pub(super) owner: Option<authored::EditOwner>,
+}
+
+pub(super) struct PreparedClipEntry {
+    pub(super) entry: UndoEntry,
+    pub(super) provisional: Option<Vec<u8>>,
+}
+
 pub(super) fn encode(project: &authored::Project, source: &str) -> Result<Vec<u8>, String> {
     snapshot_into(
         Vec::new(),
@@ -660,40 +672,60 @@ impl UndoStack {
         edit: UndoEdit,
         owner: Option<authored::EditOwner>,
     ) -> Result<UndoEntry, String> {
-        if let Some((owner, ranges)) = after.0.local_edit_from(before.0) {
-            return self.clip_entry_with_ranges(before, after, edit, ranges, Some(owner));
-        }
-        let ranges = owner
-            .and_then(|owner| {
-                after
-                    .0
-                    .local_ranges_since(before.0, before.1, after.1, owner)
-            })
-            .unwrap_or_else(|| delta::source_edits(before.1, after.1));
-        self.clip_entry_with_ranges(before, after, edit, &ranges, owner)
+        let computed;
+        let (owner, ranges) = if let Some((owner, ranges)) = after.0.local_edit_from(before.0) {
+            (Some(owner), ranges)
+        } else {
+            computed = owner
+                .and_then(|owner| {
+                    after
+                        .0
+                        .local_ranges_since(before.0, before.1, after.1, owner)
+                })
+                .unwrap_or_else(|| delta::source_edits(before.1, after.1));
+            (owner, computed.as_slice())
+        };
+        self.prepare_clip_entry(
+            ClipTransition {
+                before,
+                after,
+                ranges,
+                owner,
+            },
+            edit,
+            delta::PairMode::Journal,
+        )
+        .map(|prepared| prepared.entry)
     }
 
-    pub(in crate::state) fn clip_entry_with_ranges(
+    pub(super) fn prepare_clip_entry(
         &self,
-        before: (&ClipDocument, &str),
-        after: (&ClipDocument, &str),
+        transition: ClipTransition<'_>,
         edit: UndoEdit,
-        ranges: &[SourceEdit],
-        owner: Option<authored::EditOwner>,
-    ) -> Result<UndoEntry, String> {
+        mode: delta::PairMode,
+    ) -> Result<PreparedClipEntry, String> {
         #[cfg(test)]
         if self.fail_encode {
             return Err("History encoding failed".into());
         }
+        let ClipTransition {
+            before,
+            after,
+            ranges,
+            owner,
+        } = transition;
         let (old, new) = ((&before.0.project, before.1), (&after.0.project, after.1));
         let owner = owner.or_else(|| after.0.local_edit_from(before.0).map(|(owner, _)| owner));
         let local = owner.and_then(|owner| {
             let proofs = (before.0.integrity()?, after.0.integrity()?);
-            delta::local_pair(old, new, ranges, owner, proofs)
+            delta::local_pair(old, new, ranges, owner, proofs, mode)
         });
-        let (forward, inverse) =
-            local.unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges))?;
-        Ok(UndoEntry {
+        let delta::EncodedPair {
+            forward,
+            inverse,
+            provisional,
+        } = local.unwrap_or_else(|| delta::pair_with_ranges(old, new, ranges, mode))?;
+        let entry = UndoEntry {
             id: fresh_entry_id(),
             author: edit.author.unwrap_or_else(crate::edit_history::acting),
             cause: edit.cause,
@@ -702,7 +734,8 @@ impl UndoStack {
             tag: edit.tag,
             scopes: edit.scopes,
             timestamp: SystemTime::now(),
-        })
+        };
+        Ok(PreparedClipEntry { entry, provisional })
     }
 
     pub(in crate::state) fn push_clip_entry(&mut self, entry: UndoEntry) {
@@ -854,12 +887,15 @@ fn verified_scoped_checkpoint_reuses_pull_forward_proof() {
         let replaced = start..start + replacement.len();
         let b = a.refresh_splice(replaced.clone(), replacement).unwrap();
         let next = proof.revise(b.project(), a, &b, owner).unwrap();
-        let (forward, inverse) = delta::local_pair(
+        let delta::EncodedPair {
+            forward, inverse, ..
+        } = delta::local_pair(
             (a.project(), a.text()),
             (b.project(), b.text()),
             &[(replaced.clone(), replaced)],
             owner,
             (proof, &next),
+            delta::PairMode::Journal,
         )
         .unwrap()
         .unwrap();
