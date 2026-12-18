@@ -191,7 +191,9 @@ export type OutputEdit = OutputTarget & {
 
 export type SampleSettingNumber = "gain_db" | "speed" | "stretch" | "pitch_st" | "source_tempo" | "formant";
 export type SampleSettingFlag = "reverse" | "keep_pitch" | "preserve_formants" | "tempo_follow" | "invert" | "bypass_processing";
-export type SampleSettingChanges = Partial<Record<SampleSettingNumber, number> & Record<SampleSettingFlag, boolean>>;
+/** `source_tempo: null` clears a set tempo back to unset. */
+export type SampleSettingChanges = Partial<Record<Exclude<SampleSettingNumber, "source_tempo">, number>
+  & { source_tempo: number | null } & Record<SampleSettingFlag, boolean>>;
 export type SampleSettingsEdit = ClipEditTarget & { changes: SampleSettingChanges };
 
 export const editSampleSettings = (base: ClipBase, request: SampleSettingsEdit) =>
@@ -230,8 +232,12 @@ export const editClipAutomation = (base: ClipBase, request: ClipAutomationEdit) 
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
   invoke<EditReply>("clip_edit_output", { request: { base, ...request } });
 
-export type MixerNode = { kind: "master" } | { kind: "bus"; bus_id: number };
-export type MixerInputSource = { kind: "bus"; bus_id: number } | { kind: "sample"; clip_id: number };
+/** One instrument output, addressed by its definition. */
+export type MixerOutput = { clip_id: number; instrument_id: number; output_id: number | null };
+export type MixerInputSource = { kind: "bus"; bus_id: number } | { kind: "sample"; clip_id: number }
+  | ({ kind: "instrument" } & MixerOutput);
+/** Every mixer fader edits one of these nodes: its own gain or one incoming send. */
+export type MixerNode = { kind: "master" } | MixerInputSource;
 export type MixerNodeEdit = {
   node: MixerNode;
   change: { kind: "gain"; db: number } | { kind: "input"; source: MixerInputSource; index: number; db: number };

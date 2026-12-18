@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js";
 import { Portal } from "solid-js/web";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
@@ -10,13 +10,11 @@ import { clipDetectorPorts, type BusTarget, type ClipEditTarget, type DetectorRe
 import { destination, level, port, routes } from "../utils/clipInfo";
 import { clipLevelDb, effectiveOutputRoutes, isAutomationHostedInsert, outputEffects, portKey,
   type Level, type Mix, type Output, type Part, type Preset, type Send } from "../utils/clipMusic";
-import { createParameterGesture } from "../utils/parameterGesture";
 import { useDialogFocus } from "./dialogFocus";
 import { dialogOpen, useTopmostEscape } from "./modalEscape";
 import { InsertAutomationControls } from "./InsertAutomationControls";
-import { parameterFromPosition, parameterKeyValue, parameterPosition } from "./synth/numericRange";
-import { SynthParameterButton } from "./synth/SynthParameterButton";
-import "../styles/synth.css";
+import { CLIP_CONTROLS } from "../data/clipControls.gen";
+import { ParameterKnob } from "./ParameterKnob";
 import "./InstrumentPicker.css";
 import "./ClipRoutes.css";
 
@@ -40,74 +38,18 @@ const stamp = () => ({ generation: store.documentIdentity().generation, revision
 type Intent = ReturnType<typeof stamp> & { index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
 
-const sendLevelRange = { min: -60, max: 12, step: 0.5, default: 0, curve: "linear" } as const;
-const outputGainRange = { ...sendLevelRange, max: 24 };
-
 function ClipLevel(props: {
   label: string; level?: Level; disabled: boolean; scope: ClipEditTarget["scope"]; focus: string;
   captureCommit: () => (db: number) => Promise<void>;
 }) {
-  const [draft, setDraft] = createSignal<number>();
-  const range = props.focus === "gain" ? outputGainRange : sendLevelRange;
-  const current = () => Math.max(range.min, Math.min(range.max, draft() ?? clipLevelDb(props.level)));
-  const text = () => level(draft() == null ? props.level : { Db: draft()! });
-  const position = () => parameterPosition(range, current());
-  function captureCommit() {
-    const edit = props.captureCommit();
-    return async (db: number) => {
-      try {
-        if (db !== clipLevelDb(props.level)) await edit(db);
-      } finally {
-        setDraft(undefined);
-      }
-    };
-  }
-  const gesture = createParameterGesture({
-    value: current,
-    draft: setDraft,
-    clearDraft: () => setDraft(undefined),
-    commit: () => {},
-    captureCommit,
-    surface: () => null,
-    quarter: () => 0,
-  });
-  onCleanup(gesture.dispose);
-  createEffect(on(() => props.scope, gesture.interrupt, { defer: true }));
-  const fromPosition = (raw: number) => parameterFromPosition(range, raw);
-  const step = (key: string) => {
-    const next = parameterKeyValue(range, current(), key);
-    if (next === null) return false;
-    gesture.discrete(next);
-    return true;
-  };
-  function numericEditor() {
-    const commit = captureCommit();
-    const initial = clipLevelDb(props.level);
-    return <input type="number" aria-label={props.label} min={-120} max={range.max} step="any"
-      value={Number.isFinite(initial) ? initial : range.min} disabled={props.disabled} onKeyDown={event => {
-        if (event.key !== "Enter" || event.repeat || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const input = event.currentTarget;
-        if (Number.isFinite(input.valueAsNumber) && input.reportValidity()) void commit(input.valueAsNumber);
-      }} />;
-  }
   return <div class="cr-level" data-clip-level={props.focus}>
-    <SynthParameterButton label={props.label} valueText={text()} position={position()}
-      disabled={props.disabled} editable onStep={step} onClose={gesture.interrupt}
-      onDragStart={gesture.pointerDown} onDragPosition={next => gesture.input(fromPosition(next))}
-      onDragCancel={gesture.pointerCancel} numericEditor={numericEditor}>
-      <input type="range" aria-label={props.label} aria-valuetext={text()}
-        min={range.min} max={range.max} step={range.step} value={current()} disabled={props.disabled}
-        onPointerDown={gesture.pointerDown} onPointerCancel={gesture.pointerCancel}
-        onInput={event => gesture.input(event.currentTarget.valueAsNumber)}
-        onChange={event => gesture.change(event.currentTarget.valueAsNumber)}
-        onKeyDown={event => {
-          if (event.ctrlKey || event.metaKey || event.altKey || !step(event.key)) return;
-          event.preventDefault();
-          event.stopPropagation();
-        }} />
-    </SynthParameterButton>
+    <ParameterKnob label={props.label} value={clipLevelDb(props.level)} disabled={props.disabled}
+      range={props.focus === "gain" ? CLIP_CONTROLS.outputGainDb : CLIP_CONTROLS.sendLevelDb}
+      format={db => db === clipLevelDb(props.level) ? level(props.level) : level(db === undefined ? undefined : { Db: db })}
+      interruptOn={() => props.scope} capture={() => {
+        const commit = props.captureCommit();
+        return db => db === undefined ? undefined : commit(db);
+      }} />
   </div>;
 }
 
@@ -190,6 +132,7 @@ export function ClipRoutes(props: Props) {
       const message = issue?.code === "clip.duplicate" ? t("clipEditor.duplicateBus")
         : issue?.code === "clip.bus_name" ? t("clipEditor.busNameError")
         : issue?.code === "authored.output_facts" ? t("clipEditor.routeOutputFacts")
+        : issue?.code === "clip.level_range" ? t("mixer.levelRange")
         : issue?.code === "clip.route_facts_stale" ? t("clipEditor.routeOptionsError") : issue?.message ?? String(cause);
       if (live) setError(message);
       else store.setError(sourceLabel + " · " + message);

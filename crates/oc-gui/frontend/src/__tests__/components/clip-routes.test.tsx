@@ -1,3 +1,4 @@
+import { CLIP_CONTROLS } from "../../data/clipControls.gen";
 import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
@@ -258,6 +259,17 @@ it("reconnects a disconnected auxiliary output after switching shared placement"
   await waitFor(() => expect(requests()).toHaveLength(1));
   expect(requests()[0]).toMatchObject({ placement_id: 3, output_id: 33, scope: "linked",
     action: { kind: "add", to: { kind: "master" } } });
+});
+
+it("localizes a refused level from its code and takes the dial ranges from the schema", async () => {
+  edit = async () => { throw { code: "clip.level_range", message: "untranslated backend text" }; };
+  const output = button(/^Level · out1$/);
+  fireEvent.keyDown(output, { key: "End" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose a level within the fader's range.");
+  expect(requests()).toMatchObject([{ action: { kind: "gain", db: CLIP_CONTROLS.outputGainDb.max } }]);
+  fireEvent.keyDown(button(/^Send level to Master$/), { key: "End" });
+  await waitFor(() => expect(requests()).toHaveLength(2));
+  expect(requests()[1]).toMatchObject({ action: { kind: "level", index: 0, db: CLIP_CONTROLS.sendLevelDb.max } });
 });
 
 it("keeps a rejected retarget open and retries with a single send replacement", async () => {

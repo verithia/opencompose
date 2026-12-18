@@ -15,7 +15,8 @@ export interface SynthParameterButtonProps {
   onDragStart?: (event: PointerEvent) => boolean;
   onDragPosition?: (position: number) => void;
   onDragCancel?: (event: PointerEvent) => void;
-  numericEditor?: () => JSX.Element;
+  /** Exact entry; `close` ends it after a confirmed value. */
+  numericEditor?: (close: (restoreFocus?: boolean) => void) => JSX.Element;
   children: JSX.Element;
 }
 
@@ -260,7 +261,7 @@ export function SynthParameterButton(props: SynthParameterButtonProps): JSX.Elem
         style={{ left: `${placement().left}px`, top: `${placement().top}px` }}
       >
         {props.children}
-        <Show when={numeric()}>{props.numericEditor?.()}</Show>
+        <Show when={numeric()}>{props.numericEditor?.(restore => close(restore))}</Show>
         <output class="synth-param-popup-value">{props.valueText}</output>
       </div>
     </Portal>

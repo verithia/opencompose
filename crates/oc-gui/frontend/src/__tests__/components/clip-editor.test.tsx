@@ -107,6 +107,12 @@ function sampleNumber(name: string) {
   fireEvent.doubleClick(sampleDial(name));
   return screen.getByRole<HTMLInputElement>("spinbutton", { name });
 }
+/** Type into exact entry and confirm it, as an operator does. */
+function enterSample(name: string, value: string) {
+  const field = sampleNumber(name);
+  fireEvent.input(field, { target: { value } });
+  fireEvent.keyDown(field, { key: "Enter" });
+}
 
 it("applies a sparse sample patch with the chosen occurrence scope and original precision", async () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
@@ -119,13 +125,13 @@ it("applies a sparse sample patch with the chosen occurrence scope and original 
   expect(scope).toHaveValue("linked");
   expect(sampleNumber("Gain (dB)")).toHaveValue(-6.123456);
   expect(sampleNumber("Pitch (semitones)")).toHaveValue(2.37125);
-  expect(screen.getByRole("checkbox", { name: "Keep Pitch" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Keep Pitch" })).toBeChecked();
   expect(screen.getByText("audio/sweep.wav")).toBeVisible();
   expect(button(/^Apply$/)).toBeDisabled();
 
   fireEvent.change(scope, { target: { value: "occurrence" } });
-  fireEvent.input(sampleNumber("Speed (×)"), { target: { value: "1.234567" } });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Reverse playback" }));
+  enterSample("Speed (×)", "1.234567");
+  fireEvent.click(screen.getByRole("switch", { name: "Reverse playback" }));
   expect(invokeMock.mock.calls.filter(([command]) => command === "clip_sample_settings")).toHaveLength(0);
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(store.documentRevision()).toBe(3));
@@ -170,6 +176,7 @@ it("stages wheel, relative drag and exact sample settings until Apply", async ()
   await waitFor(() => expect(tempo).toHaveFocus());
   expect(tempo).toHaveValue(null);
   fireEvent.input(tempo, { target: { value: "132.1234567" } });
+  fireEvent.keyDown(tempo, { key: "Enter" });
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(store.documentRevision()).toBe(2));
@@ -187,7 +194,7 @@ it("protects a sample draft when changing placement, clip, or panel", () => {
   const placement = screen.getByRole("combobox", { name: "Placement" });
   const other = button(/^Theme$/);
 
-  fireEvent.input(speed(), { target: { value: "1.75" } });
+  enterSample("Speed (×)", "1.75");
   expect(placement).toBeDisabled();
   expect(other).toBeDisabled();
   expect(button(/^Close Sweep$/)).toBeDisabled();
@@ -205,6 +212,7 @@ it("protects a sample draft when changing placement, clip, or panel", () => {
   expect(panelStore.getFloating("clips")).toBeUndefined();
   expect(speed()).toHaveValue(1.75);
 
+  // Escape first leaves exact entry, then cancels the staged draft.
   fireEvent.keyDown(speed(), { key: "Escape" });
   fireEvent.keyDown(sampleDial("Speed (×)"), { key: "Escape" });
   expect(hasClipDraft()).toBe(false);
@@ -222,11 +230,11 @@ it("protects a sample draft from the DSL selector and timeline during a pending 
   store.applyPreviewSnapshot(repeatedSampleFixture(2));
   store.setSelectedPlacementId(8);
   const { container } = render(() => <><ClipEditor /><DslEditor /><ClipTimeline /></>);
-  const speed = sampleNumber("Speed (×)");
   const source = within(container.querySelector<HTMLElement>(".dsl-editor-panel")!);
   const placement = source.getByRole("combobox", { name: "Placement" });
   const other = container.querySelector<HTMLButtonElement>('[data-placement="7"]')!;
-  fireEvent.input(speed, { target: { value: "1.75" } });
+  enterSample("Speed (×)", "1.75");
+  const speed = sampleNumber("Speed (×)");
   expect(placement).toBeDisabled();
   fireEvent.change(placement, { target: { value: "7" } });
   expect(placement).toHaveValue("8");
@@ -254,8 +262,8 @@ it("protects a sample draft while its editor floats", () => {
   store.setSelectedPlacementId(8);
   panelStore.detachPanel("clips");
   render(() => <ClipEditor />);
+  enterSample("Speed (×)", "2");
   const speed = sampleNumber("Speed (×)");
-  fireEvent.input(speed, { target: { value: "2" } });
   panelStore.toggleMinimize("clips");
   panelStore.dockPanel("clips");
   panelStore.closePanel("clips");
@@ -275,7 +283,8 @@ it("does not submit a sample draft to a newer external snapshot", () => {
   store.setSelectedPlacementId(8);
   render(() => <ClipEditor />);
   const speed = () => sampleNumber("Speed (×)");
-  fireEvent.input(speed(), { target: { value: "2" } });
+  enterSample("Speed (×)", "2");
+  expect(button(/^Apply$/)).toBeEnabled();
   store.applyPreviewSnapshot(repeatedSampleFixture(3));
   expect(speed()).toHaveValue(1);
   expect(button(/^Apply$/)).toBeDisabled();
@@ -291,9 +300,8 @@ it("keeps a rejected sample draft, displays its issue, and releases the edit cla
     return fallback?.(command, args);
   });
   render(() => <ClipEditor />);
-  const speed = sampleNumber("Speed (×)");
-  const follow = screen.getByRole("checkbox", { name: "Follow project tempo" });
-  fireEvent.input(speed, { target: { value: "1.25" } });
+  const follow = screen.getByRole("switch", { name: "Follow project tempo" });
+  enterSample("Speed (×)", "1.25");
   fireEvent.click(follow);
   expect(hasClipDraft()).toBe(true);
   expect(button(/^Apply$/)).toBeEnabled();
@@ -311,32 +319,66 @@ it("keeps a rejected sample draft, displays its issue, and releases the edit cla
   expect(button(/^Apply$/)).toBeDisabled();
 });
 
-it("does not submit changes alongside a blank or partial sample number", () => {
+it("holds exact sample entry locally, keeps authored values outside the dial and clears a set tempo", async () => {
+  const snapshot = fixture(2);
+  const placement = snapshot.authored.project.tracks[1].placements[0];
+  if (!("Inline" in placement.content) || !placement.content.Inline) throw new Error("Expected a sample clip");
+  const sample = placement.content.Inline as unknown as { content: { Sample: Record<string, unknown> } };
+  Object.assign(sample.content.Sample, { stretch: 8, source_tempo: 96 });
+  store.applyPreviewSnapshot(snapshot);
   store.setSelectedPlacementId(8);
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_sample_settings"
+    ? fixture(3) : fallback?.(command, args));
   render(() => <ClipEditor />);
   const group = screen.getByRole("group", { name: "Sample playback" });
-  const speed = sampleNumber("Speed (×)");
-  fireEvent.click(within(group).getByRole("checkbox", { name: "Keep Pitch" }));
-  // Model the exposed empty value of a native, in-progress number edit.
-  speed.value = "";
-  const writeValue = vi.spyOn(speed, "value", "set");
-  fireEvent.input(speed);
-  expect(writeValue).not.toHaveBeenCalled();
-  writeValue.mockRestore();
-  expect(speed).toHaveAttribute("aria-invalid", "true");
-  expect(button(/^Apply$/)).toBeDisabled();
+  const flags = within(group).getAllByRole("switch");
+  expect(flags.map(flag => flag.getAttribute("aria-label") ?? flag.closest("label")!.textContent)).toHaveLength(6);
+  expect(within(group).queryAllByRole("checkbox")).toEqual([]);
 
-  fireEvent.input(speed, { target: { value: "1" } });
-  expect(button(/^Apply$/)).toBeEnabled();
-  const tempo = sampleNumber("Source tempo (BPM)");
-  // Browsers report a partial number with an empty value and badInput set.
-  const validity = Object.create(tempo.validity, { badInput: { value: true } });
-  Object.defineProperty(tempo, "validity", { configurable: true, value: validity });
-  fireEvent.input(tempo);
-  expect(tempo).toHaveAttribute("aria-invalid", "true");
+  // An authored stretch beyond the dial is shown as written and never pushed further out.
+  const stretch = sampleDial("Stretch (×)");
+  expect(stretch).toHaveAccessibleDescription("8 ×");
+  fireEvent.keyDown(stretch, { key: "ArrowUp" });
+  fireEvent.wheel(stretch, { deltaY: -40 });
+  expect(stretch).toHaveAccessibleDescription("8 ×");
   expect(button(/^Apply$/)).toBeDisabled();
-  fireEvent.submit(group.closest("form")!);
-  expect(invokeMock.mock.calls.some(([command]) => command === "clip_sample_settings")).toBe(false);
+  expect(sampleNumber("Stretch (×)")).toHaveValue(8);
+  fireEvent.keyDown(screen.getByRole("spinbutton", { name: "Stretch (×)" }), { key: "Escape" });
+
+  // Typing stays in the field: blanks and values outside the accepted domain never stage.
+  for (const value of ["", "0", "-1"]) {
+    const speed = sampleNumber("Speed (×)");
+    fireEvent.input(speed, { target: { value } });
+    expect(button(/^Apply$/)).toBeDisabled();
+    fireEvent.keyDown(speed, { key: "Enter" });
+    expect(speed).toHaveAttribute("aria-invalid", "true");
+    expect(button(/^Apply$/)).toBeDisabled();
+    fireEvent.keyDown(speed, { key: "Escape" });
+  }
+  const pitch = sampleNumber("Pitch (semitones)");
+  fireEvent.input(pitch, { target: { value: "30" } });
+  fireEvent.keyDown(pitch, { key: "Enter" });
+  expect(pitch).toHaveAttribute("aria-invalid", "true");
+  // Escape restores the staged value and keeps the draft untouched.
+  fireEvent.keyDown(pitch, { key: "Escape" });
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  expect(sampleDial("Pitch (semitones)")).toHaveAccessibleDescription("2.37125 st");
+  expect(hasClipDraft()).toBe(false);
+
+  // A value beyond the dial is still a valid authored stretch.
+  enterSample("Speed (×)", "6");
+  expect(sampleDial("Speed (×)")).toHaveAccessibleDescription("6 ×");
+  expect(screen.queryByRole("spinbutton")).toBeNull();
+  expect(sampleDial("Speed (×)")).toHaveFocus();
+  const tempo = sampleDial("Source tempo (BPM)");
+  expect(tempo).toHaveAccessibleDescription("96 BPM");
+  enterSample("Source tempo (BPM)", "");
+  expect(tempo).toHaveAccessibleDescription("—");
+  fireEvent.click(button(/^Apply$/));
+  await waitFor(() => expect(store.documentRevision()).toBe(3));
+  expect(invokeMock.mock.calls.find(([command]) => command === "clip_sample_settings")?.[1])
+    .toMatchObject({ request: { changes: { speed: 6, source_tempo: null } } });
 });
 
 it("captures the selected hosted instrument and parameter on the captured document", async () => {
@@ -626,7 +668,7 @@ it("edits the source of a placed sample opened from Resources", async () => {
   expect(store.selectedPlacementId()).toBeNull();
   expect(screen.queryByLabelText("Placement")).toBeNull();
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
-  fireEvent.input(sampleNumber("Speed (×)"), { target: { value: "1.25" } });
+  enterSample("Speed (×)", "1.25");
   expect(store.selectPlacement(8)).toBe(false);
   fireEvent.click(button(/^Apply$/));
   await waitFor(() => expect(store.documentRevision()).toBe(3));
