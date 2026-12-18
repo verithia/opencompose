@@ -2257,6 +2257,209 @@ fn edits_keep_comments_crlf_and_history_framing_and_refuse_a_forged_splice() {
 }
 
 #[test]
+fn scoped_formatting_reuses_playback_and_keeps_fresh_warning_spans() {
+    let advisory = "@clip advisory | length: q\n  - voice | preset: keys\n    C4 2q";
+    let original = format!("{SONG}{advisory}\n");
+    let first = original.replace("    C4 q", "    // entré 🎼\n    C4 q");
+    let second = first.replace(advisory, &advisory.replace("length: q", "length:    q"));
+    let folder = tempfile::tempdir().unwrap();
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    commands::install_clip_project(
+        &mut inner,
+        folder.path().join("Formatting.ocp"),
+        Candidate::parse(original.clone()).unwrap(),
+        true,
+    )
+    .unwrap();
+    let ids = inner.authored.as_ref().unwrap().project.clips.clone();
+    let playback = inner.project.clone();
+
+    for (removed, replacement, expected, validations) in [
+        (
+            "    C4 q",
+            "    // entré 🎼\n    C4 q".to_owned(),
+            &first,
+            0,
+        ),
+        (
+            advisory,
+            advisory.replace("length: q", "length:    q"),
+            &second,
+            1,
+        ),
+    ] {
+        let current = inner.authored.as_ref().unwrap();
+        let start = inner.dsl_source.find(removed).unwrap();
+        let patch = SourcePatch::new(
+            &inner.dsl_source,
+            vec![(start..start + removed.len(), replacement)],
+        )
+        .unwrap();
+        let reference = Candidate::parse(expected.to_string()).unwrap();
+        assert!(
+            reference
+                .warnings
+                .iter()
+                .any(|issue| issue.code == "authored.short_length")
+        );
+        let stamp = DocumentBase::capture(&inner);
+        let work = oc_dsl::probe::scope();
+        let candidate = Candidate::parse_edit_in_session(
+            patch,
+            current,
+            &inner.dsl_source,
+            |reader, owner| {
+                let authored::EditOwner::Clip(slot) = owner else {
+                    return None;
+                };
+                Some((
+                    authored::IdentityAnchor::Clip(
+                        current.project.clips.get(slot)?.id,
+                        reader.project().clips.get(slot)?.id,
+                    ),
+                    None,
+                ))
+            },
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert!(candidate.score.is_none());
+        assert!(candidate.document.local_edit_from(current).is_some());
+        assert_eq!(
+            serde_json::to_value(&candidate.warnings).unwrap(),
+            serde_json::to_value(&reference.warnings).unwrap()
+        );
+        let previous = inner
+            .commit_clip(candidate, edit(), stamp.revision, None)
+            .unwrap()
+            .unwrap();
+        let counts = work.counts();
+        assert_eq!(counts.lowerings, 0, "{counts:?}");
+        assert_eq!(counts.renders, 0, "{counts:?}");
+        assert_eq!(
+            counts.validations,
+            if oc_dsl::probe::ENABLED {
+                validations
+            } else {
+                0
+            },
+            "{counts:?}"
+        );
+        drop(work);
+        assert!(previous.source_edits_for(stamp, &inner).is_some());
+        assert_eq!(inner.dsl_source, *expected);
+        assert_eq!(inner.project, playback);
+        let installed = inner.authored.as_ref().unwrap();
+        assert!(
+            installed
+                .project
+                .clips
+                .iter()
+                .zip(&ids)
+                .all(|(a, b)| authored::Shared::ptr_eq(a, b))
+        );
+        assert!(
+            installed
+                .session
+                .as_ref()
+                .unwrap()
+                .validated_source(&inner.dsl_source)
+        );
+    }
+    let work = oc_dsl::probe::scope();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, first);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, second);
+    assert_eq!(work.counts().lowerings, 0);
+    assert_eq!(inner.project, playback);
+}
+
+#[test]
+fn seeking_across_equal_canonical_edits_restores_the_historical_note_id() {
+    let (_dir, state) = opened();
+    let mut inner = state.lock_inner();
+    let base_level = inner.undo.applied_level();
+    let event_id = |project: &authored::Project| {
+        let authored::ClipContent::Instrument(clip) = &project.clips[0].content else {
+            panic!("expected instrument clip");
+        };
+        clip.instruments[0].events[0].id
+    };
+    let before = inner.authored.as_ref().unwrap();
+    let original = event_id(&before.project);
+    let mut retake = before.project.clone();
+    let replacement = authored::EventId(retake.identity_high_water + 1);
+    retake.identity_high_water = replacement.0;
+    let authored::ClipContent::Instrument(clip) = &mut retake.clips[0].make_mut().content else {
+        panic!("expected instrument clip");
+    };
+    clip.instruments[0].events[0].id = replacement;
+
+    let start = SONG.find("    C4 q").unwrap();
+    let comment = "    // first\n";
+    let patch = SourcePatch::new(&inner.dsl_source, vec![(start..start, comment.into())]).unwrap();
+    let retake = Candidate::from_subtree(
+        &retake,
+        before.session.as_ref().unwrap(),
+        &patch,
+        authored::EditOwner::Clip(0),
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let revision = inner.revision;
+    inner
+        .commit_clip(retake, edit(), revision, None)
+        .unwrap()
+        .unwrap();
+
+    let current = inner.authored.as_ref().unwrap();
+    assert_eq!(event_id(&current.project), replacement);
+    let start = start + comment.len();
+    let patch = SourcePatch::new(
+        &inner.dsl_source,
+        vec![(start..start, "    // second\n".into())],
+    )
+    .unwrap();
+    let formatted = Candidate::parse_edit_in_session(
+        patch,
+        current,
+        &inner.dsl_source,
+        |reader, owner| {
+            (owner == authored::EditOwner::Clip(0)).then_some((
+                authored::IdentityAnchor::Clip(
+                    current.project.clips[0].id,
+                    reader.project().clips[0].id,
+                ),
+                None,
+            ))
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(formatted.score.is_none());
+    let revision = inner.revision;
+    inner
+        .commit_clip(formatted, edit(), revision, None)
+        .unwrap()
+        .unwrap();
+
+    inner.restore_with_previous(base_level).unwrap().unwrap();
+    let restored = inner.authored.as_ref().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+    assert_eq!(event_id(&restored.project), original);
+    assert!(restored.project.identity_high_water >= replacement.0);
+    inner.redo_step().unwrap();
+    assert_eq!(
+        event_id(&inner.authored.as_ref().unwrap().project),
+        replacement
+    );
+}
+
+#[test]
 fn signed_zero_source_edit_installs_the_value_written_on_reopen() {
     let source = format!("{SONG}@bus a | routes: [master: {{level: -6dB, pan: 0}}]\n");
     let current = Candidate::parse(source.clone()).unwrap().document;
@@ -2270,6 +2473,34 @@ fn signed_zero_source_edit_installs_the_value_written_on_reopen() {
         authored::serialize(&reopened.project)
     );
     assert!(!current.same_content(&next));
+
+    let offset = source.find("pan: 0").unwrap() + "pan: ".len();
+    let patch = SourcePatch::new(&source, vec![(offset..offset + 1, "-0".into())]).unwrap();
+    let scoped = Candidate::parse_edit_in_session(
+        patch,
+        &current,
+        &source,
+        |reader, owner| {
+            let authored::EditOwner::Bus(slot) = owner else {
+                return None;
+            };
+            Some((
+                authored::IdentityAnchor::Bus(
+                    current.project.buses.get(slot)?.id,
+                    reader.project().buses.get(slot)?.id,
+                ),
+                None,
+            ))
+        },
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert!(scoped.score.is_some());
+    assert!(!current.same_content(&scoped.document));
+    assert_eq!(
+        authored::serialize(&scoped.document.project),
+        authored::serialize(&reopened.project)
+    );
 }
 
 #[test]
@@ -2343,7 +2574,7 @@ fn same_row_history_refreshes_the_published_source_and_keeps_the_local_reader() 
         );
         assert_eq!(counts.renders, 0, "{counts:?}");
         let full = Candidate::parse(expected.into()).unwrap();
-        assert_eq!(full.score, inner.project);
+        assert_eq!(full.prepared_score(), &inner.project);
     }
 }
 
@@ -2500,6 +2731,6 @@ fn check_move_and_history(across: bool) {
             inner.dsl_source.to_string(),
         )
         .unwrap();
-        assert_eq!(reference.score, inner.project);
+        assert_eq!(reference.prepared_score(), &inner.project);
     }
 }

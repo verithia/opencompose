@@ -252,7 +252,7 @@ mod tests {
         let cold = Candidate::parse_edit(expected.clone(), &doc.project).unwrap();
         assert_eq!(new.source, expected);
         assert_eq!(new.document.project, cold.document.project);
-        assert_eq!(new.score, cold.score);
+        assert_eq!(new.prepared_score(), cold.prepared_score());
         // Two adjacent note replacements cannot be paired unambiguously.
         // The indexed path must reject the same edit as the cold reader.
         let ambiguous = before.replace("C4", "E4").replace("D4", "F4");

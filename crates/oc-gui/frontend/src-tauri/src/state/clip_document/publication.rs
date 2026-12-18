@@ -43,6 +43,9 @@ impl AppStateInner {
         use oc_engine::stretch::{
             check_transposition_changes, check_transposition_changes_for_tracks,
         };
+        let Some(score) = &next.score else {
+            return Ok(());
+        };
         let transposition = if let Some(delta) = delta.filter(|delta| !delta.global) {
             let dirty: std::collections::HashSet<_> =
                 delta.changed.iter().chain(&delta.added).collect();
@@ -51,7 +54,7 @@ impl AppStateInner {
             } else {
                 check_transposition_changes_for_tracks(
                     &self.project,
-                    next.score
+                    score
                         .tracks
                         .iter()
                         .filter(|track| dirty.contains(&track.name)),
@@ -59,22 +62,22 @@ impl AppStateInner {
                 )
             }
         } else {
-            check_transposition_changes(&self.project, &next.score, self.audio.sample_rate)
+            check_transposition_changes(&self.project, score, self.audio.sample_rate)
         };
         transposition.map_err(|message| Issue::refusal("clip.playback", message))
     }
 
-    fn clip_score_delta(&self, next: &Candidate, unchanged_score: bool) -> Option<ScoreDelta> {
+    fn clip_score_delta(&self, next: &Candidate) -> Option<ScoreDelta> {
         let current = self.authored.as_ref()?;
         (current.playback_gap.is_none()
             && next.document.playback_gap.is_none()
             && self.mixer_touch.is_none())
         .then(|| {
-            if unchanged_score {
-                ScoreDelta::default()
-            } else {
-                ScoreDelta::between(&self.project, &next.score)
-            }
+            next.score
+                .as_ref()
+                .map_or_else(ScoreDelta::default, |score| {
+                    ScoreDelta::between(&self.project, score)
+                })
         })
     }
 
@@ -98,7 +101,7 @@ impl AppStateInner {
         next.document.project.identity_high_water =
             next.document.project.identity_high_water.max(high_water);
         next.source = batch.dsl_source.clone();
-        next.score = batch.project.clone();
+        next.score = Some(batch.project.clone());
         true
     }
 
@@ -143,6 +146,9 @@ impl AppStateInner {
                 "Another editor owns the active transaction".into(),
             ));
         }
+        let retains_score = next
+            .check_retained_score(current)
+            .map_err(|message| publication(message.into()))?;
         let local = next
             .document
             .local_edit_from(current)
@@ -162,18 +168,19 @@ impl AppStateInner {
         if unchanged_source {
             return Ok(None);
         }
-        let unchanged_score = !restores_batch_base && current.same_content(&next.document);
-        if unchanged_score {
+        let unchanged_score =
+            !restores_batch_base && (retains_score || current.same_content(&next.document));
+        if unchanged_score && !retains_score {
             // Comments and formatting never replace the established identities.
             let fresh = next.document.session.take();
             next.document = current.clone();
             if let Some(session) = &mut next.document.session {
                 session.rebind(fresh, &next.document.project);
             }
-            next.score = self.project.clone();
+            next.score = None;
         }
         let delta = (!restores_batch_base && (structured || local.is_some() || unchanged_score))
-            .then(|| self.clip_score_delta(&next, unchanged_score))
+            .then(|| self.clip_score_delta(&next))
             .flatten();
         if structured {
             self.check_clip_transposition(&next, delta.as_ref())?;
@@ -257,18 +264,16 @@ impl AppStateInner {
     pub(in crate::state) fn undo_clip_step(
         &mut self,
     ) -> Result<(String, PreviousDocument), String> {
-        let batch = self.transaction.as_mut().ok_or("no active transaction")?;
+        let batch = self.transaction.as_ref().ok_or("no active transaction")?;
         let previous = batch.clip_steps.last();
         let index = self.undo.undo.len().checked_sub(batch.clip_undos + 1);
         let base = index.and_then(|index| self.undo.undo.get(index));
         let bytes = previous
             .or_else(|| base.map(|entry| &entry.inverse))
             .ok_or("Nothing to undo")?;
-        let (candidate, owner) = history::apply_step(
-            bytes,
-            self.authored.as_ref().ok_or("Workspace changed")?,
-            &self.dsl_source,
-        )?;
+        let current = self.authored.as_ref().ok_or("Workspace changed")?;
+        let (candidate, owner) = history::apply_step(bytes, current, &self.dsl_source)?;
+        candidate.check_retained_score(current)?;
         let entry = self.undo.clip_entry_for_owner(
             (
                 batch.authored.as_ref().ok_or("Workspace changed")?,
@@ -279,6 +284,10 @@ impl AppStateInner {
                 .by(crate::edit_history::Author::from_caller(&batch.owner)),
             owner,
         )?;
+        let batch = self
+            .transaction
+            .as_mut()
+            .expect("the batch stays open under the document lock");
         if batch.clip_steps.pop().is_none() {
             batch.clip_undos += 1;
         }
@@ -296,7 +305,7 @@ impl AppStateInner {
             .map(|(_, ranges)| ranges.to_vec());
         let restores_batch_base = self.restore_clip_batch_base(&mut candidate);
         let delta = (ranges.is_some() && !restores_batch_base)
-            .then(|| self.clip_score_delta(&candidate, false))
+            .then(|| self.clip_score_delta(&candidate))
             .flatten();
         self.install_clip(
             candidate,
@@ -329,7 +338,8 @@ impl AppStateInner {
         {
             batch.clip_entry = None;
         }
-        let mut previous = self.replace_document(Some(next.document), next.score, next.source);
+        let score = next.score.unwrap_or_else(|| self.project.clone());
+        let mut previous = self.replace_document(Some(next.document), score, next.source);
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }
@@ -483,7 +493,7 @@ fn scoped_source_and_history_invalidate_only_the_edited_track_render() {
         let source = song.replace("C4", pitch);
         assert_eq!(inner.dsl_source, source.as_str());
         let cold = Candidate::parse(source).unwrap();
-        assert_eq!(inner.project, cold.score);
+        assert_eq!(&inner.project, cold.prepared_score());
         last_cold = Some(cold);
     }
 

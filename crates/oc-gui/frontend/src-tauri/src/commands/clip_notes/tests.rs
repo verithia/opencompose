@@ -91,6 +91,71 @@ fn definition_note_edit_preserves_an_unplaced_source_and_other_clips() {
 }
 
 #[test]
+fn installed_inline_note_edit_splices_only_its_track_and_matches_the_cold_path() {
+    let source = format!(
+        concat!(
+            "// {}\r\n",
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\r\n",
+            "@clip c\r\n  - v | preset: p\r\n    C4 q\r\n",
+            "@track untouched\r\n  clip: c [0 - 1]\r\n",
+            "@track selected\r\n  clip: c [0 - 1]\r\n",
+            "  @clip take [1 - 2], name: solo\r\n    - v | preset: p\r\n      E4 q // inline\r\n",
+        ),
+        "🎹".repeat(4096)
+    );
+    let current = Candidate::parse(source.clone()).unwrap().document;
+    let project = &current.project;
+    let placement = &project.tracks[1].placements[1];
+    let authored::PlacedContent::Inline(clip) = &placement.content else {
+        panic!("expected an inline clip");
+    };
+    let ClipContent::Instrument(clip_body) = &clip.content else {
+        panic!("expected an instrument clip");
+    };
+    let instrument = &clip_body.instruments[0];
+    let edit = |scope, session| {
+        let request = NoteRequest {
+            placement_id: Some(placement.id),
+            clip_id: Some(clip.id),
+            instrument_id: instrument.id,
+            scope,
+            change: serde_json::from_value(json!({
+                "action": "update", "member": 0, "event_id": instrument.events[0].id, "pitch": 65,
+            }))
+            .unwrap(),
+        };
+        clip_scoped::stage(
+            project.clone(),
+            session,
+            &source,
+            clip_scoped::Target::request(request.placement_id, request.clip_id, scope).unwrap(),
+            |doc, id, ids| request.apply(doc, id, ids),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    for scope in [Scope::Linked, Scope::Occurrence] {
+        let work = oc_dsl::probe::scope();
+        let warm = edit(scope, current.session.as_ref());
+        assert_eq!(
+            warm.document.local_edit_from(&current).unwrap().0,
+            authored::EditOwner::Track(1)
+        );
+        assert!(work.parsed_bytes() < 512, "{}", work.parsed_bytes());
+        assert_eq!(work.counts().renders, 0);
+        drop(work);
+        let cold = edit(scope, None);
+        assert_eq!(warm.source, cold.source);
+        assert_eq!(
+            warm.source.as_str(),
+            source.replace("E4 q // inline", "F4 1q // inline")
+        );
+        assert_eq!(warm.document.project, cold.document.project);
+        assert_eq!(warm.prepared_score(), cold.prepared_score());
+    }
+}
+
+#[test]
 fn linked_member_keeps_expression_and_sequential_controller_at_its_old_onset() {
     let source = SONG
         .replace(

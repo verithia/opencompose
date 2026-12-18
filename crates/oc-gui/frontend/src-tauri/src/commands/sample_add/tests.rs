@@ -182,7 +182,7 @@ fn market_add_checks_licence_then_keeps_one_credit_pair_without_an_index() {
     let reopened = Candidate::parse(std::fs::read_to_string(&saved).unwrap()).unwrap();
     let sample = destination
         .path()
-        .join(&reopened.score.audio_clip(0).unwrap().file);
+        .join(&reopened.prepared_score().audio_clip(0).unwrap().file);
     assert_eq!(std::fs::read(sample).unwrap(), fetch.0);
     assert_eq!(
         std::fs::read(

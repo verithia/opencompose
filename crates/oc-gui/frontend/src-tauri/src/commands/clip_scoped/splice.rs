@@ -1,6 +1,6 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
-use super::{ClipContent, InstrumentClip, Issue, PlacedContent, Source, target};
+use super::{ClipContent, InstrumentClip, Issue, Source, target};
 use crate::state::clip_document::{
     SourcePatch,
     splice::{append_canonical_block, document_line, line_at, newline, render_splices},
@@ -166,9 +166,18 @@ impl Changes {
             source
         };
         let mut output = if old.project.clips.len() < new.project.clips.len() {
-            let Source::Placement(index) = selection else {
+            let Source::Placement { row, slot } = selection else {
                 return Err(target());
             };
+            let index = old
+                .project
+                .tracks
+                .get(..row)
+                .ok_or_else(target)?
+                .iter()
+                .map(|track| track.placements.len())
+                .sum::<usize>()
+                + slot;
             if added_buses {
                 crate::state::clip_document::splice::isolate(&parse_document(source)?, new, index)?
             } else {
@@ -216,13 +225,26 @@ impl Changes {
         &self,
         reader: &oc_dsl::authored::OwnedEditSession,
         new: &Document<'_>,
-        index: usize,
+        previous: Source,
+        replacement: Source,
     ) -> Result<SourcePatch, Issue> {
-        let clip = reader.project().clips.get(index).ok_or_else(target)?;
-        let block = reader.clip_block(index).ok_or_else(target)?;
+        let clip = previous.clip(reader.project()).ok_or_else(target)?;
+        let block = match previous {
+            Source::Definition(index) => reader.clip_block(index),
+            Source::Placement { row, .. } => {
+                let start = reader.line_span(clip.id.0).ok_or_else(target)?.start();
+                reader.track_block(row).and_then(|track| {
+                    track
+                        .children
+                        .into_iter()
+                        .find(|line| line.span.start() == start)
+                })
+            }
+        }
+        .ok_or_else(target)?;
         let source = reader.text();
         let mut edits = Vec::new();
-        let (updated, content) = selected(new, Source::Definition(0))?;
+        let (updated, content) = selected(new, replacement)?;
         let old_line = |id| {
             let at = reader.line_span(id).ok_or_else(target)?.start();
             line_at(std::slice::from_ref(&block), at).ok_or_else(target)
@@ -432,27 +454,7 @@ fn selected<'a>(
     doc: &'a Document<'_>,
     selection: Source,
 ) -> Result<(&'a Line<'a>, &'a ClipContent), Issue> {
-    let clip = match selection {
-        Source::Definition(index) => doc.project.clips.get(index).ok_or_else(target)?,
-        Source::Placement(index) => {
-            let placement = doc
-                .project
-                .tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .nth(index)
-                .ok_or_else(target)?;
-            match &placement.content {
-                PlacedContent::Inline(c) => c.as_ref(),
-                PlacedContent::Shared(r) => doc
-                    .project
-                    .clips
-                    .iter()
-                    .find(|c| Some(c.id) == r.id)
-                    .ok_or_else(target)?,
-            }
-        }
-    };
+    let clip = selection.clip(&doc.project).ok_or_else(target)?;
     Ok((line(doc, clip.id.0)?, &clip.content))
 }
 
@@ -666,7 +668,12 @@ fn local_clip_splice_matches_full_canonical_splice() {
         .unwrap();
     let reader = oc_dsl::authored::OwnedEditSession::open(source, Default::default()).unwrap();
     let actual = changes
-        .merge_local(&reader, &canonical, 1)
+        .merge_local(
+            &reader,
+            &canonical,
+            Source::Definition(1),
+            Source::Definition(0),
+        )
         .unwrap()
         .render(source);
     assert_eq!(actual, expected);

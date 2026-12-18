@@ -692,6 +692,15 @@ impl Proof {
         Some((row, slot))
     }
 
+    pub(in crate::state::clip_document) fn clip_user_rows(&self, slot: usize) -> Option<usize> {
+        self.layout.clips.get(slot)?;
+        Some(self.users.query(slot, 0).1)
+    }
+
+    pub(in crate::state::clip_document) fn clip_slot_for_name(&self, name: &str) -> Option<usize> {
+        self.layout.clip_by_name.get(name).copied()
+    }
+
     fn revise_track(&mut self, row: usize, old: &TrackRow, new: &TrackRow) -> Arc<Node> {
         let clips = &self.layout.clip_by_name;
         self.users.update(

@@ -1,32 +1,41 @@
 //! A local edit keeps session IDs from the typed tree and source locations
 //! from the reader. The caller proves the operation owns one declaration or a track pair.
 //! Any uncertainty sends the operation back through complete verification.
-use super::{Candidate, Checked, Issue, SessionProof, SourceLimits, SourcePatch, authored, delta};
+use super::{
+    Candidate, Checked, ClipDocument, Issue, SessionProof, SourceLimits, SourcePatch, authored,
+    delta,
+};
 use std::{
     ops::Deref,
     sync::{Arc, OnceLock, Weak},
 };
 
 use crate::state::SourceEdit;
-use authored::{ops::Deferred, validation::PlacementValidation};
+use authored::{
+    ops::Deferred,
+    validation::{PlacementValidation, ScopedCanonicalEdit},
+};
 pub(super) type Readback = (Vec<Issue>, Option<PlacementValidation>);
 
 pub(super) enum StagedEdit<'a> {
-    Source(Checked),
+    Source {
+        checked: Checked,
+        document: Option<&'a ClipDocument>,
+    },
     Gesture(Deferred<'a>),
 }
 
 impl StagedEdit<'_> {
     fn checked(&self) -> &Checked {
         match self {
-            Self::Source(checked) => checked,
+            Self::Source { checked, .. } => checked,
             Self::Gesture(gesture) => gesture.checked(),
         }
     }
 
     fn into_validated(self) -> Checked {
         match self {
-            Self::Source(checked) => checked.validated(),
+            Self::Source { checked, .. } => checked.validated(),
             Self::Gesture(gesture) => gesture.into_validated(),
         }
     }
@@ -36,9 +45,16 @@ impl StagedEdit<'_> {
 pub(crate) struct ClipSession {
     proof: SessionProof,
     snapshot: Option<Arc<Snapshot>>,
+    edit: Option<ScopedEdit>,
+}
+
+#[derive(Clone, Debug)]
+struct ScopedEdit {
     // Never retain the previous project's syntax or a chain of undo snapshots.
-    changed_from: Weak<Snapshot>,
-    edit: Option<(Owner, Arc<[SourceEdit]>)>,
+    previous: Weak<Snapshot>,
+    owner: Owner,
+    ranges: Option<Arc<[SourceEdit]>>,
+    unchanged: bool,
 }
 
 #[derive(Debug)]
@@ -71,7 +87,6 @@ impl From<SessionProof> for ClipSession {
         Self {
             proof,
             snapshot: None,
-            changed_from: Weak::new(),
             edit: None,
         }
     }
@@ -103,6 +118,26 @@ impl ClipSession {
         }
     }
 
+    /// Distinct rows that reference a shared clip, including muted uses.
+    pub(crate) fn clip_user_rows(&self, slot: usize) -> Option<usize> {
+        self.integrity()?.clip_user_rows(slot)
+    }
+
+    /// Resolve the definition of a placement on an admitted project.
+    pub(crate) fn placed_clip_slot(
+        session: Option<&Self>,
+        project: &authored::Project,
+        row: usize,
+        slot: usize,
+    ) -> Option<authored::DefinitionSlot> {
+        match session.and_then(Self::integrity) {
+            Some(proof) => {
+                project.placed_clip_slot(row, slot, Some(&|name| proof.clip_slot_for_name(name)))
+            }
+            None => project.placed_clip_slot(row, slot, None),
+        }
+    }
+
     pub(crate) fn installed_warnings(&self) -> Option<Vec<Issue>> {
         let snapshot = self.snapshot.as_ref()?;
         let diagnostics = snapshot.validation.as_ref()?.diagnostics(&snapshot.reader);
@@ -129,17 +164,12 @@ impl ClipSession {
                 source_sha256: OnceLock::new(),
             })
         });
-        self.changed_from = Weak::new();
         self.edit = None;
     }
 
     pub(super) fn edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
-        if !self.changed_from(previous) {
-            return None;
-        }
-        self.edit
-            .as_ref()
-            .map(|(owner, ranges)| (*owner, ranges.as_ref()))
+        let edit = self.scoped_edit_from(previous)?;
+        Some((edit.owner, edit.ranges.as_deref()?))
     }
 
     pub(super) fn integrity(&self) -> Option<&delta::Proof> {
@@ -154,35 +184,30 @@ impl ClipSession {
         self.integrity()?.utf16_at(source, byte)
     }
 
-    pub(super) fn changed_from(&self, previous: &Self) -> bool {
+    fn scoped_edit_from(&self, previous: &Self) -> Option<&ScopedEdit> {
+        let edit = self.edit.as_ref()?;
         previous
             .snapshot
             .as_ref()
-            .is_some_and(|p| Weak::ptr_eq(&self.changed_from, &Arc::downgrade(p)))
+            .filter(|snapshot| edit.previous.as_ptr() == Arc::as_ptr(snapshot))
+            .map(|_| edit)
+    }
+
+    pub(super) fn same_content_from(&self, previous: &Self) -> Option<bool> {
+        Some(self.scoped_edit_from(previous)?.unchanged)
     }
 }
 
 use authored::EditOwner as Owner;
-trait LocalOwner {
-    fn write(self, p: &authored::Project) -> Option<String>;
-}
-impl LocalOwner for Owner {
-    fn write(self, p: &authored::Project) -> Option<String> {
-        match self {
-            Self::Bus(i) => authored::serialize_bus(p, i),
-            Self::Clip(i) => authored::serialize_clip(p, i),
-            Self::Track(i) => authored::serialize_track(p, i),
-            Self::Tracks(a, b) => {
-                let mut tracks = authored::serialize_track(p, a).ok()?;
-                tracks.push_str(&authored::serialize_track(p, b).ok()?);
-                return Some(tracks);
-            }
-        }
-        .ok()
-    }
-}
 
 impl super::ClipDocument {
+    pub(super) fn retains_content_from(&self, previous: &Self) -> bool {
+        self.session
+            .as_ref()
+            .zip(previous.session.as_ref())
+            .is_some_and(|(current, previous)| current.same_content_from(previous) == Some(true))
+    }
+
     pub(crate) fn local_edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
         self.session.as_ref()?.edit_from(previous.session.as_ref()?)
     }
@@ -332,7 +357,10 @@ impl Candidate {
                 delta::check_watermark(checked.last_id())?;
                 if let Some((from, to)) = checked.track_move_slots(session, *a, *b)
                     && let Some(next) = Self::from_transfer(
-                        StagedEdit::Source(checked),
+                        StagedEdit::Source {
+                            checked,
+                            document: Some(current),
+                        },
                         session,
                         from,
                         to,
@@ -377,9 +405,16 @@ impl Candidate {
                 .or_else(|p| Checked::new(*p))
                 .map_err(|_| "Invalid history project")?;
             delta::check_watermark(checked.last_id())?;
-            if let Some(next) =
-                Self::from_patch(StagedEdit::Source(checked), session, &patch, owner, slot)
-            {
+            if let Some(next) = Self::from_patch(
+                StagedEdit::Source {
+                    checked,
+                    document: Some(current),
+                },
+                session,
+                &patch,
+                owner,
+                slot,
+            ) {
                 return next.map_err(|issue| issue.message);
             }
         }
@@ -421,7 +456,16 @@ impl Candidate {
             }
             Err(_) => return None,
         };
-        Self::from_patch(StagedEdit::Source(checked), previous, patch, owner, slot)
+        Self::from_patch(
+            StagedEdit::Source {
+                checked,
+                document: None,
+            },
+            previous,
+            patch,
+            owner,
+            slot,
+        )
     }
 
     #[cfg(test)]
@@ -432,7 +476,10 @@ impl Candidate {
         index: usize,
     ) -> Option<Self> {
         Self::from_local(
-            Checked::new(project.clone()).ok()?,
+            StagedEdit::Source {
+                checked: Checked::new(project.clone()).ok()?,
+                document: None,
+            },
             previous,
             &source,
             Owner::Track(index),
@@ -493,24 +540,25 @@ impl Candidate {
             .or_else(|project| Checked::new(*project))
             .ok()?;
         super::delta::check_watermark(checked.last_id()).ok()?;
-        Self::from_local(checked, session, source, owner)
+        Self::from_local(
+            StagedEdit::Source {
+                checked,
+                document: Some(current),
+            },
+            session,
+            source,
+            owner,
+        )
     }
 
     fn from_local(
-        checked: Checked,
+        staged: StagedEdit<'_>,
         previous: &ClipSession,
         source: &str,
         owner: Owner,
     ) -> Option<Result<Self, Issue>> {
         let reader = previous.snapshot.as_ref()?.reader.refresh(source)?;
-        Self::finish_local(
-            StagedEdit::Source(checked),
-            previous,
-            reader,
-            owner,
-            None,
-            None,
-        )
+        Self::finish_local(staged, previous, reader, owner, None, None)
     }
 
     /// Return `None` when scope cannot be proven. Once the canonical text
@@ -524,29 +572,38 @@ impl Candidate {
         ranges: Option<&[SourceEdit]>,
     ) -> Option<Result<Self, Issue>> {
         let old = previous.snapshot.as_ref()?;
-        let checked = staged.checked();
-        if !reader.refreshed_from(&old.reader, owner) || !checked.covers_subtree(previous, owner) {
-            return None;
-        }
-        // Verify the refreshed declarations against the typed edit, including signed zeros.
-        let after = owner.write(reader.project())?;
-        if after != owner.write(checked.project())? {
-            return None;
-        }
-        let before = owner.write(old.reader.project())?;
-        let bytes = old
-            .canonical_bytes
-            .checked_sub(before.len())?
-            .checked_add(after.len())?;
+        let canonical =
+            ScopedCanonicalEdit::verify(&old.reader, &reader, staged.checked(), previous, owner)?;
+        let bytes = canonical.canonical_len(old.canonical_bytes)?;
         if bytes > SourceLimits::default().max_source_bytes() {
             return None;
         }
+        let retained = match &staged {
+            StagedEdit::Source {
+                document: Some(document),
+                ..
+            } if document
+                .session
+                .as_ref()
+                .is_some_and(|session| std::ptr::eq(session, previous))
+                && canonical.retains_owner(&document.project) =>
+            {
+                Some(*document)
+            }
+            _ => None,
+        };
         let validated = old.validation.as_ref().and_then(|proof| {
-            let (report, next) = match owner {
-                Owner::Tracks(a, b) => proof.after_track_move(&old.reader, &reader, a, b),
-                Owner::Track(row) => proof.after_placement_edit(&old.reader, &reader, row, slot),
-                Owner::Bus(index) => proof.after_bus_edit(&old.reader, &reader, index),
-                Owner::Clip(index) => proof.after_clip_edit(&old.reader, &reader, index),
+            let (report, next) = if canonical.equivalent() {
+                proof.after_equivalent_source(&canonical)
+            } else {
+                match owner {
+                    Owner::Tracks(a, b) => proof.after_track_move(&old.reader, &reader, a, b),
+                    Owner::Track(row) => {
+                        proof.after_placement_edit(&old.reader, &reader, row, slot)
+                    }
+                    Owner::Bus(index) => proof.after_bus_edit(&old.reader, &reader, index),
+                    Owner::Clip(index) => proof.after_clip_edit(&old.reader, &reader, index),
+                }
             }?;
             Some((Self::report_warnings(report, reader.text()), next))
         });
@@ -568,11 +625,24 @@ impl Candidate {
                 return Some(Err(issue));
             }
         };
-        let mut next = Self::prepare_checked(
-            Ok(staged.into_validated().reusing(Some(previous))),
-            reader.shared_text(),
-            warnings,
-        );
+        let source = reader.shared_text();
+        let mut next = if let Some(document) = retained {
+            let mut document = document.clone();
+            document.dormant_hosted_automation =
+                Self::reported_dormant(&document.project, &warnings);
+            Self {
+                document,
+                score: None,
+                source,
+                warnings,
+            }
+        } else {
+            Self::prepare_checked(
+                Ok(staged.into_validated().reusing(Some(previous))),
+                source,
+                warnings,
+            )
+        };
         let integrity = old
             .integrity
             .as_ref()
@@ -586,10 +656,12 @@ impl Candidate {
             integrity,
             source_sha256: OnceLock::new(),
         }));
-        if before != after {
-            session.changed_from = Arc::downgrade(old);
-            session.edit = ranges.map(|spans| (owner, Arc::from(spans)));
-        }
+        session.edit = Some(ScopedEdit {
+            previous: Arc::downgrade(old),
+            owner,
+            ranges: ranges.map(Arc::from),
+            unchanged: retained.is_some(),
+        });
         Some(Ok(next))
     }
 }

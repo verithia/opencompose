@@ -3,6 +3,8 @@
 use super::*;
 use crate::address::SidechainOwner;
 
+type ClipNameLookup<'a> = dyn Fn(&str) -> Option<usize> + 'a;
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RenameError {
     #[error("missing identity")]
@@ -15,6 +17,51 @@ pub enum RenameError {
     Revision,
     #[error("renamed references exceed the document byte budget")]
     Limit,
+}
+
+/// The storage slot of a clip definition, checked against its identity on access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefinitionSlot {
+    TopLevel { index: usize, id: ClipId },
+    Inline { row: usize, slot: usize, id: ClipId },
+}
+
+impl DefinitionSlot {
+    pub fn id(self) -> ClipId {
+        match self {
+            Self::TopLevel { id, .. } | Self::Inline { id, .. } => id,
+        }
+    }
+
+    pub fn get(self, project: &Project) -> Option<&Shared<ClipDefinition>> {
+        let (clip, id) = match self {
+            Self::TopLevel { index, id } => (project.clips.get(index)?, id),
+            Self::Inline { row, slot, id } => {
+                let PlacedContent::Inline(clip) =
+                    &project.tracks.get(row)?.placements.get(slot)?.content
+                else {
+                    return None;
+                };
+                (clip, id)
+            }
+        };
+        (clip.id == id).then_some(clip)
+    }
+
+    pub fn get_mut(self, project: &mut Project) -> Option<&mut ClipDefinition> {
+        self.get(project)?;
+        match self {
+            Self::TopLevel { index, .. } => Some(project.clips[index].make_mut()),
+            Self::Inline { row, slot, .. } => {
+                let PlacedContent::Inline(clip) =
+                    &mut project.tracks[row].make_mut().placements[slot].content
+                else {
+                    return None;
+                };
+                Some(clip.make_mut())
+            }
+        }
+    }
 }
 
 pub(super) fn reserve_name(bytes: &mut usize, copies: usize, new: &str) -> Result<(), RenameError> {
@@ -234,25 +281,51 @@ impl Project {
         Some(&mut self.tracks[row].make_mut().placements[slot])
     }
 
+    pub fn top_level_clip_slot(&self, id: ClipId) -> Option<DefinitionSlot> {
+        let index = self.clips.iter().position(|clip| clip.id == id)?;
+        Some(DefinitionSlot::TopLevel { index, id })
+    }
+
+    /// Resolve a located placement. A retained name lookup must agree with
+    /// both the spelling and the live identity in the placement reference.
+    pub fn placed_clip_slot(
+        &self,
+        row: usize,
+        slot: usize,
+        shared_index: Option<&ClipNameLookup<'_>>,
+    ) -> Option<DefinitionSlot> {
+        match &self.tracks.get(row)?.placements.get(slot)?.content {
+            PlacedContent::Shared(reference) => {
+                let id = reference.id?;
+                if let Some(index) = shared_index {
+                    let index = index(&reference.name)?;
+                    let clip = self.clips.get(index)?;
+                    (clip.id == id && clip.name == reference.name)
+                        .then_some(DefinitionSlot::TopLevel { index, id })
+                } else {
+                    self.top_level_clip_slot(id)
+                }
+            }
+            PlacedContent::Inline(clip) => Some(DefinitionSlot::Inline {
+                row,
+                slot,
+                id: clip.id,
+            }),
+        }
+    }
+
     /// The clip definition with this identity. Only that definition and, for
     /// an inline clip, its track row are copied when another project shares them.
     pub fn definition_mut(&mut self, id: ClipId) -> Option<&mut ClipDefinition> {
-        if let Some(index) = self.clips.iter().position(|c| c.id == id) {
-            return Some(self.clips[index].make_mut());
-        }
-        let row = self.tracks.iter().position(|row| {
-            row.placements
-                .iter()
-                .any(|p| matches!(&p.content, PlacedContent::Inline(c) if c.id == id))
-        })?;
-        self.tracks[row]
-            .make_mut()
-            .placements
-            .iter_mut()
-            .find_map(|p| match &mut p.content {
-                PlacedContent::Inline(c) if c.id == id => Some(c.make_mut()),
-                _ => None,
+        let definition = self.top_level_clip_slot(id).or_else(|| {
+            self.tracks.iter().enumerate().find_map(|(row, track)| {
+                let slot = track.placements.iter().position(|placement| {
+                    matches!(&placement.content, PlacedContent::Inline(clip) if clip.id == id)
+                })?;
+                Some(DefinitionSlot::Inline { row, slot, id })
             })
+        })?;
+        definition.get_mut(self)
     }
 
     /// Every placement. Each track row is copied if another project shares it.

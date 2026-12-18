@@ -244,9 +244,9 @@ impl ClipDocument {
     // documents under the workspace lock. A match never establishes equality.
     fn same_content(&self, other: &Self) -> bool {
         if let (Some(previous), Some(next)) = (&self.session, &other.session)
-            && next.changed_from(previous)
+            && let Some(unchanged) = next.same_content_from(previous)
         {
-            return false;
+            return unchanged;
         }
         if let (Some(a), Some(b)) = (self.canonical_digest, other.canonical_digest) {
             if a != b {
@@ -358,9 +358,17 @@ impl From<Finding> for Issue {
 #[derive(Debug)]
 pub(crate) struct Candidate {
     pub document: ClipDocument,
-    pub score: ast::Project,
+    /// A scoped rewrite of the same canonical text retains the installed score.
+    /// Its session must still identify the live predecessor at publication.
+    score: Option<ast::Project>,
     pub source: authored::Shared<String>,
     pub warnings: Vec<Issue>,
+}
+
+pub(crate) struct PreparedClip {
+    pub document: ClipDocument,
+    pub score: ast::Project,
+    pub source: authored::Shared<String>,
 }
 
 struct VerifiedSource {
@@ -397,6 +405,25 @@ impl VerifiedSource {
 type Session = Result<Checked, Box<authored::Project>>;
 
 impl Candidate {
+    pub(crate) fn into_prepared(self) -> Result<PreparedClip, &'static str> {
+        let score = self
+            .score
+            .ok_or("Expected a prepared clip playback score")?;
+        Ok(PreparedClip {
+            document: self.document,
+            score,
+            source: self.source,
+        })
+    }
+
+    fn check_retained_score(&self, current: &ClipDocument) -> Result<bool, &'static str> {
+        let retained = self.score.is_none();
+        if retained && !self.document.retains_content_from(current) {
+            return Err("Document revision changed");
+        }
+        Ok(retained)
+    }
+
     pub fn parse(source: String) -> Result<Self, Issue> {
         let snapshot = Self::open_snapshot(source)?;
         let document = snapshot.document(snapshot.text()).expect("opened source");
@@ -488,7 +515,10 @@ impl Candidate {
                 session,
             )
             && let Some(local) = Self::finish_local(
-                local::StagedEdit::Source(checked),
+                local::StagedEdit::Source {
+                    checked,
+                    document: Some(previous),
+                },
                 session,
                 reader.clone(),
                 owner,
@@ -723,18 +753,13 @@ impl Candidate {
         candidate
     }
 
-    fn prepare_lowered(
-        project: authored::Project,
-        lowered: Result<ast::Project, LowerError>,
-        source: authored::Shared<String>,
-        warnings: Vec<Issue>,
-    ) -> Self {
+    fn reported_dormant(project: &authored::Project, warnings: &[Issue]) -> Vec<authored::ClipId> {
         let dormant: std::collections::HashSet<_> = warnings
             .iter()
             .filter(|issue| issue.code == "authored.hosted_receiver_changed")
             .filter_map(|issue| issue.owner.as_deref())
             .collect();
-        let dormant_hosted_automation = if dormant.is_empty() {
+        if dormant.is_empty() {
             Vec::new()
         } else {
             project
@@ -742,7 +767,16 @@ impl Candidate {
                 .filter(|clip| dormant.contains(clip.name.as_str()))
                 .map(|clip| clip.id)
                 .collect()
-        };
+        }
+    }
+
+    fn prepare_lowered(
+        project: authored::Project,
+        lowered: Result<ast::Project, LowerError>,
+        source: authored::Shared<String>,
+        warnings: Vec<Issue>,
+    ) -> Self {
+        let dormant_hosted_automation = Self::reported_dormant(&project, &warnings);
         let (score, playback_gap) = match lowered {
             Ok(score) => (score, None),
             Err(error) => {
@@ -777,10 +811,17 @@ impl Candidate {
                 playback_gap,
                 dormant_hosted_automation,
             },
-            score,
+            score: Some(score),
             source,
             warnings,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_score(&self) -> &ast::Project {
+        self.score
+            .as_ref()
+            .expect("the test needs a prepared playback score")
     }
 }
 

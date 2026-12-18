@@ -618,7 +618,7 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
         assert_eq!(before, cold_before);
         assert_eq!(next.source, cold.source);
         assert_eq!(next.document.project, cold.document.project);
-        assert_eq!(next.score, cold.score);
+        assert_eq!(next.prepared_score(), cold.prepared_score());
     }
 }
 

@@ -392,7 +392,7 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
     let agent_muted = stage_agent(&input, "mute").into_candidate();
     assert_eq!(agent_muted.source, muted.source);
     assert_eq!(agent_muted.document.project, muted.document.project);
-    assert_eq!(agent_muted.score, muted.score);
+    assert_eq!(agent_muted.prepared_score(), muted.prepared_score());
     let PlacementEdit::Unchanged(warnings) = stage_agent(&agent_muted, "mute") else {
         panic!("a repeated agent mute should keep the installed warnings");
     };
@@ -419,7 +419,7 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
     let agent_unmuted = stage_agent(&agent_muted, "unmute").into_candidate();
     assert_eq!(agent_unmuted.source, unmuted.source);
     assert_eq!(agent_unmuted.document.project, unmuted.document.project);
-    assert_eq!(agent_unmuted.score, unmuted.score);
+    assert_eq!(agent_unmuted.prepared_score(), unmuted.prepared_score());
 }
 
 #[test]
@@ -574,6 +574,6 @@ fn timeline_mute_reuses_the_reader_for_both_track_and_placement() {
         );
         assert_eq!(actual.source, expected.source);
         assert_eq!(actual.document.project, expected.document.project);
-        assert_eq!(actual.score, expected.score);
+        assert_eq!(actual.prepared_score(), expected.prepared_score());
     }
 }

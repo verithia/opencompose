@@ -190,7 +190,7 @@ mod report;
 use report::{Check, Report, Site};
 mod check;
 mod placement;
-pub use placement::{PlacementValidation, diagnostics_for_placement_edits};
+pub use placement::{PlacementValidation, ScopedCanonicalEdit, diagnostics_for_placement_edits};
 mod routes;
 pub use routes::{
     BusRouteEditError, BusRouteOption, BusRouteTarget, DetectorRouteOption, DetectorRouteReceiver,

@@ -1,11 +1,11 @@
 //! Edits address authored events and chord members, never projected MIDI.
-use super::clip_scoped::{self, Base, Ids, Scope, body, target};
+use super::clip_scoped::{self, Base, Ids, Scope, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
     authored::{
-        ClipId, EventId, EventKind, InstrumentEvent, InstrumentId, MidiChannel, Performance,
-        PlacementId, Project, StepMode,
+        ClipContent, ClipId, EventId, EventKind, InstrumentEvent, InstrumentId, MidiChannel,
+        Performance, PlacementId, Project, StepMode,
     },
     midi,
     position::{Position, PositionContext, parse_event_duration, parse_position},
@@ -166,7 +166,10 @@ fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position,
 impl NoteRequest {
     fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
         // Copying changes every identity, never the order of parts or events.
-        let original = &body(project, ids.original)?.instruments;
+        let ClipContent::Instrument(original) = &ids.original_definition(project)?.content else {
+            return Err(target());
+        };
+        let original = &original.instruments;
         let part = original
             .iter()
             .position(|p| p.id == self.instrument_id)
@@ -184,13 +187,11 @@ impl NoteRequest {
                 .ok_or_else(target)?,
             _ => 0,
         };
-        let inferred = project
-            .definitions()
-            .find(|c| c.id == clip)
-            .ok_or_else(target)?
-            .authored_length
-            .is_none();
-        let body = body(project, clip)?;
+        let definition = ids.selected_definition_mut(project, clip)?;
+        let inferred = definition.authored_length.is_none();
+        let ClipContent::Instrument(body) = &mut definition.content else {
+            return Err(target());
+        };
         let instrument = body.instruments.get_mut(part).ok_or_else(target)?;
         let events = &mut instrument.events;
         match self.change {

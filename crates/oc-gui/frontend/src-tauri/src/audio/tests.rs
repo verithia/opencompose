@@ -13,7 +13,7 @@ fn playback_borrows_the_arrangement_or_clip_solo_until_it_needs_ownership() {
         .into(),
     )
     .unwrap();
-    let score = &candidate.score;
+    let score = candidate.prepared_score();
     let mut audio = super::AudioState::new();
 
     assert!(matches!(

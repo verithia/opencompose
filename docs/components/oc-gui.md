@@ -492,11 +492,13 @@ tool's publication revision and content epoch still match.
 counts and the index built on the first indexed read. Agent tools use these
 facts to build operation paths, paginate results and write JSON replies.
 
-When the canonical owner changes, the local candidate records the preceding
-source snapshot with a weak reference. Known old and new byte ranges can then
-serve history and the desktop reply when both publication endpoints match.
-A formatting-only edit keeps the live identities and binds the reader to the
-new source. Source caches stay in memory.
+A scoped candidate records the preceding source snapshot with a weak
+reference. Its byte ranges serve history and the desktop reply when both
+publication endpoints match. Matching canonical owner text lets validation
+reuse findings whose spans survive the rewrite. Findings inside the edited
+bytes require a fresh check. The candidate retains playback only when the
+typed owner and identity watermark fit the exact installed predecessor.
+History restores the target identities even when its canonical text matches.
 
 Repeating a mute on an already muted placement returns the current warnings
 without preparing a score, adding a history entry or publishing a revision.

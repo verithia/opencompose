@@ -778,7 +778,7 @@ pub enum LinkSource {
     },
 }
 mod rename;
-pub use rename::RenameError;
+pub use rename::{DefinitionSlot, RenameError};
 
 mod identity;
 pub use identity::{

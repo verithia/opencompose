@@ -761,6 +761,7 @@ impl UndoStack {
             let (anchor, mut replay) = seek_replay_anchor(journal, applied, level, live)?;
             replay_journal(journal, anchor, level, &mut replay)?;
             let candidate = prepare_history(replay.project, replay.source)?;
+            candidate.check_retained_score(current)?;
             self.reload_window(level).map_err(|e| e.to_string())?;
             self.dirty = true;
             return Ok(candidate);
@@ -777,6 +778,7 @@ impl UndoStack {
             }
             .ok_or("No such history step")?;
             let (candidate, _) = apply_step(&entry.inverse, current, text)?;
+            candidate.check_retained_score(current)?;
             self.move_cursor(local);
             return Ok(candidate);
         }
@@ -812,6 +814,7 @@ impl UndoStack {
             ReplayText::Complete(replay.source),
             hint,
         )?;
+        candidate.check_retained_score(current)?;
         self.move_cursor(local);
         Ok(candidate)
     }

@@ -165,7 +165,7 @@ fn stage(
         ids,
         source: source_selection,
         ..
-    } = clip_scoped::prepare(project, proof, original_selection)?;
+    } = clip_scoped::prepare(project, session, original_selection)?;
     let original = ids.original;
     let score = project
         .definitions()
@@ -225,7 +225,7 @@ fn stage(
         _ => return Err(target()),
     };
     let owner = if matches!(request.scope, Scope::Occurrence) {
-        let prepared = clip_scoped::prepare(project, proof, selection)?;
+        let prepared = clip_scoped::prepare(project, session, selection)?;
         let selected = prepared.selected;
         project = prepared.project;
         if selected != original || shared(&project, &name) {

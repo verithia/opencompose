@@ -652,7 +652,7 @@ mod tests {
             let mut choice = capture();
             choice.control.label = "Output Level".into();
             let next = stage(project, &source, owner, range(), choice).unwrap();
-            let lane = next.score.tracks[1].automation().next().unwrap();
+            let lane = next.prepared_score().tracks[1].automation().next().unwrap();
             assert_eq!(
                 oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
                 Some("Output Level")
@@ -686,8 +686,8 @@ mod tests {
                 .contains("receiver: \"clap:org.opencompose.fixture\"")
         );
         assert!(next.source.contains("hold"));
-        assert_eq!(next.score.tracks[0].automation().count(), 0);
-        assert_eq!(next.score.tracks[1].automation().count(), 1);
+        assert_eq!(next.prepared_score().tracks[0].automation().count(), 0);
+        assert_eq!(next.prepared_score().tracks[1].automation().count(), 1);
         let reply = owner
             .base
             .publish(&mut inner, Some(next), "create hosted automation clip")

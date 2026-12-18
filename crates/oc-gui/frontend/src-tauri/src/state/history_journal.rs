@@ -1235,6 +1235,13 @@ impl AppStateInner {
             }
             match saved.map_or_else(|| self.undo.clip_head(), |result| result.map(Some)) {
                 Ok(Some(head)) if head.source == self.dsl_source => {
+                    let head = match head.into_prepared() {
+                        Ok(head) => head,
+                        Err(reason) => {
+                            log::warn!("[history] {reason}");
+                            return;
+                        }
+                    };
                     self.dsl_source = head.source;
                     self.authored = Some(head.document);
                     if let Some(doc) = &mut self.authored {

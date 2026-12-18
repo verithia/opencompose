@@ -385,7 +385,7 @@ mod tests {
         );
         assert!(next.document.playback_gap.is_none());
         assert!(
-            next.score
+            next.prepared_score()
                 .buses
                 .iter()
                 .flat_map(|bus| &bus.automation)
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(replaced.document.dormant_hosted_automation.len(), 1);
         assert!(
             replaced
-                .score
+                .prepared_score()
                 .buses
                 .iter()
                 .all(|bus| bus.automation.is_empty())
@@ -499,7 +499,7 @@ mod tests {
         )));
 
         let automated: Vec<_> = next
-            .score
+            .prepared_score()
             .buses
             .iter()
             .filter(|bus| !bus.automation.is_empty())
@@ -591,14 +591,14 @@ mod tests {
                         .count()
                 }
             };
-            assert_eq!(check(&next.score), 1);
+            assert_eq!(check(next.prepared_score()), 1);
             let changed = Candidate::parse(next.source.replacen(
                 plugin,
                 "org.opencompose.replacement",
                 1,
             ))
             .unwrap();
-            assert_eq!(check(&changed.score), 0);
+            assert_eq!(check(changed.prepared_score()), 0);
             assert_eq!(changed.document.dormant_hosted_automation.len(), 1);
         }
     }

@@ -105,7 +105,7 @@ mod tests {
         )
         .unwrap();
         let project = &candidate.document.project;
-        let full = &candidate.score;
+        let full = candidate.prepared_score();
         let solo = ClipTrackSolo::prepare(
             project,
             full,

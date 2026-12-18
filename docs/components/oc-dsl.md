@@ -53,6 +53,11 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   Equality compares handles before values, and serialization is that of the
   inner value. `Project::placement_mut` and `Project::definition_mut` copy
   only the owning row or clip.
+  A `DefinitionSlot` carries the live clip ID and checks it at the resolved
+  slot before reading or writing. For a shared placement, indexed desktop
+  edits reuse the retained lookup by clip name and verify the reference ID
+  against the definition. A request for an unplaced definition resolves its
+  ID among the top-level clips.
 - **Source snapshots.** `OwnedEditSession` stores the exact editor text and
   syntax offsets. It can lend views only for identical text. A refresh
   reparses one eligible declaration or both rows of a placement transfer.

@@ -25,6 +25,92 @@ pub struct PlacementValidation {
     finding_budget: usize,
 }
 
+/// A reader refresh whose sole changed owner matches the checked candidate's
+/// canonical text. The old and new owner bytes are written once here.
+pub struct ScopedCanonicalEdit<'a> {
+    previous: &'a OwnedEditSession,
+    next: &'a OwnedEditSession,
+    checked: &'a lowering::Checked,
+    owner: EditOwner,
+    previous_len: usize,
+    next_len: usize,
+    equivalent: bool,
+}
+
+impl<'a> ScopedCanonicalEdit<'a> {
+    pub fn verify(
+        previous: &'a OwnedEditSession,
+        next: &'a OwnedEditSession,
+        checked: &'a lowering::Checked,
+        base: &SessionProof,
+        owner: EditOwner,
+    ) -> Option<Self> {
+        if !next.refreshed_from(previous, owner) || !checked.covers_subtree(base, owner) {
+            return None;
+        }
+        let after = canonical_owner(next.project(), owner)?;
+        if after != canonical_owner(checked.project(), owner)? {
+            return None;
+        }
+        let before = canonical_owner(previous.project(), owner)?;
+        Some(Self {
+            previous,
+            next,
+            checked,
+            owner,
+            previous_len: before.len(),
+            next_len: after.len(),
+            equivalent: before == after,
+        })
+    }
+
+    pub fn canonical_len(&self, previous_total: usize) -> Option<usize> {
+        previous_total
+            .checked_sub(self.previous_len)?
+            .checked_add(self.next_len)
+    }
+
+    pub fn equivalent(&self) -> bool {
+        self.equivalent
+    }
+
+    /// The editor can retain the installed typed owner only if the target
+    /// has the same identities and needs no additional allocation watermark.
+    pub fn retains_owner(&self, installed: &Project) -> bool {
+        self.equivalent
+            && self.checked.last_id() <= installed.identity_high_water
+            && same_typed_owner(installed, self.checked.project(), self.owner)
+    }
+}
+
+fn canonical_owner(project: &Project, owner: EditOwner) -> Option<String> {
+    match owner {
+        EditOwner::Clip(slot) => serialize_clip(project, slot),
+        EditOwner::Track(slot) => serialize_track(project, slot),
+        EditOwner::Bus(slot) => serialize_bus(project, slot),
+        EditOwner::Tracks(a, b) => {
+            let mut rows = serialize_track(project, a).ok()?;
+            rows.push_str(&serialize_track(project, b).ok()?);
+            return Some(rows);
+        }
+    }
+    .ok()
+}
+
+fn same_typed_owner(a: &Project, b: &Project, owner: EditOwner) -> bool {
+    fn same<T: PartialEq>(a: &[T], b: &[T], slot: usize) -> bool {
+        a.get(slot).zip(b.get(slot)).is_some_and(|(a, b)| a == b)
+    }
+    match owner {
+        EditOwner::Clip(slot) => same(&a.clips, &b.clips, slot),
+        EditOwner::Track(slot) => same(&a.tracks, &b.tracks, slot),
+        EditOwner::Bus(slot) => same(&a.buses, &b.buses, slot),
+        EditOwner::Tracks(first, second) => {
+            same(&a.tracks, &b.tracks, first) && same(&a.tracks, &b.tracks, second)
+        }
+    }
+}
+
 impl fmt::Debug for PlacementValidation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PlacementValidation")
@@ -62,6 +148,21 @@ impl PlacementValidation {
     /// includes precision hints and respects the combined warning limit.
     pub fn diagnostics<'a>(&self, reader: &'a OwnedEditSession) -> Diagnostics<'a> {
         combine_diagnostics(reader.warnings(), self.findings.clone())
+    }
+
+    /// Keep the report for the preceding reader after the scoped writer has proved
+    /// that the declaration's canonical text is unchanged. Refresh parser
+    /// hints and fall back if an existing finding intersects the rewritten bytes.
+    pub fn after_equivalent_source<'a>(
+        &self,
+        edit: &ScopedCanonicalEdit<'a>,
+    ) -> Option<(Diagnostics<'a>, Self)> {
+        if !edit.equivalent
+            || !same_typed_owner(edit.previous.project(), edit.next.project(), edit.owner)
+        {
+            return None;
+        }
+        self.shift_report(edit.next, None)
     }
 
     /// Reuse this report after editing one placement's timing or mute flag, or
@@ -451,6 +552,29 @@ mod tests {
         assert_eq!(report.findings, expected.findings);
         assert_eq!(report.hints, expected.hints);
         assert_eq!(report.mixed_summary, expected.mixed_summary);
+    }
+
+    #[test]
+    fn a_scoped_semantic_change_cannot_rebase_the_report_as_formatting() {
+        let text = format!("{NOTES}{ROW}{WARNING}");
+        let previous = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let base = lowering::Checked::new(previous.project().clone())
+            .unwrap()
+            .proof();
+        let report = proof(&previous);
+        for (replacement, equivalent) in [("C4  q", true), ("D4 q", false)] {
+            let next = replace(&previous, "C4 q", replacement);
+            let checked = lowering::Checked::new(next.project().clone()).unwrap();
+            let edit =
+                ScopedCanonicalEdit::verify(&previous, &next, &checked, &base, EditOwner::Clip(0))
+                    .unwrap();
+            assert_eq!(edit.equivalent(), equivalent);
+            let updated = report.after_equivalent_source(&edit);
+            assert_eq!(updated.is_some(), equivalent);
+            if let Some((updated, _)) = updated {
+                assert_report(updated, &next);
+            }
+        }
     }
 
     #[test]

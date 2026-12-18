@@ -408,17 +408,18 @@ pub(crate) fn install_clip_project_leased(
 ) -> Result<ProjectSnapshot, ProjectError> {
     inner.refuse_in_preview().map_err(ProjectError::other)?;
     refuse_project_change(inner).map_err(ProjectError::other)?;
+    let prepared = candidate.into_prepared().map_err(ProjectError::other)?;
     if create {
-        create_project_file(&mut lease, &candidate.source)?;
+        create_project_file(&mut lease, &prepared.source)?;
     }
     let text = ProjectText {
-        source: candidate.source,
-        parsed: candidate.score.clone(),
-        authored: Some(candidate.document),
+        source: prepared.source,
+        parsed: prepared.score.clone(),
+        authored: Some(prepared.document),
     };
     let result = replace_project_unchecked_with_lease(
         inner,
-        candidate.score,
+        prepared.score,
         Some(path.clone()),
         false,
         Some(text),

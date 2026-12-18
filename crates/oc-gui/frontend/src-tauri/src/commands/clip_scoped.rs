@@ -8,15 +8,17 @@ use crate::state::{
     clip_document::{Candidate, ClipSession, Issue, PlaybackGap},
 };
 use oc_dsl::authored::{
-    ClipContent, ClipDefinition, ClipId, InstrumentClip, PlacedContent, PlacementId, Project,
-    SessionProof, Shared,
+    ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, InstrumentClip, PlacedContent,
+    PlacementId, Project, SessionProof, Shared, TrackRow,
     ops::{Edit, EditError, Editor},
-    parse_document, serialize_clip,
+    parse_document, serialize_clip, serialize_placement,
 };
 use serde::Deserialize;
 use std::{collections::BTreeSet, path::Path};
 
 mod splice;
+#[cfg(test)]
+mod tests;
 pub(super) use splice::{EffectSlot, effect_source, preset_reference_source};
 
 #[derive(Clone, Copy, Deserialize)]
@@ -124,6 +126,7 @@ impl Base {
 pub(super) struct Ids {
     pub original: ClipId,
     last: u64,
+    definitions: Option<(DefinitionSlot, DefinitionSlot)>,
 }
 
 impl Ids {
@@ -137,7 +140,31 @@ impl Ids {
             last: project
                 .checked_last_id_with(session)
                 .map_err(|_| target())?,
+            definitions: None,
         })
+    }
+
+    pub(super) fn original_definition<'a>(
+        &self,
+        project: &'a Project,
+    ) -> Result<&'a ClipDefinition, Issue> {
+        let (original, _) = self.definitions.ok_or_else(target)?;
+        original
+            .get(project)
+            .map(|clip| clip.as_ref())
+            .ok_or_else(target)
+    }
+
+    pub(super) fn selected_definition_mut<'a>(
+        &self,
+        project: &'a mut Project,
+        id: ClipId,
+    ) -> Result<&'a mut ClipDefinition, Issue> {
+        let (_, selected) = self.definitions.ok_or_else(target)?;
+        if selected.id() != id {
+            return Err(target());
+        }
+        selected.get_mut(project).ok_or_else(target)
     }
 
     pub fn next(&mut self) -> Result<u64, Issue> {
@@ -153,26 +180,6 @@ impl Ids {
 /// Writing copies only this definition, and its row for an inline clip.
 pub(super) fn definition(project: &mut Project, id: ClipId) -> Result<&mut ClipDefinition, Issue> {
     project.definition_mut(id).ok_or_else(target)
-}
-
-/// The current handle, so a later comparison can see whether an edit wrote it.
-fn handle(project: &Project, id: ClipId) -> Result<Shared<ClipDefinition>, Issue> {
-    project
-        .clips
-        .iter()
-        .chain(
-            project
-                .tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .filter_map(|p| match &p.content {
-                    PlacedContent::Inline(c) => Some(c),
-                    _ => None,
-                }),
-        )
-        .find(|c| c.id == id)
-        .cloned()
-        .ok_or_else(target)
 }
 
 pub(super) fn body(project: &mut Project, id: ClipId) -> Result<&mut InstrumentClip, Issue> {
@@ -191,81 +198,112 @@ pub(super) struct Prepared {
 
 #[derive(Clone, Copy)]
 pub(super) enum Source {
-    Placement(usize),
+    Placement { row: usize, slot: usize },
     Definition(usize),
+}
+
+impl Source {
+    fn clip(self, project: &Project) -> Option<&Shared<ClipDefinition>> {
+        match self {
+            Self::Definition(index) => project.clips.get(index),
+            Self::Placement { row, slot } => {
+                project.placed_clip_slot(row, slot, None)?.get(project)
+            }
+        }
+    }
+}
+
+impl From<DefinitionSlot> for Source {
+    fn from(slot: DefinitionSlot) -> Self {
+        match slot {
+            DefinitionSlot::TopLevel { index, .. } => Self::Definition(index),
+            DefinitionSlot::Inline { row, slot, .. } => Self::Placement { row, slot },
+        }
+    }
 }
 
 pub(super) fn prepare(
     mut project: Project,
-    session: Option<&SessionProof>,
+    session: Option<&ClipSession>,
     selection: Target,
 ) -> Result<Prepared, Issue> {
-    let (id, clip, isolate) = match selection {
-        Target::Placement { id, clip, isolate } => (id, clip, isolate),
+    let mut last = session.and_then(|session| session.last_id_for(&project));
+    let indexed = session.filter(|_| last.is_some());
+    let (source, definition, isolate) = match selection {
         Target::Definition(id) => {
-            let index = project
-                .clips
-                .iter()
-                .position(|c| c.id == id)
-                .ok_or_else(target)?;
-            let ids = Ids::for_project(&project, id, session)?;
-            return Ok(Prepared {
-                project,
-                selected: id,
-                ids,
-                source: Source::Definition(index),
-            });
+            let definition = project.top_level_clip_slot(id).ok_or_else(target)?;
+            (definition.into(), definition, false)
+        }
+        Target::Placement { id, clip, isolate } => {
+            let (row, slot) =
+                ClipSession::placement_slot(indexed, &project, id).ok_or_else(target)?;
+            let definition =
+                ClipSession::placed_clip_slot(indexed, &project, row, slot).ok_or_else(target)?;
+            if clip.is_some_and(|clip| clip != definition.id()) {
+                return Err(target());
+            }
+            (Source::Placement { row, slot }, definition, isolate)
         }
     };
-    let index = project
-        .tracks
-        .iter()
-        .flat_map(|row| &row.placements)
-        .position(|p| p.id == id)
-        .ok_or_else(target)?;
-    let mut placements = project.tracks.iter().flat_map(|row| &row.placements);
-    let placement = placements.find(|p| p.id == id).ok_or_else(target)?;
-    let original = match &placement.content {
-        PlacedContent::Inline(c) => c.id,
-        PlacedContent::Shared(r) => r.id.ok_or_else(target)?,
-    };
-    if clip.is_some_and(|clip| clip != original) {
-        return Err(target());
-    }
-    let mut selected = original;
+    let original = definition.id();
+    let mut selected = definition;
     if isolate
-        && let PlacedContent::Shared(r) = &placement.content
-        && project.tracks.iter().flat_map(|t| &t.placements).any(|p| {
-            p.id != id && matches!(&p.content, PlacedContent::Shared(other) if other.id == r.id)
-        })
+        && let Source::Placement { row, slot } = source
+        && let DefinitionSlot::TopLevel { index, .. } = definition
     {
-        let names: BTreeSet<_> = project.definitions().map(|c| c.name.as_str()).collect();
-        let stem = format!("{}_{}", r.name, id.0);
-        let name = (0..=names.len())
-            .map(|n| {
-                if n == 0 {
-                    stem.clone()
-                } else {
-                    format!("{stem}_{n}")
-                }
+        let id = project.tracks[row].placements[slot].id;
+        let shares = |track: &TrackRow| {
+            track.placements.iter().any(|p| {
+                p.id != id
+                    && matches!(&p.content, PlacedContent::Shared(other) if other.id == Some(original))
             })
-            .find(|name| !names.contains(name.as_str()))
-            .ok_or_else(target)?;
-        let editor = Editor::with_proof(project, 1, session).map_err(operation)?;
-        let mut gesture = editor.begin();
-        gesture
-            .push(Edit::MakeClipUnique { id, name })
-            .map_err(operation)?;
-        project = editor.preview(&gesture).map_err(operation)?;
-        selected = project.clips.last().ok_or_else(target)?.id;
+        };
+        let shared = match indexed.and_then(|session| session.clip_user_rows(index)) {
+            Some(rows) => rows > 1 || shares(&project.tracks[row]),
+            None => project.tracks.iter().any(|track| shares(track)),
+        };
+        if shared {
+            let names: BTreeSet<_> = project.definitions().map(|c| c.name.as_str()).collect();
+            let stem = format!("{}_{}", project.clips[index].name, id.0);
+            let name = (0..=names.len())
+                .map(|n| {
+                    if n == 0 {
+                        stem.clone()
+                    } else {
+                        format!("{stem}_{n}")
+                    }
+                })
+                .find(|name| !names.contains(name.as_str()))
+                .ok_or_else(target)?;
+            let editor =
+                Editor::with_proof(project, 1, indexed.map(|s| &**s)).map_err(operation)?;
+            let mut gesture = editor.begin();
+            gesture
+                .push(Edit::MakeClipUnique { id, name })
+                .map_err(operation)?;
+            project = editor.preview(&gesture).map_err(operation)?;
+            let index = project.clips.len().checked_sub(1).ok_or_else(target)?;
+            selected = DefinitionSlot::TopLevel {
+                index,
+                id: project.clips[index].id,
+            };
+            last = None;
+        }
     }
     // An isolated copy has new declarations, so the proof no longer covers it.
-    let ids = Ids::for_project(&project, original, session)?;
+    let last = match last {
+        Some(last) => last,
+        None => project.checked_last_id().map_err(|_| target())?,
+    };
     Ok(Prepared {
         project,
-        selected,
-        ids,
-        source: Source::Placement(index),
+        selected: selected.id(),
+        ids: Ids {
+            original,
+            last,
+            definitions: Some((definition, selected)),
+        },
+        source,
     })
 }
 
@@ -273,7 +311,7 @@ pub(super) fn stage(
     project: Project,
     session: Option<&ClipSession>,
     source: &str,
-    target: Target,
+    selection: Target,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
 ) -> Result<Option<Candidate>, Issue> {
     let proof = session.map(|session| &**session);
@@ -282,27 +320,27 @@ pub(super) fn stage(
         selected,
         mut ids,
         source: selection,
-    } = prepare(project, proof, target)?;
-    let before = handle(&project, selected)?;
+    } = prepare(project, session, selection)?;
+    let (_, definition) = ids.definitions.ok_or_else(target)?;
+    let before = definition.get(&project).ok_or_else(target)?.clone();
     let preset_count = project.presets.len();
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
-    let after = handle(&project, selected)?;
+    let after = definition.get(&project).ok_or_else(target)?;
     if after.content == before.content && same_presets {
         return Ok(None);
     }
     let changes = splice::Changes::between(&before.content, &after.content)?;
     // Isolating a shared use can create declarations and retarget references.
-    // Only an edit that leaves the selected top-level clip in place can
-    // splice against the cached source and reparse just that declaration.
+    // Keep the selected declaration in place for a scoped source refresh.
     if selected == ids.original
+        && same_presets
         && changes.is_local()
         && before.name == after.name
         && before.color == after.color
         && before.authored_length == after.authored_length
         && let Some(session) = session
-        && let Some(index) = project.clips.iter().position(|clip| clip.id == selected)
-        && let Some(candidate) = stage_local_clip(&project, session, source, index, &changes)
+        && let Some(candidate) = stage_local_clip(&project, session, source, definition, &changes)
     {
         return candidate.map(Some);
     }
@@ -316,20 +354,31 @@ fn stage_local_clip(
     project: &Project,
     session: &ClipSession,
     source: &str,
-    index: usize,
+    definition: DefinitionSlot,
     changes: &splice::Changes,
 ) -> Option<Result<Candidate, Issue>> {
     let readback = session.readback(source)?;
-    let text = serialize_clip(project, index).ok()?;
+    let (text, scratch, owner) = match definition {
+        DefinitionSlot::TopLevel { index, .. } => (
+            serialize_clip(project, index).ok()?,
+            Source::Definition(0),
+            EditOwner::Clip(index),
+        ),
+        DefinitionSlot::Inline { row, slot, .. } => (
+            format!(
+                "@track row\n{}",
+                serialize_placement(project, project.tracks.get(row)?.placements.get(slot)?)
+                    .ok()?
+            ),
+            Source::Placement { row: 0, slot: 0 },
+            EditOwner::Track(row),
+        ),
+    };
     let canonical = parse_document(&text).ok()?;
-    let patch = changes.merge_local(readback, &canonical, index).ok()?;
-    Candidate::from_subtree(
-        project,
-        session,
-        &patch,
-        oc_dsl::authored::EditOwner::Clip(index),
-        None,
-    )
+    let patch = changes
+        .merge_local(readback, &canonical, definition.into(), scratch)
+        .ok()?;
+    Candidate::from_subtree(project, session, &patch, owner, None)
 }
 
 pub(super) async fn edit(

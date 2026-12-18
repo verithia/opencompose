@@ -211,13 +211,13 @@ fn authored_master_detector_keeps_the_main_send_and_reopens() {
     let mut inner = state.lock_inner();
     let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
     assert_eq!(sends(&reopened.document.project), sends(&changed));
-    let key = reopened.score.master.unwrap().effects[0]
+    let key = reopened.prepared_score().master.as_ref().unwrap().effects[0]
         .sidechain_source
         .clone()
         .unwrap();
     // A performance feeds its insert and fader before sending to the key bus.
-    assert_eq!(reopened.score.tracks.len(), 2);
-    for track in &reopened.score.tracks {
+    assert_eq!(reopened.prepared_score().tracks.len(), 2);
+    for track in &reopened.prepared_score().tracks {
         let mut seen = std::collections::HashSet::new();
         let mut pending: Vec<_> = track.mix.sends.iter().map(|s| s.target.as_str()).collect();
         pending.push(track.mix.output.as_deref().unwrap_or("master"));
@@ -225,7 +225,7 @@ fn authored_master_detector_keeps_the_main_send_and_reopens() {
             if seen.insert(bus)
                 && bus != key
                 && let Some(stage) = reopened
-                    .score
+                    .prepared_score()
                     .buses
                     .iter()
                     .find(|b| b.name == bus && !b.mute)

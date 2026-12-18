@@ -33,21 +33,25 @@ struct Accepted {
 
 fn outcome(result: Result<Candidate, Issue>) -> Outcome {
     match result {
-        Ok(c) => Outcome::Accepted(Box::new(Accepted {
-            warnings: serde_json::to_value(&c.warnings).unwrap(),
-            identity_high_water: c.document.project.identity_high_water,
-            spellings: c.document.project.length_spellings.clone(),
-            // Only complete writes cache a whole-text digest. Compute the
-            // reference stamp here for owner-only edits as well.
-            digest: Some(c.document.canonical_digest.unwrap_or_else(|| {
-                Sha256::digest(authored::serialize(&c.document.project)).into()
-            })),
-            project: c.document.project,
-            gap: c.document.playback_gap,
-            dormant: c.document.dormant_hosted_automation,
-            source: c.source.into_inner(),
-            score: c.score,
-        })),
+        Ok(c) => {
+            let warnings = serde_json::to_value(&c.warnings).unwrap();
+            let c = c.into_prepared().unwrap();
+            Outcome::Accepted(Box::new(Accepted {
+                warnings,
+                identity_high_water: c.document.project.identity_high_water,
+                spellings: c.document.project.length_spellings.clone(),
+                // Only complete writes cache a whole-text digest. Compute the
+                // reference stamp here for owner-only edits as well.
+                digest: Some(c.document.canonical_digest.unwrap_or_else(|| {
+                    Sha256::digest(authored::serialize(&c.document.project)).into()
+                })),
+                project: c.document.project,
+                gap: c.document.playback_gap,
+                dormant: c.document.dormant_hosted_automation,
+                source: c.source.into_inner(),
+                score: c.score,
+            }))
+        }
         Err(issue) => Outcome::Refused(serde_json::to_value(issue).unwrap()),
     }
 }
@@ -243,7 +247,7 @@ fn ordinary_edits_on_the_large_project_lower_like_the_reference_path() {
             inner.dsl_source.to_string(),
             vec![],
         );
-        assert_eq!(reference.score, inner.project, "{kind:?}");
+        assert_eq!(reference.prepared_score(), &inner.project, "{kind:?}");
         assert_eq!(
             reference.document.playback_gap, document.playback_gap,
             "{kind:?}"
