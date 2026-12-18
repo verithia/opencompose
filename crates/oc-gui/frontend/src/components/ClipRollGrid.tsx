@@ -8,8 +8,11 @@ import { beginPointerDrag } from "../utils/pointerDrag";
 
 // A placement can start part way through a definition. Keep the edit axis
 // local, and map ruler hits and the transport back to project quarters.
+type PlacementEnd = { end: number; min: number; trim: (end: number) => void };
+
 export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid: HTMLElement },
-  clock: () => ProjectClock, origin: () => number, length: () => number) {
+  clock: () => ProjectClock, origin: () => number, length: () => number,
+  placement: () => PlacementEnd | undefined = () => undefined) {
   const [windowSize, setWindowSize] = createSignal({ width: 0, left: 0, right: 0 });
   let cancel: (() => void) | undefined;
   onCleanup(() => cancel?.());
@@ -49,18 +52,46 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
     </>;
   }
   const [seeking, setSeeking] = createSignal<number>();
+  const [trimming, setTrimming] = createSignal<number>();
   const cursor = () => seeking() ?? (store.transport().playing ? store.smoothPositionBeats() : store.transport().position_beats);
+  const visible = (q: number) => q >= origin() && q <= origin() + length();
+  // Scrubbing previews only the head. The transport seeks once on release,
+  // so a drag never renders or plays anything on the way.
   function Ruler() {
-    return <div class="ce-ruler" title={i18n.t("arrangement.seek")} onPointerDown={e => {
-      if (e.button !== 0 || store.documentLoadPending) return;
-      const ruler = e.currentTarget;
+    let ruler!: HTMLDivElement;
+    const local = (x: number) => {
+      const rect = ruler.getBoundingClientRect();
+      return snapQuarterToGrid((x - rect.left) * length() / rect.width, gridDivision());
+    };
+    function trim(e: PointerEvent) {
+      const edge = placement();
+      if (e.button !== 0 || !edge || store.documentLoadPending) return;
+      e.preventDefault();
+      e.stopPropagation();
       const generation = store.documentIdentity().generation;
       const start = origin();
-      const at = (x: number) => {
-        const rect = ruler.getBoundingClientRect();
-        const local = snapQuarterToGrid((x - rect.left) * length() / rect.width, gridDivision());
-        return Math.max(0, start + Math.min(local, length()));
-      };
+      const at = (x: number) => Math.max(edge.min, start + local(x));
+      cancel?.();
+      let moved = false;
+      cancel = beginPointerDrag({ element: e.currentTarget as Element, pointerId: e.pointerId, cursor: "ew-resize",
+        onMove(x) {
+          moved ||= Math.abs(x - e.clientX) > 3;
+          if (moved) setTrimming(at(x));
+        },
+        onEnd(ok, release) {
+          cancel = undefined;
+          setTrimming(undefined);
+          if (!ok || !release || !moved || generation !== store.documentIdentity().generation || start !== origin()) return;
+          const end = at(release.clientX);
+          if (end !== edge.end) edge.trim(end);
+        },
+      });
+    }
+    return <div class="ce-ruler" ref={ruler} title={i18n.t("arrangement.seek")} onPointerDown={e => {
+      if (e.button !== 0 || store.documentLoadPending) return;
+      const generation = store.documentIdentity().generation;
+      const start = origin();
+      const at = (x: number) => Math.max(0, start + Math.min(local(x), length()));
       cancel?.();
       setSeeking(at(e.clientX));
       cancel = beginPointerDrag({ element: ruler, pointerId: e.pointerId, onMove: x => setSeeking(at(x)),
@@ -71,12 +102,21 @@ export function createClipRollGrid(elements: () => { viewport: HTMLElement; grid
             void store.seek(at(release.clientX));
         },
       });
-    }}><Lines label /></div>;
+    }}>
+      <Lines label />
+      <Show when={visible(cursor())}>
+        <span class="ce-play-head" classList={{ "ce-seeking": seeking() !== undefined }} style={{ left: left(cursor()) }} />
+      </Show>
+      <Show when={placement()}>{edge =>
+        <span class="ce-clip-end" role="separator" aria-orientation="vertical" aria-label={i18n.t("pianoroll.resizeEnd")}
+          title={i18n.t("pianoroll.resizeEndHint")} style={{ left: left(trimming() ?? edge().end) }} onPointerDown={trim} />}
+      </Show>
+    </div>;
   }
   function Grid() {
     return <div class="ce-grid-lines" aria-hidden="true">
       <Lines />
-      <Show when={cursor() >= origin() && cursor() <= origin() + length()}>
+      <Show when={visible(cursor())}>
         <span class="ce-play-position" style={{ left: left(cursor()) }} />
       </Show>
     </div>;
