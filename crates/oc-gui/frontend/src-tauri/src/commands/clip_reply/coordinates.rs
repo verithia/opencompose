@@ -29,16 +29,19 @@ pub(super) fn audio(a: &AudioClip, b: &AudioClip) -> bool {
         })
 }
 
+fn event_positions<T>(a: &[T], b: &[T], position: impl Fn(&T) -> Option<&Position>) -> bool {
+    std::ptr::eq(a, b)
+        || a.iter()
+            .zip(b)
+            .all(|(a, b)| coordinate(position(a), position(b)))
+}
+
 fn controllers(a: &[ControllerEvent], b: &[ControllerEvent]) -> bool {
-    a.iter()
-        .zip(b)
-        .all(|(a, b)| coordinate(a.position.as_deref(), b.position.as_deref()))
+    event_positions(a, b, |event| event.position.as_deref())
 }
 
 fn notes(a: &[NoteEvent], b: &[NoteEvent]) -> bool {
-    a.iter()
-        .zip(b)
-        .all(|(a, b)| coordinate(a.position.as_deref(), b.position.as_deref()))
+    event_positions(a, b, |event| event.position.as_deref())
 }
 
 pub(super) fn pattern(a: &PatternDef, b: &PatternDef) -> bool {
@@ -88,4 +91,50 @@ pub(super) fn track(a: &Track, b: &Track) -> bool {
             .all(|(a, b)| range(&a.time_range, &b.time_range))
         && a.automation().zip(b.automation()).all(|(a, b)| lane(a, b))
         && gain(&a.gain_automation, &b.gain_automation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_event_positions_need_no_coordinate_comparison() {
+        let a = EventList::from(vec![Position::new(1, 1, 0)]);
+        let b = a.clone();
+        assert!(event_positions(&a, &b, |_| {
+            panic!("comparing coordinates in shared event storage");
+        }));
+    }
+
+    #[test]
+    fn detached_phrase_events_compare_authored_spelling() {
+        let project = oc_dsl::parse(concat!(
+            "@project\n",
+            "@track lead | instrument: synth/lead\n",
+            "  @phrase p [1:1 - 2:1]\n",
+            "    @0 C4 q\n",
+            "    @1 cc64 127\n",
+        ))
+        .unwrap();
+        let original = &project.tracks[0];
+        assert!(track(original, &original.clone()));
+
+        let mut note_spelling = original.clone();
+        note_spelling.phrases[0].events[0]
+            .position
+            .as_mut()
+            .unwrap()
+            .authored = Some("0q".into());
+        assert_eq!(original, &note_spelling);
+        assert!(!track(original, &note_spelling));
+
+        let mut controller_spelling = original.clone();
+        controller_spelling.phrases[0].controllers[0]
+            .position
+            .as_mut()
+            .unwrap()
+            .authored = Some("1q".into());
+        assert_eq!(original, &controller_spelling);
+        assert!(!track(original, &controller_spelling));
+    }
 }

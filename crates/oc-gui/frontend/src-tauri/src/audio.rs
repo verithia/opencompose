@@ -6,6 +6,7 @@
 //! 2. **Legacy** (fallback/export): Pre-render entire project into a monolithic buffer.
 //!    Used for WAV export and preview functions.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -1836,7 +1837,7 @@ impl AudioState {
             || (!load_in_flight && self.render_dirty)
             || stale_state;
         if did_render {
-            let project = Box::new(self.project_for_playback(project));
+            let project = Box::new(self.project_for_playback(project).into_owned());
             let root = self.queued_root();
             let command = match target {
                 PlayTarget::Arrangement => RenderCommand::ProjectChanged {
@@ -2904,14 +2905,14 @@ impl AudioState {
     /// Take solo is an audition overlay: the soloed pass is unmuted and the
     /// other passes of its group are muted, but the document keeps every flag
     /// the user wrote, so an export never hears the audition.
-    fn project_for_playback(&self, project: &Project) -> Project {
+    fn project_for_playback<'a>(&'a self, project: &'a Project) -> Cow<'a, Project> {
         if let Some(selection) = &self.clip_track_solo {
-            return selection.score.as_ref().clone();
+            return Cow::Borrowed(selection.score.as_ref());
         }
         let Some((track, take)) = self.take_solo.as_ref() else {
-            return project.clone();
+            return Cow::Borrowed(project);
         };
-        take_solo_project(project, track, *take)
+        Cow::Owned(take_solo_project(project, track, *take))
     }
 
     /// A clip edit changes the graph within the same document. Keep the worker
@@ -2971,9 +2972,9 @@ impl AudioState {
             // Only a loaded arrangement can accept a patch. Idle graphs can
             // hold rendered audio from warm-up; Play prepares their replacement.
             if self.loaded_clip_arrangement()
+                && let Some(patch) = patch
                 // A full load has the captured CLAP state for source rebuilds.
                 && !live_clap::hosts_clap(project)
-                && let Some(patch) = patch
                 // A mixer document updates the worker's comparison baseline.
                 // Reload if it would get there ahead of an unsent chain edit.
                 && (!matches!(patch, ClipGraphPatch::Mixer) || self.pending_chain.is_none())
@@ -3081,18 +3082,19 @@ impl AudioState {
             if self.playback_state != PlaybackState::Playing || self.render_thread.is_none() {
                 return;
             }
-            live_clap::carry_clap_states(&mut playback, &self.clap_states);
+            live_clap::carry_clap_states(playback.to_mut(), &self.clap_states);
         }
         // The predicates below resolve the presets themselves, so building the
         // block sources here would only be thrown away. Building them used to
         // cost most of an open; the render thread builds what it needs when it
         // receives the project.
-        let project = &playback;
         // Plugin/native projects use the authoritative cached renderer in play().
         // Do not create an unrelated SoundFont streaming job on every edit.
-        if project_needs_plugin_aware_render(project) && !supports_block_sources(project) {
+        if project_needs_plugin_aware_render(&playback) && !supports_block_sources(&playback) {
             return;
         }
+        let playback = playback.into_owned();
+        let project = &playback;
         let soundfont_path = self.soundfont_path.clone().unwrap_or_default();
 
         // Ensure render thread is spawned
@@ -4565,7 +4567,7 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
         audition_register_offset(project, name)
     };
     audition.tracks[0].phrases[0].events =
-        crate::audition_figure::phrase_events_in(drums, register);
+        crate::audition_figure::phrase_events_in(drums, register).into();
     Ok(audition)
 }
 

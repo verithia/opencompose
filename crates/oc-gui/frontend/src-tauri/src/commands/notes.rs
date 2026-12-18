@@ -280,10 +280,10 @@ pub fn add_phrase(
                 subdivision: start_sub,
             },
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: Vec::new(),
-        controllers: Vec::new(),
+        controllers: Default::default(),
         channel: None,
     };
     track.phrases.push(phrase);

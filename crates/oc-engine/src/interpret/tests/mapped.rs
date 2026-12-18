@@ -97,7 +97,7 @@ kick 1:0 mf
         bars: None,
         effects: vec![],
         color: None,
-        events: phrase.events,
+        events: phrase.events.into_vec(),
         pedals: vec![],
         hairpins: vec![],
         controllers: Vec::new(),

@@ -3671,7 +3671,7 @@ fn patterns_on_one_track_have_independent_sources_and_sum_into_mixer() {
             swing: None,
             bars: None,
             effects: vec![],
-            events: phrase.events.clone(),
+            events: phrase.events.to_vec(),
             pedals: phrase.pedals.clone(),
             hairpins: Vec::new(),
             controllers: Vec::new(),

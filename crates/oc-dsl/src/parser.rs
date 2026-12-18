@@ -4293,10 +4293,10 @@ fn parse_phrase(pair: Pair, env: &ParseEnv) -> Result<Phrase, ParseError> {
         name,
         playlist_lane,
         time_range,
-        events,
+        events: events.into(),
         pedals,
         hairpins,
-        controllers,
+        controllers: controllers.into(),
         channel,
     })
 }
@@ -8601,7 +8601,7 @@ mod tests {
         );
         let mut project = parse(&source).unwrap_or_else(|error| panic!("{error}\n{source}"));
         crate::validate(&project).unwrap_or_else(|errors| panic!("{errors:?}"));
-        project.tracks.remove(0).phrases.remove(0).events
+        project.tracks.remove(0).phrases.remove(0).events.into_vec()
     }
 
     fn chord_refusal(events: &str) -> ParseError {

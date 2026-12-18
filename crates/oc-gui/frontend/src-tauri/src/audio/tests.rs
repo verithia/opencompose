@@ -1,6 +1,47 @@
 use std::sync::atomic::Ordering;
 
 #[test]
+fn playback_borrows_the_arrangement_or_clip_solo_until_it_needs_ownership() {
+    use std::borrow::Cow;
+
+    let candidate = crate::state::clip_document::Candidate::parse(
+        r#"@track lead
+  @clip lead [0 - 1] | sample: "Lead.wav"
+@track tail
+  @clip tail [3 - 5] | sample: "Tail.wav"
+"#
+        .into(),
+    )
+    .unwrap();
+    let score = &candidate.score;
+    let mut audio = super::AudioState::new();
+
+    assert!(matches!(
+        audio.project_for_playback(score),
+        Cow::Borrowed(project) if std::ptr::eq(project, score)
+    ));
+
+    let project = &candidate.document.project;
+    audio.clip_track_solo = super::clip_track_solo::ClipTrackSolo::prepare(
+        project,
+        score,
+        vec![project.tracks[0].id],
+        Default::default(),
+    )
+    .unwrap();
+    let solo = audio.clip_track_solo.as_ref().unwrap().score.as_ref();
+    let solo_name = solo.name.clone();
+    let mut playback = audio.project_for_playback(score);
+    assert!(matches!(
+        &playback,
+        Cow::Borrowed(project) if std::ptr::eq(*project, solo)
+    ));
+    playback.to_mut().name = Some("Playback copy".into());
+    assert_eq!(playback.name.as_deref(), Some("Playback copy"));
+    assert_eq!(solo.name, solo_name);
+}
+
+#[test]
 fn the_bundled_gm_bank_resolves_from_the_macos_resource_directory() {
     let root = std::env::temp_dir().join(format!("ocp-bundled-font-{}", std::process::id()));
     let exe_dir = root.join("Contents/MacOS");

@@ -2083,10 +2083,10 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
             start: ast::BarBeat::new(1, 1, 0),
             end: ast::BarBeat::new(3, 1, 0),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: Vec::new(),
-        controllers: Vec::new(),
+        controllers: Default::default(),
         channel: None,
     });
     keys.phrases.push(ast::Phrase {
@@ -2096,10 +2096,10 @@ fn multi_block_remove_is_one_undo_step_and_restores_everything() {
             start: ast::BarBeat::new(5, 1, 0),
             end: ast::BarBeat::new(6, 1, 0),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: Vec::new(),
-        controllers: Vec::new(),
+        controllers: Default::default(),
         channel: None,
     });
     for (start, end) in [(1u32, 3u32), (5, 7), (9, 11)] {

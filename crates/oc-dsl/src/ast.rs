@@ -8,6 +8,9 @@
 //! - Interpreter transforms AST into engine commands
 //! - GUI reads/mutates AST for display/editing
 
+mod event_list;
+pub use event_list::EventList;
+
 use serde::{Deserialize, Serialize};
 
 use crate::address::{
@@ -60,6 +63,7 @@ pub const MIN_GROUP_MEMBERS: usize = 2;
 
 /// Grid the project `swing` percentage moves.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SwingSubdivision {
     /// Off-beat eighths, the historical behaviour.
@@ -2010,7 +2014,7 @@ pub struct Phrase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist_lane: Option<std::num::NonZeroU16>,
     pub time_range: Option<TimeRange>,
-    pub events: Vec<NoteEvent>,
+    pub events: EventList<NoteEvent>,
     /// Sustain-pedal marks; a pedal spans notes, so it is not a note modifier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pedals: Vec<PedalEvent>,
@@ -2018,8 +2022,8 @@ pub struct Phrase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hairpins: Vec<HairpinMark>,
     /// Controller events authored in the phrase event stream.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub controllers: Vec<ControllerEvent>,
+    #[serde(default, skip_serializing_if = "EventList::is_empty")]
+    pub controllers: EventList<ControllerEvent>,
     /// MIDI channel override (1-16); None inherits the track channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,

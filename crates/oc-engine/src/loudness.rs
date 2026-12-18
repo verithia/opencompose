@@ -362,7 +362,7 @@ fn probe_project(preset: &PresetDef, untrimmed: bool) -> Result<Project, String>
     probe.presets = vec![probe_preset];
     probe.tracks[0].preset = Some(preset.name.clone());
     let register = register_offset(preset);
-    probe.tracks[0].phrases[0].events = figure_events(register);
+    probe.tracks[0].phrases[0].events = figure_events(register).into();
     Ok(probe)
 }
 

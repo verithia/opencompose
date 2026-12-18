@@ -96,7 +96,13 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   examples. It compares each result or error with a complete rebuild from
   an independent copy and counts the two passes separately.
 - **Playback.** `authored::Project::schedule` computes occurrence windows and identifies each instrument performance by placement and instrument IDs. Output resolution uses a shared port catalog for named and numbered selectors, selected outputs, insert chains, and detector receivers. Native inventory can bind names while the authored document remains independent of local plugin availability. `lower` produces the score or an explicit error if a feature cannot be represented. Never serialize that projection to save the authored document.
-- **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the engine representation. Score fixtures exercise that representation independently of the project reader.
+- **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the
+  engine representation. Lowered score snapshots share phrase notes and
+  controller events through copy-on-write `ast::EventList` storage. Mutable
+  access copies a list when another snapshot holds it.
+  Element equality stays the same, and the score JSON and its schema still
+  use arrays. The score omits empty controller lists on the wire. Score
+  fixtures exercise this representation independently of the project reader.
 - **Timing and automation** (`timing`, `automation`, `formula`, `performance`):
   the tempo map as a clock, lane validation, the control formula, and raw
   channel events.

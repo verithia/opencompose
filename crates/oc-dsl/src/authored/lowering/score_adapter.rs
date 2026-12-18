@@ -382,7 +382,7 @@ impl CheckedProject<'_> {
                 }
                 let clock = clock.as_ref().ok_or(LowerError::InvalidProject)?;
                 source.phrases[0].controllers =
-                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?;
+                    sustain::project(instance, windows, clock, &mut plan.budget, mpe)?.into();
             }
             if let Some(fill) = fill.as_deref_mut() {
                 fill.store(
@@ -597,10 +597,10 @@ fn track(
             start: Position::from_quarters(Rational::zero()),
             end: Position::from_quarters(end),
         }),
-        events: vec![],
+        events: Default::default(),
         pedals: vec![],
         hairpins: vec![],
-        controllers: vec![],
+        controllers: Default::default(),
         channel: None,
     };
     let mut pad_notes = BTreeMap::new();
@@ -759,5 +759,47 @@ pub(super) fn source_track(key: &str) -> score::Track {
         output_port: None,
         output_pair: None,
         input_routes: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_lowering_shares_phrase_payloads_and_preserves_score_wire_parity() {
+        let project = crate::authored::parse(concat!(
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip a\n  - x | preset: p\n    @0 cc64 127\n    @1 C4 q\n    @3 cc64 0\n",
+            "@track row\n  clip: a [0 - 2]",
+        ))
+        .unwrap();
+        let checked = project.checked_for_lowering().unwrap();
+        let (cold, cache) = checked.playback_reusing(&LoweringCache::default());
+        let (warm, _) = checked.playback_reusing(&cache);
+        let cold = cold.unwrap();
+        let mut warm = warm.unwrap();
+        assert_eq!(warm, checked.playback().unwrap());
+
+        let before = &cold.tracks[0].phrases[0];
+        let after = &mut warm.tracks[0].phrases[0];
+        assert!(!before.events.is_empty());
+        assert!(!before.controllers.is_empty());
+        assert_eq!(before.events.as_ptr(), after.events.as_ptr());
+        assert_eq!(before.controllers.as_ptr(), after.controllers.as_ptr());
+
+        let wire = serde_json::to_value(&*after).unwrap();
+        assert!(wire["events"].is_array());
+        assert!(wire["controllers"].is_array());
+        let reopened: score::Phrase = serde_json::from_value(wire).unwrap();
+        assert_eq!(&reopened, before);
+
+        after.events[0].start_beat = f64::NAN;
+        assert_ne!(before.events.as_ptr(), after.events.as_ptr());
+        assert_ne!(after.events, after.events.clone());
+        assert!(before.events[0].start_beat.is_finite());
+        after.controllers[0].channel = Some(16);
+        assert_ne!(before.controllers.as_ptr(), after.controllers.as_ptr());
+        assert_ne!(before.controllers[0].channel, Some(16));
     }
 }
