@@ -195,7 +195,7 @@ fn counted(kind: Kind) -> Counts {
     counts
 }
 
-fn expect(counts: [usize; 9]) -> Counts {
+fn expect(counts: [usize; 10]) -> Counts {
     let [
         parses,
         validations,
@@ -206,6 +206,7 @@ fn expect(counts: [usize; 9]) -> Counts {
         document_indexes,
         renders,
         fragments,
+        score_units,
     ] = counts;
     Counts {
         parses,
@@ -217,6 +218,7 @@ fn expect(counts: [usize; 9]) -> Counts {
         document_indexes,
         renders,
         fragments,
+        score_units,
     }
 }
 
@@ -228,15 +230,16 @@ fn expect(counts: [usize; 9]) -> Counts {
 fn ordinary_edits_do_bounded_whole_document_work() {
     // parses, validations, identity walks, project clones, definition
     // copies, lowerings, document indexes, canonical renders, instrument
-    // performances rebuilt. A project clone shares its declarations; the
+    // performances rebuilt, score tracks validated. A project clone shares its declarations; the
     // edited clip is the only copy. The fixture has 50 performances.
     let expected = [
-        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 4, 1])),
-        (Kind::Trim, expect([2, 1, 1, 5, 0, 1, 0, 4, 1])),
-        (Kind::Mute, expect([1, 1, 1, 4, 0, 1, 0, 4, 0])),
-        (Kind::LinkedNote, expect([3, 1, 1, 4, 1, 1, 0, 4, 2])),
-        (Kind::SampleSettings, expect([3, 1, 1, 4, 1, 1, 0, 4, 0])),
-        (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 4, 0])),
+        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 4, 1, 1])),
+        (Kind::Trim, expect([2, 1, 1, 5, 0, 1, 0, 4, 1, 1])),
+        // Muting removes a score track, so every track is checked again.
+        (Kind::Mute, expect([1, 1, 1, 4, 0, 1, 0, 4, 0, 50])),
+        (Kind::LinkedNote, expect([3, 1, 1, 4, 1, 1, 0, 4, 2, 2])),
+        (Kind::SampleSettings, expect([3, 1, 1, 4, 1, 1, 0, 4, 0, 1])),
+        (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 4, 0, 0])),
     ];
     let actual: Vec<_> = expected
         .iter()

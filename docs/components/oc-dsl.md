@@ -23,13 +23,17 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   clean validation, from staging into `prepare_playback`. A `SessionProof`
   keeps that walk for the next edit while `Project::same_declarations` still
   holds. `probe` counts whole-document parses, validations, walks, copies,
-  renders, lowerings and rebuilt performances in debug builds so tests can
+  renders, lowerings, rebuilt performances and checked score tracks in debug
+  builds so tests can
   bound an edit's work.
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
   when its placement value, clip and preset handles and the project clock
   are unchanged, and its budget charges are replayed in order. Samples,
-  automation, the mixer and score validation run in full. Debug builds
+  automation and the mixer run in full. Score validation keeps a
+  `validator::ScoreValidation` per lineage: a score track is checked again
+  unless it, every track's outline and the rest of the score are unchanged
+  and its previous checks found nothing. Debug builds
   compare every reused lowering with a complete one. `ScoreDelta::between`
   lists the score tracks an edit added, removed or changed and whether
   only a mix, an insert chain, the buses or the master changed.

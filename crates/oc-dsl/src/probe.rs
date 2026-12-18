@@ -31,9 +31,11 @@ pub enum Stage {
     Render,
     /// One instrument performance built during lowering rather than reused.
     Fragment,
+    /// One score track checked by score validation rather than reused.
+    ScoreUnit,
 }
 
-const STAGES: usize = 9;
+const STAGES: usize = 10;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +49,7 @@ pub struct Counts {
     pub document_indexes: usize,
     pub renders: usize,
     pub fragments: usize,
+    pub score_units: usize,
 }
 
 impl Counts {
@@ -61,6 +64,7 @@ impl Counts {
             document_indexes,
             renders,
             fragments,
+            score_units,
         ] = values;
         Self {
             parses,
@@ -72,6 +76,7 @@ impl Counts {
             document_indexes,
             renders,
             fragments,
+            score_units,
         }
     }
 }

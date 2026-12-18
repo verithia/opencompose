@@ -9,20 +9,26 @@ use std::sync::Arc;
 
 /// Fragments of one prepared project. Copies share every fragment.
 #[derive(Clone, Debug, Default)]
-pub struct LoweringCache(Arc<BTreeMap<PerformanceId, Arc<Fragment>>>);
+pub struct LoweringCache {
+    fragments: Arc<BTreeMap<PerformanceId, Arc<Fragment>>>,
+    validation: crate::validator::ScoreValidation,
+}
 
 impl LoweringCache {
     /// Number of retained instrument performances.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.fragments.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.fragments.is_empty()
     }
 
     pub(super) fn reuse(&self, key: Key<'_>) -> Option<Arc<Fragment>> {
-        self.0.get(&key.id).filter(|f| f.matches(&key)).cloned()
+        self.fragments
+            .get(&key.id)
+            .filter(|f| f.matches(&key))
+            .cloned()
     }
 }
 
@@ -107,6 +113,7 @@ pub(super) struct Refill<'a> {
     pub previous: &'a LoweringCache,
     pub next: BTreeMap<PerformanceId, Arc<Fragment>>,
     handles: Option<Handles>,
+    validation: crate::validator::ScoreValidation,
 }
 
 // Built once per lowering that stores a fragment. Handles are shared.
@@ -122,11 +129,23 @@ impl<'a> Refill<'a> {
             previous,
             next: BTreeMap::new(),
             handles: None,
+            validation: Default::default(),
         }
     }
 
     pub fn finish(self) -> LoweringCache {
-        LoweringCache(Arc::new(self.next))
+        LoweringCache {
+            fragments: Arc::new(self.next),
+            validation: self.validation,
+        }
+    }
+
+    /// Validate the assembled score, checking only tracks that may differ
+    /// from the previous lowering.
+    pub fn validate(&mut self, score: &score::Project) -> Result<()> {
+        let (result, next) = self.previous.validation.validate(score);
+        self.validation = next;
+        result.map_err(LowerError::Score)
     }
 
     pub fn keep(&mut self, id: PerformanceId, fragment: &Arc<Fragment>) {

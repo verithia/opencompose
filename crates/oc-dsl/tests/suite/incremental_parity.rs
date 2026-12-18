@@ -397,3 +397,165 @@ fn a_score_delta_names_only_what_an_edit_changed() {
     tempo.clock.tempo = Some(90.0);
     assert!(ScoreDelta::between(&before, &lower(&tempo)).global);
 }
+
+/// One random edit of a lowered score, including edits that make another
+/// track's checks fail without touching that track.
+fn score_edit(score: &mut oc_dsl::ast::Project, rng: &mut Rng) {
+    let tracks = score.tracks.len();
+    let bus = |rng: &mut Rng| ["room", "drum", "ghost", "master"][rng.below(4)].to_owned();
+    match rng.below(16) {
+        0..=8 => {
+            let Some(track) = score.tracks.get_mut(rng.below(tracks)) else {
+                return;
+            };
+            let Some(phrase) = track.phrases.first_mut() else {
+                return;
+            };
+            let len = phrase.events.len();
+            if let Some(event) = phrase.events.get_mut(rng.below(len)) {
+                match rng.below(3) {
+                    0 => event.velocity = Some([0, 64, 100, 127, 90, 70][rng.below(6)]),
+                    1 => event.start_beat = [-1.0, 0.0, 2.5, 3.0][rng.below(4)],
+                    _ => event.pitch_bend = [None, Some(0.5), Some(99.0)][rng.below(3)],
+                }
+            }
+        }
+        9 => {
+            let count = score.buses.len();
+            if let Some(b) = score.buses.get_mut(rng.below(count)) {
+                match rng.below(3) {
+                    0 => b.name = bus(rng),
+                    1 => b.effects.clear(),
+                    _ => b.volume_db -= 1.0,
+                }
+            } else if let Some(master) = &mut score.master {
+                master.effects.clear();
+            }
+        }
+        10 => {
+            let count = score.presets.len();
+            if count > 0 {
+                let preset = &mut score.presets[rng.below(count)];
+                if rng.below(2) == 0 {
+                    preset.name.push('x');
+                } else {
+                    preset.bend_range = [None, Some(2.0), Some(-1.0)][rng.below(3)];
+                }
+            }
+        }
+        11 => {
+            score.properties.time_signature.numerator = [2, 3, 4, 0][rng.below(4)];
+            score.properties.tempo = [60.0, 120.0, 90.0, 0.0][rng.below(4)];
+        }
+        12 => {
+            if let Some(track) = score.tracks.get_mut(rng.below(tracks)) {
+                track.mix.output = [None, Some(bus(rng))][rng.below(2)].clone();
+            }
+        }
+        13 => {
+            if let Some(track) = score.tracks.get_mut(rng.below(tracks)) {
+                track.name.push('y');
+            }
+        }
+        14 => {
+            if tracks > 1 {
+                score.tracks.swap(rng.below(tracks), rng.below(tracks));
+            }
+        }
+        _ => {
+            if let Some(track) = score.tracks.get_mut(rng.below(tracks)) {
+                track.preset = [None, Some("missing".to_owned())][rng.below(2)].clone();
+            }
+        }
+    }
+}
+
+#[test]
+fn scoped_score_validation_matches_a_full_pass_after_random_edits() {
+    use oc_dsl::validator::ScoreValidation;
+    let (mut units, mut full_units, mut failing) = (0, 0, 0);
+    // A score whose track checks resolve a bus insert through a send. Such a
+    // send is refused for playback, so its track is always checked again.
+    let sends = oc_dsl::parse(
+        "@project\n@bus glue\n  routes: [master]\n  effects:\n    - duck | compression: ratio=2:1\n\
+         @track t | instrument: synth/lead_square\n  mix: | send(bus(glue).fx(duck).sidechain1: 25%)\n  @phrase a [1:1 - 2:1]\n    C4 q\n\
+         @track u | instrument: synth/lead_square\n  @phrase b [1:1 - 2:1]\n    E4 q\n",
+    )
+    .unwrap();
+    assert!(oc_dsl::validate(&sends).is_err());
+    let scores = fixtures()
+        .into_iter()
+        .filter_map(|(name, mut project)| Some((name, project.prepare_playback().ok()?)))
+        .chain([("sends".to_owned(), sends)]);
+    for (i, (name, mut score)) in scores.enumerate() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (i as u64 + 1));
+        let mut cache = ScoreValidation::default();
+        for step in 0..STEPS {
+            score_edit(&mut score, &mut rng);
+            let scope = probe::scope();
+            let (scoped, next) = cache.validate(&score);
+            units += scope.take().score_units;
+            let full = oc_dsl::validate(&score);
+            full_units += scope.take().score_units;
+            failing += usize::from(full.is_err());
+            assert_eq!(
+                format!("{scoped:?}"),
+                format!("{full:?}"),
+                "{name} step {step}"
+            );
+            cache = next;
+        }
+    }
+    assert!(
+        failing > STEPS,
+        "too few refused scores to compare: {failing}"
+    );
+    if probe::ENABLED {
+        // Small examples, global edits and refused tracks check everything again.
+        assert!(
+            units < full_units,
+            "scoped checks {units} of {full_units} tracks"
+        );
+    }
+}
+
+#[test]
+fn a_note_edit_checks_one_score_track_and_a_global_edit_checks_all() {
+    use oc_dsl::validator::ScoreValidation;
+    let mut score = parse(&generated(12)).unwrap().prepare_playback().unwrap();
+    let tracks = score.tracks.len();
+    let notes: Vec<_> = (0..tracks)
+        .filter(|&i| {
+            score.tracks[i]
+                .phrases
+                .first()
+                .is_some_and(|p| !p.events.is_empty())
+        })
+        .collect();
+    let (a, b) = (notes[1], notes[2]);
+    let (first, cache) = ScoreValidation::default().validate(&score);
+    assert!(first.is_ok());
+    let scope = probe::scope();
+    score.tracks[a].phrases[0].events[0].velocity = Some(64);
+    let (result, cache) = cache.validate(&score);
+    let local = scope.take().score_units;
+    score.presets[0].bend_range = Some(3.0);
+    let (_, cache) = cache.validate(&score);
+    let global = scope.take().score_units;
+    score.tracks[b].phrases[0].events[0].velocity = Some(0);
+    let (refused, cache) = cache.validate(&score);
+    let failing = scope.take().score_units;
+    let (again, _) = cache.validate(&score);
+    let repeated = scope.take().score_units;
+    assert!(result.is_ok());
+    assert_eq!(
+        format!("{refused:?}"),
+        format!("{:?}", oc_dsl::validate(&score))
+    );
+    assert_eq!(format!("{again:?}"), format!("{refused:?}"));
+    if probe::ENABLED {
+        assert_eq!((local, global, failing), (1, tracks, 1));
+        // A track with findings is always checked again.
+        assert_eq!(repeated, 1);
+    }
+}

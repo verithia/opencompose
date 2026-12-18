@@ -449,7 +449,10 @@ impl CheckedProject<'_> {
             sustain::check_automation(track, instance)?;
             ownership::check(track, &output.presets[i], instance, mpe)?;
         }
-        crate::validate(&output).map_err(LowerError::Score)?;
+        match fill {
+            Some(fill) => fill.validate(&output)?,
+            None => crate::validate(&output).map_err(LowerError::Score)?,
+        }
         Ok(output)
     }
 }

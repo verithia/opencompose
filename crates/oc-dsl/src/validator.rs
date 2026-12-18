@@ -18,7 +18,9 @@ use crate::error::{
 use crate::source_map::{EventContainer, ReferenceKind, SourceOwner, SourcePart, SourceSubject};
 use crate::timing::PROJECT_TEMPO_BPM;
 mod diagnostics;
+mod scoped;
 use diagnostics::Emissions;
+pub use scoped::ScoreValidation;
 use std::collections::{HashMap, HashSet};
 
 /// Validate a project, returning every error.
@@ -46,14 +48,14 @@ pub fn validate_with_warnings(
 /// Validate a project and keep both errors and warnings.
 pub fn validate_report(project: &Project) -> ValidationReport {
     let mut warnings = Vec::new();
-    let errors = validate_inner(project, &mut Emissions::default(), &mut warnings);
+    let errors = validate_inner(project, &mut Emissions::default(), &mut warnings, None);
     ValidationReport { errors, warnings }
 }
 
 pub(crate) fn validate_diagnostics(project: &Project) -> Vec<ValidationDiagnostic> {
     let mut emissions = Emissions::enabled();
     let mut warnings = Vec::new();
-    let errors = validate_inner(project, &mut emissions, &mut warnings);
+    let errors = validate_inner(project, &mut emissions, &mut warnings, None);
     emissions.finish(errors)
 }
 
@@ -61,6 +63,7 @@ fn validate_inner(
     project: &Project,
     emissions: &mut Emissions,
     warnings: &mut Vec<ValidationWarning>,
+    mut units: Option<&mut scoped::Units<'_>>,
 ) -> Vec<ValidationError> {
     let mut errors = Vec::new();
 
@@ -263,6 +266,11 @@ fn validate_inner(
         bus_names: &bus_names,
     };
     for (index, track) in project.tracks.iter().enumerate() {
+        if units.as_deref_mut().is_some_and(|units| units.reuse(index)) {
+            continue;
+        }
+        crate::probe::record(crate::probe::Stage::ScoreUnit);
+        let start = errors.len();
         validate_track(
             track,
             SourceOwner::Track(index),
@@ -270,6 +278,9 @@ fn validate_inner(
             &mut errors,
             emissions,
         );
+        if let Some(units) = units.as_deref_mut() {
+            units.validated(index, errors.len() == start);
+        }
     }
 
     let mut audio_clip_names = HashSet::new();
