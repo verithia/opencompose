@@ -3,7 +3,10 @@
 //! the result survives undo, redo, save and reopen.
 
 use oc_dsl::{
-    authored::{ClipOffset, Placement, PlacementId, Project},
+    authored::{
+        ClipOffset, Placement, PlacementId, Project,
+        ops::{Edit, Editor},
+    },
     position::Position,
     units::Rational,
 };
@@ -11,7 +14,7 @@ use serde_json::json;
 
 use crate::agent_tools::clips::ClipOperation;
 use crate::commands;
-use crate::state::{AppState, clip_document::Candidate};
+use crate::state::{AppState, UndoEdit, UndoScope, clip_document::Candidate};
 
 const SONG: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
 @clip line
@@ -228,4 +231,86 @@ fn a_desktop_trim_to_an_empty_span_changes_nothing() {
         ),
         before
     );
+}
+
+#[test]
+fn authored_split_after_desktop_trim_round_trips_through_source_history() {
+    const SOURCE: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - voice | preset: keys
+    @1 C4 h
+@track row
+  clip: line [0 - 4], name: first
+  clip: line [4 - 8], name: second
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Trim then split.ocp");
+    let state = open(&path, SOURCE, true);
+    let id = placement(&project(&state), 0, 0).id;
+    trim(&state, id, "start", "1q");
+    let trimmed = project(&state);
+    let trimmed_source = state.lock_inner().dsl_source.clone();
+
+    // Authored split belongs to the domain editor. Publish its source using
+    // the same parse-edit and history path as the desktop source editor.
+    let editor = Editor::new(trimmed.clone(), 1).unwrap();
+    let mut gesture = editor.begin();
+    gesture
+        .push(Edit::Split {
+            id,
+            at: q(2),
+            right_name: Some("right".into()),
+        })
+        .unwrap();
+    let (_, split_source) = editor.preview_with_source(&gesture).unwrap().into_parts();
+    let candidate = Candidate::parse_edit(split_source.clone(), &trimmed).unwrap();
+    {
+        let mut inner = state.lock_inner();
+        let revision = inner.revision;
+        let level = inner.undo.applied_level();
+        inner
+            .commit_clip(
+                candidate,
+                UndoEdit::new("Clip source", UndoScope::Project),
+                revision,
+                None,
+            )
+            .unwrap();
+        assert_eq!(inner.undo.applied_level(), level + 1);
+    }
+
+    let split = project(&state);
+    let offset = |value| Some(ClipOffset::Quarters(Rational::from_i128(value)));
+    let halves = [(q(1), q(2), offset(1)), (q(2), q(4), offset(2))];
+    assert_eq!(&spans(&split)[..2], &halves);
+    assert_eq!(split.tracks[0].placements.len(), 3);
+    assert_eq!(placement(&split, 0, 0).id, id);
+    assert_eq!(
+        placement(&split, 0, 0).content,
+        placement(&split, 0, 1).content
+    );
+    assert_eq!(placement(&split, 0, 2), placement(&trimmed, 0, 1));
+    assert_eq!(split.clips, trimmed.clips);
+    {
+        let mut inner = state.lock_inner();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, trimmed_source);
+        assert_eq!(
+            inner.authored.as_ref().unwrap().project.tracks,
+            trimmed.tracks
+        );
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, split_source);
+        assert_eq!(
+            inner.authored.as_ref().unwrap().project.tracks,
+            split.tracks
+        );
+    }
+
+    commands::project::save_document(None, &state, None).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, split_source);
+    drop(state);
+    let reopened = project(&open(&path, &saved, false));
+    assert_eq!(spans(&reopened), spans(&split));
 }
