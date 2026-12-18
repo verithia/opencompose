@@ -159,8 +159,11 @@ The projector verifies the complete wire value before reusing a candidate.
 For a moved track, both ends resolve its placements by the track ID.
 
 The source editor and the desktop projector first look for nearby matching
-lines. For longer moves, each indexes up to 65,536 lines per side on demand.
-The source budget still limits the number of disjoint splices. A distant
+lines. For longer moves, each uses overlapping windows of up to 65,536
+lines per side. Equal-width edits within a long line can reuse the text
+between them at character boundaries. Both sides cap the offset table at
+32,768 edits. Once full, it groups nearby edits by position in the changed
+span. The resulting groups can include unchanged text within each group. A distant
 history jump starts at the nearest eligible checkpoint before copying
 any live project data.
 A save job holds either the authored document or the standalone playback
@@ -192,7 +195,13 @@ for all selected notes in the gesture.
 The DSL editor can submit a `SourcePatch` with the draft's exact document base,
 the base source length and ordered text splices. Each splice gives the number of
 UTF-16 code units to keep and remove from the preceding position, then the text
-to insert. The backend checks the base, source length and character boundaries
+to insert. Large splice lists in either direction can travel as one gzip
+member if the encoded result saves space. The document stamp stays outside.
+The encoder and receiver bound the compressed bytes to 8 MiB and decoded
+bytes to 32 MiB. The reader rejects a second member, a length mismatch or
+a nested envelope before applying any changes. Explicit document replacements
+and small edits use plain input.
+The backend checks the base, source length and character boundaries
 before reconstructing the text. It validates the resulting document before
 recording the change as one undo step. The same commands accept complete source
 text for explicit replacement.

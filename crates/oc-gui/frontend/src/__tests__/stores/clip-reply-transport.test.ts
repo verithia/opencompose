@@ -275,3 +275,31 @@ it("applies a moved track's placement changes to the original track ID", () => {
   expect(result?.authored?.project.tracks[1]).toBe(first);
   expect(moved.placements).toHaveLength(2);
 });
+
+it("packs only the changed text for a large source submission and leaves small edits plain", async () => {
+  const { updateClipSource, updateDsl } = await import("../../stores/projectApi");
+  const { editText, sourceSplices } = await import("../../stores/editSubtree");
+  const { gunzipSync, strFromU8 } = await import("fflate");
+  const before = ("// 🎹 " + "a".repeat(60) + "x\n").repeat(65536);
+  const after = before.replaceAll("x\n", "y\n");
+  const edits = sourceSplices(before, after);
+  const patch = { base, source_units: before.length, edits };
+  invokeMock.mockResolvedValue(reply());
+  for (const submit of [() => updateClipSource(patch, base.revision), () => updateDsl(patch)]) {
+    await submit();
+    const args = invokeMock.mock.lastCall![1] as {
+      sourcePatch: { base: typeof base; source_units: number; edits: {codec: string; data: string; raw_bytes: number} };
+    };
+    expect(args.sourcePatch.base).toEqual(base);
+    expect(args.sourcePatch.source_units).toBe(before.length);
+    const packed = args.sourcePatch.edits;
+    expect(packed.codec).toBe("gzip");
+    expect(packed.data.length).toBeLessThan(64 * 1024);
+    const raw = gunzipSync(Uint8Array.from(atob(packed.data), c => c.charCodeAt(0)));
+    expect(raw.length).toBe(packed.raw_bytes);
+    expect(editText(before, 0, 0, "", JSON.parse(strFromU8(raw)))).toBe(after);
+  }
+  const small = { ...patch, edits: edits.slice(0, 1) };
+  await updateDsl(small);
+  expect(invokeMock.mock.lastCall![1]).toEqual({sourcePatch: small});
+});

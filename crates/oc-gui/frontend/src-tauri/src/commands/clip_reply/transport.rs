@@ -1,10 +1,10 @@
 //! Compress large desktop deltas while leaving their admission stamps in view.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, write::GzEncoder};
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeMap};
 
 use super::{Patch, ProjectSnapshot};
 
@@ -54,11 +54,81 @@ struct Payload<'a> {
     clip_solo_tracks: &'a [oc_dsl::authored::TrackId],
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Gzip {
-    codec: &'static str,
+    codec: Codec,
     raw_bytes: usize,
     data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Codec {
+    #[serde(rename = "gzip")]
+    Gzip,
+}
+
+type Splices = Vec<(usize, usize, String)>;
+
+// Decode once at the IPC boundary, before acquiring the project lock. Both
+// representations use the same limit and the same source admission checks.
+pub(in crate::commands) fn decode_source_edits<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Splices, D::Error> {
+    d.deserialize_any(SpliceReader)
+}
+
+struct SpliceReader;
+
+impl<'de> de::Visitor<'de> for SpliceReader {
+    type Value = Splices;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a source edit list or a bounded gzip payload")
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Splices, A::Error> {
+        let mut edits = Vec::new();
+        while let Some(edit) = seq.next_element()? {
+            if edits.len() == crate::state::clip_document::MAX_TEXT_EDITS {
+                return Err(de::Error::custom("Too many source edits"));
+            }
+            edits.push(edit);
+        }
+        Ok(edits)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Splices, A::Error> {
+        let packed = Gzip::deserialize(de::value::MapAccessDeserializer::new(map))?;
+        let raw = packed
+            .unpack()
+            .ok_or_else(|| de::Error::custom("Invalid packed source edits"))?;
+        let mut input = serde_json::Deserializer::from_slice(&raw);
+        // The body must be a list. Do not accept a second compression envelope.
+        let edits = input.deserialize_seq(self).map_err(de::Error::custom)?;
+        input.end().map_err(de::Error::custom)?;
+        Ok(edits)
+    }
+}
+
+impl Gzip {
+    fn unpack(self) -> Option<Vec<u8>> {
+        if !(THRESHOLD..=MAX_RAW_BYTES).contains(&self.raw_bytes)
+            || self.data.len() > MAX_PACKED_BYTES.div_ceil(3) * 4
+        {
+            return None;
+        }
+        let bytes = STANDARD.decode(self.data).ok()?;
+        if bytes.len() > MAX_PACKED_BYTES || !bytes.starts_with(&[31, 139, 8, 0]) {
+            return None;
+        }
+        let mut gzip = GzDecoder::new(bytes.as_slice());
+        let mut raw = Vec::new();
+        gzip.by_ref()
+            .take(self.raw_bytes as u64 + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        (raw.len() == self.raw_bytes && gzip.into_inner().is_empty()).then_some(raw)
+    }
 }
 
 pub(super) struct PackedReply<'a> {
@@ -141,7 +211,7 @@ pub(super) fn pack<'a>(snapshot: &'a ProjectSnapshot, patch: &Patch) -> Option<P
     Some(PackedReply {
         snapshot,
         gzip: Gzip {
-            codec: "gzip",
+            codec: Codec::Gzip,
             raw_bytes,
             data: STANDARD.encode(compressed),
         },
@@ -159,6 +229,52 @@ mod tests {
         commands::{HistoryStep, install_clip_project, shared::DocumentBase, shared::snapshot},
         state::{AppState, UndoEdit, UndoScope, clip_document::Candidate},
     };
+
+    #[test]
+    fn source_input_accepts_one_checked_member_and_bounds_both_encodings() {
+        use serde_json::json;
+
+        #[derive(Deserialize)]
+        struct Input {
+            #[serde(deserialize_with = "decode_source_edits")]
+            edits: Splices,
+        }
+        let pack = |raw: &[u8]| {
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+            gzip.write_all(raw).unwrap();
+            let data = STANDARD.encode(gzip.finish().unwrap());
+            json!({"codec":"gzip", "raw_bytes":raw.len(), "data":data})
+        };
+        let decode = |edits| serde_json::from_value::<Input>(json!({ "edits": edits }));
+        let edits = vec![(6usize, 1usize, "🎻".to_owned()); 5000];
+        let raw = serde_json::to_vec(&edits).unwrap();
+        let packed = pack(&raw);
+        assert_eq!(decode(packed.clone()).unwrap().edits, edits);
+        assert_eq!(decode(json!(edits)).unwrap().edits, edits);
+
+        for (key, value) in [
+            ("codec", json!("other")),
+            ("data", json!("!!!!")),
+            ("raw_bytes", json!(MAX_RAW_BYTES + 1)),
+            ("raw_bytes", json!(raw.len() - 1)),
+            ("raw_bytes", json!(raw.len() + 1)),
+        ] {
+            let mut invalid = packed.clone();
+            invalid[key] = value;
+            assert!(decode(invalid).is_err());
+        }
+        let mut trailing = packed.clone();
+        let mut bytes = STANDARD.decode(packed["data"].as_str().unwrap()).unwrap();
+        bytes.push(0);
+        trailing["data"] = json!(STANDARD.encode(&bytes));
+        assert!(decode(trailing).is_err());
+        let excess = json!(vec![
+            (0, 0, "");
+            crate::state::clip_document::MAX_TEXT_EDITS + 1
+        ]);
+        assert!(decode(pack(&serde_json::to_vec(&excess).unwrap())).is_err());
+        assert!(decode(excess).is_err());
+    }
 
     #[test]
     fn large_undo_is_packed_inside_the_real_history_reply() {

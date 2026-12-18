@@ -14,6 +14,7 @@ pub struct SourcePatch {
     base: DocumentBase,
     source_units: usize,
     // Retained and removed lengths count UTF-16 code units from the last edit.
+    #[serde(deserialize_with = "crate::commands::clip_reply::decode_source_edits")]
     edits: Vec<(usize, usize, String)>,
 }
 

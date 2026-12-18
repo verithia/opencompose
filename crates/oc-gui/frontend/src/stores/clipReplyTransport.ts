@@ -1,4 +1,5 @@
-import { gunzipSync } from "fflate";
+import type { TextEdit } from "./editSubtree";
+import { gzipSync, gunzipSync } from "fflate";
 import type { ProjectSnapshot } from "../types/project";
 import type { EditReply, PlainEditReply } from "./clipReply";
 
@@ -7,8 +8,28 @@ const MAX_RAW_BYTES = 32 * 1024 * 1024;
 const MAX_PACKED_BYTES = 8 * 1024 * 1024;
 const MAX_BASE64_BYTES = Math.ceil(MAX_PACKED_BYTES / 3) * 4;
 
+type Gzip = { codec: "gzip"; raw_bytes: number; data: string };
+
+/** Keep the document stamp outside the compressed source changes. */
+export function packSourceEdits(edits: TextEdit[]): TextEdit[] | Gzip {
+  // Bound JSON escaping and UTF-8 expansion before allocating scratch space.
+  let units = 0;
+  for (const [, , text] of edits) units += text.length;
+  if (units + edits.length * 8 < THRESHOLD || units * 6 + edits.length * 40 + 2 > MAX_RAW_BYTES ||
+      typeof btoa !== "function") return edits;
+  const raw = new TextEncoder().encode(JSON.stringify(edits));
+  if (raw.length < THRESHOLD || raw.length > MAX_RAW_BYTES) return edits;
+  const bytes = gzipSync(raw, { level: 1, mtime: 0 });
+  if (bytes.length > MAX_PACKED_BYTES || Math.ceil(bytes.length / 3) * 4 + 128 >= raw.length) return edits;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return { codec: "gzip", raw_bytes: raw.length, data: btoa(binary) };
+}
+
 export type PackedEditReply = Omit<ProjectSnapshot, "project" | "authored" | "dsl_source"> & {
-  packed_edit: { codec: "gzip"; raw_bytes: number; data: string };
+  packed_edit: Gzip;
   project?: never;
   authored?: never;
   dsl_source?: never;

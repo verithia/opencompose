@@ -1,5 +1,6 @@
 import { scoreEdit, scoreEditPreview, scoreEditTransport } from "./scoreEditApi";
 import type { EditReply } from "./clipReply";
+import { packSourceEdits } from "./clipReplyTransport";
 import type { TextEdit } from "./editSubtree";
 /**
  * Undo history, project open/save, edit preview and DSL commands.
@@ -66,7 +67,7 @@ export type ClipBase = { document_start: number; revision: number; content_epoch
 export type SourcePatch = { base: ClipBase; source_units: number; edits: TextEdit[] };
 
 const sourceArgs = (edit: string | SourcePatch) =>
-  typeof edit === "string" ? { source: edit } : { sourcePatch: edit };
+  typeof edit === "string" ? { source: edit } : { sourcePatch: { ...edit, edits: packSourceEdits(edit.edits) } };
 export type ClipScope = "linked" | "occurrence";
 export type ClipEditTarget =
   | { placement_id: number; clip_id: number; scope: ClipScope }

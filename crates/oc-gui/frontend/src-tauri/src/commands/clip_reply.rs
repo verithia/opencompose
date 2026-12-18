@@ -11,6 +11,7 @@ mod children;
 mod coordinates;
 mod headers;
 mod transport;
+pub(super) use transport::decode_source_edits;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Patch {
