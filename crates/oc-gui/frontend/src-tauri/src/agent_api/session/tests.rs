@@ -2498,10 +2498,24 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
         let prefix = patch["prefix"].as_u64().unwrap() as usize;
         let suffix = patch["suffix"].as_u64().unwrap() as usize;
         let mut text = previous.encode_utf16().collect::<Vec<_>>();
-        text.splice(
-            prefix..text.len() - suffix,
-            wire["dsl_source"].as_str().unwrap().encode_utf16(),
-        );
+        if let Some(edits) = patch["text_edits"].as_array() {
+            // Sparse edits: (retained units, removed units, inserted text).
+            let mut cursor = 0;
+            for edit in edits {
+                let retain = edit[0].as_u64().unwrap() as usize;
+                let remove = edit[1].as_u64().unwrap() as usize;
+                let insert = edit[2].as_str().unwrap().encode_utf16().collect::<Vec<_>>();
+                cursor += retain;
+                let inserted = insert.len();
+                text.splice(cursor..cursor + remove, insert);
+                cursor += inserted;
+            }
+        } else {
+            text.splice(
+                prefix..text.len() - suffix,
+                wire["dsl_source"].as_str().unwrap().encode_utf16(),
+            );
+        }
         let text = String::from_utf16(&text).unwrap();
         assert_eq!(text, rig.source());
         text

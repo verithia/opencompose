@@ -7,7 +7,10 @@ use oc_dsl::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
+
+mod source;
+pub(crate) use source::{MAX_TEXT_EDITS, source_edits};
 
 mod subtrees;
 use subtrees::ProjectEdit;
@@ -15,8 +18,6 @@ pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
 pub(super) const HEADER: &[u8] = b"OC-CLIP\x02";
 const INVALID: &str = "Invalid clip history delta";
-// Bound sparse rename and reference edits without joining distant lines.
-pub(crate) const MAX_TEXT_EDITS: usize = 4096;
 
 type Result<T> = std::result::Result<T, String>;
 type Stamp = [u8; 32];
@@ -122,144 +123,6 @@ impl<T: AsRef<str>> TextEdit<T> {
         text.replace_range(self.start..end, self.insert.as_ref());
         Ok(())
     }
-}
-
-fn trim_changed(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
-    let shared = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let start = old.floor_char_boundary(shared);
-    let mut tail = old[start..]
-        .bytes()
-        .rev()
-        .zip(new[start..].bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - tail) || !new.is_char_boundary(new.len() - tail) {
-        tail -= 1;
-    }
-    (start..old.len() - tail, start..new.len() - tail)
-}
-
-fn next_matching_line(text: &str, line: &str) -> Option<usize> {
-    const LINE_LOOKAHEAD: usize = 16;
-    if line.is_empty() {
-        return None;
-    }
-    let mut offset = 0;
-    text.split_inclusive('\n')
-        .take(LINE_LOOKAHEAD + 1)
-        .map(|next| {
-            let start = offset;
-            offset += next.len();
-            (start, next)
-        })
-        .skip(1)
-        .find_map(|(start, next)| (next == line).then_some(start))
-}
-
-struct LineOffsets<'a>(HashMap<&'a str, Vec<usize>>);
-
-impl<'a> LineOffsets<'a> {
-    fn index(text: &'a str, start: usize, end: usize) -> Self {
-        const MAX_INDEXED_LINES: usize = 65_536;
-        let mut lines = HashMap::<_, Vec<_>>::new();
-        let mut offset = start;
-        for line in text[start..end]
-            .split_inclusive('\n')
-            .take(MAX_INDEXED_LINES)
-        {
-            lines.entry(line).or_default().push(offset);
-            offset += line.len();
-        }
-        Self(lines)
-    }
-
-    fn skip_to(&self, line: &str, from: usize) -> Option<usize> {
-        let matches = self.0.get(line)?;
-        matches
-            .get(matches.partition_point(|offset| *offset <= from))
-            .map(|offset| *offset - from)
-    }
-}
-
-fn distant_alignment(
-    old: &LineOffsets<'_>,
-    new: &LineOffsets<'_>,
-    from: usize,
-    to: usize,
-    a: &str,
-    b: &str,
-) -> (usize, usize) {
-    match (old.skip_to(b, from), new.skip_to(a, to)) {
-        (Some(removed), Some(added)) if added < removed => (0, added),
-        (Some(removed), _) => (removed, 0),
-        (None, Some(added)) => (0, added),
-        (None, None) => (a.len(), b.len()),
-    }
-}
-
-/// Aligned UTF-8 byte ranges in both sources. Unlisted spans are identical.
-pub(crate) fn source_edits(old: &str, new: &str) -> Vec<(Range<usize>, Range<usize>)> {
-    let (before, after) = trim_changed(old, new);
-    let broad_cost = before.len() + after.len();
-    if broad_cost == 0 {
-        return Vec::new();
-    }
-    if broad_cost <= 64 {
-        return vec![(before, after)];
-    }
-    // Match whole lines on both sides even when the shared text ends midline.
-    let start = old[..before.start].rfind('\n').map_or(0, |index| index + 1);
-    let suffix = &old[before.end..];
-    let through_line = suffix.find('\n').map_or(suffix.len(), |index| index + 1);
-    let (old_end, new_end) = (before.end + through_line, after.end + through_line);
-    let mut changes = Vec::new();
-    let mut cost: usize = 0;
-    let (mut from, mut to) = (start, start);
-    let mut offsets = None;
-    while from < old_end || to < new_end {
-        let left = &old[from..old_end];
-        let right = &new[to..new_end];
-        let a = left.split_inclusive('\n').next().unwrap_or("");
-        let b = right.split_inclusive('\n').next().unwrap_or("");
-        let (removed, added) = if a == b {
-            from += a.len();
-            to += b.len();
-            continue;
-        } else if let Some(skip) = next_matching_line(left, b) {
-            (&left[..skip], "")
-        } else if let Some(skip) = next_matching_line(right, a) {
-            ("", &right[..skip])
-        } else if a.is_empty() || b.is_empty() {
-            (left, right)
-        } else {
-            // A long insertion or move can put the next matching line beyond
-            // the local scan. Index once, sharing line text with the input.
-            let (old, new) = offsets.get_or_insert_with(|| {
-                (
-                    LineOffsets::index(old, from, old_end),
-                    LineOffsets::index(new, to, new_end),
-                )
-            });
-            let (remove, add) = distant_alignment(old, new, from, to, a, b);
-            (&left[..remove], &right[..add])
-        };
-        let (old_span, new_span) = trim_changed(removed, added);
-        cost = cost.saturating_add(old_span.len() + new_span.len() + 64);
-        if cost >= broad_cost || changes.len() == MAX_TEXT_EDITS {
-            return vec![(before, after)];
-        }
-        changes.push((
-            from + old_span.start..from + old_span.end,
-            to + new_span.start..to + new_span.end,
-        ));
-        from += removed.len();
-        to += added.len();
-    }
-    changes
 }
 
 fn apply_text(edits: Vec<TextEdit<impl AsRef<str>>>, source: &mut String) -> Result<()> {
@@ -428,6 +291,50 @@ fn renaming_shared_references_keeps_intervening_source_out_of_history() {
     let mut text = before;
     apply_text(edits, &mut text).unwrap();
     assert_eq!(text, after);
+}
+
+#[cfg(test)]
+fn round_trip(before: &str, after: &str, ranges: Vec<(Range<usize>, Range<usize>)>) {
+    let forward = ranges
+        .iter()
+        .cloned()
+        .map(|(a, b)| TextEdit::from_ranges(a, b, after))
+        .collect();
+    let inverse = ranges
+        .into_iter()
+        .map(|(a, b)| TextEdit::from_ranges(b, a, before))
+        .collect();
+    let mut text = before.to_owned();
+    apply_text(forward, &mut text).unwrap();
+    assert_eq!(text, after);
+    apply_text(inverse, &mut text).unwrap();
+    assert_eq!(text, before);
+}
+
+#[test]
+fn more_separate_changes_than_the_former_cap_stay_sparse() {
+    // 5,000 distant renames: one range each, none carrying the retained lines.
+    let before = format!("clip: short\n// {}\n", "x".repeat(64)).repeat(5_000);
+    let after = before.replace("short", "longer");
+    let ranges = source_edits(&before, &after);
+    assert_eq!(ranges.len(), 5_000);
+    assert!(ranges.iter().all(|(a, b)| a.len() <= 5 && b.len() <= 6));
+    round_trip(&before, &after, ranges);
+}
+
+#[test]
+fn changes_beyond_the_range_table_fold_by_position_and_still_apply() {
+    // 40,000 separate renames exceed the table. Neighbours fold within a
+    // bounded number of position bins instead of replacing the whole source.
+    let before = format!("clip: short\n// {}\n", "x".repeat(24)).repeat(40_000);
+    let after = before.replace("short", "longer");
+    let ranges = source_edits(&before, &after);
+    assert!(ranges.len() <= MAX_TEXT_EDITS);
+    assert!(ranges.len() > MAX_TEXT_EDITS / 2);
+    let sent: usize = ranges.iter().map(|(_, b)| b.len()).sum();
+    assert!(sent < after.len() / 2, "sent {sent} of {}", after.len());
+    assert!(ranges.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+    round_trip(&before, &after, ranges);
 }
 
 #[test]

@@ -190,7 +190,9 @@ function lineIndex(text: string, from: number, limit: number) {
   };
 }
 
-const MAX_TEXT_EDITS = 4096;
+// Match the native source and history projector's bounded offset table.
+const MAX_TEXT_EDITS = 32_768;
+type Span = { oldStart: number; oldEnd: number; newStart: number; newEnd: number };
 
 /** Compact edits for a source publication, expressed in the editor's UTF-16 offsets. */
 export function sourceSplices(before: string, after: string): TextEdit[] {
@@ -202,8 +204,21 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
   const sharedEnd = lineEnd(before, oldEnd, before.length) - oldEnd;
   const oldLimit = oldEnd + sharedEnd, newLimit = newEnd + sharedEnd;
   let from = start === 0 ? 0 : before.lastIndexOf("\n", start - 1) + 1;
-  let to = from, prev = 0, cost = 0;
-  const edits: TextEdit[] = [];
+  let to = from;
+  const origin = from;
+  const extent = oldLimit + newLimit - 2 * origin + 1;
+  const bin = (span: Span) => Math.floor((span.oldStart + span.newStart - 2 * origin) * MAX_TEXT_EDITS / extent);
+  const spans: Span[] = [];
+  let compact = false;
+  function append(next: Span) {
+    const last = spans[spans.length - 1];
+    if (last && (next.oldStart - last.oldEnd <= 12 || (compact && bin(last) === bin(next)))) {
+      last.oldEnd = next.oldEnd;
+      last.newEnd = next.newEnd;
+    } else {
+      spans.push(next);
+    }
+  }
   let oldIndex: ReturnType<typeof lineIndex> | undefined;
   let newIndex: ReturnType<typeof lineIndex> | undefined;
   while (from < oldLimit || to < newLimit) {
@@ -227,14 +242,30 @@ export function sourceSplices(before: string, after: string): TextEdit[] {
     else if (skipNew) { a = ""; b = after.slice(to, to + skipNew); }
     else if (!a || !b) { a = before.slice(from, oldLimit); b = after.slice(to, newLimit); }
     const [shared, removeEnd, insertEnd] = changedSpan(a, b);
-    cost += removeEnd + insertEnd - 2 * shared + 64;
-    if (cost >= broadCost || edits.length === MAX_TEXT_EDITS) return broad();
-    edits.push([from + shared - prev, removeEnd - shared, b.slice(shared, insertEnd)]);
-    prev = from + removeEnd;
+    // Once full, compact in place. Ordered starts keep every later
+    // insertion in the current bin or a new one. Slice text only at the end.
+    if (!compact && spans.length === MAX_TEXT_EDITS) {
+      compact = true;
+      let used = 0;
+      for (const span of spans) {
+        const previous = spans[used - 1];
+        if (previous && bin(previous) === bin(span)) {
+          previous.oldEnd = span.oldEnd;
+          previous.newEnd = span.newEnd;
+        } else spans[used++] = span;
+      }
+      spans.length = used;
+    }
+    append({ oldStart: from + shared, oldEnd: from + removeEnd, newStart: to + shared, newEnd: to + insertEnd });
     from += a.length;
     to += b.length;
   }
-  return edits;
+  let previous = 0;
+  return spans.map(({ oldStart, oldEnd, newStart, newEnd }): TextEdit => {
+    const retain = oldStart - previous;
+    previous = oldEnd;
+    return [retain, oldEnd - oldStart, after.slice(newStart, newEnd)];
+  });
 }
 
 export function editText(text: string, prefix: number, suffix: number, body: string, edits?: TextEdit[]) {

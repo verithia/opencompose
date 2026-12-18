@@ -2770,6 +2770,25 @@ it("keeps distant references sparse on a widely shared clip rename", () => {
   expect(editText(before, 0, 0, "", edits)).toBe(after);
 });
 
+it("keeps more separate changes than the former cap sparse", () => {
+  const before = ("clip: short\n// " + "x".repeat(64) + "\n").repeat(5_000);
+  const after = before.replaceAll("short", "longer");
+  const edits = sourceSplices(before, after);
+  expect(edits).toHaveLength(5_000);
+  expect(editText(before, 0, 0, "", edits)).toBe(after);
+});
+
+it("folds changes beyond the range table by position and still applies them", () => {
+  const before = ("clip: short\n// " + "x".repeat(24) + "\n").repeat(40_000);
+  const after = before.replaceAll("short", "longer");
+  const edits = sourceSplices(before, after);
+  expect(edits.length).toBeLessThanOrEqual(32_768);
+  expect(edits.length).toBeGreaterThan(16_384);
+  const sent = edits.reduce((total, [, , text]) => total + text.length, 0);
+  expect(sent).toBeLessThan(after.length / 2);
+  expect(editText(before, 0, 0, "", edits)).toBe(after);
+});
+
 it("skips retained source across a long removal or move followed by a separate rename", () => {
   const block = Array.from({ length: 24 }, (_, i) => `// moved 🎸 ${i}\r\n`).join("");
   const kept = Array.from({ length: 6_800 }, (_, i) => `// kept ${i} ${"x".repeat(160)}\r\n`).join("");
