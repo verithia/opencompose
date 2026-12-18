@@ -1279,3 +1279,40 @@ fn a_pitched_clip_has_no_step_or_spill_at_its_boundaries() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn scoped_transposition_keeps_the_unchanged_failure_exemption() {
+    use oc_engine::stretch::{check_transposition_changes, check_transposition_changes_for_tracks};
+
+    let mut previous = oc_dsl::parse(
+        r#"@project "Transposition"
+  tempo: 120
+@audio_clip first [1:1 - 2:1] | track: tape1
+  file: "first.wav"
+  pitch: 5st
+  mode: percussive
+@audio_clip second [1:1 - 2:1] | track: tape2
+  file: "second.wav"
+  pitch: 5st
+  mode: percussive
+@track tape1 | instrument: audio/clip
+@track tape2 | instrument: audio/clip
+"#,
+    )
+    .unwrap();
+    previous.audio_clip_mut(0).unwrap().stretch = 0.1;
+    previous.audio_clip_mut(1).unwrap().stretch = 0.1;
+    let mut next = previous.clone();
+
+    next.audio_clip_mut(0).unwrap().stretch = 1.0;
+    assert!(check_transposition_changes(&previous, &next, RATE).is_ok());
+    assert!(check_transposition_changes_for_tracks(&previous, &next.tracks[..1], RATE).is_ok());
+
+    next.audio_clip_mut(1).unwrap().stretch = 0.125;
+    let full = check_transposition_changes(&previous, &next, RATE).unwrap_err();
+    assert!(full.contains("audio clip 'second'"));
+    assert_eq!(
+        check_transposition_changes_for_tracks(&previous, &next.tracks[1..], RATE),
+        Err(full)
+    );
+}

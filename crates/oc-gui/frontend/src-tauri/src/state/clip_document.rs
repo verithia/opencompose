@@ -7,7 +7,7 @@ use oc_dsl::{
     ast,
     authored::{
         self, SessionProof,
-        lowering::{Checked, LowerError},
+        lowering::{Checked, LowerError, ScoreDelta},
         validation::{Capabilities, Finding, Severity},
     },
     source_map::{ByteSpan, SourceLimits},
@@ -758,22 +758,53 @@ impl AppStateInner {
         {
             return Err(Issue::refusal("clip.playback", gap.message.clone()));
         }
-        oc_engine::stretch::check_transposition_changes(
-            &self.project,
-            &next.score,
-            self.audio.sample_rate,
-        )
-        .map_err(|message| Issue::refusal("clip.playback", message))?;
-        self.commit_clip(next, edit, expected, owner)
+        use oc_engine::stretch::{
+            check_transposition_changes, check_transposition_changes_for_tracks,
+        };
+        let delta = (current.playback_gap.is_none()
+            && next.document.playback_gap.is_none()
+            && self.mixer_touch.is_none()
+            && !self
+                .transaction
+                .as_ref()
+                .is_some_and(|batch| batch.dsl_source == next.source))
+        .then(|| ScoreDelta::between(&self.project, &next.score));
+        let transposition = if let Some(delta) = delta.as_ref().filter(|delta| !delta.global) {
+            let dirty: std::collections::HashSet<_> =
+                delta.changed.iter().chain(&delta.added).collect();
+            check_transposition_changes_for_tracks(
+                &self.project,
+                next.score
+                    .tracks
+                    .iter()
+                    .filter(|track| dirty.contains(&track.name)),
+                self.audio.sample_rate,
+            )
+        } else {
+            check_transposition_changes(&self.project, &next.score, self.audio.sample_rate)
+        };
+        transposition.map_err(|message| Issue::refusal("clip.playback", message))?;
+        self.commit_clip_with_delta(next, edit, expected, owner, delta)
             .map_err(|message| Issue::refusal("clip.publication", message))
     }
 
     pub(crate) fn commit_clip(
         &mut self,
+        next: Candidate,
+        edit: UndoEdit,
+        expected: u64,
+        owner: Option<&str>,
+    ) -> Result<Option<super::PreviousDocument>, String> {
+        self.commit_clip_with_delta(next, edit, expected, owner, None)
+    }
+
+    fn commit_clip_with_delta(
+        &mut self,
         mut next: Candidate,
         edit: UndoEdit,
         expected: u64,
         owner: Option<&str>,
+        mut delta: Option<ScoreDelta>,
     ) -> Result<Option<super::PreviousDocument>, String> {
         self.refuse_in_preview()?;
         let current = self.authored.as_ref().ok_or("Expected a clip document")?;
@@ -797,6 +828,9 @@ impl AppStateInner {
             next.score = batch.project.clone();
         } else if current.same_content(&next.document) {
             // Comments and formatting never replace the established identities.
+            if let Some(delta) = &mut delta {
+                *delta = Default::default();
+            }
             next.document = current.clone();
             next.score = self.project.clone();
         }
@@ -832,7 +866,7 @@ impl AppStateInner {
             self.undo
                 .push_clip_entry(entry, &next.document, &next.source);
         }
-        Ok(Some(self.install_clip(next)))
+        Ok(Some(self.install_clip(next, delta.as_ref())))
     }
     pub(super) fn undo_clip_step(&mut self) -> Result<(String, super::PreviousDocument), String> {
         let batch = self.transaction.as_mut().ok_or("no active transaction")?;
@@ -865,11 +899,15 @@ impl AppStateInner {
         }
         batch.clip_entry = Some(entry);
         let label = batch.label.clone();
-        let previous = self.install_clip(candidate);
+        let previous = self.install_clip(candidate, None);
         Ok((label, previous))
     }
 
-    fn install_clip(&mut self, next: Candidate) -> super::PreviousDocument {
+    fn install_clip(
+        &mut self,
+        next: Candidate,
+        delta: Option<&ScoreDelta>,
+    ) -> super::PreviousDocument {
         let high_water = self
             .authored
             .as_ref()
@@ -889,7 +927,7 @@ impl AppStateInner {
         if let Some(document) = &mut self.authored {
             document.project.identity_high_water = high_water;
         }
-        self.resync_after_history();
+        self.resync_after_document_edit(delta.map(|delta| (&previous.project, delta)));
         if let Some(batch) = &mut self.transaction
             && batch.clip_entry.is_none()
         {
@@ -910,7 +948,7 @@ impl AppStateInner {
             self.authored.as_ref().ok_or("Workspace changed")?,
             &self.dsl_source,
         )?;
-        let previous = self.install_clip(candidate);
+        let previous = self.install_clip(candidate, None);
         // Only committed history restores may clear the edit's dirty flag.
         // Transactions, recovery and discard have their own policy.
         self.dirty = !self

@@ -8,7 +8,7 @@ use crate::resample::ResampleQuality;
 
 mod linked;
 mod rate;
-pub use rate::check_transposition_changes;
+pub use rate::{check_transposition_changes, check_transposition_changes_for_tracks};
 
 /// Bumped whenever the stretch DSP changes, so old derived entries are ignored.
 pub const ALGO_VERSION: u32 = 9;

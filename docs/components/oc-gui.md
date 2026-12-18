@@ -350,3 +350,12 @@ after 30 seconds. A one-use ticket links that decision to the prepared placement
 save and workspace epochs at publication. Sample Add adopts the copy and any
 credit file with one placement and undo entry. The market pull index records
 standalone pulls.
+
+### Playback after a clip edit
+
+A score delta invalidates the affected rendered tracks and their mix. A loaded
+arrangement can accept the existing mixer or chain update when that update
+covers every changed field. A route change, a combined mixer and chain edit,
+a topology change or a live CLAP instrument requires a reload. A pending
+chain edit must land before the mixer can advance the worker's baseline.
+Preview and solo retain their own playback scopes.

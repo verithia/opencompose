@@ -4455,3 +4455,86 @@ fn retired_pair_keeps_the_unchanged_ring_and_the_new_prefix() {
     assert_eq!(out, [0.75; 8]);
     assert_eq!((pair.a.timeline_frames(), pair.b.timeline_frames()), (4, 4));
 }
+
+#[test]
+fn clip_edit_keeps_unchanged_render_cache_tracks_until_a_global_change() {
+    let mut previous = native_test_project();
+    let mut second = previous.tracks[0].clone();
+    second.name = "second".into();
+    previous.tracks.push(second);
+    let mut audio = AudioState::new();
+    audio.set_automatic_preload(false);
+    audio.sample_rate = 8000;
+    audio
+        .render_for_playback(&previous, &mut std::collections::HashMap::new())
+        .unwrap();
+    let cache = audio.render_cache.as_ref().unwrap();
+    assert!(cache.get_track_buffer(0).is_some());
+    let clean = cache.get_track_buffer(1).unwrap().to_vec();
+
+    let mut next = previous.clone();
+    next.tracks[0].phrases[0].events[0].velocity = Some(64);
+    audio.refresh_edited_clip_graph(&previous, &next, &ScoreDelta::between(&previous, &next));
+    let cache = audio.render_cache.as_ref().unwrap();
+    assert!(audio.render_dirty && cache.is_dirty());
+    assert!(cache.get_track_buffer(0).is_none());
+    assert_eq!(cache.get_track_buffer(1), Some(clean.as_slice()));
+
+    let mut retimed = next.clone();
+    retimed.properties.tempo = 90.0;
+    audio.refresh_edited_clip_graph(&next, &retimed, &ScoreDelta::between(&next, &retimed));
+    assert!(
+        audio
+            .render_cache
+            .as_ref()
+            .unwrap()
+            .get_track_buffer(1)
+            .is_none()
+    );
+}
+
+#[test]
+fn live_clip_edits_patch_mixer_and_chains_but_reload_a_combined_edit() {
+    let previous = chain_drag_project(1.0);
+    let clock = oc_dsl::timing::ProjectClock::new(&previous.properties).unwrap();
+    let mut audio = AudioState::new();
+    audio.simulate_output = true;
+    audio.sample_rate = 8000;
+    audio
+        .play(&previous, &mut std::collections::HashMap::new())
+        .unwrap();
+    wait_for_audio(|| {
+        audio.transport_snapshot(&clock).unwrap();
+        audio.loaded_clip_arrangement()
+    });
+    let playback = Arc::clone(&audio.render_thread.as_ref().unwrap().playback);
+    let loads = playback.project_loads.load(Ordering::Acquire);
+    let sources = playback.instrument_instantiations.load(Ordering::Acquire);
+
+    let mut mixer = previous.clone();
+    mixer.tracks[0].mix.volume_db = -6.0;
+    audio.refresh_edited_clip_graph(&previous, &mixer, &ScoreDelta::between(&previous, &mixer));
+    assert!(!audio.load_queued);
+    assert!(!audio.render_dirty);
+
+    let mut chains = chain_drag_project(0.4);
+    chains.tracks[0].mix.volume_db = -6.0;
+    audio.refresh_edited_clip_graph(&mixer, &chains, &ScoreDelta::between(&mixer, &chains));
+    wait_for_audio(|| playback.chain_applied.load(Ordering::Acquire) == 1);
+    assert_eq!(playback.chain_patches.load(Ordering::Acquire), 1);
+    assert_eq!(playback.project_loads.load(Ordering::Acquire), loads);
+    assert_eq!(
+        playback.instrument_instantiations.load(Ordering::Acquire),
+        sources
+    );
+
+    let mut combined = chain_drag_project(0.7);
+    combined.tracks[0].mix.volume_db = -3.0;
+    audio.refresh_edited_clip_graph(&chains, &combined, &ScoreDelta::between(&chains, &combined));
+    assert!(audio.load_queued);
+    assert_eq!(
+        audio.last_queued.as_ref().unwrap().tracks[0].mix.volume_db,
+        -3.0
+    );
+    audio.reset_project();
+}

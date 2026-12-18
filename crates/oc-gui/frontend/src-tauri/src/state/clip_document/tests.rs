@@ -272,7 +272,7 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
     inner
         .undo
         .push_clip_entry(legacy, &next.document, &next.source);
-    inner.install_clip(next);
+    inner.install_clip(next, None);
     inner.try_sync_history().unwrap();
     let (anchor, _) = checkpoint(inner.undo.journal.as_ref().unwrap().head().unwrap()).unwrap();
     assert!(inner.undo.journal.as_ref().unwrap().head().unwrap().len() < 100);
@@ -403,7 +403,7 @@ fn clip_journal_refuses_a_snapshot_that_disagrees_with_its_delta() {
         .clip_entry((&old, SONG), (&next.document, &source), edit())
         .unwrap();
     inner.undo.push_clip_entry(entry, &old, SONG);
-    inner.install_clip(next);
+    inner.install_clip(next, None);
     inner.try_sync_history().unwrap();
 
     let journal = Journal::open(&path).unwrap();

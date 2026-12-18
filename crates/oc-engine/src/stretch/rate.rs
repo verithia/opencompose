@@ -11,12 +11,22 @@ pub fn check_transposition_changes(
     next: &oc_dsl::ast::Project,
     sample_rate: u32,
 ) -> Result<(), String> {
+    check_transposition_changes_for_tracks(previous, &next.tracks, sample_rate)
+}
+
+/// Check selected next tracks. The previous score still supplies unchanged
+/// occurrence identities, including clips that moved to another track.
+pub fn check_transposition_changes_for_tracks<'a>(
+    previous: &oc_dsl::ast::Project,
+    next: impl IntoIterator<Item = &'a oc_dsl::ast::Track>,
+    sample_rate: u32,
+) -> Result<(), String> {
     use std::collections::HashMap;
     let mut previous_clips = None;
     for clip in transposed(next) {
         if let Err(error) = plan(clip, sample_rate, clip.stretch) {
             let before = previous_clips.get_or_insert_with(|| {
-                transposed(previous)
+                transposed(&previous.tracks)
                     .map(|c| (c.name.as_str(), c))
                     .collect::<HashMap<_, _>>()
             });
@@ -35,10 +45,11 @@ pub fn check_transposition_changes(
     Ok(())
 }
 
-fn transposed(project: &oc_dsl::ast::Project) -> impl Iterator<Item = &AudioClip> {
-    project
-        .tracks
-        .iter()
+fn transposed<'a>(
+    tracks: impl IntoIterator<Item = &'a oc_dsl::ast::Track>,
+) -> impl Iterator<Item = &'a AudioClip> {
+    tracks
+        .into_iter()
         .flat_map(|track| track.audio_clips())
         .filter(|clip| {
             clip.pitch != 0.0

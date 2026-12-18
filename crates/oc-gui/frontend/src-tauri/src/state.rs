@@ -1930,6 +1930,13 @@ impl AppStateInner {
     /// Rebuild the DSL and the audio graph after history restored the project,
     /// without recording a new undo entry.
     pub fn resync_after_history(&mut self) {
+        self.resync_after_document_edit(None);
+    }
+
+    fn resync_after_document_edit(
+        &mut self,
+        edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
+    ) {
         self.audio.retire_owned_effect_touches();
         self.audio.end_live_synth();
         self.audio.resource_root = self
@@ -1942,11 +1949,15 @@ impl AppStateInner {
             self.dsl_source = oc_dsl::serialize(&self.project);
         }
         self.dirty = true;
-        self.refresh_history_audio();
+        self.refresh_document_audio(edit);
         self.bump_revision();
     }
 
-    fn refresh_history_audio(&mut self) {
+    fn refresh_document_audio(
+        &mut self,
+        edit: Option<(&ast::Project, &oc_dsl::authored::lowering::ScoreDelta)>,
+    ) {
+        let edit = edit.filter(|_| self.audio.clip_track_solo.is_none());
         if let Some(document) = &self.authored {
             self.audio
                 .refresh_clip_track_solo(&document.project, &self.project);
@@ -1957,7 +1968,12 @@ impl AppStateInner {
             self.retire_authored_audition();
             self.audio.reset_project();
         } else if self.authored.is_some() {
-            self.audio.refresh_clip_graph(&self.project);
+            if let Some((previous, delta)) = edit {
+                self.audio
+                    .refresh_edited_clip_graph(previous, &self.project, delta);
+            } else {
+                self.audio.refresh_clip_graph(&self.project);
+            }
         } else {
             self.audio.mark_dirty();
             self.audio.preload_project(&self.project);
@@ -2183,7 +2199,7 @@ impl AppStateInner {
             .as_deref()
             .and_then(std::path::Path::parent)
             .map(std::path::Path::to_path_buf);
-        self.refresh_history_audio();
+        self.refresh_document_audio(None);
         if transaction.changed {
             self.bump_revision();
             // The restored project is the pre-batch state, so its render fits again.
