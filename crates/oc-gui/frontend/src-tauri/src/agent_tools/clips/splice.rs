@@ -2,7 +2,8 @@
 //! Session IDs survive moves and copies. Parser IDs index only their own text,
 //! so the bridge between snapshots is the placement's current ordinal.
 use super::Issue;
-use crate::state::clip_document::SourcePatch;
+pub(super) use crate::state::clip_document::missing_source_owner as missing;
+use crate::state::clip_document::{SourcePatch, track_block, track_blocks};
 use oc_dsl::authored::{
     ClipContent, Document, Line, OutputMix, OwnedEditSession, Placement, Project, SourceTree,
     parse_document, scan_source, serialize_placement,
@@ -18,13 +19,6 @@ pub(crate) use mixer::{MixOwner, mix_patch, mix_property};
 mod tests;
 #[cfg(test)]
 mod track_move_tests;
-
-pub(super) fn missing() -> Issue {
-    Issue::refusal(
-        "clip.source",
-        "Could not locate this edit in the current source.",
-    )
-}
 
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
     let at = doc.lines.get(id as usize - 1).ok_or_else(missing)?.start();
@@ -46,16 +40,6 @@ fn master_line<'a>(doc: &'a Document<'_>) -> Option<&'a Line<'a>> {
         line.header_range()
             .is_some_and(|range| &doc.source.text[range] == "@master")
     })
-}
-
-fn track_blocks<'a>(tree: &'a SourceTree<'a>) -> impl Iterator<Item = &'a Line<'a>> {
-    tree.blocks
-        .iter()
-        .filter(|row| row.text.split_whitespace().next() == Some("@track"))
-}
-
-fn track_block<'a>(tree: &'a SourceTree<'a>, index: usize) -> Option<&'a Line<'a>> {
-    track_blocks(tree).nth(index)
 }
 
 fn placed(project: &Project, mut index: usize) -> Result<(usize, &Placement), Issue> {
@@ -90,32 +74,6 @@ fn placement_line<'a>(
         })
         .nth(index)
         .ok_or_else(missing)
-}
-
-pub(crate) fn set_mute(
-    source: &str,
-    reader: Option<&OwnedEditSession>,
-    row: usize,
-    slot: usize,
-    muted: bool,
-) -> Result<SourcePatch, Issue> {
-    let tree;
-    let header = reader.and_then(|r| r.placement_header(row, slot));
-    let line = match &header {
-        Some(line) => line,
-        None => {
-            tree = scan_source(source)?;
-            track_block(&tree, row)
-                .ok_or_else(missing)?
-                .children
-                .iter()
-                .filter(|line| line.is_track_placement())
-                .nth(slot)
-                .ok_or_else(missing)?
-        }
-    };
-    let (span, text) = line.placement_mute_edit(muted).ok_or_else(missing)?;
-    SourcePatch::new(source, vec![(span, text.into())]).ok_or_else(missing)
 }
 
 type Patch = (Range<usize>, String);

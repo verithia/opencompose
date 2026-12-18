@@ -382,11 +382,12 @@ fn publishable(
     if let Some(session) = previous
         && let Some(reader) = session.readback(text)
         && let Some(patch) = mix_patch(reader, &project, owner, key)
-        && let Some(next) = match owner {
-            MixOwner::Bus(index) => Candidate::from_bus_mix(&project, session, &patch, index),
-            MixOwner::Sample(index) => Candidate::from_local_clip(&project, session, &patch, index),
+        && let Some(target) = match owner {
+            MixOwner::Bus(index) => Some(oc_dsl::authored::EditOwner::Bus(index)),
+            MixOwner::Sample(index) => Some(oc_dsl::authored::EditOwner::Clip(index)),
             MixOwner::Master => None,
         }
+        && let Some(next) = Candidate::from_subtree(&project, session, &patch, target, None)
     {
         return Ok(Some(next));
     }

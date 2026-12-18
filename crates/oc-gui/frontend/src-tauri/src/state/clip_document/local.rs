@@ -137,7 +137,6 @@ impl ClipSession {
 use authored::EditOwner as Owner;
 trait LocalOwner {
     fn write(self, p: &authored::Project) -> Option<String>;
-    fn refreshed(self, old: &authored::Project, new: &authored::Project) -> Option<bool>;
 }
 impl LocalOwner for Owner {
     fn write(self, p: &authored::Project) -> Option<String> {
@@ -152,18 +151,6 @@ impl LocalOwner for Owner {
             }
         }
         .ok()
-    }
-
-    fn refreshed(self, old: &authored::Project, new: &authored::Project) -> Option<bool> {
-        use authored::Shared;
-        Some(match self {
-            Self::Bus(i) => !Shared::ptr_eq(old.buses.get(i)?, new.buses.get(i)?),
-            Self::Clip(i) => !Shared::ptr_eq(old.clips.get(i)?, new.clips.get(i)?),
-            Self::Track(i) => !Shared::ptr_eq(old.tracks.get(i)?, new.tracks.get(i)?),
-            Self::Tracks(a, b) => {
-                Self::Track(a).refreshed(old, new)? && Self::Track(b).refreshed(old, new)?
-            }
-        })
     }
 }
 
@@ -245,7 +232,6 @@ impl Candidate {
     pub(crate) fn from_pair_deferred(
         staged: authored::ops::Deferred<'_>,
         previous: &ClipSession,
-        original: &authored::Project,
         row: usize,
         to: usize,
         changes: Vec<(std::ops::Range<usize>, String)>,
@@ -256,7 +242,6 @@ impl Candidate {
         Self::from_transfer(
             staged.into_validated(),
             previous,
-            original,
             row.min(to),
             row.max(to),
             [(remove.0.clone(), &remove.1), (insert.0.clone(), &insert.1)],
@@ -264,15 +249,14 @@ impl Candidate {
     }
 
     fn from_transfer(
-        checked: Checked,
+        mut checked: Checked,
         previous: &ClipSession,
-        original: &authored::Project,
         a: usize,
         b: usize,
         mut changes: [(std::ops::Range<usize>, &str); 2],
     ) -> Option<Self> {
         let old = &previous.snapshot.as_ref()?.reader;
-        let (from, to) = authored::track_move_slots(original, checked.project(), a, b)?;
+        let (from, to) = checked.track_move_slots(previous, a, b)?;
         // History uses byte order. The reader always applies removal first.
         let from_first = old.owner_range(Owner::Track(from.0))?.start
             < old.owner_range(Owner::Track(to.0))?.start;
@@ -304,13 +288,13 @@ impl Candidate {
                 && let [first, second] = ranges.as_slice()
                 && let Some(left) = source.get(first.1.clone())
                 && let Some(right) = source.get(second.1.clone())
-                && let Ok(checked) = Checked::from_track_transfer(project.clone(), session, *a, *b)
+                && let Ok(checked) =
+                    Checked::from_subtree(project.clone(), session, Owner::Tracks(*a, *b))
             {
                 delta::check_watermark(checked.last_id())?;
                 if let Some(next) = Self::from_transfer(
                     checked,
                     session,
-                    &current.project,
                     *a,
                     *b,
                     [(first.0.clone(), left), (second.0.clone(), right)],
@@ -349,23 +333,9 @@ impl Candidate {
                 replacement: fragment.to_owned(),
                 ranges,
             };
-            let checked = match owner {
-                Owner::Tracks(..) => {
-                    return super::history::prepare_step(
-                        current,
-                        text,
-                        project,
-                        source.into_complete(text),
-                    );
-                }
-                Owner::Track(i) => Checked::from_track_header(project.clone(), session, i)
-                    .or_else(|p| Checked::new(*p)),
-                Owner::Bus(i) => Checked::from_bus_edit(project.clone(), session, i)
-                    .or_else(|p| Checked::new(*p)),
-                Owner::Clip(i) => Checked::from_clip_edit(project.clone(), session, i)
-                    .or_else(|p| Checked::new(*p)),
-            }
-            .map_err(|_| "Invalid history project")?;
+            let checked = Checked::from_subtree(project.clone(), session, owner)
+                .or_else(|p| Checked::new(*p))
+                .map_err(|_| "Invalid history project")?;
             delta::check_watermark(checked.last_id())?;
             if let Some(next) = Self::from_patch(checked, session, &patch, owner, slot) {
                 return Ok(next);
@@ -391,36 +361,25 @@ impl Candidate {
         }
     }
 
-    pub(crate) fn from_bus_mix(
+    /// Typed editor and tool actions describe the changed declaration and
+    /// exact byte spans. The candidate owns verification and publication.
+    pub(crate) fn from_subtree(
         project: &authored::Project,
         previous: &ClipSession,
         patch: &SourcePatch,
-        index: usize,
+        owner: Owner,
+        slot: Option<usize>,
     ) -> Option<Self> {
-        Self::from_patch(
-            Checked::from_bus_edit(project.clone(), previous, index).ok()?,
-            previous,
-            patch,
-            Owner::Bus(index),
-            None,
-        )
-    }
-
-    pub(crate) fn from_local_clip(
-        project: &authored::Project,
-        previous: &ClipSession,
-        patch: &SourcePatch,
-        index: usize,
-    ) -> Option<Self> {
-        Self::from_patch(
-            Checked::from_clip_edit(project.clone(), previous, index)
-                .or_else(|p| Checked::new(*p))
-                .ok()?,
-            previous,
-            patch,
-            Owner::Clip(index),
-            None,
-        )
+        let checked = match Checked::from_subtree(project.clone(), previous, owner) {
+            Ok(checked) => checked,
+            // New local IDs can require a full watermark walk. A change in
+            // bus topology or a row transfer needs the structural path.
+            Err(project) if matches!(owner, Owner::Clip(_) | Owner::Track(_)) => {
+                Checked::new(*project).ok()?
+            }
+            Err(_) => return None,
+        };
+        Self::from_patch(checked, previous, patch, owner, slot)
     }
 
     #[cfg(test)]
@@ -435,24 +394,6 @@ impl Candidate {
             previous,
             &source,
             Owner::Track(index),
-        )
-    }
-
-    pub(crate) fn from_track_patch(
-        project: &authored::Project,
-        previous: &ClipSession,
-        patch: &SourcePatch,
-        index: usize,
-        slot: Option<usize>,
-    ) -> Option<Self> {
-        Self::from_patch(
-            Checked::from_track_header(project.clone(), previous, index)
-                .or_else(|p| Checked::new(*p))
-                .ok()?,
-            previous,
-            patch,
-            Owner::Track(index),
-            slot,
         )
     }
 
@@ -479,11 +420,7 @@ impl Candidate {
         owner: Owner,
         slot: Option<usize>,
     ) -> Option<Self> {
-        let reader = previous
-            .snapshot
-            .as_ref()?
-            .reader
-            .refresh_splice(patch.old.clone(), &patch.replacement)?;
+        let reader = patch.refresh(&previous.snapshot.as_ref()?.reader)?;
         Self::finish_local(checked, previous, reader, owner, slot, Some(&patch.ranges))
     }
 
@@ -509,7 +446,9 @@ impl Candidate {
                     .position(|(a, b)| !authored::Shared::ptr_eq(a, b))
                     .map(Owner::Track)
             })?;
-        let checked = Checked::new(project.clone()).ok()?;
+        let checked = Checked::from_subtree(project.clone(), session, owner)
+            .or_else(|project| Checked::new(*project))
+            .ok()?;
         super::delta::check_watermark(checked.last_id()).ok()?;
         Self::from_local(checked, session, source, owner)
     }
@@ -532,15 +471,11 @@ impl Candidate {
         slot: Option<usize>,
         ranges: Option<&[SourceEdit]>,
     ) -> Option<Self> {
-        if !previous.covers_local_edit(checked.project(), owner) {
-            return None;
-        }
         let old = previous.snapshot.as_ref()?;
-        // Verify every affected declaration,
-        // then compare the canonical owner, including signed zeros.
-        if !owner.refreshed(old.reader.project(), reader.project())? {
+        if !reader.refreshed_from(&old.reader, owner) || !checked.covers_subtree(previous, owner) {
             return None;
         }
+        // Verify the refreshed declarations against the typed edit, including signed zeros.
         let after = owner.write(reader.project())?;
         if after != owner.write(checked.project())? {
             return None;

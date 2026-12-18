@@ -215,11 +215,11 @@ mod tests {
                 changes.push((at..at, ", mute".into()));
             }
             let patch = SourcePatch::new(SONG, changes).unwrap();
-            let next = Candidate::from_track_patch(
+            let next = Candidate::from_subtree(
                 &project,
                 current.session.as_ref().unwrap(),
                 &patch,
-                0,
+                oc_dsl::authored::EditOwner::Track(0),
                 (!disjoint).then_some(0),
             )
             .unwrap();

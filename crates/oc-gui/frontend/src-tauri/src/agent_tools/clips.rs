@@ -4,7 +4,10 @@ use super::warnings::WarningPage;
 use crate::{
     state::{
         AppState, AppStateInner, UndoEdit, UndoScope,
-        clip_document::{Candidate, ClipDocument, ClipSession, Issue, PlaybackGap},
+        clip_document::{
+            Candidate, ClipDocument, ClipSession, Issue, PlacementMuteError, PlaybackGap,
+            StagedPlacementMute, stage_placement_mute,
+        },
     },
     tool_registry::{
         ToolId,
@@ -28,7 +31,7 @@ mod splice;
 mod targets;
 pub(crate) use splice::{MixOwner, copy_control_targets, mix_patch, mix_property};
 pub(crate) use splice::{
-    append_definitions, append_placement, insert_track, isolate, labels, set_mute, track_metadata,
+    append_definitions, append_placement, insert_track, isolate, labels, track_metadata,
 };
 pub(crate) use targets::TargetIndex;
 #[cfg(test)]
@@ -206,40 +209,30 @@ impl ClipOperation {
             }
             (Action::Mute | Action::Unmute, None, None, None, None, None) => {
                 let muted = matches!(self.action, Action::Mute);
-                let local = session.filter(|session| {
-                    P::LOCAL
-                        && session.last_id_for(&project).is_some()
-                        && session.readback(source).is_some()
-                });
-                let (row, slot) =
-                    ClipSession::placement_slot(local, &project, id).ok_or_else(splice::missing)?;
-                let placement = &project.tracks[row].placements[slot];
-                if placement.muted == muted {
-                    if let Some(warnings) = local.and_then(ClipSession::installed_warnings) {
-                        return Ok(PlacementEdit::Unchanged(warnings));
-                    }
-                    return Candidate::from_splice(project, source.to_owned())
-                        .map(PlacementEdit::prepared);
-                }
-                project.tracks[row].make_mut().placements[slot].muted = muted;
-                project.revision = project.revision.checked_add(1).ok_or_else(|| {
-                    Issue::refusal("clip.operation", "Placement revision overflow.")
-                })?;
-                let text = set_mute(
+                let staged = stage_placement_mute(
+                    &mut project,
+                    session.filter(|_| P::LOCAL),
                     source,
-                    local.and_then(|s| s.readback(source)),
-                    row,
-                    slot,
+                    id,
                     muted,
-                )?;
-                if let Some(session) = local
-                    && let Some(next) =
-                        Candidate::from_track_patch(&project, session, &text, row, Some(slot))
-                {
-                    return Ok(PlacementEdit::prepared(next));
-                }
-                return Candidate::from_splice_reusing(project, proof, text.render(source))
-                    .map(PlacementEdit::prepared);
+                )
+                .map_err(|error| match error {
+                    PlacementMuteError::Missing => splice::missing(),
+                    PlacementMuteError::Revision => {
+                        Issue::refusal("clip.operation", "Placement revision overflow.")
+                    }
+                    PlacementMuteError::Edit(issue) => issue,
+                })?;
+                return match staged {
+                    StagedPlacementMute::Changed(next) => Ok(PlacementEdit::Prepared(next)),
+                    StagedPlacementMute::Unchanged(session) => {
+                        if let Some(warnings) = session.and_then(ClipSession::installed_warnings) {
+                            return Ok(PlacementEdit::Unchanged(warnings));
+                        }
+                        Candidate::from_splice(project, source.to_owned())
+                            .map(PlacementEdit::prepared)
+                    }
+                };
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
@@ -307,7 +300,7 @@ impl ClipOperation {
             let after = next.tracks[to].placements.last().filter(|p| p.id == id)?;
             let changes =
                 splice::move_local_placement(readback, (row, slot), to, next, after).ok()?;
-            return Candidate::from_pair_deferred(staged, session, original, row, to, changes);
+            return Candidate::from_pair_deferred(staged, session, row, to, changes);
         }
         let after = next.tracks.get(row)?.placements.get(slot)?;
         if after.id != before.id {

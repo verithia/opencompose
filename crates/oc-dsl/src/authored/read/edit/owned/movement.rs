@@ -1,12 +1,13 @@
 //! A placement transfer is one publication. Transport its parser slots with
 //! its subtree, so groups and inline references remain bound across rows.
 use super::*;
+use crate::authored::session::TrackMoveSlots;
 
 #[derive(Debug)]
 pub(super) struct Transfer {
     previous: Weak<()>,
     rows: [usize; 2],
-    destination: (usize, usize),
+    slots: TrackMoveSlots,
     changes: [(Range<usize>, Range<usize>); 2],
 }
 
@@ -103,7 +104,20 @@ impl OwnedEditSession {
     /// Destination row and slot verified by the most recent two-row transfer.
     /// Resolve the live placement ID there, independently of the parser IDs.
     pub fn transfer_destination(&self) -> Option<(usize, usize)> {
-        Some(self.0.transfer.as_ref()?.destination)
+        Some(self.0.transfer.as_ref()?.slots.1)
+    }
+
+    /// The removal and insertion slots verified against this exact base.
+    pub(in crate::authored) fn transfer_slots_from(
+        &self,
+        previous: &Self,
+        first: usize,
+        second: usize,
+    ) -> Option<TrackMoveSlots> {
+        let transfer = self.0.transfer.as_ref()?;
+        transfer
+            .matches(previous, first, second)
+            .then_some(transfer.slots)
     }
 
     /// Exact old and new byte ranges of a row in a two-row transfer.
@@ -180,6 +194,10 @@ impl OwnedEditSession {
         let intermediate = self.refresh_part(removed, remainder, Some(left), final_len)?;
         let mut next =
             intermediate.refresh_in_place(new_range(insert_at, inserted.len())?, content, right)?;
+        let slots = track_move_slots(self.project(), next.project(), a, b)?;
+        if slots != (from, to) {
+            return None;
+        }
         let snapshot = Arc::get_mut(&mut next.0)?;
         let moved = Arc::make_mut(&mut snapshot.slots.moved);
         for i in blocks {
@@ -195,14 +213,13 @@ impl OwnedEditSession {
         snapshot.transfer = Some(Transfer {
             previous: Arc::downgrade(&self.0.identity),
             rows: [a, b],
-            destination: to,
+            slots,
             changes: if from.0 == a {
                 [change_from, change_to]
             } else {
                 [change_to, change_from]
             },
         });
-        let slots = track_move_slots(self.project(), next.project(), a, b)?;
-        (slots == (from, to)).then_some(next)
+        Some(next)
     }
 }

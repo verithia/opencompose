@@ -2370,6 +2370,7 @@ fn check_move_and_history(across: bool) {
         agent_tools::clips::{Action, ClipOperation},
         tool_registry::arguments::ProjectRevision,
     };
+    use oc_dsl::probe::{self, Stage};
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::new();
     let mut inner = state.lock_inner();
@@ -2480,9 +2481,12 @@ fn check_move_and_history(across: bool) {
             "step {step}: {counts:?}"
         );
         assert!(scope.parsed_bytes() < 1024, "step {step}: {counts:?}");
-        if step < 2 {
-            assert_eq!(counts.identity_walks, 0, "step {step}");
-        }
+        assert_eq!(counts.identity_walks, 0, "step {step}");
+        assert_eq!(
+            scope.work(Stage::RetainedOwners),
+            usize::from(probe::ENABLED),
+            "step {step}"
+        );
         // A cold parse numbers placements in row order. Retain live IDs
         // for the reference lowering so generated performance names match.
         let reference = Candidate::from_splice(

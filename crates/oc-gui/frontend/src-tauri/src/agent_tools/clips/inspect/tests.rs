@@ -486,6 +486,8 @@ fn target_index_follows_edits_history_and_document_replacement() {
 
 #[test]
 fn scoped_agent_edits_reuse_the_installed_source_reader() {
+    use oc_dsl::probe::{self, Stage};
+
     let state = state();
     let clip_id = state.lock_inner().authored.as_ref().unwrap().project.clips[0].id;
     let path = format!("clip:{}", clip_id.0);
@@ -537,6 +539,10 @@ fn scoped_agent_edits_reuse_the_installed_source_reader() {
     );
     assert_eq!(valid["valid"], true, "{valid}");
     assert_eq!(scope.counts().parses, usize::from(cfg!(debug_assertions)));
+    assert_eq!(
+        scope.work(Stage::RetainedOwners),
+        usize::from(probe::ENABLED)
+    );
     drop(scope);
 
     let scope = oc_dsl::probe::scope();
@@ -547,6 +553,10 @@ fn scoped_agent_edits_reuse_the_installed_source_reader() {
     );
     assert_eq!(edit["ok"], true, "{edit}");
     assert_eq!(scope.counts().parses, usize::from(cfg!(debug_assertions)));
+    assert_eq!(
+        scope.work(Stage::RetainedOwners),
+        usize::from(probe::ENABLED)
+    );
     assert!(oc_dsl::authored::Shared::ptr_eq(
         &untouched,
         &untouched_definition(),

@@ -84,8 +84,14 @@ impl Project {
         Ok(())
     }
 
-    pub(in crate::authored) fn check_placement_pass(&self, range: &ProjectRange) -> Check {
-        check_pass(&self.checked_clock_reader()?, range)
+    /// A local edit can change several passes under the same clock. Build
+    /// the clock only if a pass changes and share it across those checks.
+    pub(in crate::authored) fn placement_pass_checker(&self) -> impl FnMut(&ProjectRange) -> Check {
+        let mut reader = None;
+        move |range| {
+            let clock = reader.get_or_insert_with(|| self.checked_clock_reader());
+            check_pass(clock.as_ref().map_err(|&error| error)?, range)
+        }
     }
 
     fn checked_clock_reader(&self) -> Result<Reader, &'static str> {

@@ -2,7 +2,10 @@
 //! exposing them to editors or resolving a name for the canonical writer.
 use super::*;
 use crate::{ast::PitchBendValue, midi};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Weak},
+};
 
 pub(super) type Check = Result<(), &'static str>;
 
@@ -419,7 +422,7 @@ impl Project {
 /// and allocation watermark may change without invalidating the walk.
 #[derive(Clone)]
 pub struct SessionProof {
-    checked: Project,
+    checked: Arc<Project>,
     ids: u64,
     /// Instrument performances lowered for the checked declarations.
     pub(crate) lowering: super::lowering::LoweringCache,
@@ -435,7 +438,7 @@ impl std::fmt::Debug for SessionProof {
 }
 
 /// The shared declarations that a local edit is allowed to replace.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditOwner {
     /// A move between distinct rows, ordered by row index in both directions.
     Tracks(usize, usize),
@@ -444,7 +447,43 @@ pub enum EditOwner {
     Bus(usize),
 }
 
+pub(super) type TrackMoveSlots = ((usize, usize), (usize, usize));
+
+/// Evidence tied to one immutable base and one checked candidate. A weak
+/// reference identifies the allocation without retaining a project version.
+#[derive(Debug)]
+pub(super) struct SubtreeProof {
+    base: Weak<Project>,
+    owner: EditOwner,
+    pub(super) transfer: Option<TrackMoveSlots>,
+}
+
+impl SubtreeProof {
+    pub(super) fn matches(&self, base: &SessionProof, owner: EditOwner) -> bool {
+        self.owner == owner && std::ptr::eq(self.base.as_ptr(), Arc::as_ptr(&base.checked))
+    }
+}
+
 impl SessionProof {
+    pub(super) fn subtree_proof(&self, owner: EditOwner) -> SubtreeProof {
+        SubtreeProof {
+            base: Arc::downgrade(&self.checked),
+            owner,
+            transfer: None,
+        }
+    }
+
+    /// Reconciliation copies this exact base and replaces only its named
+    /// owner. Check the retained declarations here, while the owner is intact.
+    pub(super) fn reconciliation_base(
+        &self,
+        previous: &Project,
+        owner: EditOwner,
+    ) -> Option<(u64, SubtreeProof)> {
+        self.covers_retained_owners(previous, &[], &[], &[])
+            .then(|| (self.ids, self.subtree_proof(owner)))
+    }
+
     /// Require the original handles outside the edited slots. Value equality
     /// alone would admit other edits such as a change from 0 to -0.
     pub fn covers_local_edit(&self, project: &Project, owner: EditOwner) -> bool {
@@ -474,6 +513,7 @@ impl SessionProof {
                     .enumerate()
                     .all(|(i, (a, b))| slots.contains(&i) || Shared::ptr_eq(a, b))
         }
+        crate::probe::record(crate::probe::Stage::RetainedOwners);
         let a = &self.checked;
         a.same_unshared(project)
             && a.same_metadata_spelling(project)
@@ -488,11 +528,23 @@ impl SessionProof {
         project: &Project,
         first: usize,
         second: usize,
-    ) -> Option<((usize, usize), (usize, usize))> {
+    ) -> Option<TrackMoveSlots> {
         if !self.covers_retained_owners(project, &[], &[first, second], &[]) {
             return None;
         }
         track_move_slots(&self.checked, project, first, second)
+    }
+
+    pub(super) fn track_transfer_scope(
+        &self,
+        project: &Project,
+        first: usize,
+        second: usize,
+    ) -> Option<SubtreeProof> {
+        let transfer = self.covered_track_move(project, first, second)?;
+        let mut scope = self.subtree_proof(EditOwner::Tracks(first, second));
+        scope.transfer = Some(transfer);
+        Some(scope)
     }
 
     pub(super) fn track_transfer_ids(
@@ -500,12 +552,13 @@ impl SessionProof {
         project: &Project,
         first: usize,
         second: usize,
-    ) -> Option<u64> {
-        let (_, (row, slot)) = self.covered_track_move(project, first, second)?;
+    ) -> Option<(u64, SubtreeProof)> {
+        let scope = self.track_transfer_scope(project, first, second)?;
+        let (_, (row, slot)) = scope.transfer?;
         let placement = project.tracks.get(row)?.placements.get(slot)?;
-        project.check_placement_pass(&placement.pass).ok()?;
+        project.placement_pass_checker()(&placement.pass).ok()?;
         (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
-            .then_some(self.ids)
+            .then_some((self.ids, scope))
     }
 
     /// Walk the project once.
@@ -516,7 +569,7 @@ impl SessionProof {
 
     pub(crate) fn from_walk(project: &Project, ids: u64) -> Self {
         Self {
-            checked: project.clone(),
+            checked: Arc::new(project.clone()),
             ids,
             lowering: Default::default(),
         }
@@ -540,29 +593,29 @@ impl SessionProof {
         if old.id != new.id || old.name != new.name {
             return None;
         }
-        self.edited_owner_ids(project, EditOwner::Clip(index))
+        let owner = EditOwner::Clip(index);
+        let ids = self.reconciled_owner_ids(project, owner)?;
+        self.covers_local_edit(project, owner).then_some(ids)
     }
 
     pub(super) fn bus_edit_ids(&self, project: &Project, index: usize) -> Option<u64> {
         let owner = EditOwner::Bus(index);
-        if !self.covers_local_edit(project, owner) {
-            return None;
-        }
-        let old = &self.checked.buses[index];
-        let new = &project.buses[index];
+        let old = self.checked.buses.get(index)?;
+        let new = project.buses.get(index)?;
         if !same_bus_dependencies(old, new) {
             return None;
         }
-        mix(&new.mix).ok()?;
-        (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
-            .then_some(self.ids)
+        let ids = self.reconciled_owner_ids(project, owner)?;
+        self.covers_local_edit(project, owner).then_some(ids)
     }
 
-    /// Reuse the session walk after the caller establishes that links and
-    /// names shared with other owners still resolve.
-    pub(super) fn edited_owner_ids(&self, project: &Project, owner: EditOwner) -> Option<u64> {
-        if !self.covers_local_edit(project, owner) {
-            return None;
+    /// Check remapped IDs after the caller proves the other declarations
+    /// and the external bindings of the edited owner are retained.
+    pub(super) fn reconciled_owner_ids(&self, project: &Project, owner: EditOwner) -> Option<u64> {
+        if let EditOwner::Bus(index) = owner {
+            mix(&project.buses.get(index)?.mix).ok()?;
+            return (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
+                .then_some(self.ids);
         }
         let after = project.checked_owner_ids(owner).ok()?;
         let before = self.checked.checked_owner_ids(owner).ok()?;
@@ -584,19 +637,36 @@ impl SessionProof {
     }
 
     pub(super) fn track_header_ids(&self, project: &Project, row: usize) -> Option<u64> {
-        if !self.covers_local_edit(project, EditOwner::Track(row)) {
-            return None;
-        }
-        let old = &self.checked.tracks[row];
-        let new = &project.tracks[row];
+        self.track_ids(project, row, same_placement_before_mute)
+    }
+
+    // Undo and redo can restore a different pass without changing identities.
+    // Check only the new pass, keeping the narrow header API strict.
+    pub(super) fn track_edit_ids(&self, project: &Project, row: usize) -> Option<u64> {
+        let mut check_pass = project.placement_pass_checker();
+        self.track_ids(project, row, |a, b| {
+            same_placement_outside_pass(a, b) && (same_pass(a, b) || check_pass(&b.pass).is_ok())
+        })
+    }
+
+    fn track_ids(
+        &self,
+        project: &Project,
+        row: usize,
+        mut retains: impl FnMut(&Placement, &Placement) -> bool,
+    ) -> Option<u64> {
+        let old = self.checked.tracks.get(row)?;
+        let new = project.tracks.get(row)?;
         name(&new.name).ok()?;
-        (old.id == new.id
+        (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water
+            && old.id == new.id
             && old.placements.len() == new.placements.len()
             && old
                 .placements
                 .iter()
                 .zip(&new.placements)
-                .all(|(a, b)| same_placement_before_mute(a, b)))
+                .all(|(a, b)| retains(a, b))
+            && self.covers_local_edit(project, EditOwner::Track(row)))
         .then_some(self.ids)
     }
 
@@ -664,9 +734,11 @@ pub fn track_move_slots(
 }
 
 fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
-    same_placement_outside_pass(a, b)
-        && a.pass.start.same_spelling(&b.pass.start)
-        && a.pass.end.same_spelling(&b.pass.end)
+    same_placement_outside_pass(a, b) && same_pass(a, b)
+}
+
+fn same_pass(a: &Placement, b: &Placement) -> bool {
+    a.pass.start.same_spelling(&b.pass.start) && a.pass.end.same_spelling(&b.pass.end)
 }
 
 fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
@@ -1096,6 +1168,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn subtree_proof_requires_its_base_and_owner_and_reuses_the_sibling_check() {
+        use crate::probe::{self, Stage};
+        use lowering::Checked;
+
+        let base = parse("@clip c | length: q\n@track row\n  clip: c [0 - 1]").unwrap();
+        let proof = SessionProof::new(&base).unwrap();
+        let independent = SessionProof::new(&base).unwrap();
+        let owner = EditOwner::Clip(0);
+        let mut candidate = base.clone();
+        candidate.clips[0].make_mut().color = Some("red".into());
+
+        let work = probe::scope();
+        let checked = Checked::from_subtree(candidate.clone(), &proof, owner).unwrap();
+        assert!(checked.covers_subtree(&proof.clone(), owner));
+        assert!(!checked.covers_subtree(&independent, owner));
+        assert_eq!(
+            work.work(Stage::RetainedOwners),
+            usize::from(probe::ENABLED)
+        );
+        assert_eq!(work.counts().identity_walks, 0);
+        drop(work);
+
+        let unchanged = Checked::from_subtree(base.clone(), &proof, owner).unwrap();
+        assert!(proof.covers_local_edit(&base, EditOwner::Track(0)));
+        assert!(!unchanged.covers_subtree(&proof, EditOwner::Track(0)));
+
+        candidate.tracks[0].make_mut().muted = true;
+        let candidate = Checked::from_subtree(candidate, &proof, owner).unwrap_err();
+        let checked = Checked::new(*candidate).unwrap();
+        assert!(!checked.covers_subtree(&proof, owner));
+    }
+
+    #[test]
     fn local_clip_ids_reject_external_changes_and_colliding_ids() {
         let project = parse(
             "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
@@ -1207,10 +1312,16 @@ mod tests {
             panic!()
         };
         body.instruments[0].events.pop();
+        let work = crate::probe::scope();
         let Err(deleted) = lowering::Checked::from_clip_edit(deleted, &proof, 0) else {
             panic!("the retained owner may hold the new maximum");
         };
         let checked = lowering::Checked::new(*deleted).unwrap();
+        assert!(checked.covers_subtree(&proof, EditOwner::Clip(0)));
+        assert_eq!(
+            work.work(crate::probe::Stage::RetainedOwners),
+            usize::from(crate::probe::ENABLED),
+        );
         assert_eq!(checked.last_id(), project.identity_high_water);
         assert_eq!(
             checked.proof().covered_ids(checked.project()),
@@ -1253,7 +1364,47 @@ mod tests {
     }
 
     #[test]
+    fn track_subtree_checks_changed_passes_and_preserves_placement_fields() {
+        use lowering::Checked;
+
+        let base = parse(concat!(
+            "@clip c | length: q\n",
+            "@track row\n  clip: c [0 - 1], trim: 0dB\n  clip: c [2 - 3]\n",
+        ))
+        .unwrap();
+        let proof = SessionProof::new(&base).unwrap();
+        let owner = EditOwner::Track(0);
+        let mut moved = base.clone();
+        let slots = &mut moved.tracks[0].make_mut().placements;
+        slots[0].pass.end = Position::from_quarters(Rational::from_i128(2));
+        slots[1].pass.end = Position::from_quarters(Rational::from_i128(4));
+        let expected = moved.checked_last_id().unwrap();
+        let work = crate::probe::scope();
+        let checked = Checked::from_subtree(moved.clone(), &proof, owner).unwrap();
+        assert!(checked.covers_subtree(&proof, owner));
+        assert_eq!(checked.last_id(), expected);
+        assert_eq!(work.counts().identity_walks, 0);
+        drop(work);
+        assert!(Checked::from_track_header(moved.clone(), &proof, 0).is_err());
+
+        let mut empty = moved.clone();
+        let pass = &mut empty.tracks[0].make_mut().placements[1].pass;
+        pass.end = pass.start.clone();
+        assert!(Checked::from_subtree(empty, &proof, owner).is_err());
+
+        let mut forged = moved.clone();
+        forged.tracks[0].make_mut().placements[1].pass.end.bar += 1;
+        assert!(Checked::from_subtree(forged, &proof, owner).is_err());
+
+        moved.tracks[0].make_mut().placements[0].trim = Some(Level::Db(-0.0));
+        assert!(Checked::from_subtree(moved, &proof, owner).is_err());
+    }
+
+    #[test]
     fn track_transfer_proves_one_pass_changes_and_checks_its_range() {
+        use crate::probe::{self, Stage};
+        use lowering::Checked;
+
         let project = parse(concat!(
             "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
             "@track left\n  clip: c [0 - 1], name: from\n",
@@ -1275,14 +1426,24 @@ mod tests {
         );
         assert_eq!(track_move_slots(&project, &moved, 1, 0), None);
         assert!(proof.covers_local_edit(&moved, EditOwner::Tracks(0, 1)));
-        let counted = crate::probe::scope();
-        assert_eq!(proof.track_transfer_ids(&moved, 0, 1), Some(proof.ids));
+        let counted = probe::scope();
+        let owner = EditOwner::Tracks(0, 1);
+        let mut checked = Checked::from_subtree(moved.clone(), &proof, owner).unwrap();
+        assert_eq!(
+            checked.track_move_slots(&proof, 0, 1),
+            Some(((0, 0), (1, 0))),
+        );
+        assert!(checked.covers_subtree(&proof, owner));
+        assert_eq!(
+            counted.work(Stage::RetainedOwners),
+            usize::from(probe::ENABLED),
+        );
         assert_eq!(counted.counts().identity_walks, 0);
 
         let mut invalid = moved.clone();
         let pass = &mut invalid.tracks[1].make_mut().placements[0].pass;
         pass.end = pass.start.clone();
-        assert_eq!(proof.track_transfer_ids(&invalid, 0, 1), None);
+        assert!(proof.track_transfer_ids(&invalid, 0, 1).is_none());
 
         let mut unrelated = moved.clone();
         unrelated.tracks[2].make_mut().muted = true;

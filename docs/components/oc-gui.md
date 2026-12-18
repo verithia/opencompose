@@ -440,13 +440,30 @@ does not walk the project. A full replacement resets the cached count.
 
 ### Source checks and history
 
-The desktop and the agent use the installed clip session to check single-row
-placement edits. The same reader handles note, sample and anchor changes in a
-shared definition. It requires matching source bytes, the original declaration
-handles outside the edited slot and an exact canonical match for that slot.
-A local candidate keeps a weak link to the previous source snapshot when the
-canonical owner changed. This rules out a formatting-only edit without
-writing the entire project. No source cache is serialized.
+Typed desktop and agent actions stage the changed declaration with its byte
+replacements. History verifies its entry and stages the restored values and
+ranges. Desktop source edits and agent text replacements refresh the
+installed reader and reconcile parser IDs with the live document. These
+paths share the local candidate verification in `state::clip_document`.
+The reader refresh and the typed project must cover the same owner on the
+exact installed base. Candidate verification compares the owner's canonical
+text, checks the canonical size limit and verifies diagnostics. When prior
+diagnostics cannot cover the change, validation reads the refreshed document.
+An unsupported owner, a change outside the allowed declarations or an
+unbound source takes the complete verification path. The candidate then
+prepares playback and records any gap.
+
+Publication rechecks the live document and applies the caller's policy.
+Structured desktop and agent edits check for a new playback gap and enforce
+transposition limits. Source replacement and recovery can retain text with a
+playback gap so you can edit it. The same installation path updates the
+authored document, source and score together.
+
+When the canonical owner changes, the local candidate records the preceding
+source snapshot with a weak reference. Known old and new byte ranges can then
+serve history and the desktop reply when both publication endpoints match.
+A formatting-only edit keeps the live identities and binds the reader to the
+new source. Source caches stay in memory.
 
 Repeating a mute on an already muted placement returns the current warnings
 without preparing a score, adding a history entry or publishing a revision.
@@ -460,11 +477,8 @@ so a replacement with the same byte length still invalidates old edits.
 A move between rows updates the source and destination together. The
 indexed reader checks the placement, its inline content and all retained
 siblings. The two splices stay separate even when they enclose a long
-stretch of unchanged source. The desktop converts their offsets with the
-UTF-16 index. Reordering or renaming unrelated objects invalidates the
-local proof and requires complete readback. The editor still validates
-diagnostics in document order. Undo and redo verify history stamps
-before attempting the same local check. Committed history and the desktop
-reply share source ranges only for identical endpoints. Inside a transaction
-the history entry spans the whole batch, while a step's inverse and its
-desktop reply describe only that step.
+stretch of unchanged source. The desktop uses the UTF-16 index when its range
+receipt matches the source buffers and reader snapshots. It can scan the
+published ranges or compute a text diff when it cannot reuse the index.
+Inside a transaction the history entry spans the whole batch, while a step's
+inverse and its desktop reply describe only that step.

@@ -59,13 +59,21 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   An unsupported edit requires a full read.
   The fragment writers for tracks, placements and clips use the same
   formatting and source limits as the project writer.
-- **Proofs.** `lowering::Checked` carries one identity walk, and optionally a
+- **Proofs.** `lowering::Checked` carries identity checks, and optionally a
   clean validation, from staging into `prepare_playback`. A `SessionProof`
-  keeps that walk for the next edit while `Project::same_declarations` still
-  holds. `probe` counts whole-document parses, validations, walks, copies,
-  renders, lowerings, rebuilt performances and checked score tracks in debug
-  builds so tests can
-  bound an edit's work.
+  keeps the checked declarations and ID watermark. Use
+  `Checked::from_subtree` for a typed replacement of one clip, track or bus,
+  or a verified placement transfer between two tracks. Use
+  `reconcile_local_checked` for refreshed text when live IDs must be paired
+  with the reader's IDs. Both paths bind the resulting scope to the exact
+  session proof and the same `EditOwner`. The scope checks retained
+  declaration handles and metadata spelling, including signed zeros. The
+  reader and the caller still verify that the text belongs to that edit and
+  validate its meaning. An eligible clip or track replacement can take a
+  full identity walk if its local check cannot establish the watermark.
+  `probe` counts whole-document parses, validations, walks, copies, renders,
+  lowerings, rebuilt performances and checked score tracks in debug builds
+  so tests can bound an edit's work.
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
   when its placement value, clip and preset handles and the project clock

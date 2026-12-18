@@ -191,6 +191,7 @@ pub struct Checked {
     ids: u64,
     validated: bool,
     reuse: Option<LoweringCache>,
+    subtree: Option<super::session::SubtreeProof>,
 }
 
 /// A prepared editor candidate.
@@ -212,6 +213,72 @@ impl Checked {
         }
     }
 
+    /// Check typed replacements from the editor or history against their
+    /// immutable base. A miss returns the candidate for full verification.
+    /// This checks identity and scope, not the meaning of the new source.
+    pub fn from_subtree(
+        project: Project,
+        proof: &SessionProof,
+        owner: EditOwner,
+    ) -> std::result::Result<Self, Box<Project>> {
+        let result = match owner {
+            EditOwner::Clip(i) => proof.clip_edit_ids(&project, i),
+            EditOwner::Track(i) => proof.track_edit_ids(&project, i),
+            EditOwner::Bus(i) => proof.bus_edit_ids(&project, i),
+            EditOwner::Tracks(a, b) => {
+                return match proof.track_transfer_ids(&project, a, b) {
+                    Some((ids, scope)) => Ok(Self::from_owner_walk(project, ids, scope)),
+                    None => Err(Box::new(project)),
+                };
+            }
+        };
+        match result {
+            Some(ids) => Ok(Self::from_owner_walk(
+                project,
+                ids,
+                proof.subtree_proof(owner),
+            )),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Reuse the scope established by an owner check. Full identity walks
+    /// and deferred edits still need to check the retained declarations.
+    pub fn covers_subtree(&self, proof: &SessionProof, owner: EditOwner) -> bool {
+        match &self.subtree {
+            Some(scope) => scope.matches(proof, owner),
+            None => proof.covers_local_edit(&self.project, owner),
+        }
+    }
+
+    /// Resolve the source and destination slots once, and retain the scope
+    /// for publication if a deferred edit has supplied only identity evidence.
+    pub fn track_move_slots(
+        &mut self,
+        proof: &SessionProof,
+        first: usize,
+        second: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        if self.subtree.is_none() {
+            self.subtree = Some(proof.track_transfer_scope(&self.project, first, second)?);
+        }
+        let scope = self.subtree.as_ref()?;
+        scope
+            .matches(proof, EditOwner::Tracks(first, second))
+            .then_some(scope.transfer)
+            .flatten()
+    }
+
+    pub(super) fn from_owner_walk(
+        project: Project,
+        ids: u64,
+        scope: super::session::SubtreeProof,
+    ) -> Self {
+        let mut checked = Self::from_walk(project, ids);
+        checked.subtree = Some(scope);
+        checked
+    }
+
     /// Check one clip against the identities it owned and the session allocation
     /// watermark. With unchanged external bindings and sibling declarations,
     /// only new IDs above that watermark can enter the set. Use [Self::new]
@@ -221,10 +288,7 @@ impl Checked {
         proof: &SessionProof,
         index: usize,
     ) -> std::result::Result<Self, Box<Project>> {
-        match proof.clip_edit_ids(&project, index) {
-            Some(ids) => Ok(Self::from_walk(project, ids)),
-            None => Err(Box::new(project)),
-        }
+        Self::from_subtree(project, proof, EditOwner::Clip(index))
     }
 
     /// Check scalar levels and pan on a bus and its existing sends. The
@@ -234,10 +298,7 @@ impl Checked {
         proof: &SessionProof,
         index: usize,
     ) -> std::result::Result<Self, Box<Project>> {
-        match proof.bus_edit_ids(&project, index) {
-            Some(ids) => Ok(Self::from_walk(project, ids)),
-            None => Err(Box::new(project)),
-        }
+        Self::from_subtree(project, proof, EditOwner::Bus(index))
     }
 
     /// Keep the original identity walk for a track name, color or mute edit
@@ -249,7 +310,11 @@ impl Checked {
         row: usize,
     ) -> std::result::Result<Self, Box<Project>> {
         match proof.track_header_ids(&project, row) {
-            Some(ids) => Ok(Self::from_walk(project, ids)),
+            Some(ids) => Ok(Self::from_owner_walk(
+                project,
+                ids,
+                proof.subtree_proof(EditOwner::Track(row)),
+            )),
             None => Err(Box::new(project)),
         }
     }
@@ -262,10 +327,7 @@ impl Checked {
         first: usize,
         second: usize,
     ) -> std::result::Result<Self, Box<Project>> {
-        match proof.track_transfer_ids(&project, first, second) {
-            Some(ids) => Ok(Self::from_walk(project, ids)),
-            None => Err(Box::new(project)),
-        }
+        Self::from_subtree(project, proof, EditOwner::Tracks(first, second))
     }
 
     pub(super) fn from_walk(project: Project, ids: u64) -> Self {
@@ -274,6 +336,7 @@ impl Checked {
             ids,
             validated: false,
             reuse: None,
+            subtree: None,
         }
     }
 

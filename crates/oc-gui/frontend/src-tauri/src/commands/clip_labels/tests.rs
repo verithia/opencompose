@@ -346,8 +346,13 @@ fn placement_edits_preserve_pass_and_repetition_spelling() {
 
 #[test]
 fn placement_mute_targets_a_named_reference_after_other_tracks() {
+    use crate::agent_tools::clips::{ClipOperation, PlacementEdit};
+
     let source = r##"@preset p | source: builtin
 @clip song | length: q
+@clip advisory | length: q
+  - keys | preset: p
+    C4 2q
 @track A
   @clip phrase [0 - 1] | length: q
     - keys | preset: p
@@ -358,6 +363,21 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
         .replace('\n', "\r\n");
     let input = Candidate::parse(source.clone()).unwrap();
     let id = input.document.project.tracks[1].placements[0].id;
+    let stage_agent = |input: &Candidate, action: &str| {
+        let request: ClipOperation = serde_json::from_value(json!({
+            "action": action,
+            "placement_id": id.0,
+            "expected_revision": input.document.project.revision,
+        }))
+        .unwrap();
+        request
+            .stage_in_session(
+                input.document.project.clone(),
+                input.document.session.as_ref(),
+                &input.source,
+            )
+            .unwrap()
+    };
     let edit = LabelEdit::PlacementMute { id, muted: true };
     let muted = staged(&input, edit.clone());
     assert_eq!(
@@ -367,6 +387,22 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
     assert!(!muted.document.project.tracks[0].placements[0].muted);
     assert!(muted.document.project.tracks[1].placements[0].muted);
     assert_eq!(muted.document.project.tracks[1].placements[0].id, id);
+    let agent_muted = stage_agent(&input, "mute").into_candidate();
+    assert_eq!(agent_muted.source, muted.source);
+    assert_eq!(agent_muted.document.project, muted.document.project);
+    assert_eq!(agent_muted.score, muted.score);
+    let PlacementEdit::Unchanged(warnings) = stage_agent(&agent_muted, "mute") else {
+        panic!("a repeated agent mute should keep the installed warnings");
+    };
+    assert!(!warnings.is_empty());
+    assert_eq!(
+        warnings.iter().map(|issue| issue.code).collect::<Vec<_>>(),
+        muted
+            .warnings
+            .iter()
+            .map(|issue| issue.code)
+            .collect::<Vec<_>>()
+    );
     assert!(
         edit.stage(
             muted.document.project.clone(),
@@ -378,6 +414,10 @@ fn placement_mute_targets_a_named_reference_after_other_tracks() {
     );
     let unmuted = staged(&muted, LabelEdit::PlacementMute { id, muted: false });
     assert_eq!(unmuted.source, source);
+    let agent_unmuted = stage_agent(&agent_muted, "unmute").into_candidate();
+    assert_eq!(agent_unmuted.source, unmuted.source);
+    assert_eq!(agent_unmuted.document.project, unmuted.document.project);
+    assert_eq!(agent_unmuted.score, unmuted.score);
 }
 
 #[test]
@@ -501,6 +541,8 @@ fn formatting_edit_projects_the_installed_ids_and_preserves_unchanged_columns() 
 
 #[test]
 fn timeline_mute_reuses_the_reader_for_both_track_and_placement() {
+    use oc_dsl::probe::{self, Stage};
+
     let input = Candidate::parse(SONG.into()).unwrap();
     let row = &input.document.project.tracks[0];
     let edits = [
@@ -523,6 +565,11 @@ fn timeline_mute_reuses_the_reader_for_both_track_and_placement() {
         let scope = oc_dsl::probe::scope();
         let actual = stage(input.document.session.as_ref());
         assert_eq!(scope.counts().renders, 0);
+        assert_eq!(scope.counts().identity_walks, 0);
+        assert_eq!(
+            scope.work(Stage::RetainedOwners),
+            usize::from(probe::ENABLED)
+        );
         assert_eq!(actual.source, expected.source);
         assert_eq!(actual.document.project, expected.document.project);
         assert_eq!(actual.score, expected.score);

@@ -33,7 +33,10 @@ pub(super) use history::{
     window_patch,
 };
 pub(crate) use local::{ClipSession, EditSource};
-pub(crate) use splice::SourcePatch;
+pub(crate) use splice::{
+    PlacementMuteError, SourcePatch, StagedPlacementMute, missing_source_owner,
+    stage_placement_mute, track_block, track_blocks,
+};
 
 pub(crate) const SCORE_ONLY: &str =
     "This operation edits a score. Use a clip document edit instead.";
@@ -471,13 +474,7 @@ impl Candidate {
     ) -> Result<Self, Issue> {
         let session = previous.session.as_ref();
         let prior = session.and_then(|s| s.readback(original));
-        let snapshot = prior.and_then(|reader| {
-            if patch.ranges.is_empty() {
-                Some(reader.clone())
-            } else {
-                reader.refresh_splice(patch.old.clone(), &patch.replacement)
-            }
-        });
+        let snapshot = prior.and_then(|reader| patch.refresh(reader));
         if let (Some(reader), Some(prior), Some(session)) = (&snapshot, prior, session)
             && !patch.ranges.is_empty()
             && let Some(owner) = reader.refreshed_owner()
@@ -923,14 +920,18 @@ impl AppStateInner {
         let transposition = if let Some(delta) = delta.as_ref().filter(|delta| !delta.global) {
             let dirty: std::collections::HashSet<_> =
                 delta.changed.iter().chain(&delta.added).collect();
-            check_transposition_changes_for_tracks(
-                &self.project,
-                next.score
-                    .tracks
-                    .iter()
-                    .filter(|track| dirty.contains(&track.name)),
-                self.audio.sample_rate,
-            )
+            if dirty.is_empty() {
+                Ok(())
+            } else {
+                check_transposition_changes_for_tracks(
+                    &self.project,
+                    next.score
+                        .tracks
+                        .iter()
+                        .filter(|track| dirty.contains(&track.name)),
+                    self.audio.sample_rate,
+                )
+            }
         } else {
             check_transposition_changes(&self.project, &next.score, self.audio.sample_rate)
         };

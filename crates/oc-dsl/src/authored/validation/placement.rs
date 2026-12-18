@@ -133,11 +133,8 @@ impl PlacementValidation {
         first: usize,
         second: usize,
     ) -> Option<(Diagnostics<'a>, Self)> {
-        if !next.refreshed_from(previous, EditOwner::Tracks(first, second)) {
-            return None;
-        }
         let ((from, from_slot), (to, to_slot)) =
-            track_move_slots(previous.project(), next.project(), first, second)?;
+            next.transfer_slots_from(previous, first, second)?;
         let destination = next.project().tracks.get(to)?.placements.get(to_slot)?;
         let PlacedContent::Shared(reference) = &destination.content else {
             return None;
@@ -590,18 +587,19 @@ mod tests {
         let first = "  clip: c [0 - 1], name: moving\n";
         let moved = "  clip: c [24 - 28], name: moving\n";
         let left = "  clip: c [1 - 2], name: left_behind\n";
+        let last = "  clip: c [2 - 3], name: left_tail\n";
         let right = "  clip: c [2 - 3], name: right_behind\n";
         let between = WARNING.replace("advisory", "between");
         let after = WARNING.replace("advisory", "after");
         let text = format!(
-            "{NOTES}{WARNING}@track origin\n{first}{left}{between}@track target | mute\n{right}{after}"
+            "{NOTES}{WARNING}@track origin\n{left}{first}{last}{between}@track target | mute\n{right}{after}"
         );
         let mut reader = OwnedEditSession::open(&text, Default::default()).unwrap();
         let mut proof = proof(&reader);
         assert_eq!(proof.findings.len(), 3);
         for (from, to, removed, inserted, before) in [
-            ((0, 0), (1, 0), first, moved, right),
-            ((1, 0), (0, 0), moved, first, left),
+            ((0, 1), (1, 0), first, moved, right),
+            ((1, 0), (0, 1), moved, first, last),
         ] {
             let remove_at = reader.text().find(removed).unwrap();
             let insert_at = reader.text().find(before).unwrap();
@@ -615,6 +613,10 @@ mod tests {
                     ],
                 )
                 .unwrap();
+            let independent = OwnedEditSession::open(reader.text(), Default::default()).unwrap();
+            assert!(proof.after_track_move(&independent, &next, 0, 1).is_none());
+            assert!(proof.after_track_move(&reader, &next, 1, 0).is_none());
+            assert_eq!(next.transfer_slots_from(&reader, 0, 1), Some((from, to)));
             let counted = crate::probe::scope();
             let (report, updated) = proof.after_track_move(&reader, &next, 0, 1).unwrap();
             assert_eq!(counted.counts().validations, 0);

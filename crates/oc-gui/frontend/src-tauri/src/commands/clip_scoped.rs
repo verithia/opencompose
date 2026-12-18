@@ -323,7 +323,13 @@ fn stage_local_clip(
     let text = serialize_clip(project, index).ok()?;
     let canonical = parse_document(&text).ok()?;
     let patch = changes.merge_local(readback, &canonical, index).ok()?;
-    Candidate::from_local_clip(project, session, &patch, index)
+    Candidate::from_subtree(
+        project,
+        session,
+        &patch,
+        oc_dsl::authored::EditOwner::Clip(index),
+        None,
+    )
 }
 
 pub(super) async fn edit(

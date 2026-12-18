@@ -789,7 +789,7 @@ impl UndoStack {
                 next
             } else {
                 hint.take()
-                    .and_then(|(owner, _)| next.filter(|(recent, _)| same_owner(owner, *recent)))
+                    .and_then(|(owner, _)| next.filter(|(recent, _)| owner == *recent))
             };
             first = false;
             Ok::<_, String>(())
@@ -814,15 +814,6 @@ impl UndoStack {
         )?;
         self.move_cursor(local);
         Ok(candidate)
-    }
-}
-
-fn same_owner(a: authored::EditOwner, b: authored::EditOwner) -> bool {
-    use authored::EditOwner::{Bus, Clip, Track, Tracks};
-    match (a, b) {
-        (Bus(a), Bus(b)) | (Clip(a), Clip(b)) | (Track(a), Track(b)) => a == b,
-        (Tracks(a, b), Tracks(c, d)) => a == c && b == d,
-        _ => false,
     }
 }
 

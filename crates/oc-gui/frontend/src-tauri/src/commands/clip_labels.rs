@@ -5,7 +5,10 @@ use super::{
 };
 use crate::state::{
     AppState, AppStateInner,
-    clip_document::{Candidate, ClipSession, Issue},
+    clip_document::{
+        Candidate, ClipSession, Issue, PlacementMuteError, StagedPlacementMute,
+        stage_placement_mute,
+    },
 };
 use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId};
 use serde::Deserialize;
@@ -88,9 +91,22 @@ impl LabelEdit {
         session: Option<&ClipSession>,
     ) -> Result<Option<Candidate>, Issue> {
         use LabelEdit::*;
+        if let PlacementMute { id, muted } = self {
+            let staged =
+                stage_placement_mute(&mut p, session, source, *id, *muted).map_err(|error| {
+                    match error {
+                        PlacementMuteError::Missing => target(),
+                        PlacementMuteError::Revision => rename(RenameError::Revision),
+                        PlacementMuteError::Edit(issue) => issue,
+                    }
+                })?;
+            return Ok(match staged {
+                StagedPlacementMute::Changed(next) => Some(*next),
+                StagedPlacementMute::Unchanged(_) => None,
+            });
+        }
         let track = |id| p.tracks.iter().position(|t| t.id == id).ok_or_else(target);
         let revision = p.revision;
-        let mut placement_index = None;
         let session =
             session.filter(|s| s.readback(source).is_some() && s.last_id_for(&p).is_some());
         let (changed, track_index) = match self {
@@ -112,13 +128,7 @@ impl LabelEdit {
                 let i = track(*id)?;
                 (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
             }
-            PlacementMute { id, muted } => {
-                let (row, slot) =
-                    ClipSession::placement_slot(session, &p, *id).ok_or_else(target)?;
-                let placement = &mut p.tracks[row].make_mut().placements[slot];
-                placement_index = Some((slot, *muted));
-                (replace(&mut placement.muted, *muted), Some(row))
-            }
+            PlacementMute { .. } => unreachable!(),
             ClipColor { id, color } => {
                 let clip = definition(&mut p, *id)?;
                 (replace(&mut clip.color, Some(color.clone())), None)
@@ -140,18 +150,15 @@ impl LabelEdit {
             .ok_or_else(|| rename(RenameError::Revision))?;
         let candidate = if let Some(index) = track_index {
             let reader = session.and_then(|s| s.readback(source));
-            let text = if let Some((slot, muted)) = placement_index {
-                crate::agent_tools::clips::set_mute(source, reader, index, slot, muted)?
-            } else {
-                crate::agent_tools::clips::track_metadata(source, reader, &p.tracks[index], index)?
-            };
+            let text =
+                crate::agent_tools::clips::track_metadata(source, reader, &p.tracks[index], index)?;
             if let Some(session) = session
-                && let Some(next) = Candidate::from_track_patch(
+                && let Some(next) = Candidate::from_subtree(
                     &p,
                     session,
                     &text,
-                    index,
-                    placement_index.map(|(slot, _)| slot),
+                    oc_dsl::authored::EditOwner::Track(index),
+                    None,
                 )
             {
                 return Ok(Some(next));

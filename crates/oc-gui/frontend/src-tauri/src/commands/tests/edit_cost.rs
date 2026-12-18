@@ -259,20 +259,21 @@ fn ordinary_edits_do_bounded_whole_document_work() {
     // Parser invocations, validations, identity walks, project clones,
     // definition copies, lowerings, document indexes, canonical renders,
     // instrument performances rebuilt, score tracks validated. A project
-    // clone shares declarations. Local edits count a refresh of one
-    // declaration and, for notes/samples, the standalone canonical clip.
-    // Neither requires a full render. The fixture has 50 performances.
+    // clone shares declarations, and cloning a session proof shares its
+    // checked project. Local edits refresh one declaration and parse the
+    // standalone canonical clip for note and sample edits. The fixture has
+    // 50 performances.
     let expected = [
-        (Kind::Move, expect([2, 0, 0, 7, 0, 1, 0, 0, 1, 1])),
-        (Kind::SameTrack, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
-        (Kind::Trim, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
+        (Kind::Move, expect([2, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
+        (Kind::SameTrack, expect([1, 0, 0, 5, 0, 1, 0, 0, 1, 1])),
+        (Kind::Trim, expect([1, 0, 0, 5, 0, 1, 0, 0, 1, 1])),
         // Muting drops a performance without invalidating the independent tracks.
-        (Kind::Mute, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 0])),
-        (Kind::LinkedNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
-        (Kind::InsertNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
-        (Kind::DeleteNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
-        (Kind::SampleSettings, expect([2, 0, 0, 6, 1, 1, 0, 0, 0, 1])),
-        (Kind::RouteLevel, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 0])),
+        (Kind::Mute, expect([1, 0, 0, 5, 0, 1, 0, 0, 0, 0])),
+        (Kind::LinkedNote, expect([2, 0, 0, 5, 1, 1, 0, 0, 2, 2])),
+        (Kind::InsertNote, expect([2, 0, 0, 5, 1, 1, 0, 0, 2, 2])),
+        (Kind::DeleteNote, expect([2, 0, 0, 5, 1, 1, 0, 0, 2, 2])),
+        (Kind::SampleSettings, expect([2, 0, 0, 5, 1, 1, 0, 0, 0, 1])),
+        (Kind::RouteLevel, expect([1, 0, 0, 5, 0, 1, 0, 0, 0, 0])),
     ];
     let actual: Vec<_> = expected
         .iter()

@@ -13,10 +13,10 @@ pub fn reconcile_local_checked(
     owner: EditOwner,
     proof: &SessionProof,
 ) -> Option<lowering::Checked> {
-    let ids = proof.covered_ids(previous)?;
     if !refreshed.refreshed_from(prior_reader, owner) {
         return None;
     }
+    let (ids, scope) = proof.reconciliation_base(previous, owner)?;
     // A cold parse assigns one identity per object. A refreshed reader can
     // instead use sparse parser IDs, so use its object count for parity.
     let high_water = previous
@@ -34,17 +34,11 @@ pub fn reconcile_local_checked(
         high_water,
         Some(prior_reader.project()),
     )?;
-    let ids = match owner {
-        EditOwner::Bus(index) => proof.bus_edit_ids(&project, index)?,
-        _ => {
-            let ids = proof.edited_owner_ids(&project, owner)?;
-            if !references::retained(previous, &project, owner) {
-                references::check(previous, &project).ok()?;
-            }
-            ids
-        }
-    };
-    Some(lowering::Checked::from_walk(project, ids))
+    let ids = proof.reconciled_owner_ids(&project, owner)?;
+    if !matches!(owner, EditOwner::Bus(_)) && !references::retained(previous, &project, owner) {
+        references::check(previous, &project).ok()?;
+    }
+    Some(lowering::Checked::from_owner_walk(project, ids, scope))
 }
 
 /// Preserve session identities for one clip, track, bus or their supported children.
@@ -351,6 +345,31 @@ mod tests {
         assert!(Shared::ptr_eq(&local.tracks[1], &live.tracks[1]));
         assert!(Shared::ptr_eq(&local.presets[0], &live.presets[0]));
         local
+    }
+
+    #[test]
+    fn local_reconciliation_requires_the_exact_checked_base() {
+        let source = format!("@project Song | swing: 0%\n{SOURCE}");
+        let reader = OwnedEditSession::open(&source, Default::default()).unwrap();
+        let live = live(&reader);
+        let proof = SessionProof::new(&live).unwrap();
+        let next = refresh(&reader, "C4 q", "D4 q");
+        let owner = EditOwner::Clip(0);
+        let anchor = IdentityAnchor::Clip(live.clips[0].id, next.project().clips[0].id);
+        let check = |project: &Project| {
+            reconcile_local_checked(project, &reader, &next, anchor, owner, &proof)
+        };
+        assert!(check(&live.clone()).is_some());
+
+        let mut stale = live.clone();
+        stale.clock.swing = Some(-0.0);
+        assert_eq!(proof.covered_ids(&stale), proof.covered_ids(&live));
+        assert!(check(&stale).is_none());
+
+        let mut stale = live.clone();
+        stale.clips[0].make_mut();
+        assert_eq!(proof.covered_ids(&stale), proof.covered_ids(&live));
+        assert!(check(&stale).is_none());
     }
 
     #[test]

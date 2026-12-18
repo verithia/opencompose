@@ -39,10 +39,12 @@ pub enum Stage {
     InferredExtent,
     /// A post-routing check of note and wheel ownership.
     Ownership,
+    /// One check of the sibling declarations outside a subtree mutation.
+    RetainedOwners,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 13;
+const STAGES: usize = 14;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
