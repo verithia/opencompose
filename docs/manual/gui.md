@@ -26,10 +26,12 @@ sidebar has a drag handle on its left edge and can be 220 to 600 px wide. The
 **Inspector** tab appears in the bottom strip only while a clip is open in it.
 
 Resources opens when you open an empty clip project. Use **Resources** in the
-toolbar or press **R** outside a text field to toggle the panel. If a track is
+toolbar or press **R** outside a text field to toggle the panel. The toolbar
+tooltip shows the key currently assigned in **Keyboard shortcuts**. If a track is
 armed, **R** controls recording. Closing Resources keeps it folded while you
 edit the same project. Search reusable clips, files in your sound folders or
-available sample providers. Each category remembers its search.
+available sample providers. Each category remembers its search and its list,
+so switching categories does not search the folders or providers again.
 
 Click a project clip once to highlight it in Resources. Double-click it or
 focus it and press **Enter** to open the shared clip in the editor, even before
@@ -43,13 +45,20 @@ associated track.
 even when the search is blank. Manage folders from that panel. Select a local
 file and choose **Add** to place it at the playhead on the selected track.
 Drag a reusable clip or local file onto a track to preview its snapped position,
-then drop it to place it.
+then drop it to place it. A local file you place from Resources, **New clip**
+or the Samples browser moves to the top of the list.
 
-Choose **New clip** above the Resources search field. An empty clip project
-also offers **New clip** on the timeline.
+**Providers** lists the online sample sources. Choose a source to open its
+sample search in **Browse** with only that source included. A source that needs
+a key is marked and opens External Sources in Preferences. A source the app
+cannot search stays listed but unavailable.
+
+Choose **+** (**New clip**) beside the Resources search field. An empty clip
+project also offers **New clip** on the timeline.
 Choose an instrument, a local sample or an automation target, then select a track
-or choose **New track**. **Place clip** opens the result in the editor and adds
-one undo entry for the creation. Reuse the new clip from Resources.
+or choose **New track**. **Place clip** opens the placement it created in the
+editor, even when two tracks share a name, and adds one undo entry for the
+creation, including a new track. Reuse the new clip from Resources.
 
 ## Transport
 
@@ -756,8 +765,8 @@ Click a clip on the timeline to add it to **Opened clips**. Double-click to
 open the editor. Its left column keeps clips in opening order. A shared clip
 has one entry and remembers its most recent placement. Use the arrow keys,
 **Home** and **End** to switch entries. Click **×** to close an entry. Closing
-the active clip returns to the last one you used. Closing leaves the project
-and its history untouched. Search reusable clips in **Resources**, where
+the active clip returns to the last one you used, and keyboard focus moves to
+that entry. Closing leaves the project and its history untouched. Search reusable clips in **Resources**, where
 recently used clips appear first. Open a named clip there to edit its shared
 definition. Open a timeline block to work from a specific placement.
 

@@ -100,7 +100,12 @@ survives. Closing the last tab clears the selection. A click highlights a row
 in Resources. Double-click or **Enter** opens a named clip's shared definition
 regardless of placement. A drop or explicit add action requests placement.
 The panel opts in to bounded empty-query browsing of the local sample
-catalogue. Changing a preset
+catalogue. A visited category stays mounted while hidden, so its folder and
+provider queries run once; a credential change refreshes providers. Every
+surface that places a local file records it in one recency list. A provider row
+hands its ID to Browse, which opens the market search restricted to it. Sample
+add replies carry `placement_id`, so the editor opens the exact placement
+instead of matching a track name. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared
