@@ -304,7 +304,7 @@ impl Ticket {
                 let track = track.name.clone();
                 project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
                 let next = Candidate::from_edit(project, |canonical| {
-                    crate::agent_tools::clips::append_placement(&source, canonical, row)
+                    crate::state::clip_document::splice::append_placement(&source, canonical, row)
                 })?;
                 Ok((Placement::Authored(Box::new(next)), track, Some(placement)))
             }

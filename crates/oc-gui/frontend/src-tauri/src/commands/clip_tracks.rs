@@ -61,7 +61,7 @@ pub(super) fn stage(
         .checked_add(1)
         .ok_or_else(|| Issue::refusal("clip.limit", "The clip revision limit was reached."))?;
     let next = Candidate::from_edit(project, |canonical| {
-        crate::agent_tools::clips::insert_track(source, canonical, index)
+        crate::state::clip_document::splice::insert_track(source, canonical, index)
     })?;
     Ok((next, track_id))
 }

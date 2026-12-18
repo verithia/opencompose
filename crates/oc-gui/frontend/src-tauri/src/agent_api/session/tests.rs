@@ -2486,7 +2486,7 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     let source = placement_comments_fixture(dir.path());
     let rig = Rig::new(dir.path(), true, None);
     let run = |call: Value| {
-        let op = crate::agent_tools::clips::ClipOperation::decode(&call["args"]).unwrap();
+        let op = crate::commands::clip_operation::ClipOperation::decode(&call["args"]).unwrap();
         let previous = rig.source();
         let reply = tauri::async_runtime::block_on(crate::commands::clip_operation(
             op,

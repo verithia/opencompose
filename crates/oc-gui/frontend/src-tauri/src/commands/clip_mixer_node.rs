@@ -7,11 +7,11 @@ use super::{
     clip_scoped::{Base, definition, publication, target},
     shared::run_blocking,
 };
-use crate::{
-    agent_tools::clips::{MixOwner, mix_patch, mix_property},
-    state::{
-        AppState,
-        clip_document::{Candidate, ClipSession, EditSource, Issue, RouteFactsRead},
+use crate::state::{
+    AppState,
+    clip_document::{
+        Candidate, ClipSession, EditSource, Issue, RouteFactsRead,
+        splice::{MixOwner, mix_patch, mix_property},
     },
 };
 use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};

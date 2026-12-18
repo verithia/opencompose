@@ -282,7 +282,7 @@ pub fn catalog() -> Vec<ToolSpec> {
             "Report agent version, platform, plugin formats, and audio devices.",
         ),
         // project
-        arguments::tool::<crate::agent_tools::clips::ClipOperation>(
+        arguments::tool::<crate::commands::clip_operation::ClipOperation>(
             "Edit one placement in a clip workspace. Use expected_revision and placement_id from project_get. Move takes track_id and start. Trim takes edge and position. Make_unique takes name. Mute and unmute take no other action fields. Refresh target IDs after editing.",
         ),
         arguments::tool::<crate::agent_tools::project_query::GetArgs>(

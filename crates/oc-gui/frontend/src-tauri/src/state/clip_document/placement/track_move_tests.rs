@@ -1,4 +1,8 @@
-use crate::agent_tools::clips::{Action, Candidate, ClipOperation, ProjectRevision, Reference};
+use super::{Candidate, Reference};
+use crate::{
+    commands::clip_operation::{Action, ClipOperation},
+    tool_registry::arguments::ProjectRevision,
+};
 use oc_dsl::authored::{EditOwner, PlacementId, TrackId};
 
 fn move_grouped_inline(
@@ -27,6 +31,8 @@ fn move_grouped_inline(
         .unwrap()
         .into_candidate();
     let reference = request
+        .placement_operation(&previous.document.project)
+        .unwrap()
         .stage_with::<Reference>(previous.document.project.clone(), None, &previous.source)
         .unwrap()
         .into_candidate();

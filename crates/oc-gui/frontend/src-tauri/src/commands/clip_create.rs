@@ -7,11 +7,11 @@ use super::{
     sample_market::unique_name,
     shared::run_blocking,
 };
-use crate::{
-    agent_tools::clips::{append_definitions, append_placement},
-    state::{
-        AppState,
-        clip_document::{Candidate, Issue},
+use crate::state::{
+    AppState,
+    clip_document::{
+        Candidate, Issue,
+        splice::{append_definitions, append_placement},
     },
 };
 use oc_dsl::{

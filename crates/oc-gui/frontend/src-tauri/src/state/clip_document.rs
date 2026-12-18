@@ -22,7 +22,8 @@ use std::{
 mod delta;
 mod history;
 mod local;
-mod splice;
+pub(crate) mod placement;
+pub(crate) mod splice;
 pub(crate) use delta::{MAX_TEXT_EDITS, same_clip, same_placement, same_position, source_edits};
 #[cfg(test)]
 use history::apply_history;
@@ -33,10 +34,7 @@ pub(super) use history::{
     window_patch,
 };
 pub(crate) use local::{ClipSession, EditSource};
-pub(crate) use splice::{
-    PlacementMuteError, SourcePatch, StagedPlacementMute, missing_source_owner,
-    stage_placement_mute, track_block, track_blocks,
-};
+pub(crate) use splice::SourcePatch;
 
 pub(crate) const SCORE_ONLY: &str =
     "This operation edits a score. Use a clip document edit instead.";

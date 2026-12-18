@@ -3,8 +3,8 @@
 //! precedence, for rejected ones.
 
 use super::edit_cost::{self, Kind};
-use crate::agent_tools::clips::{ClipOperation, Deferred, Reference};
-use crate::state::clip_document::{Candidate, Issue, PlaybackGap};
+use crate::commands::clip_operation::ClipOperation;
+use crate::state::clip_document::{Candidate, Issue, PlaybackGap, placement::Reference};
 use oc_dsl::{
     ast,
     authored::{self, LengthSpellings},
@@ -148,17 +148,20 @@ fn compare(source: &str) -> Vec<String> {
         let request: ClipOperation = serde_json::from_value(args.clone()).unwrap();
         let actual = outcome(
             request
-                .stage_with::<Deferred>(project.clone(), session, source)
+                .stage_in_session(project.clone(), session, source)
                 .map(|edit| edit.into_candidate()),
         );
         let unproven = outcome(
             request
-                .stage_with::<Deferred>(project.clone(), None, source)
+                .stage_in_session(project.clone(), None, source)
                 .map(|edit| edit.into_candidate()),
         );
         let reference = outcome(
             request
-                .stage_with::<Reference>(project.clone(), None, source)
+                .placement_operation(&project)
+                .and_then(|operation| {
+                    operation.stage_with::<Reference>(project.clone(), None, source)
+                })
                 .map(|edit| edit.into_candidate()),
         );
         assert_eq!(actual, reference, "{args}");

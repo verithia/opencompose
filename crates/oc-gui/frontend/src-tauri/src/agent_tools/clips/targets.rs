@@ -1,6 +1,7 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
-use super::{Candidate, ClipDocument, ClipSession, Issue};
+use super::{Candidate, ClipDocument, Issue};
+use crate::state::clip_document::ClipSession;
 use oc_dsl::authored::{self, ClipContent, Line, OutputSelector, PlacedContent, Project};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use slots::{Slot, Target};

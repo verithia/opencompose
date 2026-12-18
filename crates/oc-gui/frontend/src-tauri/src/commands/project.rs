@@ -17,12 +17,12 @@ use crate::state::{AppState, AppStateInner};
 use crate::state::{UndoEdit, UndoScope};
 use oc_audio::bounded_file::ReadError;
 
-use super::clip_reply::EditReply;
 use super::patch::clone_track_preset;
 use super::plugin_host::warm_transport_plugins;
 use super::shared::{
     DocumentBase, ProjectSnapshot, project_root, resync_with_undo, run_blocking, snapshot,
 };
+use super::{clip_operation::ClipOperation, clip_reply::EditReply};
 
 mod source_edit;
 use source_edit::SourcePatch;
@@ -481,7 +481,7 @@ async fn apply_clip_source(
 
 #[tauri::command]
 pub async fn clip_operation(
-    request: crate::agent_tools::clips::ClipOperation,
+    request: ClipOperation,
     state: State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, String> {
     apply_clip_operation(&state, request).await
@@ -489,7 +489,7 @@ pub async fn clip_operation(
 
 pub(crate) async fn apply_clip_operation(
     state: &AppState,
-    request: crate::agent_tools::clips::ClipOperation,
+    request: ClipOperation,
 ) -> Result<super::clip_reply::EditReply, String> {
     let revision = request.expected_revision.0;
     let ((project, source), session, epoch) = {
@@ -502,12 +502,15 @@ pub(crate) async fn apply_clip_operation(
         )
     };
     let next = run_blocking(move || {
-        request
-            .stage_in_session(project, session.as_ref(), &source)
+        let operation = request
+            .placement_operation(&project)
+            .map_err(|error| error.message)?;
+        operation
+            .stage(project, session.as_ref(), &source)
             .map_err(|error| error.message)
     })
     .await?;
-    use crate::agent_tools::clips::PlacementEdit;
+    use crate::state::clip_document::placement::PlacementEdit;
     let mut inner = state.lock_inner();
     match next {
         PlacementEdit::Prepared(next) => publish_clip_operation(&mut inner, *next, revision, epoch),

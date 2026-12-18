@@ -1,4 +1,8 @@
-use crate::agent_tools::clips::{Action, Candidate, ClipOperation, Edge, ProjectRevision};
+use super::Candidate;
+use crate::{
+    commands::clip_operation::{Action, ClipOperation, Edge},
+    tool_registry::arguments::ProjectRevision,
+};
 use oc_dsl::{
     authored::{ClipOffset, PlaybackLength},
     position::Position,

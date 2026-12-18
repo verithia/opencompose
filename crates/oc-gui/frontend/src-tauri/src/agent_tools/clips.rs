@@ -2,24 +2,15 @@
 //! to the same staged publication as the desktop editor.
 use super::warnings::WarningPage;
 use crate::{
+    commands::clip_operation::ClipOperation,
     state::{
         AppState, AppStateInner, UndoEdit, UndoScope,
-        clip_document::{
-            Candidate, ClipDocument, ClipSession, Issue, PlacementMuteError, PlaybackGap,
-            StagedPlacementMute, stage_placement_mute,
-        },
+        clip_document::{Candidate, ClipDocument, Issue, PlaybackGap, placement::PlacementEdit},
     },
     tool_registry::{
         ToolId,
-        arguments::{ProjectRevision, RevisionGuard, ToolArguments, typed_arguments},
+        arguments::{RevisionGuard, ToolArguments},
     },
-};
-use oc_dsl::{
-    authored::{
-        self,
-        ops::{Boundary, Edit, Editor, Scope},
-    },
-    position::{PositionContext, parse_position},
 };
 use serde_json::{Value, json};
 
@@ -27,340 +18,13 @@ mod inspect;
 mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
-mod splice;
 mod targets;
-pub(crate) use splice::{MixOwner, copy_control_targets, mix_patch, mix_property};
-pub(crate) use splice::{
-    append_definitions, append_placement, insert_track, isolate, labels, track_metadata,
-};
 pub(crate) use targets::TargetIndex;
 #[cfg(test)]
 pub(crate) use targets::{BEFORE_WALK, WALKS};
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    Move,
-    MakeUnique,
-    Mute,
-    Unmute,
-    Trim,
-}
-
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Edge {
-    Start,
-    End,
-}
-
-fn action_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-    <Action as schemars::JsonSchema>::json_schema(generator)
-}
-
-fn edge_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-    <Edge as schemars::JsonSchema>::json_schema(generator)
-}
-
-typed_arguments! {
-    pub struct ClipOperation => ClipOperation {
-        #[schemars(schema_with="action_schema")]
-        pub action:Action,
-        /// Current placement ID from project_get.
-        pub placement_id:u64,
-        /// Destination track ID for move.
-        pub track_id:Option<u64>,
-        /// Project position for move, such as 3:1.
-        pub start:Option<String>,
-        /// Placement boundary for trim.
-        #[serde(default)]
-        #[schemars(schema_with="edge_schema")]
-        pub edge:Option<Edge>,
-        /// Project position of the trimmed boundary, such as 3:1.
-        pub position:Option<String>,
-        /// New clip name for make_unique.
-        pub name:Option<String>,
-        /// Current content_epoch from project_get. Required after an edit inside a transaction.
-        pub expected_content_epoch:Option<u64>,
-        pub expected_revision:ProjectRevision,
-    }
-}
-
 fn edit() -> UndoEdit {
     UndoEdit::new("Clip document edit", UndoScope::Project)
-}
-
-/// A repeated mute has no candidate to lower, install or journal.
-pub(crate) enum PlacementEdit {
-    Prepared(Box<Candidate>),
-    Unchanged(Vec<Issue>),
-}
-
-impl PlacementEdit {
-    fn prepared(next: Candidate) -> Self {
-        Self::Prepared(Box::new(next))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn into_candidate(self) -> Candidate {
-        match self {
-            Self::Prepared(next) => *next,
-            Self::Unchanged(_) => panic!("expected a changed placement"),
-        }
-    }
-}
-
-impl ClipOperation {
-    pub(crate) fn capture(
-        &self,
-        inner: &AppStateInner,
-    ) -> Result<(authored::Project, crate::state::clip_document::EditSource), Issue> {
-        let project = &inner
-            .authored
-            .as_ref()
-            .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?
-            .project;
-        self.check(
-            inner.revision,
-            inner.content_epoch,
-            inner.clip_batch_edited(),
-        )?;
-        Ok((
-            project.clone(),
-            crate::state::clip_document::EditSource::capture(inner),
-        ))
-    }
-
-    fn check(
-        &self,
-        revision: u64,
-        content_epoch: u64,
-        provisional_edit: bool,
-    ) -> Result<(), Issue> {
-        if self.expected_revision.0 != revision
-            || self
-                .expected_content_epoch
-                .is_some_and(|epoch| epoch != content_epoch)
-            || (self.expected_content_epoch.is_none() && provisional_edit)
-        {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "Refresh project_get and pass the current expected_content_epoch.",
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn stage(
-        &self,
-        project: authored::Project,
-        source: &str,
-    ) -> Result<Candidate, Issue> {
-        self.stage_with::<Deferred>(project, None, source)
-            .map(PlacementEdit::into_candidate)
-    }
-
-    /// Stage against the installed document, reusing its identity walk.
-    pub(crate) fn stage_in_session(
-        &self,
-        project: authored::Project,
-        session: Option<&ClipSession>,
-        source: &str,
-    ) -> Result<PlacementEdit, Issue> {
-        self.stage_with::<Deferred>(project, session, source)
-    }
-
-    pub(crate) fn stage_with<P: PreviewPath>(
-        &self,
-        mut project: authored::Project,
-        session: Option<&ClipSession>,
-        source: &str,
-    ) -> Result<PlacementEdit, Issue> {
-        let proof = session.map(|session| &**session);
-        let id = authored::PlacementId(self.placement_id);
-        let at = |text| {
-            parse_position(text, PositionContext::Project, Some(&project.properties()))
-                .map_err(|error| Issue::refusal("clip.position", error.to_string()))
-        };
-        let op = match (
-            &self.action,
-            self.track_id,
-            &self.start,
-            &self.name,
-            &self.edge,
-            &self.position,
-        ) {
-            (Action::Move, Some(track), Some(start), None, None, None) => Edit::Move {
-                id,
-                to: authored::TrackId(track),
-                start: at(start)?,
-                scope: Scope::Single,
-            },
-            (Action::Trim, None, None, None, Some(edge), Some(position)) => {
-                let position = at(position)?;
-                Edit::TrimBoundary {
-                    id,
-                    boundary: match edge {
-                        Edge::Start => Boundary::Start(position),
-                        Edge::End => Boundary::End(position),
-                    },
-                }
-            }
-            (Action::Mute | Action::Unmute, None, None, None, None, None) => {
-                let muted = matches!(self.action, Action::Mute);
-                let staged = stage_placement_mute(
-                    &mut project,
-                    session.filter(|_| P::LOCAL),
-                    source,
-                    id,
-                    muted,
-                )
-                .map_err(|error| match error {
-                    PlacementMuteError::Missing => splice::missing(),
-                    PlacementMuteError::Revision => {
-                        Issue::refusal("clip.operation", "Placement revision overflow.")
-                    }
-                    PlacementMuteError::Edit(issue) => issue,
-                })?;
-                return match staged {
-                    StagedPlacementMute::Changed(next) => Ok(PlacementEdit::Prepared(next)),
-                    StagedPlacementMute::Unchanged(session) => {
-                        if let Some(warnings) = session.and_then(ClipSession::installed_warnings) {
-                            return Ok(PlacementEdit::Unchanged(warnings));
-                        }
-                        Candidate::from_splice(project, source.to_owned())
-                            .map(PlacementEdit::prepared)
-                    }
-                };
-            }
-            (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
-                id,
-                name: name.clone(),
-            },
-            _ => {
-                return Err(Issue::refusal(
-                    "clip.arguments",
-                    "Supply track_id and start for move, edge and position for trim, or name for make_unique. Mute and unmute take no other action fields.",
-                ));
-            }
-        };
-        let editor = Editor::with_proof(project, 1, proof).map_err(Issue::from)?;
-        let mut gesture = editor.begin();
-        gesture.push(op).map_err(Issue::from)?;
-        if P::LOCAL
-            && matches!(self.action, Action::Move | Action::Trim)
-            && let Some(session) = session
-            && let Some(next) = self.local_placement(&editor, &gesture, session, source, id)
-        {
-            return Ok(PlacementEdit::prepared(next));
-        }
-        let index = |doc: &authored::Project| {
-            doc.tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .position(|placement| placement.id == id)
-                .ok_or_else(splice::missing)
-        };
-        P::preview(&editor, &gesture, proof, |next, canonical| {
-            // Resolve source ordinals only after the typed operation has
-            // accepted the target. Invalid IDs are operation errors.
-            let before = index(editor.project())?;
-            match self.action {
-                Action::Move => splice::move_placement(source, canonical, before, index(next)?),
-                Action::Trim => splice::trim_placement(source, editor.project(), canonical, before),
-                Action::MakeUnique => {
-                    isolate(&authored::parse_document(source)?, canonical, before)
-                }
-                Action::Mute | Action::Unmute => Err(splice::missing()),
-            }
-        })
-        .map(PlacementEdit::prepared)
-    }
-
-    fn local_placement(
-        &self,
-        editor: &Editor,
-        gesture: &authored::ops::Gesture,
-        session: &ClipSession,
-        source: &str,
-        id: authored::PlacementId,
-    ) -> Option<Candidate> {
-        let original = editor.project();
-        session.last_id_for(original)?;
-        let readback = session.readback(source)?;
-        let (row, slot) = ClipSession::placement_slot(Some(session), original, id)?;
-        let before = &original.tracks[row].placements[slot];
-        let staged = editor.defer_placement(gesture, session, row, slot).ok()??;
-        let next = staged.project();
-        if let Some(track) = self.track_id
-            && track != original.tracks[row].id.0
-        {
-            let to = next.tracks.iter().position(|row| row.id.0 == track)?;
-            let after = next.tracks[to].placements.last().filter(|p| p.id == id)?;
-            let changes =
-                splice::move_local_placement(readback, (row, slot), to, next, after).ok()?;
-            return Candidate::from_pair_deferred(staged, session, row, to, changes);
-        }
-        let after = next.tracks.get(row)?.placements.get(slot)?;
-        if after.id != before.id {
-            return None;
-        }
-        let header = readback.placement_header(row, slot)?;
-        let text = splice::edit_local_placement(
-            source,
-            &header,
-            before,
-            after,
-            next,
-            matches!(self.action, Action::Trim),
-        )
-        .ok()?;
-        Candidate::from_local_deferred(staged, session, &text, row, slot)
-    }
-}
-
-/// How a typed gesture becomes a checked candidate.
-pub(crate) trait PreviewPath {
-    const LOCAL: bool = false;
-    fn preview(
-        editor: &Editor,
-        gesture: &authored::ops::Gesture,
-        previous: Option<&authored::SessionProof>,
-        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
-    ) -> Result<Candidate, Issue>;
-}
-
-/// Validate the reopened edit once and defer the editor's validation to refusals.
-pub(crate) struct Deferred;
-
-impl PreviewPath for Deferred {
-    const LOCAL: bool = true;
-
-    fn preview(
-        editor: &Editor,
-        gesture: &authored::ops::Gesture,
-        previous: Option<&authored::SessionProof>,
-        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
-    ) -> Result<Candidate, Issue> {
-        Candidate::from_preview(editor, gesture, previous, edit)
-    }
-}
-
-/// The complete editor path that validates before and after reopening.
-#[cfg(test)]
-pub(crate) struct Reference;
-
-#[cfg(test)]
-impl PreviewPath for Reference {
-    fn preview(
-        editor: &Editor,
-        gesture: &authored::ops::Gesture,
-        _: Option<&authored::SessionProof>,
-        edit: impl FnOnce(&authored::Project, &authored::Document<'_>) -> Result<String, Issue>,
-    ) -> Result<Candidate, Issue> {
-        Candidate::from_preview_reference(editor, gesture, edit)
-    }
 }
 
 /// The exact published source and document installation a clip edit addresses.
@@ -773,8 +437,9 @@ fn execute(
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.stamp.revision, input.stamp.epoch, provisional_edit)?;
+            let operation = request.placement_operation(&input.document.project)?;
             let session = input.document.session.take();
-            match request.stage_in_session(
+            match operation.stage(
                 std::mem::take(&mut input.document.project),
                 session.as_ref(),
                 &input.source,

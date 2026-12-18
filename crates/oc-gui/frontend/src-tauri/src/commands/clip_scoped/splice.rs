@@ -1,7 +1,10 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
 use super::{ClipContent, InstrumentClip, Issue, PlacedContent, Source, target};
-use crate::state::clip_document::SourcePatch;
+use crate::state::clip_document::{
+    SourcePatch,
+    splice::{append_canonical_block, document_line, line_at, newline, render_splices},
+};
 use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
 use std::{collections::HashSet, ops::Range};
 
@@ -151,30 +154,25 @@ impl Changes {
         let added_buses = new.project.buses.len() > old.project.buses.len();
         let source = if added_buses {
             extended = source.to_owned();
-            if !extended.ends_with('\n') {
-                extended.push_str(newline);
-            }
             for bus in new.project.buses.iter().skip(old.project.buses.len()) {
-                extended.push_str(&block(canonical, line(new, bus.id.0)?).replace('\n', newline));
-                extended.push_str(newline);
+                append_canonical_block(
+                    &mut extended,
+                    block(canonical, line(new, bus.id.0)?),
+                    newline,
+                )?;
             }
             extended.as_str()
         } else {
             source
         };
-        let mut append = String::new();
-        for p in new.project.presets.iter().skip(old.project.presets.len()) {
-            append.push_str(&block(canonical, line(new, p.id.0)?).replace('\n', newline));
-            append.push_str(newline);
-        }
         let mut output = if old.project.clips.len() < new.project.clips.len() {
             let Source::Placement(index) = selection else {
                 return Err(target());
             };
             if added_buses {
-                crate::agent_tools::clips::isolate(&parse_document(source)?, new, index)?
+                crate::state::clip_document::splice::isolate(&parse_document(source)?, new, index)?
             } else {
-                crate::agent_tools::clips::isolate(&old, new, index)?
+                crate::state::clip_document::splice::isolate(&old, new, index)?
             }
         } else {
             let output = self.merge_selected(source, &old, new, selection, selection)?;
@@ -183,11 +181,12 @@ impl Changes {
             }
             output
         };
-        if !append.is_empty() {
-            if !output.ends_with('\n') {
-                output.push_str(newline);
-            }
-            output.push_str(&append);
+        for preset in new.project.presets.iter().skip(old.project.presets.len()) {
+            append_canonical_block(
+                &mut output,
+                block(canonical, line(new, preset.id.0)?),
+                newline,
+            )?;
         }
         Ok(output)
     }
@@ -226,7 +225,7 @@ impl Changes {
         let (updated, content) = selected(new, Source::Definition(0))?;
         let old_line = |id| {
             let at = reader.line_span(id).ok_or_else(target)?.start();
-            line_at(std::slice::from_ref(&block), at)
+            line_at(std::slice::from_ref(&block), at).ok_or_else(target)
         };
         self.collect(
             (source, reader.newline()),
@@ -249,7 +248,7 @@ impl Changes {
     ) -> Result<String, Issue> {
         let mut edits = Vec::new();
         if new.project.presets.len() > old.project.presets.len() {
-            crate::agent_tools::clips::copy_control_targets(old, new, &mut edits)?;
+            crate::state::clip_document::splice::copy_control_targets(old, new, &mut edits)?;
         }
         self.collect(
             (source, newline(source)),
@@ -259,7 +258,7 @@ impl Changes {
             new,
             &mut edits,
         )?;
-        Ok(patched(source, edits))
+        render_splices(source, edits)
     }
 
     fn collect<'a>(
@@ -393,14 +392,6 @@ impl Changes {
     }
 }
 
-fn newline(source: &str) -> &'static str {
-    if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    }
-}
-
 /// Source bytes that hold `key: value` with one separator, or the whole
 /// indented line when the property stands alone on it. The staged parse
 /// rejects any result that does not read back as the edited clip.
@@ -437,19 +428,6 @@ fn removal(source: &str, line: &Line<'_>, key: &str) -> Option<Range<usize>> {
     Some(line_start..value.end + tail + end)
 }
 
-fn patched(source: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
-    edits.sort_by_key(|(range, _)| range.start);
-    let mut output = String::with_capacity(source.len());
-    let mut consumed = 0;
-    for (range, text) in edits {
-        output.push_str(&source[consumed..range.start]);
-        output.push_str(&text);
-        consumed = range.end;
-    }
-    output.push_str(&source[consumed..]);
-    output
-}
-
 fn selected<'a>(
     doc: &'a Document<'_>,
     selection: Source,
@@ -479,21 +457,7 @@ fn selected<'a>(
 }
 
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
-    let at = doc.lines.get(id as usize - 1).ok_or_else(target)?.start();
-    line_at(&doc.source.blocks, at)
-}
-
-fn line_at<'a>(mut rows: &'a [Line<'a>], at: usize) -> Result<&'a Line<'a>, Issue> {
-    loop {
-        let n = rows.partition_point(|line| line.span.start() <= at);
-        let row = rows
-            .get(n.checked_sub(1).ok_or_else(target)?)
-            .ok_or_else(target)?;
-        if row.span.start() == at {
-            return Ok(row);
-        }
-        rows = &row.children;
-    }
+    document_line(doc, id).ok_or_else(target)
 }
 
 fn span(line: &Line<'_>) -> Range<usize> {
@@ -655,7 +619,7 @@ pub(crate) fn effect_source(
     } else {
         return Err(target());
     };
-    Ok(patched(source, vec![patch]))
+    render_splices(source, vec![patch])
 }
 
 #[test]

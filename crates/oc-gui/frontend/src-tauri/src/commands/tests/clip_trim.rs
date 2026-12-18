@@ -12,8 +12,8 @@ use oc_dsl::{
 };
 use serde_json::json;
 
-use crate::agent_tools::clips::ClipOperation;
 use crate::commands;
+use crate::commands::clip_operation::ClipOperation;
 use crate::state::{AppState, UndoEdit, UndoScope, clip_document::Candidate};
 
 const SONG: &str = r#"@preset keys | source: builtin, plugin: "builtin.open_synth"

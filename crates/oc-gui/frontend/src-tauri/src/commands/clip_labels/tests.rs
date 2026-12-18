@@ -346,7 +346,9 @@ fn placement_edits_preserve_pass_and_repetition_spelling() {
 
 #[test]
 fn placement_mute_targets_a_named_reference_after_other_tracks() {
-    use crate::agent_tools::clips::{ClipOperation, PlacementEdit};
+    use crate::{
+        commands::clip_operation::ClipOperation, state::clip_document::placement::PlacementEdit,
+    };
 
     let source = r##"@preset p | source: builtin
 @clip song | length: q

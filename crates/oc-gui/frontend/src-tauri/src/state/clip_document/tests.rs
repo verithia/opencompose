@@ -122,7 +122,7 @@ fn editor_candidate_reuses_canonical_source_with_semantic_checks_and_session_ids
 #[test]
 fn preview_readback_keeps_the_next_placement_move_local() {
     use crate::{
-        agent_tools::clips::{Action, ClipOperation},
+        commands::clip_operation::{Action, ClipOperation},
         tool_registry::arguments::ProjectRevision,
     };
     use oc_dsl::probe;
@@ -1389,7 +1389,7 @@ fn structured_sample_unmute_refuses_a_new_playback_gap_for_gui_and_agent() {
 }
 
 fn assert_structured_sample_unmute_refuses(settings: &str, reason: &str) {
-    use crate::agent_tools::clips::ClipOperation;
+    use crate::commands::clip_operation::ClipOperation;
     use serde_json::json;
 
     let (_dir, state) = opened();
@@ -2367,7 +2367,7 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
 
 fn check_move_and_history(across: bool) {
     use crate::{
-        agent_tools::clips::{Action, ClipOperation},
+        commands::clip_operation::{Action, ClipOperation},
         tool_registry::arguments::ProjectRevision,
     };
     use oc_dsl::probe::{self, Stage};

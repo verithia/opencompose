@@ -6,8 +6,9 @@ use super::{
 use crate::state::{
     AppState, AppStateInner,
     clip_document::{
-        Candidate, ClipSession, Issue, PlacementMuteError, StagedPlacementMute,
-        stage_placement_mute,
+        Candidate, ClipSession, Issue,
+        placement::{PlacementEdit, PlacementMuteError, stage_placement_mute},
+        splice::{labels, track_metadata},
     },
 };
 use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId};
@@ -86,91 +87,106 @@ impl LabelEdit {
 
     fn stage(
         &self,
-        mut p: Project,
+        project: Project,
         source: &str,
         session: Option<&ClipSession>,
     ) -> Result<Option<Candidate>, Issue> {
         use LabelEdit::*;
-        if let PlacementMute { id, muted } = self {
-            let staged =
-                stage_placement_mute(&mut p, session, source, *id, *muted).map_err(|error| {
-                    match error {
-                        PlacementMuteError::Missing => target(),
-                        PlacementMuteError::Revision => rename(RenameError::Revision),
-                        PlacementMuteError::Edit(issue) => issue,
-                    }
+        let track = |project: &Project, id| {
+            project
+                .tracks
+                .iter()
+                .position(|row| row.id == id)
+                .ok_or_else(target)
+        };
+        match self {
+            PlacementMute { id, muted } => {
+                let staged = stage_placement_mute(project, session, source, *id, *muted, |_, _| {
+                    Ok(PlacementEdit::Unchanged(Vec::new()))
+                })
+                .map_err(|error| match error {
+                    PlacementMuteError::Missing => target(),
+                    PlacementMuteError::Revision => rename(RenameError::Revision),
+                    PlacementMuteError::Edit(issue) => issue,
                 })?;
-            return Ok(match staged {
-                StagedPlacementMute::Changed(next) => Some(*next),
-                StagedPlacementMute::Unchanged(_) => None,
-            });
+                Ok(match staged {
+                    PlacementEdit::Prepared(next) => Some(*next),
+                    PlacementEdit::Unchanged(_) => None,
+                })
+            }
+            TrackName { id, name } => stage_label(project, source, session, |project| {
+                let row = track(project, *id)?;
+                let changed = replace(&mut project.tracks[row].make_mut().name, name.clone());
+                Ok((changed, Some(row)))
+            }),
+            TrackColor { id, color } => stage_label(project, source, session, |project| {
+                let row = track(project, *id)?;
+                let changed = replace(
+                    &mut project.tracks[row].make_mut().color,
+                    Some(color.clone()),
+                );
+                Ok((changed, Some(row)))
+            }),
+            TrackMute { id, muted } => stage_label(project, source, session, |project| {
+                let row = track(project, *id)?;
+                let changed = replace(&mut project.tracks[row].make_mut().muted, *muted);
+                Ok((changed, Some(row)))
+            }),
+            ClipColor { id, color } => stage_label(project, source, session, |project| {
+                let clip = definition(project, *id)?;
+                Ok((replace(&mut clip.color, Some(color.clone())), None))
+            }),
+            PlacementName { id, name } => stage_label(project, source, session, |project| {
+                let revision = project.revision;
+                project.rename_placement(*id, name).map_err(rename)?;
+                Ok((project.revision != revision, None))
+            }),
+            ClipName { id, name } => stage_label(project, source, session, |project| {
+                let revision = project.revision;
+                project.rename_clip(*id, name).map_err(rename)?;
+                Ok((project.revision != revision, None))
+            }),
         }
-        let track = |id| p.tracks.iter().position(|t| t.id == id).ok_or_else(target);
-        let revision = p.revision;
-        let session =
-            session.filter(|s| s.readback(source).is_some() && s.last_id_for(&p).is_some());
-        let (changed, track_index) = match self {
-            TrackName { id, name } => {
-                let i = track(*id)?;
-                (
-                    replace(&mut p.tracks[i].make_mut().name, name.clone()),
-                    Some(i),
-                )
-            }
-            TrackColor { id, color } => {
-                let i = track(*id)?;
-                (
-                    replace(&mut p.tracks[i].make_mut().color, Some(color.clone())),
-                    Some(i),
-                )
-            }
-            TrackMute { id, muted } => {
-                let i = track(*id)?;
-                (replace(&mut p.tracks[i].make_mut().muted, *muted), Some(i))
-            }
-            PlacementMute { .. } => unreachable!(),
-            ClipColor { id, color } => {
-                let clip = definition(&mut p, *id)?;
-                (replace(&mut clip.color, Some(color.clone())), None)
-            }
-            PlacementName { id, name } => {
-                p.rename_placement(*id, name).map_err(rename)?;
-                (p.revision != revision, None)
-            }
-            ClipName { id, name } => {
-                p.rename_clip(*id, name).map_err(rename)?;
-                (p.revision != revision, None)
-            }
-        };
-        if !changed {
-            return Ok(None);
-        }
-        p.revision = revision
-            .checked_add(1)
-            .ok_or_else(|| rename(RenameError::Revision))?;
-        let candidate = if let Some(index) = track_index {
-            let reader = session.and_then(|s| s.readback(source));
-            let text =
-                crate::agent_tools::clips::track_metadata(source, reader, &p.tracks[index], index)?;
-            if let Some(session) = session
-                && let Some(next) = Candidate::from_subtree(
-                    &p,
-                    session,
-                    &text,
-                    oc_dsl::authored::EditOwner::Track(index),
-                    None,
-                )
-            {
-                return Ok(Some(next));
-            }
-            Candidate::from_splice_reusing(p, session.map(|s| &**s), text.render(source))?
-        } else {
-            Candidate::from_edit_reusing(p, session.map(|s| &**s), |canonical| {
-                crate::agent_tools::clips::labels(source, canonical)
-            })?
-        };
-        Ok(Some(candidate))
     }
+}
+
+fn stage_label(
+    mut project: Project,
+    source: &str,
+    session: Option<&ClipSession>,
+    edit: impl FnOnce(&mut Project) -> Result<(bool, Option<usize>), Issue>,
+) -> Result<Option<Candidate>, Issue> {
+    let revision = project.revision;
+    let session =
+        session.filter(|s| s.readback(source).is_some() && s.last_id_for(&project).is_some());
+    let (changed, track_index) = edit(&mut project)?;
+    if !changed {
+        return Ok(None);
+    }
+    project.revision = revision
+        .checked_add(1)
+        .ok_or_else(|| rename(RenameError::Revision))?;
+    let candidate = if let Some(index) = track_index {
+        let reader = session.and_then(|s| s.readback(source));
+        let text = track_metadata(source, reader, &project.tracks[index], index)?;
+        if let Some(session) = session
+            && let Some(next) = Candidate::from_subtree(
+                &project,
+                session,
+                &text,
+                oc_dsl::authored::EditOwner::Track(index),
+                None,
+            )
+        {
+            return Ok(Some(next));
+        }
+        Candidate::from_splice_reusing(project, session.map(|s| &**s), text.render(source))?
+    } else {
+        Candidate::from_edit_reusing(project, session.map(|s| &**s), |canonical| {
+            labels(source, canonical)
+        })?
+    };
+    Ok(Some(candidate))
 }
 
 #[tauri::command]

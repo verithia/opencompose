@@ -37,16 +37,20 @@ pub(crate) fn mix_property(
     let updated = owner(after, target)?.ok_or_else(missing)?;
     let nl = newline(source);
     let Some(original) = owner(&before, target)? else {
-        let mut output = source.to_owned();
-        if !output.is_empty() && !output.ends_with('\n') {
-            output.push_str(nl);
+        let mut append = String::new();
+        if !source.is_empty() && !source.ends_with('\n') {
+            append.push_str(nl);
         }
-        output.push_str(&canonical[updated.span.start()..end(updated)].replace('\n', nl));
-        output.push_str(nl);
-        return Ok(output);
+        append_canonical_block(
+            &mut append,
+            &canonical[updated.span.start()..end(updated)],
+            nl,
+        )?;
+        let at = source.len();
+        return render_splices(source, vec![(at..at, append)]);
     };
     let patch = property_patch(source, original, canonical, updated, key, nl)?;
-    apply(source, vec![patch])
+    render_splices(source, vec![patch])
 }
 
 pub(crate) fn mix_patch(

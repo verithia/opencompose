@@ -17,6 +17,7 @@ mod clip_instruments;
 mod clip_labels;
 mod clip_mixer_node;
 mod clip_notes;
+pub(crate) mod clip_operation;
 pub(crate) mod clip_reply;
 mod clip_routes;
 mod clip_samples;

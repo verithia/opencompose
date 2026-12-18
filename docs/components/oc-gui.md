@@ -440,11 +440,14 @@ does not walk the project. A full replacement resets the cached count.
 
 ### Source checks and history
 
-Typed desktop and agent actions stage the changed declaration with its byte
-replacements. History verifies its entry and stages the restored values and
-ranges. Desktop source edits and agent text replacements refresh the
-installed reader and reconcile parser IDs with the live document. These
-paths share the local candidate verification in `state::clip_document`.
+Desktop commands and agent tools send typed placement edits to
+`state::clip_document::placement`. Both use the source writers in
+`state::clip_document::splice` to build byte replacements from `oc-dsl`
+syntax and canonical fragments while preserving the surrounding source.
+History verifies its entry and stages the restored values and ranges.
+Desktop source edits and agent text replacements refresh the installed
+reader and reconcile parser IDs with the live document. These paths share
+candidate verification in `state::clip_document`.
 The reader refresh and the typed project must cover the same owner on the
 exact installed base. Candidate verification compares the owner's canonical
 text, checks the canonical size limit and verifies diagnostics. When prior

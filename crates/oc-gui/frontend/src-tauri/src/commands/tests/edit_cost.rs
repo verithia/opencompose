@@ -4,8 +4,8 @@
 //! indexes. The counts are exact and independent of timing.
 
 use super::super::{clip_mixer_node, clip_notes, clip_samples};
-use crate::agent_tools::clips::ClipOperation;
 use crate::commands;
+use crate::commands::clip_operation::ClipOperation;
 use crate::state::{AppState, clip_document::Candidate};
 use oc_dsl::{
     authored::{ClipContent, PlacedContent, Project},

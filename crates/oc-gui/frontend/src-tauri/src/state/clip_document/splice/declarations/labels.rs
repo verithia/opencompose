@@ -1,8 +1,8 @@
 //! A label edit preserves declaration order. Pair the original and canonical
 //! owners by ordinal, using each parser's IDs only in its own source map.
 use super::{
-    ClipContent, Issue, Line, Patch, apply, dependencies, insert, line, missing, parse_document,
-    track_block,
+    ClipContent, Issue, Line, Patch, dependencies, insert, line, missing, parse_document,
+    render_splices, track_block,
 };
 use oc_dsl::authored::{Document, PlacedContent, scan_source};
 
@@ -191,5 +191,5 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
         }
     }
     dependencies(&old, new, &mut changes)?;
-    apply(source, changes)
+    render_splices(source, changes)
 }

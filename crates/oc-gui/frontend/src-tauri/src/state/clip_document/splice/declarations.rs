@@ -1,9 +1,10 @@
-//! Apply only the source changes selected by the typed placement operation.
+//! Apply the source changes selected by a typed declaration edit.
 //! Session IDs survive moves and copies. Parser IDs index only their own text,
 //! so the bridge between snapshots is the placement's current ordinal.
-use super::Issue;
-pub(super) use crate::state::clip_document::missing_source_owner as missing;
-use crate::state::clip_document::{SourcePatch, track_block, track_blocks};
+use super::{
+    Issue, SourcePatch, append_canonical_block, bounded_len, document_line,
+    missing_source_owner as missing, newline, render_splices, track_block, track_blocks,
+};
 use oc_dsl::authored::{
     ClipContent, Document, Line, OutputMix, OwnedEditSession, Placement, Project, SourceTree,
     parse_document, scan_source, serialize_placement,
@@ -15,24 +16,8 @@ pub(crate) use labels::{labels, track_metadata};
 mod mixer;
 pub(crate) use mixer::{MixOwner, mix_patch, mix_property};
 
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod track_move_tests;
-
 fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
-    let at = doc.lines.get(id as usize - 1).ok_or_else(missing)?.start();
-    let mut lines = &doc.source.blocks;
-    loop {
-        let n = lines.partition_point(|line| line.span.start() <= at);
-        let row = lines
-            .get(n.checked_sub(1).ok_or_else(missing)?)
-            .ok_or_else(missing)?;
-        if row.span.start() == at {
-            return Ok(row);
-        }
-        lines = &row.children;
-    }
+    document_line(doc, id).ok_or_else(missing)
 }
 
 fn master_line<'a>(doc: &'a Document<'_>) -> Option<&'a Line<'a>> {
@@ -77,23 +62,6 @@ fn placement_line<'a>(
 }
 
 type Patch = (Range<usize>, String);
-
-fn apply(source: &str, mut changes: Vec<Patch>) -> Result<String, Issue> {
-    changes.sort_by_key(|(bytes, _)| bytes.start);
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0;
-    for (bytes, text) in changes {
-        out.push_str(source.get(cursor..bytes.start).ok_or_else(missing)?);
-        out.push_str(&text);
-        cursor = bytes.end;
-    }
-    out.push_str(source.get(cursor..).ok_or_else(missing)?);
-    Ok(out)
-}
-
-fn newline(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
-}
 
 fn end(line: &Line<'_>) -> usize {
     line.children.last().map_or_else(|| line.span.end(), end)
@@ -167,14 +135,17 @@ fn insert_with_newline(
     }
     for line in block.lines() {
         // A standalone comment can be less indented than surrounding events.
-        if line.trim().is_empty()
+        let (prefix, line) = if line.trim().is_empty()
             || line.trim_start().starts_with("//") && line.len() - line.trim_start().len() < indent
         {
-            text.push_str(line);
+            ("", line)
         } else {
-            text.push_str(prefix);
-            text.push_str(line.get(indent..).ok_or_else(missing)?);
-        }
+            (prefix, line.get(indent..).ok_or_else(missing)?)
+        };
+        let line_bytes = bounded_len(prefix.len() + nl.len(), line.len())?;
+        bounded_len(text.len(), line_bytes)?;
+        text.push_str(prefix);
+        text.push_str(line);
         text.push_str(nl);
     }
     Ok((at..at, text))
@@ -196,7 +167,7 @@ pub(crate) fn append_placement(
         let indent = margin(canonical, child).len();
         let block = &canonical[child.span.start() - indent..end(child)];
         let patch = insert(source, previous, block, indent)?;
-        return apply(source, vec![patch]);
+        return render_splices(source, vec![patch]);
     }
     splice_track(source, &old, new, row)
 }
@@ -227,11 +198,7 @@ pub(crate) fn append_definitions(
         .chain(master.into_iter().map(Ok))
     {
         let block = block?;
-        if !source.is_empty() && !source.ends_with('\n') {
-            source.push_str(nl);
-        }
-        source.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
-        source.push_str(nl);
+        append_canonical_block(&mut source, &canonical[block.span.start()..end(block)], nl)?;
     }
     Ok(source)
 }
@@ -260,12 +227,11 @@ fn splice_track(
     if at > 0 && !source[..at].ends_with('\n') {
         text.push_str(nl);
     }
-    text.push_str(&canonical[block.span.start()..end(block)].replace('\n', nl));
-    text.push_str(nl);
-    apply(source, vec![(at..at, text)])
+    append_canonical_block(&mut text, &canonical[block.span.start()..end(block)], nl)?;
+    render_splices(source, vec![(at..at, text)])
 }
 
-pub(super) fn move_placement(
+pub(in crate::state::clip_document) fn move_placement(
     source: &str,
     new: &Document<'_>,
     before: usize,
@@ -277,16 +243,16 @@ pub(super) fn move_placement(
     let (to, updated) = selected(new, after)?;
     let pass = placement_pass(canonical, original, updated)?;
     if from == to {
-        return apply(source, vec![pass]);
+        return render_splices(source, vec![pass]);
     }
     let destination = track_block(&old, to).ok_or_else(missing)?;
-    apply(
+    render_splices(
         source,
         move_between_tracks(source, original, destination, pass, newline(source))?,
     )
 }
 
-pub(super) fn move_local_placement(
+pub(in crate::state::clip_document) fn move_local_placement(
     reader: &OwnedEditSession,
     (row, slot): (usize, usize),
     to: usize,
@@ -320,11 +286,12 @@ fn move_between_tracks(
     nl: &str,
 ) -> Result<Vec<Patch>, Issue> {
     let bytes = owned(source, original);
-    let mut block = source[bytes.clone()].to_owned();
-    block.replace_range(
-        pass.start - bytes.start..pass.end - bytes.start,
-        &replacement,
-    );
+    let span = pass.start.checked_sub(bytes.start).ok_or_else(missing)?
+        ..pass.end.checked_sub(bytes.start).ok_or_else(missing)?;
+    let block = render_splices(
+        source.get(bytes.clone()).ok_or_else(missing)?,
+        vec![(span, replacement)],
+    )?;
     let append = append_within_owner(
         source,
         destination,
@@ -359,7 +326,7 @@ fn append_within_owner(
     Ok((at, text))
 }
 
-pub(super) fn trim_placement(
+pub(in crate::state::clip_document) fn trim_placement(
     source: &str,
     project: &Project,
     new: &Document<'_>,
@@ -374,7 +341,7 @@ pub(super) fn trim_placement(
     Ok(trim(source, canonical, before, after, original, updated)?.render(source))
 }
 
-pub(super) fn edit_local_placement(
+pub(in crate::state::clip_document) fn edit_local_placement(
     source: &str,
     row: &Line<'_>,
     before: &Placement,
@@ -536,13 +503,9 @@ pub(crate) fn isolate(
     let (replacement, _) = updated.placement_tokens().ok_or_else(missing)?;
     let mut changes = vec![(name, canonical[replacement].to_owned())];
     dependencies(old, new, &mut changes)?;
-    let mut output = apply(source, changes)?;
+    let mut output = render_splices(source, changes)?;
     let clip = line(new, new.project.clips.last().ok_or_else(missing)?.id.0)?;
     let nl = newline(source);
-    if !output.ends_with('\n') {
-        output.push_str(nl);
-    }
-    output.push_str(&canonical[clip.span.start()..end(clip)].replace('\n', nl));
-    output.push_str(nl);
+    append_canonical_block(&mut output, &canonical[clip.span.start()..end(clip)], nl)?;
     Ok(output)
 }
