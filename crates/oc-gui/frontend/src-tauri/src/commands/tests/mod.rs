@@ -9,6 +9,7 @@ mod bounce;
 mod build_floor;
 mod bypass;
 mod clip_playback;
+mod clip_trim;
 mod content_programs;
 mod control_links;
 mod core;
