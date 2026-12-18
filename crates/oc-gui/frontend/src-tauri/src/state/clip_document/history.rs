@@ -148,7 +148,7 @@ pub(in crate::state) fn journal_head(journal: &Journal, head: &str) -> Result<Ca
 
 fn journal_document(journal: &Journal, head: &str, level: usize) -> Result<Snapshot, String> {
     let applied = journal.applied();
-    let (anchor, watermark, (mut project, mut source)) = if head.starts_with(HEAD_PREFIX) {
+    let (anchor, watermark, snapshot) = if head.starts_with(HEAD_PREFIX) {
         (applied, 0, decode_head(head)?)
     } else if let Some((id, watermark, saved)) = inline_checkpoint(head) {
         let anchor = checkpoint_level(applied, journal.len(), id, |at| journal.id_at(at))
@@ -169,7 +169,7 @@ fn journal_document(journal: &Journal, head: &str, level: usize) -> Result<Snaps
         (anchor, watermark, read_entry_checkpoint(&entry.forward)?)
     };
     delta::check_watermark(watermark)?;
-    let anchor = seek_anchor(journal, anchor, level, &mut project, &mut source)?;
+    let (anchor, (mut project, mut source)) = seek_anchor(journal, anchor, level, || snapshot)?;
     replay_journal(journal, anchor, level, &mut project, &mut source)?;
     project.identity_high_water = watermark.max(project.identity_high_water);
     Ok((project, source))
@@ -336,17 +336,14 @@ pub(super) fn seek_anchor(
     journal: &Journal,
     current: usize,
     target: usize,
-    project: &mut authored::Project,
-    source: &mut String,
-) -> Result<usize, String> {
-    if current.abs_diff(target) <= CHECKPOINT_DISTANCE {
-        return Ok(current);
+    live: impl FnOnce() -> Snapshot,
+) -> Result<(usize, Snapshot), String> {
+    if current.abs_diff(target) > CHECKPOINT_DISTANCE
+        && let Some(checkpoint) = nearest_checkpoint(journal, target)?
+    {
+        return Ok(checkpoint);
     }
-    if let Some((level, snapshot)) = nearest_checkpoint(journal, target)? {
-        (*project, *source) = snapshot;
-        return Ok(level);
-    }
-    Ok(current)
+    Ok((current, live()))
 }
 
 fn nearest_checkpoint(
@@ -543,9 +540,7 @@ impl UndoStack {
         if level > self.total_levels() || level == applied {
             return Err("No such history step".into());
         }
-        let mut project = current.project.clone();
-        let mut source = text.to_owned();
-        let mut apply = |bytes: &[u8]| apply_history(bytes, &mut project, &mut source);
+        let live = || (current.project.clone(), text.to_owned());
         let end = self.below + self.undo.len() + self.redo.len();
         let outside = level < self.below || level > end;
         let distant = applied.abs_diff(level) > CHECKPOINT_DISTANCE
@@ -556,7 +551,7 @@ impl UndoStack {
                 return Err("History is not synchronized".into());
             }
             let journal = self.journal.as_ref().ok_or("No history journal")?;
-            let anchor = seek_anchor(journal, applied, level, &mut project, &mut source)?;
+            let (anchor, (mut project, mut source)) = seek_anchor(journal, applied, level, live)?;
             replay_journal(journal, anchor, level, &mut project, &mut source)?;
             let candidate = prepare_history(project, source)?;
             self.reload_window(level).map_err(|e| e.to_string())?;
@@ -566,6 +561,8 @@ impl UndoStack {
         if applied.abs_diff(level) > MAX_REPLAY {
             return Err("History is not synchronized".into());
         }
+        let (mut project, mut source) = live();
+        let mut apply = |bytes: &[u8]| apply_history(bytes, &mut project, &mut source);
         let local = level - self.below;
         if level < applied {
             for entry in self.undo[local..].iter().rev() {

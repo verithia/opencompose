@@ -297,18 +297,22 @@ fn authored_journal_reuses_checkpoints_and_replays_across_window_and_legacy_entr
     let tip = inner.dsl_source.clone();
     inner.try_sync_history().unwrap();
     assert!(inner.undo.below > 0);
-    let mut past_project = inner.authored.as_ref().unwrap().project.clone();
-    let mut past_source = tip.clone();
-    let anchor = seek_anchor(
-        inner.undo.journal.as_ref().unwrap(),
-        end,
-        2,
-        &mut past_project,
-        &mut past_source,
-    )
+    let journal = inner.undo.journal.as_ref().unwrap();
+    let (anchor, (_, past_source)) = seek_anchor(journal, end, 2, || {
+        panic!("a distant replay with a checkpoint does not need a live snapshot")
+    })
     .unwrap();
     assert!(anchor.abs_diff(2) <= CHECKPOINT_DISTANCE);
     assert_ne!(past_source, tip);
+    let (anchor, (_, nearby_source)) = seek_anchor(journal, end, end - 1, || {
+        (
+            inner.authored.as_ref().unwrap().project.clone(),
+            tip.clone(),
+        )
+    })
+    .unwrap();
+    assert_eq!(anchor, end);
+    assert_eq!(nearby_source, tip);
     inner.restore_level(0).unwrap();
     assert_eq!(inner.dsl_source, SONG);
     inner.restore_level(end).unwrap();

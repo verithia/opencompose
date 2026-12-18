@@ -1180,8 +1180,7 @@ pub fn save_file_inner(path: Option<String>, state: &AppState) -> Result<String,
 
 /// A save captured under the document lock, written without it.
 pub(crate) struct SaveRequest {
-    authored: Option<oc_dsl::authored::Project>,
-    pub(crate) project: Project,
+    document: SaveDocument,
     pub(crate) dsl_source: String,
     /// The path the document had when it was captured; `None` for an untitled
     /// project, whose recovery copies are keyed by absence of a path.
@@ -1193,7 +1192,6 @@ pub(crate) struct SaveRequest {
     save_epoch: u64,
     discard_epoch: u64,
     pub(crate) revision: u64,
-    relocated: bool,
     /// How the project's stores follow the file when the save gives it a new
     /// path. Save As copies; Move Project moves.
     relocation: crate::project_data::Relocation,
@@ -1215,7 +1213,29 @@ pub(crate) struct SaveRequest {
     published_fingerprint: Option<crate::project_ownership::FileFingerprint>,
 }
 
+enum SaveDocument {
+    Clips(Box<oc_dsl::authored::Project>),
+    Score {
+        project: Box<Project>,
+        relocated: bool,
+    },
+}
+
 impl SaveRequest {
+    fn is_authored(&self) -> bool {
+        matches!(self.document, SaveDocument::Clips(_))
+    }
+
+    fn relocated_score(&self) -> Option<&Project> {
+        match &self.document {
+            SaveDocument::Score {
+                project,
+                relocated: true,
+            } => Some(project),
+            _ => None,
+        }
+    }
+
     /// Whether the save gives the project another file.
     fn changes_path(&self) -> bool {
         self.old_path.as_deref() != Some(self.save_path.as_path())
@@ -1337,8 +1357,13 @@ fn capture_save(
     // A Save As copies the history from disk, so the disk must be current.
     inner.sync_history();
     Ok(SaveRequest {
-        authored: inner.authored.as_ref().map(|d| d.project.clone()),
-        project: inner.project.clone(),
+        document: match &inner.authored {
+            Some(document) => SaveDocument::Clips(Box::new(document.project.clone())),
+            None => SaveDocument::Score {
+                project: Box::new(inner.project.clone()),
+                relocated: false,
+            },
+        },
         dsl_source: inner.dsl_source.clone(),
         old_path: inner.file_path.clone(),
         origin: inner.project_origin.clone(),
@@ -1348,7 +1373,6 @@ fn capture_save(
         written_revision: inner.track_save_target(&save_path),
         save_path,
         revision: inner.revision,
-        relocated: false,
         relocation: crate::project_data::Relocation::Copy,
         move_base: None,
         pending: None,
@@ -1393,45 +1417,36 @@ fn stage_save(
     library: &Path,
 ) -> Result<crate::project_resources::StagedFile, String> {
     let expected = ensure_expected_target(request)?;
-    let file = if let Some(document) = &request.authored {
-        let file = crate::project_resources::stage_clips_with_expectation(
+    let file = match &mut request.document {
+        SaveDocument::Clips(document) => crate::project_resources::stage_clips_with_expectation(
             document,
             &request.dsl_source,
             request.old_path.as_deref(),
             &request.save_path,
             expected,
             request.origin.as_ref(),
-        )?;
-        request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-        file
-    } else {
-        stage_score(request, library)?
+        )?,
+        SaveDocument::Score { project, relocated } => {
+            let prepared = crate::project_resources::stage_score_with_expectation(
+                project,
+                &request.dsl_source,
+                request.old_path.as_deref(),
+                &request.save_path,
+                Some(library),
+                expected,
+                request.origin.as_ref(),
+            )?;
+            if let Some((rewritten, source)) = prepared.rewritten {
+                **project = rewritten;
+                request.dsl_source = source;
+                *relocated = true;
+            }
+            prepared.file
+        }
     };
+    request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
     request.destination_origin = Some(file.destination_origin.clone());
     Ok(file)
-}
-
-fn stage_score(
-    request: &mut SaveRequest,
-    library: &Path,
-) -> Result<crate::project_resources::StagedFile, String> {
-    let expected = ensure_expected_target(request)?;
-    let prepared = crate::project_resources::stage_score_with_expectation(
-        &request.project,
-        &request.dsl_source,
-        request.old_path.as_deref(),
-        &request.save_path,
-        Some(library),
-        expected,
-        request.origin.as_ref(),
-    )?;
-    if let Some((project, source)) = prepared.rewritten {
-        request.project = project;
-        request.dsl_source = source;
-        request.relocated = true;
-    }
-    request.file_sha = crate::project_data::content_sha256_bytes(request.dsl_source.as_bytes());
-    Ok(prepared.file)
 }
 
 /// Publish a written save onto the live document.
@@ -1476,13 +1491,17 @@ fn publish_locked(
     }
     let base = DocumentBase::capture(inner);
     inner.save_epoch = inner.save_epoch.saturating_add(1);
-    if request.relocated {
+    if let SaveDocument::Score {
+        project,
+        relocated: true,
+    } = &mut request.document
+    {
         // The staged save now owns the displaced publication. Keep the last
         // published mixer state as the diff base, never a pending touch.
-        std::mem::swap(&mut inner.project, &mut request.project);
+        std::mem::swap(&mut inner.project, project.as_mut());
         std::mem::swap(&mut inner.dsl_source, &mut request.dsl_source);
         if let Some(touch) = inner.mixer_touch.take() {
-            request.project = touch.old_project;
+            **project = touch.old_project;
         }
         inner.bump_revision();
     }
@@ -1492,7 +1511,7 @@ fn publish_locked(
     inner.file_path = Some(request.save_path.clone());
     inner.audio.project_media = Some(super::shared::ProjectMedia::capture(inner));
     inner.project_file = request.published_fingerprint.clone();
-    if request.authored.is_some() {
+    if request.is_authored() {
         inner.saved_clip.replace(
             request
                 .file_sha
@@ -1527,8 +1546,9 @@ fn publish_locked(
         inner.record_written(&path, request.file_sha.clone());
     }
     let root = request.save_path.parent().map(Path::to_path_buf);
+    let relocated = request.relocated_score();
     let repointed =
-        request.relocated || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
+        relocated.is_some() || needs_repoint(inner.audio.resource_root.as_deref(), root.as_deref());
     if repointed {
         inner.audio.resource_root = root;
         // Play can win the lock before the deferred warm-up. Its load must
@@ -1537,10 +1557,10 @@ fn publish_locked(
     }
     // Capture the exact publication before unlocking for history retirement.
     // A later edit must never be described as part of this move.
-    let receipt = if request.relocated {
+    let receipt = if let Some(score) = relocated {
         Some(EditReply::relocated_score(
             base,
-            &request.project,
+            score,
             &request.dsl_source,
             inner,
         ))
@@ -1612,7 +1632,7 @@ pub(super) fn save_with_retirement(
         // might hold a newer save even if it is no longer open.
         let current = can_publish(&inner, &request);
         if !current
-            && (request.authored.is_some()
+            && (request.is_authored()
                 || matches!(request.relocation, crate::project_data::Relocation::Move)
                 || request.targets(request.old_path.as_deref())
                 || request.targets(inner.file_path.as_deref())
@@ -1653,9 +1673,9 @@ pub(super) fn save_with_retirement(
         (published, epoch)
     };
     finish_relocation(&mut request, state, finish_move);
-    let revision = request
-        .revision
-        .saturating_add(u64::from(request.relocated && published.is_some()));
+    let revision = request.revision.saturating_add(u64::from(
+        request.relocated_score().is_some() && published.is_some(),
+    ));
     let accepted = published.is_some();
     let (repointed, saved_snapshot) = published.unwrap_or_default();
     // The file is on disk either way; an edit that landed meanwhile only keeps
@@ -3005,6 +3025,39 @@ pub fn end_owned_undo_gesture(
     state: State<AppState>,
 ) -> bool {
     state.lock_inner().undo.end_owned_gesture(&token)
+}
+
+#[cfg(test)]
+mod save_capture_tests {
+    use super::*;
+
+    #[test]
+    fn clip_save_captures_authored_data_and_publishes_the_original_text() {
+        let source = "@project \"Example\"\n@clip unplaced | length: 1q\n";
+        let temporary = tempfile::tempdir().unwrap();
+        let state = AppState::new();
+        {
+            let mut inner = state.lock_inner();
+            inner.audio.set_automatic_preload(false);
+            install_clip_project(
+                &mut inner,
+                temporary.path().join("Source.ocp"),
+                crate::state::clip_document::Candidate::parse(source.into()).unwrap(),
+                true,
+            )
+            .unwrap();
+        }
+        let target = temporary.path().join("Copy.ocp");
+        let request = snapshot_for_save(Some(target.display().to_string()), &state).unwrap();
+        let SaveDocument::Clips(document) = &request.document else {
+            panic!("a clip save must capture its authored document");
+        };
+        assert_eq!(document.clips[0].name, "unplaced");
+        let published = save_captured(request, &state).unwrap();
+        assert!(published.published);
+        assert!(published.snapshot.is_none());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), source);
+    }
 }
 
 #[cfg(test)]
