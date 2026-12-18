@@ -310,7 +310,7 @@ it("draws with the last length, stretches by dragging and shows a hover ghost on
   expect(hover()).toBeNull();
 });
 
-it("trims a note from its left edge, keeping its end, and resizes a group from the right", async () => {
+it("trims a note from its left edge, keeping its end, and never below one grid step", async () => {
   const { grid, at } = board();
   const d4 = button(/^D4 ·/);
   fireEvent.pointerDown(d4.querySelector(".ce-resize-start")!, { button: 0, ...at(2.02, 62) });
