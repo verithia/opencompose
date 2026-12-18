@@ -5,6 +5,7 @@ use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
 use contributions::ContributionMap;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A disconnected audio output still owns its MIDI performance and can
 /// still be requested explicitly as an isolated source.
@@ -125,6 +126,35 @@ struct Occurrence<'a> {
     window: Window,
 }
 
+#[derive(Clone, Copy)]
+struct PerformanceInput<'a> {
+    placement: &'a Placement,
+    clip: &'a Shared<ClipDefinition>,
+    instrument: &'a InstrumentDefinition,
+}
+
+impl PerformanceInput<'_> {
+    fn id(self) -> PerformanceId {
+        PerformanceId {
+            placement: self.placement.id,
+            instrument: self.instrument.id,
+        }
+    }
+
+    fn reuse(
+        self,
+        fill: &cache::Refill<'_>,
+        preset: &PresetDefinition,
+    ) -> Option<Arc<cache::Fragment>> {
+        fill.reuse(cache::Key {
+            id: self.id(),
+            placement: self.placement,
+            clip: self.clip,
+            preset,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Schedule<'a> {
     /// One performance per placement and instrument use. The map is ordered by
@@ -134,9 +164,11 @@ pub struct Schedule<'a> {
     /// projection. The name never replaces `PerformanceId` for identity.
     names: BTreeMap<String, PerformanceId>,
     occurrences: Vec<Occurrence<'a>>,
+    horizon: Rational,
+    placement_processing_gap: Option<&'a str>,
     budget: Budget,
     /// Performances whose events and score fragments come from a cache.
-    reused: BTreeMap<PerformanceId, std::sync::Arc<cache::Fragment>>,
+    reused: BTreeMap<PerformanceId, Arc<cache::Fragment>>,
 }
 
 impl<'a> Schedule<'a> {
@@ -148,6 +180,38 @@ impl<'a> Schedule<'a> {
     /// Identity behind a score track name.
     pub fn performance_id(&self, name: &str) -> Option<PerformanceId> {
         self.names.get(name).copied()
+    }
+
+    fn register(
+        &mut self,
+        input: PerformanceInput<'a>,
+        preset: Option<&'a Shared<PresetDefinition>>,
+        retained: Option<Arc<cache::Fragment>>,
+    ) -> Result<()> {
+        let id = input.id();
+        let name = retained.as_ref().map_or_else(
+            || performance_key(&input.clip.name, &input.instrument.name, id.placement),
+            |fragment| fragment.track.name.clone(),
+        );
+        self.budget.payload(2 * name.len())?;
+        let preset = preset.ok_or(LowerError::MissingPreset(id.instrument))?;
+        self.names.insert(name.clone(), id);
+        if let Some(retained) = retained {
+            self.reused.insert(id, retained);
+        }
+        self.instances.insert(
+            id,
+            Instance {
+                id,
+                name,
+                clip: input.clip,
+                placement: input.placement,
+                instrument: input.instrument,
+                preset,
+                events: Vec::new(),
+            },
+        );
+        Ok(())
     }
 }
 
@@ -450,6 +514,8 @@ impl Project {
             instances: BTreeMap::new(),
             names: BTreeMap::new(),
             occurrences: Vec::new(),
+            horizon: Rational::zero(),
+            placement_processing_gap: None,
             budget: Budget {
                 work: limits.max_index_entries,
                 payload: limits.document.max_decoded_bytes,
@@ -466,6 +532,7 @@ impl Project {
             clips.insert(c.id, c);
             cache::check_extent(c, reuse.as_deref_mut())?;
         }
+        let mut retained = Vec::new();
         for row in &self.tracks {
             if let Some(map) = contributions.as_deref_mut() {
                 map.row(row);
@@ -518,12 +585,54 @@ impl Project {
                 if total > period.checked_mul(Rational::from_i128(max_passes as i128))? {
                     return Err(LowerError::Limit);
                 }
+                plan.horizon = plan.horizon.max(end);
+                if !matches!(clip.content, ClipContent::Sample(_))
+                    && (p.fades.fade_in.is_some()
+                        || p.fades.fade_out.is_some()
+                        || p.fades.crossfade.is_some()
+                        || p.trim.is_some()
+                        || p.stereo_offset.is_some())
+                {
+                    plan.placement_processing_gap.get_or_insert(&clip.name);
+                }
+                let input = |instrument| PerformanceInput {
+                    placement: p,
+                    clip,
+                    instrument,
+                };
+                let preset =
+                    |entry: &InstrumentDefinition| presets.get(entry.preset.as_str()).copied();
+                if let ClipContent::Instrument(content) = &clip.content
+                    && let Some(fill) = reuse.as_deref().filter(|fill| fill.can_reuse())
+                    && content.instruments.iter().all(|entry| {
+                        let input = input(entry);
+                        if let Some(preset) = preset(entry)
+                            && let Some(fragment) = input.reuse(fill, preset)
+                        {
+                            retained.push((input, preset, fragment));
+                            return true;
+                        }
+                        false
+                    })
+                    && let Some(passes) = retained.first().map(|(_, _, fragment)| fragment.passes)
+                {
+                    // The fragments share one placement from the previous
+                    // schedule, so their completed pass count is the same.
+                    plan.budget
+                        .charge(work.checked_mul(passes).ok_or(LowerError::Limit)?)?;
+                    for (input, preset, fragment) in retained.drain(..) {
+                        plan.register(input, Some(preset), Some(fragment))?;
+                    }
+                    continue;
+                }
+                retained.clear();
                 let mut at = start;
                 let mut index = 0;
                 while at < end {
                     plan.budget.charge(1)?;
                     plan.budget.payload(pass_bytes)?;
                     let stop = at.checked_add(period)?.min(end);
+                    crate::probe::record(crate::probe::Stage::ScheduledPass);
                     let occurrence = Occurrence {
                         clip,
                         placement: p,
@@ -540,53 +649,28 @@ impl Project {
                                 continue;
                             }
                             plan.budget.charge(1)?;
-                            let id = PerformanceId {
-                                placement: p.id,
-                                instrument: entry.id,
-                            };
-                            let instance = match plan.instances.entry(id) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let name = performance_key(&clip.name, &entry.name, p.id);
-                                    plan.budget.payload(2 * name.len())?;
-                                    let preset = *presets
-                                        .get(entry.preset.as_str())
-                                        .ok_or(LowerError::MissingPreset(entry.id))?;
-                                    plan.names.insert(name.clone(), id);
-                                    if let Some(fill) = &reuse
-                                        && let Some(fragment) = fill.reuse(cache::Key {
-                                            id,
-                                            placement: p,
-                                            clip,
-                                            preset,
-                                        })
-                                    {
-                                        plan.reused.insert(id, fragment);
-                                    }
-                                    slot.insert(Instance {
-                                        id,
-                                        name,
-                                        clip,
-                                        placement: p,
-                                        instrument: entry,
-                                        preset,
-                                        events: Vec::new(),
-                                    })
-                                }
-                            };
+                            let input = input(entry);
+                            let id = input.id();
+                            if index == 0 {
+                                let preset = preset(entry);
+                                let retained =
+                                    reuse.as_deref().and_then(|fill| input.reuse(fill, preset?));
+                                plan.register(input, preset, retained)?;
+                            }
                             if plan.reused.contains_key(&id) {
                                 // The cached events were built under the same charge.
                                 plan.budget.charge(entry.events.len())?;
                             } else {
-                                instance.append(
-                                    clock,
-                                    content.step,
-                                    &occurrence,
-                                    &mut plan.budget,
-                                    swing,
-                                )?;
+                                plan.instances
+                                    .get_mut(&id)
+                                    .ok_or(LowerError::InvalidProject)?
+                                    .append(
+                                        clock,
+                                        content.step,
+                                        &occurrence,
+                                        &mut plan.budget,
+                                        swing,
+                                    )?;
                             }
                         }
                     }

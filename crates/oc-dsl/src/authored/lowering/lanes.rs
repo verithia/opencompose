@@ -469,8 +469,8 @@ pub(super) fn project(
         preview,
         validated,
     } = options;
-    let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
-        (scope.original, scope.omitted_end)
+    let (input, horizon) = preview.map_or((input, plan.horizon), |scope| {
+        (scope.original, scope.omitted_end.max(plan.horizon))
     });
     let targets = std::cell::LazyCell::new(|| {
         crate::probe::record(crate::probe::Stage::AutomationTargets);
@@ -540,7 +540,6 @@ pub(super) fn project(
                 .all(|finding| finding.severity() != validation::Severity::Error)
     });
     for pass in &plan.occurrences {
-        horizon = horizon.max(pass.window.end);
         let ClipContent::Automation(c) = &pass.clip.content else {
             continue;
         };

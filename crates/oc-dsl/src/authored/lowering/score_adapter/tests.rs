@@ -90,6 +90,10 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
         work.work(Stage::InstrumentWindow),
         33 * usize::from(probe::ENABLED)
     );
+    assert_eq!(
+        work.work(Stage::ScheduledPass),
+        33 * usize::from(probe::ENABLED)
+    );
     drop(work);
 
     let owner = EditOwner::Track(1);
@@ -107,6 +111,7 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
         work.work(Stage::InstrumentWindow),
         usize::from(probe::ENABLED)
     );
+    assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::AutomationTargets), 0);
     drop(work);
@@ -120,6 +125,15 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
             .unwrap()
     );
 
+    let work = probe::scope();
+    let restored = Checked::from_subtree(original.project.clone(), &moved.proof, owner)
+        .unwrap()
+        .reusing(Some(&moved.proof))
+        .prepare();
+    assert_eq!(restored.score.unwrap(), original.score.unwrap());
+    assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
+    drop(work);
+
     let mut muted = moved.project;
     let row = muted.tracks[1].make_mut();
     row.placements[0].muted = true;
@@ -131,6 +145,7 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
         .prepare();
     let warm = muted.score.unwrap();
     assert_eq!(work.work(Stage::InstrumentWindow), 0);
+    assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(
         work.work(Stage::AutomationTargets),
@@ -150,6 +165,108 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
             .playback()
             .unwrap()
     );
+}
+
+#[test]
+fn a_partial_instrument_hit_reconstructs_exact_passes_with_an_elapsed_offset() {
+    let mut project = parse(concat!(
+        "@project\n  tempo: 120\n    @2:1 90\n",
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@preset q | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip song\n  - lead | preset: p\n    @0 C4 q\n    @1 D4 q\n",
+        "  - bass | preset: q\n    @0 C3 q\n    @1 D3 q\n",
+        "@track row\n  clip: song [0 - 4], offset: 0.125s",
+    ))
+    .unwrap();
+    project.tracks[0].make_mut().placements[0].loop_length =
+        Some(PlaybackLength::Quarters(Rational::from_i128(9)));
+    let checked = project.checked_for_lowering().unwrap();
+    let (first, cache) = checked.playback_reusing(&LoweringCache::default());
+    let first = first.unwrap();
+    let one = usize::from(probe::ENABLED);
+
+    let work = probe::scope();
+    let (retained, _) = checked.playback_reusing(&cache);
+    assert_eq!(retained.unwrap(), first);
+    assert_eq!(work.work(Stage::ScheduledPass), 0);
+    drop(work);
+
+    project.presets[0] = Shared::new((*project.presets[0]).clone());
+    let checked = project.checked_for_lowering().unwrap();
+    let work = probe::scope();
+    let (partial, _) = checked.playback_reusing(&cache);
+    assert_eq!(partial.unwrap(), first);
+    assert_eq!(work.counts().fragments, one);
+    assert_eq!(work.work(Stage::ScheduledPass), 3 * one);
+    drop(work);
+    assert_eq!(checked.playback().unwrap(), first);
+}
+
+#[test]
+fn retained_placement_passes_still_use_the_document_expansion_budget() {
+    let mut project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip note\n  - v | preset: p\n    C4 q\n",
+        "@track row\n  clip: note [0 - 1], x2\n  clip: note [2 - 3], mute",
+    ))
+    .unwrap();
+    let (base, cache) = project
+        .checked_for_lowering()
+        .unwrap()
+        .playback_reusing(&LoweringCache::default());
+    assert!(base.is_ok());
+    let limit = crate::source_map::SourceLimits::default().max_index_entries;
+    let second = &mut project.tracks[0].make_mut().placements[1];
+    second.muted = false;
+    second.loop_length = Some(PlaybackLength::Quarters(Rational::from_i128(
+        (limit / 3) as i128,
+    )));
+    let checked = project.checked_for_lowering().unwrap();
+    let work = probe::scope();
+    assert!(matches!(
+        checked.playback_reusing(&cache).0,
+        Err(LowerError::Limit)
+    ));
+    assert_eq!(work.work(Stage::ScheduledPass), 0);
+    drop(work);
+    assert!(matches!(checked.playback(), Err(LowerError::Limit)));
+}
+
+#[test]
+fn cached_instruments_keep_schedule_errors_ahead_of_placement_processing_gaps() {
+    let mut project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip retained\n  - v | preset: p\n    C4 q\n",
+        "@clip processed\n  - v | preset: p\n    E4 q\n",
+        "@clip later\n  - v | preset: p\n    G4 q\n",
+        "@track row\n  clip: retained [0 - 1], x2\n",
+        "  clip: processed [2 - 3], trim: 0dB, mute\n",
+        "  clip: later [3 - 4], mute",
+    ))
+    .unwrap();
+    let (base, cache) = project
+        .checked_for_lowering()
+        .unwrap()
+        .playback_reusing(&LoweringCache::default());
+    assert!(base.is_ok());
+    project.tracks[0].make_mut().placements[1].muted = false;
+    let checked = project.checked_for_lowering().unwrap();
+    for result in [checked.playback_reusing(&cache).0, checked.playback()] {
+        assert!(matches!(
+            result,
+            Err(LowerError::NotYetPlayable { owner, form: PlaybackGap::PlacementProcessing })
+                if owner == "processed"
+        ));
+    }
+    project.tracks[0].make_mut().placements[2].muted = false;
+    let ClipContent::Instrument(later) = &mut project.clips[2].make_mut().content else {
+        panic!("expected an instrument clip");
+    };
+    later.instruments[0].preset = "missing".into();
+    let checked = project.checked_for_lowering().unwrap();
+    for result in [checked.playback_reusing(&cache).0, checked.playback()] {
+        assert!(matches!(result, Err(LowerError::MissingPreset(_))));
+    }
 }
 
 #[test]

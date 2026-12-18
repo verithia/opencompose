@@ -47,6 +47,8 @@ pub(super) struct Fragment {
     pub checked_without_lane: OnceLock<()>,
     pub preset_def: score::PresetDef,
     pub track: score::Track,
+    /// Completed passes of the placement, including rests and the partial pass.
+    pub passes: usize,
     /// Work and payload that building the preset, track and controllers charged.
     pub charge: (usize, usize),
 }
@@ -151,6 +153,10 @@ impl<'a> Refill<'a> {
             .cloned()
     }
 
+    pub(super) fn can_reuse(&self) -> bool {
+        self.same_clock && !self.previous.fragments.is_empty()
+    }
+
     pub(super) fn keep(&mut self, id: PerformanceId, fragment: &Arc<Fragment>) {
         self.next.insert(id, Arc::clone(fragment));
     }
@@ -168,6 +174,7 @@ impl<'a> Refill<'a> {
             checked_without_lane: OnceLock::new(),
             preset_def: built.preset,
             track: built.track,
+            passes: built.passes,
             charge: built.charge,
         };
         self.next.insert(instance.id, Arc::new(fragment));
@@ -178,5 +185,6 @@ impl<'a> Refill<'a> {
 pub(super) struct Built {
     pub preset: score::PresetDef,
     pub track: score::Track,
+    pub passes: usize,
     pub charge: (usize, usize),
 }

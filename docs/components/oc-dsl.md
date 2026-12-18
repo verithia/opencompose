@@ -41,7 +41,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   previous set and retain the external name and ID. Independent note edits
   recheck local timing and transposed pitch bounds. An inline instrument can
   reuse those checks when the selected placement's header is unchanged and
-  both splice spans stay inside its body. Sample playback controls
+  both splice spans stay inside its body. Its identity check shares the same
+  allocation rules as a top-level clip while verifying the containing row.
+  Sample playback controls
   can reuse the report when routing, warp and gain points stay unchanged.
   A bus gain or existing send level can reuse the previous route checks
   when the receiver, tap, effects and other bindings are unchanged. Check
@@ -104,7 +106,10 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   The scheduler reuses successful inferred-length checks by immutable
   definition handle. A cached performance keeps ordered chord and hit
   spans and reuses the resulting phrase without reconstructing scheduled
-  events or collecting its windows for score assembly. Only a
+  events or collecting its windows for score assembly. When every performance
+  of a placement matches, the scheduler reuses their completed pass count,
+  charges the retained work and keeps the placement in the arrangement
+  horizon without reconstructing its windows. Only a
   successful check of the complete phrase, without a pitch lane or MPE,
   can skip note ownership checks on the next matching playback projection.
   Samples, automation, pedal conflicts and the mixer still run during score

@@ -310,6 +310,9 @@ impl CheckedProject<'_> {
             if let Some(l) = project.controls.links.first() {
                 return Err(gap(&l.name, PlaybackGap::UnsupportedControlLinkTarget));
             }
+            if let Some(owner) = plan.placement_processing_gap {
+                return Err(gap(owner, PlaybackGap::PlacementProcessing));
+            }
         }
         // Rebuilt performances need their full windows, including rests and
         // partial passes. Cached performances already contain that timing.
@@ -320,23 +323,9 @@ impl CheckedProject<'_> {
             .map(|id| (id.placement, Vec::new()))
             .collect();
         for occurrence in &plan.occurrences {
-            if matches!(occurrence.clip.content, ClipContent::Sample(_)) {
-                continue;
-            }
             if let Some(windows) = passes.get_mut(&occurrence.placement.id) {
                 crate::probe::record(crate::probe::Stage::InstrumentWindow);
                 windows.push(occurrence);
-            }
-            let p = occurrence.placement;
-            let f = &p.fades;
-            if purpose != ScorePurpose::Midi
-                && (f.fade_in.is_some()
-                    || f.fade_out.is_some()
-                    || f.crossfade.is_some()
-                    || p.trim.is_some()
-                    || p.stereo_offset.is_some())
-            {
-                return Err(gap(&occurrence.clip.name, PlaybackGap::PlacementProcessing));
             }
         }
         for instance in plan.instances.values() {
@@ -391,6 +380,7 @@ impl CheckedProject<'_> {
                             .cloned()
                             .ok_or(LowerError::InvalidProject)?,
                         track: source.clone(),
+                        passes: windows.len(),
                         charge: (before.0 - plan.budget.work, before.1 - plan.budget.payload),
                     },
                 );

@@ -51,10 +51,12 @@ pub enum Stage {
     AutomationTargets,
     /// One whole-score preset inheritance resolution.
     PresetResolution,
+    /// One pass constructed by the authored scheduler.
+    ScheduledPass,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 19;
+const STAGES: usize = 20;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
