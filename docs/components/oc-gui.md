@@ -146,8 +146,9 @@ document views under the state lock, then calculate their sparse replies
 after releasing it. An exact clip batch close updates the retained
 publication stamps and reuses its document views.
 When the desktop only sees the final batch result, the commit transfers its
-pre-batch document, score and shared source to the reply builder. Standalone
-commits release that base when they close.
+pre-batch document, published score and shared source to the reply builder.
+Standalone commits release that base when they close. A batch that makes no
+edits leaves an in-progress mixer gesture open.
 Rollback selects the base under the same lock that checks ownership and
 restores the document. Both replies use the stamp captured when the batch
 opened, so a workspace change calls for a complete snapshot.

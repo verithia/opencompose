@@ -1502,6 +1502,50 @@ mod tests {
     }
 
     #[test]
+    fn a_no_edit_batch_does_not_claim_a_mixer_touch_or_clear_redo() {
+        use crate::commands::{DocumentBase, shared::published_score};
+        use crate::state::{TransactionAction, TransactionBaseMode};
+
+        for action in [TransactionAction::Commit, TransactionAction::Rollback] {
+            let state = state();
+            let stamp = {
+                let mut inner = state.lock_inner();
+                inner.audio.set_automatic_preload(false);
+                update_track_mix_inner(&mut inner, 0, Some(-3.0), None).unwrap();
+                inner.undo_step().unwrap();
+                begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+                update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+                DocumentBase::capture(&inner)
+            };
+            state
+                .begin_owned_transaction("empty".into(), "agent".into())
+                .unwrap();
+            assert!(
+                state
+                    .close_owned_transaction(Some("other"), action, TransactionBaseMode::RetainBase)
+                    .is_err()
+            );
+            assert_eq!(state.batch_owner().as_deref(), Some("agent"));
+            let closed = state
+                .close_owned_transaction(Some("agent"), action, TransactionBaseMode::RetainBase)
+                .unwrap();
+            let inner = state.lock_inner();
+            assert_eq!(DocumentBase::capture(&inner), stamp);
+            assert_eq!(closed.base.unwrap().project.tracks[0].mix.volume_db, 0.0);
+            assert_eq!(inner.project.tracks[0].mix.volume_db, -8.0);
+            assert_eq!(
+                published_score(&inner, &inner.project).tracks[0]
+                    .mix
+                    .volume_db,
+                0.0
+            );
+            assert!(inner.mixer_touch.is_some());
+            assert_eq!(inner.undo.applied_level(), 0);
+            assert_eq!(inner.undo.redo_entries().len(), 1);
+        }
+    }
+
+    #[test]
     fn mixer_publication_keeps_the_native_snapshot_and_thins_the_desktop_reply() {
         use crate::commands::score_ipc::DesktopScoreReply;
 

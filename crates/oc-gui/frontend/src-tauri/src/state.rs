@@ -2258,6 +2258,7 @@ impl AppStateInner {
             return Err("a project transaction is already active".into());
         }
         let base_stamp = crate::commands::DocumentBase::capture(self);
+        let project = crate::commands::shared::published_score(self, &self.project).clone();
         self.transaction = Some(ProjectTransaction {
             authored: self.authored.clone(),
             clip_entry: None,
@@ -2266,7 +2267,7 @@ impl AppStateInner {
             clip_undos: 0,
             id: NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed),
             handoff_media: Vec::new(),
-            project: self.project.clone(),
+            project,
             dsl_source: self.dsl_source.clone(),
             dirty: self.dirty,
             file_path: self.file_path.clone(),
@@ -2314,7 +2315,7 @@ impl AppStateInner {
                 if let Some(entry) = clip_entry.take() {
                     self.undo.push_clip_entry(entry);
                 }
-            } else {
+            } else if changed || self.mixer_touch.is_none() {
                 self.undo.squash_since(
                     undo_mark,
                     base_score,
@@ -2363,7 +2364,9 @@ impl AppStateInner {
             .ok_or_else(|| "no active project transaction".to_string())?;
         self.audio.retire_owned_effect_touches();
         self.authored = transaction.authored;
-        self.project = transaction.project;
+        if transaction.changed || self.mixer_touch.is_none() {
+            self.project = transaction.project;
+        }
         self.transport_clock = None;
         self.dsl_source = transaction.dsl_source;
         self.dirty = transaction.dirty;
@@ -2751,11 +2754,14 @@ mod tests {
     fn a_no_edit_batch_rolls_back_without_moving_the_revision() {
         let mut inner = test_inner();
         let revision = inner.revision;
+        let tempo = inner.project.properties.tempo;
         inner
             .begin_transaction("empty".into(), "test".into())
             .unwrap();
+        inner.project.properties.tempo = tempo - 1.0;
         let (_, after) = inner.rollback_transaction().unwrap();
         assert_eq!(after, revision);
+        assert_eq!(inner.project.properties.tempo, tempo);
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn move_placement(state: &AppState, start: &str) -> Box<ScopedClipEdit> {
         .unwrap_or_else(|| panic!("{}", dispatched.value))
 }
 
-fn comment_clip(state: &AppState) -> Box<ScopedClipEdit> {
+fn comment_clip(state: &AppState, owner: Option<&str>) -> Box<ScopedClipEdit> {
     let mut inner = state.lock_inner();
     let base = DocumentBase::capture(&inner);
     let current = inner.authored.as_ref().unwrap();
@@ -74,7 +74,7 @@ fn comment_clip(state: &AppState) -> Box<ScopedClipEdit> {
             candidate,
             UndoEdit::new("Comment", UndoScope::Project),
             base.revision,
-            None,
+            owner,
         )
         .unwrap()
         .unwrap();
@@ -396,7 +396,7 @@ fn a_retained_score_stays_in_place_and_late_replies_use_proven_views() {
             inner.project.tracks.as_ptr(),
         )
     };
-    let edit = comment_clip(&state);
+    let edit = comment_clip(&state, None);
     let mut inner = state.lock_inner();
     assert!(edit.previous.displaced_score().is_none());
     assert_eq!(inner.project.tracks.as_ptr(), tracks);
@@ -467,7 +467,7 @@ fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
         (published.tracks.as_ptr(), original_volume)
     };
     take_extent_calls();
-    let edit = comment_clip(&state);
+    let edit = comment_clip(&state, None);
     let mut inner = state.lock_inner();
     assert!(edit.previous.displaced_score().is_none());
     assert!(std::ptr::eq(
@@ -487,6 +487,51 @@ fn a_source_edit_restores_the_published_score_during_a_mixer_touch() {
     assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
     inner.redo_step().unwrap();
     assert_eq!(inner.project.tracks[0].mix.volume_db, original_volume);
+}
+
+#[test]
+fn a_clip_batch_returns_to_the_published_score_when_it_begins_during_a_touch() {
+    use crate::commands::mixer::{begin_mixer_touch_inner, update_mixer_touch_inner};
+
+    for undo_to_base in [false, true] {
+        let (_dir, state) = opened();
+        {
+            let mut inner = state.lock_inner();
+            begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+            update_mixer_touch_inner(&mut inner, "track:0", Some(-8.0), None).unwrap();
+        }
+        state
+            .begin_owned_transaction("Comment".into(), "agent".into())
+            .unwrap();
+        let _ = comment_clip(&state, Some("agent"));
+        {
+            let mut inner = state.lock_inner();
+            assert!(inner.mixer_touch.is_none());
+            assert_eq!(inner.project.tracks[0].mix.volume_db, 0.0);
+            if undo_to_base {
+                inner.undo_step().unwrap();
+                assert_eq!(inner.dsl_source, SONG);
+                assert_eq!(inner.project.tracks[0].mix.volume_db, 0.0);
+            } else {
+                begin_mixer_touch_inner(&mut inner, "track:0").unwrap();
+                update_mixer_touch_inner(&mut inner, "track:0", Some(-6.0), None).unwrap();
+            }
+        }
+        let action = if undo_to_base {
+            TransactionAction::Commit
+        } else {
+            TransactionAction::Rollback
+        };
+        let closed = state
+            .close_owned_transaction(Some("agent"), action, TransactionBaseMode::RetainBase)
+            .unwrap();
+        assert_eq!(closed.base.unwrap().project.tracks[0].mix.volume_db, 0.0);
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, SONG);
+        assert_eq!(inner.project.tracks[0].mix.volume_db, 0.0);
+        assert!(inner.mixer_touch.is_none());
+        assert_eq!(inner.undo.applied_level(), 0);
+    }
 }
 
 #[test]
