@@ -1,7 +1,7 @@
 //! Compare authored fields that must retain their exact spelling.
 use super::{
-    AuthoredRoutes, Bezier, ExplicitOutputConfiguration, InstrumentDefinition, Level, OutputMix,
-    Placement, ProjectClockSpec, ProjectRange, Route, SampleClip, TrackRow,
+    AuthoredRoutes, Bezier, ClipDefinition, ExplicitOutputConfiguration, InstrumentDefinition,
+    Level, OutputMix, Placement, ProjectClockSpec, ProjectRange, Route, SampleClip, TrackRow,
 };
 
 impl ProjectRange {
@@ -23,6 +23,48 @@ impl TrackRow {
         } = self;
         *id == other.id && *name == other.name && *color == other.color && *muted == other.muted
     }
+}
+
+impl ClipDefinition {
+    /// Compare the definition's identity and metadata independently of its content.
+    pub fn same_header(&self, other: &Self) -> bool {
+        let Self {
+            id,
+            name,
+            color,
+            authored_length,
+            content: _,
+        } = self;
+        *id == other.id
+            && *name == other.name
+            && *color == other.color
+            && *authored_length == other.authored_length
+    }
+}
+
+#[test]
+fn clip_header_compares_identity_and_metadata_without_content() {
+    let project = super::parse(r#"@clip hit | sample: "beat.wav""#).unwrap();
+    let original = &*project.clips[0];
+    let header_edits: [fn(&mut ClipDefinition); 4] = [
+        |clip| clip.id = super::ClipId(clip.id.0 + 1),
+        |clip| clip.name = "different".into(),
+        |clip| clip.color = Some("#abcdef".into()),
+        |clip| clip.authored_length = Some(crate::units::Rational::from_i128(1)),
+    ];
+    for edit in header_edits {
+        let mut changed = (*original).clone();
+        edit(&mut changed);
+        assert!(!original.same_header(&changed));
+        assert!(!changed.same_header(original));
+    }
+    let mut changed = (*original).clone();
+    let super::ClipContent::Sample(sample) = &mut changed.content else {
+        panic!("expected a sample");
+    };
+    sample.sample = "different.wav".into();
+    assert_ne!(original.content, changed.content);
+    assert!(original.same_header(&changed));
 }
 
 impl Placement {

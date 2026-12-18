@@ -368,7 +368,7 @@ fn part(a: &InstrumentDefinition, b: &InstrumentDefinition) -> bool {
     a.same_header(b) && same_items(&a.events, &b.events, event)
 }
 pub(crate) fn same_clip(a: &ClipDefinition, b: &ClipDefinition) -> bool {
-    same_clip_header(a, b) && same_clip_content(&a.content, &b.content)
+    a.same_header(b) && same_clip_content(&a.content, &b.content)
 }
 fn same_clip_content(a: &ClipContent, b: &ClipContent) -> bool {
     match (a, b) {
@@ -739,10 +739,6 @@ impl PlacementEdit {
     }
 }
 
-fn same_clip_header(a: &ClipDefinition, b: &ClipDefinition) -> bool {
-    a.id == b.id && a.name == b.name && a.color == b.color && a.authored_length == b.authored_length
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ClipHeader {
@@ -753,7 +749,7 @@ struct ClipHeader {
 }
 impl ClipHeader {
     fn between(a: &ClipDefinition, b: &ClipDefinition) -> Option<Self> {
-        (!same_clip_header(a, b)).then(|| Self {
+        (!a.same_header(b)).then(|| Self {
             id: b.id,
             name: b.name.clone(),
             color: b.color.clone(),

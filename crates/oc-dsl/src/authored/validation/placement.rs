@@ -103,21 +103,10 @@ impl<'a> ScopedCanonicalEdit<'a> {
 }
 
 fn only_instrument_events_changed(old: &ClipDefinition, new: &ClipDefinition) -> bool {
-    let ClipDefinition {
-        id,
-        name,
-        color,
-        authored_length,
-        content,
-    } = old;
-    if *id != new.id
-        || *name != new.name
-        || *color != new.color
-        || *authored_length != new.authored_length
-    {
+    if !old.same_header(new) {
         return false;
     }
-    let (ClipContent::Instrument(old), ClipContent::Instrument(new)) = (content, &new.content)
+    let (ClipContent::Instrument(old), ClipContent::Instrument(new)) = (&old.content, &new.content)
     else {
         return false;
     };

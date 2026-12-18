@@ -342,9 +342,7 @@ pub(super) fn stage(
     if selected == ids.original
         && same_presets
         && changes.is_local()
-        && before.name == after.name
-        && before.color == after.color
-        && before.authored_length == after.authored_length
+        && before.same_header(after)
         && let Some(session) = session
         && let Some(candidate) = stage_local_clip(&project, session, source, definition, &changes)
     {
