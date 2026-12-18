@@ -275,12 +275,7 @@ impl Checked {
             validated,
         };
         let (score, lowering) = match &reuse {
-            Some(previous) => {
-                let (score, next) = checked.playback_reusing(previous);
-                #[cfg(debug_assertions)]
-                checked.assert_reuse_parity(&score);
-                (score, next)
-            }
+            Some(previous) => checked.playback_reusing(previous),
             None => {
                 let empty = LoweringCache::default();
                 let mut fill = cache::Refill::new(&empty);

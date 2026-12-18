@@ -39,12 +39,13 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   `validator::ScoreValidation` per lineage: a score track is checked again
   unless it, every track's outline and the rest of the score are unchanged
   and the previous pass succeeded. A failed pass discards the cache because
-  one diagnostic can suppress the same error on a later track. Debug builds
-  compare every reused lowering with a complete one. `ScoreDelta::between`
+  one diagnostic can suppress the same error on a later track. The editor
+  runs one lowering per prepared candidate. `ScoreDelta::between`
   lists the score tracks an edit added, removed or changed and whether
   only a mix, an insert chain, the buses or the master changed.
   `tests/suite/incremental_parity.rs` runs seeded random edits over the
-  examples against a deep rebuilt copy.
+  examples. It compares each result or error with a complete rebuild from
+  an independent copy and counts the two passes separately.
 - **Playback.** `authored::Project::schedule` computes occurrence windows and identifies each instrument performance by placement and instrument IDs. Output resolution uses a shared port catalog for named and numbered selectors, selected outputs, insert chains, and detector receivers. Native inventory can bind names while the authored document remains independent of local plugin availability. `lower` produces the score or an explicit error if a feature cannot be represented. Never serialize that projection to save the authored document.
 - **Score internals.** `ast`, `ops`, `diff` and `arrangement` operate on the engine representation. Score fixtures exercise that representation independently of the project reader.
 - **Timing and automation** (`timing`, `automation`, `formula`, `performance`):

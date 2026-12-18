@@ -245,19 +245,6 @@ impl CheckedProject<'_> {
         (score, fill.finish())
     }
 
-    /// Every reused lowering must equal a complete one. Debug builds check
-    /// this on each edit without counting the reference as edit work.
-    #[cfg(debug_assertions)]
-    pub(super) fn assert_reuse_parity(&self, reused: &Result<score::Project>) {
-        let _pause = crate::probe::pause();
-        let full = self.playback();
-        match (&full, reused) {
-            (Ok(full), Ok(reused)) => assert!(full == reused, "reused lowering differs"),
-            (Err(full), Err(reused)) => assert_eq!(format!("{full:?}"), format!("{reused:?}")),
-            _ => panic!("reused lowering differs: {full:?} against {reused:?}"),
-        }
-    }
-
     pub(super) fn project_score(
         &self,
         purpose: ScorePurpose,

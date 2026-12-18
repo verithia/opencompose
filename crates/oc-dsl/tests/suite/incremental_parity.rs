@@ -259,10 +259,23 @@ fn run(name: &str, start: Project, seed: u64) -> Totals {
             score,
             proof: next_proof,
         } = checked.reusing(Some(&proof)).prepare();
-        reused += scope.take().fragments;
+        let measured = scope.take();
+        if probe::ENABLED {
+            assert_eq!(
+                measured.lowerings, 1,
+                "{name} step {step} lowered more than once"
+            );
+        }
+        reused += measured.fragments;
+        // Only the test owns the independent full pass. Count it separately
+        // from the edit, including when the candidate failed to lower.
         let mut reference = rebuilt(&next);
         let expected = reference.prepare_playback();
-        full += scope.take().fragments;
+        let rebuilt_work = scope.take();
+        if probe::ENABLED {
+            assert_eq!(rebuilt_work.lowerings, 1, "{name} step {step} reference");
+        }
+        full += rebuilt_work.fragments;
         assert_eq!(outcome(&score), outcome(&expected), "{name} step {step}");
         playable += usize::from(score.is_ok());
         assert_eq!(incremental, reference, "{name} step {step}");
