@@ -791,6 +791,41 @@ Choose **Inspect clip** to keep the view open in the **Inspector**. A note clip
 shows a piano roll beside its source details. An audio clip shows the file,
 trim, gain, fades, stretch and pitch, without a note editor.
 
+### Edit notes in a clip
+
+Select an instrument in the clip editor to open its roll. The ruler above the
+notes shows bar numbers on the project clock and stays in place while you
+scroll. Click or drag the ruler, or drag its play head, to move the playhead.
+The move happens when you release the pointer, so scrubbing plays nothing.
+When you edit a placement, drag the **Clip end** handle to trim where the
+placement ends.
+
+The keyboard beside the grid follows the rows. Press a key to hear its pitch
+on an OpenSynth or drum kit instrument. Shift-click a key to select every note
+on it.
+
+- **Draw** (**D**): click to add a note on the grid cell under the pointer. It
+  uses the length of the last note you drew, resized or pressed. Drag sideways
+  before you release to set a new length, or up and down to change the key.
+- **Select** (**S**): drag empty space to box-select. Shift adds to the
+  selection.
+- With either tool, drag a note to move it, drag its right edge to change its
+  length or its left edge to trim its start. Right-click or right-drag over
+  notes to erase them. Shift-click a note to add or remove it.
+
+Keys act on the whole selection: **↑**/**↓** transpose, **Shift+↑**/**↓**
+change velocity and **Shift+←**/**→** move by one grid step. **Delete** removes
+the selection, **Mod+A** selects all notes and **Esc** clears the selection.
+**Mod+C** copies, **Mod+V** pastes at the playhead when it is inside the clip
+(otherwise at the clip start) and **Mod+D** places a copy right after the
+selection. With nothing selected, these keys change nothing.
+
+Each gesture or key is one edit and one undo step on the selected instrument.
+You can keep working while an edit is being saved: the next change shows at
+once and is saved after it. If an edit is refused, the changes queued behind
+it are discarded. **Note details** shows the exact position, length and
+velocity of the selected note.
+
 ### Add an instrument to a clip
 
 In a clip project, focus a selected note placement and press **Tab**, or

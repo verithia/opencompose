@@ -87,6 +87,13 @@ document or folder. Recent entries never broaden a conversation scope.
 
 The clip editor keeps the selection by clip, optional placement, instrument
 and output.
+The note roll selects notes only on request and names a group by event and
+chord member. Each gesture or key becomes one note request for the
+chosen instrument, so one revision and one undo step. A batch can update,
+delete and insert members; its inserts follow the edited events in request
+order. The roll previews a gesture while an earlier request is in flight and
+queues the result. The queued request is built from the published notes when
+its turn comes, and a refusal drops the requests queued behind it.
 History and attached edits use the reconciled IDs in the published document.
 The project store indexes the timeline rows by placement and clip. Explicit
 selections in the timeline and editor record the most recent use of each clip
