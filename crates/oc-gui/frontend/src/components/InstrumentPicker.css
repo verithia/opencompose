@@ -4,7 +4,7 @@
   z-index: 10000;
   display: grid;
   place-items: center;
-  background: rgb(0 0 0 / .26);
+  background: color-mix(in srgb, var(--bg-void) 55%, transparent);
 }
 .ce-dialog {
   display: flex;

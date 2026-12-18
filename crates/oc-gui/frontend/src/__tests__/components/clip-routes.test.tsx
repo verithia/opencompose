@@ -457,6 +457,23 @@ it("opens destinations from the editor, keeps selectors local and returns to the
   expect(origin).toHaveFocus();
 });
 
+it("leaves the keyboard choice in place while the pointer moves over other destinations", async () => {
+  fireEvent.click(add());
+  await waitFor(() => expect(input()).toHaveFocus());
+  const options = await screen.findAllByRole("option");
+  expect(options.length).toBeGreaterThan(1);
+  const chosen = () => screen.getAllByRole("option").findIndex(entry => entry.getAttribute("aria-selected") === "true");
+  const before = chosen();
+  key("ArrowDown");
+  const keyboard = chosen();
+  expect(keyboard).toBe((before + 1) % options.length);
+  const other = screen.getAllByRole("option")[(keyboard + 1) % options.length];
+  for (const type of ["pointerOver", "pointerEnter", "pointerMove", "mouseOver", "mouseMove"] as const) fireEvent[type](other);
+  expect(chosen()).toBe(keyboard);
+  expect(input()).toHaveAttribute("aria-activedescendant", screen.getAllByRole("option")[keyboard].id);
+  expect(requests()).toHaveLength(0);
+});
+
 it("restores focus on the replacement route control after committing from the keyboard", async () => {
   const opener = add();
   fireEvent.click(opener);

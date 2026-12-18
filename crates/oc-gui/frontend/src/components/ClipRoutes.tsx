@@ -422,7 +422,7 @@ function RoutePicker(props: PickerProps) {
             </p></Show>}>{(choice, at) =>
               <button type="button" role="option" tabIndex={-1} id={id + "-" + at()} aria-selected={at() === index()}
                 aria-label={choice.name + " · " + choice.context} disabled={pending()} title={choice.name + "\n" + choice.context}
-                onPointerMove={() => setIndex(at())} onClick={() => choose(at())}>
+                onClick={() => { setIndex(at()); choose(at()); }}>
                 <strong>{choice.name}</strong><small>{choice.context}</small>
               </button>
             }</For>

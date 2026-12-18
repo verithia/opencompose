@@ -159,6 +159,33 @@ it("keeps built-in instruments selectable when plugin discovery is unavailable",
   expect(requests()[0].source).toEqual({ kind: "synth" });
 });
 
+it("keeps the keyboard choice when the pointer hovers another option and submits it on Enter", async () => {
+  render(() => <ClipEditor />);
+  fireEvent.click(addButton());
+  await screen.findByRole("option", { name: /Verified piano/ });
+  const selected = () => screen.getAllByRole("option").filter(entry => entry.getAttribute("aria-selected") === "true");
+  const first = selected()[0];
+  const hovered = screen.getByRole("option", { name: /Rhythm/ });
+  expect(hovered).not.toBe(first);
+  for (const type of ["pointerOver", "pointerEnter", "pointerMove", "mouseOver", "mouseMove"] as const) fireEvent[type](hovered);
+  expect(selected()).toEqual([first]);
+  expect(combo()).toHaveAttribute("aria-activedescendant", first.id);
+  key("Enter");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests()).toHaveLength(1);
+  expect(requests()[0].source).not.toEqual({ kind: "reuse", preset_id: 13 });
+});
+
+it("localizes the SoundFont program and effect count details", async () => {
+  i18n.setLocale("zh-Hans");
+  render(() => <ClipEditor />);
+  fireEvent.click(screen.getByRole("button", { name: i18n.t("clipEditor.addInstrument") }));
+  const program = await screen.findByRole("option", { name: /Verified piano/ });
+  expect(program.querySelector("small")).toHaveTextContent("SoundFont 音色 · #1");
+  expect(screen.getByRole("option", { name: /^Keys.*Demo/ }).querySelector("small")?.textContent).toMatch(/ · 效果器 1$/);
+  expect(screen.getByRole("listbox").textContent).not.toMatch(/FX 1|SoundFont · #/);
+});
+
 it("refreshes a refused plugin choice in place and submits the refreshed inventory stamp", async () => {
   render(() => <ClipEditor />);
   fireEvent.click(addButton());

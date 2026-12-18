@@ -22,6 +22,8 @@ const rows = {
   "clipEditor.single": ["This occurrence", "仅此处", "僅此處", "この配置のみ", "Solo esta instancia"],
   "clipEditor.uses": ["Placements · {n}", "放置次数 · {n}", "放置次數 · {n}", "配置数 · {n}", "Instancias · {n}"],
   "clipEditor.changePreset": ["Change preset", "更换预设", "更換預設", "プリセットを変更", "Cambiar preajuste"],
+  "clipEditor.soundfontProgram": ["SoundFont · #{program}", "SoundFont 音色 · #{program}", "SoundFont 音色 · #{program}", "SoundFont 音色 · #{program}", "SoundFont · n.º {program}"],
+  "clipEditor.effectCount": ["FX {n}", "效果器 {n}", "效果器 {n}", "エフェクト {n}", "Efectos {n}"],
   "clipEditor.presetKeeps": [
     "Keep the notes and routes. Use the selected preset’s sound and effects.",
     "保留音符和路由，改用所选预设的音色和效果。", "保留音符和路由，改用所選預設的音色和效果。",

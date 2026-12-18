@@ -153,7 +153,7 @@ function Picker(props: { target: Target; close: () => void; added: () => void })
     }
     for (const { name, program } of catalog().programs) {
       create.push({ key: "sf:" + program, name: name || presetProgramLabel(program),
-        detail: "SoundFont · #" + program, source: { kind: "soundfont", program } });
+        detail: t("clipEditor.soundfontProgram", { program }), source: { kind: "soundfont", program } });
     }
     const origin = project.name || path?.split(/[\\/]/).pop() || t("status.untitled");
     const presets = project.presets ?? [];
@@ -167,7 +167,7 @@ function Picker(props: { target: Target; close: () => void; added: () => void })
       const device = p.source.Device;
       const fx = p.effects?.flatMap(output => output.chain).length ?? 0;
       const type = p.source.Kit ? t("preset.drumkit") : device?.plugin || device?.file || device?.kind;
-      return { key: namespace + ":" + p.name, name: p.name, detail: [origin, type, fx && "FX " + fx].filter(Boolean).join(" · "),
+      return { key: namespace + ":" + p.name, name: p.name, detail: [origin, type, fx && t("clipEditor.effectCount", { n: fx })].filter(Boolean).join(" · "),
         source: { kind: "reuse", preset_id: p.id } };
     });
     const groups = [{ label: t("clipEditor.reuse"), items: reuse }];
@@ -305,7 +305,7 @@ function Picker(props: { target: Target; close: () => void; added: () => void })
                   const position = () => indices().get(choice.key);
                   return <button type="button" role="option" tabIndex={-1} disabled={pending()} id={id + "-" + position()}
                     aria-selected={position() === index()} title={choice.name + "\n" + choice.detail}
-                    onPointerMove={() => select(choice.key)} onClick={() => void choose(choice)}>
+                    onClick={() => { select(choice.key); void choose(choice); }}>
                     <strong>{choice.name}</strong><small>{choice.detail}</small>
                   </button>;
                 }}</For>

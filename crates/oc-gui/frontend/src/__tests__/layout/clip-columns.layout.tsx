@@ -128,6 +128,15 @@ for (const engine of [chromium, webkit]) {
                 if (!fits(list) || list.scrollHeight <= list.clientHeight || !fits(suffix)) fail("opened clip overflow");
                 if (list.querySelectorAll("[data-clip-id]").length > 20) fail("mounted clip list");
                 if (section.querySelector("header, input") || row.offsetHeight > 25) fail("unexpected tab chrome");
+                // CSS owns the row pitch; rows stack on it and the probe reports it to the window.
+                const rows = [...list.querySelectorAll<HTMLElement>(".ce-open-row")];
+                const pitch = row.getBoundingClientRect().height;
+                const probe = get(".ce-open-probe").getBoundingClientRect().height;
+                if (rows.length < 2 || Math.abs(probe - pitch) > .5 || rows.some((entry, i) => i > 0 &&
+                  Math.abs(entry.getBoundingClientRect().top - rows[i - 1].getBoundingClientRect().bottom) > .5))
+                  fail("opened clip row pitch");
+                const label = row.querySelector<HTMLElement>("[data-clip-id]")!;
+                if (label.scrollHeight > label.clientHeight + 1) fail("opened clip label clipped");
                 if (wide && Math.abs(section.getBoundingClientRect().top - get(".ce-heading").getBoundingClientRect().top) > 1)
                   fail("tabs below the clip title");
                 const box = close.getBoundingClientRect();
@@ -218,6 +227,8 @@ for (const engine of [chromium, webkit]) {
     const browser = await engine.launch({ headless: true });
     try {
       const page = await browser.newPage({ viewport: { width: 760, height: 580 } });
+      // The scrim follows the theme's deepest tone, so light and dark differ.
+      const backdrops = new Map<string, string>();
       for (const [picker, markup] of [["instruments", instrument], ["routes", route]]) {
         for (const theme of ["ivory", "graphite"]) {
           for (const scale of [1, 1.8]) {
@@ -254,9 +265,26 @@ for (const engine of [chromium, webkit]) {
               return issues;
             });
             expect(problems, `${picker} · ${theme} · ${scale}`).toEqual([]);
+            // Hover is its own state: it never looks like, or replaces, the keyboard choice.
+            const look = (selector: string) => page.locator(selector).first().evaluate(el => {
+              const style = getComputedStyle(el);
+              return [style.backgroundColor, style.boxShadow].join(" | ");
+            });
+            const selected = '.ce-dialog [role="option"][aria-selected="true"]';
+            const other = '.ce-dialog [role="option"][aria-selected="false"]';
+            const [plain, chosen] = [await look(other), await look(selected)];
+            await page.locator(other).first().hover();
+            const hovered = await look(other);
+            await page.locator(selected).first().hover();
+            const chosenHovered = await look(selected);
+            await page.mouse.move(0, 0);
+            backdrops.set(theme, await look(".ce-backdrop"));
+            const states = { plain, hovered, chosen, chosenHovered };
+            expect(new Set(Object.values(states)).size, `${picker} · ${theme} · ${scale} ${JSON.stringify(states)}`).toBe(4);
           }
         }
       }
+      expect(new Set(backdrops.values()).size, JSON.stringify([...backdrops])).toBe(2);
     } finally {
       await browser.close();
     }
