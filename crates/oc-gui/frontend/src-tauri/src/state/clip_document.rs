@@ -36,6 +36,7 @@ pub(super) use history::{
     window_patch,
 };
 pub(crate) use local::{ClipSession, EditSource};
+pub(crate) use oc_dsl::change::describe_authored as changes;
 pub(crate) use splice::SourcePatch;
 
 pub(crate) const SCORE_ONLY: &str =
@@ -823,83 +824,6 @@ impl Candidate {
             .as_ref()
             .expect("the test needs a prepared playback score")
     }
-}
-
-/// Use authored owners for history, including projects that cannot lower.
-/// A shared definition can affect several tracks. Report each one once.
-pub(crate) fn changes(
-    before: &authored::Project,
-    after: &authored::Project,
-) -> oc_dsl::change::ChangeSet {
-    use oc_dsl::change::{Change, ChangeSet, MAX_CHANGES};
-    use std::collections::{BTreeMap, BTreeSet};
-    let old: BTreeMap<_, _> = before.tracks.iter().map(|row| (&row.name, row)).collect();
-    let new: BTreeMap<_, _> = after.tracks.iter().map(|row| (&row.name, row)).collect();
-    let old_clips: BTreeMap<_, _> = before.clips.iter().map(|clip| (&clip.name, clip)).collect();
-    let changed: BTreeSet<_> = after
-        .clips
-        .iter()
-        .filter(|clip| old_clips.get(&clip.name).copied() != Some(*clip))
-        .map(|clip| &clip.name)
-        .collect();
-    let mut changes = vec![];
-    for row in &before.tracks {
-        if !new.contains_key(&row.name) {
-            changes.push(Change::TrackRemoved {
-                track: row.name.clone(),
-            });
-        }
-    }
-    for row in &after.tracks {
-        let track = row.name.clone();
-        let Some(prior) = old.get(&track) else {
-            changes.push(Change::TrackAdded { track });
-            continue;
-        };
-        let uses_changed=row.placements.iter().any(|p|matches!(&p.content,authored::PlacedContent::Shared(r) if changed.contains(&r.name)));
-        if prior.placements != row.placements || uses_changed {
-            changes.push(Change::ClipsEdited { track, span: None });
-        } else if *prior != row {
-            changes.push(Change::TrackChanged { track });
-        }
-    }
-    if before.clock != after.clock || before.export != after.export {
-        changes.push(Change::ProjectSettings);
-    }
-    if before.name != after.name {
-        changes.push(Change::ProjectRenamed {
-            from: before.name.clone(),
-            to: after.name.clone(),
-        });
-    }
-    if before.master != after.master {
-        changes.push(Change::MasterChanged);
-    }
-    for bus in &after.buses {
-        if before
-            .buses
-            .iter()
-            .any(|prior| prior.name == bus.name && prior != bus)
-        {
-            changes.push(Change::BusChanged {
-                bus: bus.name.clone(),
-            });
-        }
-    }
-    for preset in &after.presets {
-        if before
-            .presets
-            .iter()
-            .any(|prior| prior.name == preset.name && prior != preset)
-        {
-            changes.push(Change::PresetChanged {
-                preset: preset.name.clone(),
-            });
-        }
-    }
-    let more = changes.len().saturating_sub(MAX_CHANGES) as u32;
-    changes.truncate(MAX_CHANGES);
-    ChangeSet { changes, more }
 }
 
 impl AppStateInner {

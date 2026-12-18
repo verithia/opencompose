@@ -5,7 +5,7 @@ use oc_dsl::{
         Bus, ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent,
         PlacementId, Project, TrackRow,
     },
-    change::{Change, ChangeSet, MAX_CHANGES},
+    change::{ChangeSet, describe_authored_edit},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -745,58 +745,103 @@ impl Proof {
         b: &Project,
         owner: EditOwner,
     ) -> Option<ChangeSet> {
-        let mut changes = Vec::new();
-        let mut more = 0;
-        match owner {
-            EditOwner::Bus(index) => {
-                let bus = b.buses.get(index)?;
-                if a.buses.get(index)? != bus {
-                    changes.push(Change::BusChanged {
-                        bus: bus.name.clone(),
-                    });
-                }
-            }
-            EditOwner::Track(_) | EditOwner::Tracks(..) => {
-                let rows = Self::parts(owner)?
-                    .into_iter()
-                    .flatten()
-                    .map(|part| match part {
-                        EditOwner::Track(row) => Some((a.tracks.get(row)?, b.tracks.get(row)?)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                for &(old, new) in &rows {
-                    if old.name != new.name {
-                        changes.push(Change::TrackRemoved {
-                            track: old.name.clone(),
-                        });
-                    }
-                }
-                for (old, new) in rows {
-                    let track = new.name.clone();
-                    if old.name != new.name {
-                        changes.push(Change::TrackAdded { track });
-                    } else if old.placements != new.placements {
-                        changes.push(Change::ClipsEdited { track, span: None });
-                    } else if old != new {
-                        changes.push(Change::TrackChanged { track });
-                    }
-                }
-            }
-            EditOwner::Clip(slot) if a.clips.get(slot)? != b.clips.get(slot)? => {
-                let (users, count) = self.users.query(slot, MAX_CHANGES);
-                more = count.saturating_sub(MAX_CHANGES) as u32;
-                for row in users {
-                    changes.push(Change::ClipsEdited {
-                        track: b.tracks.get(row)?.name.clone(),
-                        span: None,
-                    });
-                }
-            }
-            EditOwner::Clip(_) => {}
-        }
-        Some(ChangeSet { changes, more })
+        describe_authored_edit(a, b, owner, |slot, limit| {
+            Some(self.users.query(slot, limit))
+        })
     }
+}
+
+#[test]
+fn scoped_row_and_bus_summaries_preserve_authored_precedence() {
+    use oc_dsl::change::Change;
+
+    let source = concat!(
+        "@clip seed | length: 1q\n",
+        "@bus mix\n",
+        "@track first\n  clip: seed [0 - 1]\n",
+        "@track second\n  clip: seed [1 - 2]\n",
+    );
+    let reader = OwnedEditSession::open(source, Default::default()).unwrap();
+    let before = reader.project();
+    let proof = Proof::new(before, &reader).unwrap();
+    let expect = |after: &Project, owner, changes| {
+        let expected = ChangeSet { changes, more: 0 };
+        assert_eq!(proof.describe(before, after, owner), Some(expected.clone()));
+        assert_eq!(super::super::changes(before, after), expected);
+    };
+
+    let mut after = before.clone();
+    after.tracks[0].make_mut().muted = true;
+    expect(
+        &after,
+        EditOwner::Track(0),
+        vec![Change::TrackChanged {
+            track: "first".into(),
+        }],
+    );
+    after.tracks[0].make_mut().placements[0].muted = true;
+    after.tracks[1].make_mut().name = "renamed".into();
+    expect(
+        &after,
+        EditOwner::Tracks(0, 1),
+        vec![
+            Change::TrackRemoved {
+                track: "second".into(),
+            },
+            Change::ClipsEdited {
+                track: "first".into(),
+                span: None,
+            },
+            Change::TrackAdded {
+                track: "renamed".into(),
+            },
+        ],
+    );
+
+    let mut after = before.clone();
+    after.buses[0].make_mut().muted = true;
+    expect(
+        &after,
+        EditOwner::Bus(0),
+        vec![Change::BusChanged { bus: "mix".into() }],
+    );
+}
+
+#[test]
+fn scoped_shared_clip_summary_caps_distinct_rows_in_authored_order() {
+    use oc_dsl::change::{Change, MAX_CHANGES};
+    use std::fmt::Write as _;
+
+    let mut source = String::from("@clip seed | length: 1q\n@track untouched\n");
+    let count = MAX_CHANGES + 2;
+    for row in (0..count).rev() {
+        writeln!(
+            source,
+            "@track row{row}\n  clip: seed [0 - 1], mute\n  clip: seed [1 - 2]"
+        )
+        .unwrap();
+    }
+    let reader = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let before = reader.project();
+    let proof = Proof::new(before, &reader).unwrap();
+    let mut after = before.clone();
+    after.clips[0].make_mut().color = Some("blue".into());
+    let expected = ChangeSet {
+        changes: (0..count)
+            .rev()
+            .take(MAX_CHANGES)
+            .map(|row| Change::ClipsEdited {
+                track: format!("row{row}"),
+                span: None,
+            })
+            .collect(),
+        more: 2,
+    };
+    assert_eq!(
+        proof.describe(before, &after, EditOwner::Clip(0)),
+        Some(expected.clone())
+    );
+    assert_eq!(super::super::changes(before, &after), expected);
 }
 
 #[cfg(test)]
