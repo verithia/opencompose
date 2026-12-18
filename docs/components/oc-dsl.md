@@ -33,7 +33,8 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   automation and the mixer run in full. Score validation keeps a
   `validator::ScoreValidation` per lineage: a score track is checked again
   unless it, every track's outline and the rest of the score are unchanged
-  and its previous checks found nothing. Debug builds
+  and the previous pass succeeded. A failed pass discards the cache because
+  one diagnostic can suppress the same error on a later track. Debug builds
   compare every reused lowering with a complete one. `ScoreDelta::between`
   lists the score tracks an edit added, removed or changed and whether
   only a mix, an insert chain, the buses or the master changed.

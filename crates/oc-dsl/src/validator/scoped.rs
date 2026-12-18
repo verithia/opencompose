@@ -3,9 +3,9 @@
 //! its tracks, and an outline of every track: its header, mix, inserts and
 //! phrase headers, and the names other tracks resolve in its clip pool and
 //! inline patterns, but no phrase or clip content. A track whose own value,
-//! the rest of the project and every outline are unchanged, and whose
-//! previous checks found nothing, keeps that result. Everything outside the
-//! per-track checks runs in full.
+//! the rest of the project and every outline are unchanged keeps its result
+//! from a successful validation. Everything outside the per-track checks
+//! runs in full.
 use super::*;
 use std::sync::Arc;
 
@@ -17,20 +17,14 @@ pub struct ScoreValidation(Option<Arc<Snapshot>>);
 struct Snapshot {
     /// The project without its tracks.
     context: Arc<Project>,
-    units: Vec<Arc<Unit>>,
-}
-
-#[derive(Debug)]
-struct Unit {
-    track: Track,
-    clean: bool,
+    units: Vec<Arc<Track>>,
 }
 
 pub(super) struct Units<'a> {
     project: &'a Project,
     previous: Option<&'a Snapshot>,
     reusable: bool,
-    next: Vec<Option<Arc<Unit>>>,
+    next: Vec<Option<Arc<Track>>>,
 }
 
 impl Units<'_> {
@@ -39,7 +33,7 @@ impl Units<'_> {
             .previous
             .filter(|_| self.reusable)
             .and_then(|previous| previous.units.get(index))
-            .filter(|unit| unit.clean && unit.track == self.project.tracks[index])
+            .filter(|unit| unit.as_ref() == &self.project.tracks[index])
         else {
             return false;
         };
@@ -48,16 +42,15 @@ impl Units<'_> {
     }
 
     pub(super) fn validated(&mut self, index: usize, clean: bool) {
-        self.next[index] = Some(Arc::new(Unit {
-            track: self.project.tracks[index].clone(),
-            clean,
-        }));
+        if clean {
+            self.next[index] = Some(Arc::new(self.project.tracks[index].clone()));
+        }
     }
 }
 
 impl ScoreValidation {
     /// Validate like [`super::validate`], checking only the tracks that may
-    /// have changed, and keep the results for the next lowering.
+    /// have changed, and keep successful results for the next lowering.
     pub fn validate(&self, project: &Project) -> (Result<(), Vec<ValidationError>>, Self) {
         let previous = self.0.as_deref();
         let same_context = previous.is_some_and(|p| same_context(&p.context, project));
@@ -67,7 +60,7 @@ impl ScoreValidation {
                     && p.units
                         .iter()
                         .zip(&project.tracks)
-                        .all(|(unit, track)| same_outline(&unit.track, track))
+                        .all(|(unit, track)| same_outline(unit, track))
             });
         let mut units = Units {
             project,
@@ -81,6 +74,11 @@ impl ScoreValidation {
             &mut Vec::new(),
             Some(&mut units),
         );
+        // Hairpin checks can suppress a diagnostic already emitted by another
+        // track, so an unsuccessful pass cannot establish which tracks are clean.
+        if !errors.is_empty() {
+            return (Err(errors), Self::default());
+        }
         let context = match previous {
             Some(previous) if same_context => Arc::clone(&previous.context),
             _ => Arc::new(project_without_tracks(project)),
@@ -88,12 +86,7 @@ impl ScoreValidation {
         let units = units.next.into_iter().flatten().collect::<Vec<_>>();
         let next =
             (units.len() == project.tracks.len()).then(|| Arc::new(Snapshot { context, units }));
-        let result = if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        };
-        (result, Self(next))
+        (Ok(()), Self(next))
     }
 }
 

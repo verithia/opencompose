@@ -511,7 +511,7 @@ fn scoped_score_validation_matches_a_full_pass_after_random_edits() {
         "too few refused scores to compare: {failing}"
     );
     if probe::ENABLED {
-        // Small examples, global edits and refused tracks check everything again.
+        // Small examples, global edits and refused scores check everything again.
         assert!(
             units < full_units,
             "scoped checks {units} of {full_units} tracks"
@@ -555,7 +555,53 @@ fn a_note_edit_checks_one_score_track_and_a_global_edit_checks_all() {
     assert_eq!(format!("{again:?}"), format!("{refused:?}"));
     if probe::ENABLED {
         assert_eq!((local, global, failing), (1, tracks, 1));
-        // A track with findings is always checked again.
-        assert_eq!(repeated, 1);
+        // A refused score cannot establish that any track is clean.
+        assert_eq!(repeated, tracks);
     }
+}
+
+#[test]
+fn scoped_score_validation_checks_tracks_with_previously_suppressed_errors() {
+    use oc_dsl::{error::ValidationError, validator::ScoreValidation};
+
+    let mut score = oc_dsl::parse(
+        r#"@ocp "0.2.0"
+@project "Pattern swell"
+  tempo: 120
+  time_signature: 4/4
+@pattern line | instrument: strings/violin
+  events:
+    @0 C4 w pp
+    @2.0 cresc
+    @2 E4 w
+    @4 G4 w f
+@track first | instrument: strings/violin
+  clip: line [1:1 - 3:1]
+@track second | instrument: strings/violin
+  clip: line [1:1 - 3:1]
+"#,
+    )
+    .unwrap();
+    oc_dsl::validate(&score).unwrap();
+
+    // Both slips put the hairpin just below a subdivision boundary. Only the
+    // first error is reported because the two expansions have the same cause.
+    for track in &mut score.tracks {
+        track.pattern_clip_mut(0).unwrap().offset_quarters = 0.000001;
+    }
+    let (first, cache) = ScoreValidation::default().validate(&score);
+    let errors = first.unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [ValidationError::InvalidValue { field, .. }] if field == "track 'first'.patterns.hairpins"
+    ));
+
+    score.tracks[0].pattern_clip_mut(0).unwrap().offset_quarters = 0.0;
+    let full = oc_dsl::validate(&score).unwrap_err();
+    assert!(matches!(
+        full.as_slice(),
+        [ValidationError::InvalidValue { field, .. }] if field == "track 'second'.patterns.hairpins"
+    ));
+    let (scoped, _) = cache.validate(&score);
+    assert_eq!(format!("{:?}", scoped.unwrap_err()), format!("{full:?}"));
 }
