@@ -244,3 +244,114 @@ fn scoped_placement_history_restores_signed_zero() {
         ));
     }
 }
+
+#[test]
+fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
+    const MOVED: &str = "  clip: moved [2 - 3], name: run\r\n";
+    let placeholder = format!("//{}\r\n", " ".repeat(MOVED.len() - 4));
+    let filler = "    D4 q // retained 🎵\r\n".repeat(6_000);
+    let source = format!(
+        "@preset p | source: builtin\r\n\
+         @clip moved\r\n  - keys | preset: p\r\n    C4 q\r\n\
+         @clip idle | length: q\r\n\
+         @track first\r\n  clip: idle [0 - 1]\r\n{placeholder}\
+         @clip filler\r\n  - keys | preset: p\r\n{filler}\
+         @track middle\r\n\
+         @track final\r\n{MOVED}"
+    );
+    let base = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let owner = EditOwner::Tracks(0, 2);
+    for (replacement, own_insert, consumes_placeholder) in [
+        ("", "  clip: moved [10 - 11], name: run\r\n", false),
+        (placeholder.as_str(), MOVED, true),
+    ] {
+        let start = source.find(MOVED).unwrap();
+        let to = source.find(&placeholder).unwrap();
+        let end = to + usize::from(consumes_placeholder) * placeholder.len();
+        let after = base
+            .refresh_track_move(
+                (2, 0),
+                (0, 1),
+                [
+                    (start..start + MOVED.len(), replacement),
+                    (to..end, own_insert),
+                ],
+            )
+            .unwrap();
+        let ranges = [
+            after.track_change(0).unwrap(),
+            after.track_change(2).unwrap(),
+        ];
+        let b = (base.project(), base.text());
+        let a = (after.project(), after.text());
+        let original = Proof::new(b.0, &base).unwrap();
+        take_proof_work();
+        let next = original.revise(a.0, &base, &after, owner).unwrap();
+        let source_size = |proof: &Proof| {
+            proof
+                .ranges(owner)
+                .unwrap()
+                .iter()
+                .map(Range::len)
+                .sum::<usize>()
+        };
+        assert_eq!(take_proof_work(), (source_size(&next), 2));
+        assert!(original.same_except(&next, owner));
+        assert!(!original.same_except(&next, EditOwner::Track(2)));
+        let (forward, inverse) = local_pair(b, a, &ranges, owner, (&original, &next))
+            .unwrap()
+            .unwrap();
+        let rollback = local_inverse(a, b, &ranges, owner, (&next, &original))
+            .unwrap()
+            .unwrap();
+        assert_eq!(describe(&rollback).unwrap().changes, []);
+        assert_eq!(describe(&forward).unwrap(), super::super::changes(b.0, a.0));
+        assert_eq!(describe(&inverse).unwrap(), super::super::changes(a.0, b.0));
+        let wire = decode_local(&forward).unwrap();
+        assert_eq!(wire.text.len(), 2);
+        assert_eq!(wire.project.first_source_edits(), Some(1));
+        assert!(
+            wire.text
+                .iter()
+                .all(|edit| !edit.insert.contains("retained"))
+        );
+
+        let shared =
+            a.0.clips
+                .iter()
+                .position(|clip| clip.name == "moved")
+                .unwrap();
+        let description = |proof: &Proof, project: &Project| {
+            let mut recolored = project.clone();
+            recolored.clips[shared].make_mut().color = Some("blue".into());
+            assert_eq!(
+                proof.describe(project, &recolored, EditOwner::Clip(shared)),
+                Some(super::super::changes(project, &recolored)),
+            );
+        };
+        description(&next, a.0);
+        let mut corrupt = wire;
+        corrupt.project = LocalEdit::between_with_split(b.0, a.0, owner, Some(0)).unwrap();
+        let bad = encode_version(LOCAL_HEADER, &corrupt).unwrap();
+        let (mut typed, mut text, mut cache) = (b.0.clone(), b.1.to_owned(), Some(original));
+        assert!(apply_cached(&bad, &mut typed, &mut text, &mut cache).is_err());
+        assert_eq!((&typed, text.as_str()), b);
+        take_proof_work();
+        let (applied_owner, changed) = apply_cached(&forward, &mut typed, &mut text, &mut cache)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(applied_owner, EditOwner::Tracks(0, 2)));
+        assert_eq!(changed, ranges);
+        assert_eq!((&typed, text.as_str()), a);
+        verify_result(&forward, &typed, &text).unwrap();
+        take_proof_work();
+        apply_cached(&inverse, &mut typed, &mut text, &mut cache).unwrap();
+        assert_eq!((&typed, text.as_str()), b);
+        let restored = cache.as_ref().unwrap();
+        assert_eq!(take_proof_work(), (source_size(restored), 2));
+        description(restored, b.0);
+        apply(&forward, &mut typed, &mut text).unwrap();
+        apply(&rollback, &mut typed, &mut text).unwrap();
+        assert_eq!((&typed, text.as_str()), b);
+    }
+}

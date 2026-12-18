@@ -154,7 +154,8 @@ fn preview_readback_keeps_the_next_placement_move_local() {
         };
         let moved = request
             .stage_in_session(project, base.document.session.as_ref(), &base.source)
-            .unwrap();
+            .unwrap()
+            .into_candidate();
         if probe::ENABLED {
             let counts = work.counts();
             assert_eq!(counts.parses, 1, "{counts:?}");
@@ -2333,6 +2334,11 @@ fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
 
 #[test]
 fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
+    check_move_and_history(false);
+    check_move_and_history(true);
+}
+
+fn check_move_and_history(across: bool) {
     use crate::{
         agent_tools::clips::{Action, ClipOperation},
         tool_registry::arguments::ProjectRevision,
@@ -2341,7 +2347,12 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
     let state = AppState::new();
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
-    let text = format!("{}{SONG}", format!("// {}\n", "🎼".repeat(4096)).repeat(8));
+    let gap = format!("// {}\n", "🎼".repeat(4096)).repeat(8);
+    let text = if across {
+        format!("{SONG}@track untouched\n{gap}@track destination\n")
+    } else {
+        format!("{gap}{SONG}")
+    };
     commands::install_clip_project(
         &mut inner,
         dir.path().join("Scoped.ocp"),
@@ -2366,7 +2377,13 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
                         Action::Mute
                     },
                     placement_id: row.placements[0].id.0,
-                    track_id: (step == 0).then_some(row.id.0),
+                    track_id: (step == 0).then(|| {
+                        if across {
+                            current.project.tracks[2].id.0
+                        } else {
+                            row.id.0
+                        }
+                    }),
                     start: (step == 0).then(|| "3:1".to_owned()),
                     edge: None,
                     position: None,
@@ -2380,8 +2397,13 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
                         current.session.as_ref(),
                         &inner.dsl_source,
                     )
-                    .unwrap();
-                assert!(next.document.local_edit_from(current).is_some());
+                    .unwrap()
+                    .into_candidate();
+                let (owner, _) = next.document.local_edit_from(current).unwrap();
+                assert_eq!(
+                    matches!(owner, authored::EditOwner::Tracks(0, 2)),
+                    across && step == 0
+                );
                 inner
                     .commit_playable_clip(next, edit(), revision, None, |_, _| false)
                     .unwrap()
@@ -2397,7 +2419,7 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
         let counts = scope.counts();
         let (bytes, leaves) = delta::take_proof_work();
         assert!(
-            (1..1024).contains(&bytes) && leaves <= 2,
+            (1..1024).contains(&bytes) && leaves <= if across { 4 } else { 2 },
             "step {step}: {bytes} bytes, {leaves} leaves"
         );
         assert_eq!(delta::take_diff_bytes(), 0, "step {step}");
@@ -2410,7 +2432,13 @@ fn scoped_move_and_mute_never_diff_or_hash_the_unrelated_source() {
         if step < 2 {
             assert_eq!(counts.identity_walks, 0, "step {step}");
         }
-        let reference = Candidate::parse(inner.dsl_source.clone()).unwrap();
+        // A cold parse numbers placements in row order. Retain live IDs
+        // for the reference lowering so generated performance names match.
+        let reference = Candidate::from_splice(
+            inner.authored.as_ref().unwrap().project.clone(),
+            inner.dsl_source.clone(),
+        )
+        .unwrap();
         assert_eq!(reference.score, inner.project);
     }
 }

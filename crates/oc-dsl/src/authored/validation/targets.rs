@@ -347,19 +347,19 @@ impl<'a> Context<'a> {
     }
 
     pub(super) fn automation(&mut self, r: &mut Report) -> Check {
+        if self.automation_lanes.is_empty() {
+            return Ok(());
+        }
         let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
         // An unavailable captured owner does not displace inherited controls.
         self.local = self
-            .project
-            .definitions()
-            .filter_map(|clip| match &clip.content {
-                ClipContent::Automation(lane) if lookup.accepts_automation_receiver(lane) => {
-                    match &lane.target {
-                        Address::ClipParameter {
-                            clip, instrument, ..
-                        } => Some((clip.as_str(), instrument.as_str())),
-                        _ => None,
-                    }
+            .automation_lanes
+            .iter()
+            .filter_map(|&(_, lane)| match &lane.target {
+                Address::ClipParameter {
+                    clip, instrument, ..
+                } if lookup.accepts_automation_receiver(lane) => {
+                    Some((clip.as_str(), instrument.as_str()))
                 }
                 _ => None,
             })
@@ -369,10 +369,7 @@ impl<'a> Context<'a> {
         let mut streams = Vec::new();
         let mut modes: HashMap<_, automation::DynamicEqLaneMode> = HashMap::new();
         let mut eq_lanes = Vec::new();
-        for clip in self.project.definitions() {
-            let ClipContent::Automation(a) = &clip.content else {
-                continue;
-            };
+        for &(clip, a) in &self.automation_lanes {
             let site = r
                 .site(clip.id.0, &clip.name)
                 .at(r.field(clip.id.0, "automation"));
@@ -480,29 +477,26 @@ impl<'a> Context<'a> {
                 )?;
             }
         }
-        for row in &self.project.tracks {
-            for p in &row.placements {
-                let Some(&(start, end)) = self.windows.get(&p.id) else {
-                    continue;
-                };
-                let id = match &p.content {
-                    PlacedContent::Shared(c) => c.id,
-                    PlacedContent::Inline(c) => Some(c.id),
-                };
-                let Some(&(clip, lane, ref groups)) = id.and_then(|id| targets.get(&id)) else {
-                    continue;
-                };
-                r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
-                for &g in groups {
-                    streams[g].push(Write {
-                        start,
-                        end,
-                        clip,
-                        lane,
-                        row,
-                        p,
-                    });
-                }
+        for &AutomationPlacement {
+            clip,
+            row,
+            placement: p,
+            window: (start, end),
+        } in &self.automation_placements
+        {
+            let Some(&(clip, lane, ref groups)) = targets.get(&clip) else {
+                continue;
+            };
+            r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
+            for &g in groups {
+                streams[g].push(Write {
+                    start,
+                    end,
+                    clip,
+                    lane,
+                    row,
+                    p,
+                });
             }
         }
         // Several instruments can inherit the same pair of automation clips.
@@ -546,6 +540,13 @@ impl<'a> Context<'a> {
         }
         Ok(())
     }
+}
+
+pub(super) struct AutomationPlacement<'a> {
+    pub(super) clip: ClipId,
+    pub(super) row: &'a TrackRow,
+    pub(super) placement: &'a Placement,
+    pub(super) window: (Rational, Rational),
 }
 
 #[derive(Clone, Copy)]

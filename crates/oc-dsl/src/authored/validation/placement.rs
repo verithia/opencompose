@@ -1,5 +1,6 @@
 //! Reuse diagnostics for edits with unchanged semantic dependencies.
 use super::*;
+use crate::authored::session::{same_bus_dependencies, same_mix_dependencies};
 use std::{fmt, ops::Range, sync::Arc};
 
 #[derive(Default)]
@@ -57,6 +58,12 @@ pub fn diagnostics_for_placement_edits<'a>(
 }
 
 impl PlacementValidation {
+    /// Reproduce the diagnostics of the same, unmodified reader. This
+    /// includes precision hints and respects the combined warning limit.
+    pub fn diagnostics<'a>(&self, reader: &'a OwnedEditSession) -> Diagnostics<'a> {
+        combine_diagnostics(reader.warnings(), self.findings.clone())
+    }
+
     /// Reuse this report after editing one placement's timing or mute flag, or
     /// a track header's mute flag (`slot` is `None`). `previous` must be the
     /// snapshot supplying the document for this proof. `next` is its direct
@@ -117,6 +124,46 @@ impl PlacementValidation {
         self.shift_report(next, Some((old_span, new_span)))
     }
 
+    /// Retain diagnostics when a shared clip moves between two track rows
+    /// and its placement has no clock or automation dependencies.
+    pub fn after_track_move<'a>(
+        &self,
+        previous: &OwnedEditSession,
+        next: &'a OwnedEditSession,
+        first: usize,
+        second: usize,
+    ) -> Option<(Diagnostics<'a>, Self)> {
+        if !next.refreshed_from(previous, EditOwner::Tracks(first, second)) {
+            return None;
+        }
+        let ((from, from_slot), (to, to_slot)) =
+            track_move_slots(previous.project(), next.project(), first, second)?;
+        let destination = next.project().tracks.get(to)?.placements.get(to_slot)?;
+        let PlacedContent::Shared(reference) = &destination.content else {
+            return None;
+        };
+        let id = reference.id?;
+        if self.dependencies.timing.contains(&id) {
+            return None;
+        }
+        self.check_mute(id)?;
+        timing::placement_window(self.dependencies.clock.as_ref()?, destination, None)?;
+
+        let old_span = previous.placement_header(from, from_slot)?.span;
+        let new_span = next.placement_header(to, to_slot)?.span;
+        let changes = [next.track_change(first)?, next.track_change(second)?];
+        let removed = &changes[usize::from(from == second)].0;
+        let inserted = &changes[usize::from(to == second)].1;
+        if !(removed.start <= old_span.start()
+            && old_span.end() <= removed.end
+            && inserted.start <= new_span.start()
+            && new_span.end() <= inserted.end)
+        {
+            return None;
+        }
+        self.shift_report_through(next, &changes, None)
+    }
+
     /// The parser rechecked the declaration's syntax, limits and local IDs.
     /// Reuse a successful report when its routes, automation receivers and
     /// timing obligations are intact. New or removed warnings require a fresh
@@ -141,7 +188,7 @@ impl PlacementValidation {
                 // this declaration. Routing and point ordering are checked by
                 // the report, so require their inputs to be identical.
                 if a.sample != b.sample
-                    || a.mix != b.mix
+                    || !same_mix_dependencies(&a.mix, &b.mix)
                     || a.gain_envelope != b.gain_envelope
                     || a.warp != b.warp
                 {
@@ -150,7 +197,13 @@ impl PlacementValidation {
             }
             (ClipContent::Instrument(a), ClipContent::Instrument(b)) => {
                 if a.step != b.step
-                    || a.outputs != b.outputs
+                    || a.outputs.len() != b.outputs.len()
+                    || !a.outputs.iter().zip(&b.outputs).all(|(a, b)| {
+                        a.id == b.id
+                            && a.instrument == b.instrument
+                            && a.selector == b.selector
+                            && same_mix_dependencies(&a.mix, &b.mix)
+                    })
                     || a.instruments.len() != b.instruments.len()
                     || self.dependencies.timing.contains(&old.id)
                     || !a
@@ -177,20 +230,47 @@ impl PlacementValidation {
         self.shift_report(next, None)
     }
 
+    /// Reuse the report when one bus changes only scalar mix settings and
+    /// leaves its routes, insert chain and all receiver bindings intact.
+    pub fn after_bus_edit<'a>(
+        &self,
+        previous: &OwnedEditSession,
+        next: &'a OwnedEditSession,
+        index: usize,
+    ) -> Option<(Diagnostics<'a>, Self)> {
+        if !next.refreshed_from(previous, EditOwner::Bus(index))
+            || !same_bus_dependencies(
+                previous.project().buses.get(index)?,
+                next.project().buses.get(index)?,
+            )
+        {
+            return None;
+        }
+        self.shift_report(next, None)
+    }
+
     fn shift_report<'a>(
         &self,
         next: &'a OwnedEditSession,
+        header: Option<(ByteSpan, ByteSpan)>,
+    ) -> Option<(Diagnostics<'a>, Self)> {
+        let change = next.refreshed_range()?;
+        self.shift_report_through(next, &[change], header)
+    }
+
+    fn shift_report_through<'a>(
+        &self,
+        next: &'a OwnedEditSession,
+        changes: &[(Range<usize>, Range<usize>)],
         header: Option<(ByteSpan, ByteSpan)>,
     ) -> Option<(Diagnostics<'a>, Self)> {
         let hints = next.warnings();
         if hints.len() > MAX_DIAGNOSTICS {
             return None;
         }
-        let (removed, inserted) = next.refreshed_range()?;
         let change = SpanChange {
             text: next.text(),
-            removed,
-            inserted,
+            changes,
             header,
         };
         let mut findings = self.findings.clone();
@@ -249,8 +329,8 @@ impl PlacementValidation {
     }
 }
 
-// Only note events can change here. Unchanged event kinds preserve mixed
-// event and drum-map checks. The regular validator owns the pitch bounds.
+// A deleted note can become a rest to retain timing. Keep the mixed-event
+// and drum-map checks whenever a pad or controller enters the edit.
 fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) -> bool {
     let InstrumentDefinition {
         id,
@@ -266,13 +346,31 @@ fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) ->
         || *preset != new.preset
         || *midi_channel != new.midi_channel
         || *transpose != new.transpose
-        || *main_mix != new.main_mix
-        || events.len() != new.events.len()
     {
         return false;
     }
+    // Presence of an explicit main mix can enable a main output alongside
+    // separately configured outputs.
+    match (main_mix, &new.main_mix) {
+        (Some(a), Some(b)) if same_mix_dependencies(a, b) => (),
+        (None, None) => (),
+        _ => return false,
+    }
     let (invalid, outside) = check::pitch_bounds(new);
-    !invalid
+    if invalid {
+        return false;
+    }
+    if events
+        .iter()
+        .all(|e| matches!(e.kind, EventKind::Notes { .. } | EventKind::Rest { .. }))
+    {
+        return new.events.iter().all(|e| match &e.kind {
+            EventKind::Notes { pitches, .. } => !pitches.iter().any(&outside),
+            EventKind::Rest { .. } => true,
+            _ => false,
+        });
+    }
+    events.len() == new.events.len()
         && events.iter().zip(&new.events).all(|(a, b)| {
             a.id == b.id
                 && match (&a.kind, &b.kind) {
@@ -301,8 +399,7 @@ fn contains(span: ByteSpan, range: &Range<usize>) -> bool {
 
 struct SpanChange<'a> {
     text: &'a str,
-    removed: Range<usize>,
-    inserted: Range<usize>,
+    changes: &'a [(Range<usize>, Range<usize>)],
     header: Option<(ByteSpan, ByteSpan)>,
 }
 
@@ -313,17 +410,20 @@ impl SpanChange<'_> {
         {
             return Some(new);
         }
-        if span.end() <= self.removed.start {
+        let mut preceding = None;
+        for (removed, inserted) in self.changes {
+            if span.end() <= removed.start {
+                break;
+            }
+            if span.start() < removed.end {
+                return None;
+            }
+            preceding = Some((removed.end, inserted.end));
+        }
+        let Some((old_end, new_end)) = preceding else {
             return Some(span);
-        }
-        if span.start() < self.removed.end {
-            return None;
-        }
-        let shift = |at: usize| {
-            self.inserted
-                .end
-                .checked_add(at.checked_sub(self.removed.end)?)
         };
+        let shift = |at: usize| new_end.checked_add(at.checked_sub(old_end)?);
         ByteSpan::checked(self.text, shift(span.start())?, shift(span.end())?).ok()
     }
 }
@@ -362,14 +462,20 @@ mod tests {
         let text = format!("{NOTES}{ROW}{WARNING}");
         let reader = OwnedEditSession::open(&text, Default::default()).unwrap();
         let prior = proof(&reader);
-        for replacement in ["F#5 h", "@1 E4 q", "[C4 E4 G4] h"] {
+        for replacement in [
+            "F#5 h",
+            "@1 E4 q",
+            "[C4 E4 G4] h",
+            "C4 q\n    D4 q",
+            "rest q",
+        ] {
             let next = replace(&reader, "C4 q", replacement);
             let (report, _) = prior.after_clip_edit(&reader, &next, 0).unwrap();
             assert_report(report, &next);
         }
         for (from, to) in [
             ("preset: p", "preset: unknown"),
-            ("C4 q", "rest q"),
+            ("C4 q", "kick q"),
             ("@clip c", "@clip c | length: 8th"),
         ] {
             let next = replace(&reader, from, to);
@@ -379,6 +485,78 @@ mod tests {
         let reader = OwnedEditSession::open(&text, Default::default()).unwrap();
         let next = replace(&reader, "C4", "C9");
         assert!(proof(&reader).after_clip_edit(&reader, &next, 0).is_none());
+    }
+
+    #[test]
+    fn independent_output_levels_reuse_validation_until_a_route_changes() {
+        let text = NOTES.replace(
+            "preset: p",
+            "preset: p, vol: -6dB, routes: [bus(room): {level: -12dB, pan: 0.1}]",
+        );
+        let text = format!("{text}@bus room\n@bus other\n{WARNING}");
+        let mut reader = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let mut proof = proof(&reader);
+        for (from, to) in [
+            ("vol: -6dB", "vol: -4dB"),
+            ("-12dB", "-7dB"),
+            ("0.1", "0.25"),
+        ] {
+            let next = replace(&reader, from, to);
+            let counted = crate::probe::scope();
+            let (report, updated) = proof.after_clip_edit(&reader, &next, 0).unwrap();
+            assert_eq!(counted.counts().validations, 0);
+            assert_report(report, &next);
+            reader = next;
+            proof = updated;
+        }
+        let next = replace(&reader, "bus(room)", "bus(other)");
+        assert!(proof.after_clip_edit(&reader, &next, 0).is_none());
+    }
+
+    #[test]
+    fn independent_bus_levels_reuse_reader_and_proofs_until_a_route_changes() {
+        let text = format!(
+            "{NOTES}@bus utility | vol: -6dB, routes: [bus(room): -12dB]\n\
+             @bus room\n@bus other\n{WARNING}"
+        );
+        let mut reader = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let mut proof = proof(&reader);
+        for (from, to) in [("vol: -6dB", "vol: -2dB"), ("-12dB", "-7dB")] {
+            let next = replace(&reader, from, to);
+            let Some(EditOwner::Bus(0)) = next.refreshed_owner() else {
+                panic!("expected a bus refresh");
+            };
+            assert!(next.bus_block(0).unwrap().text.starts_with("@bus utility"));
+            let fragment = serialize_bus(next.project(), 0).unwrap();
+            assert_eq!(
+                serialize_bus(&parse(&fragment).unwrap(), 0).unwrap(),
+                fragment
+            );
+            let session = SessionProof::new(reader.project()).unwrap();
+            let counted = crate::probe::scope();
+            let checked = lowering::Checked::from_bus_edit(next.project().clone(), &session, 0)
+                .expect("the bus keeps its identities");
+            let (report, updated) = proof.after_bus_edit(&reader, &next, 0).unwrap();
+            assert_eq!(counted.counts().identity_walks, 0);
+            assert_eq!(counted.counts().validations, 0);
+            assert_eq!(
+                checked.last_id(),
+                session.last_id_for(reader.project()).unwrap()
+            );
+            assert_report(report, &next);
+            reader = next;
+            proof = updated;
+        }
+        let changed = replace(&reader, "bus(room)", "bus(other)");
+        let session = SessionProof::new(reader.project()).unwrap();
+        assert!(lowering::Checked::from_bus_edit(changed.project().clone(), &session, 0).is_err());
+        assert!(proof.after_bus_edit(&reader, &changed, 0).is_none());
+        let at = reader.text().find("@bus utility").unwrap();
+        assert!(
+            reader
+                .refresh_splice(at..at + "@bus utility".len(), "@bus renamed")
+                .is_none()
+        );
     }
 
     #[test]
@@ -405,6 +583,93 @@ mod tests {
             reader = next;
             proof = updated;
         }
+    }
+
+    #[test]
+    fn independent_track_moves_translate_warnings_across_both_splices() {
+        let first = "  clip: c [0 - 1], name: moving\n";
+        let moved = "  clip: c [24 - 28], name: moving\n";
+        let left = "  clip: c [1 - 2], name: left_behind\n";
+        let right = "  clip: c [2 - 3], name: right_behind\n";
+        let between = WARNING.replace("advisory", "between");
+        let after = WARNING.replace("advisory", "after");
+        let text = format!(
+            "{NOTES}{WARNING}@track origin\n{first}{left}{between}@track target | mute\n{right}{after}"
+        );
+        let mut reader = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let mut proof = proof(&reader);
+        assert_eq!(proof.findings.len(), 3);
+        for (from, to, removed, inserted, before) in [
+            ((0, 0), (1, 0), first, moved, right),
+            ((1, 0), (0, 0), moved, first, left),
+        ] {
+            let remove_at = reader.text().find(removed).unwrap();
+            let insert_at = reader.text().find(before).unwrap();
+            let next = reader
+                .refresh_track_move(
+                    from,
+                    to,
+                    [
+                        (remove_at..remove_at + removed.len(), ""),
+                        (insert_at..insert_at, inserted),
+                    ],
+                )
+                .unwrap();
+            let counted = crate::probe::scope();
+            let (report, updated) = proof.after_track_move(&reader, &next, 0, 1).unwrap();
+            assert_eq!(counted.counts().validations, 0);
+            assert_report(report, &next);
+            reader = next;
+            proof = updated;
+        }
+        assert_eq!(reader.text(), text);
+    }
+
+    #[test]
+    fn moving_an_automation_writer_uses_full_diagnostics() {
+        let moved = "  clip: lane [0 - 1]\n";
+        let before = "  clip: c [1 - 2]\n";
+        let text = format!(
+            "{NOTES}@clip lane | automation: master.vol\n  @1 30%\n@track origin\n{moved}@track target\n{before}"
+        );
+        let reader = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let proof = proof(&reader);
+        let remove_at = text.find(moved).unwrap();
+        let insert_at = text.find(before).unwrap();
+        let next = reader
+            .refresh_track_move(
+                (0, 0),
+                (1, 0),
+                [
+                    (remove_at..remove_at + moved.len(), ""),
+                    (insert_at..insert_at, moved),
+                ],
+            )
+            .unwrap();
+        assert!(proof.after_track_move(&reader, &next, 0, 1).is_none());
+    }
+
+    #[test]
+    fn validation_only_retains_windows_for_active_automation_placements() {
+        let project = parse(&format!(
+            "{NOTES}@clip lane | automation: master.vol\n  @1 30%\n\
+             @track playing\n  clip: c [0 - 1]\n  clip: lane [1 - 2]\n  clip: lane [2 - 3], mute\n\
+             @track quiet | mute\n  clip: lane [3 - 4]"
+        ))
+        .unwrap();
+        let caps = Capabilities::default();
+        let mut report = Report::new(None, &caps);
+        let mut context = Context::new(&project, &caps);
+        context.check(&mut report).unwrap();
+        assert_eq!(context.automation_lanes.len(), 1);
+        assert_eq!(context.automation_placements.len(), 1);
+        assert_eq!(
+            context.automation_placements[0].placement.id,
+            project.tracks[0].placements[1].id
+        );
+        assert!(context.active.contains(&project.clips[0].id));
+        context.automation(&mut report).unwrap();
+        assert!(report.finish(Ok(())).is_empty());
     }
 
     #[test]

@@ -502,7 +502,23 @@ pub(crate) async fn apply_clip_operation(
             .map_err(|error| error.message)
     })
     .await?;
-    publish_clip_operation(&mut state.lock_inner(), next, revision, epoch)
+    use crate::agent_tools::clips::PlacementEdit;
+    let mut inner = state.lock_inner();
+    match next {
+        PlacementEdit::Prepared(next) => publish_clip_operation(&mut inner, *next, revision, epoch),
+        PlacementEdit::Unchanged(_) => {
+            inner.refuse_in_transaction()?;
+            inner.refuse_in_preview()?;
+            if inner.revision != revision || inner.content_epoch != epoch {
+                return Err(source_edit::STALE.into());
+            }
+            Ok(EditReply::published(
+                DocumentBase::capture(&inner),
+                None,
+                &inner,
+            ))
+        }
+    }
 }
 
 pub(crate) fn publish_clip_operation(

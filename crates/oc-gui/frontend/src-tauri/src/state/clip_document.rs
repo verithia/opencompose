@@ -457,16 +457,6 @@ impl Candidate {
         Self::read_replacement(source, previous, None, |_| Ok(None))
     }
 
-    /// Resolve the replacement owner from the same parse used for validation.
-    /// The scope check runs before semantic diagnostics for the replacement.
-    pub(crate) fn parse_edit_with_anchor(
-        source: String,
-        previous: &authored::Project,
-        locate: impl FnOnce(&authored::Document<'_>) -> Result<authored::IdentityAnchor, Issue>,
-    ) -> Result<Self, Issue> {
-        Self::read_replacement(source, previous, None, |d| locate(d).map(Some))
-    }
-
     /// Reuse the installed reader only for the exact source and project it
     /// describes. Structural replacements still take the full parse path.
     pub(crate) fn parse_edit_in_session(
@@ -531,9 +521,9 @@ impl Candidate {
             Ok::<_, Issue>((locate(input)?, Self::validated_reader(input)?))
         });
         let (anchor, (warnings, validation)) = checked?;
-        let project =
-            authored::reconcile_identity_with_anchor(previous, snapshot.project(), anchor)
-                .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
+        let project = snapshot
+            .reconcile_with_anchor(previous, anchor)
+            .map_err(|error| Issue::refusal("authored.identity", error.to_string()))?;
         let canonical = authored::serialize(&project);
         let mut next = Self::prepare_validated(project, source, warnings);
         next.document.canonical_digest = Some(Sha256::digest(&canonical).into());

@@ -165,8 +165,10 @@ by applying the required changes to the current state or a nearby checkpoint,
 then validates the reconstructed document before publishing it. History also
 reads entries stored as complete clip snapshots.
 
-A history entry for a single track or clip can verify the changed declaration
-using cached fingerprints for the rest of the document. Reopening a project
+History verifies a changed track, a shared clip or both rows of a placement
+transfer using cached fingerprints for the rest of the document. The live
+undo window counts the retained changes. Checkpoints stored only on disk
+do not evict recent edits from memory. Reopening a project
 rebuilds this index. The journal also accepts older whole-document patches.
 These fingerprints are internal to History. File conflict checks still use
 the file's SHA-256.

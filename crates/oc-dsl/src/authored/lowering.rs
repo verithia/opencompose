@@ -100,9 +100,12 @@ pub struct Instance<'a> {
     pub id: PerformanceId,
     /// Score-facing track and preset name derived from `id`.
     pub name: String,
-    pub clip: &'a ClipDefinition,
+    /// Keep the handles already resolved by the scheduler. A cache miss
+    /// can retain these declarations without indexing the project again.
+    pub clip: &'a Shared<ClipDefinition>,
+    pub placement: &'a Placement,
     pub instrument: &'a InstrumentDefinition,
-    pub preset: &'a PresetDefinition,
+    pub preset: &'a Shared<PresetDefinition>,
     pub events: Vec<ScheduledEvent<'a>>,
 }
 
@@ -209,15 +212,29 @@ impl Checked {
         }
     }
 
-    /// Recheck only the edited clip when its owned identity set, external
-    /// links and all other declaration handles are unchanged. This certifies
-    /// identities only, just like [Self::new].
+    /// Check one clip against the identities it owned and the session allocation
+    /// watermark. With unchanged external bindings and sibling declarations,
+    /// only new IDs above that watermark can enter the set. Use [Self::new]
+    /// when the remaining maximum cannot be proved. Neither validates semantics.
     pub fn from_clip_edit(
         project: Project,
         proof: &SessionProof,
         index: usize,
     ) -> std::result::Result<Self, Box<Project>> {
         match proof.clip_edit_ids(&project, index) {
+            Some(ids) => Ok(Self::from_walk(project, ids)),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Check scalar levels and pan on a bus and its existing sends. The
+    /// edited mix must preserve bus and insert IDs and the route topology.
+    pub fn from_bus_edit(
+        project: Project,
+        proof: &SessionProof,
+        index: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match proof.bus_edit_ids(&project, index) {
             Some(ids) => Ok(Self::from_walk(project, ids)),
             None => Err(Box::new(project)),
         }
@@ -232,6 +249,20 @@ impl Checked {
         row: usize,
     ) -> std::result::Result<Self, Box<Project>> {
         match proof.track_header_ids(&project, row) {
+            Some(ids) => Ok(Self::from_walk(project, ids)),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Recheck a transfer of one placement between two retained track rows.
+    /// The placement keeps its subtree and IDs. Its pass may change.
+    pub fn from_track_transfer(
+        project: Project,
+        proof: &SessionProof,
+        first: usize,
+        second: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match proof.track_transfer_ids(&project, first, second) {
             Some(ids) => Ok(Self::from_walk(project, ids)),
             None => Err(Box::new(project)),
         }
@@ -368,7 +399,7 @@ impl Project {
             .iter()
             .map(|p| (p.name.as_str(), p))
             .collect::<BTreeMap<_, _>>();
-        for c in self.definitions() {
+        for c in self.definition_handles() {
             clips.insert(c.id, c);
             if matches!(c.extent()?,Extent::Musical(q) if !q.is_positive()) {
                 return Err(LowerError::Empty(c.id));
@@ -380,7 +411,7 @@ impl Project {
             }
             for p in &row.placements {
                 let clip = match &p.content {
-                    PlacedContent::Inline(c) => c.as_ref(),
+                    PlacedContent::Inline(c) => c,
                     PlacedContent::Shared(r) => {
                         r.id.and_then(|id| clips.get(&id).copied())
                             .ok_or(LowerError::MissingClip(p.id))?
@@ -478,6 +509,7 @@ impl Project {
                                         id,
                                         name,
                                         clip,
+                                        placement: p,
                                         instrument: entry,
                                         preset,
                                         events: Vec::new(),

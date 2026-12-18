@@ -386,7 +386,6 @@ impl CheckedProject<'_> {
             }
             if let Some(fill) = fill.as_deref_mut() {
                 fill.store(
-                    project,
                     instance,
                     cache::Built {
                         properties: reuse_properties.clone(),
@@ -398,7 +397,7 @@ impl CheckedProject<'_> {
                         track: source.clone(),
                         charge: (before.0 - plan.budget.work, before.1 - plan.budget.payload),
                     },
-                )?;
+                );
             }
             output.tracks.push(source);
         }

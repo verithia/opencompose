@@ -574,6 +574,35 @@ fn a_note_edit_checks_one_score_track_and_a_global_edit_checks_all() {
 }
 
 #[test]
+fn removing_a_performance_retains_only_independent_validations() {
+    use oc_dsl::validator::ScoreValidation;
+    let mut score = parse(&generated(12)).unwrap().prepare_playback().unwrap();
+    let (result, cache) = ScoreValidation::default().validate(&score);
+    result.unwrap();
+    let removed = score.tracks.remove(0).preset.unwrap();
+    score.presets.retain(|p| p.name != removed);
+    let scope = probe::scope();
+    let (result, _) = cache.validate(&score);
+    let checked = scope.take().score_units;
+    assert_eq!(
+        format!("{result:?}"),
+        format!("{:?}", oc_dsl::validate(&score))
+    );
+    result.unwrap();
+    if probe::ENABLED {
+        assert!(checked < score.tracks.len(), "{checked}");
+    }
+    let missing = score.tracks[0].preset.as_ref().unwrap();
+    score.presets.retain(|p| &p.name != missing);
+    let (refused, _) = cache.validate(&score);
+    assert!(refused.is_err());
+    assert_eq!(
+        format!("{refused:?}"),
+        format!("{:?}", oc_dsl::validate(&score))
+    );
+}
+
+#[test]
 fn scoped_score_validation_checks_tracks_with_previously_suppressed_errors() {
     use oc_dsl::{error::ValidationError, validator::ScoreValidation};
 

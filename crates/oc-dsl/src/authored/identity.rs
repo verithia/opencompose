@@ -4,6 +4,7 @@ mod references;
 mod visit;
 
 use super::*;
+pub(super) use local::unique_tracks;
 pub use local::{reconcile_local, reconcile_local_checked};
 use std::collections::HashMap;
 use visit::{for_each_clip_id, for_each_clip_ref, for_each_id, for_each_ref};
@@ -88,14 +89,51 @@ pub fn reconcile_with_anchor(
     parsed: &Project,
     anchor: Option<IdentityAnchor>,
 ) -> Result<Project, IdentityError> {
+    let parsed_max = parsed
+        .checked_last_id()
+        .map_err(IdentityError::InvalidSession)?;
+    reconcile_at(previous, parsed, anchor, parsed_max)
+}
+
+impl OwnedEditSession {
+    /// Use the dense count of a cold parse to allocate live identities.
+    /// Recycled reader slots never reserve permanent editor identities.
+    pub fn reconcile_with_anchor(
+        &self,
+        previous: &Project,
+        anchor: Option<IdentityAnchor>,
+    ) -> Result<Project, IdentityError> {
+        self.project()
+            .check_session()
+            .map_err(IdentityError::InvalidSession)?;
+        reconcile_at(previous, self.project(), anchor, self.object_count() as u64)
+    }
+}
+
+pub(super) fn reindex_clip(
+    clip: &mut ClipDefinition,
+    map: impl Fn(u64) -> Option<u64>,
+) -> Option<()> {
+    let mut valid = true;
+    let mut apply = |id: &mut u64| match map(*id) {
+        Some(next) => *id = next,
+        None => valid = false,
+    };
+    for_each_clip_id(clip, &mut apply);
+    for_each_clip_ref(clip, &mut apply);
+    valid.then_some(())
+}
+
+fn reconcile_at(
+    previous: &Project,
+    parsed: &Project,
+    anchor: Option<IdentityAnchor>,
+    parsed_max: u64,
+) -> Result<Project, IdentityError> {
     let mut high_water = previous
         .checked_last_id()
         .map_err(IdentityError::InvalidSession)?
-        .max(
-            parsed
-                .checked_last_id()
-                .map_err(IdentityError::InvalidSession)?,
-        );
+        .max(parsed_max);
     let pair = anchor.map(IdentityAnchor::pair);
     if let (Some(anchor), Some((old, new))) = (anchor, pair)
         && (!anchor.identifies(previous, old) || !anchor.identifies(parsed, new))

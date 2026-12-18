@@ -337,7 +337,7 @@ impl Editor {
         })
     }
 
-    /// Stage one same-row placement move or trim without reopening source or
+    /// Stage one single-placement move or trim without reopening source or
     /// repeating a walk of identities that this operation cannot change.
     /// Semantic validation remains required before publication.
     pub fn defer_placement(
@@ -359,10 +359,9 @@ impl Editor {
         let id = match edit {
             Edit::Move {
                 id,
-                to,
                 scope: Scope::Single,
                 ..
-            } if *to == track.id => *id,
+            } => *id,
             Edit::TrimBoundary { id, .. } => *id,
             _ => return Ok(None),
         };
@@ -384,7 +383,7 @@ impl Editor {
             Edit::TrimBoundary { boundary, .. } => {
                 candidate.trim_boundary_at(row, slot, boundary)?
             }
-            _ => unreachable!("only a same-row move or boundary trim has a placement slot"),
+            _ => unreachable!("only a single move or boundary trim has a placement slot"),
         }
         let mut project = candidate.snapshot.project;
         project.identity_high_water = candidate.ids.last;

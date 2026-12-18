@@ -76,6 +76,7 @@ impl<'a> Context<'a> {
             match &clip.content {
                 ClipContent::Instrument(c) => self.instrument(clip, c, r)?,
                 ClipContent::Automation(a) => {
+                    self.automation_lanes.push((clip, a));
                     if let Some(point) = timing::unordered_point(a) {
                         dependent.remove(&clip.id);
                         r.issue(r.site(point.0, &clip.name), F::LocalPosition)?;
@@ -111,16 +112,15 @@ impl<'a> Context<'a> {
         let clock = Clock::new(&self.project.properties()).ok();
         for t in &self.project.tracks {
             for p in &t.placements {
-                if let Some(name) = &p.name {
-                    self.placements.entry(name).or_insert(p);
-                }
                 let site = r.site(p.id.0, &t.name);
-                let id = match &p.content {
-                    PlacedContent::Inline(c) => c.id,
+                let clip = match &p.content {
+                    PlacedContent::Inline(c) => &**c,
                     PlacedContent::Shared(s) => {
-                        let Some(id) = s.id.filter(|id| {
-                            self.clips.get(s.name.as_str()).is_some_and(|c| c.id == *id)
-                        }) else {
+                        let Some(&clip) = self
+                            .clips
+                            .get(s.name.as_str())
+                            .filter(|clip| Some(clip.id) == s.id)
+                        else {
                             r.issue(
                                 site,
                                 F::MissingClip {
@@ -129,7 +129,7 @@ impl<'a> Context<'a> {
                             )?;
                             continue;
                         };
-                        id
+                        clip
                     }
                 };
                 let window = clock
@@ -145,7 +145,7 @@ impl<'a> Context<'a> {
                     )?;
                     continue;
                 };
-                if let (Some(clock), Some(clip)) = (&clock, dependent.get(&id)) {
+                if let (Some(clock), Some(clip)) = (&clock, dependent.get(&clip.id)) {
                     timing::check_passes(
                         clock,
                         self.project.clock.tempo_map.is_empty(),
@@ -157,8 +157,16 @@ impl<'a> Context<'a> {
                     )?;
                 }
                 if !p.muted && !t.muted {
-                    self.windows.insert(p.id, window);
-                    self.active.insert(id);
+                    self.active.insert(clip.id);
+                    if matches!(clip.content, ClipContent::Automation(_)) {
+                        self.automation_placements
+                            .push(targets::AutomationPlacement {
+                                clip: clip.id,
+                                row: t,
+                                placement: p,
+                                window,
+                            });
+                    }
                 }
             }
         }

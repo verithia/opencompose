@@ -45,16 +45,61 @@ pub(crate) fn mix_property(
         output.push_str(nl);
         return Ok(output);
     };
+    let patch = property_patch(source, original, canonical, updated, key, nl)?;
+    apply(source, vec![patch])
+}
+
+pub(crate) fn mix_patch(
+    reader: &OwnedEditSession,
+    project: &Project,
+    target: MixOwner,
+    key: &str,
+) -> Option<SourcePatch> {
+    let (original, canonical) = match target {
+        MixOwner::Bus(i) => (
+            reader.bus_block(i)?,
+            oc_dsl::authored::serialize_bus(project, i).ok()?,
+        ),
+        // Inline samples follow the shared definitions in definitions().
+        MixOwner::Sample(i) if i < project.clips.len() => (
+            reader.clip_block(i)?,
+            oc_dsl::authored::serialize_clip(project, i).ok()?,
+        ),
+        _ => return None,
+    };
+    let syntax = scan_source(&canonical).ok()?;
+    let [updated] = syntax.blocks.as_slice() else {
+        return None;
+    };
+    let patch = property_patch(
+        reader.text(),
+        &original,
+        &canonical,
+        updated,
+        key,
+        reader.newline(),
+    )
+    .ok()?;
+    SourcePatch::new(reader.text(), vec![patch])
+}
+
+fn property_patch(
+    source: &str,
+    original: &Line<'_>,
+    canonical: &str,
+    updated: &Line<'_>,
+    key: &str,
+    nl: &str,
+) -> Result<Patch, Issue> {
     let value = &canonical[updated.property_range(key).ok_or_else(missing)?];
     let prior = original.property_range(key).or_else(|| {
         (key == "vol")
             .then(|| original.property_range("volume"))
             .flatten()
     });
-    let patch = if let Some(prior) = prior {
-        (prior, value.to_owned())
+    if let Some(prior) = prior {
+        Ok((prior, value.to_owned()))
     } else {
-        insert(source, original, &format!("{key}: {value}"), 0)?
-    };
-    apply(source, vec![patch])
+        append_within_owner(source, original, &format!("{key}: {value}"), 0, nl)
+    }
 }

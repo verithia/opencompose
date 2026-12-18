@@ -660,11 +660,11 @@ struct Context<'a> {
     clips: HashMap<&'a str, &'a ClipDefinition>,
     entries: HashMap<Key<'a>, &'a InstrumentDefinition>,
     pad_notes: HashMap<PresetId, HashMap<&'a str, &'a Pitch>>,
-    placements: HashMap<&'a str, &'a Placement>,
     buses: HashMap<&'a str, &'a Bus>,
     ports: routing::PortCatalog,
     active: HashSet<ClipId>,
-    windows: HashMap<PlacementId, (Rational, Rational)>,
+    automation_lanes: Vec<(&'a ClipDefinition, &'a AutomationClip)>,
+    automation_placements: Vec<targets::AutomationPlacement<'a>>,
     local: HashSet<Key<'a>>,
     mixes: HashMap<(InstrumentId, CanonicalOutput), Option<&'a OutputMix>>,
 }
@@ -689,12 +689,12 @@ impl<'a> Context<'a> {
                 .map(|b| (b.name.as_str(), &**b))
                 .collect(),
             ports: routing::PortCatalog::new(project, caps),
-            windows: HashMap::new(),
+            automation_lanes: Vec::new(),
+            automation_placements: Vec::new(),
             active: HashSet::new(),
             local: HashSet::new(),
             entries: HashMap::new(),
             pad_notes: HashMap::new(),
-            placements: HashMap::new(),
             mixes: HashMap::new(),
         }
     }

@@ -4,8 +4,9 @@
 //! phrase headers, and the names other tracks resolve in its clip pool and
 //! inline patterns, but no phrase or clip content. A track whose own value,
 //! the rest of the project and every outline are unchanged keeps its result
-//! from a successful validation. Everything outside the per-track checks
-//! runs in full.
+//! from a successful validation. Tracks without cross-track reads can
+//! keep their result even after a mute removes another performance.
+//! Everything outside the per-track checks runs in full.
 use super::*;
 use std::sync::Arc;
 
@@ -23,18 +24,47 @@ struct Snapshot {
 pub(super) struct Units<'a> {
     project: &'a Project,
     previous: Option<&'a Snapshot>,
-    reusable: bool,
+    same_outlines: bool,
+    retained_presets: Option<HashSet<&'a str>>,
+    by_name: Option<HashMap<&'a str, &'a Arc<Track>>>,
     next: Vec<Option<Arc<Track>>>,
 }
 
 impl Units<'_> {
     pub(super) fn reuse(&mut self, index: usize) -> bool {
-        let Some(unit) = self
-            .previous
-            .filter(|_| self.reusable)
-            .and_then(|previous| previous.units.get(index))
-            .filter(|unit| unit.as_ref() == &self.project.tracks[index])
-        else {
+        let Some(previous) = self.previous else {
+            return false;
+        };
+        let track = &self.project.tracks[index];
+        let prior = if self.same_outlines {
+            previous.units.get(index)
+        } else if independent(track)
+            && self.retained_presets.as_ref().is_none_or(|presets| {
+                track.patterns.is_empty()
+                    && track.inline_patterns.is_empty()
+                    && track.pattern_clip_count() == 0
+                    && track
+                        .preset
+                        .as_deref()
+                        .is_none_or(|name| presets.contains(name))
+            })
+        {
+            // A removed performance shifts all following slots. The previous
+            // snapshot succeeded, so its track names are unique.
+            self.by_name
+                .get_or_insert_with(|| {
+                    previous
+                        .units
+                        .iter()
+                        .map(|unit| (unit.name.as_str(), unit))
+                        .collect()
+                })
+                .get(track.name.as_str())
+                .copied()
+        } else {
+            None
+        };
+        let Some(unit) = prior.filter(|unit| unit.as_ref() == track) else {
             return false;
         };
         self.next[index] = Some(Arc::clone(unit));
@@ -52,9 +82,17 @@ impl ScoreValidation {
     /// Validate like [`super::validate`], checking only the tracks that may
     /// have changed, and keep successful results for the next lowering.
     pub fn validate(&self, project: &Project) -> (Result<(), Vec<ValidationError>>, Self) {
-        let previous = self.0.as_deref();
-        let same_context = previous.is_some_and(|p| same_context(&p.context, project));
-        let reusable = same_context
+        let previous = self
+            .0
+            .as_deref()
+            .filter(|p| same_environment(&p.context, project));
+        let same_context = previous.is_some_and(|p| p.context.presets == project.presets);
+        // The score adapter emits a preset per performance. Removing one
+        // must not evict the checks for every unrelated instrument.
+        let retained_presets = previous
+            .filter(|p| !same_context && p.units.len() != project.tracks.len())
+            .map(|p| unchanged_presets(&p.context, project));
+        let same_outlines = same_context
             && previous.is_some_and(|p| {
                 p.units.len() == project.tracks.len()
                     && p.units
@@ -64,8 +102,10 @@ impl ScoreValidation {
             });
         let mut units = Units {
             project,
-            previous,
-            reusable,
+            previous: previous.filter(|_| same_context || retained_presets.is_some()),
+            retained_presets,
+            same_outlines,
+            by_name: None,
             next: vec![None; project.tracks.len()],
         };
         let errors = validate_inner(project, &mut Emissions::default(), None, Some(&mut units));
@@ -114,13 +154,33 @@ fn project_without_tracks(project: &Project) -> Project {
     }
 }
 
-/// Every field except the tracks.
-fn same_context(a: &Project, b: &Project) -> bool {
+/// Only flat, unambiguous definitions can be checked in isolation.
+fn unchanged_presets<'a>(before: &Project, after: &'a Project) -> HashSet<&'a str> {
+    let old: HashMap<_, _> = before
+        .presets
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut retained = HashSet::new();
+    for preset in &after.presets {
+        let name = preset.name.as_str();
+        if !seen.insert(name) {
+            retained.remove(name);
+        } else if preset.extends.is_none() && old.get(name) == Some(&preset) {
+            retained.insert(name);
+        }
+    }
+    retained
+}
+
+/// Every shared field except the presets, checked separately.
+fn same_environment(a: &Project, b: &Project) -> bool {
     let Project {
         name,
         ocp_version,
         properties,
-        presets,
+        presets: _,
         tracks: _,
         patterns,
         buses,
@@ -132,7 +192,6 @@ fn same_context(a: &Project, b: &Project) -> bool {
     *name == b.name
         && *ocp_version == b.ocp_version
         && *properties == b.properties
-        && *presets == b.presets
         && *patterns == b.patterns
         // Track checks resolve buses by name and sidechains through inserts;
         // a node's level, routes and automation are checked outside them.
@@ -145,6 +204,21 @@ fn same_context(a: &Project, b: &Project) -> bool {
         && *sections == b.sections
         && *markers == b.markers
         && *groups == b.groups
+}
+
+/// Keep this in sync with validate_track. MIDI-only sources consult
+/// other tracks' audio clips, inserts can use a named sidechain key, and
+/// a detector send can resolve an insert outside this track. Ordinary bus
+/// sends and presets depend only on the already checked shared context.
+fn independent(track: &Track) -> bool {
+    !track.instrument.is_midi_only()
+        && track.effects.is_empty()
+        && track.mix.sends.iter().all(|send| {
+            matches!(
+                send.destination,
+                None | Some(RouteDestination::Master | RouteDestination::Bus(_))
+            )
+        })
 }
 
 /// Everything another track's checks can read: all but phrase content.

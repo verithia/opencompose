@@ -68,16 +68,11 @@ impl RefreshBase<'_> {
         text: &str,
         changed: Document<'a>,
     ) -> Option<Spliced<'a>> {
-        let project = self.index[i].owner.replace(self.project, changed.project)?;
+        let project = self.index[i]
+            .owner
+            .replace(self.project, changed.project, self.target)?;
         let mut fragment = changed.source;
         let delta = text.len() as isize - self.text.len() as isize;
-        let limit = self.limits.max_map_entries.min(self.limits.max_parse_nodes);
-        let map = self.map.replace_lines(
-            span,
-            fragment.map,
-            fragment.text.len(),
-            self.limits.max_index_entries,
-        )?;
         let warnings = splice_spans(
             self.warnings,
             changed.warnings,
@@ -87,20 +82,11 @@ impl RefreshBase<'_> {
             |w| w.span,
             |w, n| w.span = shifted(text, w.span, n),
         )?;
-        let comments = splice_spans(
-            self.comments,
-            fragment.comments,
-            span,
-            delta,
-            limit,
-            |s| *s,
-            |s, n| *s = shifted(text, *s, n),
-        )?;
         Some(Spliced {
             project,
             warnings,
-            comments,
-            map,
+            comments: fragment.comments,
+            map: fragment.map,
             block: fragment.blocks.pop()?,
             lines: changed.lines,
         })
@@ -127,6 +113,22 @@ impl EditSession<'_> {
         let old = &self.document.source;
         let delta = text.len() as isize - old.text.len() as isize;
         let limit = self.limits.max_map_entries.min(self.limits.max_parse_nodes);
+        let len = span
+            .end()
+            .checked_sub(span.start())?
+            .checked_add_signed(delta)?;
+        let map = old
+            .map
+            .replace_lines(span, map, len, self.limits.max_index_entries)?;
+        let comments = splice_spans(
+            &old.comments,
+            comments,
+            span,
+            delta,
+            limit,
+            |s| *s,
+            |s, n| *s = shifted(text, *s, n),
+        )?;
         let mut remaining = limit.checked_sub(comments.len())?;
         let mut blocks = Vec::with_capacity(old.blocks.len());
         for (index, previous) in old.blocks.iter().enumerate() {

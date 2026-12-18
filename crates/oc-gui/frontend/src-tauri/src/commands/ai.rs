@@ -59,21 +59,15 @@ pub(crate) fn validate_agent_edit(
         return validate_edit_in_project(&inner, new_dsl, target_path);
     };
     drop(inner);
-    validate_clip(
-        &input.document.project,
-        &input.source,
-        &new_dsl,
-        &target_path,
-    )
+    validate_clip(&input, &new_dsl, &target_path)
 }
 
 fn validate_clip(
-    project: &oc_dsl::authored::Project,
-    source: &str,
+    input: &crate::agent_tools::clips::ClipInput,
     new_dsl: &str,
     target_path: &str,
 ) -> oc_dsl::ai::ValidationResult {
-    match crate::agent_tools::clips::replacement(project, source, target_path, new_dsl) {
+    match input.stage_replacement(target_path, new_dsl) {
         Ok(candidate) => oc_dsl::ai::ValidationResult {
             valid: true,
             errors: vec![],
@@ -104,8 +98,8 @@ pub fn validate_edit_in_project(
     new_dsl: String,
     target_path: String,
 ) -> oc_dsl::ai::ValidationResult {
-    if let Some(doc) = &inner.authored {
-        return validate_clip(&doc.project, &inner.dsl_source, &new_dsl, &target_path);
+    if let Some(input) = crate::agent_tools::clips::ClipInput::capture(inner) {
+        return validate_clip(&input, &new_dsl, &target_path);
     }
     let edit = oc_dsl::ai::AiEdit {
         new_dsl,

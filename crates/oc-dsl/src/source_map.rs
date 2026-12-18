@@ -212,6 +212,8 @@ pub enum DocumentParseError {
 }
 
 mod edit;
+mod sections;
+pub(crate) use sections::Sections;
 
 #[derive(Clone, Copy, Debug)]
 struct Checkpoint {

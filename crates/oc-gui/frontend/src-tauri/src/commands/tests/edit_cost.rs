@@ -103,6 +103,8 @@ pub(super) enum Kind {
     Trim,
     Mute,
     LinkedNote,
+    InsertNote,
+    DeleteNote,
     SampleSettings,
     RouteLevel,
 }
@@ -149,16 +151,27 @@ pub(super) fn run(state: &AppState, kind: Kind) -> String {
             operation(json!({"action":"mute","placement_id":placement,
                 "expected_revision":revision,"expected_content_epoch":epoch}))
         }
-        Kind::LinkedNote => {
+        Kind::LinkedNote | Kind::InsertNote | Kind::DeleteNote => {
             let (_, placement, clip) = named(&doc, "s0");
             let definition = doc.clips.iter().find(|c| c.id.0 == clip).unwrap();
             let ClipContent::Instrument(body) = &definition.content else {
                 panic!("instrument clip")
             };
             let instrument = &body.instruments[0];
+            let change = match kind {
+                Kind::InsertNote => {
+                    json!({"action":"insert","pitch":67,"start":"3q","duration":"1/2q","velocity":90})
+                }
+                Kind::DeleteNote => {
+                    json!({"action":"delete","event_id":instrument.events[3].id})
+                }
+                _ => {
+                    json!({"action":"update","event_id":instrument.events[3].id,"member":0,"pitch":67})
+                }
+            };
             let request = serde_json::from_value(json!({
                 "placement_id":placement,"instrument_id":instrument.id,"scope":"linked",
-                "change":{"action":"update","event_id":instrument.events[3].id,"member":0,"pitch":67}
+                "change":change
             }))
             .unwrap();
             let base = serde_json::from_value(base(state)).unwrap();
@@ -199,18 +212,13 @@ fn counted(kind: Kind) -> Counts {
     let scope = probe::scope();
     let after = run(&state, kind);
     let counts = scope.counts();
-    if matches!(
-        kind,
-        Kind::SameTrack | Kind::Trim | Kind::Mute | Kind::LinkedNote | Kind::SampleSettings
-    ) {
-        // The largest eligible declaration here is the 16-note shared clip.
-        // A parse-count check alone would also pass for a full-file read.
-        assert!(
-            scope.parsed_bytes() < 2048,
-            "{kind:?} read {} bytes",
-            scope.parsed_bytes()
-        );
-    }
+    // The largest eligible declaration here is the 16-note shared clip.
+    // A parse-count check alone would also pass for a full-file read.
+    assert!(
+        scope.parsed_bytes() < 2048,
+        "{kind:?} read {} bytes",
+        scope.parsed_bytes()
+    );
     assert_ne!(before, after, "{kind:?} published no change");
     counts
 }
@@ -255,18 +263,55 @@ fn ordinary_edits_do_bounded_whole_document_work() {
     // declaration and, for notes/samples, the standalone canonical clip.
     // Neither requires a full render. The fixture has 50 performances.
     let expected = [
-        (Kind::Move, expect([2, 1, 1, 5, 0, 1, 0, 2, 1, 1])),
+        (Kind::Move, expect([2, 0, 0, 7, 0, 1, 0, 0, 1, 1])),
         (Kind::SameTrack, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
         (Kind::Trim, expect([1, 0, 0, 6, 0, 1, 0, 0, 1, 1])),
-        // Muting removes a score track, so every track is checked again.
-        (Kind::Mute, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 50])),
+        // Muting drops a performance without invalidating the independent tracks.
+        (Kind::Mute, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 0])),
         (Kind::LinkedNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
+        (Kind::InsertNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
+        (Kind::DeleteNote, expect([2, 0, 0, 6, 1, 1, 0, 0, 2, 2])),
         (Kind::SampleSettings, expect([2, 0, 0, 6, 1, 1, 0, 0, 0, 1])),
-        (Kind::RouteLevel, expect([3, 1, 1, 4, 0, 1, 0, 2, 0, 0])),
+        (Kind::RouteLevel, expect([1, 0, 0, 6, 0, 1, 0, 0, 0, 0])),
     ];
     let actual: Vec<_> = expected
         .iter()
         .map(|&(kind, _)| (kind, counted(kind)))
         .collect();
     assert_eq!(format!("{actual:#?}"), format!("{expected:#?}"));
+}
+
+#[test]
+fn repeating_mute_skips_preparation_and_checks_the_live_revision() {
+    let (_dir, state) = open();
+    let before = run(&state, Kind::Mute);
+    let scope = probe::scope();
+    assert_eq!(run(&state, Kind::Mute), before);
+    let (revision, epoch, id) = {
+        let inner = state.lock_inner();
+        let (_, id, _) = named(&inner.authored.as_ref().unwrap().project, "take9");
+        (inner.revision, inner.content_epoch, id)
+    };
+    let call = |revision| {
+        crate::agent_tools::clips::dispatch(
+        &state, crate::tool_registry::ToolId::ClipOperation,
+        &json!({"action":"mute","placement_id":id,"expected_revision":revision,"expected_content_epoch":epoch}),
+        "test",
+    ).unwrap()
+    };
+    let reply = call(revision);
+    assert_eq!(reply["publish"], false, "{reply}");
+    assert_eq!(reply["revision"], revision);
+    assert_eq!(reply["content_epoch"], epoch);
+    assert_ne!(call(revision + 1)["ok"], true);
+    let counts = scope.counts();
+    assert_eq!(
+        counts.parses
+            + counts.validations
+            + counts.lowerings
+            + counts.identity_walks
+            + counts.renders,
+        0,
+        "{counts:?}"
+    );
 }

@@ -17,7 +17,10 @@ use crate::address::{
     ParameterIdentity, PortIndex, RouteScope, SidechainOwner, output_canonical,
 };
 use crate::error::PlaybackGap;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 pub(crate) fn resolve_effect<'a>(
     chain: &'a [Effect],
@@ -600,14 +603,17 @@ struct UseEntry {
     active: bool,
 }
 
+type PlacementSlot = (usize, usize);
+
 /// Resolve receivers against one document and one port catalog.
 pub struct OutputLookup<'a> {
     clips: BTreeMap<&'a str, &'a ClipDefinition>,
     presets: BTreeMap<&'a str, &'a PresetDefinition>,
     buses: BTreeMap<&'a str, &'a Bus>,
     master: Option<&'a Master>,
-    names: BTreeMap<&'a str, (bool, &'a Placement)>,
-    placements: BTreeMap<ClipId, Vec<(bool, &'a Placement)>>,
+    tracks: &'a [Shared<TrackRow>],
+    names: OnceLock<BTreeMap<String, PlacementSlot>>,
+    placements: OnceLock<BTreeMap<ClipId, Vec<PlacementSlot>>>,
     catalog: &'a PortCatalog,
     caps: &'a Capabilities,
 }
@@ -618,23 +624,6 @@ impl<'a> OutputLookup<'a> {
             .definitions()
             .map(|clip| (clip.name.as_str(), clip))
             .collect();
-        let mut names = BTreeMap::new();
-        let mut placements = BTreeMap::<_, Vec<_>>::new();
-        for row in &project.tracks {
-            for placement in &row.placements {
-                let entry = (!row.muted && !placement.muted, placement);
-                if let Some(name) = placement.name.as_deref() {
-                    names.insert(name, entry);
-                }
-                let clip = match &placement.content {
-                    PlacedContent::Inline(clip) => Some(clip.id),
-                    PlacedContent::Shared(reference) => reference.id,
-                };
-                if let Some(clip) = clip {
-                    placements.entry(clip).or_default().push(entry);
-                }
-            }
-        }
         Self {
             clips,
             presets: project
@@ -648,8 +637,9 @@ impl<'a> OutputLookup<'a> {
                 .map(|b| (b.name.as_str(), &**b))
                 .collect(),
             master: project.master.as_ref(),
-            names,
-            placements,
+            tracks: &project.tracks,
+            names: OnceLock::new(),
+            placements: OnceLock::new(),
             catalog,
             caps,
         }
@@ -657,6 +647,37 @@ impl<'a> OutputLookup<'a> {
 
     pub(super) fn catalog(&self) -> &PortCatalog {
         self.catalog
+    }
+
+    fn placement_entries(&self) -> impl Iterator<Item = (PlacementSlot, &'a Placement)> {
+        self.tracks.iter().enumerate().flat_map(|(row_index, row)| {
+            row.placements
+                .iter()
+                .enumerate()
+                .map(move |(slot, placement)| ((row_index, slot), placement))
+        })
+    }
+
+    fn placement_at(&self, (row, slot): PlacementSlot) -> (bool, &'a Placement) {
+        let row = &self.tracks[row];
+        let placement = &row.placements[slot];
+        (!row.muted && !placement.muted, placement)
+    }
+
+    fn placement_names(&self) -> &BTreeMap<String, PlacementSlot> {
+        self.names.get_or_init(|| {
+            let mut names = BTreeMap::new();
+            for (slot, placement) in self.placement_entries() {
+                if let Some(name) = &placement.name {
+                    names.insert(name.clone(), slot);
+                }
+            }
+            names
+        })
+    }
+
+    pub(super) fn has_placement_name(&self, name: &str) -> bool {
+        self.placement_names().contains_key(name)
     }
 
     fn clip(&self, name: &str) -> Option<&'a ClipDefinition> {
@@ -753,10 +774,11 @@ impl<'a> OutputLookup<'a> {
         expansion: ReceiverExpansion,
     ) -> Result<Vec<UseEntry>, RouteIssue> {
         if let Some(RouteScope::Placement(name)) = scope {
-            let &(active, placement) = self
-                .names
+            let slot = *self
+                .placement_names()
                 .get(name.as_str())
                 .ok_or_else(|| RouteIssue::UnknownPlacement(name.clone()))?;
+            let (active, placement) = self.placement_at(slot);
             let owner = match &placement.content {
                 PlacedContent::Inline(clip) => Some(clip.id),
                 PlacedContent::Shared(reference) => reference.id,
@@ -783,15 +805,31 @@ impl<'a> OutputLookup<'a> {
             ReceiverExpansion::Structural => vec![definition_use],
             ReceiverExpansion::Uses => self
                 .placements
+                .get_or_init(|| {
+                    let mut placements = BTreeMap::<_, Vec<_>>::new();
+                    for (slot, placement) in self.placement_entries() {
+                        let clip = match &placement.content {
+                            PlacedContent::Inline(clip) => Some(clip.id),
+                            PlacedContent::Shared(reference) => reference.id,
+                        };
+                        if let Some(clip) = clip {
+                            placements.entry(clip).or_default().push(slot);
+                        }
+                    }
+                    placements
+                })
                 .get(&definition.id)
                 .into_iter()
                 .flatten()
-                .map(|&(active, placement)| UseEntry {
-                    id: UseId::Placement {
-                        placement: placement.id,
-                        instrument,
-                    },
-                    active,
+                .map(|&slot| {
+                    let (active, placement) = self.placement_at(slot);
+                    UseEntry {
+                        id: UseId::Placement {
+                            placement: placement.id,
+                            instrument,
+                        },
+                        active,
+                    }
                 })
                 .collect(),
         };
@@ -987,5 +1025,72 @@ fn bind_output_effect<'a>(
             Err(RouteIssue::UnknownRoute)
         }
         (selected, effect) => Ok((selected?, effect?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_receivers_index_placements_only_for_named_scopes() {
+        let project = parse(concat!(
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+            "@track playing\n  clip: c [0 - 1], name: first\n",
+            "@track quiet | mute\n  clip: c [2 - 3], name: second\n",
+        ))
+        .unwrap();
+        let caps = Capabilities::default();
+        let catalog = PortCatalog::new(&project, &caps);
+        let lookup = OutputLookup::new(&project, &catalog, &caps);
+        let clip = &project.clips[0];
+        let ClipContent::Instrument(content) = &clip.content else {
+            panic!()
+        };
+        let instrument = content.instruments[0].id;
+
+        let structural = lookup
+            .uses_for(clip, instrument, None, ReceiverExpansion::Structural)
+            .unwrap();
+        assert_eq!(structural.len(), 1);
+        assert_eq!(
+            structural[0].id,
+            UseId::Definition {
+                clip: clip.id,
+                instrument
+            }
+        );
+        assert!(lookup.names.get().is_none());
+        assert!(lookup.placements.get().is_none());
+
+        let scope = RouteScope::Placement("second".into());
+        let named = lookup
+            .uses_for(
+                clip,
+                instrument,
+                Some(&scope),
+                ReceiverExpansion::Structural,
+            )
+            .unwrap();
+        assert_eq!(named.len(), 1);
+        assert_eq!(
+            named[0].id,
+            UseId::Placement {
+                placement: project.tracks[1].placements[0].id,
+                instrument,
+            }
+        );
+        assert!(!named[0].active);
+        assert!(lookup.names.get().is_some());
+        assert!(lookup.placements.get().is_none());
+
+        let expanded = lookup
+            .uses_for(clip, instrument, None, ReceiverExpansion::Uses)
+            .unwrap();
+        assert_eq!(expanded.len(), 2);
+        assert!(expanded[0].active);
+        assert_eq!(expanded[1].id, named[0].id);
+        assert!(!expanded[1].active);
+        assert!(lookup.placements.get().is_some());
     }
 }

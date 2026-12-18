@@ -146,9 +146,21 @@ fn compare(source: &str) -> Vec<String> {
     let mut codes = vec![];
     for args in operations(&project, project.revision) {
         let request: ClipOperation = serde_json::from_value(args.clone()).unwrap();
-        let actual = outcome(request.stage_with::<Deferred>(project.clone(), session, source));
-        let unproven = outcome(request.stage_with::<Deferred>(project.clone(), None, source));
-        let reference = outcome(request.stage_with::<Reference>(project.clone(), None, source));
+        let actual = outcome(
+            request
+                .stage_with::<Deferred>(project.clone(), session, source)
+                .map(|edit| edit.into_candidate()),
+        );
+        let unproven = outcome(
+            request
+                .stage_with::<Deferred>(project.clone(), None, source)
+                .map(|edit| edit.into_candidate()),
+        );
+        let reference = outcome(
+            request
+                .stage_with::<Reference>(project.clone(), None, source)
+                .map(|edit| edit.into_candidate()),
+        );
         assert_eq!(actual, reference, "{args}");
         assert_eq!(unproven, reference, "{args}");
         codes.push(match actual {
@@ -214,6 +226,8 @@ fn ordinary_edits_on_the_large_project_lower_like_the_reference_path() {
         Kind::Trim,
         Kind::Mute,
         Kind::LinkedNote,
+        Kind::InsertNote,
+        Kind::DeleteNote,
         Kind::SampleSettings,
         Kind::RouteLevel,
     ] {

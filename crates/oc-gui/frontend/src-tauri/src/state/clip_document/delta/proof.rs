@@ -1,9 +1,9 @@
 //! Persistent integrity stamps for exact source and authored identities.
-use super::{INVALID, Result, Stamp, subtrees::EditedDeclaration};
+use super::{INVALID, Result, Stamp, subtrees::EditedDeclaration, users::Users};
 use oc_dsl::{
     authored::{
-        ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent, Project,
-        TrackRow,
+        Bus, ClipContent, ClipDefinition, EditOwner, Effect, OwnedEditSession, PlacedContent,
+        Project, TrackRow,
     },
     change::{Change, ChangeSet, MAX_CHANGES},
 };
@@ -108,18 +108,20 @@ impl Node {
         start..start + len
     }
 
-    fn same_except(a: &Arc<Self>, b: &Arc<Self>, index: usize) -> bool {
+    fn same_except(a: &Arc<Self>, b: &Arc<Self>, indices: &[usize], start: usize) -> bool {
         if Arc::ptr_eq(a, b) {
             return true;
         }
+        if indices.is_empty() {
+            return false;
+        }
         match (&a.children, &b.children) {
-            (Some((al, ar)), Some((bl, br))) if index < al.count => {
-                Arc::ptr_eq(ar, br) && Self::same_except(al, bl, index)
-            }
             (Some((al, ar)), Some((bl, br))) => {
-                Arc::ptr_eq(al, bl) && Self::same_except(ar, br, index - al.count)
+                let middle = start + al.count;
+                let (left, right) = indices.split_at(indices.partition_point(|&i| i < middle));
+                Self::same_except(al, bl, left, start) && Self::same_except(ar, br, right, middle)
             }
-            (None, None) => index == 0,
+            (None, None) => indices == [start],
             _ => false,
         }
     }
@@ -238,6 +240,13 @@ fn clip_leaf(clip: &ClipDefinition) -> Arc<Node> {
     identity_leaf(b"clip", |ids| ids.clip(clip))
 }
 
+fn bus_leaf(bus: &Bus) -> Arc<Node> {
+    identity_leaf(b"bus", |ids| {
+        ids.number(bus.id.0);
+        ids.effects(&bus.effects);
+    })
+}
+
 fn identity_tree(project: &Project) -> Arc<Node> {
     let mut leaves = Vec::new();
     leaves.extend(project.tracks.iter().map(|track| track_leaf(track)));
@@ -251,12 +260,7 @@ fn identity_tree(project: &Project) -> Arc<Node> {
             }
         })
     }));
-    leaves.extend(project.buses.iter().map(|bus| {
-        identity_leaf(b"bus", |ids| {
-            ids.number(bus.id.0);
-            ids.effects(&bus.effects);
-        })
-    }));
+    leaves.extend(project.buses.iter().map(|bus| bus_leaf(bus)));
     leaves.extend(project.placement_groups.iter().map(|group| {
         identity_leaf(b"group", |ids| {
             ids.number(group.id.0);
@@ -279,9 +283,9 @@ fn identity_tree(project: &Project) -> Arc<Node> {
 struct Layout {
     tracks: Vec<usize>,
     clips: Vec<usize>,
+    buses: Vec<usize>,
+    bus_start: usize,
     clip_by_name: HashMap<String, usize>,
-    row_references: Vec<BTreeSet<usize>>,
-    clip_users: Vec<Vec<usize>>,
 }
 
 fn row_references(row: &TrackRow, clips: &HashMap<String, usize>) -> BTreeSet<usize> {
@@ -315,38 +319,34 @@ impl Layout {
             .enumerate()
             .map(|(slot, clip)| (clip.name.clone(), slot))
             .collect();
-        let mut clip_users = vec![Vec::new(); project.clips.len()];
-        let row_references = project
-            .tracks
-            .iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let refs = row_references(row, &clip_by_name);
-                for &clip in &refs {
-                    clip_users[clip].push(index);
-                }
-                refs
-            })
-            .collect();
         Some(Self {
             tracks,
             clips,
+            buses: (0..project.buses.len())
+                .map(|i| find(EditOwner::Bus(i)))
+                .collect::<Option<_>>()?,
+            bus_start: project.tracks.len() + project.clips.len() + project.presets.len(),
             clip_by_name,
-            row_references,
-            clip_users,
         })
     }
 
     fn slots(&self, owner: EditOwner) -> Option<(usize, usize)> {
         match owner {
+            EditOwner::Bus(i) => Some((*self.buses.get(i)?, self.bus_start + i)),
             EditOwner::Track(row) => Some((*self.tracks.get(row)?, row)),
             EditOwner::Clip(slot) => Some((*self.clips.get(slot)?, self.tracks.len() + slot)),
+            EditOwner::Tracks(..) => None,
         }
     }
 
-    fn track_leaf(&self, row: usize, track: &TrackRow) -> Option<Arc<Node>> {
-        (row_references(track, &self.clip_by_name) == *self.row_references.get(row)?)
-            .then(|| track_leaf(track))
+    fn users(&self, project: &Project) -> Option<Users> {
+        let mut users = vec![Vec::new(); project.clips.len()];
+        for (row, track) in project.tracks.iter().enumerate() {
+            for clip in row_references(track, &self.clip_by_name) {
+                users[clip].push(row);
+            }
+        }
+        Users::new(project.tracks.len(), &users)
     }
 
     fn clip_leaf(&self, slot: usize, clip: &ClipDefinition) -> Option<Arc<Node>> {
@@ -361,6 +361,7 @@ pub(in crate::state::clip_document) struct Proof {
     source: Arc<Node>,
     identities: Arc<Node>,
     layout: Arc<Layout>,
+    users: Users,
     reader: Option<OwnedEditSession>,
 }
 
@@ -377,6 +378,7 @@ impl Proof {
         let text = reader.text();
         let ranges: Vec<_> = reader.declaration_ranges().collect();
         let layout = Arc::new(Layout::new(project, reader, &ranges)?);
+        let users = layout.users(project)?;
         let mut end = 0;
         let mut leaves = Vec::with_capacity(ranges.len().max(1));
         for range in ranges {
@@ -396,6 +398,7 @@ impl Proof {
             source: Node::build(&leaves),
             identities: identity_tree(project),
             layout,
+            users,
             reader: Some(reader.clone()),
         })
     }
@@ -412,19 +415,32 @@ impl Proof {
         {
             return None;
         }
-        let old = self.range(owner)?;
-        let new = new_reader.owner_range(owner)?;
-        if old.start != new.start
-            || old_reader.text().len().checked_sub(old.end)?
-                != new_reader.text().len().checked_sub(new.end)?
+        let mut proof = self.clone();
+        let (mut old_end, mut new_end) = (0, 0);
+        for (part, old) in self.source_parts(owner)? {
+            let new = new_reader.owner_range(part)?;
+            if old.start.checked_sub(old_end)? != new.start.checked_sub(new_end)? {
+                return None;
+            }
+            old_end = old.end;
+            new_end = new.end;
+            let ids = match part {
+                EditOwner::Bus(i) => bus_leaf(project.buses.get(i)?),
+                EditOwner::Track(row) => proof.revise_track(
+                    row,
+                    old_reader.project().tracks.get(row)?,
+                    project.tracks.get(row)?,
+                ),
+                EditOwner::Clip(slot) => self.layout.clip_leaf(slot, project.clips.get(slot)?)?,
+                EditOwner::Tracks(..) => return None,
+            };
+            proof.replace(part, new_reader.text().get(new)?, ids)?;
+        }
+        if self.source_len().checked_sub(old_end)?
+            != new_reader.text().len().checked_sub(new_end)?
         {
             return None;
         }
-        let ids = match owner {
-            EditOwner::Track(row) => self.layout.track_leaf(row, project.tracks.get(row)?)?,
-            EditOwner::Clip(slot) => self.layout.clip_leaf(slot, project.clips.get(slot)?)?,
-        };
-        let mut proof = self.replace(owner, new_reader.text().get(new)?, ids)?;
         proof.reader = Some(new_reader.clone());
         Some(proof)
     }
@@ -433,16 +449,61 @@ impl Proof {
         Some(self.source.range(self.layout.slots(owner)?.0))
     }
 
+    /// The declaration spans covered by the proof, in source order.
+    pub(in crate::state::clip_document) fn ranges(
+        &self,
+        owner: EditOwner,
+    ) -> Option<Vec<Range<usize>>> {
+        Some(
+            self.source_parts(owner)?
+                .into_iter()
+                .map(|(_, range)| range)
+                .collect(),
+        )
+    }
+
+    fn parts(owner: EditOwner) -> Option<[Option<EditOwner>; 2]> {
+        Some(match owner {
+            EditOwner::Tracks(a, b) if a < b => {
+                [Some(EditOwner::Track(a)), Some(EditOwner::Track(b))]
+            }
+            EditOwner::Tracks(..) => return None,
+            _ => [Some(owner), None],
+        })
+    }
+
+    fn source_parts(&self, owner: EditOwner) -> Option<Vec<(EditOwner, Range<usize>)>> {
+        let mut parts = Self::parts(owner)?
+            .into_iter()
+            .flatten()
+            .map(|owner| Some((owner, self.range(owner)?)))
+            .collect::<Option<Vec<_>>>()?;
+        parts.sort_unstable_by_key(|(_, range)| range.start);
+        Some(parts)
+    }
+
     pub(in crate::state::clip_document) fn same_except(
         &self,
         other: &Self,
         owner: EditOwner,
     ) -> bool {
-        Arc::ptr_eq(&self.layout, &other.layout)
-            && self.layout.slots(owner).is_some_and(|(source, ids)| {
-                Node::same_except(&self.source, &other.source, source)
-                    && Node::same_except(&self.identities, &other.identities, ids)
+        if !Arc::ptr_eq(&self.layout, &other.layout) {
+            return false;
+        }
+        let indices = || {
+            let [first, second] = Self::parts(owner)?;
+            let (a, x) = self.layout.slots(first?)?;
+            Some(if let Some(second) = second {
+                let (b, y) = self.layout.slots(second)?;
+                ([a.min(b), a.max(b)], [x.min(y), x.max(y)], 2)
+            } else {
+                ([a, a], [x, x], 1)
             })
+        };
+        indices().is_some_and(|(source, ids, n)| {
+            Node::same_except(&self.source, &other.source, &source[..n], 0)
+                && Node::same_except(&self.identities, &other.identities, &ids[..n], 0)
+        })
     }
 
     pub(in crate::state::clip_document) fn same_source(&self, other: &Self) -> bool {
@@ -460,8 +521,14 @@ impl Proof {
         digest.update(self.source.digest);
         digest.update(self.identities.digest);
         let (tag, slot) = match owner {
+            EditOwner::Bus(i) => (3, i),
             EditOwner::Track(row) => (0, row),
             EditOwner::Clip(slot) => (1, slot),
+            EditOwner::Tracks(first, second) if first < second => {
+                digest.update((second as u64).to_le_bytes());
+                (2, first)
+            }
+            EditOwner::Tracks(..) => return Err(INVALID.into()),
         };
         digest.update([tag]);
         digest.update((slot as u64).to_le_bytes());
@@ -481,16 +548,28 @@ impl Proof {
             EditOwner::Track(row) => {
                 self.owner_stamp(owner, project.tracks.get(row).ok_or(INVALID)?)
             }
+            EditOwner::Bus(i) => self.owner_stamp(owner, project.buses.get(i).ok_or(INVALID)?),
             EditOwner::Clip(slot) => {
                 self.owner_stamp(owner, project.clips.get(slot).ok_or(INVALID)?)
             }
+            EditOwner::Tracks(a, b) => self.owner_stamp(
+                owner,
+                &(
+                    project.tracks.get(a).ok_or(INVALID)?,
+                    project.tracks.get(b).ok_or(INVALID)?,
+                ),
+            ),
         }
     }
 
     pub(super) fn edited_stamp(&self, edited: &EditedDeclaration) -> Result<Stamp> {
         match edited {
+            EditedDeclaration::Bus(index, bus) => self.owner_stamp(EditOwner::Bus(*index), bus),
             EditedDeclaration::Track(row, track) => self.owner_stamp(EditOwner::Track(*row), track),
             EditedDeclaration::Clip(slot, clip) => self.owner_stamp(EditOwner::Clip(*slot), clip),
+            EditedDeclaration::Tracks(a, b, [first, second]) => {
+                self.owner_stamp(EditOwner::Tracks(*a, *b), &(first, second))
+            }
         }
     }
 
@@ -551,56 +630,99 @@ impl Proof {
         Some((offset.utf16, offset.bytes))
     }
 
-    fn replace(&self, owner: EditOwner, text: &str, ids: Arc<Node>) -> Option<Self> {
+    fn replace(&mut self, owner: EditOwner, text: &str, ids: Arc<Node>) -> Option<()> {
         let (source, identity) = self.layout.slots(owner)?;
-        Some(Self {
-            source: self.source.replace(source, source_leaf(text)),
-            identities: self.identities.replace(identity, ids),
-            layout: Arc::clone(&self.layout),
-            reader: None,
-        })
+        self.source = self.source.replace(source, source_leaf(text));
+        self.identities = self.identities.replace(identity, ids);
+        Some(())
     }
 
-    pub(super) fn replay(&self, edited: &EditedDeclaration, text: &str) -> Option<Self> {
-        let (owner, ids) = match edited {
-            EditedDeclaration::Track(row, track) => {
-                (EditOwner::Track(*row), self.layout.track_leaf(*row, track)?)
-            }
-            EditedDeclaration::Clip(slot, clip) => {
-                (EditOwner::Clip(*slot), self.layout.clip_leaf(*slot, clip)?)
-            }
-        };
-        self.replace(owner, text, ids)
+    fn revise_track(&mut self, row: usize, old: &TrackRow, new: &TrackRow) -> Arc<Node> {
+        let clips = &self.layout.clip_by_name;
+        self.users.update(
+            row,
+            &row_references(old, clips),
+            &row_references(new, clips),
+        );
+        track_leaf(new)
     }
 
-    pub(super) fn describe(&self, a: &Project, b: &Project, owner: EditOwner) -> Option<ChangeSet> {
+    pub(super) fn replay(
+        &self,
+        project: &Project,
+        edited: &EditedDeclaration,
+        text: &[String],
+    ) -> Option<Self> {
+        let parts = self.source_parts(edited.owner())?;
+        if parts.len() != text.len() {
+            return None;
+        }
+        let mut proof = self.clone();
+        proof.reader = None;
+        for ((part, _), text) in parts.into_iter().zip(text) {
+            let ids = match (part, edited) {
+                (EditOwner::Bus(_), EditedDeclaration::Bus(_, bus)) => bus_leaf(bus),
+                (EditOwner::Track(row), _) => {
+                    proof.revise_track(row, project.tracks.get(row)?, edited.track(row)?)
+                }
+                (EditOwner::Clip(slot), EditedDeclaration::Clip(_, clip)) => {
+                    self.layout.clip_leaf(slot, clip)?
+                }
+                _ => return None,
+            };
+            proof.replace(part, text, ids)?;
+        }
+        Some(proof)
+    }
+
+    pub(in crate::state::clip_document) fn describe(
+        &self,
+        a: &Project,
+        b: &Project,
+        owner: EditOwner,
+    ) -> Option<ChangeSet> {
         let mut changes = Vec::new();
         let mut more = 0;
         match owner {
-            EditOwner::Track(row) => {
-                let (old, new) = (a.tracks.get(row)?, b.tracks.get(row)?);
-                if old.name != new.name {
-                    changes.push(Change::TrackRemoved {
-                        track: old.name.clone(),
-                    });
-                    changes.push(Change::TrackAdded {
-                        track: new.name.clone(),
-                    });
-                } else if old.placements != new.placements {
-                    changes.push(Change::ClipsEdited {
-                        track: new.name.clone(),
-                        span: None,
-                    });
-                } else if old != new {
-                    changes.push(Change::TrackChanged {
-                        track: new.name.clone(),
+            EditOwner::Bus(index) => {
+                let bus = b.buses.get(index)?;
+                if a.buses.get(index)? != bus {
+                    changes.push(Change::BusChanged {
+                        bus: bus.name.clone(),
                     });
                 }
             }
+            EditOwner::Track(_) | EditOwner::Tracks(..) => {
+                let rows = Self::parts(owner)?
+                    .into_iter()
+                    .flatten()
+                    .map(|part| match part {
+                        EditOwner::Track(row) => Some((a.tracks.get(row)?, b.tracks.get(row)?)),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                for &(old, new) in &rows {
+                    if old.name != new.name {
+                        changes.push(Change::TrackRemoved {
+                            track: old.name.clone(),
+                        });
+                    }
+                }
+                for (old, new) in rows {
+                    let track = new.name.clone();
+                    if old.name != new.name {
+                        changes.push(Change::TrackAdded { track });
+                    } else if old.placements != new.placements {
+                        changes.push(Change::ClipsEdited { track, span: None });
+                    } else if old != new {
+                        changes.push(Change::TrackChanged { track });
+                    }
+                }
+            }
             EditOwner::Clip(slot) if a.clips.get(slot)? != b.clips.get(slot)? => {
-                let users = self.layout.clip_users.get(slot)?;
-                more = users.len().saturating_sub(MAX_CHANGES) as u32;
-                for &row in users.iter().take(MAX_CHANGES) {
+                let (users, count) = self.users.query(slot, MAX_CHANGES);
+                more = count.saturating_sub(MAX_CHANGES) as u32;
+                for row in users {
                     changes.push(Change::ClipsEdited {
                         track: b.tracks.get(row)?.name.clone(),
                         span: None,

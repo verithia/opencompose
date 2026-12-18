@@ -763,8 +763,8 @@ pub use read::{
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::{
-    serialize, serialize_and_reopen, serialize_checked, serialize_clip, serialize_placement,
-    serialize_track, serialize_track_header, with_serialized_document,
+    serialize, serialize_and_reopen, serialize_bus, serialize_checked, serialize_clip,
+    serialize_placement, serialize_track, serialize_track_header, with_serialized_document,
     with_serialized_edit_session,
 };
 
@@ -786,7 +786,7 @@ pub use identity::{
     reconcile_local_checked, reconcile_with_anchor as reconcile_identity_with_anchor,
 };
 mod session;
-pub use session::{EditOwner, SessionProof};
+pub use session::{EditOwner, SessionProof, track_move_slots};
 
 impl DeviceKind {
     fn token(self) -> &'static str {

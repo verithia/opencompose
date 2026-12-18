@@ -157,16 +157,33 @@ fn editing_one_sidechain_stream_undoes_redoes_and_reopens() {
         }))
         .unwrap();
         let base = request.base;
-        let next = stage(project, source, request, &Capabilities::default()).unwrap();
+        let current = inner.authored.as_ref().unwrap();
+        let previous = current.session.as_ref().unwrap();
+        let next = stage_reusing(
+            project,
+            Some(previous),
+            source,
+            request,
+            &Capabilities::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            next.as_ref().unwrap().document.local_edit_from(current),
+            Some((oc_dsl::authored::EditOwner::Bus(0), _))
+        ));
         base.publish(&mut inner, next, "Edit input send level")
             .unwrap();
         assert_eq!(inner.undo.total_levels(), 1);
         let published = inner.dsl_source.clone();
         assert_ne!(published, source);
+        let scope = oc_dsl::probe::scope();
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
         inner.redo_step().unwrap();
         assert_eq!(inner.dsl_source, published);
+        assert_eq!(scope.counts().renders, 0);
+        assert_eq!(scope.counts().validations, 0);
+        assert_eq!(scope.counts().identity_walks, 0);
         published
     };
     crate::commands::save_file_inner(None, &state).unwrap();

@@ -8,10 +8,10 @@ use super::{
     shared::run_blocking,
 };
 use crate::{
-    agent_tools::clips::{MixOwner, mix_property},
+    agent_tools::clips::{MixOwner, mix_patch, mix_property},
     state::{
         AppState,
-        clip_document::{Candidate, Issue, RouteFactsRead},
+        clip_document::{Candidate, ClipSession, EditSource, Issue, RouteFactsRead},
     },
 };
 use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};
@@ -279,7 +279,7 @@ fn stage(
 
 fn stage_reusing(
     mut project: Project,
-    previous: Option<&oc_dsl::authored::SessionProof>,
+    previous: Option<&ClipSession>,
     text: &str,
     request: MixerNodeEdit,
     capabilities: &Capabilities,
@@ -357,7 +357,7 @@ fn sample_mix(project: &mut Project, clip_id: ClipId) -> Result<&mut OutputMix, 
 
 fn publishable(
     mut project: Project,
-    previous: Option<&oc_dsl::authored::SessionProof>,
+    previous: Option<&ClipSession>,
     text: &str,
     capabilities: &Capabilities,
     owner: MixOwner,
@@ -379,7 +379,18 @@ fn publishable(
         .revision
         .checked_add(1)
         .ok_or_else(|| Issue::refusal("clip.limit", "The clip revision limit was reached."))?;
-    Candidate::from_edit_reusing(project, previous, |canonical| {
+    if let Some(session) = previous
+        && let Some(reader) = session.readback(text)
+        && let Some(patch) = mix_patch(reader, &project, owner, key)
+        && let Some(next) = match owner {
+            MixOwner::Bus(index) => Candidate::from_bus_mix(&project, session, &patch, index),
+            MixOwner::Sample(index) => Candidate::from_local_clip(&project, session, &patch, index),
+            MixOwner::Master => None,
+        }
+    {
+        return Ok(Some(next));
+    }
+    Candidate::from_edit_reusing(project, previous.map(|s| &**s), |canonical| {
         mix_property(text, canonical, owner, key)
     })
     .map(Some)
@@ -412,7 +423,7 @@ pub(super) async fn apply(
         (
             doc.project.clone(),
             doc.session.clone(),
-            inner.dsl_source.clone(),
+            EditSource::capture(&inner),
             RouteFactsRead::capture(&inner),
         )
     };
@@ -420,7 +431,7 @@ pub(super) async fn apply(
     let next = run_blocking(move || {
         Ok(stage_reusing(
             project,
-            session.as_deref(),
+            session.as_ref(),
             &text,
             request,
             captured.capabilities(),

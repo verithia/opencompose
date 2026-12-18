@@ -119,20 +119,7 @@ impl Replay {
     ) -> Option<ScopedHint> {
         let before = current.integrity()?;
         let after = self.proof.as_ref()?;
-        if !before.same_except(after, owner) {
-            return None;
-        }
-        let old = before.range(owner)?;
-        let new = after.range(owner)?;
-        let ranges = delta::source_edits(text.get(old.clone())?, self.source.get(new.clone())?)
-            .into_iter()
-            .map(|(a, b)| {
-                (
-                    a.start + old.start..a.end + old.start,
-                    b.start + new.start..b.end + new.start,
-                )
-            })
-            .collect();
+        let ranges = super::local::ranges_between(before, after, owner, text, &self.source)?;
         Some((owner, ranges))
     }
 
@@ -769,9 +756,10 @@ impl UndoStack {
 }
 
 fn same_owner(a: authored::EditOwner, b: authored::EditOwner) -> bool {
-    use authored::EditOwner::{Clip, Track};
+    use authored::EditOwner::{Bus, Clip, Track, Tracks};
     match (a, b) {
-        (Clip(a), Clip(b)) | (Track(a), Track(b)) => a == b,
+        (Bus(a), Bus(b)) | (Clip(a), Clip(b)) | (Track(a), Track(b)) => a == b,
+        (Tracks(a, b), Tracks(c, d)) => a == c && b == d,
         _ => false,
     }
 }

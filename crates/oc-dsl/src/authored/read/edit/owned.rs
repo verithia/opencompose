@@ -1,8 +1,12 @@
 //! A shareable editor snapshot stores offsets, so its borrowed views can
 //! refer to an exact source supplied by a caller without self-borrowing.
 use super::*;
+use crate::source_map::Sections;
 use splice::shifted;
 use std::sync::Weak;
+mod movement;
+mod slots;
+use slots::Slots;
 
 #[derive(Clone, Debug)]
 pub struct OwnedEditSession(Arc<Snapshot>);
@@ -14,9 +18,10 @@ struct Snapshot {
     project: Project,
     blocks: Vec<Block>,
     node_count: usize,
+    unique_tracks: bool,
     id_order: Arc<[usize]>,
-    comments: Vec<ByteSpan>,
-    map: SourceMap,
+    slots: Slots,
+    sections: Sections,
     warnings: Vec<crate::ParseWarning>,
     limits: SourceLimits,
     index: Arc<[Entry]>,
@@ -24,6 +29,7 @@ struct Snapshot {
     remaining: bounds::Budget,
     identity: Arc<()>,
     previous: Option<RefreshOrigin>,
+    transfer: Option<movement::Transfer>,
 }
 
 #[derive(Debug)]
@@ -40,6 +46,8 @@ struct Block {
     start: usize,
     nodes: Arc<[LineSpan]>,
     ids: Arc<[ByteSpan]>,
+    extra: Arc<[usize]>,
+    relocated: Arc<[usize]>,
 }
 
 impl Block {
@@ -52,6 +60,8 @@ impl Block {
         Self {
             start,
             nodes: nodes.into(),
+            extra: Arc::default(),
+            relocated: Arc::default(),
             ids: ids
                 .iter()
                 .map(|span| shifted(local, *span, offset))
@@ -107,6 +117,10 @@ impl OwnedEditSession {
         EditSession::open(text, limits).map(Self::from_session)
     }
 
+    pub(in crate::authored) fn unique_track_names(&self) -> bool {
+        self.0.unique_tracks
+    }
+
     /// The exact text that produced the cached document.
     pub fn text(&self) -> &str {
         &self.0.text
@@ -122,6 +136,12 @@ impl OwnedEditSession {
         &self.0.project
     }
 
+    /// Number of live parser identities, the allocation floor on a fresh parse.
+    /// A resized declaration can leave holes in the temporary line table.
+    pub fn object_count(&self) -> usize {
+        self.0.slots.count
+    }
+
     /// Non-fatal parser warnings at byte offsets in this snapshot.
     pub fn warnings(&self) -> &[crate::ParseWarning] {
         &self.0.warnings
@@ -135,11 +155,19 @@ impl OwnedEditSession {
     /// Whether the snapshot comes directly from refreshing this declaration in
     /// the supplied previous snapshot.
     pub fn refreshed_from(&self, previous: &Self, owner: EditOwner) -> bool {
+        if let EditOwner::Tracks(a, b) = owner {
+            return self
+                .0
+                .transfer
+                .as_ref()
+                .is_some_and(|t| t.matches(previous, a, b));
+        }
         self.0.previous.as_ref().is_some_and(|base| {
             std::ptr::eq(base.identity.as_ptr(), Arc::as_ptr(&previous.0.identity))
                 && match (base.owner, owner) {
                     (Owner::Track(a), EditOwner::Track(b))
-                    | (Owner::Clip(a), EditOwner::Clip(b)) => a == b,
+                    | (Owner::Clip(a), EditOwner::Clip(b))
+                    | (Owner::Bus(a), EditOwner::Bus(b)) => a == b,
                     _ => false,
                 }
         })
@@ -147,9 +175,13 @@ impl OwnedEditSession {
 
     /// The declaration selected while applying the last splice, if scoped.
     pub fn refreshed_owner(&self) -> Option<EditOwner> {
+        if let Some(transfer) = &self.0.transfer {
+            return Some(transfer.owner());
+        }
         match self.0.previous.as_ref()?.owner {
             Owner::Clip(i) => Some(EditOwner::Clip(i)),
             Owner::Track(i) => Some(EditOwner::Track(i)),
+            Owner::Bus(i) => Some(EditOwner::Bus(i)),
             _ => None,
         }
     }
@@ -211,13 +243,36 @@ impl OwnedEditSession {
         Some(self.0.blocks[i].bind(self.text()))
     }
 
+    /// Rebind a single bus declaration by its parser ordinal.
+    pub fn bus_block(&self, index: usize) -> Option<Line<'_>> {
+        let i = self.0.owner_block(EditOwner::Bus(index))?;
+        Some(self.0.blocks[i].bind(self.text()))
+    }
+
     /// Look up a line by its parser-assigned identity in this snapshot.
     pub fn line_span(&self, parser_id: u64) -> Option<ByteSpan> {
         let id = usize::try_from(parser_id.checked_sub(1)?).ok()?;
-        let i = self.0.id_block(id)?;
+        let (i, local) = self.0.location(id)?;
         let block = &self.0.blocks[i];
-        let span = *block.ids.get(id - self.0.index[i].before)?;
+        let span = *block.ids.get(local)?;
         Some(shifted(self.text(), span, block.start as isize))
+    }
+
+    /// The token range from a parser identity through its last descendant.
+    /// The indexed preorder spans exclude indentation and trailing comments.
+    pub fn subtree_range(&self, parser_id: u64) -> Option<Range<usize>> {
+        let id = usize::try_from(parser_id.checked_sub(1)?).ok()?;
+        let (i, local) = self.0.location(id)?;
+        let block = &self.0.blocks[i];
+        let span = *block.ids.get(local)?;
+        let root = block
+            .nodes
+            .binary_search_by_key(&span.start(), |line| line.span.start())
+            .ok()?;
+        let last = block
+            .nodes
+            .get(block.nodes[root].subtree_end.checked_sub(1)?)?;
+        Some(block.start + span.start()..block.start + last.span.end())
     }
 
     fn header(&self, parser_id: u64) -> Option<Line<'_>> {
@@ -230,7 +285,7 @@ impl OwnedEditSession {
     }
 
     /// Inspect a snapshot using a temporary borrowed document. A fresh snapshot
-    /// can lend the document its project and maps without copying them.
+    /// can lend the document its project without copying it.
     pub fn with_document<T>(self, inspect: impl FnOnce(&Document<'_>) -> T) -> (Self, T) {
         let snapshot = match Arc::try_unwrap(self.0) {
             Ok(snapshot) => snapshot,
@@ -239,34 +294,18 @@ impl OwnedEditSession {
                 return (Self(shared), result);
             }
         };
-        let (result, project, warnings, comments, map) = {
-            let blocks = snapshot.bind_blocks(&snapshot.text);
-            let lines = snapshot.bind_lines(&snapshot.text);
-            let document = Document {
-                source: SourceTree {
-                    text: &snapshot.text,
-                    blocks,
-                    comments: snapshot.comments,
-                    map: snapshot.map,
-                },
-                project: snapshot.project,
-                warnings: snapshot.warnings,
-                lines,
-            };
-            let result = inspect(&document);
-            (
-                result,
-                document.project,
-                document.warnings,
-                document.source.comments,
-                document.source.map,
-            )
+        let source = snapshot.bind_source(&snapshot.text);
+        let lines = snapshot.bind_lines(&snapshot.text);
+        let document = Document {
+            source,
+            lines,
+            project: snapshot.project,
+            warnings: snapshot.warnings,
         };
+        let result = inspect(&document);
         let snapshot = Self(Arc::new(Snapshot {
-            project,
-            warnings,
-            comments,
-            map,
+            project: document.project,
+            warnings: document.warnings,
             ..snapshot
         }));
         (snapshot, result)
@@ -299,12 +338,21 @@ impl OwnedEditSession {
         {
             suffix -= 1;
         }
-        self.refresh_at(text.into(), start..old.len() - suffix)
+        self.refresh_at(text.into(), start..old.len() - suffix, None)
     }
 
     /// Apply a known byte splice to this snapshot and refresh one declaration.
     /// Returns None if the edit needs a full parse or leaves the text unchanged.
     pub fn refresh_splice(&self, replaced: Range<usize>, replacement: &str) -> Option<Self> {
+        self.refresh_part(replaced, replacement, None)
+    }
+
+    fn refresh_part(
+        &self,
+        replaced: Range<usize>,
+        replacement: &str,
+        plan: Option<movement::Part>,
+    ) -> Option<Self> {
         let old = self.text();
         let len = old
             .len()
@@ -318,25 +366,57 @@ impl OwnedEditSession {
         text.push_str(&old[..replaced.start]);
         text.push_str(replacement);
         text.push_str(&old[replaced.end..]);
-        self.refresh_at(text.into_boxed_str(), replaced)
+        self.refresh_at(text.into_boxed_str(), replaced, plan)
     }
 
-    fn refresh_at(&self, text: Box<str>, replaced: Range<usize>) -> Option<Self> {
+    fn refresh_at(
+        &self,
+        text: Box<str>,
+        replaced: Range<usize>,
+        plan: Option<movement::Part>,
+    ) -> Option<Self> {
         let snapshot = &self.0;
-        let i = declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?;
+        let i = match &plan {
+            Some(part) => part.block,
+            None => declaration_at(&snapshot.blocks, replaced.start, |b| b.start)?,
+        };
         let declaration = snapshot.block_range(i);
+        // The replacement must start on its own line. Other starts can
+        // share a sparse scalar checkpoint with the previous declaration.
+        if replaced.start < declaration.start
+            || replaced.end > declaration.end
+            || (declaration.start != 0 && !self.text()[..declaration.start].ends_with(['\n', '\r']))
+        {
+            return None;
+        }
         let previous = RefreshBase {
             text: self.text(),
             project: &snapshot.project,
+            target: plan.as_ref().map(|p| &*p.target),
             warnings: &snapshot.warnings,
-            comments: &snapshot.comments,
-            map: &snapshot.map,
             limits: snapshot.limits,
             index: &snapshot.index,
             clip_ids: &snapshot.clip_ids,
             remaining: snapshot.remaining,
         };
-        let refreshed = previous.parse(&text, replaced.clone(), declaration, i)?;
+        let mut refreshed = previous.parse(&text, replaced.clone(), declaration, i)?;
+        let mut slots = snapshot.slots.clone();
+        let target = previous.target.map(|row| (previous.project, row));
+        let relocated = Arc::clone(
+            plan.as_ref()
+                .map_or(&snapshot.blocks[i].relocated, |p| &p.ids),
+        );
+        let extra = if relocated.is_empty() {
+            slots.resize(snapshot, i, &mut refreshed.document)?
+        } else {
+            movement::assign(
+                &mut refreshed.document,
+                &snapshot.index[i],
+                &relocated,
+                target,
+            )?;
+            Arc::default()
+        };
         let Spliced {
             project,
             warnings,
@@ -352,9 +432,15 @@ impl OwnedEditSession {
             .limits
             .max_map_entries
             .min(snapshot.limits.max_parse_nodes);
-        if node_count > limit.checked_sub(comments.len())? {
+        let sections =
+            snapshot
+                .sections
+                .replace(i, fragment.len(), map, comments, snapshot.limits)?;
+        if node_count > limit.checked_sub(sections.comment_count())? {
             return None;
         }
+        changed.extra = extra;
+        changed.relocated = relocated;
         changed.start = refreshed.new_span.start();
         let mut blocks = snapshot.blocks.clone();
         blocks[i] = changed;
@@ -366,14 +452,21 @@ impl OwnedEditSession {
         }
         let inserted = replaced.start..text.len().checked_sub(self.text().len() - replaced.end)?;
         let crlf = snapshot.crlf - crlf_at(self.text(), &replaced) + crlf_at(&text, &inserted);
+        let unique_tracks = match snapshot.index[i].owner {
+            Owner::Track(row) if project.tracks[row].name != snapshot.project.tracks[row].name => {
+                identity::unique_tracks(&project)
+            }
+            _ => snapshot.unique_tracks,
+        };
         Some(Self(Arc::new(Snapshot {
+            unique_tracks,
             crlf,
             project,
             blocks,
             node_count,
             id_order: Arc::clone(&snapshot.id_order),
-            comments,
-            map,
+            slots,
+            sections,
             warnings,
             limits: snapshot.limits,
             index: refreshed.index,
@@ -381,6 +474,7 @@ impl OwnedEditSession {
             remaining: refreshed.remaining,
             text,
             identity: Arc::new(()),
+            transfer: None,
             previous: Some(RefreshOrigin {
                 identity: Arc::downgrade(&snapshot.identity),
                 owner: snapshot.index[i].owner,
@@ -408,22 +502,32 @@ impl OwnedEditSession {
             .zip(session.index.iter())
             .map(|(line, entry)| Block::pack(source.text, line, &lines[entry.before..entry.after]))
             .collect();
+        let sections = Sections::split(
+            source.map,
+            source.comments,
+            blocks
+                .iter()
+                .map(|b| b.start)
+                .chain(std::iter::once(source.text.len())),
+        );
         let node_count = blocks.iter().map(|block| block.nodes.len()).sum();
         Self(Arc::new(Snapshot {
+            unique_tracks: identity::unique_tracks(&project),
             text: source.text.into(),
             crlf: crlf_at(source.text, &(0..source.text.len())),
             project,
             blocks,
             node_count,
             id_order: id_order.into(),
-            comments: source.comments,
-            map: source.map,
+            slots: Slots::new(lines.len()),
+            sections,
             warnings,
             limits: session.limits,
             index: session.index,
             clip_ids: session.clip_ids,
             remaining: session.remaining,
             identity: Arc::new(()),
+            transfer: None,
             previous: None,
         }))
     }
@@ -457,8 +561,10 @@ impl Snapshot {
 
     fn owner_block(&self, owner: EditOwner) -> Option<usize> {
         let id = match owner {
+            EditOwner::Tracks(_, _) => return None,
             EditOwner::Track(row) => self.project.tracks.get(row)?.id.0,
             EditOwner::Clip(slot) => self.project.clips.get(slot)?.id.0,
+            EditOwner::Bus(index) => self.project.buses.get(index)?.id.0,
         };
         self.id_block(usize::try_from(id.checked_sub(1)?).ok()?)
     }
@@ -467,25 +573,13 @@ impl Snapshot {
         self.blocks.iter().map(|block| block.bind(text)).collect()
     }
 
-    fn bind_lines(&self, text: &str) -> Vec<ByteSpan> {
-        self.id_order
-            .iter()
-            .flat_map(|&i| {
-                let block = &self.blocks[i];
-                block
-                    .ids
-                    .iter()
-                    .map(move |&span| shifted(text, span, block.start as isize))
-            })
-            .collect()
-    }
-
     fn bind_source<'a>(&self, text: &'a str) -> SourceTree<'a> {
+        let (map, comments) = self.sections.bind();
         SourceTree {
             text,
             blocks: self.bind_blocks(text),
-            comments: self.comments.clone(),
-            map: self.map.clone(),
+            comments,
+            map,
         }
     }
 

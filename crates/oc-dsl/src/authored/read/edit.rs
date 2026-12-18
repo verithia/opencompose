@@ -142,15 +142,19 @@ impl<'s> EditSession<'s> {
         let previous = RefreshBase {
             text: old,
             project: &self.document.project,
+            target: None,
             warnings: &self.document.warnings,
-            comments: &source.comments,
-            map: &source.map,
             limits: self.limits,
             index: &self.index,
             clip_ids: &self.clip_ids,
             remaining: self.remaining,
         };
         let refreshed = previous.parse(text, start..end, first..last, i)?;
+        // Borrowed documents use the dense ID order of a fresh parse.
+        let entry = &self.index[i];
+        if refreshed.document.lines.len() != entry.after - entry.before {
+            return None;
+        }
         let spliced = previous.splice_metadata(i, refreshed.old_span, text, refreshed.document)?;
         let document = self.splice(i, refreshed.old_span, text, spliced)?;
         Some(EditSession {
@@ -171,11 +175,11 @@ fn declaration_at<T>(blocks: &[T], byte: usize, start: impl Fn(&T) -> usize) -> 
 }
 
 struct RefreshBase<'a> {
+    // A transfer changes the expected symbols of its two rows atomically.
+    target: Option<&'a TrackRow>,
     text: &'a str,
     project: &'a Project,
     warnings: &'a [crate::ParseWarning],
-    comments: &'a [ByteSpan],
-    map: &'a SourceMap,
     limits: SourceLimits,
     index: &'a Arc<[Entry]>,
     clip_ids: &'a Arc<HashMap<String, ClipId>>,
@@ -248,7 +252,6 @@ impl RefreshBase<'_> {
         }
         if keyword(line.text) != keyword(old.get(declaration)?)
             || line.span.start() != 0
-            || entry.before + changed.lines.len() != entry.after
             || !changed.project.length_spellings.is_empty()
         {
             return None;
@@ -295,7 +298,12 @@ impl Owner {
         Some(())
     }
 
-    fn replace(self, old: &Project, mut part: Project) -> Option<Project> {
+    fn replace(
+        self,
+        old: &Project,
+        mut part: Project,
+        target: Option<&TrackRow>,
+    ) -> Option<Project> {
         let mut next = old.clone();
         match self {
             Self::Version => next.version = part.version,
@@ -343,7 +351,8 @@ impl Owner {
                     };
                     (p.id, p.name.as_deref(), inline)
                 }
-                if !old.tracks[i]
+                if !target
+                    .unwrap_or(&old.tracks[i])
                     .placements
                     .iter()
                     .map(symbols)
@@ -360,7 +369,14 @@ impl Owner {
                 }
                 next.placement_groups[i] = group;
             }
-            Self::Bus(i) => next.buses[i] = part.buses.pop()?,
+            Self::Bus(i) => {
+                let bus = part.buses.pop()?;
+                let prior = old.buses.get(i)?;
+                if bus.name != prior.name || bus.id != prior.id {
+                    return None;
+                }
+                next.buses[i] = bus;
+            }
             Self::Master => next.master = part.master,
         }
         Some(next)

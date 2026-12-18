@@ -1,5 +1,5 @@
 //! A local edit keeps session IDs from the typed tree and source locations
-//! from the reader. The caller proves the operation owns just one declaration.
+//! from the reader. The caller proves the operation owns one declaration or a track pair.
 //! Any uncertainty sends the operation back through complete verification.
 use super::{Candidate, Checked, Issue, SessionProof, SourceLimits, SourcePatch, authored, delta};
 use std::{
@@ -69,6 +69,12 @@ impl ClipSession {
         (std::ptr::eq(reader.text(), text) || reader.text() == text).then_some(reader)
     }
 
+    pub(crate) fn installed_warnings(&self) -> Option<Vec<Issue>> {
+        let snapshot = self.snapshot.as_ref()?;
+        let diagnostics = snapshot.validation.as_ref()?.diagnostics(&snapshot.reader);
+        Candidate::report_warnings(diagnostics, snapshot.reader.text()).ok()
+    }
+
     /// A formatting-only edit keeps the live IDs but replaces the byte map.
     pub(super) fn rebind(&mut self, fresh: Option<Self>, installed: &authored::Project) {
         self.snapshot = fresh.and_then(|s| s.snapshot).map(|snapshot| {
@@ -123,8 +129,14 @@ trait LocalOwner {
 impl LocalOwner for Owner {
     fn write(self, p: &authored::Project) -> Option<String> {
         match self {
+            Self::Bus(i) => authored::serialize_bus(p, i),
             Self::Clip(i) => authored::serialize_clip(p, i),
             Self::Track(i) => authored::serialize_track(p, i),
+            Self::Tracks(a, b) => {
+                let mut tracks = authored::serialize_track(p, a).ok()?;
+                tracks.push_str(&authored::serialize_track(p, b).ok()?);
+                return Some(tracks);
+            }
         }
         .ok()
     }
@@ -132,8 +144,12 @@ impl LocalOwner for Owner {
     fn refreshed(self, old: &authored::Project, new: &authored::Project) -> Option<bool> {
         use authored::Shared;
         Some(match self {
+            Self::Bus(i) => !Shared::ptr_eq(old.buses.get(i)?, new.buses.get(i)?),
             Self::Clip(i) => !Shared::ptr_eq(old.clips.get(i)?, new.clips.get(i)?),
             Self::Track(i) => !Shared::ptr_eq(old.tracks.get(i)?, new.tracks.get(i)?),
+            Self::Tracks(a, b) => {
+                Self::Track(a).refreshed(old, new)? && Self::Track(b).refreshed(old, new)?
+            }
         })
     }
 }
@@ -141,6 +157,13 @@ impl LocalOwner for Owner {
 impl super::ClipDocument {
     pub(crate) fn local_edit_from(&self, previous: &Self) -> Option<(Owner, &[SourceEdit])> {
         self.session.as_ref()?.edit_from(previous.session.as_ref()?)
+    }
+
+    pub(crate) fn local_changes_from(&self, previous: &Self) -> Option<oc_dsl::change::ChangeSet> {
+        let (owner, _) = self.local_edit_from(previous)?;
+        previous
+            .integrity()?
+            .describe(&previous.project, &self.project, owner)
     }
 
     pub(crate) fn source_key(&self) -> Option<[u8; 32]> {
@@ -168,30 +191,94 @@ impl super::ClipDocument {
         text: &str,
         owner: Owner,
     ) -> Option<Vec<SourceEdit>> {
-        let (a, b) = (previous.integrity()?, self.integrity()?);
-        if !a.same_except(b, owner) {
-            return None;
-        }
-        let (left, right) = (a.range(owner)?, b.range(owner)?);
-        if left.start != right.start {
-            return None;
-        }
-        let offset = left.start;
-        Some(
-            super::source_edits(old.get(left)?, text.get(right)?)
-                .into_iter()
-                .map(|(a, b)| {
-                    (
-                        offset + a.start..offset + a.end,
-                        offset + b.start..offset + b.end,
-                    )
-                })
-                .collect(),
-        )
+        ranges_between(previous.integrity()?, self.integrity()?, owner, old, text)
     }
 }
 
+/// Each declaration has independent coordinates. Never diff the gap between two rows.
+pub(super) fn ranges_between(
+    before: &delta::Proof,
+    after: &delta::Proof,
+    owner: Owner,
+    old: &str,
+    text: &str,
+) -> Option<Vec<SourceEdit>> {
+    if !before.same_except(after, owner) {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for (left, right) in before.ranges(owner)?.into_iter().zip(after.ranges(owner)?) {
+        let edits = super::source_edits(old.get(left.clone())?, text.get(right.clone())?);
+        if matches!(owner, Owner::Tracks(..)) {
+            let first = edits.first()?;
+            let last = edits.last()?;
+            ranges.push((
+                left.start + first.0.start..left.start + last.0.end,
+                right.start + first.1.start..right.start + last.1.end,
+            ));
+        } else {
+            ranges.extend(edits.into_iter().map(|(a, b)| {
+                (
+                    left.start + a.start..left.start + a.end,
+                    right.start + b.start..right.start + b.end,
+                )
+            }));
+        }
+    }
+    Some(ranges)
+}
+
 impl Candidate {
+    pub(crate) fn from_pair_deferred(
+        staged: authored::ops::Deferred<'_>,
+        previous: &ClipSession,
+        original: &authored::Project,
+        row: usize,
+        to: usize,
+        changes: Vec<(std::ops::Range<usize>, String)>,
+    ) -> Option<Self> {
+        let [remove, insert] = changes.as_slice() else {
+            return None;
+        };
+        Self::from_transfer(
+            staged.into_validated(),
+            previous,
+            original,
+            row.min(to),
+            row.max(to),
+            [(remove.0.clone(), &remove.1), (insert.0.clone(), &insert.1)],
+        )
+    }
+
+    fn from_transfer(
+        checked: Checked,
+        previous: &ClipSession,
+        original: &authored::Project,
+        a: usize,
+        b: usize,
+        mut changes: [(std::ops::Range<usize>, &str); 2],
+    ) -> Option<Self> {
+        let old = &previous.snapshot.as_ref()?.reader;
+        let (from, to) = authored::track_move_slots(original, checked.project(), a, b)?;
+        // History uses byte order. The reader always applies removal first.
+        let from_first = old.owner_range(Owner::Track(from.0))?.start
+            < old.owner_range(Owner::Track(to.0))?.start;
+        if (changes[0].0.start < changes[1].0.start) != from_first {
+            changes.swap(0, 1);
+        }
+        let reader = old.refresh_track_move(from, to, changes)?;
+        let mut ranges = [reader.track_change(a)?, reader.track_change(b)?];
+        ranges.sort_by_key(|(old, new)| (old.start, new.start));
+        Self::finish_local(
+            checked,
+            previous,
+            reader,
+            Owner::Tracks(a, b),
+            None,
+            Some(&ranges),
+        )
+    }
+
     pub(super) fn replay_scoped(
         current: &super::ClipDocument,
         text: &str,
@@ -199,6 +286,27 @@ impl Candidate {
         source: String,
         hint: Option<(Owner, Vec<SourceEdit>)>,
     ) -> Result<Self, String> {
+        if let Some((Owner::Tracks(a, b), ranges)) = &hint {
+            if let Some(session) = &current.session
+                && let [first, second] = ranges.as_slice()
+                && let Some(left) = source.get(first.1.clone())
+                && let Some(right) = source.get(second.1.clone())
+                && let Ok(checked) = Checked::from_track_transfer(project.clone(), session, *a, *b)
+            {
+                delta::check_watermark(checked.last_id())?;
+                if let Some(next) = Self::from_transfer(
+                    checked,
+                    session,
+                    &current.project,
+                    *a,
+                    *b,
+                    [(first.0.clone(), left), (second.0.clone(), right)],
+                ) {
+                    return Ok(next);
+                }
+            }
+            return super::history::prepare_step(current, text, project, source);
+        }
         if let Some((owner, ranges)) = hint
             && let Some(session) = &current.session
             && let (Some(first), Some(last)) = (ranges.first(), ranges.last())
@@ -216,7 +324,7 @@ impl Candidate {
                             .zip(&b.placements)
                             .position(|(a, b)| !delta::same_placement(a, b))
                     }),
-                Owner::Clip(_) => None,
+                Owner::Bus(_) | Owner::Clip(_) | Owner::Tracks(..) => None,
             };
             let patch = SourcePatch {
                 old: first.0.start..last.0.end,
@@ -224,7 +332,12 @@ impl Candidate {
                 ranges,
             };
             let checked = match owner {
+                Owner::Tracks(..) => {
+                    return super::history::prepare_step(current, text, project, source);
+                }
                 Owner::Track(i) => Checked::from_track_header(project.clone(), session, i)
+                    .or_else(|p| Checked::new(*p)),
+                Owner::Bus(i) => Checked::from_bus_edit(project.clone(), session, i)
                     .or_else(|p| Checked::new(*p)),
                 Owner::Clip(i) => Checked::from_clip_edit(project.clone(), session, i)
                     .or_else(|p| Checked::new(*p)),
@@ -250,6 +363,21 @@ impl Candidate {
                 Arc::new(snapshot)
             });
         }
+    }
+
+    pub(crate) fn from_bus_mix(
+        project: &authored::Project,
+        previous: &ClipSession,
+        patch: &SourcePatch,
+        index: usize,
+    ) -> Option<Self> {
+        Self::from_patch(
+            Checked::from_bus_edit(project.clone(), previous, index).ok()?,
+            previous,
+            patch,
+            Owner::Bus(index),
+            None,
+        )
     }
 
     pub(crate) fn from_local_clip(
@@ -382,7 +510,7 @@ impl Candidate {
             return None;
         }
         let old = previous.snapshot.as_ref()?;
-        // Refresh replaces exactly one declaration. Prove it was this one,
+        // Verify every affected declaration,
         // then compare the canonical owner, including signed zeros.
         if !owner.refreshed(old.reader.project(), reader.project())? {
             return None;
@@ -401,7 +529,9 @@ impl Candidate {
         }
         let validated = old.validation.as_ref().and_then(|proof| {
             let (report, next) = match owner {
+                Owner::Tracks(a, b) => proof.after_track_move(&old.reader, &reader, a, b),
                 Owner::Track(row) => proof.after_placement_edit(&old.reader, &reader, row, slot),
+                Owner::Bus(index) => proof.after_bus_edit(&old.reader, &reader, index),
                 Owner::Clip(index) => proof.after_clip_edit(&old.reader, &reader, index),
             }?;
             Some((Self::report_warnings(report, reader.text()), next))

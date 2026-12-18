@@ -304,6 +304,11 @@ impl Project {
                     }
                 }
             }
+            EditOwner::Bus(index) => {
+                let bus = self.buses.get(index).ok_or("missing bus owner")?;
+                check_bus(bus, lengths, &mut ids)?;
+            }
+            EditOwner::Tracks(..) => return Err("expected one edit owner"),
         }
         Ok(ids)
     }
@@ -370,13 +375,7 @@ impl Project {
             }
         }
         for b in &self.buses {
-            ids.add(b.id.0)?;
-            name(&b.name)?;
-            mix(&b.mix)?;
-            for e in &b.effects {
-                ids.add(e.id.0)?;
-                check_parameters(&e.attributes, lengths)?;
-            }
+            check_bus(b, lengths, &mut ids)?;
         }
         if let Some(m) = &self.master {
             for e in &m.effects {
@@ -435,37 +434,78 @@ impl std::fmt::Debug for SessionProof {
     }
 }
 
-/// The only shared declaration that a local edit is allowed to replace.
+/// The shared declarations that a local edit is allowed to replace.
 #[derive(Clone, Copy, Debug)]
 pub enum EditOwner {
+    /// A move between distinct rows, ordered by row index in both directions.
+    Tracks(usize, usize),
     Clip(usize),
     Track(usize),
+    Bus(usize),
 }
 
 impl SessionProof {
-    /// Require the original handles outside the edited slot. Value equality
+    /// Require the original handles outside the edited slots. Value equality
     /// alone would admit other edits such as a change from 0 to -0.
     pub fn covers_local_edit(&self, project: &Project, owner: EditOwner) -> bool {
-        fn retained<T>(old: &[Shared<T>], new: &[Shared<T>], slot: Option<usize>) -> bool {
+        match owner {
+            EditOwner::Clip(i) => self.covers_retained_owners(project, &[i], &[], &[]),
+            EditOwner::Track(i) => self.covers_retained_owners(project, &[], &[i], &[]),
+            EditOwner::Bus(i) => self.covers_retained_owners(project, &[], &[], &[i]),
+            EditOwner::Tracks(first, second) => {
+                self.covered_track_move(project, first, second).is_some()
+            }
+        }
+    }
+
+    fn covers_retained_owners(
+        &self,
+        project: &Project,
+        clips: &[usize],
+        tracks: &[usize],
+        buses: &[usize],
+    ) -> bool {
+        fn retained<T>(old: &[Shared<T>], new: &[Shared<T>], slots: &[usize]) -> bool {
             old.len() == new.len()
-                && slot.is_none_or(|i| i < old.len())
+                && slots.iter().all(|&i| i < old.len())
                 && old
                     .iter()
                     .zip(new)
                     .enumerate()
-                    .all(|(i, (a, b))| Some(i) == slot || Shared::ptr_eq(a, b))
+                    .all(|(i, (a, b))| slots.contains(&i) || Shared::ptr_eq(a, b))
         }
-        let (clip, track) = match owner {
-            EditOwner::Clip(i) => (Some(i), None),
-            EditOwner::Track(i) => (None, Some(i)),
-        };
         let a = &self.checked;
         a.same_unshared(project)
             && a.same_metadata_spelling(project)
-            && retained(&a.clips, &project.clips, clip)
-            && retained(&a.tracks, &project.tracks, track)
-            && retained(&a.presets, &project.presets, None)
-            && retained(&a.buses, &project.buses, None)
+            && retained(&a.clips, &project.clips, clips)
+            && retained(&a.tracks, &project.tracks, tracks)
+            && retained(&a.presets, &project.presets, &[])
+            && retained(&a.buses, &project.buses, buses)
+    }
+
+    fn covered_track_move(
+        &self,
+        project: &Project,
+        first: usize,
+        second: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        if !self.covers_retained_owners(project, &[], &[first, second], &[]) {
+            return None;
+        }
+        track_move_slots(&self.checked, project, first, second)
+    }
+
+    pub(super) fn track_transfer_ids(
+        &self,
+        project: &Project,
+        first: usize,
+        second: usize,
+    ) -> Option<u64> {
+        let (_, (row, slot)) = self.covered_track_move(project, first, second)?;
+        let placement = project.tracks.get(row)?.placements.get(slot)?;
+        project.check_placement_pass(&placement.pass).ok()?;
+        (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
+            .then_some(self.ids)
     }
 
     /// Walk the project once.
@@ -494,21 +534,53 @@ impl SessionProof {
     }
 
     pub(super) fn clip_edit_ids(&self, project: &Project, index: usize) -> Option<u64> {
-        let owner = EditOwner::Clip(index);
+        let old = self.checked.clips.get(index)?;
+        let new = project.clips.get(index)?;
+        // References outside the clip resolve by name and top-level ID.
+        if old.id != new.id || old.name != new.name {
+            return None;
+        }
+        self.edited_owner_ids(project, EditOwner::Clip(index))
+    }
+
+    pub(super) fn bus_edit_ids(&self, project: &Project, index: usize) -> Option<u64> {
+        let owner = EditOwner::Bus(index);
         if !self.covers_local_edit(project, owner) {
             return None;
         }
-        let old = &self.checked.clips[index];
-        let new = &project.clips[index];
-        // References outside the clip resolve by name and top-level ID. Its
-        // local IDs can neither collide with another owner nor change the
-        // watermark if both sets are identical and individually unique.
-        if old.id != new.id || old.name != new.name {
+        let old = &self.checked.buses[index];
+        let new = &project.buses[index];
+        if !same_bus_dependencies(old, new) {
+            return None;
+        }
+        mix(&new.mix).ok()?;
+        (project.identity_high_water.max(self.ids) >= self.checked.identity_high_water)
+            .then_some(self.ids)
+    }
+
+    /// Reuse the session walk after the caller establishes that links and
+    /// names shared with other owners still resolve.
+    pub(super) fn edited_owner_ids(&self, project: &Project, owner: EditOwner) -> Option<u64> {
+        if !self.covers_local_edit(project, owner) {
             return None;
         }
         let after = project.checked_owner_ids(owner).ok()?;
         let before = self.checked.checked_owner_ids(owner).ok()?;
-        (before.0 == after.0).then_some(self.ids)
+        let watermark = self.ids.max(self.checked.identity_high_water);
+        if after.0.difference(&before.0).any(|id| *id <= watermark) {
+            return None;
+        }
+        let largest_owned = after.0.into_iter().max()?;
+        let ids = if largest_owned >= self.ids || !before.0.contains(&self.ids) {
+            self.ids.max(largest_owned)
+        } else {
+            // If every identity above the retained maximum was owned here,
+            // there is no larger identity in another declaration. A gap
+            // sends the caller to the complete walk.
+            let retired = before.0.iter().filter(|id| **id > largest_owned).count() as u64;
+            (retired == self.ids - largest_owned).then_some(largest_owned)?
+        };
+        (ids.max(project.identity_high_water) >= watermark).then_some(ids)
     }
 
     pub(super) fn track_header_ids(&self, project: &Project, row: usize) -> Option<u64> {
@@ -533,12 +605,76 @@ impl SessionProof {
     }
 }
 
+/// Find the source and destination `(row, placement)` slots for a single
+/// move between these two rows. Only the moved placement's pass may change.
+pub fn track_move_slots(
+    old: &Project,
+    new: &Project,
+    first: usize,
+    second: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    if first >= second {
+        return None;
+    }
+    let pair = |i: usize| {
+        let a = &**old.tracks.get(i)?;
+        let b = &**new.tracks.get(i)?;
+        (a.id == b.id && a.name == b.name && a.color == b.color && a.muted == b.muted)
+            .then_some((a, b))
+    };
+    let (a, b) = (pair(first)?, pair(second)?);
+    let (from, to, (source, after_source), (destination, after_destination)) =
+        if a.0.placements.len().checked_sub(1) == Some(a.1.placements.len()) {
+            (first, second, a, b)
+        } else {
+            (second, first, b, a)
+        };
+    let (source, after_source) = (&source.placements, &after_source.placements);
+    let (destination, after_destination) = (&destination.placements, &after_destination.placements);
+    if source.len().checked_sub(1) != Some(after_source.len())
+        || after_destination.len().checked_sub(1) != Some(destination.len())
+    {
+        return None;
+    }
+    let from_slot = source
+        .iter()
+        .zip(after_source)
+        .position(|(a, b)| a.id != b.id)
+        .unwrap_or(after_source.len());
+    let before = source.get(from_slot)?;
+    let to_slot = after_destination.iter().position(|p| p.id == before.id)?;
+    let after = after_destination.get(to_slot)?;
+    let retained = |before: &[Placement], after: &[Placement], slot: usize| {
+        before
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != slot)
+            .map(|(_, p)| p)
+            .zip(after)
+            .all(|(a, b)| a.muted == b.muted && same_placement_before_mute(a, b))
+    };
+    if before.muted != after.muted
+        || !same_placement_outside_pass(before, after)
+        || !retained(source, after_source, from_slot)
+        || !retained(after_destination, destination, to_slot)
+    {
+        return None;
+    }
+    Some(((from, from_slot), (to, to_slot)))
+}
+
 fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
+    same_placement_outside_pass(a, b)
+        && a.pass.start.same_spelling(&b.pass.start)
+        && a.pass.end.same_spelling(&b.pass.end)
+}
+
+fn same_placement_outside_pass(a: &Placement, b: &Placement) -> bool {
     let Placement {
         id,
         name,
         content,
-        pass,
+        pass: _,
         offset,
         loop_length,
         fades,
@@ -561,8 +697,6 @@ fn same_placement_before_mute(a: &Placement, b: &Placement) -> bool {
     *id == b.id
         && *name == b.name
         && same_content
-        && pass.start.same_spelling(&b.pass.start)
-        && pass.end.same_spelling(&b.pass.end)
         && *offset == b.offset
         && *loop_length == b.loop_length
         && *fades == b.fades
@@ -591,31 +725,6 @@ impl Project {
     // The caller has checked ordinary equality. Only position aliases and
     // signed zero can still change the canonical spelling of these fields.
     fn same_metadata_spelling(&self, other: &Self) -> bool {
-        fn level_sign(level: Level) -> bool {
-            match level {
-                Level::Db(v) | Level::Percent(v) => v.is_sign_negative(),
-                Level::Silence => false,
-            }
-        }
-        fn signs(value: &Value) -> (bool, bool) {
-            match value {
-                Value::Number(n)
-                | Value::Cents(n)
-                | Value::Hertz(n)
-                | Value::Kilohertz(n)
-                | Value::Semitones(n)
-                | Value::TruePeak(n) => (n.is_sign_negative(), false),
-                Value::Level(l) => (level_sign(*l), false),
-                Value::Ratio(a, b) => (a.is_sign_negative(), b.is_sign_negative()),
-                Value::Band {
-                    gain,
-                    frequency: BandFrequency::Hertz(v) | BandFrequency::Kilohertz(v),
-                } => (level_sign(*gain), v.is_sign_negative()),
-                Value::Seconds(_) | Value::Bool(_) | Value::Symbol(_) | Value::Text(_) => {
-                    (false, false)
-                }
-            }
-        }
         let a = &self.clock;
         let b = &other.clock;
         a.swing.map(f64::to_bits) == b.swing.map(f64::to_bits)
@@ -644,12 +753,7 @@ impl Project {
             && self.master.iter().zip(&other.master).all(|(a, b)| {
                 a.loudness.map(f64::to_bits) == b.loudness.map(f64::to_bits)
                     && a.gain.map(level_sign) == b.gain.map(level_sign)
-                    && a.effects.iter().zip(&b.effects).all(|(a, b)| {
-                        a.attributes
-                            .iter()
-                            .zip(&b.attributes)
-                            .all(|(a, b)| signs(&a.1) == signs(&b.1))
-                    })
+                    && same_effect_signs(&a.effects, &b.effects)
             })
             && self
                 .controls
@@ -694,6 +798,125 @@ impl Project {
             && *master == project.master
             && *controls == project.controls
             && *length_spellings == project.length_spellings
+    }
+}
+
+fn check_bus(bus: &Bus, lengths: &LengthSpellings, ids: &mut Ids) -> Check {
+    ids.add(bus.id.0)?;
+    name(&bus.name)?;
+    mix(&bus.mix)?;
+    for effect in &bus.effects {
+        ids.add(effect.id.0)?;
+        check_parameters(&effect.attributes, lengths)?;
+    }
+    Ok(())
+}
+
+fn level_sign(level: Level) -> bool {
+    match level {
+        Level::Db(v) | Level::Percent(v) => v.is_sign_negative(),
+        Level::Silence => false,
+    }
+}
+fn signs(value: &Value) -> (bool, bool) {
+    match value {
+        Value::Number(n)
+        | Value::Cents(n)
+        | Value::Hertz(n)
+        | Value::Kilohertz(n)
+        | Value::Semitones(n)
+        | Value::TruePeak(n) => (n.is_sign_negative(), false),
+        Value::Level(l) => (level_sign(*l), false),
+        Value::Ratio(a, b) => (a.is_sign_negative(), b.is_sign_negative()),
+        Value::Band {
+            gain,
+            frequency: BandFrequency::Hertz(v) | BandFrequency::Kilohertz(v),
+        } => (level_sign(*gain), v.is_sign_negative()),
+        Value::Seconds(_) | Value::Bool(_) | Value::Symbol(_) | Value::Text(_) => (false, false),
+    }
+}
+
+// Derived equality on f64 ignores the sign of zero. A bus mix delta
+// does not carry effects, so their canonical spelling must also match.
+fn same_effect_signs(a: &[Effect], b: &[Effect]) -> bool {
+    a.iter().zip(b).all(|(a, b)| {
+        a.attributes
+            .iter()
+            .zip(&b.attributes)
+            .all(|(a, b)| signs(&a.1) == signs(&b.1))
+    })
+}
+
+#[test]
+fn mix_only_changes_cannot_discard_effect_spelling() {
+    let bus = |value| Bus {
+        id: BusId(1),
+        name: "room".into(),
+        muted: false,
+        mix: OutputMix::default(),
+        effects: vec![Effect {
+            id: EffectId(2),
+            label: None,
+            device: EffectType::Compression,
+            attributes: vec![(
+                ParameterIdentity::Hosted {
+                    label: "trim".into(),
+                    id: 1,
+                },
+                Value::Number(value),
+            )],
+        }],
+    };
+    assert!(same_bus_dependencies(&bus(0.0), &bus(0.0)));
+    assert!(!same_bus_dependencies(&bus(0.0), &bus(-0.0)));
+}
+
+pub(super) fn same_bus_dependencies(a: &Bus, b: &Bus) -> bool {
+    let Bus {
+        id,
+        name,
+        muted,
+        mix,
+        effects,
+    } = a;
+    *id == b.id
+        && *name == b.name
+        && *muted == b.muted
+        && *effects == b.effects
+        && same_effect_signs(effects, &b.effects)
+        && same_mix_dependencies(mix, &b.mix)
+}
+
+// Levels and pan leave output and send selection, graph edges and automation
+// bindings unchanged.
+pub(super) fn same_mix_dependencies(a: &OutputMix, b: &OutputMix) -> bool {
+    let OutputMix {
+        gain: _,
+        pan: _,
+        routes,
+    } = a;
+    match (routes, &b.routes) {
+        (AuthoredRoutes::Omitted, AuthoredRoutes::Omitted) => true,
+        (AuthoredRoutes::Explicit(a), AuthoredRoutes::Explicit(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    let Route {
+                        destination,
+                        level: _,
+                        pan: _,
+                        tap,
+                        scope,
+                        layout,
+                        name,
+                    } = a;
+                    *destination == b.destination
+                        && *tap == b.tap
+                        && *scope == b.scope
+                        && *layout == b.layout
+                        && *name == b.name
+                })
+        }
+        _ => false,
     }
 }
 
@@ -873,7 +1096,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_clip_ids_require_unchanged_external_links_and_owned_set() {
+    fn local_clip_ids_reject_external_changes_and_colliding_ids() {
         let project = parse(
             "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
         ).unwrap();
@@ -898,6 +1121,101 @@ mod tests {
         };
         body.instruments[0].events[0].id.0 = project.tracks[0].id.0;
         assert!(lowering::Checked::from_clip_edit(changed, &proof, 0).is_err());
+    }
+
+    #[test]
+    fn local_clip_ids_accept_fresh_events_and_retire_a_consecutive_tail() {
+        let mut project = parse(
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n    E4 q",
+        )
+        .unwrap();
+        let retained_maximum = project.walk_ids().unwrap();
+        let largest = retained_maximum + 2;
+        let ClipContent::Instrument(body) = &mut project.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events[1].id.0 = largest - 1;
+        body.instruments[0].events[2].id.0 = largest;
+        project.identity_high_water = largest + 7;
+        let proof = SessionProof::new(&project).unwrap();
+
+        let mut added = project.clone();
+        let ClipContent::Instrument(body) = &mut added.clips[0].make_mut().content else {
+            panic!()
+        };
+        let events = &mut body.instruments[0].events;
+        let mut new = events.last().unwrap().clone();
+        assert_eq!(new.id.0, largest);
+        new.id.0 = project.identity_high_water + 1;
+        events.push(new);
+
+        let counted = crate::probe::scope();
+        let checked = lowering::Checked::from_clip_edit(added, &proof, 0).unwrap();
+        assert_eq!(counted.counts().identity_walks, 0);
+        assert_eq!(checked.last_id(), project.identity_high_water + 1);
+        assert_eq!(
+            checked.proof().covered_ids(checked.project()),
+            Some(checked.last_id())
+        );
+        drop(counted);
+        assert_eq!(checked.project().walk_ids(), Ok(checked.last_id()));
+
+        let mut deleted = project.clone();
+        let ClipContent::Instrument(body) = &mut deleted.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events.truncate(1);
+
+        let counted = crate::probe::scope();
+        let checked = lowering::Checked::from_clip_edit(deleted, &proof, 0).unwrap();
+        assert_eq!(counted.counts().identity_walks, 0);
+        assert_eq!(checked.last_id(), project.identity_high_water);
+        assert_eq!(
+            checked.proof().covered_ids(checked.project()),
+            Some(retained_maximum)
+        );
+        drop(counted);
+        assert_eq!(checked.project().walk_ids(), Ok(retained_maximum));
+
+        let proof = checked.proof();
+        let mut reinserted = checked.into_project();
+        let ClipContent::Instrument(body) = &mut reinserted.clips[0].make_mut().content else {
+            panic!()
+        };
+        let events = &mut body.instruments[0].events;
+        let mut reused = events[0].clone();
+        reused.id.0 = largest;
+        events.push(reused);
+        assert!(lowering::Checked::from_clip_edit(reinserted, &proof, 0).is_err());
+    }
+
+    #[test]
+    fn local_clip_ids_defer_when_the_new_maximum_could_be_in_another_owner() {
+        let mut project = parse(
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n    D4 q\n@track t\n  clip: c [0 - 1]",
+        )
+        .unwrap();
+        let other_maximum = project.walk_ids().unwrap();
+        project.identity_high_water = other_maximum + 14;
+        let ClipContent::Instrument(body) = &mut project.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events[1].id.0 = other_maximum + 7;
+        let proof = SessionProof::new(&project).unwrap();
+        let mut deleted = project.clone();
+        let ClipContent::Instrument(body) = &mut deleted.clips[0].make_mut().content else {
+            panic!()
+        };
+        body.instruments[0].events.pop();
+        let Err(deleted) = lowering::Checked::from_clip_edit(deleted, &proof, 0) else {
+            panic!("the retained owner may hold the new maximum");
+        };
+        let checked = lowering::Checked::new(*deleted).unwrap();
+        assert_eq!(checked.last_id(), project.identity_high_water);
+        assert_eq!(
+            checked.proof().covered_ids(checked.project()),
+            Some(other_maximum)
+        );
     }
 
     #[test]
@@ -932,5 +1250,44 @@ mod tests {
         assert!(lowering::Checked::from_track_header(different, &proof, 0).is_err());
         changed.tracks[1].make_mut().muted = true;
         assert!(lowering::Checked::from_track_header(changed, &proof, 0).is_err());
+    }
+
+    #[test]
+    fn track_transfer_proves_one_pass_changes_and_checks_its_range() {
+        let project = parse(concat!(
+            "@preset p | source: builtin\n@clip c\n  - d | preset: p\n    C4 q\n",
+            "@track left\n  clip: c [0 - 1], name: from\n",
+            "@track right\n  clip: c [2 - 3], name: to, trim: 0dB\n",
+            "@track outside\n",
+        ))
+        .unwrap();
+        let proof = SessionProof::new(&project).unwrap();
+        let mut moved = project.clone();
+        let placement = moved.tracks[0].make_mut().placements.remove(0);
+        moved.tracks[1].make_mut().placements.insert(0, placement);
+        assert_eq!(
+            track_move_slots(&project, &moved, 0, 1),
+            Some(((0, 0), (1, 0)))
+        );
+        assert_eq!(
+            track_move_slots(&moved, &project, 0, 1),
+            Some(((1, 0), (0, 0)))
+        );
+        assert_eq!(track_move_slots(&project, &moved, 1, 0), None);
+        assert!(proof.covers_local_edit(&moved, EditOwner::Tracks(0, 1)));
+        let counted = crate::probe::scope();
+        assert_eq!(proof.track_transfer_ids(&moved, 0, 1), Some(proof.ids));
+        assert_eq!(counted.counts().identity_walks, 0);
+
+        let mut invalid = moved.clone();
+        let pass = &mut invalid.tracks[1].make_mut().placements[0].pass;
+        pass.end = pass.start.clone();
+        assert_eq!(proof.track_transfer_ids(&invalid, 0, 1), None);
+
+        let mut unrelated = moved.clone();
+        unrelated.tracks[2].make_mut().muted = true;
+        assert!(!proof.covers_local_edit(&unrelated, EditOwner::Tracks(0, 1)));
+        moved.tracks[1].make_mut().placements[1].trim = Some(Level::Db(-0.0));
+        assert!(!proof.covers_local_edit(&moved, EditOwner::Tracks(0, 1)));
     }
 }

@@ -1,15 +1,16 @@
 //! Resolve a live typed ID through the parser's declaration map for the
 //! exact same source. An operation can allocate IDs out of source order.
 use super::{Candidate, ClipDocument, Issue};
-use oc_dsl::authored::{
-    self, ClipContent, ClipDefinition, Line, OutputSelector, PlacedContent, Project,
-};
+use oc_dsl::authored::{self, ClipContent, Line, OutputSelector, PlacedContent, Project};
 use serde::{Serialize, Serializer, ser::SerializeSeq};
+use slots::{Slot, Target};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
 };
+
+mod slots;
 
 #[derive(Serialize)]
 pub(super) struct Hit {
@@ -358,53 +359,26 @@ pub(super) fn locate(
     path: &str,
     readback: Option<&authored::OwnedEditSession>,
 ) -> Result<Region, Issue> {
-    locate_region(project, source, path, readback, Lookup::Extract)
-}
-
-/// Replacements only need the owner identity and bytes. Skip counting clip
-/// references, which can occur on any track in the project.
-pub(super) fn locate_for_edit(
-    project: &Project,
-    source: &str,
-    path: &str,
-    readback: Option<&authored::OwnedEditSession>,
-) -> Result<Region, Issue> {
-    locate_region(project, source, path, readback, Lookup::Edit)
-}
-
-enum Lookup {
-    Extract,
-    Edit,
-}
-
-fn locate_region(
-    project: &Project,
-    source: &str,
-    path: &str,
-    readback: Option<&authored::OwnedEditSession>,
-    lookup: Lookup,
-) -> Result<Region, Issue> {
     if path == "project" {
         return Ok(Region {
             bytes: 0..source.len(),
             owner: None,
         });
     }
-    let missing = || {
-        Issue::refusal(
-            "clip.target",
-            "Read project_get and use the current typed ID.",
-        )
-    };
-    let key = target_key(path);
-    let readback = readback.filter(|r| std::ptr::eq(r.text(), source) || r.text() == source);
-    if let Some(reader) = readback {
-        let (kind, id) = key.ok_or_else(missing)?;
-        if matches!(kind, "track" | "placement" | "clip" | "instrument") {
-            let target = TargetSlot::find(project, kind, id).ok_or_else(missing)?;
-            if let Some(region) = target.region(project, reader, path, lookup) {
-                return Ok(region);
-            }
+    let (kind, id) = target_key(path).ok_or_else(missing)?;
+    let readback = matching_source(readback, source);
+    if let Some(reader) = readback
+        && matches!(kind, "track" | "placement" | "clip" | "instrument")
+    {
+        let slot = Slot::find(project, kind, id).ok_or_else(missing)?;
+        if let Some((owner, local_id)) = matching_target(slot, project, reader.project())
+            && let Some(bytes) = indexed_range(slot, reader, local_id)
+            && let Some(count) = slot.extract_count(project)
+        {
+            return Ok(Region {
+                bytes,
+                owner: Some(hit(owner, path, count)),
+            });
         }
     }
     #[cfg(test)]
@@ -413,7 +387,6 @@ fn locate_region(
         Some(parsed) => parsed,
         None => authored::parse_document(source)?,
     };
-    let (kind, id) = key.ok_or_else(missing)?;
     let mut ordinal = 0;
     let owner = visit_details(
         project,
@@ -454,6 +427,96 @@ fn locate_region(
     })
 }
 
+struct EditRegion {
+    bytes: Range<usize>,
+    id: u64,
+    slot: Slot,
+}
+
+/// Replacements need only the owner identity and bytes. The matching ordinal
+/// can supply both without binding the document or counting its clip uses.
+fn locate_for_edit(
+    project: &Project,
+    source: &str,
+    path: &str,
+    readback: Option<&authored::OwnedEditSession>,
+) -> Result<EditRegion, Issue> {
+    let (kind, id) = target_key(path).ok_or_else(missing)?;
+    let slot = Slot::find(project, kind, id).ok_or_else(missing)?;
+    if let Some(reader) = matching_source(readback, source)
+        && let Some((_, local_id)) = matching_target(slot, project, reader.project())
+        && let Some(bytes) = indexed_range(slot, reader, local_id)
+    {
+        return Ok(EditRegion { bytes, id, slot });
+    }
+    #[cfg(test)]
+    LOCATE_FALLBACKS.set(LOCATE_FALLBACKS.get() + 1);
+    let parsed = authored::parse_document(source)?;
+    let (_, local_id) = matching_target(slot, project, &parsed.project).ok_or_else(missing)?;
+    let start = source_start(&parsed, local_id).ok_or_else(missing)?;
+    let bytes = block(&parsed.source.blocks, start).ok_or_else(missing)?;
+    Ok(EditRegion { bytes, id, slot })
+}
+
+fn indexed_range(
+    slot: Slot,
+    reader: &authored::OwnedEditSession,
+    local_id: u64,
+) -> Option<Range<usize>> {
+    if let Slot::Placement(row, slot) = slot
+        && matches!(
+            reader
+                .project()
+                .tracks
+                .get(row)?
+                .placements
+                .get(slot)?
+                .content,
+            PlacedContent::Shared(_)
+        )
+    {
+        // The reader treats a shared use as a header. Its indented source,
+        // if present, stays outside a placement-header replacement.
+        let span = reader.placement_header(row, slot)?.span;
+        return Some(span.start()..span.end());
+    }
+    reader.subtree_range(local_id)
+}
+
+fn matching_source<'a>(
+    reader: Option<&'a authored::OwnedEditSession>,
+    source: &str,
+) -> Option<&'a authored::OwnedEditSession> {
+    reader.filter(|r| std::ptr::eq(r.text(), source) || r.text() == source)
+}
+
+fn matching_target<'a>(
+    slot: Slot,
+    project: &'a Project,
+    parsed: &Project,
+) -> Option<(Target<'a>, u64)> {
+    let live = slot.target(project)?;
+    let local = slot.target(parsed)?;
+    (live.name == local.name).then_some((live, local.id))
+}
+
+fn hit(owner: Target<'_>, path: &str, count: usize) -> Hit {
+    Hit {
+        kind: owner.kind,
+        id: owner.id,
+        path: path.into(),
+        name: owner.name.into(),
+        affected_placements: count,
+    }
+}
+
+fn missing() -> Issue {
+    Issue::refusal(
+        "clip.target",
+        "Read project_get and use the current typed ID.",
+    )
+}
+
 fn target_key(path: &str) -> Option<(&str, u64)> {
     let (kind, id) = path.split_once(':')?;
     // Accept the exact decimal spelling emitted by the target list.
@@ -461,175 +524,6 @@ fn target_key(path: &str) -> Option<(&str, u64)> {
         return None;
     }
     Some((kind, id.parse().ok()?))
-}
-
-#[derive(Clone, Copy)]
-enum ClipSlot {
-    Shared(usize),
-    Inline(usize, usize),
-}
-
-fn clip_slots(project: &Project) -> impl Iterator<Item = (ClipSlot, &ClipDefinition)> {
-    let shared = project
-        .clips
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (ClipSlot::Shared(i), &**c));
-    let inline =
-        project.tracks.iter().enumerate().flat_map(|(row, track)| {
-            track.placements.iter().enumerate().filter_map(
-                move |(slot, placement)| match &placement.content {
-                    PlacedContent::Inline(clip) => Some((ClipSlot::Inline(row, slot), &**clip)),
-                    PlacedContent::Shared(_) => None,
-                },
-            )
-        });
-    shared.chain(inline)
-}
-
-impl ClipSlot {
-    fn definition(self, project: &Project) -> Option<&ClipDefinition> {
-        match self {
-            Self::Shared(i) => Some(project.clips.get(i)?),
-            Self::Inline(row, slot) => {
-                match &project.tracks.get(row)?.placements.get(slot)?.content {
-                    PlacedContent::Inline(clip) => Some(clip),
-                    PlacedContent::Shared(_) => None,
-                }
-            }
-        }
-    }
-
-    fn subtree(self, reader: &authored::OwnedEditSession) -> Option<Line<'_>> {
-        match self {
-            Self::Shared(i) => reader.clip_block(i),
-            Self::Inline(row, _) => reader.track_block(row),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum TargetSlot {
-    Track(usize),
-    Placement(usize, usize),
-    Clip(ClipSlot),
-    Instrument(ClipSlot, usize),
-}
-
-impl TargetSlot {
-    fn find(project: &Project, kind: &str, id: u64) -> Option<Self> {
-        match kind {
-            "track" => project
-                .tracks
-                .iter()
-                .position(|track| track.id.0 == id)
-                .map(Self::Track),
-            "placement" => {
-                let (row, slot) = project.placement_slot(authored::PlacementId(id))?;
-                Some(Self::Placement(row, slot))
-            }
-            "clip" => clip_slots(project)
-                .find_map(|(slot, clip)| (clip.id.0 == id).then_some(Self::Clip(slot))),
-            "instrument" => clip_slots(project).find_map(|(slot, clip)| {
-                let ClipContent::Instrument(body) = &clip.content else {
-                    return None;
-                };
-                let index = body.instruments.iter().position(|part| part.id.0 == id)?;
-                Some(Self::Instrument(slot, index))
-            }),
-            _ => None,
-        }
-    }
-
-    fn region(
-        self,
-        project: &Project,
-        reader: &authored::OwnedEditSession,
-        path: &str,
-        lookup: Lookup,
-    ) -> Option<Region> {
-        let parsed = reader.project();
-        let (kind, id, name, affected_placements, bytes) = match self {
-            Self::Track(row) => {
-                let track = project.tracks.get(row)?;
-                let local = parsed.tracks.get(row)?;
-                if local.name != track.name {
-                    return None;
-                }
-                let bytes = block_bytes(&reader.track_block(row)?);
-                (
-                    "track",
-                    track.id.0,
-                    track.name.as_str(),
-                    track.placements.len(),
-                    bytes,
-                )
-            }
-            Self::Placement(row, slot) => {
-                let placement = project.tracks.get(row)?.placements.get(slot)?;
-                let local = parsed.tracks.get(row)?.placements.get(slot)?;
-                if local.name != placement.name {
-                    return None;
-                }
-                let header = reader.placement_header(row, slot)?;
-                let bytes = match local.content {
-                    PlacedContent::Shared(_) => block_bytes(&header),
-                    PlacedContent::Inline(_) => {
-                        let row = reader.track_block(row)?;
-                        block(std::slice::from_ref(&row), header.span.start())?
-                    }
-                };
-                (
-                    "placement",
-                    placement.id.0,
-                    placement.name.as_deref().unwrap_or(""),
-                    1,
-                    bytes,
-                )
-            }
-            Self::Clip(slot) | Self::Instrument(slot, _) => {
-                let clip = slot.definition(project)?;
-                let local = slot.definition(parsed)?;
-                if local.name != clip.name {
-                    return None;
-                }
-                let (kind, id, name, local_id) = if let Self::Instrument(_, index) = self {
-                    let ClipContent::Instrument(body) = &clip.content else {
-                        return None;
-                    };
-                    let ClipContent::Instrument(local) = &local.content else {
-                        return None;
-                    };
-                    let part = body.instruments.get(index)?;
-                    let parsed = local.instruments.get(index)?;
-                    if part.name != parsed.name {
-                        return None;
-                    }
-                    ("instrument", part.id.0, part.name.as_str(), parsed.id.0)
-                } else {
-                    ("clip", clip.id.0, clip.name.as_str(), local.id.0)
-                };
-                let root = slot.subtree(reader)?;
-                let start = reader.line_span(local_id)?.start();
-                let bytes = block(std::slice::from_ref(&root), start)?;
-                let count = match lookup {
-                    Lookup::Extract => clip_uses(project, clip.id),
-                    Lookup::Edit => 0,
-                };
-                (kind, id, name, count, bytes)
-            }
-        };
-        Some(Region {
-            bytes,
-            owner: Some(Hit {
-                kind,
-                id,
-                path: path.into(),
-                name: name.into(),
-                affected_placements,
-            }),
-        })
-    }
 }
 
 fn clip_uses(project: &Project, id: authored::ClipId) -> usize {
@@ -644,22 +538,6 @@ fn clip_uses(project: &Project, id: authored::ClipId) -> usize {
         .count()
 }
 
-pub(crate) fn replacement(
-    project: &Project,
-    source: &str,
-    path: &str,
-    text: &str,
-) -> Result<Candidate, Issue> {
-    if path == "project" {
-        return Candidate::parse_edit(text.into(), project);
-    }
-    let region = locate(project, source, path, None)?;
-    let (patch, owner, start) = replace_region(source, region, text)?;
-    Candidate::parse_edit_with_anchor(patch.render(source), project, |parsed| {
-        replacement_anchor(parsed, &owner, start)
-    })
-}
-
 pub(super) fn replacement_in_session(
     document: &ClipDocument,
     source: &str,
@@ -671,23 +549,22 @@ pub(super) fn replacement_in_session(
     }
     let readback = document.session.as_ref().and_then(|s| s.readback(source));
     let region = locate_for_edit(&document.project, source, path, readback)?;
-    let (patch, owner, start) = replace_region(source, region, text)?;
+    let patch = replace_region(source, region.bytes.clone(), text)?;
     Candidate::parse_edit_in_session(
         patch,
         document,
         source,
-        |reader, decl| local_anchor(reader, decl, &owner, start),
-        |parsed| replacement_anchor(parsed, &owner, start).map(Some),
+        |reader, _| region.anchor(reader.project(), |id| Some(reader.line_span(id)?.start())),
+        |parsed| region.anchor_in(parsed).map(Some),
     )
 }
 
 fn replace_region(
     source: &str,
-    region: Region,
+    bytes: Range<usize>,
     text: &str,
-) -> Result<(crate::state::clip_document::SourcePatch, Hit, usize), Issue> {
-    let owner = region.owner.unwrap();
-    let start = region.bytes.start;
+) -> Result<crate::state::clip_document::SourcePatch, Issue> {
+    let start = bytes.start;
     let prefix = &source[..start];
     let indent = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
     let text = text.trim();
@@ -702,114 +579,37 @@ fn replace_region(
             "Replace one declaration with its indented children. Use project for structural edits.",
         ));
     }
-    let patch = crate::state::clip_document::SourcePatch::new(
-        source,
-        vec![(region.bytes, text.to_owned())],
-    )
-    .ok_or_else(|| Issue::refusal("clip.scope", "Replacement exceeds the source limit."))?;
-    Ok((patch, owner, start))
+    crate::state::clip_document::SourcePatch::new(source, vec![(bytes, text.to_owned())])
+        .ok_or_else(|| Issue::refusal("clip.scope", "Replacement exceeds the source limit."))
 }
 
-// Parser IDs and session IDs differ. Match by the replacement's exact
-// first byte within the one declaration reparsed by this splice.
-fn local_anchor(
-    reader: &authored::OwnedEditSession,
-    decl: authored::EditOwner,
-    owner: &Hit,
-    start: usize,
-) -> Option<authored::IdentityAnchor> {
-    use authored::EditOwner;
-    let matches = |id| {
-        reader
-            .line_span(id)
-            .is_some_and(|span| span.start() == start)
-    };
-    let project = reader.project();
-    let replacement = match (decl, owner.kind) {
-        (EditOwner::Clip(i), "clip") => project.clips.get(i)?.id.0,
-        (EditOwner::Track(i), "track") => project.tracks.get(i)?.id.0,
-        (EditOwner::Track(i), "placement") => {
-            project
-                .tracks
-                .get(i)?
-                .placements
-                .iter()
-                .find(|v| matches(v.id.0))?
-                .id
-                .0
+impl EditRegion {
+    // Check the exact first byte so the ordinal cannot anchor a different
+    // owner when the replacement changes the source structure.
+    fn anchor(
+        &self,
+        project: &Project,
+        start: impl FnOnce(u64) -> Option<usize>,
+    ) -> Option<authored::IdentityAnchor> {
+        let replacement = self.slot.target(project)?;
+        if start(replacement.id)? != self.bytes.start {
+            return None;
         }
-        (EditOwner::Clip(i), "instrument") => {
-            let ClipContent::Instrument(content) = &project.clips.get(i)?.content else {
-                return None;
-            };
-            content.instruments.iter().find(|v| matches(v.id.0))?.id.0
-        }
-        _ => return None,
-    };
-    if !matches(replacement) {
-        return None;
+        Some(self.slot.anchor(self.id, replacement.id))
     }
-    anchor_for(owner, replacement).ok()
-}
 
-fn replacement_anchor(
-    parsed: &authored::Document<'_>,
-    owner: &Hit,
-    start: usize,
-) -> Result<authored::IdentityAnchor, Issue> {
-    let replacement = visit_details(&parsed.project, |kind, id, _, _, _, _| {
-        if kind == owner.kind && source_start(parsed, id) == Some(start) {
-            return Err(id);
-        }
-        Ok(())
-    })
-    .err()
-    .ok_or_else(|| {
-        Issue::refusal(
-            "clip.scope",
-            "The replacement must keep the same kind of owner.",
-        )
-    })?;
-    anchor_for(owner, replacement)
-}
-
-fn anchor_for(owner: &Hit, replacement: u64) -> Result<authored::IdentityAnchor, Issue> {
-    let anchor = match owner.kind {
-        "clip" => authored::IdentityAnchor::Clip(
-            authored::ClipId(owner.id),
-            authored::ClipId(replacement),
-        ),
-        "track" => authored::IdentityAnchor::Track(
-            authored::TrackId(owner.id),
-            authored::TrackId(replacement),
-        ),
-        "placement" => authored::IdentityAnchor::Placement(
-            authored::PlacementId(owner.id),
-            authored::PlacementId(replacement),
-        ),
-        "instrument" => authored::IdentityAnchor::Instrument(
-            authored::InstrumentId(owner.id),
-            authored::InstrumentId(replacement),
-        ),
-        "preset" => authored::IdentityAnchor::Preset(
-            authored::PresetId(owner.id),
-            authored::PresetId(replacement),
-        ),
-        "bus" => {
-            authored::IdentityAnchor::Bus(authored::BusId(owner.id), authored::BusId(replacement))
-        }
-        "effect" => authored::IdentityAnchor::Effect(
-            authored::EffectId(owner.id),
-            authored::EffectId(replacement),
-        ),
-        _ => {
-            return Err(Issue::refusal(
-                "clip.scope",
-                "The replacement needs a supported owner.",
-            ));
-        }
-    };
-    Ok(anchor)
+    fn anchor_in(
+        &self,
+        parsed: &authored::Document<'_>,
+    ) -> Result<authored::IdentityAnchor, Issue> {
+        self.anchor(&parsed.project, |id| source_start(parsed, id))
+            .ok_or_else(|| {
+                Issue::refusal(
+                    "clip.scope",
+                    "The replacement must keep the same kind of owner.",
+                )
+            })
+    }
 }
 
 #[test]
@@ -904,14 +704,12 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
         assert_eq!(edited.bytes, extracted.bytes);
         assert_eq!(&source[extracted.bytes], text);
         let owner = extracted.owner.unwrap();
-        let edited_owner = edited.owner.unwrap();
         assert_eq!(owner.affected_placements, count);
         assert_eq!(
             serde_json::to_value(owner).unwrap(),
             serde_json::to_value(old.owner.unwrap()).unwrap()
         );
-        assert_eq!(edited_owner.path, path);
-        assert_eq!(edited_owner.id, target_key(path).unwrap().1);
+        assert_eq!(edited.id, target_key(path).unwrap().1);
     }
     let fallbacks = LOCATE_FALLBACKS.get();
     for path in ["clip:0700", "track:+702", "placement:700", "instrument:707"] {
@@ -932,6 +730,48 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
 }
 
 #[test]
+fn mixer_edit_lookup_uses_the_exact_indexed_subtree() {
+    let source = concat!(
+        "@preset p | source: builtin\r\n",
+        "  effects:\r\n",
+        "    - compression: ratio=2:1 // preset comment\r\n",
+        "@bus aux\r\n",
+        "  effects:\r\n",
+        "    - compression: ratio=3:1 // bus comment\r\n",
+        "@master\r\n",
+        "  effects:\r\n",
+        "    - limiter: ceiling=-1dB // master comment\r\n",
+    );
+    let reader = authored::OwnedEditSession::open(source, Default::default()).unwrap();
+    let mut live = reader.project().clone();
+    live.presets[0].make_mut().id = authored::PresetId(700);
+    live.buses[0].make_mut().id = authored::BusId(701);
+    live.presets[0].make_mut().effects[0].chain[0].id = authored::EffectId(702);
+    live.buses[0].make_mut().effects[0].id = authored::EffectId(703);
+    live.master.as_mut().unwrap().effects[0].id = authored::EffectId(704);
+    for (path, expected) in [
+        (
+            "preset:700",
+            "@preset p | source: builtin\r\n  effects:\r\n    - compression: ratio=2:1",
+        ),
+        (
+            "bus:701",
+            "@bus aux\r\n  effects:\r\n    - compression: ratio=3:1",
+        ),
+        ("effect:702", "- compression: ratio=2:1"),
+        ("effect:703", "- compression: ratio=3:1"),
+        ("effect:704", "- limiter: ceiling=-1dB"),
+    ] {
+        let cold = locate_for_edit(&live, source, path, None).unwrap();
+        let before = LOCATE_FALLBACKS.get();
+        let warm = locate_for_edit(&live, source, path, Some(&reader)).unwrap();
+        assert_eq!(LOCATE_FALLBACKS.get(), before, "{path}");
+        assert_eq!(warm.bytes, cold.bytes, "{path}");
+        assert_eq!(&source[warm.bytes], expected, "{path}");
+    }
+}
+
+#[test]
 fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     use crate::state::clip_document::EditSource;
     use crate::{commands, state::AppState};
@@ -940,8 +780,14 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     let mut inner = state.lock_inner();
     inner.audio.set_automatic_preload(false);
     let text = format!(
-        "// {}\n@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip c\n  - v | preset: p\n    C4 q\n@track row\n  clip: c [0 - 1]\n",
-        "🎹".repeat(4096)
+        concat!(
+            "// {}\n",
+            "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+            "@clip c\n  - v | preset: p\n    C4 q\n",
+            "@track row\n  clip: c [0 - 1]\n",
+            "@track inline\n  @clip take [0 - 1], name: inside\n    - v | preset: p\n      C4 q\n",
+        ),
+        "🎹".repeat(4096),
     );
     commands::install_clip_project(
         &mut inner,
@@ -956,9 +802,17 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
     let ClipContent::Instrument(content) = &p.clips[0].content else {
         panic!("instrument fixture")
     };
+    let PlacedContent::Inline(inline) = &p.tracks[1].placements[0].content else {
+        panic!("inline clip fixture")
+    };
+    let ClipContent::Instrument(inline_content) = &inline.content else {
+        panic!("inline instrument fixture")
+    };
     let row = &p.tracks[0];
     let reader = current.session.as_ref().unwrap().readback(&source).unwrap();
     assert!(std::ptr::eq(reader.text(), &*source));
+    let mut detached = current.clone();
+    detached.session = None;
     for (key, replacement) in [
         (
             format!("instrument:{}", content.instruments[0].id.0),
@@ -976,6 +830,14 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
             format!("track:{}", row.id.0),
             "@track row\n  clip: c [1 - 2]",
         ),
+        (
+            format!("clip:{}", inline.id.0),
+            "@clip take [0 - 1], name: inside\n    - v | preset: p\n      D4 q",
+        ),
+        (
+            format!("instrument:{}", inline_content.instruments[0].id.0),
+            "- v | preset: p\n      D4 q",
+        ),
     ] {
         let work = oc_dsl::probe::scope();
         let next = replacement_in_session(current, &source, &key, replacement).unwrap();
@@ -984,10 +846,24 @@ fn agent_splices_share_the_editor_receipt_for_a_track_and_an_instrument() {
             "{key} {:?}",
             work.counts()
         );
+        assert_eq!(
+            next.document.local_changes_from(current).unwrap(),
+            crate::state::clip_document::changes(p, &next.document.project),
+            "{key}"
+        );
         assert!(work.parsed_bytes() < 512, "{key} {}", work.parsed_bytes());
         assert_eq!(work.counts().renders, 0, "{key}");
         assert_eq!(work.counts().identity_walks, 0, "{key}");
-        let cold = super::targets::replacement(p, &source, &key, replacement).unwrap();
+        drop(work);
+        let validation_work = oc_dsl::probe::scope();
+        let validation =
+            commands::validate_edit_in_project(&inner, replacement.into(), key.clone());
+        assert!(validation.valid, "{key} {:?}", validation.errors);
+        assert_eq!(validation.parsed_dsl.as_deref(), Some(next.source.as_str()));
+        assert!(validation_work.parsed_bytes() < 512, "{key}");
+        assert_eq!(validation_work.counts().renders, 0, "{key}");
+        drop(validation_work);
+        let cold = replacement_in_session(&detached, &source, &key, replacement).unwrap();
         assert_eq!(next.source, cold.source);
         assert_eq!(next.document.project, cold.document.project);
         assert_eq!(next.score, cold.score);

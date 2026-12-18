@@ -218,6 +218,8 @@ impl Patch {
                 };
                 match owner {
                     EditOwner::Track(i) => columns.tracks.changed.push(i),
+                    EditOwner::Bus(i) => columns.buses.changed.push(i),
+                    EditOwner::Tracks(a, b) => columns.tracks.changed.extend([a, b]),
                     EditOwner::Clip(i) => {
                         columns.definitions.changed.push(i);
                         columns

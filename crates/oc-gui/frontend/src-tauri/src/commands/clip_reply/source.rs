@@ -50,23 +50,30 @@ impl TextPatch {
             if let Some(indexed) = Self::indexed(before, after, ranges) {
                 return indexed;
             }
-            if let Some(scanned) = Self::encode(before, after, ranges, scanned_units) {
+            if let Some(scanned) = Self::encode(before, after, ranges, scanned_units, false) {
                 return scanned;
             }
         }
         let ranges = source_edits(before.source, after.source);
-        Self::encode(before, after, &ranges, scanned_units).expect("UTF-8 source edit boundaries")
+        Self::encode(before, after, &ranges, scanned_units, false)
+            .expect("UTF-8 source edit boundaries")
     }
 
     fn indexed(before: &View<'_>, after: &View<'_>, published: &[SourceEdit]) -> Option<Self> {
         // Only a state-issued publication receipt ties the supplied strings to
         // these documents. The local edit additionally ties their reader indices
         // and byte ranges to the exact snapshots in that publication.
-        let (_, local) = after.authored?.local_edit_from(before.authored?)?;
+        let (owner, local) = after.authored?.local_edit_from(before.authored?)?;
         if local != published {
             return None;
         }
-        Self::encode(before, after, local, indexed_units)
+        Self::encode(
+            before,
+            after,
+            local,
+            indexed_units,
+            matches!(owner, oc_dsl::authored::EditOwner::Tracks(..)),
+        )
     }
 
     fn encode(
@@ -74,6 +81,7 @@ impl TextPatch {
         after: &View<'_>,
         ranges: &[SourceEdit],
         units: impl Fn(&View<'_>, Range<usize>) -> Option<usize>,
+        separate_blocks: bool,
     ) -> Option<Self> {
         let mut edits = Vec::new();
         let source = match ranges {
@@ -85,9 +93,9 @@ impl TextPatch {
             _ => {
                 let mut prev = 0;
                 for (index, (old, new)) in ranges.iter().enumerate() {
-                    // After the first prefix, a local receipt keeps every gap
-                    // inside the edited owner. Count these bytes once in order.
-                    let retained = if index == 0 {
+                    // A transfer can cross arbitrarily many unrelated declarations.
+                    // Within one declaration, count the short gaps once in order.
+                    let retained = if index == 0 || separate_blocks {
                         units(before, prev..old.start)?
                     } else {
                         scanned_units(before, prev..old.start)?

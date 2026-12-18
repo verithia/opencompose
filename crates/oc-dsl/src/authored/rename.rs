@@ -183,12 +183,16 @@ impl Project {
     }
 
     pub fn definitions(&self) -> impl Iterator<Item = &ClipDefinition> {
-        self.clips.iter().map(|c| &**c).chain(
+        self.definition_handles().map(|clip| &**clip)
+    }
+
+    pub(super) fn definition_handles(&self) -> impl Iterator<Item = &Shared<ClipDefinition>> {
+        self.clips.iter().chain(
             self.tracks
                 .iter()
                 .flat_map(|t| &t.placements)
                 .filter_map(|p| match &p.content {
-                    PlacedContent::Inline(c) => Some(&**c),
+                    PlacedContent::Inline(c) => Some(c),
                     _ => None,
                 }),
         )

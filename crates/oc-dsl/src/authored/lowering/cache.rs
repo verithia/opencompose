@@ -112,15 +112,7 @@ impl CachedEvent {
 pub(super) struct Refill<'a> {
     pub previous: &'a LoweringCache,
     pub next: BTreeMap<PerformanceId, Arc<Fragment>>,
-    handles: Option<Handles>,
     validation: crate::validator::ScoreValidation,
-}
-
-// Built once per lowering that stores a fragment. Handles are shared.
-struct Handles {
-    clips: HashMap<*const ClipDefinition, Shared<ClipDefinition>>,
-    presets: HashMap<*const PresetDefinition, Shared<PresetDefinition>>,
-    placements: HashMap<PlacementId, Placement>,
 }
 
 impl<'a> Refill<'a> {
@@ -128,7 +120,6 @@ impl<'a> Refill<'a> {
         Self {
             previous,
             next: BTreeMap::new(),
-            handles: None,
             validation: Default::default(),
         }
     }
@@ -152,29 +143,11 @@ impl<'a> Refill<'a> {
         self.next.insert(id, Arc::clone(fragment));
     }
 
-    pub fn store(
-        &mut self,
-        project: &Project,
-        instance: &Instance<'_>,
-        built: Built,
-    ) -> Result<()> {
-        let handles = self.handles.get_or_insert_with(|| Handles::of(project));
-        let clip = handles
-            .clips
-            .get(&std::ptr::from_ref(instance.clip))
-            .ok_or(LowerError::InvalidProject)?;
-        let preset = handles
-            .presets
-            .get(&std::ptr::from_ref(instance.preset))
-            .ok_or(LowerError::InvalidProject)?;
-        let placement = handles
-            .placements
-            .get(&instance.id.placement)
-            .ok_or(LowerError::InvalidProject)?;
+    pub fn store(&mut self, instance: &Instance<'_>, built: Built) {
         let fragment = Fragment {
-            placement: placement.clone(),
-            clip: clip.clone(),
-            preset: preset.clone(),
+            placement: instance.placement.clone(),
+            clip: instance.clip.clone(),
+            preset: instance.preset.clone(),
             properties: built.properties,
             events: instance.events.iter().map(CachedEvent::of).collect(),
             preset_def: built.preset,
@@ -182,7 +155,6 @@ impl<'a> Refill<'a> {
             charge: built.charge,
         };
         self.next.insert(instance.id, Arc::new(fragment));
-        Ok(())
     }
 }
 
@@ -193,31 +165,3 @@ pub(super) struct Built {
     pub track: score::Track,
     pub charge: (usize, usize),
 }
-
-impl Handles {
-    fn of(project: &Project) -> Self {
-        let mut clips = HashMap::new();
-        let mut placements = HashMap::new();
-        for clip in &project.clips {
-            clips.insert(std::ptr::from_ref::<ClipDefinition>(clip), clip.clone());
-        }
-        for p in project.tracks.iter().flat_map(|row| &row.placements) {
-            placements.insert(p.id, p.clone());
-            if let PlacedContent::Inline(clip) = &p.content {
-                clips.insert(std::ptr::from_ref::<ClipDefinition>(clip), clip.clone());
-            }
-        }
-        let presets = project
-            .presets
-            .iter()
-            .map(|p| (std::ptr::from_ref::<PresetDefinition>(p), p.clone()))
-            .collect();
-        Self {
-            clips,
-            presets,
-            placements,
-        }
-    }
-}
-
-use std::collections::HashMap;

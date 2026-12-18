@@ -419,8 +419,24 @@ struct TrackEdit {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 enum DeclarationEdit {
-    Track { row: usize, edit: TrackEdit },
-    Clip { index: usize, edit: ClipEdit },
+    BusMix {
+        index: usize,
+        mix: OutputMix,
+    },
+    Track {
+        row: usize,
+        edit: TrackEdit,
+    },
+    Clip {
+        index: usize,
+        edit: ClipEdit,
+    },
+    Tracks {
+        first: usize,
+        second: usize,
+        edits: Box<[TrackEdit; 2]>,
+        first_source_edits: usize,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -432,8 +448,30 @@ pub(super) struct LocalEdit {
 }
 
 pub(super) enum EditedDeclaration {
+    Bus(usize, Shared<Bus>),
     Track(usize, Shared<TrackRow>),
     Clip(usize, Shared<ClipDefinition>),
+    Tracks(usize, usize, [Shared<TrackRow>; 2]),
+}
+
+impl EditedDeclaration {
+    pub(super) fn owner(&self) -> EditOwner {
+        match *self {
+            Self::Bus(index, _) => EditOwner::Bus(index),
+            Self::Track(row, _) => EditOwner::Track(row),
+            Self::Clip(slot, _) => EditOwner::Clip(slot),
+            Self::Tracks(first, second, _) => EditOwner::Tracks(first, second),
+        }
+    }
+
+    pub(super) fn track(&self, row: usize) -> Option<&TrackRow> {
+        match self {
+            Self::Track(index, track) if *index == row => Some(track),
+            Self::Tracks(first, _, [a, _]) if *first == row => Some(a),
+            Self::Tracks(_, second, [_, b]) if *second == row => Some(b),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct StagedEdit {
@@ -445,8 +483,13 @@ pub(super) struct StagedEdit {
 impl StagedEdit {
     pub(super) fn apply(self, project: &mut Project) {
         match self.declaration {
+            EditedDeclaration::Bus(index, bus) => project.buses[index] = bus,
             EditedDeclaration::Track(row, track) => project.tracks[row] = track,
             EditedDeclaration::Clip(index, clip) => project.clips[index] = clip,
+            EditedDeclaration::Tracks(first, second, [a, b]) => {
+                project.tracks[first] = a;
+                project.tracks[second] = b;
+            }
         }
         project.revision = self.revision;
         project.identity_high_water = self.identity_high_water;
@@ -454,8 +497,22 @@ impl StagedEdit {
 }
 
 impl LocalEdit {
+    #[cfg(test)]
     pub(super) fn between(a: &Project, b: &Project, owner: EditOwner) -> Option<Self> {
+        Self::between_with_split(a, b, owner, None)
+    }
+
+    pub(super) fn between_with_split(
+        a: &Project,
+        b: &Project,
+        owner: EditOwner,
+        first_source_edits: Option<usize>,
+    ) -> Option<Self> {
         let declaration = match owner {
+            EditOwner::Bus(index) => DeclarationEdit::BusMix {
+                index,
+                mix: b.buses.get(index)?.mix.clone(),
+            },
             EditOwner::Track(row) => DeclarationEdit::Track {
                 row,
                 edit: TrackEdit::between(a.tracks.get(row)?, b.tracks.get(row)?),
@@ -464,6 +521,21 @@ impl LocalEdit {
                 index,
                 edit: ClipEdit::between(a.clips.get(index)?, b.clips.get(index)?),
             },
+            EditOwner::Tracks(first, second) if first < second => {
+                let edit = |row: usize| {
+                    Some(TrackEdit::between(
+                        &**a.tracks.get(row)?,
+                        &**b.tracks.get(row)?,
+                    ))
+                };
+                DeclarationEdit::Tracks {
+                    first,
+                    second,
+                    edits: Box::new([edit(first)?, edit(second)?]),
+                    first_source_edits: first_source_edits?,
+                }
+            }
+            EditOwner::Tracks(..) => return None,
         };
         Some(Self {
             revision: b.revision,
@@ -474,8 +546,19 @@ impl LocalEdit {
 
     pub(super) fn owner(&self) -> EditOwner {
         match self.declaration {
+            DeclarationEdit::BusMix { index, .. } => EditOwner::Bus(index),
             DeclarationEdit::Track { row, .. } => EditOwner::Track(row),
             DeclarationEdit::Clip { index, .. } => EditOwner::Clip(index),
+            DeclarationEdit::Tracks { first, second, .. } => EditOwner::Tracks(first, second),
+        }
+    }
+
+    pub(super) fn first_source_edits(&self) -> Option<usize> {
+        match self.declaration {
+            DeclarationEdit::Tracks {
+                first_source_edits, ..
+            } => Some(first_source_edits),
+            _ => None,
         }
     }
 
@@ -484,17 +567,35 @@ impl LocalEdit {
     }
 
     pub(super) fn stage(self, project: &Project) -> Result<StagedEdit> {
+        let track = |row: usize, edit: TrackEdit| {
+            let mut track = project.tracks.get(row).ok_or(INVALID)?.clone();
+            TrackEdit::apply(track.make_mut(), edit)?;
+            Ok::<_, String>(track)
+        };
         let declaration = match self.declaration {
+            DeclarationEdit::BusMix { index, mix } => {
+                let mut bus = project.buses.get(index).ok_or(INVALID)?.clone();
+                bus.make_mut().mix = mix;
+                EditedDeclaration::Bus(index, bus)
+            }
             DeclarationEdit::Track { row, edit } => {
-                let mut track = project.tracks.get(row).ok_or(INVALID)?.clone();
-                TrackEdit::apply(track.make_mut(), edit)?;
-                EditedDeclaration::Track(row, track)
+                EditedDeclaration::Track(row, track(row, edit)?)
             }
             DeclarationEdit::Clip { index, edit } => {
                 let mut clip = project.clips.get(index).ok_or(INVALID)?.clone();
                 ClipEdit::apply(clip.make_mut(), edit)?;
                 EditedDeclaration::Clip(index, clip)
             }
+            DeclarationEdit::Tracks {
+                first,
+                second,
+                edits,
+                ..
+            } if first < second => {
+                let [a, b] = *edits;
+                EditedDeclaration::Tracks(first, second, [track(first, a)?, track(second, b)?])
+            }
+            DeclarationEdit::Tracks { .. } => return Err(INVALID.into()),
         };
         Ok(StagedEdit {
             revision: self.revision,

@@ -390,8 +390,11 @@ A distant jump can start at a nearby journal checkpoint. A branch keeps the
 highest identity already allocated, even if it discards the edit that created
 that identity.
 
-A single-declaration journal entry (`OC-CLIP` version 4) carries the typed
-subtree change and the source edits in each direction. The installed reader
+A scoped journal entry (`OC-CLIP` version 4) carries the typed subtree
+change and the source edits in each direction. A placement transfer
+records two track edits and the boundary between their source changes.
+Replay checks both tracks and preserves the intervening declarations.
+One undo restores both rows. The installed reader
 indexes declaration byte counts, UTF-16 lengths and source fingerprints.
 A second tree covers session identities. Updating a declaration replaces
 the affected leaves and recomputes the paths to the roots. The endpoint

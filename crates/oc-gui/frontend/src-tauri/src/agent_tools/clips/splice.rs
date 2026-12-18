@@ -4,18 +4,20 @@
 use super::Issue;
 use crate::state::clip_document::SourcePatch;
 use oc_dsl::authored::{
-    ClipContent, Document, Line, OutputMix, Placement, Project, SourceTree, parse_document,
-    scan_source, serialize_placement,
+    ClipContent, Document, Line, OutputMix, OwnedEditSession, Placement, Project, SourceTree,
+    parse_document, scan_source, serialize_placement,
 };
 use std::ops::Range;
 
 mod labels;
 pub(crate) use labels::{labels, track_metadata};
 mod mixer;
-pub(crate) use mixer::{MixOwner, mix_property};
+pub(crate) use mixer::{MixOwner, mix_patch, mix_property};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod track_move_tests;
 
 pub(super) fn missing() -> Issue {
     Issue::refusal(
@@ -92,7 +94,7 @@ fn placement_line<'a>(
 
 pub(crate) fn set_mute(
     source: &str,
-    reader: Option<&oc_dsl::authored::OwnedEditSession>,
+    reader: Option<&OwnedEditSession>,
     row: usize,
     slot: usize,
     muted: bool,
@@ -179,6 +181,16 @@ fn owned(source: &str, line: &Line<'_>) -> Range<usize> {
 }
 
 fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result<Patch, Issue> {
+    insert_with_newline(source, parent, block, indent, newline(source))
+}
+
+fn insert_with_newline(
+    source: &str,
+    parent: &Line<'_>,
+    block: &str,
+    indent: usize,
+    nl: &str,
+) -> Result<Patch, Issue> {
     // Keep the destination's last child's trailing comments on that child.
     let at = parent.children.last().map_or_else(
         || after_line(source, parent.span.end()),
@@ -191,7 +203,6 @@ fn insert(source: &str, parent: &Line<'_>, block: &str, indent: usize) -> Result
         first_child_margin = format!("{}  ", margin(source, parent));
         &first_child_margin
     };
-    let nl = newline(source);
     let mut text = String::new();
     if !source[..at].ends_with('\n') {
         text.push_str(nl);
@@ -306,19 +317,88 @@ pub(super) fn move_placement(
     let canonical = new.source.text;
     let (from, original) = placement_line(&old, before)?;
     let (to, updated) = selected(new, after)?;
-    let (pass, replacement) = placement_pass(canonical, original, updated)?;
+    let pass = placement_pass(canonical, original, updated)?;
     if from == to {
-        return apply(source, vec![(pass, replacement)]);
+        return apply(source, vec![pass]);
     }
+    let destination = track_block(&old, to).ok_or_else(missing)?;
+    apply(
+        source,
+        move_between_tracks(source, original, destination, pass, newline(source))?,
+    )
+}
+
+pub(super) fn move_local_placement(
+    reader: &OwnedEditSession,
+    (row, slot): (usize, usize),
+    to: usize,
+    project: &Project,
+    after: &Placement,
+) -> Result<Vec<Patch>, Issue> {
+    let track = reader.track_block(row).ok_or_else(missing)?;
+    let original = track
+        .children
+        .iter()
+        .filter(|line| line.is_track_placement())
+        .nth(slot)
+        .ok_or_else(missing)?;
+    let destination = reader.track_block(to).ok_or_else(missing)?;
+    with_placement_header(project, after, |canonical, updated| {
+        move_between_tracks(
+            reader.text(),
+            original,
+            &destination,
+            placement_pass(canonical, original, updated)?,
+            reader.newline(),
+        )
+    })
+}
+
+fn move_between_tracks(
+    source: &str,
+    original: &Line<'_>,
+    destination: &Line<'_>,
+    (pass, replacement): Patch,
+    nl: &str,
+) -> Result<Vec<Patch>, Issue> {
     let bytes = owned(source, original);
     let mut block = source[bytes.clone()].to_owned();
     block.replace_range(
         pass.start - bytes.start..pass.end - bytes.start,
         &replacement,
     );
-    let destination = track_block(&old, to).ok_or_else(missing)?;
-    let append = insert(source, destination, &block, margin(source, original).len())?;
-    apply(source, vec![(bytes, String::new()), append])
+    let append = append_within_owner(
+        source,
+        destination,
+        &block,
+        margin(source, original).len(),
+        nl,
+    )?;
+    Ok(vec![(bytes, String::new()), append])
+}
+
+// Anchor an append inside its owner even when another declaration starts
+// immediately after the final line break. Preserve mixed line endings.
+fn append_within_owner(
+    source: &str,
+    parent: &Line<'_>,
+    block: &str,
+    indent: usize,
+    nl: &str,
+) -> Result<Patch, Issue> {
+    let (mut at, mut text) = insert_with_newline(source, parent, block, indent, nl)?;
+    if let Some(ending) = ["\r\n", "\n"]
+        .into_iter()
+        .find(|ending| source[..at.start].ends_with(*ending))
+    {
+        at.start -= ending.len();
+        if text.ends_with(ending) {
+            text.truncate(text.len() - ending.len());
+            at.end = at.start;
+        }
+        text.insert_str(0, ending);
+    }
+    Ok((at, text))
 }
 
 pub(super) fn trim_placement(
@@ -344,17 +424,27 @@ pub(super) fn edit_local_placement(
     project: &Project,
     trim_boundary: bool,
 ) -> Result<SourcePatch, Issue> {
+    with_placement_header(project, after, |canonical, updated| {
+        if trim_boundary {
+            trim(source, canonical, before, after, row, updated)
+        } else {
+            SourcePatch::new(source, vec![placement_pass(canonical, row, updated)?])
+                .ok_or_else(missing)
+        }
+    })
+}
+
+fn with_placement_header<T>(
+    project: &Project,
+    placement: &Placement,
+    edit: impl FnOnce(&str, &Line<'_>) -> Result<T, Issue>,
+) -> Result<T, Issue> {
     // Scan the canonical track child with only the parent syntactic context
     // it needs. A shared reference need not resolve in this fragment.
-    let canonical = format!("@track t\n{}", serialize_placement(project, after)?);
+    let canonical = format!("@track t\n{}", serialize_placement(project, placement)?);
     let tree = scan_source(&canonical)?;
     let (_, updated) = placement_line(&tree, 0)?;
-    if trim_boundary {
-        trim(source, &canonical, before, after, row, updated)
-    } else {
-        SourcePatch::new(source, vec![placement_pass(&canonical, row, updated)?])
-            .ok_or_else(missing)
-    }
+    edit(&canonical, updated)
 }
 
 fn placement_pass(

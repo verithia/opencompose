@@ -22,6 +22,7 @@ pub(crate) use source::{MAX_TEXT_EDITS, source_edits};
 
 mod subtrees;
 use subtrees::{LocalEdit, ProjectEdit};
+mod users;
 pub(crate) use subtrees::{same_clip, same_placement, same_position};
 
 pub(super) const HEADER: &[u8] = b"OC-CLIP\x02";
@@ -288,20 +289,30 @@ pub(super) fn inverse(
     })
 }
 
-fn local_range(
+fn local_spans(
     old: (&Project, &str),
     new: (&Project, &str),
     owner: EditOwner,
     (before, after): (&Proof, &Proof),
-) -> Option<(Range<usize>, Range<usize>)> {
-    let a = before.range(owner)?;
-    let b = after.range(owner)?;
-    (before.same_except(after, owner)
-        && a.start == b.start
-        && before.source_len() == old.1.len()
-        && after.source_len() == new.1.len()
-        && old.1.len().checked_sub(a.end)? == new.1.len().checked_sub(b.end)?)
-    .then_some((a, b))
+) -> Option<Vec<SourceEdit>> {
+    if !before.same_except(after, owner)
+        || before.source_len() != old.1.len()
+        || after.source_len() != new.1.len()
+    {
+        return None;
+    }
+    let (a, b) = (before.ranges(owner)?, after.ranges(owner)?);
+    let (mut old_end, mut new_end) = (0, 0);
+    let mut spans = Vec::with_capacity(a.len());
+    for (a, b) in a.into_iter().zip(b) {
+        if a.start.checked_sub(old_end)? != b.start.checked_sub(new_end)? {
+            return None;
+        }
+        old_end = a.end;
+        new_end = b.end;
+        spans.push((a, b));
+    }
+    (old.1.len().checked_sub(old_end)? == new.1.len().checked_sub(new_end)?).then_some(spans)
 }
 
 fn local_ranges_cover(
@@ -329,6 +340,34 @@ fn local_ranges_cover(
         .is_some_and(|retained| after.get(new_cursor..b.end) == Some(retained))
 }
 
+fn local_split(
+    ranges: &[SourceEdit],
+    spans: &[SourceEdit],
+    text: (&str, &str),
+) -> Option<Option<usize>> {
+    if ranges.len() > MAX_TEXT_EDITS {
+        return None;
+    }
+    match spans {
+        [(a, b)] if local_ranges_cover(ranges, (a, b), text) => Some(None),
+        [(a, b), (c, d)] => {
+            let first = ranges
+                .iter()
+                .take_while(|(old, new)| {
+                    a.start <= old.start
+                        && old.end <= a.end
+                        && b.start <= new.start
+                        && new.end <= b.end
+                })
+                .count();
+            (local_ranges_cover(&ranges[..first], (a, b), text)
+                && local_ranges_cover(&ranges[first..], (c, d), text))
+            .then_some(Some(first))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn local_pair(
     old: (&Project, &str),
     new: (&Project, &str),
@@ -336,10 +375,8 @@ pub(super) fn local_pair(
     owner: EditOwner,
     proofs: (&Proof, &Proof),
 ) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
-    let (a, b) = local_range(old, new, owner, proofs)?;
-    if !local_ranges_cover(ranges, (&a, &b), (old.1, new.1)) {
-        return None;
-    }
+    let spans = local_spans(old, new, owner, proofs)?;
+    let split = local_split(ranges, &spans, (old.1, new.1))?;
     let encode_direction = |from, to, text, a, b, proof: &Proof| {
         encode_version(
             LOCAL_HEADER,
@@ -347,7 +384,7 @@ pub(super) fn local_pair(
                 from,
                 to,
                 text,
-                project: LocalEdit::between(a, b, owner).ok_or(INVALID)?,
+                project: LocalEdit::between_with_split(a, b, owner, split).ok_or(INVALID)?,
                 description: proof.describe(a, b, owner).ok_or(INVALID)?,
             },
         )
@@ -379,20 +416,14 @@ pub(super) fn local_inverse(
     owner: EditOwner,
     proofs: (&Proof, &Proof),
 ) -> Option<Result<Vec<u8>>> {
-    let (current_span, previous_span) = local_range(current, previous, owner, proofs)?;
-    if !local_ranges_cover(
-        ranges,
-        (&previous_span, &current_span),
-        (previous.1, current.1),
-    ) {
-        return None;
-    }
+    let spans = local_spans(previous, current, owner, (proofs.1, proofs.0))?;
+    let split = local_split(ranges, &spans, (previous.1, current.1))?;
     let text = ranges
         .iter()
         .cloned()
         .map(|(old, new)| TextEdit::from_ranges(new, old, previous.1))
         .collect();
-    let project = LocalEdit::between(current.0, previous.0, owner)?;
+    let project = LocalEdit::between_with_split(current.0, previous.0, owner, split)?;
     Some((|| {
         encode_version(
             LOCAL_HEADER,
@@ -457,7 +488,7 @@ fn cold_proof(project: &Project, source: &str) -> Result<Proof> {
 }
 
 fn apply_local(
-    mut delta: Delta<String, LocalEdit>,
+    delta: Delta<String, LocalEdit>,
     project: &mut Project,
     source: &mut String,
     cache: &mut Option<Proof>,
@@ -473,29 +504,41 @@ fn apply_local(
     if proof.source_len() != source.len() || proof.project_stamp(project, owner)? != delta.from {
         return Err("Clip history base changed".into());
     }
-    let range = proof.range(owner).ok_or(INVALID)?;
-    if delta.text.len() > MAX_TEXT_EDITS {
+    let spans = proof.ranges(owner).ok_or(INVALID)?;
+    let count = delta.text.len();
+    let first = delta.project.first_source_edits().unwrap_or(count);
+    if count > MAX_TEXT_EDITS || first > count {
         return Err(INVALID.into());
     }
-    let mut ranges = Vec::with_capacity(delta.text.len());
+    let mut edits = delta.text.into_iter();
+    let mut ranges = Vec::with_capacity(count);
+    let mut groups = Vec::with_capacity(spans.len());
     let (mut removed, mut added) = (0, 0);
-    let mut cursor = range.start;
-    for edit in &mut delta.text {
-        let end = edit.start.checked_add(edit.removed).ok_or(INVALID)?;
-        if edit.start < cursor || end > range.end {
-            return Err(INVALID.into());
+    for (span, count) in spans.iter().zip([first, count - first]) {
+        let mut cursor = span.start;
+        let mut group = Vec::with_capacity(count);
+        for mut edit in edits.by_ref().take(count) {
+            let end = edit.start.checked_add(edit.removed).ok_or(INVALID)?;
+            if edit.start < cursor || end > span.end {
+                return Err(INVALID.into());
+            }
+            let new_start = edit
+                .start
+                .checked_sub(removed)
+                .and_then(|start| start.checked_add(added))
+                .ok_or(INVALID)?;
+            let new_end = new_start.checked_add(edit.insert.len()).ok_or(INVALID)?;
+            ranges.push((edit.start..end, new_start..new_end));
+            cursor = end;
+            edit.start -= span.start;
+            removed += edit.removed;
+            added = added.checked_add(edit.insert.len()).ok_or(INVALID)?;
+            group.push(edit);
         }
-        let new_start = edit
-            .start
-            .checked_sub(removed)
-            .and_then(|start| start.checked_add(added))
-            .ok_or(INVALID)?;
-        let new_end = new_start.checked_add(edit.insert.len()).ok_or(INVALID)?;
-        ranges.push((edit.start..end, new_start..new_end));
-        cursor = end;
-        edit.start -= range.start;
-        removed += edit.removed;
-        added = added.checked_add(edit.insert.len()).ok_or(INVALID)?;
+        groups.push(group);
+    }
+    if edits.next().is_some() {
+        return Err(INVALID.into());
     }
     if source
         .len()
@@ -505,16 +548,25 @@ fn apply_local(
     {
         return Err(INVALID.into());
     }
-    let mut fragment = source.get(range.clone()).ok_or(INVALID)?.to_owned();
-    apply_text(delta.text, &mut fragment)?;
+    let fragments = spans
+        .iter()
+        .zip(groups)
+        .map(|(span, group)| {
+            let mut text = source.get(span.clone()).ok_or(INVALID)?.to_owned();
+            apply_text(group, &mut text)?;
+            Ok(text)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let staged = delta.project.stage(project)?;
     let next = proof
-        .replay(&staged.declaration, &fragment)
+        .replay(project, &staged.declaration, &fragments)
         .ok_or(INVALID)?;
     if next.edited_stamp(&staged.declaration)? != delta.to {
         return Err(INVALID.into());
     }
-    source.replace_range(range, &fragment);
+    for (span, fragment) in spans.into_iter().zip(fragments).rev() {
+        source.replace_range(span, &fragment);
+    }
     staged.apply(project);
     *cache = Some(next);
     Ok((owner, ranges))

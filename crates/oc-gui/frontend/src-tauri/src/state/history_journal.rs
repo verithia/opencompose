@@ -224,6 +224,34 @@ fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
     }
 }
 
+/// The live clip window retains reversible patches. Checkpoint sidecars are
+/// on-disk recovery data and have a separate bound when the window is loaded.
+fn live_clip_window_len(entries: &[UndoEntry], bytes: u64) -> usize {
+    let mut total = 0u64;
+    entries
+        .iter()
+        .rev()
+        .take(MAX_UNDO)
+        .enumerate()
+        .take_while(|(index, entry)| {
+            let author_bytes = match &entry.author {
+                Author::Agent { session: Some(id) } | Author::Client { owner: id } => id.capacity(),
+                _ => 0,
+            };
+            for size in [
+                std::mem::size_of::<UndoEntry>(),
+                entry.forward.capacity(),
+                entry.inverse.capacity(),
+                entry.tag.capacity(),
+                author_bytes,
+            ] {
+                total = total.saturating_add(size as u64);
+            }
+            *index == 0 || total <= bytes
+        })
+        .count()
+}
+
 fn page_entry(
     position: usize,
     applied: usize,
@@ -717,12 +745,17 @@ impl UndoStack {
         journal
             .write_state(applied, head.as_deref().unwrap_or(source))
             .map_err(io_text)?;
-        let kept = journal.cursor_window(
-            applied,
-            undo.len().min(MAX_UNDO),
-            redo.len().min(MAX_UNDO),
-            WINDOW_BYTES_PER_SIDE,
-        );
+        let kept = if clip.is_some() {
+            applied - live_clip_window_len(undo, WINDOW_BYTES_PER_SIDE)
+                ..applied + live_clip_window_len(redo, WINDOW_BYTES_PER_SIDE)
+        } else {
+            journal.cursor_window(
+                applied,
+                undo.len().min(MAX_UNDO),
+                redo.len().min(MAX_UNDO),
+                WINDOW_BYTES_PER_SIDE,
+            )
+        };
         let excess = kept.start - base;
         if excess > 0 {
             self.undo.drain(..excess);
@@ -747,17 +780,21 @@ impl UndoStack {
             journal.cursor_window(applied, WINDOW_BELOW, HISTORY_PAGE, WINDOW_BYTES_PER_SIDE);
         let low = kept.start;
         let high = kept.end;
-        let older = journal.read_range(low..applied).map_err(io_text)?;
-        let newer = journal.read_range(applied..high).map_err(io_text)?;
-        self.undo = older
-            .into_iter()
-            .map(|entry| from_stored(entry, false))
-            .collect();
-        self.redo = newer
-            .into_iter()
+        let older = journal.capture_range(low..applied).map_err(io_text)?;
+        let newer = journal.capture_range(applied..high).map_err(io_text)?;
+        let undo = older
+            .entries()
+            .map(|entry| entry.map(|entry| from_stored(entry, false)))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io_text)?;
+        let redo = newer
+            .entries()
             .rev()
-            .map(|entry| from_stored(entry, true))
-            .collect();
+            .map(|entry| entry.map(|entry| from_stored(entry, true)))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io_text)?;
+        self.undo = undo;
+        self.redo = redo;
         self.below = low;
         self.above = len - high;
         self.merge_base = None;
@@ -1319,6 +1356,35 @@ impl AppStateInner {
 mod tests {
     use super::*;
     use crate::project_data::{content_sha256, content_sha256_bytes};
+
+    #[test]
+    fn live_clip_window_does_not_charge_checkpoint_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let _history = journal::test_root(root.path().join("history"));
+        let mut journal = Journal::open(&root.path().join("project.ocp")).unwrap();
+        let entries = (1..=3)
+            .map(|id| UndoEntry {
+                id,
+                author: Author::Person,
+                cause: EditCause::Edit,
+                forward: vec![1; 64],
+                inverse: vec![2; 64],
+                tag: String::new(),
+                scopes: Default::default(),
+                timestamp: UNIX_EPOCH,
+            })
+            .collect::<Vec<_>>();
+        let bytes = (3 * (std::mem::size_of::<UndoEntry>() + 128)) as u64;
+        let mut durable = entries
+            .iter()
+            .map(|entry| stored(entry, false).into_owned())
+            .collect::<Vec<_>>();
+        durable[1].forward.resize(bytes as usize * 2, 0);
+        journal.append(&durable).unwrap();
+        assert_eq!(journal.cursor_window(3, 3, 0, bytes), 2..3);
+        assert_eq!(live_clip_window_len(&entries, bytes), 3);
+        assert_eq!(live_clip_window_len(&entries, 1), 1);
+    }
 
     #[test]
     fn history_attachment_reuses_verified_bytes_without_hashing_the_file_again() {

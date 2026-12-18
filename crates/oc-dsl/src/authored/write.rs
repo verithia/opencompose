@@ -152,6 +152,15 @@ pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnos
     fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
 }
 
+/// Write one bus declaration, without a leading separator.
+pub fn serialize_bus(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    let bus = project
+        .buses
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("bus")).locate("", &[]))?;
+    fragment(|out| render_bus(&project.length_spellings, out, bus))
+}
+
 /// Write one track child, including its indentation and trailing newline.
 pub fn serialize_placement(project: &Project, placement: &Placement) -> Result<String, Diagnostic> {
     fragment(|out| clips::placement(&project.length_spellings, out, placement))
@@ -183,6 +192,15 @@ fn render_track(
         clips::placement(lengths, out, placement)?;
     }
     Ok(())
+}
+
+fn render_bus(lengths: &LengthSpellings, out: &mut Output, bus: &Bus) -> fmt::Result {
+    let mut f = Props::default();
+    mixer::mix(&mut f, &bus.mix);
+    f.flag("mute", bus.muted);
+    write!(out, "@bus {}", name(&bus.name))?;
+    f.finish_header(out)?;
+    mixer::inserts(lengths, out, &bus.effects)
 }
 
 fn render(p: &Project, out: &mut Output) -> fmt::Result {
@@ -312,12 +330,8 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
         writeln!(out, "]{end}{tail}")?;
     }
     for bus in &p.buses {
-        let mut f = Props::default();
-        mixer::mix(&mut f, &bus.mix);
-        f.flag("mute", bus.muted);
-        write!(out, "\n@bus {}", name(&bus.name))?;
-        f.finish_header(out)?;
-        mixer::inserts(lengths, out, &bus.effects)?;
+        out.write_char('\n')?;
+        render_bus(lengths, out, bus)?;
     }
     if let Some(master) = &p.master {
         let mut f = Props::default();

@@ -5,6 +5,9 @@ use crate::state::clip_document::SourcePatch;
 use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
 use std::{collections::HashSet, ops::Range};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy)]
 pub(super) enum Change {
     Header(usize),
@@ -522,7 +525,7 @@ fn insert_before(
 
 fn margin<'a>(source: &'a str, row: &Line<'_>) -> &'a str {
     source[..row.span.start()]
-        .rsplit('\n')
+        .rsplit(['\r', '\n'])
         .next()
         .unwrap_or_default()
 }
@@ -557,18 +560,24 @@ fn insert_after(
     indent: &str,
 ) -> (Range<usize>, String) {
     let end = sibling.span.start() + block(source, sibling).len();
+    // Anchor before the line break so the splice belongs to this declaration
+    // while any trailing comment stays on its original line.
     let at = source[end..]
-        .find('\n')
-        .map_or(source.len(), |n| end + n + 1);
-    let prefix = if source[..at].ends_with('\n') {
-        ""
-    } else {
-        newline
+        .find(['\r', '\n'])
+        .map_or(source.len(), |offset| end + offset);
+    let ending = match &source.as_bytes()[at..] {
+        [b'\r', b'\n', ..] => "\r\n",
+        [b'\r', ..] => "\r",
+        [b'\n', ..] => "\n",
+        _ => newline,
     };
-    let mut content = prefix.to_owned();
+    let mut content = String::new();
     for line in lines {
+        content.push_str(ending);
         content.push_str(indent);
         content.push_str(line.as_ref());
+    }
+    if at == source.len() {
         content.push_str(newline);
     }
     (at..at, content)

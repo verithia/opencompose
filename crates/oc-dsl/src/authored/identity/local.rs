@@ -1,5 +1,6 @@
 //! Remap only the owner that a verified incremental reader replaces.
 use super::*;
+use crate::authored::session::same_bus_dependencies;
 
 /// Check derived identities against the original session proof and direct
 /// reader refresh. `prior_reader` is the exact reader bound to `previous` by
@@ -13,61 +14,40 @@ pub fn reconcile_local_checked(
     proof: &SessionProof,
 ) -> Option<lowering::Checked> {
     let ids = proof.covered_ids(previous)?;
-    if previous.identity_high_water < ids || !refreshed.refreshed_from(prior_reader, owner) {
+    if !refreshed.refreshed_from(prior_reader, owner) {
         return None;
     }
-    let parsed = refreshed.project();
-    // If no identities are allocated, retaining the original maximum relies
-    // on keeping the entire old set. A refresh preserves the parser's object
-    // count; also check the live owner's count before inheriting its proof.
-    if owner_ids(previous, owner)? != owner_ids(parsed, owner)? {
+    // A cold parse assigns one identity per object. A refreshed reader can
+    // instead use sparse parser IDs, so use its object count for parity.
+    let high_water = previous
+        .identity_high_water
+        .max(ids)
+        .max(u64::try_from(refreshed.object_count()).ok()?);
+    if !prior_reader.unique_track_names() || !refreshed.unique_track_names() {
         return None;
     }
-    let project = reconcile_local(previous, parsed, anchor, owner)?;
-    let allocated = project.identity_high_water > previous.identity_high_water;
-    let ids = if allocated {
-        project.identity_high_water
-    } else {
-        ids
+    let project = reconcile_owner(
+        previous,
+        refreshed.project(),
+        anchor,
+        owner,
+        high_water,
+        Some(prior_reader.project()),
+    )?;
+    let ids = match owner {
+        EditOwner::Bus(index) => proof.bus_edit_ids(&project, index)?,
+        _ => {
+            let ids = proof.edited_owner_ids(&project, owner)?;
+            if !references::retained(previous, &project, owner) {
+                references::check(previous, &project).ok()?;
+            }
+            ids
+        }
     };
     Some(lowering::Checked::from_walk(project, ids))
 }
 
-fn owner_ids(project: &Project, owner: EditOwner) -> Option<usize> {
-    fn clip_ids(clip: &ClipDefinition) -> usize {
-        1 + match &clip.content {
-            ClipContent::Instrument(clip) => {
-                clip.outputs.len()
-                    + clip
-                        .instruments
-                        .iter()
-                        .map(|part| 1 + part.events.len())
-                        .sum::<usize>()
-            }
-            ClipContent::Automation(clip) => clip.points.len(),
-            ClipContent::Sample(_) => 0,
-        }
-    }
-    Some(match owner {
-        EditOwner::Clip(slot) => clip_ids(project.clips.get(slot)?),
-        EditOwner::Track(row) => {
-            1 + project
-                .tracks
-                .get(row)?
-                .placements
-                .iter()
-                .map(|placement| {
-                    1 + match &placement.content {
-                        PlacedContent::Inline(clip) => clip_ids(clip),
-                        PlacedContent::Shared(_) => 0,
-                    }
-                })
-                .sum::<usize>()
-        }
-    })
-}
-
-/// Preserve session identities for a clip, track or their supported children.
+/// Preserve session identities for one clip, track, bus or their supported children.
 /// `previous` is the checked live project with its recorded identity watermark.
 /// `parsed` must come from refreshing `owner` in the reader bound to that exact
 /// project and source, as established by [`OwnedEditSession::refreshed_from`].
@@ -79,13 +59,30 @@ pub fn reconcile_local(
     anchor: IdentityAnchor,
     owner: EditOwner,
 ) -> Option<Project> {
-    let mut high_water = previous.identity_high_water;
-    if high_water == 0
-        || high_water < parsed.identity_high_water
-        || previous.length_spellings != parsed.length_spellings
-        || !unique_tracks(previous)
-        || !unique_tracks(parsed)
-    {
+    let high_water = previous.identity_high_water;
+    if high_water == 0 || high_water < parsed.identity_high_water {
+        return None;
+    }
+    if !unique_tracks(previous) || !unique_tracks(parsed) {
+        return None;
+    }
+    let next = reconcile_owner(previous, parsed, anchor, owner, high_water, None)?;
+    next.check_reconciled_owner(owner).ok()?;
+    if !references::retained(previous, &next, owner) {
+        references::check(previous, &next).ok()?;
+    }
+    Some(next)
+}
+
+fn reconcile_owner(
+    previous: &Project,
+    parsed: &Project,
+    anchor: IdentityAnchor,
+    owner: EditOwner,
+    mut high_water: u64,
+    prior: Option<&Project>,
+) -> Option<Project> {
+    if previous.length_spellings != parsed.length_spellings {
         return None;
     }
     let pair = anchor.pair();
@@ -135,21 +132,50 @@ pub fn reconcile_local(
                 }
             })
             .ok()?;
-            remap_track(&mut row, old, previous, parsed, &ids)?;
+            remap_track(
+                &mut row,
+                old,
+                previous,
+                parsed,
+                &ids,
+                prior.map(|p| &*p.tracks[index]),
+            )?;
             next.tracks[index] = row.into();
         }
+        EditOwner::Bus(index) => {
+            let old = previous.buses.get(index)?;
+            let new = parsed.buses.get(index)?;
+            if !matches!(anchor, IdentityAnchor::Bus(a, b) if (a, b) == (old.id, new.id)) {
+                return None;
+            }
+            ids.keep(old.id.0, new.id.0);
+            ids.effects(&old.effects, &new.effects, "bus effect").ok()?;
+            let mut bus = (**new).clone();
+            ids.allocate(&mut high_water, |visit| {
+                visit(&mut bus.id.0);
+                for effect in &mut bus.effects {
+                    visit(&mut effect.id.0);
+                }
+            })
+            .ok()?;
+            // Only scalar mix controls may change. Retained bus, insert and
+            // send topology keeps all outside references bound.
+            if !same_bus_dependencies(old, &bus) {
+                return None;
+            }
+            next.buses[index] = bus.into();
+        }
+        EditOwner::Tracks(..) => return None,
     }
     if pair.0 == 0 || pair.1 == 0 || ids.ids.get(&pair.1) != Some(&pair.0) {
         return None;
     }
     next.revision = parsed.revision;
     next.identity_high_water = high_water;
-    next.check_reconciled_owner(owner).ok()?;
-    references::check(previous, &next).ok()?;
     Some(next)
 }
 
-fn unique_tracks(project: &Project) -> bool {
+pub(in crate::authored) fn unique_tracks(project: &Project) -> bool {
     // Full reconciliation uses track names as handles and cannot retain
     // unrelated rows unambiguously when they share a name.
     let mut names = std::collections::HashSet::new();
@@ -210,18 +236,14 @@ fn remap_track(
     previous: &Project,
     parsed: &Project,
     ids: &IdMap,
+    prior: Option<&TrackRow>,
 ) -> Option<()> {
-    let mut clips = HashMap::new();
+    let mut clips = None;
     if previous.clips.len() != parsed.clips.len() {
         return None;
     }
-    for (old, new) in previous.clips.iter().zip(&parsed.clips) {
-        if old.name != new.name {
-            return None;
-        }
-        clips.insert(old.name.as_str(), (old.id, new.id));
-    }
-    for (placement, original) in row.placements.iter_mut().zip(&old.placements) {
+    for (slot, (placement, original)) in row.placements.iter_mut().zip(&old.placements).enumerate()
+    {
         // The outside group declarations continue to hold these live IDs.
         if placement.name.is_some() && placement.id != original.id {
             return None;
@@ -229,7 +251,25 @@ fn remap_track(
         match &mut placement.content {
             PlacedContent::Inline(clip) => remap_clip(clip.make_mut(), ids)?,
             PlacedContent::Shared(reference) => {
-                let &(live, parser) = clips.get(reference.name.as_str())?;
+                if let Some(before) = prior.and_then(|row| row.placements.get(slot))
+                    && let PlacedContent::Shared(parser) = &before.content
+                    && let PlacedContent::Shared(live) = &original.content
+                    && reference == parser
+                    && live.name == reference.name
+                {
+                    reference.id = live.id;
+                    continue;
+                }
+                let names = clips.get_or_insert_with(|| {
+                    previous
+                        .clips
+                        .iter()
+                        .zip(&parsed.clips)
+                        .filter(|(a, b)| a.name == b.name)
+                        .map(|(a, b)| (a.name.as_str(), (a.id, b.id)))
+                        .collect::<HashMap<_, _>>()
+                });
+                let &(live, parser) = names.get(reference.name.as_str())?;
                 if reference.id != Some(parser) {
                     return None;
                 }
@@ -386,6 +426,96 @@ mod tests {
             ),
             row,
         );
+    }
+
+    #[test]
+    fn local_identity_reconciliation_adds_and_deletes_events_with_cold_parse_parity() {
+        let reader = OwnedEditSession::open(SOURCE, Default::default()).unwrap();
+        let mut live = reader.project().clone();
+        live.identity_high_water = live.walk_ids().unwrap();
+        let read = |old: &Project, prior: &OwnedEditSession, next: &OwnedEditSession| {
+            let owner = EditOwner::Clip(0);
+            let anchor = IdentityAnchor::Clip(old.clips[0].id, next.project().clips[0].id);
+            let proof = SessionProof::new(old).unwrap();
+            let counted = crate::probe::scope();
+            let checked = reconcile_local_checked(old, prior, next, anchor, owner, &proof).unwrap();
+            assert_eq!(counted.counts().identity_walks, 0);
+            drop(counted);
+            assert_eq!(
+                checked.proof().covered_ids(checked.project()),
+                Some(checked.project().walk_ids().unwrap())
+            );
+            let result = checked.into_project();
+            let checked_fallback = next.reconcile_with_anchor(old, Some(anchor)).unwrap();
+            let cold = parse(next.text()).unwrap();
+            let cold_anchor = IdentityAnchor::Clip(old.clips[0].id, cold.clips[0].id);
+            let full = reconcile_with_anchor(old, &cold, Some(cold_anchor)).unwrap();
+            let full_bytes = serde_json::to_vec(&full).unwrap();
+            assert_eq!(serde_json::to_vec(&checked_fallback).unwrap(), full_bytes);
+            assert_eq!(serde_json::to_vec(&result).unwrap(), full_bytes);
+            assert!(Shared::ptr_eq(&result.clips[1], &old.clips[1]));
+            assert!(Shared::ptr_eq(&result.tracks[0], &old.tracks[0]));
+            result
+        };
+
+        let added = "    @2q E4 q\n    @3q F4 q\n";
+        let next = refresh(&reader, "    @1q D4 q\n", &format!("    @1q D4 q\n{added}"));
+        let grown = read(&live, &reader, &next);
+        let unchanged = &instrument(&live.clips[0]).events;
+        let events = &instrument(&grown.clips[0]).events;
+        assert_eq!(&events[..2], unchanged.as_slice());
+        assert_eq!(events[2].id.0, live.identity_high_water + 3);
+        assert_eq!(events[3].id.0, live.identity_high_water + 4);
+
+        // Remove the full consecutive tail of allocated live identities.
+        // The next largest identity is outside this clip and the complete
+        // walk supplies it without lowering the allocation watermark.
+        let deleted = refresh(&next, added, "");
+        let anchor = IdentityAnchor::Clip(grown.clips[0].id, deleted.project().clips[0].id);
+        let proof = SessionProof::new(&grown).unwrap();
+        assert!(
+            reconcile_local_checked(&grown, &next, &deleted, anchor, EditOwner::Clip(0), &proof)
+                .is_none()
+        );
+        let cold = parse(deleted.text()).unwrap();
+        let cold_anchor = IdentityAnchor::Clip(grown.clips[0].id, cold.clips[0].id);
+        let reverted = deleted.reconcile_with_anchor(&grown, Some(anchor)).unwrap();
+        let full = reconcile_with_anchor(&grown, &cold, Some(cold_anchor)).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&reverted).unwrap(),
+            serde_json::to_vec(&full).unwrap()
+        );
+        assert_eq!(reverted.identity_high_water, grown.identity_high_water);
+        assert_eq!(&instrument(&reverted.clips[0]).events, unchanged);
+
+        let deleted = refresh(&reader, "    @1q D4 q\n", "");
+        let shrunk = read(&live, &reader, &deleted);
+        assert_eq!(shrunk.identity_high_water, live.identity_high_water);
+        assert_eq!(&instrument(&shrunk.clips[0]).events, &unchanged[..1]);
+    }
+
+    #[test]
+    fn local_bus_reconciliation_keeps_bus_and_insert_identities() {
+        let source = format!(
+            "{SOURCE}@bus room | vol: -8dB, routes: [master: -6dB]\n\
+             \x20 effects:\n    - compression: ratio=2:1\n@bus other\n"
+        );
+        let reader = OwnedEditSession::open(&source, Default::default()).unwrap();
+        let live = live(&reader);
+        let edited = refresh(&reader, "master: -6dB", "master: -4dB");
+        let anchor = IdentityAnchor::Bus(live.buses[0].id, edited.project().buses[0].id);
+        let owner = EditOwner::Bus(0);
+        let reconciled = compare(&live, &reader, &edited, anchor, owner);
+        assert_eq!(
+            reconciled.buses[0].effects[0].id,
+            live.buses[0].effects[0].id
+        );
+        assert!(Shared::ptr_eq(&reconciled.buses[1], &live.buses[1]));
+        assert_eq!(reconciled.identity_high_water, live.identity_high_water);
+
+        let changed = refresh(&reader, "master: -6dB", "bus(other): -6dB");
+        let proof = SessionProof::new(&live).unwrap();
+        assert!(reconcile_local_checked(&live, &reader, &changed, anchor, owner, &proof).is_none());
     }
 
     #[test]

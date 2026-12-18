@@ -26,12 +26,11 @@ pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
 mod splice;
 mod targets;
-pub(crate) use splice::{MixOwner, copy_control_targets, mix_property};
+pub(crate) use splice::{MixOwner, copy_control_targets, mix_patch, mix_property};
 pub(crate) use splice::{
     append_definitions, append_placement, insert_track, isolate, labels, set_mute, track_metadata,
 };
 pub(crate) use targets::TargetIndex;
-pub(crate) use targets::replacement;
 #[cfg(test)]
 pub(crate) use targets::{BEFORE_WALK, WALKS};
 
@@ -88,6 +87,26 @@ fn edit() -> UndoEdit {
     UndoEdit::new("Clip document edit", UndoScope::Project)
 }
 
+/// A repeated mute has no candidate to lower, install or journal.
+pub(crate) enum PlacementEdit {
+    Prepared(Box<Candidate>),
+    Unchanged(Vec<Issue>),
+}
+
+impl PlacementEdit {
+    fn prepared(next: Candidate) -> Self {
+        Self::Prepared(Box::new(next))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_candidate(self) -> Candidate {
+        match self {
+            Self::Prepared(next) => *next,
+            Self::Unchanged(_) => panic!("expected a changed placement"),
+        }
+    }
+}
+
 impl ClipOperation {
     pub(crate) fn capture(
         &self,
@@ -136,6 +155,7 @@ impl ClipOperation {
         source: &str,
     ) -> Result<Candidate, Issue> {
         self.stage_with::<Deferred>(project, None, source)
+            .map(PlacementEdit::into_candidate)
     }
 
     /// Stage against the installed document, reusing its identity walk.
@@ -144,7 +164,7 @@ impl ClipOperation {
         project: authored::Project,
         session: Option<&ClipSession>,
         source: &str,
-    ) -> Result<Candidate, Issue> {
+    ) -> Result<PlacementEdit, Issue> {
         self.stage_with::<Deferred>(project, session, source)
     }
 
@@ -153,7 +173,7 @@ impl ClipOperation {
         mut project: authored::Project,
         session: Option<&ClipSession>,
         source: &str,
-    ) -> Result<Candidate, Issue> {
+    ) -> Result<PlacementEdit, Issue> {
         let proof = session.map(|session| &**session);
         let id = authored::PlacementId(self.placement_id);
         let at = |text| {
@@ -188,14 +208,18 @@ impl ClipOperation {
                 let muted = matches!(self.action, Action::Mute);
                 let (row, slot) = project.placement_slot(id).ok_or_else(splice::missing)?;
                 let placement = &project.tracks[row].placements[slot];
-                if placement.muted == muted {
-                    return Candidate::from_splice(project, source.to_owned());
-                }
                 let local = session.filter(|session| {
                     P::LOCAL
                         && session.last_id_for(&project).is_some()
                         && session.readback(source).is_some()
                 });
+                if placement.muted == muted {
+                    if let Some(warnings) = local.and_then(ClipSession::installed_warnings) {
+                        return Ok(PlacementEdit::Unchanged(warnings));
+                    }
+                    return Candidate::from_splice(project, source.to_owned())
+                        .map(PlacementEdit::prepared);
+                }
                 project.tracks[row].make_mut().placements[slot].muted = muted;
                 project.revision = project.revision.checked_add(1).ok_or_else(|| {
                     Issue::refusal("clip.operation", "Placement revision overflow.")
@@ -211,9 +235,10 @@ impl ClipOperation {
                     && let Some(next) =
                         Candidate::from_track_patch(&project, session, &text, row, Some(slot))
                 {
-                    return Ok(next);
+                    return Ok(PlacementEdit::prepared(next));
                 }
-                return Candidate::from_splice_reusing(project, proof, text.render(source));
+                return Candidate::from_splice_reusing(project, proof, text.render(source))
+                    .map(PlacementEdit::prepared);
             }
             (Action::MakeUnique, None, None, Some(name), None, None) => Edit::MakeClipUnique {
                 id,
@@ -234,7 +259,7 @@ impl ClipOperation {
             && let Some(session) = session
             && let Some(next) = self.local_placement(&editor, &gesture, session, source, id)
         {
-            return Ok(next);
+            return Ok(PlacementEdit::prepared(next));
         }
         let index = |doc: &authored::Project| {
             doc.tracks
@@ -256,6 +281,7 @@ impl ClipOperation {
                 Action::Mute | Action::Unmute => Err(splice::missing()),
             }
         })
+        .map(PlacementEdit::prepared)
     }
 
     fn local_placement(
@@ -273,6 +299,15 @@ impl ClipOperation {
         let before = &original.tracks[row].placements[slot];
         let staged = editor.defer_placement(gesture, session, row).ok()??;
         let next = staged.project();
+        if let Some(track) = self.track_id
+            && track != original.tracks[row].id.0
+        {
+            let to = next.tracks.iter().position(|row| row.id.0 == track)?;
+            let after = next.tracks[to].placements.last().filter(|p| p.id == id)?;
+            let changes =
+                splice::move_local_placement(readback, (row, slot), to, next, after).ok()?;
+            return Candidate::from_pair_deferred(staged, session, original, row, to, changes);
+        }
         let after = next.tracks.get(row)?.placements.get(slot)?;
         if after.id != before.id {
             return None;
@@ -449,8 +484,19 @@ impl ClipInput {
         ))
     }
 
-    fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
+    pub(crate) fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
         targets::replacement_in_session(&self.document, &self.source, path, dsl)
+    }
+
+    fn check_publication(&self, inner: &AppStateInner) -> Result<(), Issue> {
+        self.current(inner)?;
+        if !self.source.still_installed(inner) {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "The source changed. Read the current document and retry.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn commit(
@@ -460,13 +506,7 @@ impl ClipInput {
         owner: &str,
         mode: CommitMode,
     ) -> Result<bool, Issue> {
-        self.current(inner)?;
-        if !self.source.still_installed(inner) {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "The source changed. Read the current document and retry.",
-            ));
-        }
+        self.check_publication(inner)?;
         if matches!(mode, CommitMode::Structured) {
             // current() above verified the live revision and content epoch
             // under the same lock. Keep source replacement available for repair.
@@ -734,11 +774,23 @@ fn execute(
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.stamp.revision, input.stamp.epoch, provisional_edit)?;
             let session = input.document.session.take();
-            request.stage_in_session(
+            match request.stage_in_session(
                 std::mem::take(&mut input.document.project),
                 session.as_ref(),
                 &input.source,
-            )?
+            )? {
+                PlacementEdit::Prepared(next) => *next,
+                PlacementEdit::Unchanged(warnings) => {
+                    let inner = state.lock_inner();
+                    input.check_publication(&inner)?;
+                    inner.refuse_in_preview().map_err(denied)?;
+                    let mut receipt = MutationReceipt::of(&inner);
+                    receipt.publish = false;
+                    receipt.placement_id = Some(request.placement_id);
+                    receipt.warnings = WarningPage::issues(&warnings, 0);
+                    return Ok(json!(receipt));
+                }
+            }
         }
         _ => unreachable!(),
     };
@@ -820,8 +872,12 @@ pub(crate) fn apply_proposal(
     let next = input.stage_replacement(path, dsl).map_err(|e| e.message)?;
     let warnings = WarningPage::clip_edit(&next.warnings);
     let playback_gap = next.document.playback_gap.clone();
-    let changes =
-        crate::state::clip_document::changes(&input.document.project, &next.document.project);
+    let changes = next
+        .document
+        .local_changes_from(&input.document)
+        .unwrap_or_else(|| {
+            crate::state::clip_document::changes(&input.document.project, &next.document.project)
+        });
     let mut inner = state.lock_inner();
     input
         .commit(&mut inner, next, owner, CommitMode::Source)

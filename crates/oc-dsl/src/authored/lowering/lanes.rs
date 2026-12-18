@@ -484,7 +484,7 @@ pub(super) fn project(
         track_presets: plan
             .instances
             .values()
-            .map(|instance| instance.preset)
+            .map(|instance| &**instance.preset)
             .collect(),
         ids: plan.instances.keys().copied().collect(),
         inherited: BTreeMap::new(),

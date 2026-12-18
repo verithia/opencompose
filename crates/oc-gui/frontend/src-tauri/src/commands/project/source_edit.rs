@@ -69,6 +69,11 @@ impl ClipInput {
                 let old = &previous.project;
                 let new = reader.project();
                 match owner {
+                    EditOwner::Tracks(..) => None,
+                    EditOwner::Bus(i) => {
+                        let (a, b) = (old.buses.get(i)?, new.buses.get(i)?);
+                        (a.name == b.name).then_some(IdentityAnchor::Bus(a.id, b.id))
+                    }
                     EditOwner::Track(i) => {
                         let (a, b) = (old.tracks.get(i)?, new.tracks.get(i)?);
                         (a.name == b.name).then_some(IdentityAnchor::Track(a.id, b.id))

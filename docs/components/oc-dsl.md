@@ -19,16 +19,27 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   borrow the syntax of the selected row.
   For a known byte replacement, call `OwnedEditSession::refresh_splice` on
   the exact reader that supplied the span. The reader parses the containing
-  declaration, preserves untouched syntax and updates byte offsets. A changed
-  parser ID count, a second declaration or an unsupported reference change
-  can require a fresh read. Each indexed reader retains the clip-name map.
+  declaration, preserves untouched syntax and updates byte offsets. Owned
+  snapshots retain the clip-name map and store UTF-16 checkpoints and
+  comments relative to each declaration. A complete source view binds those
+  sections to absolute positions on demand.
+  A clip can grow or shrink without renumbering its siblings. The reader
+  recycles vacant parser slots separately from the session's live IDs.
+  New live IDs must be above the allocation watermark. A transfer between
+  two rows uses `refresh_track_move` to move the parser slots with the
+  placement. Both edits address the original source. Only the checked pair
+  can be published. A change to another binding requires a fresh read.
   A placement edit can reuse semantic diagnostics when the previous reader,
   edited header, pass timing and automation dependencies all permit it.
   For an edit to an existing clip, check the owned ID set against its
   previous set and retain the external name and ID. Independent note edits
   recheck local timing and transposed pitch bounds. Sample playback controls
   can reuse the report when routing, warp and gain points stay unchanged.
-  Unproven dependencies or changed warnings require the normal validators. The edit probes count parser calls
+  A bus gain or existing send level can reuse the previous route checks
+  when the receiver, tap, effects and other bindings are unchanged. Check
+  the spelling of signed zeros in effects, since undo for a bus mix only
+  stores the mix. Unproven dependencies or changed warnings require the
+  normal validators. The edit probes count parser calls
   and parsed bytes separately. A single call can consume one declaration.
 - **Shared declarations.** Clips, track rows, presets, buses and inline clips
   are held in `authored::Shared`, a copy-on-write handle. Copying a project
@@ -38,7 +49,8 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   only the owning row or clip.
 - **Source snapshots.** `OwnedEditSession` stores the exact editor text and
   syntax offsets. It can lend views only for identical text. A refresh
-  reparses one eligible declaration or declines the edit for a full read.
+  reparses one eligible declaration or both rows of a placement transfer.
+  An unsupported edit requires a full read.
   The fragment writers for tracks, placements and clips use the same
   formatting and source limits as the project writer.
 - **Proofs.** `lowering::Checked` carries one identity walk, and optionally a
@@ -51,11 +63,16 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
   when its placement value, clip and preset handles and the project clock
-  are unchanged, and its budget charges are replayed in order. Samples,
-  automation and the mixer run in full. Score validation keeps a
-  `validator::ScoreValidation` per lineage: a score track is checked again
-  unless it, every track's outline and the rest of the score are unchanged
-  and the previous pass succeeded. A failed pass discards the cache because
+  are unchanged, and its budget charges are replayed in order. The scheduler
+  passes the resolved clip, preset and placement directly to the cache.
+  Samples, automation and the mixer still run during score assembly.
+  `validator::ScoreValidation` keeps successful per-track results. When
+  track outlines are stable it checks for changes by slot. A mute can
+  remove both a performance and its generated preset. In that case the
+  validator matches remaining independent tracks by name and checks their
+  complete value, shared context and direct preset. MIDI-only tracks,
+  inserts and detector sends must recheck their dependencies when the
+  layout changes. A failed pass discards the cache because
   one diagnostic can suppress the same error on a later track. The editor
   runs one lowering per prepared candidate. `ScoreDelta::between`
   lists the score tracks an edit added, removed or changed and whether
