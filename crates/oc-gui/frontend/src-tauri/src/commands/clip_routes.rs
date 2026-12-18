@@ -8,6 +8,7 @@ use crate::state::{
     AppState,
     clip_document::{Issue, RouteFactsRead},
 };
+use oc_device_schema::clip_controls::{ControlRange, OUTPUT_GAIN_DB, SEND_LEVEL_DB};
 use oc_dsl::{
     address::{OutputSelector, RouteDestination, RouteScope, SidechainOwner},
     authored::{
@@ -199,8 +200,7 @@ fn change(
     caps: &Capabilities,
 ) -> Result<(), Issue> {
     if let Action::Gain { db } = action {
-        set_db(&mut mix.gain, db);
-        return Ok(());
+        return set_db(&mut mix.gain, db, &OUTPUT_GAIN_DB);
     }
     let mut routes = mix.routes.effective().to_vec();
     // The companion is always later, so the submitted index stays valid.
@@ -238,7 +238,11 @@ fn change(
             // Isolation can split one definition-wide send into two receivers.
             // A level edit changes the logical send without changing its destinations.
             for at in [Some(index), companion].into_iter().flatten() {
-                set_db(&mut routes.get_mut(at).ok_or_else(target)?.level, db);
+                set_db(
+                    &mut routes.get_mut(at).ok_or_else(target)?.level,
+                    db,
+                    &SEND_LEVEL_DB,
+                )?;
             }
             if routes == mix.routes.effective() {
                 return Ok(());
@@ -252,11 +256,24 @@ fn change(
     Ok(())
 }
 
-pub(super) fn set_db(level: &mut Option<Level>, db: f64) {
+/// Write one dB level after checking it against the control's schema range.
+/// An authored value outside the dial stays until the operator writes another.
+pub(super) fn set_db(
+    level: &mut Option<Level>,
+    db: f64,
+    range: &ControlRange,
+) -> Result<(), Issue> {
+    if !range.accepts(db) {
+        return Err(Issue::refusal(
+            "clip.level_range",
+            "Choose a level within the control's range.",
+        ));
+    }
     let next = Level::Db(db);
     if level.unwrap_or(Level::Db(0.0)) != next {
         *level = Some(next);
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -473,11 +490,65 @@ async fn apply_with(
     apply_with_ports(state, request, facts, None).await
 }
 
+/// The level edits a mixer fader makes on an instrument output.
+#[derive(Clone, Copy)]
+pub(super) enum MixAction {
+    Gain { db: f64 },
+    Level { index: usize, db: f64 },
+}
+
+/// How a mixer reaches an instrument definition without isolating it.
+#[derive(Clone, Copy)]
+pub(super) enum Linked {
+    Definition,
+    Placement(PlacementId),
+}
+
+/// Edit one instrument output's gain or send level for every occurrence.
+/// `guard` sees the output's mix before the change and can refuse it.
+pub(super) async fn edit_mix(
+    state: &AppState,
+    base: Base,
+    scope: Linked,
+    (clip_id, instrument_id, output_id): (ClipId, InstrumentId, Option<OutputConfigurationId>),
+    action: MixAction,
+    guard: impl FnOnce(&Project, &OutputMix) -> Result<(), Issue> + Send + 'static,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    let (placement_id, scope) = match scope {
+        Linked::Definition => (None, Scope::Definition),
+        Linked::Placement(id) => (Some(id), Scope::Linked),
+    };
+    let request = OutputEdit {
+        base,
+        scope,
+        placement_id,
+        clip_id,
+        instrument_id,
+        output_id,
+        action: match action {
+            MixAction::Gain { db } => Action::Gain { db },
+            MixAction::Level { index, db } => Action::Level { index, db },
+        },
+    };
+    let facts = read_facts(state, base)?;
+    apply_guarded(state, request, facts, None, guard).await
+}
+
 async fn apply_with_ports(
     state: &AppState,
     request: OutputEdit,
     facts: RouteFactsRead,
     ports: Option<detector::Ports>,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    apply_guarded(state, request, facts, ports, |_, _| Ok(())).await
+}
+
+async fn apply_guarded(
+    state: &AppState,
+    request: OutputEdit,
+    facts: RouteFactsRead,
+    ports: Option<detector::Ports>,
+    guard: impl FnOnce(&Project, &OutputMix) -> Result<(), Issue> + Send + 'static,
 ) -> Result<super::clip_reply::EditReply, Issue> {
     let (label, existing_destination) = match &request.action {
         Action::Add {
@@ -519,6 +590,7 @@ async fn apply_with_ports(
                     .clone()
                     .unwrap_or_default(),
             };
+            guard(project, &mix)?;
             let before = mix.clone();
             change(&mut mix, request.action, project, ids, clip, inspected.as_ref(), captured.capabilities())?;
             if mix == before {

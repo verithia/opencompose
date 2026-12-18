@@ -1,5 +1,6 @@
 use super::*;
 use crate::{commands, state::clip_document::Candidate};
+use oc_device_schema::clip_controls::Accepts;
 use oc_dsl::{
     address::RouteTap,
     authored::{ClipContent, Level, validation::BusRouteOption},
@@ -1015,4 +1016,35 @@ fn route_options_keep_the_retargeted_destination_and_reject_a_stale_base() {
             .code,
         "clip.stale"
     );
+}
+
+#[test]
+fn output_gain_and_send_levels_follow_the_schema_ranges() {
+    use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};
+    let (_dir, state) = opened(SONG);
+    let gain = |db| request(&state, json!({"kind":"gain","db":db}));
+    let level = |db| request(&state, json!({"kind":"level","index":0,"db":db}));
+    let Accepts::Within { min, max } = OUTPUT_GAIN_DB.accepts else {
+        panic!("output gain is bounded")
+    };
+    for db in [max + 0.5, min - 0.5] {
+        assert_eq!(
+            submit(&state, gain(db)).unwrap_err().code,
+            "clip.level_range"
+        );
+    }
+    let Accepts::Within { max: send_max, .. } = SEND_LEVEL_DB.accepts else {
+        panic!("send level is bounded")
+    };
+    assert_eq!(
+        submit(&state, level(send_max + 0.5)).unwrap_err().code,
+        "clip.level_range"
+    );
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(state.lock_inner().dsl_source, SONG);
+    let doc = submit(&state, gain(max)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(max)));
+    let doc = submit(&state, level(min)).unwrap();
+    assert_eq!(sends(&doc)[0].level, Some(Level::Db(min)));
 }

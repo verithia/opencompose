@@ -188,3 +188,209 @@ fn editing_one_sidechain_stream_undoes_redoes_and_reopens() {
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
 }
+
+const SONG: &str = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - duck | compression: ratio=4:1
+@bus room
+@bus feed | routes: [clip(song).x.out(main).fx(duck).sidechain1: {level: -9dB, scope: placement(a)}, master] // scoped
+@clip song
+  - x | preset: p, routes: [room: {level: -3dB}] // sends
+    C4 q // keep
+@track row
+  clip: song [0 - 1], name: a
+  clip: song [1 - 2], name: b
+  @clip hit [2 - 3] | sample: "media/hit.wav"
+"#;
+
+fn opened(source: &str, path: &std::path::Path) -> AppState {
+    install(source, path, true)
+}
+
+fn install(source: &str, path: &std::path::Path, new: bool) -> AppState {
+    let state = AppState::new();
+    let mut inner = state.lock_inner();
+    inner.audio.set_automatic_preload(false);
+    crate::commands::install_clip_project(
+        &mut inner,
+        path.to_owned(),
+        Candidate::parse(source.into()).unwrap(),
+        new,
+    )
+    .unwrap();
+    drop(inner);
+    state
+}
+
+/// Submit through the command's own entry point at the current revision.
+fn submit(state: &AppState, node: Value, change: Value) -> Result<Project, Issue> {
+    let request = {
+        let inner = state.lock_inner();
+        serde_json::from_value(json!({
+            "base": Base::capture(&inner), "node": node, "change": change,
+        }))
+        .unwrap()
+    };
+    tauri::async_runtime::block_on(apply(state, request))?;
+    Ok(state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone())
+}
+
+fn instrument(project: &Project) -> Value {
+    let clip = &project.clips[0];
+    let ClipContent::Instrument(score) = &clip.content else {
+        panic!("expected an instrument clip")
+    };
+    json!({"kind":"instrument","clip_id":clip.id,"instrument_id":score.instruments[0].id,"output_id":null})
+}
+
+fn main_mix(project: &Project) -> &OutputMix {
+    let ClipContent::Instrument(score) = &project.clips[0].content else {
+        panic!("expected an instrument clip")
+    };
+    score.instruments[0].main_mix.as_ref().unwrap()
+}
+
+#[test]
+fn instrument_faders_share_one_command_through_undo_redo_and_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Mixer.ocp");
+    let state = opened(SONG, &path);
+    let project = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let source = instrument(&project);
+    let room = json!({"kind":"bus","bus_id":project.buses[0].id});
+    let feed = json!({"kind":"bus","bus_id":project.buses[1].id});
+    let input = |index, db| json!({"kind":"input","source":source.clone(),"index":index,"db":db});
+
+    // The instrument's send at ordinal 0 feeds room, so feed cannot address it.
+    let refused = submit(&state, feed.clone(), input(0, -5.0)).unwrap_err();
+    assert_eq!(refused.code, "clip.target");
+    let refused = submit(&state, room.clone(), input(0, 13.0)).unwrap_err();
+    assert_eq!(refused.code, "clip.level_range");
+    assert_eq!(state.lock_inner().undo.total_levels(), 0);
+
+    let gain = submit(&state, source.clone(), json!({"kind":"gain","db":-4.5})).unwrap();
+    assert_eq!(main_mix(&gain).gain, Some(Level::Db(-4.5)));
+    let send = submit(&state, room.clone(), input(0, -6.0)).unwrap();
+    assert_eq!(
+        main_mix(&send).routes.effective()[0].level,
+        Some(Level::Db(-6.0))
+    );
+    // A placement-scoped sidechain edited from its receiving output keeps
+    // its scope and leaves the bus's main send alone.
+    let scoped_input = json!({"kind":"input","source":feed,"index":0,"db":-7.5});
+    assert_eq!(
+        submit(&state, room, scoped_input.clone()).unwrap_err().code,
+        "clip.target"
+    );
+    let scoped = submit(&state, source.clone(), scoped_input).unwrap();
+    let sends = scoped.buses[1].mix.routes.effective();
+    let before = project.buses[1].mix.routes.effective();
+    assert_eq!(sends[0].level, Some(Level::Db(-7.5)));
+    assert_eq!(sends[0].scope, before[0].scope);
+    assert_eq!(sends[1], before[1]);
+    assert_eq!(scoped.tracks[0].placements.len(), 3);
+    assert_eq!(scoped.clips.len(), 1);
+
+    let edited = {
+        let mut inner = state.lock_inner();
+        assert_eq!(inner.undo.total_levels(), 3);
+        let edited = inner.dsl_source.clone();
+        for comment in ["C4 q // keep", "// sends", "// scoped"] {
+            assert!(edited.contains(comment), "{comment}");
+        }
+        for _ in 0..3 {
+            inner.undo_step().unwrap();
+        }
+        assert_eq!(inner.dsl_source, SONG);
+        for _ in 0..3 {
+            inner.redo_step().unwrap();
+        }
+        assert_eq!(inner.dsl_source, edited);
+        edited
+    };
+    crate::commands::save_file_inner(None, &state).unwrap();
+    drop(state);
+    let disk = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(disk, edited);
+    let reopened = install(&disk, &path, false);
+    let project = reopened
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    assert_eq!(main_mix(&project).gain, Some(Level::Db(-4.5)));
+    assert_eq!(
+        main_mix(&project).routes.effective()[0].level,
+        Some(Level::Db(-6.0))
+    );
+    assert_eq!(
+        project.buses[1].mix.routes.effective()[0].level,
+        Some(Level::Db(-7.5))
+    );
+}
+
+#[test]
+fn inline_instrument_and_sample_outputs_have_their_own_faders() {
+    let text = format!("{SONG}  @clip lead [3 - 4]\n    - y | preset: p\n      D4 q\n");
+    let directory = tempfile::tempdir().unwrap();
+    let state = opened(&text, &directory.path().join("Inline.ocp"));
+    let project = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let mut inline = None;
+    let mut sample = None;
+    for clip in project.definitions() {
+        match &clip.content {
+            ClipContent::Instrument(score) if clip.name == "lead" => {
+                inline = Some((clip.id, score.instruments[0].id));
+            }
+            ClipContent::Sample(_) => sample = Some(clip.id),
+            _ => {}
+        }
+    }
+    let (clip, part) = inline.unwrap();
+    let node = json!({"kind":"instrument","clip_id":clip,"instrument_id":part,"output_id":null});
+    let project = submit(&state, node, json!({"kind":"gain","db":-2.0})).unwrap();
+    let lead = project.definitions().find(|c| c.id == clip).unwrap();
+    let ClipContent::Instrument(score) = &lead.content else {
+        panic!("expected the inline instrument")
+    };
+    let mix = score.instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(-2.0)));
+
+    let sample = sample.unwrap();
+    let node = json!({"kind":"sample","clip_id":sample});
+    let project = submit(&state, node.clone(), json!({"kind":"gain","db":-6.0})).unwrap();
+    let hit = project.definitions().find(|c| c.id == sample).unwrap();
+    let ClipContent::Sample(hit) = &hit.content else {
+        panic!("expected the sample")
+    };
+    assert_eq!(hit.mix.gain, Some(Level::Db(-6.0)));
+    assert_eq!(
+        hit.gain, None,
+        "the output fader leaves the clip's own gain alone"
+    );
+    let source = state.lock_inner().dsl_source.clone();
+    assert!(source.contains("vol: -6dB"), "{source}");
+    let input =
+        json!({"kind":"input","source":{"kind":"sample","clip_id":sample},"index":0,"db":0});
+    assert_eq!(submit(&state, node, input).unwrap_err().code, "clip.target");
+}

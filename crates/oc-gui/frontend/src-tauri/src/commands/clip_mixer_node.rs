@@ -1,6 +1,9 @@
-//! Receiving mixer nodes expose each authored send without changing source gain.
+//! Every mixer fader is one typed edit of the authored node it shows: a node's
+//! own output gain, or one incoming send addressed by its source and ordinal.
+//! Instrument outputs reuse the clip output operation, so the mixer and the
+//! clip editor share one rule for definition sends and isolation.
 use super::{
-    clip_routes::set_db,
+    clip_routes::{self, set_db},
     clip_scoped::{Base, definition, publication, target},
     shared::run_blocking,
 };
@@ -11,10 +14,12 @@ use crate::{
         clip_document::{Candidate, Issue, RouteFactsRead},
     },
 };
+use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};
 use oc_dsl::{
-    address::{RouteDestination, SidechainOwner},
+    address::{OutputSelector, RouteDestination, SidechainOwner},
     authored::{
-        AuthoredRoutes, BusId, ClipContent, ClipId, Master, Project,
+        AuthoredRoutes, BusId, ClipContent, ClipId, InstrumentId, Master, OutputConfigurationId,
+        OutputMix, PlacedContent, Project,
         validation::{Capabilities, Severity},
     },
 };
@@ -28,21 +33,40 @@ pub(crate) struct MixerNodeEdit {
     change: Change,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Node {
     Master {},
-    Bus { bus_id: BusId },
+    Bus {
+        bus_id: BusId,
+    },
+    Instrument {
+        clip_id: ClipId,
+        instrument_id: InstrumentId,
+        output_id: Option<OutputConfigurationId>,
+    },
+    Sample {
+        clip_id: ClipId,
+    },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Source {
-    Bus { bus_id: BusId },
-    Sample { clip_id: ClipId },
+    Bus {
+        bus_id: BusId,
+    },
+    Sample {
+        clip_id: ClipId,
+    },
+    Instrument {
+        clip_id: ClipId,
+        instrument_id: InstrumentId,
+        output_id: Option<OutputConfigurationId>,
+    },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
     Gain {
@@ -55,6 +79,56 @@ enum Change {
     },
 }
 
+/// The instrument output a request edits, with the clip output action.
+struct InstrumentEdit {
+    clip_id: ClipId,
+    instrument_id: InstrumentId,
+    output_id: Option<OutputConfigurationId>,
+    action: clip_routes::MixAction,
+    receiver: Option<Node>,
+}
+
+impl MixerNodeEdit {
+    fn instrument(&self) -> Option<InstrumentEdit> {
+        match (self.node, self.change) {
+            (
+                Node::Instrument {
+                    clip_id,
+                    instrument_id,
+                    output_id,
+                },
+                Change::Gain { db },
+            ) => Some(InstrumentEdit {
+                clip_id,
+                instrument_id,
+                output_id,
+                action: clip_routes::MixAction::Gain { db },
+                receiver: None,
+            }),
+            (
+                node,
+                Change::Input {
+                    source:
+                        Source::Instrument {
+                            clip_id,
+                            instrument_id,
+                            output_id,
+                        },
+                    index,
+                    db,
+                },
+            ) => Some(InstrumentEdit {
+                clip_id,
+                instrument_id,
+                output_id,
+                action: clip_routes::MixAction::Level { index, db },
+                receiver: Some(node),
+            }),
+            _ => None,
+        }
+    }
+}
+
 fn bus(project: &Project, id: BusId) -> Result<usize, Issue> {
     project
         .buses
@@ -63,34 +137,123 @@ fn bus(project: &Project, id: BusId) -> Result<usize, Issue> {
         .ok_or_else(target)
 }
 
-fn selected_receiver(destination: &RouteDestination, bus: Option<&str>) -> bool {
-    match destination {
-        RouteDestination::Master
-        | RouteDestination::Sidechain {
-            owner: SidechainOwner::Master,
-            ..
-        } => bus.is_none(),
-        RouteDestination::Bus(name)
-        | RouteDestination::Sidechain {
-            owner: SidechainOwner::Bus(name),
-            ..
-        } => bus == Some(name.as_str()),
-        _ => false,
+/// The node whose inputs a request edits, resolved to authored names.
+enum Receiver {
+    Master,
+    Bus(String),
+    Clip {
+        clip: String,
+        instrument: String,
+        output: OutputSelector,
+    },
+}
+
+impl Receiver {
+    fn of(project: &Project, node: Node) -> Result<Self, Issue> {
+        match node {
+            Node::Master {} => Ok(Self::Master),
+            Node::Bus { bus_id } => {
+                Ok(Self::Bus(project.buses[bus(project, bus_id)?].name.clone()))
+            }
+            Node::Instrument {
+                clip_id,
+                instrument_id,
+                output_id,
+            } => {
+                let clip = project
+                    .definitions()
+                    .find(|clip| clip.id == clip_id)
+                    .ok_or_else(target)?;
+                let ClipContent::Instrument(score) = &clip.content else {
+                    return Err(target());
+                };
+                let part = score
+                    .instruments
+                    .iter()
+                    .find(|part| part.id == instrument_id)
+                    .ok_or_else(target)?;
+                let output = match output_id {
+                    None => OutputSelector::Main,
+                    Some(id) => score
+                        .outputs
+                        .iter()
+                        .find(|output| output.id == id && output.instrument == instrument_id)
+                        .ok_or_else(target)?
+                        .selector
+                        .clone(),
+                };
+                Ok(Self::Clip {
+                    clip: clip.name.clone(),
+                    instrument: part.name.clone(),
+                    output,
+                })
+            }
+            Node::Sample { .. } => Err(target()),
+        }
+    }
+
+    fn selects(&self, destination: &RouteDestination) -> bool {
+        match (self, destination) {
+            (
+                Self::Master,
+                RouteDestination::Master
+                | RouteDestination::Sidechain {
+                    owner: SidechainOwner::Master,
+                    ..
+                },
+            ) => true,
+            (
+                Self::Bus(bus),
+                RouteDestination::Bus(name)
+                | RouteDestination::Sidechain {
+                    owner: SidechainOwner::Bus(name),
+                    ..
+                },
+            ) => bus == name,
+            (
+                Self::Clip {
+                    clip,
+                    instrument,
+                    output,
+                },
+                RouteDestination::Sidechain {
+                    owner:
+                        SidechainOwner::Clip {
+                            clip: to_clip,
+                            instrument: to_instrument,
+                            output: to_output,
+                        },
+                    ..
+                },
+            ) => {
+                clip == to_clip
+                    && instrument == to_instrument
+                    && (output == to_output || (output.is_main_port() && to_output.is_main_port()))
+            }
+            _ => false,
+        }
+    }
+
+    fn receives(&self, routes: &AuthoredRoutes, index: usize) -> Result<(), Issue> {
+        let send = routes.effective().get(index).ok_or_else(target)?;
+        if self.selects(&send.destination) {
+            Ok(())
+        } else {
+            Err(target())
+        }
     }
 }
 
 fn edit_level(
     routes: &mut AuthoredRoutes,
-    bus: Option<&str>,
+    receiver: &Receiver,
     index: usize,
     db: f64,
 ) -> Result<bool, Issue> {
-    let send = routes.effective().get(index).ok_or_else(target)?;
-    if !selected_receiver(&send.destination, bus) {
-        return Err(target());
-    }
+    receiver.receives(routes, index)?;
+    let send = &routes.effective()[index];
     let mut level = send.level;
-    set_db(&mut level, db);
+    set_db(&mut level, db, &SEND_LEVEL_DB)?;
     if send.level == level {
         return Ok(false);
     }
@@ -110,58 +273,82 @@ fn stage(
     request: MixerNodeEdit,
     capabilities: &Capabilities,
 ) -> Result<Option<Candidate>, Issue> {
-    let receiver = match request.node {
-        Node::Master {} => None,
-        Node::Bus { bus_id } => Some(bus(&project, bus_id)?),
-    };
-    let (owner, key, changed) = match request.change {
-        Change::Gain { db } => {
-            if let Some(index) = receiver {
-                let gain = &mut project.buses[index].mix.gain;
-                let old = *gain;
-                set_db(gain, db);
-                (MixOwner::Bus(index), "vol", *gain != old)
-            } else {
-                let previous = project.master.as_ref().and_then(|master| master.gain);
-                let mut next = previous;
-                set_db(&mut next, db);
-                if next != previous {
-                    project
-                        .master
-                        .get_or_insert_with(|| Master {
-                            gain: None,
-                            loudness: None,
-                            effects: vec![],
-                        })
-                        .gain = next;
-                }
-                (MixOwner::Master, "vol", next != previous)
-            }
+    let (owner, key, changed) = match (request.node, request.change) {
+        (Node::Sample { clip_id }, Change::Gain { db }) => {
+            let ordinal = sample_ordinal(&project, clip_id)?;
+            let gain = &mut sample_mix(&mut project, clip_id)?.gain;
+            let old = *gain;
+            set_db(gain, db, &OUTPUT_GAIN_DB)?;
+            (MixOwner::Sample(ordinal), "vol", *gain != old)
         }
-        Change::Input { source, index, db } => {
-            let destination = receiver.map(|i| project.buses[i].name.clone());
-            let destination = destination.as_deref();
+        (Node::Bus { bus_id }, Change::Gain { db }) => {
+            let index = bus(&project, bus_id)?;
+            let gain = &mut project.buses[index].mix.gain;
+            let old = *gain;
+            set_db(gain, db, &OUTPUT_GAIN_DB)?;
+            (MixOwner::Bus(index), "vol", *gain != old)
+        }
+        (Node::Master {}, Change::Gain { db }) => {
+            let previous = project.master.as_ref().and_then(|master| master.gain);
+            let mut next = previous;
+            set_db(&mut next, db, &OUTPUT_GAIN_DB)?;
+            if next != previous {
+                project
+                    .master
+                    .get_or_insert_with(|| Master {
+                        gain: None,
+                        loudness: None,
+                        effects: vec![],
+                    })
+                    .gain = next;
+            }
+            (MixOwner::Master, "vol", next != previous)
+        }
+        (Node::Instrument { .. }, Change::Gain { .. }) => return Err(target()),
+        (node, Change::Input { source, index, db }) => {
+            let receiver = Receiver::of(&project, node)?;
             let (owner, routes) = match source {
                 Source::Bus { bus_id } => {
                     let bus = bus(&project, bus_id)?;
                     (MixOwner::Bus(bus), &mut project.buses[bus].mix.routes)
                 }
                 Source::Sample { clip_id } => {
-                    let ordinal = project
-                        .definitions()
-                        .position(|clip| clip.id == clip_id)
-                        .ok_or_else(target)?;
-                    let ClipContent::Sample(sample) =
-                        &mut definition(&mut project, clip_id)?.content
-                    else {
-                        return Err(target());
-                    };
-                    (MixOwner::Sample(ordinal), &mut sample.mix.routes)
+                    let ordinal = sample_ordinal(&project, clip_id)?;
+                    (
+                        MixOwner::Sample(ordinal),
+                        &mut sample_mix(&mut project, clip_id)?.routes,
+                    )
                 }
+                Source::Instrument { .. } => return Err(target()),
             };
-            (owner, "routes", edit_level(routes, destination, index, db)?)
+            (owner, "routes", edit_level(routes, &receiver, index, db)?)
         }
     };
+    publishable(project, text, capabilities, owner, key, changed)
+}
+
+fn sample_ordinal(project: &Project, clip_id: ClipId) -> Result<usize, Issue> {
+    project
+        .definitions()
+        .position(|clip| clip.id == clip_id)
+        .ok_or_else(target)
+}
+
+fn sample_mix(project: &mut Project, clip_id: ClipId) -> Result<&mut OutputMix, Issue> {
+    match &mut definition(project, clip_id)?.content {
+        ClipContent::Sample(sample) => Ok(&mut sample.mix),
+        _ => Err(target()),
+    }
+}
+
+fn publishable(
+    mut project: Project,
+    text: &str,
+    capabilities: &Capabilities,
+    owner: MixOwner,
+    key: &str,
+    changed: bool,
+) -> Result<Option<Candidate>, Issue> {
     if !changed {
         return Ok(None);
     }
@@ -188,6 +375,16 @@ pub(crate) async fn clip_edit_mixer_node(
     request: MixerNodeEdit,
     state: tauri::State<'_, AppState>,
 ) -> Result<super::clip_reply::EditReply, Issue> {
+    apply(&state, request).await
+}
+
+async fn apply(
+    state: &AppState,
+    request: MixerNodeEdit,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    if let Some(edit) = request.instrument() {
+        return edit_instrument(state, request.base, edit).await;
+    }
     let base = request.base;
     let label = match request.change {
         Change::Gain { .. } => "Edit mixer gain",
@@ -211,6 +408,53 @@ pub(crate) async fn clip_edit_mixer_node(
     base.check(&inner)?;
     facts.check(&inner)?;
     base.publish(&mut inner, next, label)
+}
+
+/// A shared definition is edited as itself; an inline clip through the one
+/// placement that holds it. Either way every occurrence hears the change.
+fn instrument_scope(project: &Project, clip_id: ClipId) -> Result<clip_routes::Linked, Issue> {
+    if project.clips.iter().any(|clip| clip.id == clip_id) {
+        return Ok(clip_routes::Linked::Definition);
+    }
+    project
+        .tracks
+        .iter()
+        .flat_map(|row| &row.placements)
+        .find(|p| matches!(&p.content, PlacedContent::Inline(c) if c.id == clip_id))
+        .map(|p| clip_routes::Linked::Placement(p.id))
+        .ok_or_else(target)
+}
+
+async fn edit_instrument(
+    state: &AppState,
+    base: Base,
+    edit: InstrumentEdit,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    let scope = {
+        let inner = state.lock_inner();
+        base.check(&inner)?;
+        instrument_scope(
+            &inner.authored.as_ref().ok_or_else(target)?.project,
+            edit.clip_id,
+        )?
+    };
+    let receiver = edit.receiver;
+    let index = match edit.action {
+        clip_routes::MixAction::Level { index, .. } => Some(index),
+        clip_routes::MixAction::Gain { .. } => None,
+    };
+    clip_routes::edit_mix(
+        state,
+        base,
+        scope,
+        (edit.clip_id, edit.instrument_id, edit.output_id),
+        edit.action,
+        move |project, mix| match (receiver, index) {
+            (Some(node), Some(index)) => Receiver::of(project, node)?.receives(&mix.routes, index),
+            _ => Ok(()),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
