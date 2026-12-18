@@ -788,10 +788,10 @@ impl AppStateInner {
         let delta = (current.playback_gap.is_none()
             && next.document.playback_gap.is_none()
             && self.mixer_touch.is_none()
-            && !self
+            && self
                 .transaction
                 .as_ref()
-                .is_some_and(|batch| batch.dsl_source == next.source))
+                .is_none_or(|batch| batch.dsl_source != next.source))
         .then(|| ScoreDelta::between(&self.project, &next.score));
         let transposition = if let Some(delta) = delta.as_ref().filter(|delta| !delta.global) {
             let dirty: std::collections::HashSet<_> =

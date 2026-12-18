@@ -346,11 +346,7 @@ fn apply_layout<T, P>(
 }
 
 pub(crate) fn same_position(a: &Position, b: &Position) -> bool {
-    a.bar == b.bar
-        && a.beat == b.beat
-        && a.subdivision == b.subdivision
-        && a.exact == b.exact
-        && a.authored == b.authored
+    a.same_spelling(b)
 }
 fn at(a: &Option<Position>, b: &Option<Position>) -> bool {
     match (a, b) {

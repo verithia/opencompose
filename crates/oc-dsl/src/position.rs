@@ -124,6 +124,16 @@ impl PartialEq for Position {
 }
 
 impl Position {
+    /// Compare exact authored coordinates, including the spelling that two
+    /// musically equivalent positions can represent differently.
+    pub fn same_spelling(&self, other: &Self) -> bool {
+        self.bar == other.bar
+            && self.beat == other.beat
+            && self.subdivision == other.subdivision
+            && self.exact == other.exact
+            && self.authored == other.authored
+    }
+
     /// A meter-independent key used to compare legacy resolved subdivisions
     /// with an equivalent authored expression after a canonical round trip.
     /// Both sides use the default 4/4 meter; equal expressions share their

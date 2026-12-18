@@ -1963,3 +1963,17 @@ fn same_row_history_refreshes_the_published_source_and_keeps_the_local_reader() 
         assert_eq!(full.score, inner.project);
     }
 }
+
+#[test]
+fn a_forged_history_step_cannot_change_swing_outside_the_refreshed_row() {
+    let source = SONG.replace("@project \"Duet\"", "@project \"Duet\" | swing: 0%");
+    let doc = Candidate::parse(source.clone()).unwrap().document;
+    let mut project = doc.project.clone();
+    project.tracks[0].make_mut().placements[0].muted = true;
+    let text = source.replace("name: first", "name: first, mute");
+    assert!(Candidate::replay_local(&doc, &source, &project, &text).is_some());
+    assert_eq!(project.clock.swing.unwrap().to_bits(), 0.0f64.to_bits());
+    project.clock.swing = Some(-0.0);
+    assert!(Candidate::replay_local(&doc, &source, &project, &text).is_none());
+    assert!(history::prepare_step(&doc, &source, project, text).is_err());
+}

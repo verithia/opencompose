@@ -402,6 +402,7 @@ impl SessionProof {
         };
         let a = &self.checked;
         a.same_unshared(project)
+            && a.same_metadata_spelling(project)
             && retained(&a.clips, &project.clips, clip)
             && retained(&a.tracks, &project.tracks, track)
             && retained(&a.presets, &project.presets, None)
@@ -449,6 +450,82 @@ impl Project {
             && self.tracks == project.tracks
             && self.presets == project.presets
             && self.buses == project.buses
+    }
+
+    // The caller has checked ordinary equality. Only position aliases and
+    // signed zero can still change the canonical spelling of these fields.
+    fn same_metadata_spelling(&self, other: &Self) -> bool {
+        fn level_sign(level: Level) -> bool {
+            match level {
+                Level::Db(v) | Level::Percent(v) => v.is_sign_negative(),
+                Level::Silence => false,
+            }
+        }
+        fn signs(value: &Value) -> (bool, bool) {
+            match value {
+                Value::Number(n)
+                | Value::Cents(n)
+                | Value::Hertz(n)
+                | Value::Kilohertz(n)
+                | Value::Semitones(n)
+                | Value::TruePeak(n) => (n.is_sign_negative(), false),
+                Value::Level(l) => (level_sign(*l), false),
+                Value::Ratio(a, b) => (a.is_sign_negative(), b.is_sign_negative()),
+                Value::Band {
+                    gain,
+                    frequency: BandFrequency::Hertz(v) | BandFrequency::Kilohertz(v),
+                } => (level_sign(*gain), v.is_sign_negative()),
+                Value::Seconds(_) | Value::Bool(_) | Value::Symbol(_) | Value::Text(_) => {
+                    (false, false)
+                }
+            }
+        }
+        let a = &self.clock;
+        let b = &other.clock;
+        a.swing.map(f64::to_bits) == b.swing.map(f64::to_bits)
+            && a.tempo.map(f64::to_bits) == b.tempo.map(f64::to_bits)
+            && a.tempo_map.iter().zip(&b.tempo_map).all(|(a, b)| {
+                a.position.same_spelling(&b.position)
+                    && a.offset_quarters.to_bits() == b.offset_quarters.to_bits()
+                    && a.bpm.to_bits() == b.bpm.to_bits()
+            })
+            && a.time_sig_map
+                .iter()
+                .zip(&b.time_sig_map)
+                .all(|(a, b)| a.position.same_spelling(&b.position))
+            && a.key_map
+                .iter()
+                .zip(&b.key_map)
+                .all(|(a, b)| a.position.same_spelling(&b.position))
+            && self.sections.iter().zip(&other.sections).all(|(a, b)| {
+                a.pass.start.same_spelling(&b.pass.start) && a.pass.end.same_spelling(&b.pass.end)
+            })
+            && self
+                .markers
+                .iter()
+                .zip(&other.markers)
+                .all(|(a, b)| a.position.same_spelling(&b.position))
+            && self.master.iter().zip(&other.master).all(|(a, b)| {
+                a.loudness.map(f64::to_bits) == b.loudness.map(f64::to_bits)
+                    && a.gain.map(level_sign) == b.gain.map(level_sign)
+                    && a.effects.iter().zip(&b.effects).all(|(a, b)| {
+                        a.attributes
+                            .iter()
+                            .zip(&b.attributes)
+                            .all(|(a, b)| signs(&a.1) == signs(&b.1))
+                    })
+            })
+            && self
+                .controls
+                .links
+                .iter()
+                .zip(&other.controls.links)
+                .all(|(a, b)| {
+                    a.targets
+                        .iter()
+                        .zip(&b.targets)
+                        .all(|(a, b)| a.amount.as_ref().map(signs) == b.amount.as_ref().map(signs))
+                })
     }
 
     fn same_unshared(&self, project: &Project) -> bool {

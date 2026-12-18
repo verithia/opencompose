@@ -35,6 +35,7 @@ pub enum Stage {
     ScoreUnit,
 }
 
+#[cfg(debug_assertions)]
 const STAGES: usize = 10;
 
 /// Totals recorded by one [`Scope`].
@@ -52,6 +53,7 @@ pub struct Counts {
     pub score_units: usize,
 }
 
+#[cfg(debug_assertions)]
 impl Counts {
     fn from_array(values: [usize; STAGES]) -> Self {
         let [
