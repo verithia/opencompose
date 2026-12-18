@@ -67,7 +67,12 @@ function apply(events: Event[], change: Change) {
     const index = events.findIndex(e => e.id === op.event_id);
     if (index < 0) throw { code: "clip.target", message: "missing event" };
     const sound = events[index].kind.Notes ?? events[index].kind.Hits!;
-    if (op.action === "delete") { events.splice(index, 1); continue; }
+    if (op.action === "delete") {
+      const keys = events[index].kind.Notes?.pitches ?? events[index].kind.Hits!.pads;
+      if (op.member === undefined || keys.length === 1) events.splice(index, 1);
+      else keys.splice(op.member, 1);
+      continue;
+    }
     if (op.pitch != null) events[index].kind.Notes!.pitches[op.member] = pitch(op.pitch);
     if (op.pad != null) events[index].kind.Hits!.pads[op.member] = op.pad;
     if (op.start) events[index].position = position(op.start);
@@ -254,6 +259,25 @@ it("previews a gesture during a pending write and sends it afterwards on the pub
   expect(grid.querySelector(".ce-dragged")).toBeNull();
 });
 
+it("applies consecutive queued drags of the same note to its new position", async () => {
+  const { drag } = board();
+  let finish!: () => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementationOnce((command, args) => new Promise(resolve => {
+    finish = () => resolve(fallback(command, args));
+  }));
+  const c4 = button(/^C4 ·/);
+  drag(c4, [0.1, 60], [1.1, 60]);
+  drag(c4, [0.1, 60], [1.1, 60]);
+  finish();
+  await settled(3);
+  expect(requests.map(request => request.change)).toEqual([
+    { action: "update", event_id: 20, member: 0, start: "1q" },
+    { action: "update", event_id: 20, member: 0, start: "2q" },
+  ]);
+  expect(upper()[0].start).toBe("2q");
+});
+
 it("drops queued gestures when the pending write is refused and leaves no ghost", async () => {
   const { grid, drag } = board();
   model.refuse = 1;
@@ -266,6 +290,29 @@ it("drops queued gestures when the pending write is refused and leaves no ghost"
   expect(store.documentRevision()).toBe(1);
   expect(errors).toHaveBeenCalledWith("Refused");
   expect(upper()[0].start).toBe("0q");
+});
+
+it("drops a queued drag when a chord deletion changes its member indices", async () => {
+  const chord = model.parts.get(10)![0].kind.Notes!;
+  chord.pitches = [pitch(60), pitch(62), pitch(65)];
+  model.parts.get(10)!.splice(1);
+  await store.initProject();
+  store.selectPlacement(3);
+  const { grid, drag } = board();
+  let finish!: () => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementationOnce((command, args) => new Promise(resolve => {
+    finish = () => resolve(fallback(command, args));
+  }));
+  drag(button(/^C4 ·/), [0.1, 60], [0.1, 60], 2);
+  drag(button(/^D4 ·/), [0.1, 62], [0.1, 64]);
+  expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(1);
+  finish();
+  await waitFor(() => expect(grid.querySelector(".ce-ghost")).toBeNull());
+  expect(requests.map(request => request.change)).toEqual([
+    { action: "batch", changes: [{ action: "delete", event_id: 20, member: 0 }] },
+  ]);
+  expect(model.parts.get(10)![0].kind.Notes!.pitches).toEqual([pitch(62), pitch(65)]);
 });
 
 it("submits nothing when the pointer is cancelled and dims only the dragged originals", async () => {
@@ -327,6 +374,17 @@ it("trims a note from its left edge, keeping its end, and never below one grid s
   expect(requests[1].change).toEqual({ action: "update", event_id: 22, member: 0, start: "11/4q", duration: "1/4q" });
   await settled(3);
   expect(upper()[2]).toEqual({ midi: 62, start: "11/4q", gate: { num: 1, den: 4 } });
+});
+
+it("keeps a sub-grid note at clip start in place when its left edge cannot move", async () => {
+  model.parts.get(10)![0].kind.Notes!.performance.duration = { num: 1, den: 16 };
+  await store.initProject();
+  store.selectPlacement(3);
+  const { grid, drag } = board();
+  drag(button(/^C4 ·/).querySelector(".ce-resize-start")!, [0.01, 60], [0.5, 60]);
+  expect(grid.querySelector(".ce-ghost")).toBeNull();
+  expect(requests).toHaveLength(0);
+  expect(upper()[0]).toEqual({ midi: 60, start: "0q", gate: { num: 1, den: 16 } });
 });
 
 it("selects a key's notes with Shift and auditions a pressed key through the preview path", async () => {

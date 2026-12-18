@@ -374,18 +374,21 @@ export function ClipRoll(props: Props) {
     }
   }
   createEffect(on(() => store.clipMenuPending(), pending => { if (!pending && queue.length) queueMicrotask(pump); }));
-  // Identities survive ordinary edits. Isolating a placement copies every
-  // event in order, so an unchanged event count maps a note by position.
+  // Events retain their IDs, but deleting or splitting a chord can shift its
+  // member ordinals. An ordinal is safe only with unchanged membership.
+  // Isolating a placement copies events in order under a new part ID.
   function resolve(notes: Note[]) {
     const part = props.part;
+    const partId = part.id, eventCount = part.events.length;
     const captured = notes.map(note => ({ note, index: part.events.findIndex(e => e.id === note.event) }));
     return () => {
       const current = roll().notes, events = props.part.events;
+      const copied = props.part.id !== partId && events.length === eventCount;
       const found: Note[] = [];
       for (const { note, index } of captured) {
         const find = (event: number) => current.find(n => n.event === event && n.member === note.member);
-        const match = find(note.event) ?? (events.length === part.events.length && events[index] ? find(events[index].id) : undefined);
-        if (!match) return;
+        const match = find(note.event) ?? (copied && events[index] ? find(events[index].id) : undefined);
+        if (!match || match.count !== note.count) return;
         found.push(match);
       }
       return found;

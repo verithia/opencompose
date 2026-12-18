@@ -219,8 +219,20 @@ export function createRollGestures<N extends Sound>(editor: {
     const later = editor.resolve(group);
     const measured = (n: N) => edge === "end" ? n.duration : n.start;
     const exact = (n: N) => edge === "end" ? n.exactDuration : n.exactStart;
-    const first = group.reduce((min, n) => measured(n) < measured(min) ? n : min);
-    const shortest = group.reduce((min, n) => n.duration < min.duration ? n : min);
+    function limit(delta: QuarterFraction, notes: N[]) {
+      const first = notes.reduce((min, n) => measured(n) < measured(min) ? n : min);
+      const low = combineQuarters(edge === "end" ? step : zero, exact(first), -1n);
+      let result = compare(delta, low) < 0 ? low : delta;
+      if (edge === "start") {
+        const shortest = notes.reduce((min, n) => n.duration < min.duration ? n : min);
+        // An authored sub-grid note can grow, but it never has to cross
+        // the clip start to satisfy a newly selected grid.
+        const slack = combineQuarters(shortest.exactDuration, step, -1n);
+        const high = slack.num < 0n ? zero : slack;
+        if (compare(result, high) > 0) result = high;
+      }
+      return result.num ? result : undefined;
+    }
     let plan: { delta?: QuarterFraction; dy: number } | undefined;
     start(e, edge ? "ew-resize" : "move", (hit, x, y) => {
       plan = undefined;
@@ -230,16 +242,7 @@ export function createRollGestures<N extends Sound>(editor: {
       let delta: QuarterFraction | undefined;
       if (dx) {
         const target = snapQuarterToGrid(measured(note) + dx, division);
-        delta = combineQuarters({ num: BigInt(Math.round(target * division)), den }, exact(note), -1n);
-        // Keep every onset at or after the clip start and every gate at
-        // least one grid step long, preserving the group's exact offsets.
-        const low = combineQuarters(edge === "end" ? step : zero, exact(first), -1n);
-        if (compare(delta, low) < 0) delta = low;
-        if (edge === "start") {
-          const high = combineQuarters(shortest.exactDuration, step, -1n);
-          if (compare(delta, high) > 0) delta = high;
-        }
-        if (!delta.num) delta = undefined;
+        delta = limit(combineQuarters({ num: BigInt(Math.round(target * division)), den }, exact(note), -1n), group);
       }
       if (!delta && !dy) { preview([]); return; }
       const shift = delta ? quarters(delta) : 0;
@@ -256,18 +259,20 @@ export function createRollGestures<N extends Sound>(editor: {
     }, () => {
       if (!plan) return;
       const { delta, dy } = plan;
-      if (edge && delta) setBrush(combineQuarters(note.exactDuration, delta, edge === "end" ? 1n : -1n));
       return () => {
         const current = later();
         if (!current) return;
+        // A queued edit may have changed the legal range before this write.
+        const bounded = delta && limit(delta, current);
+        if (edge && bounded) setBrush(combineQuarters(current[0].exactDuration, bounded, edge === "end" ? 1n : -1n));
         const { lanes: rows, indices: index } = editor.roll();
         const edits: { note: N; patch: ClipNoteUpdate }[] = [];
         for (const n of current) {
           const lane = rows[index.get(n.lane)! + dy];
           const patch = lane == null ? undefined : editor.moveKey(n, lane);
           if (!patch) return;
-          if (delta && edge !== "end") patch.start = quarterText(combineQuarters(n.exactStart, delta), den);
-          if (delta && edge) patch.duration = quarterText(combineQuarters(n.exactDuration, delta, edge === "end" ? 1n : -1n), den);
+          if (bounded && edge !== "end") patch.start = quarterText(combineQuarters(n.exactStart, bounded), den);
+          if (bounded && edge) patch.duration = quarterText(combineQuarters(n.exactDuration, bounded, edge === "end" ? 1n : -1n), den);
           edits.push({ note: n, patch });
         }
         return settle(edits);
