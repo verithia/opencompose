@@ -274,6 +274,12 @@ Opening, replacing or recovering a document can supply a complete snapshot.
 During a drag, the editor moves a local preview. Release submits one operation
 for all selected notes in the gesture.
 
+The automation editor reuses the drawn curve during a drag. While the
+edited anchor keeps its time order, it recomputes the bounded chunk that
+contains the anchor and the preceding chunk if they share that endpoint.
+A change in time order uses the full curve projector. Release submits
+one anchor edit.
+
 The DSL editor indexes highlighted lines in groups of 128. An accepted
 reply on the exact base identifies the affected ranges in UTF-16 units.
 Repaint their complete lines and keep the DOM nodes between disjoint edits.
@@ -536,6 +542,11 @@ placement's origin and crop to its pass and offset. Their sampler reuses
 bounded scratch from counting visible events and can replay timing for
 larger parts.
 
+Automation thumbnails place their dots in screen coordinates after mapping
+the authored timing into the placement's pass. Dense passages and repeated
+passes share a bounded marker budget. The editor's curve and playback retain
+the authored points and timing.
+
 The piano roll retains note buttons within a document by event ID, member ordinal and
 chord size. Unchanged display values keep their DOM attributes, while
 keyboard and pointer handlers read each note's current timing and address.
@@ -599,8 +610,12 @@ identity evidence. `state::clip_document::history` verifies both ends of a
 local step before installation and restores the target identities even when
 canonical text matches. Its `checkpoints` module selects replay bases and
 verifies the [adjacent checkpoint fallback](#desktop-edit-publications)
-before the journal head can use it. The scoped delta tests cover corrupt
-endpoints, signed-zero values and a move across untouched declarations.
+before the journal head can use it. Scoped replay composes the replacement
+fragments directly from checked UTF-8 spans of the original source. Inline
+placements with the same immutable clip handle reuse that body during
+comparison. Detached and legacy entries keep their existing replay checks
+and fallback. The scoped delta tests cover corrupt endpoints, signed-zero
+values and a move across untouched declarations.
 
 The first provisional edit prepares one typed reverse change for the
 journal entry and the description-free rollback entry. The batch tracks the

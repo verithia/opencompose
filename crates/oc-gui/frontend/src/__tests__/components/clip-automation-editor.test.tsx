@@ -6,6 +6,7 @@ import { i18n } from "../../stores/i18n";
 import { store } from "../../stores/project";
 import type { ClipAutomationEdit, ClipBase, ClipScope } from "../../stores/projectApi";
 import { projectClock } from "../../utils/projectClock";
+import * as automationRow from "../../utils/automationRow";
 import { synthPointer } from "../helpers/synthRange";
 import { invokeMock, makeSnapshot } from "../setup";
 
@@ -218,6 +219,93 @@ it("draws a dense envelope's off-stride spike without mounting every anchor", ()
   const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d")!;
   // The master level's range scales the graph, so +12 dB sits 72/84 of the way up.
   expect(path).toMatch(/L2\.22,28\.57/);
+});
+
+it("holds from the first resolved time and keeps a later elapsed anchor in view", () => {
+  const snapshot = structuredClone(arrangement(2));
+  snapshot.project.properties.tempo = 120;
+  const [elapsed, musical] = snapshot.authored.project.clips[0].content.Automation.points;
+  elapsed.position = { ...anchorPosition(0), authored: "4s", exact: {
+    ...anchorPosition(0).exact, has_time: true, time: { mantissa: 4, scale: 0 },
+  } };
+  elapsed.value = { Level: { Db: 12 } };
+  musical.value = { Level: { Db: -12 } };
+  store.applyPreviewSnapshot(snapshot);
+
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  const late = button("Anchor at 4s"), early = button("Anchor at 2q");
+  const path = () => graph.querySelector(".ce-envelope-line")!.getAttribute("d");
+  const initial = path();
+  expect(initial).toMatch(/^M0,85\.71\d*L200\.00,85\.71L800\.00,28\.57H800$/);
+  expect(late.style.left).toBe("100%");
+  expect(early.style.left).toBe("25%");
+  expect(late).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(late, { key: "ArrowRight" });
+  expect(early).toHaveFocus(); // Navigation follows the authored order.
+
+  synthPointer(late, "pointerdown", 4, 14, { clientX: 399 });
+  synthPointer(window, "pointermove", 4, 14, { clientX: 0 });
+  expect(path()).toMatch(/^M0,28\.57\d*L0\.00,28\.57/);
+  fireEvent.keyDown(window, { key: "Escape" });
+  synthPointer(window, "pointerup", 4, 14, { clientX: 0 });
+  expect(path()).toBe(initial);
+  expect(requests()).toEqual([]);
+});
+
+it("reuses the dense curve on selection and cancellation and redraws only connected chunks during a drag", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  const points = snapshot.authored.project.clips[0].content.Automation.points;
+  points.splice(0, points.length, ...Array.from({ length: 5760 }, (_, i) => {
+    const position = anchorPosition(i / 16);
+    position.exact.musical = { num: i, den: 16 };
+    const db = i === 1023 ? 24 : i === 1026 ? -60 : i % 17 - 30;
+    return { id: i + 2000, position, curve: "linear", value: { Level: { Db: db } } };
+  }));
+  store.applyPreviewSnapshot(snapshot);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  const draw = vi.spyOn(automationRow, "lanePolyline");
+  const anchor = button("Anchor at 32q"); // Index 512 joins two curve chunks.
+  const path = () => graph.querySelector(".ce-envelope-line")!.getAttribute("d");
+  const base = path();
+  // Two off-stride extrema survive even where the curve chunks share a pixel.
+  for (const [i, y] of [[1023, "0.00"], [1026, "200.00"]]) {
+    const x = (Number(i) / (points.length - 1) * 800).toFixed(2);
+    expect(base).toContain(`L${x},${y}`);
+  }
+  try {
+    fireEvent.click(anchor);
+    fireEvent.keyDown(anchor, { key: "ArrowLeft" });
+    expect(button("Anchor at 31.9375q")).toHaveFocus();
+    expect(draw).not.toHaveBeenCalled();
+    expect(path()).toBe(base);
+
+    synthPointer(anchor, "pointerdown", 4, 30, { clientX: 100 });
+    for (let i = 0; i < 8; i++) synthPointer(window, "pointermove", 4, 38 + i, { clientX: 100 });
+    expect(draw).toHaveBeenCalledTimes(16);
+    expect(draw.mock.calls.every(([lane]) => lane.points.length <= 513)).toBe(true);
+    expect(path()).not.toBe(base);
+    fireEvent.keyDown(window, { key: "Escape" });
+    synthPointer(window, "pointerup", 4, 45, { clientX: 100 });
+    expect(draw).toHaveBeenCalledTimes(16);
+    expect(path()).toBe(base);
+    expect(requests()).toEqual([]);
+
+    draw.mockClear();
+    let finish!: (snapshot: ReturnType<typeof arrangement>) => void;
+    answer = () => new Promise(resolve => { finish = resolve; });
+    synthPointer(anchor, "pointerdown", 5, 30, { clientX: 100 });
+    synthPointer(window, "pointermove", 5, 42, { clientX: 100 });
+    synthPointer(window, "pointerup", 5, 42, { clientX: 100 });
+    expect(draw).toHaveBeenCalledTimes(2);
+    expect(requests()).toHaveLength(1);
+    expect(requests()[0].change).toMatchObject({ action: "update", point_id: 2512 });
+    finish(arrangement(3));
+    await waitFor(() => expect(store.documentRevision()).toBe(3));
+  } finally {
+    draw.mockRestore();
+  }
 });
 
 it("labels the value axis with the target's range and clamps drags to it, keeping authored outliers", async () => {

@@ -34,6 +34,7 @@ const t = i18n.t;
 const curves: AutomationCurve[] = ["linear", "stairs", "half_sine", "smooth", "exponential"];
 const width = 800, height = 200;
 const visibleAnchors = 180;
+const curveChunk = 512;
 const clamp = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
 const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
 const compact = (n: number) => String(Number(n.toPrecision(6)));
@@ -182,17 +183,24 @@ export function ClipAutomationEditor(props: Props) {
 
   const exactPosition = (quarter: number, division = gridDivision()) => fraction(Math.round(quarter * division), division);
   const lane = () => props.data as Lane;
-  const anchors = createMemo(() => {
-    const origin = props.origin;
-    const step = fixedStep(lane().step) ?? 0;
-    let cursor = 0;
-    return (lane().points ?? []).map(point => {
-      const quarter = point.position ? clipPosition(point.position, props.clock, origin) : cursor;
-      cursor = quarter + step;
+  const timed = createMemo(() => {
+    const { points = [], step } = lane();
+    const origin = props.origin, clock = props.clock;
+    const advance = fixedStep(step) ?? 0;
+    const slots = new Map<number, number>();
+    let cursor = 0, latest = 0;
+    const anchors = points.map((point, i) => {
+      slots.set(point.id, i);
+      const quarter = point.position ? clipPosition(point.position, clock, origin) : cursor;
+      cursor = quarter + advance;
+      latest = Math.max(latest, quarter);
       return { ...point, quarter, time: point.position?.authored ?? compact(quarter) + "q" };
     });
+    return { anchors, slots, latest };
   });
-  const index = createMemo(() => Math.max(0, anchors().findIndex(anchor => anchor.id === selectedId())));
+  const anchors = () => timed().anchors;
+  const slot = (id: number | undefined) => id === undefined ? undefined : timed().slots.get(id);
+  const index = createMemo(() => slot(selectedId()) ?? 0);
   const selected = () => anchors()[index()];
   const draft = createMemo(() => {
     if (edit()) return edit();
@@ -216,8 +224,7 @@ export function ClipAutomationEditor(props: Props) {
   const blocked = () => busy() || terminalEditing() || !!store.dslDraft() || store.clipEditBlocked(owner)
     || store.documentLoadPending || store.documentDecisionActive();
 
-  const end = createMemo(() => Math.max(.25, props.length,
-    anchors().at(-1)?.quarter ?? 0));
+  const end = createMemo(() => Math.max(.25, props.length, timed().latest));
   const bounds = (value: AuthoredAutomationValue) => automationValueBounds(lane().target, value);
   // A target with a known finite range draws that whole range, widened to any
   // authored value outside it, so a drag can reach every value it accepts.
@@ -249,37 +256,103 @@ export function ClipAutomationEditor(props: Props) {
     const { min, max } = domain();
     return [max, (min + max) / 2, min].map(n => [compact(n), axisUnit()].filter(Boolean).join(" "));
   });
-  const sampled = createMemo(() => {
-    const points = anchors();
-    return points.length <= visibleAnchors ? points : points.filter((p, i) => i === index()
-      || i === points.length - 1 || i % Math.ceil(points.length / visibleAnchors) === 0 || p.id === ghost()?.id);
+  const ghostSlot = createMemo(() => {
+    const dragged = slot(ghost()?.id);
+    return dragged === index() ? undefined : dragged;
   });
-  const visible = createMemo(() => new Map(sampled().map(point => [point.id, point])));
-  const plotted = (point: TimedAnchor): TimedAnchor => {
-    const move = ghost();
-    if (move?.id === point.id) return { ...point, ...move };
-    const patch = change();
-    if (patch?.action !== "update" || patch.point_id !== point.id) return point;
-    return { ...point, ...patch.shape, value: patch.value ?? point.value };
-  };
-  const path = createMemo(() => {
-    const quarters = new Map<BarBeat, number>();
-    const points: AutomationPoint[] = [];
-    const range = domain();
-    let first: number | undefined;
-    for (const source of anchors()) {
-      const current = plotted(source);
-      const numeric = scalar(current.value)?.value;
-      if (numeric === undefined) continue;
-      const value = numeric === -Infinity ? range.min : numeric;
-      first ??= value;
-      const position = { bar: 1, beat: 1, subdivision: 0 };
-      quarters.set(position, current.quarter);
-      points.push({ position, value: { Number: value }, curve: current.curve ?? "linear",
-        tension: current.tension ?? undefined, curvature: current.curvature ?? undefined, bezier: current.bezier });
+  const visible = createMemo(() => {
+    const points = anchors();
+    const stride = Math.ceil(points.length / visibleAnchors);
+    const indices = new Set<number>();
+    for (let i = 0; i < points.length; i += stride) indices.add(i);
+    if (points.length) {
+      indices.add(index());
+      indices.add(points.length - 1);
     }
-    if (first === undefined) return "";
-    return `M0,${valueToY(first, range, height)}L${lanePolyline({ points }, p => quarters.get(p) ?? 0, width / end(), range, height, true).replaceAll(" ", "L")}H${width}`;
+    const dragged = ghostSlot();
+    if (dragged !== undefined) indices.add(dragged);
+    return new Map([...indices].sort((a, b) => a - b).map(i => [points[i].id, points[i]]));
+  });
+  const preview = createMemo(() => {
+    const move = ghost();
+    if (move) return move;
+    const patch = change();
+    return patch?.action === "update" && (patch.value !== undefined || patch.shape !== undefined)
+      ? { ...patch.shape, id: patch.point_id, value: patch.value }
+      : undefined;
+  });
+  const plotted = (point: TimedAnchor, update = preview()): TimedAnchor => update?.id === point.id
+    ? { ...point, ...update, value: update.value ?? point.value }
+    : point;
+
+  const curve = createMemo(() => {
+    const points = anchors();
+    const range = domain();
+    const scale = width / end();
+    const ordered: number[] = [];
+    let previous = -Infinity, needsSort = false;
+    points.forEach((point, i) => {
+      if (!scalar(point.value)) return;
+      needsSort ||= point.quarter < previous;
+      previous = point.quarter;
+      ordered.push(i);
+    });
+    if (needsSort) ordered.sort((a, b) => points[a].quarter - points[b].quarter);
+    const first = ordered[0];
+    const order = new Uint32Array(points.length);
+    ordered.forEach((slot, i) => { order[slot] = i + 1; });
+
+    function draw(indices: readonly number[], changedSlot?: number, changed?: TimedAnchor,
+      start = 0, stop = indices.length) {
+      const quarters = new Map<BarBeat, number>();
+      const vertices: AutomationPoint[] = [];
+      for (let at = start; at < stop; at++) {
+        const i = indices[at];
+        const current = i === changedSlot && changed ? changed : points[i];
+        const n = scalar(current.value)?.value;
+        if (n === undefined) continue;
+        const position = { bar: 1, beat: 1, subdivision: 0 };
+        quarters.set(position, current.quarter);
+        vertices.push({ position, value: { Number: n === -Infinity ? range.min : n },
+          curve: current.curve ?? "linear", tension: current.tension ?? undefined,
+          curvature: current.curvature ?? undefined, bezier: current.bezier });
+      }
+      return lanePolyline({ points: vertices }, p => quarters.get(p) ?? 0, scale, range, height, true).replaceAll(" ", "L");
+    }
+    const prefix = (point: TimedAnchor) => {
+      const n = scalar(point.value)?.value;
+      return `M0,${valueToY(n === -Infinity ? range.min : n!, range, height)}L`;
+    };
+    // Each chunk also draws the segment to its following anchor. Splitting
+    // compression at these seams retains both sides' extrema, even in the
+    // same pixel column. The shared vertex keeps the stroke continuous.
+    const drawChunk = (chunk: number, changedSlot?: number, changed?: TimedAnchor) =>
+      draw(ordered, changedSlot, changed, chunk * curveChunk, Math.min(ordered.length, (chunk + 1) * curveChunk + 1));
+    const strokes = Array.from({ length: Math.ceil(ordered.length / curveChunk) }, (_, chunk) => drawChunk(chunk));
+    const base = first === undefined ? "" : prefix(points[first]) + strokes.join("L") + `H${width}`;
+    return { points, first, ordered, order, strokes, base, prefix, draw, drawChunk };
+  });
+  const path = createMemo(() => {
+    const chart = curve(), update = preview();
+    const changedSlot = slot(update?.id);
+    if (!update || changedSlot === undefined) return chart.base;
+    const rank = chart.order[changedSlot] - 1;
+    if (rank < 0) return chart.base;
+    const changed = plotted(chart.points[changedSlot], update);
+    const pointAt = (i: number) => i === changedSlot ? changed : chart.points[i];
+    const compare = (i: number) => changed.quarter - chart.points[i].quarter || changedSlot - i;
+    if ((rank > 0 && compare(chart.ordered[rank - 1]) < 0) ||
+        (rank + 1 < chart.ordered.length && compare(chart.ordered[rank + 1]) > 0)) {
+      // A mixed clock can place authored neighbours out of time order.
+      // Replay the curve in resolved time order if the point crosses.
+      const reordered = chart.ordered.slice().sort((a, b) => pointAt(a).quarter - pointAt(b).quarter || a - b);
+      return chart.prefix(pointAt(reordered[0])) + chart.draw(reordered, changedSlot, changed) + `H${width}`;
+    }
+    const strokes = chart.strokes.slice();
+    const chunk = Math.floor(rank / curveChunk);
+    strokes[chunk] = chart.drawChunk(chunk, changedSlot, changed);
+    if (chunk && rank % curveChunk === 0) strokes[chunk - 1] = chart.drawChunk(chunk - 1, changedSlot, changed);
+    return chart.prefix(pointAt(chart.first)) + strokes.join("L") + `H${width}`;
   });
 
   function select(point: TimedAnchor) {
@@ -319,7 +392,7 @@ export function ClipAutomationEditor(props: Props) {
           after.timingPlacement !== before.timingPlacement))) return;
       if (applied) {
         const next = request.action === "insert" ? anchors().find(point => point.position?.authored === request.position)
-          : anchors().find(point => point.id === selectedId());
+          : anchors()[slot(selectedId()) ?? -1];
         setSelectedId((next ?? anchors()[Math.min(oldIndex, anchors().length - 1)])?.id);
         setEdit(undefined);
       } else if (after === before) {
@@ -412,7 +485,7 @@ export function ClipAutomationEditor(props: Props) {
     const box = graph.getBoundingClientRect();
     if (!box.width || !box.height) return;
     const before = context();
-    const at = anchors().findIndex(p => p.id === point.id);
+    const at = slot(point.id)!;
     const d = before.division, span = end(), scale = domain();
     const left = anchors()[at - 1]?.quarter ?? -1 / d;
     const right = anchors()[at + 1]?.quarter ?? span + 1 / d;
@@ -422,12 +495,17 @@ export function ClipAutomationEditor(props: Props) {
     const limits = bounds(point.value);
     target.focus({ preventScroll: true });
     let patch: Extract<ClipAutomationChange, { action: "update" }> | undefined;
+    let lastX = startX, lastY = startY;
     const updateDrag = (x: number, nextY: number) => {
+      const repeated = x === lastX && nextY === lastY;
+      lastX = x;
+      lastY = nextY;
       if (context() !== before || Math.hypot(x - startX, nextY - startY) < 3) {
         patch = undefined;
         setGhost(undefined);
         return;
       }
+      if (repeated) return;
       const snapped = Math.round((point.quarter + (x - startX) * span / box.width) * d);
       const quarter = low <= high && Math.abs(x - startX) >= 3 ? clamp(snapped, low, high) / d : point.quarter;
       const amount = clampToBounds(yToValue(y + nextY - startY, scale, box.height), limits, codec?.value);

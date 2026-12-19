@@ -339,10 +339,23 @@ edit shows them.
 - **Save project clock** keeps the rate and start label in the project when it
   is saved and reopened. **Clear saved clock** removes them. Both can be undone.
 
+### Automation clips
+
+In a clip project, open an automation clip to edit its anchors. The graph
+shows circular points with a larger grab area. When grab areas overlap,
+pressing selects the point whose center is closest to the pointer and
+keeps that point selected through the drag. With a point focused, use
+**Left** and **Right** to select its neighbors or **Home** and **End** to
+select the first or last point. A focus ring marks the keyboard target.
+
+The timeline thumbnail follows the placement's timing and pass. It shows
+fewer dots when anchors are close together on screen. The editor and
+playback still use the complete authored lane.
+
 ### Automation rows
 
-Every track can show its automation under its lane. The **A** button in the
-track header (next to **M** and **S**) and **Show automation** in the track
+In a score project, each track can show its automation below the track. The
+**A** button in the track header (next to **M** and **S**) and **Show automation** in the track
 menu open and close the area. It starts closed, and the state is kept per track
 for the session.
 
