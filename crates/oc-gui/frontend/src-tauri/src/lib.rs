@@ -143,6 +143,12 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
         .manage(ai_service::Requests::default())
         .manage(ai::oauth::Attempts::default())
         .setup(move |app| {
+            if mode.is_desktop() {
+                app.state::<AppState>()
+                    .lock_inner()
+                    .audio
+                    .enable_idle_trims(tauri::async_runtime::handle());
+            }
             clap_runtime::ClapRuntime::install(app.handle())
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
             if diag.any() {

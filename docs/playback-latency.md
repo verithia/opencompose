@@ -417,6 +417,16 @@ second New or an edit that lands in between wins and the queued warm-up does
 nothing. A press issued while the warm-up runs queues behind it for the device
 open and the dispatch, then streams; the build itself continues on the worker.
 
+### OpenSynth calibration while idle
+
+When opening a project with CLAP instruments leaves graph preparation to Play,
+the desktop can still prepare eligible OpenSynth trims in the background.
+Scoped clip edits while stopped or paused can also queue calibration for
+newly used or changed presets while the graph waits for Play. The calibration
+worker only fills the shared trim cache and works through a bounded batch.
+The first playback block can still wait for the exact trim when a probe is
+pending or the cache is cold. [Per-patch loudness](synth-levels.md#per-patch-loudness)
+
 ### Measurement harness
 
 For these probes, set `OCP_STREAM_PROJECT` or `OCP_PREVIEW_PROJECT` to the

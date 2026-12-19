@@ -33,6 +33,7 @@ use crate::render_thread::{RenderCommand, RenderThreadHandle, StreamingPlayback}
 use oc_engine::render_cache::RangeRenderRequest;
 
 pub(crate) mod clip_track_solo;
+pub(crate) mod idle_trim;
 
 // ============================================================================
 // Shared playback state (lock-free, used by audio callback)
@@ -114,6 +115,7 @@ pub enum PlaybackState {
 pub struct AudioState {
     pub soundfont_path: Option<PathBuf>,
     automatic_preload: bool,
+    idle_trims: idle_trim::Worker,
     /// Resolved rate of the current output device; every render thread uses it.
     pub sample_rate: u32,
     /// Owner of the device list, the chosen device and the negotiated format.
@@ -584,6 +586,7 @@ impl AudioState {
         Self {
             soundfont_path: find_default_soundfont(),
             automatic_preload: true,
+            idle_trims: idle_trim::Worker::default(),
             sample_rate,
             audio_io,
             main_stream,
@@ -874,6 +877,29 @@ impl AudioState {
     /// Set the startup policy before this state can open a playback device.
     pub(crate) fn set_automatic_preload(&mut self, enabled: bool) {
         self.automatic_preload = enabled;
+        if !enabled {
+            self.idle_trims.retire();
+        }
+    }
+
+    pub(crate) fn enable_idle_trims(&mut self, runtime: tauri::async_runtime::RuntimeHandle) {
+        self.idle_trims.enable(runtime);
+    }
+
+    pub(crate) fn can_warm_idle_trims(&self) -> bool {
+        self.automatic_preload_allowed()
+            && self.playback_state != PlaybackState::Playing
+            && self.idle_trims.enabled()
+    }
+
+    pub(crate) fn warm_idle_trims(&self, batch: idle_trim::Batch) {
+        if self.can_warm_idle_trims() {
+            self.idle_trims.submit(batch);
+        }
+    }
+
+    pub(crate) fn retire_idle_trims(&self) {
+        self.idle_trims.retire();
     }
 
     /// The oldest build report that describes the current document.
@@ -1132,6 +1158,9 @@ impl AudioState {
     }
 
     fn set_playback_state(&mut self, state: PlaybackState) {
+        if state == PlaybackState::Playing {
+            self.idle_trims.retire();
+        }
         self.playback_state = state;
         self.monitor_gate
             .store(state != PlaybackState::Playing, Ordering::Release);
@@ -1703,6 +1732,7 @@ impl AudioState {
             .take()
             .map_or(StartPath::Play, |(_, path)| path);
         self.first_block_start = Some((now_ns(), path));
+        self.idle_trims.retire();
         // What plays is the length a later edit is compared with.
         self.remember_arrangement(project);
         let mut prepared =
@@ -2509,6 +2539,7 @@ impl AudioState {
     /// Move all source workers out so exit can retire them without holding the
     /// document mutex. Device routes are silenced before any worker is joined.
     pub(crate) fn take_render_owners_for_exit(&mut self) -> Vec<RenderThreadHandle> {
+        self.idle_trims.retire();
         self.pause();
         let mut workers = Vec::with_capacity(3);
         if let Some(worker) = self.render_thread.take() {
@@ -2561,6 +2592,7 @@ impl AudioState {
     /// Opening/creating a project must not reuse the previous project's audio.
     /// Ordinary transport stop deliberately retains caches for fast replay.
     pub fn reset_project(&mut self) {
+        self.idle_trims.retire();
         self.stop();
         if self.idle_monitor.is_none() {
             self.drop_stream();
@@ -2995,7 +3027,7 @@ impl AudioState {
         let settled_duration =
             if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
                 let duration = self.settle_cursor_on(project);
-                self.preload_settled_project(project, None);
+                self.preload_settled_project(project, None, false);
                 // A valid clip document may still require an offline renderer.
                 // Only a queued replacement can take over from the playing graph.
                 if !self.render_dirty {
@@ -3067,13 +3099,19 @@ impl AudioState {
         // Before the early returns: whether the worker gets this document now
         // or on the next Play, the transport must not rest past its end.
         self.settle_cursor_on(project);
-        self.preload_settled_project(project, rack_macro);
+        self.preload_settled_project(project, rack_macro, false);
+    }
+
+    pub(crate) fn preload_opened_project(&mut self, project: &Project) {
+        self.settle_cursor_on(project);
+        self.preload_settled_project(project, None, true);
     }
 
     fn preload_settled_project(
         &mut self,
         project: &Project,
         rack_macro: Option<crate::render_thread::RackMacroEdit>,
+        opened: bool,
     ) {
         // Headless edits and file operations do not request hardware output.
         // Explicit transport commands prepare their own playback on demand.
@@ -3095,6 +3133,9 @@ impl AudioState {
         let live_clap = live_clap::hosts_clap(&playback);
         if live_clap {
             if self.playback_state != PlaybackState::Playing || self.render_thread.is_none() {
+                if opened && self.can_warm_idle_trims() {
+                    self.warm_idle_trims(idle_trim::Batch::opened(&playback));
+                }
                 return;
             }
             live_clap::carry_clap_states(playback.to_mut(), &self.clap_states);

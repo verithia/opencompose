@@ -844,7 +844,7 @@ pub(crate) fn warm_preload_if_current(state: &AppState, revision: u64) -> bool {
     }
     let started = std::time::Instant::now();
     let inner = &mut *inner;
-    inner.audio.preload_project(&inner.project);
+    inner.audio.preload_opened_project(&inner.project);
     log::info!(
         "gui: preload_project (behind the open) {:?}",
         started.elapsed()
@@ -1094,6 +1094,11 @@ fn replace_project_unchecked_with_lease(
         .as_mut()
         .map(ProjectLease::commit_lock)
         .or(fallback_lock);
+    let preload = if preload {
+        DocumentPreload::Opened
+    } else {
+        DocumentPreload::Deferred
+    };
     install_document_with(inner, project, dsl_source, preload);
     inner.document_start = inner.revision;
     inner.attach_history(lease.as_ref());
@@ -1119,7 +1124,14 @@ pub(crate) fn install_document(
     project: Project,
     dsl_source: String,
 ) {
-    install_document_with(inner, project, dsl_source.into(), true);
+    install_document_with(inner, project, dsl_source.into(), DocumentPreload::Ordinary);
+}
+
+#[derive(Clone, Copy)]
+enum DocumentPreload {
+    Ordinary,
+    Opened,
+    Deferred,
 }
 
 /// Install a document, optionally leaving the warm-up to the caller.
@@ -1127,12 +1139,13 @@ pub(crate) fn install_document(
 /// The warm-up opens the output device and builds the graph. Opening a project
 /// returns its snapshot first and warms afterwards; an edit warms inline,
 /// because the next press must find the graph ready.
-pub(crate) fn install_document_with(
+fn install_document_with(
     inner: &mut crate::state::AppStateInner,
     project: Project,
     dsl_source: oc_dsl::authored::Shared<String>,
-    preload: bool,
+    preload: DocumentPreload,
 ) {
+    inner.audio.retire_idle_trims();
     inner.audio.retire_owned_effect_touches();
     inner.project = project;
     inner.dsl_source = dsl_source;
@@ -1142,13 +1155,17 @@ pub(crate) fn install_document_with(
         .as_deref()
         .and_then(std::path::Path::parent)
         .map(std::path::Path::to_path_buf);
-    if !preload || inner.require_playback().is_err() {
+    if matches!(preload, DocumentPreload::Deferred) || inner.require_playback().is_err() {
         return;
     }
     // Build the graph and pre-render the opening lookahead off the UI thread,
     // so the first space press only starts the consumer.
     let started = std::time::Instant::now();
-    inner.audio.preload_project(&inner.project);
+    if matches!(preload, DocumentPreload::Opened) {
+        inner.audio.preload_opened_project(&inner.project);
+    } else {
+        inner.audio.preload_project(&inner.project);
+    }
     log::info!("gui: preload_project {:?}", started.elapsed());
 }
 
