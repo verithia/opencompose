@@ -188,17 +188,27 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
 }
 
 #[test]
-fn warm_schedule_resolves_only_rows_that_read_a_changed_definition() {
-    let project = parse(concat!(
+fn warm_schedule_resolves_only_placements_that_read_a_changed_definition() {
+    use std::fmt::Write;
+
+    let mut source = String::from(concat!(
         "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
         "@clip linked\n  - v | preset: p\n    C4 q\n",
         "@clip other\n  - v | preset: p\n    C5 q\n",
-        "@track first\n  clip: linked [0 - 1]\n",
+        "@clip fade | automation: clip(linked).v.mix.vol, hold, length: q\n  @0 50%\n",
+        "@track first\n  clip: linked [0 - 2]\n  clip: fade [0 - 1]\n",
+        "  @clip take [1 - 2]\n    - v | preset: p\n      C6 q\n",
+    ));
+    for start in 2..1026 {
+        writeln!(source, "  clip: other [{start} - {}]", start + 1).unwrap();
+    }
+    source.push_str(concat!(
+        "  clip: linked [2000 - 2001], mute\n",
         "@track second\n  clip: linked [1 - 2]\n",
         "@track independent\n  clip: other [2 - 3]\n",
-        "  @clip take [3 - 4], mute\n    - v | preset: p\n      C6 q\n",
-    ))
-    .unwrap();
+        "@track silent | mute\n  clip: linked [3000 - 3001]\n",
+    ));
+    let project = parse(&source).unwrap();
     let original = Checked::new(project).unwrap().prepare();
     let mut edited = original.project.clone();
     let ClipContent::Instrument(clip) = &mut edited.clips[0].make_mut().content else {
@@ -224,6 +234,15 @@ fn warm_schedule_resolves_only_rows_that_read_a_changed_definition() {
     );
     drop(work);
     assert_ne!(warm, original.score.unwrap());
+    let linked = warm
+        .tracks
+        .iter()
+        .find(|track| !track.gain_automation.is_empty())
+        .expect("the held lane on the edited clip");
+    assert_eq!(
+        linked.gain_automation[0].time_range.end,
+        Position::from_quarters(Rational::from_i128(1026))
+    );
     assert_eq!(
         warm,
         edited
@@ -233,6 +252,148 @@ fn warm_schedule_resolves_only_rows_that_read_a_changed_definition() {
             .playback()
             .unwrap()
     );
+    let checked = edited.project.checked_for_lowering().unwrap();
+    let work = probe::scope();
+    let (second, _) = checked.playback_reusing(&edited.proof.lowering);
+    assert_eq!(second.unwrap(), warm);
+    assert_eq!(work.work(Stage::SchedulePlacement), 0);
+    assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
+}
+
+#[test]
+fn a_missing_muted_dependency_still_fails_on_an_immutable_row() {
+    let project = parse(concat!(
+        "@preset p | source: builtin\n",
+        "@clip kept\n  - v | preset: p\n    C4 q\n",
+        "@clip removed\n  - v | preset: p\n    C5 q\n",
+        "@track row\n  clip: kept [0 - 1]\n  clip: removed [1 - 2], mute\n",
+    ))
+    .unwrap();
+    let (baseline, cache) = project
+        .checked_for_lowering()
+        .unwrap()
+        .playback_reusing(&LoweringCache::default());
+    assert!(baseline.is_ok());
+    let muted = project.tracks[0].placements[1].id;
+    let mut edited = project;
+    edited.clips.remove(1);
+    let clock = Clock::new(&edited.properties()).unwrap();
+    let mut fill = cache::Refill::new(&cache, &edited.clock);
+    for reuse in [Some(&mut fill), None] {
+        assert!(matches!(
+            edited.resolve_schedule(&clock, None, None, None, reuse),
+            Err(LowerError::MissingClip(id)) if id == muted
+        ));
+    }
+}
+
+#[test]
+fn ordered_mixing_preserves_performance_ports_and_the_sample_suffix() {
+    let project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@bus mix\n",
+        "@clip motif\n",
+        "  - disconnected | preset: p, routes: []\n    C4 q\n",
+        "  - sent | preset: p, vol: 0%, routes: [mix: {tap: pre, name: key}, mix: {name: post}]\n    E4 q\n",
+        "@clip beat | sample: \"beat.wav\", vol: -6dB, routes: [mix]\n",
+        "@track first\n  clip: beat [4 - 5]\n  clip: motif [2 - 3]\n",
+        "@track second\n  clip: motif [0 - 1]\n  clip: beat [1 - 2]\n",
+    ))
+    .unwrap();
+    let schedule = project.schedule().unwrap();
+    let output = project.lower().unwrap();
+    let [first_off, first_sent, second_off, second_sent, sample] = output.tracks.as_slice() else {
+        panic!("expected two performances per motif placement and one sample track");
+    };
+    for (placement, off, sent) in [
+        (&project.tracks[0].placements[1], first_off, first_sent),
+        (&project.tracks[1].placements[0], second_off, second_sent),
+    ] {
+        assert_eq!(
+            off.name,
+            performance_key("motif", "disconnected", placement.id)
+        );
+        assert_eq!(sent.name, performance_key("motif", "sent", placement.id));
+        assert_eq!(
+            schedule.instance_by_name(&off.name).unwrap().events.len(),
+            1
+        );
+        assert_eq!(
+            schedule.performance_id(&sent.name).unwrap().placement,
+            placement.id
+        );
+        assert!(off.phrases[0].events.is_empty());
+        assert!(
+            output
+                .buses
+                .iter()
+                .any(|bus| Some(&bus.name) == off.mix.output.as_ref() && bus.mute)
+        );
+        assert_eq!(sent.phrases[0].events.len(), 1);
+        let [key, post] = sent.mix.sends.as_slice() else {
+            panic!("expected a pre-fader key and a silent post-fader send");
+        };
+        assert_eq!(
+            (key.target.as_str(), key.pre_fader, key.amount),
+            ("mix", true, 1.0)
+        );
+        assert_eq!(
+            (post.target.as_str(), post.pre_fader, post.amount),
+            ("mix", false, 0.0)
+        );
+    }
+    assert_eq!(sample.name, instance_key("beat", "sample"));
+    assert!(schedule.instance_by_name(&sample.name).is_none());
+    assert_eq!(sample.mix.volume_db, -6.0);
+    assert_eq!(sample.mix.sends[0].target, "mix");
+    let clips = output.audio_clips();
+    assert_eq!(clips.len(), 2);
+    assert!(clips.iter().all(|clip| clip.track == sample.name));
+}
+
+#[test]
+fn changed_placement_work_is_charged_on_an_immutable_row() {
+    let project = parse(concat!(
+        "@preset p | source: builtin\n",
+        "@clip other\n  - v | preset: p\n    C5 q\n",
+        "@clip linked\n  - v | preset: p\n    C4 q\n",
+        "@track row\n  clip: other [0 - 1], x2\n  clip: linked [2 - 3], x1000\n",
+    ))
+    .unwrap();
+    let original = Checked::new(project).unwrap().prepare();
+    assert!(original.score.is_ok());
+    let last = original.proof.last_id_for(&original.project).unwrap();
+    let mut edited = original.project.clone();
+    let ClipContent::Instrument(clip) = &mut edited.clips[1].make_mut().content else {
+        panic!("expected an instrument clip");
+    };
+    let count = crate::source_map::SourceLimits::default().max_index_entries / 1000;
+    clip.instruments[0]
+        .events
+        .extend((1..=count).map(|offset| InstrumentEvent {
+            id: EventId(last + offset as u64),
+            position: None,
+            channel: None,
+            kind: EventKind::Rest {
+                duration: Some(Rational::from_i128(1)),
+            },
+        }));
+    let work = probe::scope();
+    let edited = Checked::from_subtree(edited, &original.proof, EditOwner::Clip(1))
+        .unwrap()
+        .reusing(Some(&original.proof))
+        .prepare();
+    assert!(matches!(edited.score, Err(LowerError::Limit)));
+    assert_eq!(work.work(Stage::ScheduledPass), 0);
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        usize::from(probe::ENABLED)
+    );
+    drop(work);
+    assert!(matches!(
+        edited.project.checked_for_lowering().unwrap().playback(),
+        Err(LowerError::Limit)
+    ));
 }
 
 #[test]

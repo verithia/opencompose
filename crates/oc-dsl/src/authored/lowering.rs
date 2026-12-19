@@ -174,7 +174,7 @@ pub struct Schedule<'a> {
 impl<'a> Schedule<'a> {
     /// Score-facing name lookup for consumers that hold a track name.
     pub fn instance_by_name(&self, name: &str) -> Option<&Instance<'a>> {
-        self.instances.get(self.names.get(name)?)
+        self.instances.get(&self.performance_id(name)?)
     }
 
     /// Identity behind a score track name.
@@ -195,7 +195,6 @@ impl<'a> Schedule<'a> {
         );
         self.budget.payload(2 * name.len())?;
         let preset = preset.ok_or(LowerError::MissingPreset(id.instrument))?;
-        self.names.insert(name.clone(), id);
         if let Some(retained) = retained {
             self.reused.insert(id, retained);
         }
@@ -495,13 +494,22 @@ impl Project {
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
-        self.checked_for_lowering()?.document.resolve_schedule(
+        let mut schedule = self.checked_for_lowering()?.document.resolve_schedule(
             &Clock::new(&self.properties())?,
             None,
             None,
             None,
             None,
-        )
+        )?;
+        // Checked IDs and unique instrument names within each definition
+        // make performance_key injective. Only public queries need this
+        // index. Score projection pairs tracks with the ordered instances.
+        schedule.names = schedule
+            .instances
+            .values()
+            .map(|instance| (instance.name.clone(), instance.id))
+            .collect();
+        Ok(schedule)
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
@@ -562,17 +570,18 @@ impl Project {
             let cached = reuse
                 .as_deref()
                 .and_then(|fill| fill.reuse_row(row, &clips));
-            let mut next = if cached.is_none() && reuse.is_some() {
-                Some(cache::ScheduleRow::new(row, inline))
-            } else {
-                None
+            let mut next = match &cached {
+                Some(prior) => prior.refreshed(&clips),
+                None if reuse.is_some() => Some(cache::ScheduleRow::new(row, inline)),
+                _ => None,
             };
             let count = cached
                 .as_ref()
-                .map_or(row.placements.len(), |row| row.active.len());
+                .map_or(row.placements.len(), |prior| prior.row.active.len());
             for index in 0..count {
-                let prepared = cached.as_ref().map(|row| row.active[index]);
-                let slot = prepared.map_or(index, |prepared| prepared.slot);
+                let slot = cached
+                    .as_ref()
+                    .map_or(index, |prior| prior.row.active[index].slot);
                 let p = &row.placements[slot];
                 let clip = match &p.content {
                     PlacedContent::Inline(c) => c,
@@ -580,7 +589,9 @@ impl Project {
                         let clip =
                             r.id.and_then(|id| clips.get(&id).copied())
                                 .ok_or(LowerError::MissingClip(p.id))?;
-                        if let Some(next) = &mut next {
+                        if cached.is_none()
+                            && let Some(next) = &mut next
+                        {
                             next.dependencies
                                 .entry(clip.id)
                                 .or_insert_with(|| clip.clone());
@@ -588,8 +599,11 @@ impl Project {
                         clip
                     }
                 };
+                let prepared = cached
+                    .as_ref()
+                    .and_then(|prior| prior.timing(index, p, clip));
                 let timing = if let Some(prepared) = prepared {
-                    prepared.timing
+                    prepared
                 } else {
                     crate::probe::record(crate::probe::Stage::SchedulePlacement);
                     if let Some(map) = contributions.as_deref_mut() {
@@ -598,12 +612,11 @@ impl Project {
                     if row.muted || p.muted {
                         continue;
                     }
-                    let timing = cache::ScheduleTiming::resolve(clock, p, clip)?;
-                    if let Some(next) = &mut next {
-                        next.active.push(cache::SchedulePlacement { slot, timing });
-                    }
-                    timing
+                    cache::ScheduleTiming::resolve(clock, p, clip)?
                 };
+                if let Some(next) = &mut next {
+                    next.active.push(cache::SchedulePlacement { slot, timing });
+                }
                 let cache::ScheduleTiming {
                     start,
                     period,
@@ -718,7 +731,7 @@ impl Project {
                 }
             }
             if let Some(fill) = reuse.as_deref_mut()
-                && let Some(snapshot) = cached.or_else(|| next.map(Arc::new))
+                && let Some(snapshot) = next.map(Arc::new).or_else(|| cached.map(|prior| prior.row))
             {
                 fill.rows.insert(row.id, snapshot);
             }

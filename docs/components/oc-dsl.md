@@ -130,7 +130,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   successfully validated catalogue. Flat catalogues have no parent edges to
   resolve.
   The scheduler reuses successful inferred-length checks by immutable
-  definition handle. A cached performance keeps ordered chord and hit
+  definition handle. On an unchanged row it retains placement order and
+  rechecks timing only for placements whose shared definition changed.
+  A cached performance keeps ordered chord and hit
   spans and reuses the resulting phrase without reconstructing scheduled
   events or collecting its windows for score assembly. When every performance
   of a placement matches, the scheduler reuses their completed pass count,
@@ -139,7 +141,10 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   successful check of the complete phrase, without a pitch lane or MPE,
   can skip note ownership checks on the next matching playback projection.
   Samples, automation, pedal conflicts and the mixer still run during score
-  assembly. A pitch lane forces a fresh wheel check against the stored spans.
+  assembly. The mixer pairs the score's instrument tracks with their
+  performances in the order the adapter emits them. Public schedule queries
+  also build a name index. A pitch lane forces a fresh wheel check against
+  the stored spans.
   Automation builds each scheduled receiver index at most once per lowering,
   when an address needs that clip or preset scope. Bus and master addresses
   use the mixer directly. Preset output addresses resolve selectors through
