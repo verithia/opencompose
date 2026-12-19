@@ -15,6 +15,12 @@ full path. The ZIP contains the CLI, `LICENSE` and
 To run `ocp` by name from any directory, add the extracted folder to `PATH`
 yourself.
 
+On Linux, `ocp` needs the ALSA and X11 runtime libraries (`libasound.so.2`
+and `libX11.so.6`). Installing the desktop `.deb` through your package
+manager pulls them in. If you use the CLI on its own on Ubuntu, install
+`libx11-6` and the ALSA runtime (`libasound2t64` on 24.04 or `libasound2` on
+22.04).
+
 For a standalone session, add `--host-bin PATH` to `ocp session start` and
 give it the path to the native desktop executable.
 
