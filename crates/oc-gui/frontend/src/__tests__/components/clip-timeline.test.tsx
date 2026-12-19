@@ -117,6 +117,57 @@ it("retains row, placement and thumbnail nodes through selection and metadata ed
   expect(query).not.toHaveBeenCalled();
 });
 
+it("lifts only the authored edge dot at a clean join with a selected clip", () => {
+  const at = (q: number) => ({
+    bar: 1, beat: 1, subdivision: 0, authored: `${q}q`,
+    exact: { anchored: false, musical: { num: q, den: 1 }, has_time: false },
+  });
+  const before = snapshot.authored.project;
+  const track = {
+    ...before.tracks[0],
+    placements: [
+      { id: 4, pass: { start: at(0), end: at(4) }, muted: false, name: null,
+        content: { Shared: { id: 9, name: "Curve" } } },
+      { ...before.tracks[0].placements[1], pass: { start: at(4), end: at(8) } },
+    ],
+  };
+  const project = { ...before, tracks: [track], clips: [...before.clips, {
+    id: 9, name: "Curve", authored_length: { num: 4, den: 1 },
+    content: { Automation: { target: { MasterMix: { control: "Vol" } }, step: "Follow",
+      points: [{ id: 11, position: at(0), value: { Number: 0 } },
+        { id: 12, position: at(4), value: { Number: 1 } }],
+    } },
+  }] };
+  const publish = (next: typeof project, revision: number) => store.applyExternalSnapshot({
+    ...snapshot, revision, content_epoch: revision, authored: { ...snapshot.authored, project: next },
+  });
+  expect(publish(project, 2)).toBe(true);
+  const { container } = render(() => <ClipTimeline />);
+  const clip = placement(4), neighbour = placement(6);
+  const main = clip.querySelector(".clip-automation-anchors")!;
+  const dots = main.getAttribute("d")!.match(/M[^h]+h0/g)!;
+  expect(dots).toHaveLength(2);
+  expect(container.querySelector(".clip-automation-seam")).toBeNull();
+
+  fireEvent.click(neighbour, { detail: 1 });
+  const seam = container.querySelector(".clip-automation-seam")!;
+  expect(seam.closest(".clip-placements")).toBe(clip.parentElement);
+  expect(seam.closest("button")).toBeNull();
+  expect(neighbour).toHaveAttribute("aria-pressed", "true");
+  expect(main).toHaveAttribute("d", dots[0]);
+  expect(seam).toHaveAttribute("width", "1");
+  expect(seam.querySelector("path")).toHaveAttribute("d", dots[1].replace(/^M[\d.]+/, "M0.000"));
+
+  const overlap = { ...track, placements: [...track.placements, {
+    ...track.placements[1], id: 10, pass: { start: at(3), end: at(7) },
+  }] };
+  expect(publish({ ...project, tracks: [overlap] }, 3)).toBe(true);
+  expect(placement(6)).toBe(neighbour);
+  expect(neighbour).toHaveAttribute("aria-pressed", "true");
+  expect(container.querySelector(".clip-automation-seam")).toBeNull();
+  expect(main).toHaveAttribute("d", dots.join(""));
+});
+
 it("coalesces viewport resize measurements into a frame and cancels them on unmount", () => {
   let resize!: ResizeObserverCallback;
   const disconnect = vi.fn();

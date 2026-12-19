@@ -23,7 +23,7 @@ import { changedSlots } from "../utils/retainedSlots";
 import { clipInfo, instrumentCount, positionLabel } from "../utils/clipInfo";
 import { TextPromptDialog } from "./TextPromptDialog";
 import { createInstrumentPicker } from "./InstrumentPicker";
-import { ClipThumbnail } from "./ClipThumbnail";
+import { ClipThumbnail, type AutomationSeam } from "./ClipThumbnail";
 import { InlineTimelineName, labelActions, type RenameTarget } from "./TimelineLabels";
 import { isContextMenuOpen, openContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useTooltip } from "./Tooltip";
@@ -91,13 +91,13 @@ function sameThumbnail(a: ClipRowPlacement, b: ClipRowPlacement) {
 function PlacementButtons(props: {
   placements: readonly number[];
   width: number;
-  children: (id: number) => JSX.Element;
+  children: (id: number, host: HTMLDivElement) => JSX.Element;
 }) {
   // Clip percentages are relative to the musical span, independent of the
   // remaining viewport space or the end playhead's trailing wing.
   const host = <div class="clip-placements" style={{ width: px(props.width) }} /> as HTMLDivElement;
   const buttons = mapArray(() => props.placements, p => {
-    const button = props.children(p) as HTMLButtonElement;
+    const button = props.children(p, host) as HTMLButtonElement;
     onCleanup(() => button.remove());
     return button;
   });
@@ -208,6 +208,21 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
   // document layer. Keep normal scrolling and dragging local to the ruler.
   const overDivider = () => props.cursorLayer && cursorOffset() >= 0 && cursorOffset() < cursorWing;
   const uses = store.authoredClipUses;
+  const selectedSeams = createMemo(() => {
+    const selected = store.selectedPlacementId();
+    const use = selected === null ? undefined : uses().byPlacement.get(selected);
+    const index = use && layouts().get(use.row.id)?.layout.spans;
+    if (!use || !index) return;
+    // Check at most two seams for the selection, and only when an automation
+    // clip touches one. Any third clip in the cue's footprint keeps normal
+    // paint order across the overlap.
+    const margin = 2 / scale();
+    const safe: Partial<Record<"start" | "end", boolean>> = {};
+    return { ...use, clear: (edge: "start" | "end") => {
+      const at = use.item[edge];
+      return safe[edge] ??= index.query(at - margin, at + margin).length === 2;
+    } };
+  });
   const button = (id: number) => viewport.querySelector<HTMLElement>('[data-placement="' + id + '"]');
   const focus = (id: number) => button(id)?.focus({ preventScroll: true });
   const canSelectPlacement = (id: number) => !terminalEditing() && !store.documentDecisionActive() &&
@@ -820,7 +835,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
               onFocusOut={e => {
               if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setFocused(undefined);
             }} onPointerDown={e => { if (e.target === e.currentTarget) gesture(e); }}>
-              <PlacementButtons placements={visible()} width={spanWidth()}>{placementId => {
+              <PlacementButtons placements={visible()} width={spanWidth()}>{(placementId, host) => {
                 const initial = untrack(() => placement(placementId)!);
                 const p = createMemo(() => placement(placementId) ?? initial);
                 const picture = createMemo(p, initial, { equals: sameThumbnail });
@@ -829,13 +844,28 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                 const badge = () => count() > 1 && showsInstrumentCount(duration());
                 const title = () => count() > 1 ? t("timeline.playlistNoteGroup", { name: p().label, count: count() }) : p().label;
                 const missing = () => !!p().file && peaksMissing(p().file!);
-                return <button class="clip-use" classList={{ inactive: muted() || p().muted || isDormant(p().clipId) }}
+                const inactive = () => muted() || p().muted || isDormant(p().clipId);
+                const left = () => `${p().start * 100 / total()}%`;
+                const ink = () => p().color || "var(--row-ink)";
+                const seam = createMemo<AutomationSeam | undefined>(() => {
+                  const clip = p();
+                  if (clip.kind !== "automation") return;
+                  const neighbour = selectedSeams();
+                  if (!neighbour || neighbour.row.id !== id || neighbour.item.id === clip.id) return;
+                  const joins = clip.start === neighbour.item.end ? "end" :
+                    clip.end === neighbour.item.start ? "start" : undefined;
+                  if (!joins || !neighbour.clear(joins)) return;
+                  const edge = joins === "start" ? "end" : "start";
+                  return { host, edge, left: left(), ink: ink(),
+                    caption: showsCaption(duration()), dimmed: inactive() || sessionMuted() };
+                });
+                return <button class="clip-use" classList={{ inactive: inactive() }}
                   data-placement={placementId} data-kind={p().kind} data-muted={p().muted || undefined} aria-haspopup="menu"
                   aria-label={title() + (p().muted || muted() ? " · " + t("tooltip.muted") : "")}
                   aria-description={[isDormant(p().clipId) && t("clipEditor.hostedReceiverChanged"), isolationMuted()]
                     .filter(Boolean).join(" · ") || undefined}
                   aria-pressed={isSelected(placementId)}
-                  style={{ left: `${p().start * 100 / total()}%`, width: `${duration() * 100 / total()}%`, "--clip-ink": p().color || "var(--row-ink)" }}
+                  style={{ left: left(), width: `${duration() * 100 / total()}%`, "--clip-ink": ink() }}
                   onFocus={() => setFocused(placementId)}
                   onPointerDown={e => gesture(e, row(), p())}
                   onClick={e => {
@@ -880,7 +910,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                     <div class="clip-picture" classList={{ "no-media": missing() }}>
                       <ClipThumbnail placement={picture()} kind={picture().kind} file={picture().file} data={picture().data} start={picture().start}
                         stereoOffset={picture().stereoOffset} duration={picture().end - picture().start} pass={picture().pass}
-                        offset={picture().offset} clock={clock()} pixelsPerQuarter={scale()} />
+                        offset={picture().offset} clock={clock()} pixelsPerQuarter={scale()} seam={seam()} />
                     </div>
                   </Show>
                 </button>;

@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
+import { Portal } from "solid-js/web";
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
 import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/project";
 import { prepareLanePolyline, valueToY } from "../utils/automationRow";
@@ -7,6 +8,15 @@ import type { Sample } from "../utils/clipInfo";
 import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
 import type { ProjectClock } from "../utils/projectClock";
 import { selectPeakLevel, waveformColumns } from "../utils/waveform";
+
+export interface AutomationSeam {
+  host: HTMLElement;
+  edge: "start" | "end";
+  left: string;
+  ink: string;
+  caption: boolean;
+  dimmed: boolean;
+}
 
 interface Props {
   /** Immutable snapshot identity for a placement remounted after scrolling. */
@@ -22,6 +32,7 @@ interface Props {
   clock: ProjectClock;
   /** Timeline zoom; projects automation in screen pixels. */
   pixelsPerQuarter?: number;
+  seam?: AutomationSeam;
 }
 
 type Point = Omit<AutomationPoint, "value"> & { value: { Level?: { Db?: number; Percent?: number }; [key: string]: unknown } };
@@ -191,10 +202,12 @@ function automationStrokes(geometry: AutomationGeometry, pixels?: number): Strok
 }
 
 /** In a physical SVG viewport, a zero-length round stroke draws a circle. */
-function anchorDots(anchors: readonly Anchor[], repeats: number, pixels: { width: number; height: number }) {
+function anchorDots(
+  anchors: readonly Anchor[], repeats: number, pixels: { width: number; height: number }, edge?: AutomationSeam["edge"],
+) {
   const end = width * repeats;
   const horizontal = pixels.width / end, vertical = pixels.height / height;
-  if (!anchors.length || !(horizontal > 0 && vertical > 0 && Number.isFinite(end))) return "";
+  if (!anchors.length || !(horizontal > 0 && vertical > 0 && Number.isFinite(end))) return { path: "", seam: "" };
   const separated = (left: Anchor, right: Anchor) =>
     Math.hypot((left.x - right.x) * horizontal, (left.y - right.y) * vertical) >= DOT_SPACING_PX;
   // Thin one pass in screen geometry, then reuse it. Even thousands of
@@ -211,24 +224,32 @@ function anchorDots(anchors: readonly Anchor[], repeats: number, pixels: { width
   }
   const passes = Math.ceil(repeats);
   const shown = Math.min(passes, Math.max(1, Math.floor(MAX_DOTS / visible.length)));
-  let path = "", last: Anchor | undefined;
+  let path = "", seam = "", last: Anchor | undefined;
   for (let index = 0; index < shown; index++) {
     const pass = shown === 1 ? 0 : Math.round(index * (passes - 1) / (shown - 1));
     for (const anchor of visible) {
       const at = { x: pass * width + anchor.x, y: anchor.y };
       if (at.x > end) break;
       if (last && !separated(last, at)) continue;
-      path += `M${(at.x * horizontal).toFixed(3)},${(at.y * vertical).toFixed(3)}h0`;
+      const seamX = edge === "start" ? 0 : end;
+      const y = (at.y * vertical).toFixed(3);
+      if (edge && Math.abs(at.x - seamX) * horizontal < 0.001) {
+        seam += `M${((at.x - seamX) * horizontal).toFixed(3)},${y}h0`;
+      } else {
+        path += `M${(at.x * horizontal).toFixed(3)},${y}h0`;
+      }
       last = at;
     }
   }
-  return path;
+  return { path, seam };
 }
 
 const measureAnchors = new WeakMap<Element, (size: DOMRectReadOnly) => void>();
 let anchorObserver: ResizeObserver | undefined;
 
-function AutomationAnchors(props: { anchors: readonly Anchor[]; repeats: number; width: number; color: string }) {
+function AutomationAnchors(props: {
+  anchors: readonly Anchor[]; repeats: number; width: number; color: string; seam?: AutomationSeam;
+}) {
   let overlay!: SVGSVGElement;
   const [size, setSize] = createSignal<{ width: number; height: number }>();
   onMount(() => {
@@ -244,17 +265,31 @@ function AutomationAnchors(props: { anchors: readonly Anchor[]; repeats: number;
       measureAnchors.delete(overlay);
     });
   });
-  const dots = () => {
-    const dimensions = size() ?? (typeof ResizeObserver === "undefined" ? { width: props.width, height } : undefined);
-    return dimensions ? anchorDots(props.anchors, props.repeats, dimensions) : "";
-  };
-  // Keep this viewport in pixels. WebKit stretches a non-scaling cap in the
-  // curve's differently scaled or tiled viewport.
-  return <svg ref={overlay} class="clip-automation-anchor-layer" aria-hidden="true" width="100%" height="100%"
-    style={{ "pointer-events": "none", overflow: "visible" }}>
-    <path class="clip-automation-anchors" d={dots()} fill="none" stroke={props.color}
-      stroke-width="2.8" stroke-linecap="round" />
-  </svg>;
+  const dimensions = () => size() ?? (typeof ResizeObserver === "undefined" ? { width: props.width, height } : undefined);
+  const dots = createMemo(() => {
+    const pixels = dimensions();
+    return pixels ? anchorDots(props.anchors, props.repeats, pixels, props.seam?.edge) : { path: "", seam: "" };
+  });
+  const ink = (d: () => string) => <path class="clip-automation-anchors" d={d()} fill="none" stroke={props.color}
+    stroke-width="2.8" stroke-linecap="round" />;
+  // Keep these viewports in pixels. WebKit stretches a non-scaling cap in
+  // the curve's differently scaled or tiled viewport.
+  return <>
+    <svg ref={overlay} class="clip-automation-anchor-layer" aria-hidden="true" width="100%" height="100%"
+      style={{ "pointer-events": "none", overflow: "visible" }}>
+      {ink(() => dots().path)}
+    </svg>
+    <Show when={dots().seam ? props.seam : undefined}>{seam =>
+      <Portal mount={seam().host}>
+        <svg class="clip-automation-seam" aria-hidden="true" width="1" height={dimensions()?.height}
+          data-caption={seam().caption || undefined} data-dimmed={seam().dimmed || undefined}
+          style={{ left: seam().edge === "start" ? seam().left : `calc(${seam().left} + ${dimensions()?.width}px)`,
+            "--clip-ink": seam().ink }}>
+          {ink(() => dots().seam)}
+        </svg>
+      </Portal>
+    }</Show>
+  </>;
 }
 
 // Visible placements often share media. Drop requests that scroll away before
@@ -399,7 +434,7 @@ export function ClipThumbnail(props: Props) {
     </svg>
     <Show when={automation()}>{stroke =>
       <AutomationAnchors anchors={stroke().anchors ?? []} repeats={repeats()}
-        width={props.pixelsPerQuarter ? props.duration * props.pixelsPerQuarter : width * repeats()} color={stroke().color} />
+        width={props.pixelsPerQuarter ? props.duration * props.pixelsPerQuarter : width * repeats()} color={stroke().color} seam={props.seam} />
     }</Show>
   </>);
 }
