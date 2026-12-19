@@ -99,16 +99,23 @@ type ResourceKey = number | string;
 type ResourceSelection = { selected: () => ResourceKey | undefined; select: (key: ResourceKey) => void };
 type PreviewAction = ReturnType<typeof store.localSampleAction>;
 type ResourcePreview = { action: () => PreviewAction; toggle: () => void; stop: () => void };
+type PlacementUse = NonNullable<ReturnType<typeof store.preferredClipUse>>;
+
+function audiblePlacement(use: PlacementUse | undefined): use is PlacementUse {
+  return !!use && !use.row.muted && !use.item.muted &&
+    use.item.kind !== "automation" && Number.isFinite(use.item.start);
+}
 
 function previewActions(preview: ResourcePreview, label: "sample.preview" | "menu.clip.preview", current: () => boolean): ContextMenuItem[] {
   const action = preview.action();
-  const available = () => current() && preview.action() === action;
   const items: ContextMenuItem[] = [{
     label: t(action === "pause" ? "tooltip.previewPause" : action === "resume" ? "tooltip.previewResume" : label),
-    onSelect: () => { if (available()) preview.toggle(); },
+    onSelect: () => { if (current() && preview.action() === action) preview.toggle(); },
   }];
   if (action) items.push({
-    label: t("resources.stopPreview"), onSelect: () => { if (available()) preview.stop(); },
+    label: t("resources.stopPreview"),
+    // A queued pause or resume can settle while this same preview still owns playback.
+    onSelect: () => { if (current() && preview.action() !== null) preview.stop(); },
   });
   return items;
 }
@@ -138,6 +145,8 @@ function ResourceRow(props: {
     const clipId = item.kind === "clip" ? item.clipId : undefined;
     const placementUse = clipId === undefined ? undefined : store.preferredClipUse(clipId);
     const placement = placementUse?.item.id;
+    const previewPlacement = audiblePlacement(placementUse) ? placementUse : clipId === undefined ? undefined
+      : store.authoredClipUses().byClip.get(clipId)?.find(audiblePlacement);
     const available = () => documentCurrent() && !resourcesBlocked();
     const canPlace = () => item.kind === "sample" || (props.draggable !== false && store.authoredClipDefinitions().has(item.clipId));
     return {
@@ -156,14 +165,14 @@ function ResourceRow(props: {
             },
           });
         }
-        if (placementUse && !placementUse.row.muted && !placementUse.item.muted &&
-          placementUse.item.kind !== "automation" && Number.isFinite(placementUse.item.start)) {
-          const target = { kind: "placement", id: placementUse.item.id } as const;
+        if (previewPlacement) {
+          const { id, start, label } = previewPlacement.item;
+          const target = { kind: "placement", id } as const;
           items.push(...previewActions({
             action: () => store.authoredPreviewAction(target),
             toggle: () => {
               previewFocus();
-              void store.previewAuthored(target, placementUse.item.start, placementUse.item.label);
+              void store.previewAuthored(target, start, label);
             },
             stop: () => void store.stopAudition(),
           }, "menu.clip.preview", current));

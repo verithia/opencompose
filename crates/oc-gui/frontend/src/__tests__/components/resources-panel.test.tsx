@@ -553,6 +553,40 @@ it("previews and stops the resource's audible placement through the private tran
   }
 });
 
+it("previews an audible shared use while reveal keeps the muted preferred placement", async () => {
+  const mutedRow = { ...row([placed(10, dawn)]), muted: true };
+  const preferred = { ...placed(12, dawn, 2), muted: true };
+  opened = snapshot(1, [mutedRow, {
+    ...row([preferred, placed(13, dawn, 3), placed(11, wind, 4)]), id: 15, name: "Rhythm",
+  }]);
+  await store.initProject();
+  expect(store.selectPlacement(12)).toBe(true);
+  expect(store.selectPlacement(11)).toBe(true);
+  const regular = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "preview_authored" || command === "stop_audition") return;
+    if (command === "resume_audition" || command === "get_transport_state") return TRANSPORT_STOPPED();
+    return regular(command, args);
+  });
+
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const clip = screen.getByRole("button", { name: "Dawn, Instrument" });
+  try {
+    fireEvent.contextMenu(clip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Preview clip" }));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("preview_authored", {
+      selection: { kind: "placement", id: 13 },
+      base: { document_start: 1, revision: 1, content_epoch: 1, save_epoch: 1 },
+      startPaused: true,
+    }));
+    expect(store.selectedPlacementId()).toBe(11);
+    fireEvent.contextMenu(clip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Show in timeline" }));
+    expect(store.selectedPlacementId()).toBe(12);
+  } finally { await store.stopAudition(); }
+});
+
 it("does not offer previews for muted, unplaced, or automation clips", async () => {
   const fade = { id: 5, name: "Fade", content: { Automation: { target: { MasterMix: { control: "Vol" } } } } };
   const spare = { ...dawn, id: 6, name: "Spare" };
@@ -612,6 +646,52 @@ it("copies a local path and stops only the resource audition when leaving Sample
   await waitFor(() => expect(calls("stop_audition")).toBe(2));
   await waitFor(() => expect(store.auditionActive()).toBe(false));
   expect(calls("local_sample_add")).toBe(0);
+});
+
+it("stops the same preview after a queued pause, and keeps a replacement owner playing", async () => {
+  const regular = invokeMock.getMockImplementation()!;
+  let finishPause!: (value: ReturnType<typeof TRANSPORT_STOPPED>) => void;
+  invokeMock.mockImplementation(async (command, args) => {
+    if (command === "local_sample_preview") return { status: "ok", seconds: 0.5 };
+    if (command === "stop_audition") return;
+    if (command === "pause_audition") return new Promise(resolve => { finishPause = resolve; });
+    if (command === "resume_audition" || command === "get_transport_state") return TRANSPORT_STOPPED();
+    return regular(command, args);
+  });
+
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Samples" }));
+  const sample = await screen.findByRole("button", { name: /^Kick\.wav,/ });
+  const choose = (name: string) => fireEvent.click(screen.getByRole("menuitem", { name }));
+  try {
+    fireEvent.contextMenu(sample);
+    choose("Preview");
+    await waitFor(() => expect(calls("resume_audition")).toBe(1));
+    fireEvent.contextMenu(sample);
+    choose("Pause preview");
+    await waitFor(() => expect(calls("pause_audition")).toBe(1));
+
+    fireEvent.contextMenu(sample);
+    expect(screen.getByRole("menuitem", { name: "Pause preview" })).toBeVisible();
+    finishPause(TRANSPORT_STOPPED());
+    await waitFor(() => expect(store.audition()?.paused).toBe(true));
+    choose("Stop preview");
+    await waitFor(() => expect(calls("stop_audition")).toBe(1));
+    await waitFor(() => expect(store.auditionActive()).toBe(false));
+
+    fireEvent.contextMenu(sample);
+    choose("Preview");
+    await waitFor(() => expect(calls("resume_audition")).toBe(2));
+    fireEvent.contextMenu(sample);
+    expect(screen.getByRole("menuitem", { name: "Stop preview" })).toBeVisible();
+    const onError = vi.fn();
+    await store.previewLocalSample("other-panel", localSample.path, localSample.name, onError);
+    expect(onError).not.toHaveBeenCalled();
+    choose("Stop preview");
+    expect(calls("stop_audition")).toBe(1);
+    expect(store.localSampleAction("other-panel", localSample.path)).toBe("pause");
+  } finally { await store.stopAudition(); }
 });
 
 it("keeps an exact clip value focused when right-clicking a resource row", async () => {
