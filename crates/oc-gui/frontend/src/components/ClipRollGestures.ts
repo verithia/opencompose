@@ -58,6 +58,7 @@ export function removal(notes: Sound[]): ClipNoteChange | undefined {
 // sends it after any earlier write and settles it as one document operation.
 export function createRollGestures<N extends Sound>(editor: {
   grid: () => HTMLElement;
+  eraseHitTest: () => (x: number, y: number) => N | undefined;
   cell: (x: number, y: number) => Hit | undefined;
   roll: () => { notes: N[]; indices: Map<Lane, number>; lanes: Lane[]; end: number };
   /** Changes when a running gesture no longer describes the visible part. */
@@ -151,8 +152,13 @@ export function createRollGestures<N extends Sound>(editor: {
     if (isSecondaryClick(e)) {
       const marked = new Set<N>(note ? [note] : []);
       erase(new Set(marked));
-      const mark = ({ lane, q }: Hit) => {
-        const n = notes.find(n => n.lane === lane && n.start <= q && n.start + n.duration > q);
+      const hitTest = editor.eraseHitTest();
+      let lastX = e.clientX, lastY = e.clientY;
+      const mark = (_hit: Hit, x: number, y: number) => {
+        if (x === lastX && y === lastY) return;
+        lastX = x;
+        lastY = y;
+        const n = hitTest(x, y);
         if (n && !marked.has(n)) { marked.add(n); erase(new Set(marked)); }
       };
       start(e, "not-allowed", mark, () => {

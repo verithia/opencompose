@@ -612,6 +612,44 @@ it("writes, revises and erases a four-note phrase without any form input", async
   expect(requests.every(request => request.instrument_id === 10)).toBe(true);
 });
 
+it.each([false, true])("erases only visible notes at the pointer (swipe: %s)", async swipe => {
+  model.parts.set(10, [
+    note(20, 60, "0q", { num: 2, den: 1 }),
+    note(21, 60, "1q", { num: 2, den: 1 }),
+    note(22, 60, "3q", { num: 1, den: 1 }),
+  ]);
+  await store.initProject();
+  store.selectPlacement(3);
+  const { grid, at } = board();
+  const upper = button(/^C4 · Clip position 1q/);
+  const last = button(/^C4 · Clip position 3q/);
+  const hit = vi.fn((_x: number, _y: number) => last.querySelector(".ce-key-name"));
+  const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: hit });
+  try {
+    const overlap = at(1.5, 60), end = swipe ? at(3.5, 60) : overlap;
+    fireEvent.pointerDown(upper.querySelector(".ce-key-name")!, { button: 2, ...overlap });
+    expect(Array.from(grid.querySelectorAll(".ce-erasing"))).toEqual([upper]);
+    fireEvent.pointerMove(window, end);
+    expect(Array.from(grid.querySelectorAll(".ce-erasing"))).toEqual(swipe ? [upper, last] : [upper]);
+    expect(requests).toHaveLength(0);
+    fireEvent.pointerUp(window, { button: 2, ...end });
+    await settled(2);
+    expect(hit).toHaveBeenCalledTimes(swipe ? 1 : 0);
+    expect(requests.map(request => request.change)).toEqual(swipe ? [{
+      action: "batch", changes: [
+        { action: "delete", event_id: 21, member: 0 },
+        { action: "delete", event_id: 22, member: 0 },
+      ],
+    }] : [{ action: "delete", event_id: 21 }]);
+    expect(model.parts.get(10)?.map(event => event.id)).toEqual(swipe ? [20] : [20, 22]);
+    expect(model.parts.get(11)?.map(event => event.id)).toEqual([23]);
+  } finally {
+    if (original) Object.defineProperty(document, "elementFromPoint", original);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  }
+});
+
 it("trims the edited placement's end from the roll ruler as one placement edit", async () => {
   const trim = vi.spyOn(store, "trimPlacement").mockResolvedValue(true);
   const { container } = board();

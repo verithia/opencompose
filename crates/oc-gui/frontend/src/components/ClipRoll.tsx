@@ -244,6 +244,14 @@ export function ClipRoll(props: Props) {
   let add!: HTMLButtonElement;
   const gestures = createRollGestures<Note>({
     grid: () => grid, roll, scope, cell, highlight, chosen, moveKey, resolve,
+    eraseHitTest() {
+      // Overlapping notes erase in paint order. Keep the gesture's starting addresses.
+      const notes = notesByKey();
+      return (x, y) => {
+        const hit = grid.ownerDocument.elementFromPoint(x, y)?.closest<HTMLElement>(".ce-key[data-note-key]");
+        if (hit && grid.contains(hit)) return notes.get(hit.dataset.noteKey!);
+      };
+    },
     blocked: editBlocked, stale: () => hardBlocked() || foreignWrite() || store.documentDecisionActive(),
     insert: (lane, start, duration) => ({ action: "insert", ...noteKey(lane), start, duration, velocity: 96 }),
     submit,
@@ -822,7 +830,7 @@ export function ClipRoll(props: Props) {
             const display = createMemo<Note>(previous => latest() ?? previous, untrack(latest)!, { equals: sameNoteDisplay });
             const row = createMemo(() => roll().indices.get(display().lane));
             const label = createMemo(() => description(display()));
-            return <button type="button" class="ce-key" title={label()} aria-label={label()}
+            return <button type="button" class="ce-key" data-note-key={key} title={label()} aria-label={label()}
               aria-pressed={isChosen(key)} tabIndex={isPrimary(key) ? 0 : -1}
               classList={{ "ce-erasing": erasing(key), "ce-dragged": dragged(key) }}
               onClick={e => {
