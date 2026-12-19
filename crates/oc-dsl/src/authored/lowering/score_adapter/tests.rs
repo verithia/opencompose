@@ -69,6 +69,10 @@ fn warm_lowering_rebuilds_after_a_value_equal_tempo_position_moves() {
     let warm = checked.playback_reusing(&cache).0.unwrap();
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::InferredExtent), 0);
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        usize::from(probe::ENABLED)
+    );
     assert_eq!(warm.tracks[0].phrases[0].events.len(), 2);
     assert_eq!(warm, checked.playback().unwrap());
 }
@@ -112,8 +116,16 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
         usize::from(probe::ENABLED)
     );
     assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        2 * usize::from(probe::ENABLED)
+    );
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(work.work(Stage::AutomationTargets), 0);
+    assert_eq!(
+        work.work(Stage::ScheduleInlineSlot),
+        2 * usize::from(probe::ENABLED)
+    );
     drop(work);
     assert_eq!(
         warm,
@@ -132,6 +144,10 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
         .prepare();
     assert_eq!(restored.score.unwrap(), original.score.unwrap());
     assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        2 * usize::from(probe::ENABLED)
+    );
     drop(work);
 
     let mut muted = moved.project;
@@ -146,6 +162,10 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
     let warm = muted.score.unwrap();
     assert_eq!(work.work(Stage::InstrumentWindow), 0);
     assert_eq!(work.work(Stage::ScheduledPass), usize::from(probe::ENABLED));
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        2 * usize::from(probe::ENABLED)
+    );
     assert_eq!(work.work(Stage::LoweringClock), usize::from(probe::ENABLED));
     assert_eq!(
         work.work(Stage::AutomationTargets),
@@ -159,6 +179,54 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
     assert_eq!(
         warm,
         muted
+            .project
+            .checked_for_lowering()
+            .unwrap()
+            .playback()
+            .unwrap()
+    );
+}
+
+#[test]
+fn warm_schedule_resolves_only_rows_that_read_a_changed_definition() {
+    let project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip linked\n  - v | preset: p\n    C4 q\n",
+        "@clip other\n  - v | preset: p\n    C5 q\n",
+        "@track first\n  clip: linked [0 - 1]\n",
+        "@track second\n  clip: linked [1 - 2]\n",
+        "@track independent\n  clip: other [2 - 3]\n",
+        "  @clip take [3 - 4], mute\n    - v | preset: p\n      C6 q\n",
+    ))
+    .unwrap();
+    let original = Checked::new(project).unwrap().prepare();
+    let mut edited = original.project.clone();
+    let ClipContent::Instrument(clip) = &mut edited.clips[0].make_mut().content else {
+        panic!("expected linked instrument clip");
+    };
+    clip.instruments[0].events[0].position =
+        Some(Position::from_quarters(Rational::new(1, 2).unwrap()));
+
+    let work = probe::scope();
+    let edited = Checked::from_subtree(edited, &original.proof, EditOwner::Clip(0))
+        .unwrap()
+        .reusing(Some(&original.proof))
+        .prepare();
+    let warm = edited.score.unwrap();
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        2 * usize::from(probe::ENABLED)
+    );
+    assert_eq!(work.work(Stage::ScheduleInlineSlot), 0);
+    assert_eq!(
+        work.work(Stage::InferredExtent),
+        usize::from(probe::ENABLED)
+    );
+    drop(work);
+    assert_ne!(warm, original.score.unwrap());
+    assert_eq!(
+        warm,
+        edited
             .project
             .checked_for_lowering()
             .unwrap()
@@ -328,7 +396,7 @@ fn retained_placement_passes_still_use_the_document_expansion_budget() {
     let mut project = parse(concat!(
         "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
         "@clip note\n  - v | preset: p\n    C4 q\n",
-        "@track row\n  clip: note [0 - 1], x2\n  clip: note [2 - 3], mute",
+        "@track earlier\n  clip: note [0 - 1], x2\n@track later\n  clip: note [2 - 3], mute",
     ))
     .unwrap();
     let (base, cache) = project
@@ -337,7 +405,7 @@ fn retained_placement_passes_still_use_the_document_expansion_budget() {
         .playback_reusing(&LoweringCache::default());
     assert!(base.is_ok());
     let limit = crate::source_map::SourceLimits::default().max_index_entries;
-    let second = &mut project.tracks[0].make_mut().placements[1];
+    let second = &mut project.tracks[1].make_mut().placements[0];
     second.muted = false;
     second.loop_length = Some(PlaybackLength::Quarters(Rational::from_i128(
         (limit / 3) as i128,
@@ -349,6 +417,10 @@ fn retained_placement_passes_still_use_the_document_expansion_budget() {
         Err(LowerError::Limit)
     ));
     assert_eq!(work.work(Stage::ScheduledPass), 0);
+    assert_eq!(
+        work.work(Stage::SchedulePlacement),
+        usize::from(probe::ENABLED)
+    );
     drop(work);
     assert!(matches!(checked.playback(), Err(LowerError::Limit)));
 }

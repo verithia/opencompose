@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 pub struct LoweringCache {
     inferred: Arc<BTreeMap<ClipId, Shared<ClipDefinition>>>,
     fragments: Arc<BTreeMap<PerformanceId, Arc<Fragment>>>,
+    rows: Arc<BTreeMap<TrackId, Arc<ScheduleRow>>>,
     clock: Option<Arc<ProjectClockSpec>>,
     validation: crate::validator::ScoreValidation,
 }
@@ -90,6 +91,108 @@ pub(super) fn check_extent(
     Ok(())
 }
 
+/// Resolved inputs owned by one immutable row. The running budget is
+/// deliberately absent: earlier rows can consume a different amount of it.
+#[derive(Debug)]
+pub(super) struct ScheduleRow {
+    row: Shared<TrackRow>,
+    pub inline: Arc<[usize]>,
+    pub active: Vec<SchedulePlacement>,
+    pub dependencies: BTreeMap<ClipId, Shared<ClipDefinition>>,
+}
+
+impl ScheduleRow {
+    pub fn new(row: &Shared<TrackRow>, inline: Arc<[usize]>) -> Self {
+        Self {
+            row: row.clone(),
+            inline,
+            active: Vec::new(),
+            dependencies: BTreeMap::new(),
+        }
+    }
+
+    pub fn matches(&self, definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>) -> bool {
+        self.dependencies.iter().all(|(id, expected)| {
+            definitions
+                .get(id)
+                .is_some_and(|actual| Shared::ptr_eq(actual, expected))
+        })
+    }
+}
+
+pub(super) fn inline_slots(row: &TrackRow) -> impl Iterator<Item = usize> + '_ {
+    row.placements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, placement)| {
+            crate::probe::record(crate::probe::Stage::ScheduleInlineSlot);
+            matches!(placement.content, PlacedContent::Inline(_)).then_some(index)
+        })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SchedulePlacement {
+    pub slot: usize,
+    pub timing: ScheduleTiming,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScheduleTiming {
+    pub start: Rational,
+    pub period: Rational,
+    pub total: Rational,
+    pub end: Rational,
+    pub work: usize,
+    pub pass_bytes: usize,
+    pub quadratic_budget: bool,
+    pub processing_gap: bool,
+}
+
+impl ScheduleTiming {
+    pub fn resolve(clock: &Clock, placement: &Placement, clip: &ClipDefinition) -> Result<Self> {
+        let (start, period, total) = clock.span(placement)?;
+        let end = start.checked_add(total)?;
+        let work = match &clip.content {
+            ClipContent::Instrument(c) => {
+                1 + c
+                    .instruments
+                    .iter()
+                    .map(|entry| 1 + entry.events.len())
+                    .sum::<usize>()
+            }
+            ClipContent::Automation(c) => 1 + c.points.len(),
+            ClipContent::Sample(_) => 1,
+        };
+        let pass_bytes = match &clip.content {
+            ClipContent::Sample(s) => {
+                s.sample.len()
+                    + 2 * instance_key(&clip.name, "sample").len()
+                    + placement.take_group.as_ref().map_or(0, String::len)
+            }
+            ClipContent::Automation(c) if c.lfo.is_none() => c.target.canonical_text().len(),
+            _ => 0,
+        };
+        let quadratic_budget =
+            matches!(&clip.content, ClipContent::Automation(c) if c.lfo.is_none());
+        let processing_gap = !matches!(clip.content, ClipContent::Sample(_))
+            && (placement.fades.fade_in.is_some()
+                || placement.fades.fade_out.is_some()
+                || placement.fades.crossfade.is_some()
+                || placement.trim.is_some()
+                || placement.stereo_offset.is_some());
+        Ok(Self {
+            start,
+            period,
+            total,
+            end,
+            work,
+            pass_bytes,
+            quadratic_budget,
+            processing_gap,
+        })
+    }
+}
+
 /// Collects the fragments of the project being lowered.
 pub(in crate::authored) struct Refill<'a> {
     previous: &'a LoweringCache,
@@ -97,6 +200,7 @@ pub(in crate::authored) struct Refill<'a> {
     same_clock: bool,
     inferred: BTreeMap<ClipId, Shared<ClipDefinition>>,
     pub(super) next: BTreeMap<PerformanceId, Arc<Fragment>>,
+    pub(super) rows: BTreeMap<TrackId, Arc<ScheduleRow>>,
     validation: crate::validator::ScoreValidation,
 }
 
@@ -114,6 +218,7 @@ impl<'a> Refill<'a> {
             same_clock: retained_clock.is_some(),
             inferred: BTreeMap::new(),
             next: BTreeMap::new(),
+            rows: BTreeMap::new(),
             validation: Default::default(),
         }
     }
@@ -122,9 +227,30 @@ impl<'a> Refill<'a> {
         LoweringCache {
             inferred: Arc::new(self.inferred),
             fragments: Arc::new(self.next),
+            rows: Arc::new(self.rows),
             clock: Some(self.clock),
             validation: self.validation,
         }
+    }
+
+    pub(super) fn previous_row(&self, row: &Shared<TrackRow>) -> Option<&Arc<ScheduleRow>> {
+        self.previous
+            .rows
+            .get(&row.id)
+            .filter(|prior| Shared::ptr_eq(&prior.row, row))
+    }
+
+    pub(super) fn reuse_row(
+        &self,
+        row: &Shared<TrackRow>,
+        definitions: &BTreeMap<ClipId, &Shared<ClipDefinition>>,
+    ) -> Option<Arc<ScheduleRow>> {
+        if !self.same_clock {
+            return None;
+        }
+        self.previous_row(row)
+            .filter(|prior| prior.matches(definitions))
+            .cloned()
     }
 
     /// Validate the assembled score, checking only tracks that may differ

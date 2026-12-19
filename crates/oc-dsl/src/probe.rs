@@ -55,10 +55,14 @@ pub enum Stage {
     ScheduledPass,
     /// A bounded canonical render of a complete authored clip declaration.
     CanonicalClip,
+    /// One placement resolved without previously checked row inputs.
+    SchedulePlacement,
+    /// One placement inspected to discover a row's inline definitions.
+    ScheduleInlineSlot,
 }
 
 #[cfg(debug_assertions)]
-const STAGES: usize = 21;
+const STAGES: usize = 23;
 
 /// Totals recorded by one [`Scope`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

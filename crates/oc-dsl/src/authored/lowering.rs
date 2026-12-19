@@ -532,57 +532,94 @@ impl Project {
             .iter()
             .map(|p| (p.name.as_str(), p))
             .collect::<BTreeMap<_, _>>();
-        for c in self.definition_handles() {
-            clips.insert(c.id, c);
-            cache::check_extent(c, reuse.as_deref_mut())?;
+        for clip in &self.clips {
+            clips.insert(clip.id, clip);
+            cache::check_extent(clip, reuse.as_deref_mut())?;
         }
-        let mut retained = Vec::new();
+        let mut inline_slots = Vec::with_capacity(self.tracks.len());
         for row in &self.tracks {
+            let previous = reuse.as_deref().and_then(|fill| fill.previous_row(row));
+            let slots = if let Some(previous) = previous {
+                previous.inline.clone()
+            } else {
+                cache::inline_slots(row).collect()
+            };
+            for &slot in slots.iter() {
+                let PlacedContent::Inline(clip) = &row.placements[slot].content else {
+                    unreachable!("inline slots come from this immutable row");
+                };
+                clips.insert(clip.id, clip);
+                cache::check_extent(clip, reuse.as_deref_mut())?;
+            }
+            inline_slots.push(slots);
+        }
+
+        let mut retained = Vec::new();
+        for (row, inline) in self.tracks.iter().zip(inline_slots) {
             if let Some(map) = contributions.as_deref_mut() {
                 map.row(row);
             }
-            for p in &row.placements {
+            let cached = reuse
+                .as_deref()
+                .and_then(|fill| fill.reuse_row(row, &clips));
+            let mut next = if cached.is_none() && reuse.is_some() {
+                Some(cache::ScheduleRow::new(row, inline))
+            } else {
+                None
+            };
+            let count = cached
+                .as_ref()
+                .map_or(row.placements.len(), |row| row.active.len());
+            for index in 0..count {
+                let prepared = cached.as_ref().map(|row| row.active[index]);
+                let slot = prepared.map_or(index, |prepared| prepared.slot);
+                let p = &row.placements[slot];
                 let clip = match &p.content {
                     PlacedContent::Inline(c) => c,
                     PlacedContent::Shared(r) => {
-                        r.id.and_then(|id| clips.get(&id).copied())
-                            .ok_or(LowerError::MissingClip(p.id))?
+                        let clip =
+                            r.id.and_then(|id| clips.get(&id).copied())
+                                .ok_or(LowerError::MissingClip(p.id))?;
+                        if let Some(next) = &mut next {
+                            next.dependencies
+                                .entry(clip.id)
+                                .or_insert_with(|| clip.clone());
+                        }
+                        clip
                     }
                 };
-                if let Some(map) = contributions.as_deref_mut() {
-                    map.placement(row, p, clip);
-                }
-                if row.muted || p.muted {
-                    continue;
-                }
-                let (start, period, total) = clock.span(p)?;
-                let end = start.checked_add(total)?;
-                let work = match &clip.content {
-                    ClipContent::Instrument(c) => {
-                        1 + c
-                            .instruments
-                            .iter()
-                            .map(|e| 1 + e.events.len())
-                            .sum::<usize>()
+                let timing = if let Some(prepared) = prepared {
+                    prepared.timing
+                } else {
+                    crate::probe::record(crate::probe::Stage::SchedulePlacement);
+                    if let Some(map) = contributions.as_deref_mut() {
+                        map.placement(row, p, clip);
                     }
-                    ClipContent::Automation(c) => 1 + c.points.len(),
-                    ClipContent::Sample(_) => 1,
+                    if row.muted || p.muted {
+                        continue;
+                    }
+                    let timing = cache::ScheduleTiming::resolve(clock, p, clip)?;
+                    if let Some(next) = &mut next {
+                        next.active.push(cache::SchedulePlacement { slot, timing });
+                    }
+                    timing
                 };
+                let cache::ScheduleTiming {
+                    start,
+                    period,
+                    total,
+                    end,
+                    work,
+                    pass_bytes,
+                    quadratic_budget,
+                    processing_gap,
+                } = timing;
                 let mut max_passes = plan.budget.work / work;
-                let pass_bytes = match &clip.content {
-                    ClipContent::Sample(s) => {
-                        s.sample.len()
-                            + 2 * instance_key(&clip.name, "sample").len()
-                            + p.take_group.as_ref().map_or(0, String::len)
-                    }
-                    ClipContent::Automation(c) if c.lfo.is_none() => {
-                        // The score validator compares every pair of lanes for
-                        // one target. Reject large repetitions before expansion.
-                        max_passes = max_passes.min((plan.budget.work * 2).isqrt() + 1);
-                        c.target.canonical_text().len()
-                    }
-                    _ => 0,
-                };
+                if quadratic_budget {
+                    // The score validator compares every pair of lanes for
+                    // one target. Reject large repetitions before expansion.
+                    max_passes = max_passes.min((plan.budget.work * 2).isqrt() + 1);
+                }
                 if let Some(limit) = plan.budget.payload.checked_div(pass_bytes) {
                     max_passes = max_passes.min(limit);
                 }
@@ -590,13 +627,7 @@ impl Project {
                     return Err(LowerError::Limit);
                 }
                 plan.horizon = plan.horizon.max(end);
-                if !matches!(clip.content, ClipContent::Sample(_))
-                    && (p.fades.fade_in.is_some()
-                        || p.fades.fade_out.is_some()
-                        || p.fades.crossfade.is_some()
-                        || p.trim.is_some()
-                        || p.stereo_offset.is_some())
-                {
+                if processing_gap {
                     plan.placement_processing_gap.get_or_insert(&clip.name);
                 }
                 let input = |instrument| PerformanceInput {
@@ -685,6 +716,11 @@ impl Project {
                     index += 1;
                     at = stop;
                 }
+            }
+            if let Some(fill) = reuse.as_deref_mut()
+                && let Some(snapshot) = cached.or_else(|| next.map(Arc::new))
+            {
+                fill.rows.insert(row.id, snapshot);
             }
         }
         // On a hit the score is already ordered. Its cached note spans
