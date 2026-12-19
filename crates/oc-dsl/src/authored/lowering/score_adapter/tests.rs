@@ -168,6 +168,127 @@ fn warm_move_and_mute_collect_windows_only_for_rebuilt_performances() {
 }
 
 #[test]
+fn warm_mixer_lane_points_only_index_performances_when_targeting_a_clip() {
+    let project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@bus mix\n@master | vol: -1dB\n",
+        "@clip c\n  - x | preset: p, routes: [mix]\n    @0 C4 q\n",
+        "@clip fade | automation: bus(mix).vol, hold, length: q\n  @0 50%\n",
+        "@clip main | automation: master.vol, hold, length: q\n  @0 80%\n",
+        "@track row\n  clip: c [0 - 4], x32\n",
+        "@track controls\n  clip: fade [0 - 1]\n  clip: main [0 - 1]",
+    ))
+    .unwrap();
+    let original = Checked::new(project).unwrap().prepare();
+    let before = original.score.as_ref().unwrap();
+    let mut project = original.project.clone();
+    let ClipContent::Automation(fade) = &mut project.clips[1].make_mut().content else {
+        panic!("expected fade lane");
+    };
+    fade.points[0].value = Value::Level(Level::Percent(65.0));
+
+    let work = probe::scope();
+    let edited = Checked::from_subtree(project, &original.proof, EditOwner::Clip(1))
+        .unwrap()
+        .reusing(Some(&original.proof))
+        .prepare();
+    let warm = edited.score.unwrap();
+    assert_eq!(work.work(Stage::AutomationTargets), 0);
+    assert_eq!(work.work(Stage::InstrumentWindow), 0);
+    assert_eq!(
+        work.work(Stage::ScheduledPass),
+        2 * usize::from(probe::ENABLED)
+    );
+    drop(work);
+    assert_eq!(warm.tracks, before.tracks);
+    assert_eq!(warm.master, before.master);
+    assert_ne!(warm.buses, before.buses);
+    assert_eq!(
+        warm,
+        edited
+            .project
+            .checked_for_lowering()
+            .unwrap()
+            .playback()
+            .unwrap()
+    );
+
+    let mut project = edited.project;
+    let ClipContent::Automation(fade) = &mut project.clips[1].make_mut().content else {
+        panic!("expected fade lane");
+    };
+    fade.target = crate::address::parse_address("clip(c).x.mix.vol").unwrap();
+    let work = probe::scope();
+    let retargeted = Checked::from_subtree(project, &edited.proof, EditOwner::Clip(1))
+        .unwrap()
+        .reusing(Some(&edited.proof))
+        .prepare();
+    let warm = retargeted.score.unwrap();
+    assert_eq!(
+        work.work(Stage::AutomationTargets),
+        usize::from(probe::ENABLED)
+    );
+    assert_eq!(work.work(Stage::InstrumentWindow), 0);
+    drop(work);
+    assert_ne!(warm.tracks, before.tracks);
+    assert_eq!(
+        warm,
+        retargeted
+            .project
+            .checked_for_lowering()
+            .unwrap()
+            .playback()
+            .unwrap()
+    );
+}
+
+#[test]
+fn warm_preset_output_lane_does_not_index_clip_fanout() {
+    let project = parse(concat!(
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "  effects:\n    - amp | gain: factor=1\n",
+        "@clip c\n  - x | preset: p\n    @0 C4 q\n",
+        "@clip fade | automation: preset(p).out(main).fx(amp).factor, length: q\n",
+        "  @0 0.75\n  @1 1\n",
+        "@track first\n  clip: c [0 - 4], x32\n",
+        "@track second\n  clip: c [4 - 8]\n",
+        "@track controls\n  clip: fade [0 - 1]",
+    ))
+    .unwrap();
+    let original = Checked::new(project).unwrap().prepare();
+    let before = original.score.as_ref().unwrap();
+    let mut project = original.project.clone();
+    let ClipContent::Automation(fade) = &mut project.clips[1].make_mut().content else {
+        panic!("expected fade lane");
+    };
+    fade.points[0].value = Value::Number(0.5);
+
+    let work = probe::scope();
+    let edited = Checked::from_subtree(project, &original.proof, EditOwner::Clip(1))
+        .unwrap()
+        .reusing(Some(&original.proof))
+        .prepare();
+    let warm = edited.score.unwrap();
+    assert_eq!(
+        work.work(Stage::AutomationTargets),
+        usize::from(probe::ENABLED)
+    );
+    assert_eq!(work.work(Stage::InstrumentWindow), 0);
+    drop(work);
+    assert_eq!(warm.tracks, before.tracks);
+    assert_ne!(warm.buses, before.buses);
+    assert_eq!(
+        warm,
+        edited
+            .project
+            .checked_for_lowering()
+            .unwrap()
+            .playback()
+            .unwrap()
+    );
+}
+
+#[test]
 fn a_partial_instrument_hit_reconstructs_exact_passes_with_an_elapsed_offset() {
     let mut project = parse(concat!(
         "@project\n  tempo: 120\n    @2:1 90\n",

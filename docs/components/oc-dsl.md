@@ -122,6 +122,10 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   can skip note ownership checks on the next matching playback projection.
   Samples, automation, pedal conflicts and the mixer still run during score
   assembly. A pitch lane forces a fresh wheel check against the stored spans.
+  Automation builds each scheduled receiver index at most once per lowering,
+  when an address needs that clip or preset scope. Bus and master addresses
+  use the mixer directly. Preset output addresses resolve selectors through
+  the shared routing catalog.
   `validator::ScoreValidation` keeps successful per-track results. When
   track outlines are stable it checks for changes by slot. A mute can
   remove both a performance and its generated preset. In that case the
