@@ -1,9 +1,11 @@
+import type { EditReply } from "../stores/clipReply";
 import { Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { ProjectSnapshot } from "../types/project";
 import type { ChangeSet } from "../types/change";
 import type { HistoryAuthor } from "../types/undo";
 import type { ModelLimits } from "../stores/aiLimits";
+import type { ClipBase } from "../stores/projectApi";
 import type { AuthKind, Wire } from "./config";
 import type { ApprovalRequest, PendingQuestion, ToolDef, TurnStop, UserQuestion, WireMessage } from "./wire";
 import type { PermissionMode } from "./permission";
@@ -88,6 +90,7 @@ export function startTurn(
     requestId: string;
     sessionId: string;
     messages: WireMessage[];
+    documentBase?: ClipBase;
     toolsets: string[] | null;
     label: string;
     allowed: readonly string[];
@@ -109,7 +112,8 @@ export function startTurn(
     requestId: args.requestId,
     sessionId: args.sessionId,
     messages: args.messages,
-    ...(args.toolsets ? { toolsets: args.toolsets } : {}),
+    ...(args.documentBase ? { documentBase: args.documentBase } : {}),
+    ...toolsetArg(args.toolsets),
     label: args.label,
     allowed: [...args.allowed],
     textProtocol: args.textProtocol,
@@ -141,8 +145,8 @@ export function listenTurn(handler: (event: TurnEnvelope) => void) {
 }
 
 /** The document a turn this panel runs just changed. */
-export function listenTurnProject(handler: (snapshot: ProjectSnapshot) => void) {
-  return listen<ProjectSnapshot>("ai_turn_project", (event) => handler(event.payload));
+export function listenTurnProject(handler: (snapshot: EditReply) => void) {
+  return listen<EditReply>("ai_turn_project", (event) => handler(event.payload));
 }
 
 /** Why a recall did not run; the panel localizes each reason. */
@@ -181,10 +185,10 @@ export type RecallOutcome =
     status: "recalled";
     kept: number;
     message: RecallMessage;
-    snapshot?: ProjectSnapshot;
+    snapshot?: EditReply;
     unsaved?: string;
   }
-  | { status: "needs_confirmation"; others: RecallOther[]; token: RecallToken }
+  | { status: "needs_confirmation"; others: RecallOther[]; more_edits?: number; token: RecallToken }
   | { status: "refused"; reason: RecallRefusal };
 
 /**
@@ -278,8 +282,8 @@ export function listSkills() {
   return invoke<SkillRef[]>("ai_skills");
 }
 
-export function getProject() {
-  return invoke<ProjectSnapshot>("get_project");
+export function getProject(ifChangedSince?: ClipBase) {
+  return invoke<ProjectSnapshot | null>("get_project", { ifChangedSince });
 }
 
 export function validateEdit(newDsl: string, targetPath: string) {
@@ -380,8 +384,8 @@ export function originalSession(id: string) {
   return invoke<{ messages: WireMessage[]; compactions: number }>("sessions_original", { id });
 }
 
-export function saveSessionSnapshot(id: string, dsl: string) {
-  return invoke<{ sha: string }>("sessions_snapshot", { id, dsl });
+export function saveSessionSnapshot(id: string, base: ClipBase) {
+  return invoke<{ sha: string; bytes: number } | null>("sessions_snapshot", { id, base });
 }
 
 export function listenSession(handler: (payload: unknown) => void) {

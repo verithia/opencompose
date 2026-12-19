@@ -211,6 +211,7 @@ mod tests {
                     request_id: None,
                     incarnation: &incarnation,
                     project: None,
+                    document_base: None,
                     tool_tokens: 0,
                     surface: None,
                     cancel: Some(&cancel),

@@ -392,10 +392,9 @@ describe("consolidate prompt", () => {
     fireEvent.click(
       [...document.querySelectorAll<HTMLButtonElement>(".text-prompt-btn.primary")][0],
     );
-    await waitFor(() => expect(bounceStore.report()).not.toBeNull());
+    await waitFor(() => expect(bounceStore.report()).toContain("Consolidated 1 audio clip on 'Tape'"));
     const calls = invokeMock.mock.calls.filter(([command]) => command === "consolidate_selection");
     expect(calls).toHaveLength(1);
     expect(calls[0][1]).toEqual({ track: "Tape", clipIndices: [0] });
-    expect(bounceStore.report()).toContain("Consolidated 1 audio clip on 'Tape'");
   });
 });

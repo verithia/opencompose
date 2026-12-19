@@ -37,7 +37,7 @@ fn state_with_project(source: &str) -> AppState {
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(source).expect("test project parses");
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     state
 }

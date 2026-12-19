@@ -17,16 +17,14 @@ use oc_engine::render::StemGroups;
 use oc_engine::render_cache::RenderCache;
 use oc_host::clap_instance::ClapInstance;
 
-use crate::state::{AppState, clip_document::RouteFactsStamp};
+use crate::state::{AppState, clip_document::RouteFactsSource};
 
 mod range_files;
 mod range_rows;
 use range_rows::RangeRows;
 
 use super::audition_scratch::ScratchRender;
-use super::plugin_host::{
-    collect_plugin_render_warnings, ensure_clap_instances_ready, prepare_authored_route_facts,
-};
+use super::plugin_host::{collect_plugin_render_warnings, ensure_clap_instances_ready};
 use range_files::RangeFiles;
 
 // ============================================================================
@@ -337,10 +335,7 @@ fn fork_offline_plugin_instances_with_cancel(
     }
     let (mut snapshot, plans, authored) = {
         let inner = state.lock_inner();
-        let authored = inner
-            .authored
-            .as_ref()
-            .map(|doc| (doc.project.clone(), RouteFactsStamp::capture(&inner)));
+        let authored = RouteFactsSource::capture(&inner);
         let mut plans = Vec::new();
         if authored.is_none() {
             let warnings = collect_plugin_render_warnings(&inner.project);
@@ -381,14 +376,14 @@ fn fork_offline_plugin_instances_with_cancel(
         )
     };
     oc_engine::encode::validate_sample_rate(snapshot.sample_rate)?;
-    if let Some((project, stamp)) = authored {
+    if let Some(source) = authored {
         let root = snapshot.media.root();
-        let full_facts =
-            || prepare_authored_route_facts(state, stamp, &project, snapshot.sample_rate, root);
+        let project = source.project();
+        let full_facts = || source.prepare(state, snapshot.sample_rate, root);
         snapshot.project = Some(match purpose {
             OfflinePurpose::Window(request) => {
                 let (score, rows) =
-                    RangeRows::lower(&project, request, snapshot.sample_rate, root, full_facts)?;
+                    RangeRows::lower(project, request, snapshot.sample_rate, root, full_facts)?;
                 snapshot.rows = Some(rows);
                 score
             }
@@ -396,7 +391,7 @@ fn fork_offline_plugin_instances_with_cancel(
                 .lower_with_capabilities(ScorePurpose::Playback, full_facts()?.as_ref())
                 .map_err(|error| error.to_string())?,
             OfflinePurpose::Export(ExportScope::Stems) => {
-                let (score, groups) = StemGroups::lower(&project, full_facts()?.as_ref())
+                let (score, groups) = StemGroups::lower(project, full_facts()?.as_ref())
                     .map_err(|error| error.to_string())?;
                 snapshot.stem_groups = Some(groups);
                 score

@@ -38,6 +38,11 @@ handle until history is attached. Recheck the file stamp before reusing
 the digest from that read. If the file changed, skip history attachment.
 A fresh read of the replacement could associate the wrong journal.
 
+The desktop keeps the source text, authored project and playback score tied
+to the same document revision. The native command validates each edit and
+records the history change. The frontend reconciles published subtrees before
+updating the timeline and editor. See [Desktop edit publications](components/oc-gui.md#desktop-edit-publications).
+
 Native close and quit handlers try the document lock without waiting.
 A busy document goes through the same panel decision as unsaved edits.
 Preparation, discard and exit approval can wait on the blocking pool.
@@ -46,6 +51,8 @@ The desktop requests an explicit process exit only after approval.
 ## 2. Interpret the arrangement
 
 `Project::lower` builds the playback score. Each pass contributes events within its own time window. Sections and markers annotate the timeline. Each placement owns an independent performance for each instrument it uses. Passes of that placement share one note history, controller state, and insert chain. Reusing the clip creates separate performances while keeping the same authored preset. A single playlist row can feed several score tracks. In the remaining stages, a track means one of those channels.
+
+For ordinary playback, the lowering cache keeps inline clip positions with each immutable row. It can also reuse placement timing when the clock and every referenced definition still match. An edit to a shared definition invalidates the rows that use it. The scheduler still assembles active performances and charges expansion limits in document order, since earlier rows may have changed the remaining budget. Preview and contribution mapping build their own schedules.
 
 Clip preview starts with the authored route plan. Project the selected placements and their detector dependencies onto the original clock before lowering. Keep a detector's feed while removing its unrelated audible outputs. A shared definition that needs incompatible masks must be rejected. The desktop publishes a prepared stream only while the document, request and output device still match.
 

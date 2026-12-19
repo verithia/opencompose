@@ -165,7 +165,7 @@ fn split_bus_contexts_keep_nested_keys_without_leaking_dry_branches() {
             input: 1
         })
     );
-    doc.buses[1].muted = true;
+    doc.buses[1].make_mut().muted = true;
     let masked = resolve(&doc, &[], &requested).unwrap().unwrap();
     assert_eq!(role(&masked, Node::Master), MAIN);
     assert!(masked.edges.iter().all(|e| !e.role.key));

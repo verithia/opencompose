@@ -72,7 +72,7 @@ pub(crate) fn terminal_clip_skill(skill: &mut Value, names: &std::collections::B
                 .unwrap_or_default()
                 .to_owned();
             if names.contains("clip_operation") {
-                text.push_str("Use clip_operation with placement_id, expected_revision and expected_content_epoch. Use mute or unmute for one placement, including its repeats. Choose move with track_id and start or make_unique with a fresh name. Refresh the IDs after editing.\n");
+                text.push_str("Use clip_operation with placement_id, expected_revision and expected_content_epoch. Use mute or unmute for one placement, including its repeats. Choose move with track_id and start, trim with edge and position, or make_unique with a fresh name. Refresh the IDs after editing.\n");
             }
             if names.contains("project_validate") {
                 text.push_str("Validate the replacement path and dsl with project_validate.\n");

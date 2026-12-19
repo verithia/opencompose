@@ -788,12 +788,9 @@ describe("velocity lane", () => {
     fireEvent.change(container.querySelector<HTMLInputElement>(".pianoroll-velocity-input")!, {
       target: { value: "90" },
     });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(container.querySelector(".pianoroll-lane-notice")?.textContent).toBe(
+    await vi.waitFor(() => expect(container.querySelector(".pianoroll-lane-notice")?.textContent).toBe(
       "Velocity write failed: engine refused",
-    );
+    ));
   });
 
   it("alt-click clears an exact velocity", async () => {
@@ -2529,6 +2526,38 @@ describe("clip end handle", () => {
     expect(getLastCallArgs("resize_clip")).toMatchObject({
       trackIndex: 0, clipIndex: 0, endBar: 3, endBeat: 1, endSub: 0,
     });
+  });
+
+  it.each([{ button: 0, ctrlKey: true }, { button: 2 }])(
+    "ignores a macOS secondary gesture on the end handle (%j)", async press => {
+      const { container } = await renderBoundsForHandle();
+      Object.defineProperty(navigator, "userAgent", { value: "Mozilla/5.0 (Macintosh)", configurable: true });
+      const handle = container.querySelector<HTMLElement>("[data-clip-end-handle]")!;
+      const original = handle.style.left;
+      invokeMock.mockClear();
+      fireEvent.pointerDown(handle, { ...press, pointerId: 3, clientX: 160, clientY: 10 });
+      fireEvent.pointerMove(window, { pointerId: 3, clientX: 320, clientY: 10 });
+      expect(handle.style.left).toBe(original);
+      fireEvent.pointerUp(window, { pointerId: 3, clientX: 320, clientY: 10 });
+      await flush();
+      expect(invokeMock.mock.calls.some(([cmd]) => cmd === "resize_clip" || cmd === "transport_seek")).toBe(false);
+    },
+  );
+
+  it("cancels a moved clip end on Escape without resizing", async () => {
+    const { container } = await renderBoundsForHandle();
+    const handle = container.querySelector<HTMLElement>("[data-clip-end-handle]")!;
+    const original = handle.style.left;
+    invokeMock.mockClear();
+
+    fireEvent.pointerDown(handle, { button: 0, pointerId: 3, clientX: 160, clientY: 10 });
+    fireEvent.pointerMove(window, { pointerId: 3, clientX: 320, clientY: 10 });
+    expect(handle.style.left).not.toBe(original);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(handle.style.left).toBe(original);
+    fireEvent.pointerUp(window, { pointerId: 3, clientX: 320, clientY: 10 });
+    await flush();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "resize_clip")).toBe(false);
   });
 
   it("grows a bare pattern by whole bars", async () => {

@@ -72,9 +72,9 @@ pub fn synth_waveform_preview(
     ))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a track's preset reference. The resync runs on the blocking pool so the
 /// webview thread keeps painting while the audio graph is rebuilt.
-#[tauri::command]
 pub async fn set_track_preset(
     track_index: usize,
     preset_name: Option<String>,
@@ -85,6 +85,7 @@ pub async fn set_track_preset(
         set_track_preset_blocking(&state, track_index, preset_name)
     })
     .await
+}
 }
 
 /// The track-preset mutation without the Tauri wrapper. Shared with tests.
@@ -109,10 +110,10 @@ pub(crate) fn set_track_preset_blocking(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set a pattern's preset reference. Every clip of that pattern plays it
 /// instead of its hosting track's preset. The resync runs on the blocking pool
 /// so the webview thread keeps painting while the audio graph is rebuilt.
-#[tauri::command]
 pub async fn set_pattern_preset(
     pattern_name: String,
     preset: Option<String>,
@@ -123,6 +124,7 @@ pub async fn set_pattern_preset(
         set_pattern_preset_blocking(&state, pattern_name, preset)
     })
     .await
+}
 }
 
 /// The pattern-preset mutation without the Tauri wrapper. Shared with tests.
@@ -152,8 +154,8 @@ pub(crate) fn set_pattern_preset_blocking(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add a new preset definition to the project
-#[tauri::command]
 pub fn add_preset(
     name: String,
     source: String,
@@ -172,6 +174,7 @@ pub fn add_preset(
         patch,
         file,
     )
+}
 }
 
 /// The preset-add path without the Tauri wrapper. Shared with tests.
@@ -211,8 +214,8 @@ pub fn add_preset_inner(
     Ok(snapshot(inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a preset definition
-#[tauri::command]
 pub fn remove_preset(name: String, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old_project = inner.project.clone();
@@ -233,13 +236,14 @@ pub fn remove_preset(name: String, state: State<AppState>) -> Result<ProjectSnap
     resync_with_undo(&mut inner, old_project, edit)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Update the GM program for an existing SoundFont preset without changing track assignments.
 ///
 /// The resync may open the audio device and prepare a SoundFont bank, so it runs
 /// on the blocking pool: the webview thread must keep painting the panel that
 /// asked for the change.
-#[tauri::command]
 pub async fn set_preset_program(
     name: String,
     program: u8,
@@ -250,6 +254,7 @@ pub async fn set_preset_program(
         set_preset_program_blocking(&state, name, program)
     })
     .await
+}
 }
 
 /// The preset-program mutation without the Tauri wrapper. Shared with tests.
@@ -278,9 +283,9 @@ pub(crate) fn set_preset_program_blocking(
     Ok(snapshot(&inner))
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Add, update, or remove a preset parameter. Preset params are used for
 /// plugin state, profile manifests, CC mappings, drum maps, and render hints.
-#[tauri::command]
 pub fn set_preset_param(
     name: String,
     param_name: String,
@@ -290,11 +295,12 @@ pub fn set_preset_param(
     let mut inner = state.lock_inner();
     owned_gestures::apply_single_parameter(&mut inner, name, param_name, param_value)
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Add, update, or remove multiple preset parameters as one undoable mutation.
 /// A whole-patch load runs on the blocking pool: it clones the project, resolves
 /// every preset inherit and re-serialises the DSL, which must not hold the UI.
-#[tauri::command]
 pub async fn set_preset_params(
     name: String,
     params: Vec<(String, Option<String>)>,
@@ -321,6 +327,7 @@ pub async fn set_preset_params(
     })
     .await
 }
+}
 
 /// The preset-batch mutation without the Tauri wrapper. Shared with tests.
 pub(crate) fn set_preset_params_blocking(
@@ -346,9 +353,9 @@ pub(crate) fn set_preset_params_blocking(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace the preset's parameters with a seeded, safety-bounded variation.
 /// The patch label records the seed so a variation can be reproduced from the CLI.
-#[tauri::command]
 pub fn randomize_preset(
     name: String,
     seed: u64,
@@ -356,6 +363,7 @@ pub fn randomize_preset(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     owned_gestures::apply_randomize_preset(&mut inner, &name, seed)
+}
 }
 
 /// Detach the resolved patch and swap in a seeded variation. Shared with tests.
@@ -416,13 +424,15 @@ pub struct MacroLearnResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 /// Result of a macro learn edit.
-pub struct MacroLearnResponse {
-    pub snapshot: ProjectSnapshot,
+pub struct MacroLearnResponse<S = ProjectSnapshot> {
+    pub snapshot: S,
     pub result: MacroLearnResult,
 }
 
+crate::commands::score_ipc::desktop_score_envelope!(MacroLearnResponse { snapshot, result });
+
+crate::commands::score_ipc::score_command! {[]
 /// Learn (or unlearn) a macro route from a control click, as one undo step.
-#[tauri::command]
 pub fn synth_macro_learn(
     name: String,
     macro_index: usize,
@@ -431,6 +441,7 @@ pub fn synth_macro_learn(
 ) -> Result<MacroLearnResponse, String> {
     let mut inner = state.lock_inner();
     owned_gestures::apply_macro_learn(&mut inner, &name, macro_index, &control)
+}
 }
 
 /// Toggle one macro route for `control`: an existing route from the same macro
@@ -1084,10 +1095,10 @@ pub(crate) fn begin_synth_param_gesture_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Append/replace a point in the active gesture at `position`. `normalized` is
 /// the lane value; `physical` also updates the preset and the live parameter so
 /// a drag is audible while it writes.
-#[tauri::command]
 pub fn update_synth_param_gesture(
     preset_name: String,
     param_key: String,
@@ -1106,6 +1117,7 @@ pub fn update_synth_param_gesture(
         position,
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn update_synth_param_gesture_inner(
@@ -1134,10 +1146,10 @@ pub fn end_synth_param_gesture(
     preset_name: String,
     param_key: String,
     state: State<AppState>,
-) -> Result<ProjectSnapshot, String> {
+) -> Result<crate::commands::clip_reply::EditReply, String> {
     let mut inner = state.lock_inner();
     end_synth_param_gesture_inner(&mut inner, &preset_name, &param_key)?;
-    Ok(snapshot(&inner))
+    Ok(super::score_ipc::parameter_gesture_close(&inner))
 }
 
 pub(crate) fn end_synth_param_gesture_inner(
@@ -1148,8 +1160,8 @@ pub(crate) fn end_synth_param_gesture_inner(
     owned_gestures::finish_synth_recording(inner, preset_name, param_key, None).map(|_| ())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Drop the built-in automation lane that targets `param_key`, as one undo entry.
-#[tauri::command]
 pub fn remove_synth_param_automation(
     track_index: usize,
     param_key: String,
@@ -1158,6 +1170,7 @@ pub fn remove_synth_param_automation(
     let mut inner = state.lock_inner();
     remove_synth_param_automation_inner(&mut inner, track_index, &param_key)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn remove_synth_param_automation_inner(

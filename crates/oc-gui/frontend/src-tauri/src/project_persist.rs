@@ -111,7 +111,7 @@ enum Published {
 /// The document one publication writes, captured under the document lock.
 struct Publication {
     project: Project,
-    source: String,
+    source: oc_dsl::authored::Shared<String>,
     path: PathBuf,
     base: Option<FileFingerprint>,
     origin: Option<crate::project_ownership::ProjectOrigin>,
@@ -147,9 +147,10 @@ pub(crate) fn flush_checked(
     inner.project_file = Some(published.fingerprint);
     inner.record_written(&published.path, published.sha256.clone());
     if inner.authored.is_some() {
-        inner
-            .saved_clip
-            .replace(published.sha256.map(|hash| (published.path, hash)));
+        inner.saved_clip.record(
+            published.sha256.map(|hash| (published.path, hash)),
+            inner.authored.as_ref().and_then(|doc| doc.source_key()),
+        );
     }
     Ok(published.bytes)
 }
@@ -221,6 +222,7 @@ fn flush_worker(
     };
     let permit = Arc::new(Mutex::new(true));
     inner.pending_flush.0 = Some(permit.clone());
+    let key = inner.authored.as_ref().and_then(|doc| doc.source_key());
     inner.saved_clip.start_write();
     drop(inner);
 
@@ -248,7 +250,7 @@ fn flush_worker(
         .sha256
         .filter(|_| inner.authored.is_some())
         .map(|hash| (file.path, hash));
-    inner.saved_clip.finish_write(saved);
+    inner.saved_clip.finish_snapshot(saved, key);
     Ok(file.bytes)
 }
 
@@ -665,7 +667,7 @@ mod backup_tests {
             crate::quit_intent::arm_exit(&mut inner).unwrap();
             inner.dsl_source.clone()
         };
-        (dir, path, state, expected)
+        (dir, path, state, expected.into_inner())
     }
 
     fn at_exit_stage(state: &AppState, intervene: impl FnOnce()) {
@@ -721,7 +723,7 @@ mod backup_tests {
                 {
                     let mut inner = state.try_lock_inner().unwrap();
                     assert!(inner.pending_flush.retire().is_err());
-                    inner.dsl_source = second.clone();
+                    inner.dsl_source = second.clone().into();
                     inner.content_epoch += 1;
                     inner.revision += 1;
                 }
@@ -739,7 +741,7 @@ mod backup_tests {
                     match intervening {
                         "withdraw" => inner.exit_ready = false,
                         "changed" => {
-                            inner.dsl_source.push_str("// not captured\n");
+                            inner.dsl_source.make_mut().push_str("// not captured\n");
                             inner.content_epoch += 1;
                         }
                         _ => {}
@@ -836,7 +838,7 @@ mod backup_tests {
         let (source, current) = {
             let mut inner = state.lock_inner();
             crate::commands::create_project_in(&mut inner, Some(path.clone())).unwrap();
-            inner.dsl_source.push_str("\n// unsaved edit\n");
+            inner.dsl_source.make_mut().push_str("\n// unsaved edit\n");
             inner.dirty = true;
             inner.bump_revision();
             (inner.dsl_source.clone(), crate::commands::snapshot(&inner))

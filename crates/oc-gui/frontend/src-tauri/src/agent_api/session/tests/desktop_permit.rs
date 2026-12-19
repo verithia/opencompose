@@ -339,7 +339,7 @@ fn desktop_permit_never_releases_a_foreign_provisional_epoch() {
             let response = rig
                 .dispatch(ToolId::ProjectEdit, &other["args"], "http")
                 .unwrap();
-            assert_ne!(response["ok"], false);
+            assert_ne!(response.value["ok"], false);
             true
         })
     });
@@ -355,7 +355,11 @@ fn desktop_permit_never_releases_a_foreign_provisional_epoch() {
         Poll::Ready(Some(before))
     );
     rig.state()
-        .rollback_owned_transaction(Some("http"))
+        .close_owned_transaction(
+            Some("http"),
+            state::TransactionAction::Rollback,
+            state::TransactionBaseMode::Close,
+        )
         .unwrap();
     assert_eq!(rig.source(), CLIPS);
 }

@@ -20,10 +20,9 @@ import type {
 } from "../types/project";
 import { supportsExponentialAutomation } from "../utils/automationTarget";
 import { AUTOMATION_CURVES } from "../data/automationCurves.gen";
-import { mappedAutomationValue, pointValue } from "../utils/automationRow";
+import { automationCurveName, automationLaneLabel, automationTargetKind, mappedAutomationValue, pointValue } from "../utils/automationRow";
 import { store } from "../stores/project";
 import { i18n, type I18nKey } from "../stores/i18n";
-import { automationLaneLabel, automationTargetKind } from "../utils/automationRow";
 
 const CURVES: AutomationCurve[] = ["linear", "stairs", "half_sine", "smooth", "exponential"];
 const MAX_SMOOTHING_MS = 60_000;
@@ -446,7 +445,8 @@ function LaneRow(props: {
       <div class="effect-automation-points">
         <For each={props.lane.points}>
           {(point, index) => {
-            const curve = () => point.curve ?? "linear";
+            const curve = () => automationCurveName(point);
+            const bezier = () => curve() === "bezier";
             return (
               <span class="effect-automation-point">
                 <span class="effect-automation-pos">{formatPosition(point.position)}</span>
@@ -454,9 +454,11 @@ function LaneRow(props: {
                 <select
                   class="effect-automation-curve"
                   value={curve()}
+                  disabled={bezier()}
                   aria-label={i18n.t("device.automation.curve")}
                   title={i18n.t("device.automation.curve.hint")}
                   onChange={(event) => {
+                    if (bezier()) return;
                     const next = event.currentTarget.value;
                     props.onCurve(
                       props.lane.param,
@@ -468,6 +470,7 @@ function LaneRow(props: {
                     );
                   }}
                 >
+                  <Show when={bezier()}><option value="bezier">{i18n.t("clipEditor.automationBezier")}</option></Show>
                   <For each={CURVES}>
                     {(name) => (
                       <option value={name} disabled={name === "exponential" && !supportsExponentialAutomation(props.lane)} title={name === "exponential" && !supportsExponentialAutomation(props.lane) ? i18n.t("device.automation.exponentialUnavailable") : undefined}>

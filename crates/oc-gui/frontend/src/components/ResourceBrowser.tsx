@@ -28,16 +28,19 @@ const TABS: { id: BrowseTab; key: I18nKey }[] = [
   { id: "effects", key: "browse.tab.effects" },
 ];
 
-export function ResourceBrowser(props: { open: boolean; onClose: () => void }) {
+/** `provider` opens the sample search restricted to that one market. */
+export function ResourceBrowser(props: { open: boolean; provider?: string; onClose: () => void }) {
   return (
     <Show when={props.open}>
-      <ResourceBrowserDialog onClose={props.onClose} />
+      <ResourceBrowserDialog provider={props.provider} onClose={props.onClose} />
     </Show>
   );
 }
 
-function ResourceBrowserDialog(props: { onClose: () => void }) {
-  const [tab, setTab] = createSignal<BrowseTab>("plugins");
+function ResourceBrowserDialog(props: { provider?: string; onClose: () => void }) {
+  // The opening request decides the first tab; later tab choices are the user's.
+  const provider = props.provider;
+  const [tab, setTab] = createSignal<BrowseTab>(provider ? "samples" : "plugins");
 
   let dialog: HTMLDivElement | undefined;
   const isTopmost = useTopmostEscape(() => props.onClose());
@@ -99,7 +102,7 @@ function ResourceBrowserDialog(props: { onClose: () => void }) {
               <PluginStore />
             </Match>
             <Match when={tab() === "samples"}>
-              <SampleMarketPanel />
+              <SampleMarketPanel provider={provider} />
             </Match>
             <Match when={tab() === "effects"}>
               <EffectsTab />

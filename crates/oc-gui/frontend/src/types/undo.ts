@@ -42,6 +42,8 @@ export type HistoryStep<Snapshot> =
 export interface UndoHistoryEntry {
   /** 1 is the oldest kept edit. */
   index: number;
+  /** The entry's id; a changed entry gets a new one. */
+  id: number;
   changes: ChangeSet;
   cause: EditCause;
   author: HistoryAuthor;
@@ -63,12 +65,19 @@ export interface HistoryPage {
   journaled: boolean;
 }
 
+/** The levels newer than those a History view keeps, newest first. */
+export interface HistoryUpdate extends HistoryPage {
+  /** Levels `1..=kept` the view holds are unchanged. */
+  kept: number;
+}
+
 /** Where the history is kept and the space it occupies. */
 export interface HistoryInfo {
   total: number;
   applied: number;
   journaled: boolean;
   bytes: number;
+  pending?: boolean;
   path?: string;
 }
 

@@ -1,175 +1,32 @@
 //! Clip workspace tools delegate complete proposals and placement gestures
 //! to the same staged publication as the desktop editor.
+use super::warnings::WarningPage;
 use crate::{
+    ai::agent_loop::{Dispatched, ReviewedWrite},
+    commands::{clip_operation::ClipOperation, clip_reply::ScopedClipEdit},
     state::{
-        AppState, AppStateInner, UndoEdit, UndoScope,
-        clip_document::{Candidate, ClipDocument, Issue, PlaybackGap},
+        AppState, AppStateInner, PreviousDocument, UndoEdit, UndoScope,
+        clip_document::{Candidate, ClipDocument, Issue, PlaybackGap, placement::PlacementEdit},
     },
     tool_registry::{
         ToolId,
-        arguments::{ProjectRevision, RevisionGuard, ToolArguments, typed_arguments},
+        arguments::{RevisionGuard, ToolArguments},
     },
-};
-use oc_dsl::{
-    authored::{
-        self,
-        ops::{Edit, Editor, Scope},
-    },
-    position::{PositionContext, parse_position},
 };
 use serde_json::{Value, json};
+
+use crate::state::clip_document::inspection::TargetInput;
 
 mod inspect;
 mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
 
-mod splice;
 mod targets;
-pub(crate) use splice::{append_placement, isolate, labels};
-pub(crate) use targets::TargetIndex;
-pub(crate) use targets::replacement;
 #[cfg(test)]
 pub(crate) use targets::{BEFORE_WALK, WALKS};
 
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Action {
-    Move,
-    MakeUnique,
-    Mute,
-    Unmute,
-}
-
-fn action_schema(generator: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
-    <Action as schemars::JsonSchema>::json_schema(generator)
-}
-
-typed_arguments! {
-    pub struct ClipOperation => ClipOperation {
-        #[schemars(schema_with="action_schema")]
-        pub action:Action,
-        /// Current placement ID from project_get.
-        pub placement_id:u64,
-        /// Destination track ID for move.
-        pub track_id:Option<u64>,
-        /// Project position for move, such as 3:1.
-        pub start:Option<String>,
-        /// New clip name for make_unique.
-        pub name:Option<String>,
-        /// Current content_epoch from project_get. Required after an edit inside a transaction.
-        pub expected_content_epoch:Option<u64>,
-        pub expected_revision:ProjectRevision,
-    }
-}
-
 fn edit() -> UndoEdit {
     UndoEdit::new("Clip document edit", UndoScope::Project)
-}
-
-impl ClipOperation {
-    pub(crate) fn capture(
-        &self,
-        inner: &AppStateInner,
-    ) -> Result<(authored::Project, String), Issue> {
-        let project = &inner
-            .authored
-            .as_ref()
-            .ok_or_else(|| Issue::refusal("clip.workspace", "Open a clip project first."))?
-            .project;
-        self.check(
-            inner.revision,
-            inner.content_epoch,
-            inner.clip_batch_edited(),
-        )?;
-        Ok((project.clone(), inner.dsl_source.clone()))
-    }
-
-    fn check(
-        &self,
-        revision: u64,
-        content_epoch: u64,
-        provisional_edit: bool,
-    ) -> Result<(), Issue> {
-        if self.expected_revision.0 != revision
-            || self
-                .expected_content_epoch
-                .is_some_and(|epoch| epoch != content_epoch)
-            || (self.expected_content_epoch.is_none() && provisional_edit)
-        {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "Refresh project_get and pass the current expected_content_epoch.",
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn stage(
-        &self,
-        mut project: authored::Project,
-        source: &str,
-    ) -> Result<Candidate, Issue> {
-        let id = authored::PlacementId(self.placement_id);
-        let op = match (&self.action, self.track_id, &self.start, &self.name) {
-            (Action::Move, Some(track), Some(start), None) => Edit::Move {
-                id,
-                to: authored::TrackId(track),
-                start: parse_position(start, PositionContext::Project, Some(&project.properties()))
-                    .map_err(|error| Issue::refusal("clip.position", error.to_string()))?,
-                scope: Scope::Single,
-            },
-            (Action::Mute | Action::Unmute, None, None, None) => {
-                let muted = matches!(self.action, Action::Mute);
-                let (index, placement) = project
-                    .tracks
-                    .iter_mut()
-                    .flat_map(|row| &mut row.placements)
-                    .enumerate()
-                    .find(|(_, p)| p.id == id)
-                    .ok_or_else(splice::missing)?;
-                if placement.muted != muted {
-                    placement.muted = muted;
-                    project.revision = project.revision.checked_add(1).ok_or_else(|| {
-                        Issue::refusal("clip.operation", "Placement revision overflow.")
-                    })?;
-                }
-                return Candidate::from_edit(project, |_| splice::set_mute(source, index, muted));
-            }
-            (Action::MakeUnique, None, None, Some(name)) => Edit::MakeClipUnique {
-                id,
-                name: name.clone(),
-            },
-            _ => {
-                return Err(Issue::refusal(
-                    "clip.arguments",
-                    "Supply track_id and start for move, name for make_unique, and none of these for mute or unmute.",
-                ));
-            }
-        };
-        let fail = |error: authored::ops::EditError| match error {
-            authored::ops::EditError::Validation(f) => Issue::from(*f),
-            authored::ops::EditError::Source(d) => Issue::from(*d),
-            other => Issue::refusal("clip.operation", other.to_string()),
-        };
-        let editor = Editor::new(project, 1).map_err(fail)?;
-        let mut gesture = editor.begin();
-        gesture.push(op).map_err(fail)?;
-        let next = editor.preview(&gesture).map_err(fail)?;
-        let index = |doc: &authored::Project| {
-            doc.tracks
-                .iter()
-                .flat_map(|row| &row.placements)
-                .position(|placement| placement.id == id)
-                .ok_or_else(splice::missing)
-        };
-        let before = index(editor.project())?;
-        let after = index(&next)?;
-        Candidate::from_edit(next, |canonical| match self.action {
-            Action::Move => splice::move_placement(source, &canonical, before, after),
-            Action::MakeUnique => isolate(source, &canonical, before),
-            Action::Mute | Action::Unmute => Err(splice::missing()),
-        })
-    }
 }
 
 /// The exact published source and document installation a clip edit addresses.
@@ -208,6 +65,10 @@ struct ClipStamp {
     transaction: Option<u64>,
 }
 
+fn target_index_unavailable() -> Issue {
+    Issue::refusal("clip.stale", "Read the current document and retry.")
+}
+
 impl ClipStamp {
     fn capture(inner: &AppStateInner) -> Self {
         Self {
@@ -234,7 +95,7 @@ impl ClipStamp {
 /// document mutex. Publishing requires the very same working copy.
 pub(crate) struct ClipInput {
     pub document: ClipDocument,
-    pub source: String,
+    pub source: crate::state::clip_document::EditSource,
     stamp: ClipStamp,
     published_epoch: u64,
     dirty: bool,
@@ -244,7 +105,7 @@ impl ClipInput {
     pub fn capture(inner: &AppStateInner) -> Option<Self> {
         Some(Self {
             document: inner.authored.clone()?,
-            source: inner.dsl_source.clone(),
+            source: crate::state::clip_document::EditSource::capture(inner),
             stamp: ClipStamp::capture(inner),
             published_epoch: inner.published_content_epoch(),
             dirty: inner.dirty,
@@ -259,7 +120,7 @@ impl ClipInput {
             document_start: self.stamp.document_start,
             revision: self.stamp.revision,
             content_epoch: self.stamp.epoch,
-            source_sha256: crate::project_data::content_sha256_bytes(self.source.as_bytes())?,
+            source_sha256: self.source.source_sha256()?,
         })
     }
 
@@ -275,11 +136,27 @@ impl ClipInput {
     }
 
     pub fn extract(&self, path: &str) -> Result<Value, Issue> {
-        let region = targets::locate(&self.document.project, &self.source, path)?;
+        let region = targets::locate(&self.document, &self.source, path)?;
         Ok(self.with_base(
             json!({"content_epoch":self.stamp.epoch,"revision":self.stamp.revision,"path":path,"owner":region.owner,
                   "dsl_text":self.source[region.bytes],"playback_gap":self.document.playback_gap}),
         ))
+    }
+
+    pub(crate) fn stage_replacement(&self, path: &str, dsl: &str) -> Result<Candidate, Issue> {
+        targets::replacement_in_session(&self.document, &self.source, path, dsl)
+            .map(|(candidate, _)| candidate)
+    }
+
+    fn check_publication(&self, inner: &AppStateInner) -> Result<(), Issue> {
+        self.current(inner)?;
+        if !self.source.still_installed(inner) {
+            return Err(Issue::refusal(
+                "clip.stale",
+                "The source changed. Read the current document and retry.",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn commit(
@@ -288,14 +165,8 @@ impl ClipInput {
         next: Candidate,
         owner: &str,
         mode: CommitMode,
-    ) -> Result<(), Issue> {
-        self.current(inner)?;
-        if self.source != inner.dsl_source {
-            return Err(Issue::refusal(
-                "clip.stale",
-                "The source changed. Read the current document and retry.",
-            ));
-        }
+    ) -> Result<Option<PreviousDocument>, Issue> {
+        self.check_publication(inner)?;
         if matches!(mode, CommitMode::Structured) {
             // current() above verified the live revision and content epoch
             // under the same lock. Keep source replacement available for repair.
@@ -395,12 +266,23 @@ pub(crate) fn allowed(id: ToolId) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(state: &AppState, id: ToolId, args: &Value, caller: &str) -> Option<Value> {
+    dispatch_with_changes(state, id, args, caller, false).map(|dispatched| dispatched.value)
+}
+
+pub(crate) fn dispatch_with_changes(
+    state: &AppState,
+    id: ToolId,
+    args: &Value,
+    caller: &str,
+    attach_changes: bool,
+) -> Option<Dispatched> {
     let inner = state.lock_inner();
     inner.authored.as_ref()?;
     if !allowed(id) {
         return Some(
-            json!({"ok":false,"code":"clip.unsupported","error":"This tool is unavailable for clip projects. Use project_extract and project_validate.","tool":id.name(),"skill":"dsl-subtree-paths"}),
+            json!({"ok":false,"code":"clip.unsupported","error":"This tool is unavailable for clip projects. Use project_extract and project_validate.","tool":id.name(),"skill":"dsl-subtree-paths"}).into(),
         );
     }
     if !matches!(
@@ -421,11 +303,10 @@ pub(crate) fn dispatch(state: &AppState, id: ToolId, args: &Value, caller: &str)
     let expected = RevisionGuard::decode(id, args)
         .ok()
         .and_then(|g| g.expected());
-    let value=execute(state,inner,id,args,caller,expected).unwrap_or_else(|error|json!({
+    Some(execute(state,inner,id,args,caller,expected,attach_changes).unwrap_or_else(|error|json!({
         "ok":false,"valid":false,"code":error.code,"error":error.message,"diagnostic":error,"skill":"dsl-subtree-paths",
         "expected_revision":expected,"actual_revision":state.lock_inner().revision,"path":args["path"],"placement_id":args["placement_id"]
-    }));
-    Some(value)
+    }).into()))
 }
 
 fn execute(
@@ -435,7 +316,8 @@ fn execute(
     args: &Value,
     caller: &str,
     expected: Option<u64>,
-) -> Result<Value, Issue> {
+    attach_changes: bool,
+) -> Result<Dispatched, Issue> {
     use super::{project_mutation::EditArgs, project_query as query, search::SearchArgs};
     let invalid = |error: crate::tool_registry::arguments::ArgumentError| {
         Issue::refusal("clip.arguments", error.to_string())
@@ -467,13 +349,21 @@ fn execute(
     }
     match id {
         ToolId::Undo | ToolId::Redo => {
-            if id == ToolId::Undo {
-                inner.undo_step()
+            let base = crate::commands::DocumentBase::capture(&inner);
+            let (_, previous) = if id == ToolId::Undo {
+                inner.undo_with_previous()
             } else {
-                inner.redo_step()
+                inner.redo_with_previous()
             }
             .map_err(denied)?;
-            return Ok(json!(MutationReceipt::of(&inner)));
+            return Ok(Dispatched {
+                value: json!(MutationReceipt::of(&inner)),
+                changes: attach_changes
+                    .then(|| clip_changes(&inner, &previous))
+                    .flatten(),
+                written: None,
+                clip_edit: ScopedClipEdit::capture(base, previous, &inner),
+            });
         }
         _ => {}
     };
@@ -482,18 +372,46 @@ fn execute(
         let view = request.check(inner.revision, inner.content_epoch).map_err(|code| {
             Issue::refusal(code, "Read project_get with view summary and pass its revision and content_epoch to each page.")
         })?;
+        if view == query::View::Targets {
+            let stamp = ClipStamp::capture(&inner);
+            let targets = TargetInput::capture(inner.authored.as_ref().unwrap());
+            drop(inner);
+            let index = targets.index().ok_or_else(target_index_unavailable)?;
+            let inner = state.lock_inner();
+            stamp.current(&inner)?;
+            return inspect::read(
+                &inner,
+                inner.authored.as_ref().unwrap(),
+                view,
+                &request,
+                Some(index),
+            )
+            .map(Dispatched::from);
+        }
         if view != query::View::Full {
-            return inspect::read(&inner, inner.authored.as_ref().unwrap(), view, &request);
+            return inspect::read(
+                &inner,
+                inner.authored.as_ref().unwrap(),
+                view,
+                &request,
+                None,
+            )
+            .map(Dispatched::from);
         }
     }
     if id == ToolId::ProjectSearch {
         let args = SearchArgs::decode(args).map_err(invalid)?;
         let stamp = ClipStamp::capture(&inner);
-        let targets = inner.authored.as_ref().unwrap().inspection_targets.clone();
+        let targets = TargetInput::capture(inner.authored.as_ref().unwrap());
         drop(inner);
-        let result = inspect::search(&targets, args, stamp.revision, stamp.epoch)?;
+        let result = inspect::search(
+            || targets.index().ok_or_else(target_index_unavailable),
+            args,
+            stamp.revision,
+            stamp.epoch,
+        )?;
         stamp.current(&state.lock_inner())?;
-        return Ok(result);
+        return Ok(result.into());
     }
     let provisional_edit = inner.clip_batch_edited();
     let mut input = ClipInput::capture(&inner).unwrap();
@@ -501,7 +419,7 @@ fn execute(
     let inspected = match id {
         ToolId::ProjectGet => Some(projection::full(&input)?),
         ToolId::ProjectDsl => Some(input.with_base(json!({
-            "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":input.source
+            "content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"dsl":&*input.source
         }))),
         ToolId::ProjectExtract => {
             Some(input.extract(&query::ExtractArgs::decode(args).map_err(invalid)?.path)?)
@@ -520,27 +438,28 @@ fn execute(
                 "The save status changed. Read the current document and retry.",
             ));
         }
-        return Ok(result);
+        return Ok(result.into());
     }
 
     let next = match id {
         ToolId::ProjectValidate => {
             let args = query::ValidateArgs::decode(args).map_err(invalid)?;
-            let next = replacement(
-                &input.document.project,
-                &input.source,
-                &args.path,
-                &args.dsl,
-            )?;
-            return Ok(
-                json!({"ok":true,"valid":true,"content_epoch":input.stamp.epoch,"revision":input.stamp.revision,"warnings":next.warnings,"playback_gap":next.document.playback_gap}),
-            );
+            let next = input.stage_replacement(&args.path, &args.dsl)?;
+            let mut reply = json!({"ok":true,"valid":true,"content_epoch":input.stamp.epoch,
+                "revision":input.stamp.revision,"warnings":[],"playback_gap":next.document.playback_gap});
+            WarningPage::issues(
+                &next.warnings,
+                args.warning_offset.unwrap_or_default() as usize,
+            )
+            .attach(&mut reply);
+            input.current(&state.lock_inner())?;
+            return Ok(reply.into());
         }
         ToolId::ProjectEdit => {
             let args = EditArgs::decode(args).map_err(invalid)?;
             match (args.base, args.expected_dsl.as_deref()) {
                 (Some(base), None) if input.document_base().as_ref() == Some(&base) => {}
-                (None, Some(source)) if source == input.source => {}
+                (None, Some(source)) if source == &*input.source => {}
                 (Some(_), Some(_)) => {
                     return Err(Issue::refusal(
                         "clip.arguments",
@@ -554,37 +473,71 @@ fn execute(
                     ));
                 }
             }
-            replacement(
-                &input.document.project,
-                &input.source,
-                &args.path,
-                &args.dsl,
-            )?
+            input.stage_replacement(&args.path, &args.dsl)?
         }
         ToolId::ClipOperation => {
             let request = ClipOperation::decode(args).map_err(invalid)?;
             request.check(input.stamp.revision, input.stamp.epoch, provisional_edit)?;
-            request.stage(std::mem::take(&mut input.document.project), &input.source)?
+            let operation = request.placement_operation(&input.document.project)?;
+            let session = input.document.session.take();
+            match operation.stage(
+                std::mem::take(&mut input.document.project),
+                session.as_ref(),
+                &input.source,
+            )? {
+                PlacementEdit::Prepared(next) => *next,
+                PlacementEdit::Unchanged(warnings) => {
+                    let inner = state.lock_inner();
+                    input.check_publication(&inner)?;
+                    inner.refuse_in_preview().map_err(denied)?;
+                    let mut receipt = MutationReceipt::of(&inner);
+                    receipt.publish = false;
+                    receipt.placement_id = Some(request.placement_id);
+                    receipt.warnings = WarningPage::issues(&warnings, 0);
+                    return Ok(json!(receipt).into());
+                }
+            }
         }
         _ => unreachable!(),
     };
+    let warnings = WarningPage::issues(&next.warnings, 0);
     let mut inner = state.lock_inner();
-    let changed = inner.dsl_source != next.source;
-    let warnings = next.warnings.clone();
     let mode = if id == ToolId::ClipOperation {
         CommitMode::Structured
     } else {
         CommitMode::Source
     };
-    input.commit(&mut inner, next, caller, mode)?;
+    let base = crate::commands::DocumentBase::capture(&inner);
+    let previous = input.commit(&mut inner, next, caller, mode)?;
     let mut receipt = MutationReceipt::of(&inner);
     receipt.path = args["path"].as_str().filter(|_| id == ToolId::ProjectEdit);
-    receipt.publish = changed && inner.transaction.is_none();
+    receipt.publish = previous.is_some() && inner.transaction.is_none();
     receipt.warnings = warnings;
     receipt.placement_id = args["placement_id"]
         .as_u64()
         .filter(|_| id == ToolId::ClipOperation);
-    Ok(json!(receipt))
+    Ok(Dispatched {
+        value: json!(receipt),
+        written: previous
+            .as_ref()
+            .filter(|_| attach_changes)
+            .and_then(|previous| ReviewedWrite::capture(&inner, caller, &previous.source)),
+        changes: previous
+            .as_ref()
+            .filter(|_| attach_changes)
+            .and_then(|previous| clip_changes(&inner, previous)),
+        clip_edit: previous.and_then(|previous| ScopedClipEdit::capture(base, previous, &inner)),
+    })
+}
+
+fn clip_changes(
+    inner: &AppStateInner,
+    previous: &PreviousDocument,
+) -> Option<oc_dsl::change::ChangeSet> {
+    inner
+        .authored
+        .as_ref()?
+        .changes_from(previous.authored.as_ref()?)
 }
 
 #[derive(serde::Serialize)]
@@ -596,7 +549,8 @@ struct MutationReceipt<'a> {
     track_count: usize,
     playback_gap: &'a Option<PlaybackGap>,
     publish: bool,
-    warnings: Vec<Issue>,
+    #[serde(flatten)]
+    warnings: WarningPage,
     #[serde(skip_serializing_if = "Option::is_none")]
     placement_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -614,13 +568,94 @@ impl<'a> MutationReceipt<'a> {
             track_count: document.project.tracks.len(),
             playback_gap: &document.playback_gap,
             publish: inner.transaction.is_none(),
-            warnings: Vec::new(),
+            warnings: WarningPage::default(),
             placement_id: None,
             path: None,
         }
     }
 }
 
+pub(crate) struct PreparedProposal {
+    input: ClipInput,
+    next: Candidate,
+    original: std::ops::Range<usize>,
+    owner: String,
+}
+
+pub(crate) fn prepare_proposal(
+    state: &AppState,
+    path: &str,
+    dsl: &str,
+    expected: &crate::ai::agent_loop::Document,
+    owner: &str,
+) -> Result<PreparedProposal, Issue> {
+    let input = {
+        let inner = state.lock_inner();
+        if !expected.matches_clip(&inner, owner) {
+            return Err(stale_proposal());
+        }
+        ClipInput::capture(&inner).ok_or_else(stale_proposal)?
+    };
+    let (next, original) =
+        targets::replacement_in_session(&input.document, &input.source, path, dsl)?;
+    Ok(PreparedProposal {
+        input,
+        next,
+        original,
+        owner: owner.to_owned(),
+    })
+}
+
+fn stale_proposal() -> Issue {
+    Issue::refusal("clip.stale", "The project changed during approval.")
+}
+
+impl PreparedProposal {
+    pub(crate) fn original_text(&self) -> String {
+        self.input.source[self.original.clone()].to_owned()
+    }
+
+    pub(crate) fn apply(
+        self,
+        state: &AppState,
+        expected: &crate::ai::agent_loop::Document,
+    ) -> Result<crate::ai::agent_loop::Edited, String> {
+        use crate::ai::agent_loop::{Document, Edited};
+        let Self {
+            mut input,
+            next,
+            owner,
+            ..
+        } = self;
+        let warnings = WarningPage::clip_edit(&next.warnings);
+        let playback_gap = next.document.playback_gap.clone();
+        let mut inner = state.lock_inner();
+        if expected.transaction_id.is_none() || !expected.matches_clip(&inner, &owner) {
+            return Err(stale_proposal().message);
+        }
+        // The turn opens its batch only after approval. The original stamp
+        // still checks the document, source, revision and epoch at commit.
+        if input.stamp.transaction.is_none() {
+            input.stamp.transaction = expected.transaction_id;
+        }
+        let base = crate::commands::DocumentBase::capture(&inner);
+        let previous = input
+            .commit(&mut inner, next, &owner, CommitMode::Source)
+            .map_err(|error| error.message)?;
+        Ok(Edited {
+            document: Document::capture(&inner),
+            warnings,
+            playback_gap,
+            changes: previous
+                .as_ref()
+                .and_then(|previous| clip_changes(&inner, previous)),
+            clip_edit: previous
+                .and_then(|previous| ScopedClipEdit::capture(base, previous, &inner)),
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn apply_proposal(
     state: &AppState,
     path: &str,
@@ -628,36 +663,7 @@ pub(crate) fn apply_proposal(
     expected: &crate::ai::agent_loop::Document,
     owner: &str,
 ) -> Result<crate::ai::agent_loop::Edited, String> {
-    use crate::ai::agent_loop::{Document, Edited};
-    let input = {
-        let inner = state.lock_inner();
-        if expected.revision != inner.revision
-            || expected.dsl != inner.dsl_source
-            || expected.epoch != Some(inner.content_epoch)
-            || !inner
-                .transaction
-                .as_ref()
-                .is_some_and(|tx| Some(tx.id) == expected.transaction_id && tx.owner == owner)
-        {
-            return Err("The project changed during approval.".into());
-        }
-        ClipInput::capture(&inner).ok_or("Expected a clip project")?
-    };
-    let next =
-        replacement(&input.document.project, &input.source, path, dsl).map_err(|e| e.message)?;
-    let mut warnings: Vec<_> = next.warnings.iter().map(|w| w.message.clone()).collect();
-    if let Some(gap) = &next.document.playback_gap {
-        warnings.push(gap.message.clone());
-    }
-    let changes =
-        crate::state::clip_document::changes(&input.document.project, &next.document.project);
-    let mut inner = state.lock_inner();
-    input
-        .commit(&mut inner, next, owner, CommitMode::Source)
-        .map_err(|error| error.message)?;
-    Ok(Edited {
-        document: Document::capture(&inner),
-        warnings,
-        changes: (!changes.is_empty()).then_some(changes),
-    })
+    prepare_proposal(state, path, dsl, expected, owner)
+        .map_err(|error| error.message)?
+        .apply(state, expected)
 }

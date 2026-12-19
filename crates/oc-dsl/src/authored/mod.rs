@@ -52,7 +52,7 @@ identities!(
 // checks require the entire project, including definitions later in the file.
 macro_rules! project_fields {
     ($(pub $field:ident: $ty:ty,)+) => {
-        #[derive(Default,Clone,Debug,Serialize)]
+        #[derive(Default,Debug,Serialize)]
         pub struct Project {
             $(pub $field:$ty,)+
             #[serde(skip_serializing_if="LengthSpellings::is_empty")]
@@ -60,6 +60,13 @@ macro_rules! project_fields {
             /// Largest identity allocated on this editor lineage, including retired objects.
             #[serde(skip_serializing_if="identity::is_zero")]
             pub identity_high_water: u64,
+        }
+
+        impl Clone for Project {
+            fn clone(&self)->Self{
+                crate::probe::record(crate::probe::Stage::ProjectClone);
+                Self { $($field:self.$field.clone(),)+ length_spellings:self.length_spellings.clone(), identity_high_water:self.identity_high_water }
+            }
         }
 
         // Spellings preserve bounded syntax. The exact numeric fields carry
@@ -89,11 +96,11 @@ project_fields! {
     pub export: Option<ExportSettings>,
     pub sections: Vec<Section>,
     pub markers: Vec<Marker>,
-    pub clips: Vec<ClipDefinition>,
-    pub tracks: Vec<TrackRow>,
+    pub clips: Vec<Shared<ClipDefinition>>,
+    pub tracks: Vec<Shared<TrackRow>>,
     pub placement_groups: Vec<PlacementGroup>,
-    pub presets: Vec<PresetDefinition>,
-    pub buses: Vec<Bus>,
+    pub presets: Vec<Shared<PresetDefinition>>,
+    pub buses: Vec<Shared<Bus>>,
     pub master: Option<Master>,
     pub controls: ControlDefinitions,
 }
@@ -164,7 +171,7 @@ pub struct Placement {
 #[serde(deny_unknown_fields)]
 pub enum PlacedContent {
     Shared(ClipReference),
-    Inline(Box<ClipDefinition>),
+    Inline(Shared<ClipDefinition>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -221,7 +228,7 @@ pub enum GroupOperation {
     Range,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipDefinition {
     pub id: ClipId,
@@ -229,6 +236,19 @@ pub struct ClipDefinition {
     pub color: Option<String>,
     pub authored_length: Option<Rational>,
     pub content: ClipContent,
+}
+
+impl Clone for ClipDefinition {
+    fn clone(&self) -> Self {
+        crate::probe::record(crate::probe::Stage::DefinitionCopy);
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            color: self.color.clone(),
+            authored_length: self.authored_length,
+            content: self.content.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -566,6 +586,23 @@ pub struct AutomationPoint {
     pub bezier: Option<Bezier>,
 }
 
+impl AutomationPoint {
+    /// Resolve an authored shape without accepting the score's compact wire
+    /// variant or conflicting curve controls in the authored point.
+    pub fn playback_curve(&self) -> Result<Curve, &'static str> {
+        match (self.curve, self.bezier) {
+            (Some(Curve::Bezier(_)), _) => Err("use the authored Bézier field"),
+            (None, Some(Bezier(handles))) if self.tension.is_none() && self.curvature.is_none() => {
+                Ok(Curve::Bezier(crate::ast::AutomationBezier::try_from(
+                    handles,
+                )?))
+            }
+            (_, Some(_)) => Err("Bézier coordinates cannot be combined with another shape"),
+            (curve, None) => Ok(curve.unwrap_or_default()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Value {
@@ -573,7 +610,7 @@ pub enum Value {
     Level(Level),
     Hertz(f64),
     Kilohertz(f64),
-    Seconds(ExactDecimal),
+    Seconds(#[serde(with = "crate::units::automation_decimal")] ExactDecimal),
     Semitones(f64),
     Cents(f64),
     TruePeak(f64),
@@ -726,6 +763,8 @@ pub struct LinkTarget {
 }
 
 mod lengths;
+mod shared;
+pub use shared::Shared;
 mod mapping;
 pub use lengths::LengthSpellings;
 mod resolve;
@@ -734,10 +773,17 @@ mod clock_edit;
 mod read;
 mod syntax;
 pub use clock_edit::ClockEdit;
-pub use read::{EditSession, parse, parse_bytes, parse_document, parse_with_limits};
+pub use read::{
+    EditSession, OwnedEditSession, parse, parse_bytes, parse_document, parse_with_limits,
+    scan_source,
+};
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
-pub use write::{serialize, serialize_and_reopen, serialize_checked};
+pub use write::{
+    serialize, serialize_and_reopen, serialize_automation_point, serialize_bus, serialize_checked,
+    serialize_clip, serialize_placement, serialize_track, serialize_track_header,
+    with_serialized_document, with_serialized_edit_session,
+};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -749,14 +795,16 @@ pub enum LinkSource {
     },
 }
 mod rename;
-pub use rename::RenameError;
+pub use rename::{DefinitionSlot, RenameError};
 
 mod identity;
 pub use identity::{
-    IdentityAnchor, IdentityError, reconcile as reconcile_identity,
-    reconcile_with_anchor as reconcile_identity_with_anchor,
+    IdentityAnchor, IdentityError, reconcile as reconcile_identity, reconcile_local,
+    reconcile_local_checked, reconcile_with_anchor as reconcile_identity_with_anchor,
 };
+mod equality;
 mod session;
+pub use session::{EditOwner, SessionProof, track_move_slots};
 
 impl DeviceKind {
     fn token(self) -> &'static str {
@@ -798,7 +846,7 @@ pub fn synth_receiver_key(key: &str) -> Option<String> {
 }
 
 fn valid_pan(value: f64) -> bool {
-    (-1.0..=1.0).contains(&value)
+    oc_device_schema::clip_controls::PAN.accepts(value)
 }
 
 #[cfg(all(test, feature = "perf-tests"))]

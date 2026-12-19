@@ -1,3 +1,4 @@
+import { scoreEdit, scoreEditEnvelope, scoreEditTuple } from "./scoreEditApi";
 /**
  * Plugin discovery, installation, panels, preset state and host events.
  *
@@ -5,7 +6,8 @@
  * imported as types from their owners.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { BarBeat, ParameterTargetStamp, ProjectSnapshot, TimeRange } from "../types/project";
+import type { BarBeat, ParameterTargetStamp, TimeRange } from "../types/project";
+import type { EditReply } from "./clipReply";
 import type { OwnedParameterGestureEnd, UndoGestureToken } from "./api";
 import { startNativeAudio } from "./webAudioFocus";
 
@@ -522,7 +524,7 @@ export interface FfpImportReport {
 }
 
 export const importFfpPreset = (presetName: string, path: string) =>
-  invoke<[ProjectSnapshot, FfpImportReport]>("import_ffp_preset", { presetName, path });
+  scoreEditTuple<FfpImportReport>("import_ffp_preset", { presetName, path });
 
 export const beginPluginParamGesture = (
   presetName: string,
@@ -535,7 +537,7 @@ export const updatePluginParamGesture = (
   paramName: string,
   value: number,
   position: { bar: number; beat: number; subdivision: number },
-) => invoke<ProjectSnapshot>("update_plugin_param_gesture", {
+) => scoreEdit("update_plugin_param_gesture", {
   presetName,
   paramName,
   value,
@@ -543,7 +545,7 @@ export const updatePluginParamGesture = (
 });
 
 export const endPluginParamGesture = (presetName: string, paramName: string) =>
-  invoke<ProjectSnapshot>("end_plugin_param_gesture", { presetName, paramName });
+  scoreEdit("end_plugin_param_gesture", { presetName, paramName });
 
 export const beginGuardedPluginParamGesture = (presetName: string, trackIndex: number, paramName: string, expectedStamp: ParameterTargetStamp) =>
   invoke<UndoGestureToken>("begin_guarded_plugin_param_gesture", { presetName, trackIndex, paramName, expectedStamp });
@@ -551,16 +553,16 @@ export const beginOwnedPluginParamGesture = (presetName: string, trackIndex: num
   invoke<UndoGestureToken>("begin_owned_plugin_param_gesture", { presetName, trackIndex, paramName });
 
 export const updateOwnedPluginParamGesture = (token: UndoGestureToken, presetName: string, paramName: string, value: number, position: BarBeat) =>
-  invoke<ProjectSnapshot>("update_owned_plugin_param_gesture", { presetName, paramName, value, position, token });
+  scoreEdit("update_owned_plugin_param_gesture", { presetName, paramName, value, position, token });
 
 export const endOwnedPluginParamGesture = (token: UndoGestureToken, presetName: string, paramName: string) =>
-  invoke<OwnedParameterGestureEnd>("end_owned_plugin_param_gesture", { presetName, paramName, token });
+  scoreEditEnvelope<OwnedParameterGestureEnd, "snapshot">("snapshot", "end_owned_plugin_param_gesture", { presetName, paramName, token });
 
 export const savePluginStateFile = (presetName: string, path: string) =>
-  invoke<ProjectSnapshot>("save_plugin_state_file", { presetName, path });
+  scoreEdit("save_plugin_state_file", { presetName, path });
 
 export const savePluginStateEmbedded = (presetName: string) =>
-  invoke<ProjectSnapshot>("save_plugin_state_embedded", { presetName });
+  scoreEdit("save_plugin_state_embedded", { presetName });
 
 export const openPluginGui = (presetName: string, base?: import("./projectApi").ClipBase) =>
   startNativeAudio(() => invoke<[number, number, number | null]>("open_plugin_gui", { presetName, ...(base && { base }) }));
@@ -602,7 +604,7 @@ export const createNativePluginAutomationClip = (request: {
   touch: NativePluginTouch;
   range: TimeRange;
   revision: number;
-}) => invoke<ProjectSnapshot>("create_native_plugin_automation_clip", { request });
+}) => scoreEdit("create_native_plugin_automation_clip", { request });
 
 export const createListedPluginAutomationClip = (request: {
   preset: string;
@@ -611,7 +613,7 @@ export const createListedPluginAutomationClip = (request: {
   expected_label: string;
   range: TimeRange;
   revision: number;
-}) => invoke<ProjectSnapshot>("create_listed_plugin_automation_clip", { request });
+}) => scoreEdit("create_listed_plugin_automation_clip", { request });
 
 export interface InsertAutomationControls {
   session: number;
@@ -631,7 +633,7 @@ export const closeInsertAutomationEditor = (session: number) =>
 
 export const createInsertAutomationClip = (request: {
   session: number; parameter: number; touch?: NativePluginTouch; range: TimeRange;
-}) => invoke<ProjectSnapshot>("create_insert_automation_clip", { request });
+}) => invoke<EditReply>("create_insert_automation_clip", { request });
 
 export const pollPluginHostEvents = (presetName: string, editorSession?: number | null) =>
   invoke<PluginHostEvents>("poll_plugin_host_events", { presetName, editorSession });

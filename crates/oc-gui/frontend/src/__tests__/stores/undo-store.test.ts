@@ -305,3 +305,100 @@ describe("the footer's history line", () => {
     expect(error).not.toHaveBeenCalled();
   });
 });
+
+describe("history updates after an edit", () => {
+  const level = (index: number, id: number, applied = true) => ({
+    ...entries(`T${index}`)[0], index, id, applied,
+  });
+  const view = (total: number, applied: number, ids: number[]) => ({
+    entries: ids.map((id, at) => level(total - at, id, total - at <= applied)),
+    total, applied, journaled: true,
+  });
+
+  /** A store at revision `revision()` of document "A" with levels 1–3 loaded. */
+  async function loadedStore(revision: () => number) {
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state() : view(3, 3, [30, 20, 10]));
+    const store = createUndoStore(vi.fn(), vi.fn(), () => `A:${revision()}`, revision, undefined, undefined, () => "A");
+    store.watchHistory();
+    await vi.waitFor(() => expect(store.historyView().total).toBe(3));
+    invokeMock.mockClear();
+    return store;
+  }
+
+  it("asks only for the levels it does not hold and keeps the held entries", async () => {
+    let revision = 1;
+    const store = await loadedStore(() => revision);
+    const held = store.historyView().entries;
+    revision = 2;
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state()
+      : { entries: [level(4, 40)], total: 4, applied: 4, journaled: true, kept: 3 });
+    await store.refreshUndoState();
+    expect(calls("history_page")).toHaveLength(0);
+    expect(calls("history_since")).toEqual([["history_since", { expectedRevision: 2, from: 1, known: [10, 20, 30] }]]);
+    expect(store.historyView().entries.map(entry => entry.index)).toEqual([4, 3, 2, 1]);
+    held.forEach((entry, at) => expect(store.historyView().entries[at + 1]).toBe(entry));
+  });
+
+  it("moves the cursor of held entries after an undo without reading them again", async () => {
+    let revision = 1;
+    const store = await loadedStore(() => revision);
+    revision = 2;
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state()
+      : { entries: [], total: 3, applied: 1, journaled: true, kept: 3 });
+    await store.refreshUndoState();
+    expect(store.historyView().entries.map(entry => [entry.index, entry.applied]))
+      .toEqual([[3, false], [2, false], [1, true]]);
+    expect(store.historyView().applied).toBe(1);
+  });
+
+  it("drops held levels the backend no longer keeps, and all of them on a full page", async () => {
+    let revision = 1;
+    const store = await loadedStore(() => revision);
+    revision = 2;
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state()
+      : { entries: [level(3, 31), level(2, 21)], total: 3, applied: 3, journaled: true, kept: 1 });
+    await store.refreshUndoState();
+    expect(store.historyView().entries.map(entry => entry.id)).toEqual([31, 21, 10]);
+    revision = 3;
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state()
+      : { entries: [level(70, 700)], total: 70, applied: 70, journaled: true, kept: 0 });
+    await store.refreshUndoState();
+    expect(store.historyView().entries.map(entry => entry.id)).toEqual([700]);
+  });
+
+  it("ignores an update that arrives after a newer revision", async () => {
+    let revision = 1;
+    const store = await loadedStore(() => revision);
+    revision = 2;
+    const late = deferred<unknown>();
+    invokeMock.mockImplementation(command => command === "get_undo_state" ? Promise.resolve(state()) : late.promise);
+    const pending = store.refreshUndoState();
+    await vi.waitFor(() => expect(calls("history_since")).toHaveLength(1));
+    revision = 3;
+    late.resolve({ entries: [level(4, 40)], total: 4, applied: 4, journaled: true, kept: 3 });
+    await pending;
+    expect(store.historyView()).toEqual({ entries: [], total: 0, applied: 0, journaled: false });
+    // The next read still starts from the levels last accepted.
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state()
+      : { entries: [level(4, 41)], total: 4, applied: 4, journaled: true, kept: 3 });
+    await store.refreshUndoState();
+    expect(calls("history_since")[0][1]).toEqual({ expectedRevision: 3, from: 1, known: [10, 20, 30] });
+    expect(store.historyView().entries.map(entry => entry.id)).toEqual([41, 30, 20, 10]);
+  });
+
+  it("reads a full page for another document", async () => {
+    let revision = 1;
+    let document = "A";
+    invokeMock.mockImplementation(async command => command === "get_undo_state" ? state() : view(3, 3, [30, 20, 10]));
+    const store = createUndoStore(vi.fn(), vi.fn(), () => `${document}:${revision}`, () => revision,
+      undefined, undefined, () => document);
+    store.watchHistory();
+    await vi.waitFor(() => expect(store.historyView().total).toBe(3));
+    invokeMock.mockClear();
+    document = "B";
+    await store.refreshUndoState();
+    expect(calls("history_since")).toHaveLength(0);
+    expect(calls("history_page")).toHaveLength(1);
+  });
+});

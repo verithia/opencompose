@@ -12,7 +12,7 @@ import { i18n } from "../stores/i18n";
 import { commandBindingLabel } from "../stores/keymap";
 import { audioClipBounds } from "../utils/audioClipPlacement";
 import { projectClock, type ProjectClock } from "../utils/projectClock";
-import { AUTOMATION_ROW_HEIGHT } from "../utils/automationRow";
+import { AUTOMATION_ROW_HEIGHT, automationBezier } from "../utils/automationRow";
 import { GainAutomationPreview } from "./GainAutomationPreview";
 import { gainAutomationGroups } from "../utils/gainAutomationView";
 import { AUTOMATION_CURVES } from "../data/automationCurves.gen";
@@ -1835,7 +1835,7 @@ export function Timeline() {
     curvature?: number | null,
   ) => {
     const lane = editableLane(target, laneIndex);
-    if (!lane) return;
+    if (!lane?.points[pointIndex] || automationBezier(lane.points[pointIndex])) return;
     void store.setAutomationPointCurve(target, lane.param, pointIndex, curve, tension, laneIndex, curvature);
   };
 
@@ -1848,7 +1848,7 @@ export function Timeline() {
   const openTensionPrompt = (target: string, laneIndex: number, pointIndex: number) => {
     const lane = editableLane(target, laneIndex);
     const point = lane?.points[pointIndex];
-    if (!lane || !point) return;
+    if (!lane || !point || automationBezier(point)) return;
     setTensionPrompt({
       target,
       laneIndex,

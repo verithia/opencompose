@@ -5,7 +5,7 @@
 //! add copies the file into the project before it places the clip, so the
 //! project never points at a file outside its folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -36,10 +36,14 @@ impl From<LocalSampleError> for SampleCommandError {
 /// `local_sample_search`: audio files in the app's sound folders whose path
 /// holds every query word.
 #[tauri::command]
-pub async fn local_sample_search(args: LocalSearchArgs) -> Result<Value, SampleCommandError> {
+pub async fn local_sample_search(
+    args: LocalSearchArgs,
+    recent_paths: Option<Vec<PathBuf>>,
+) -> Result<Value, SampleCommandError> {
     run_sample(move || {
         let query = LocalQuery::from_args(&args)?;
-        let result = local::catalogue().search(&query);
+        let result = local::catalogue()
+            .search_with_recents(&query, recent_paths.as_deref().unwrap_or_default());
         serde_json::to_value(result).map_err(|error| SampleCommandError::from(error.to_string()))
     })
     .await
@@ -105,10 +109,11 @@ pub async fn local_sample_add(
     path: String,
     track: Option<String>,
     base: Option<DocumentBase>,
+    placement: Option<sample_add::PlacementTarget>,
 ) -> Result<Value, SampleCommandError> {
     run_sample(move || {
         let state = app.state::<AppState>();
-        sample_add::prepare(&state, track.as_deref(), base, || {
+        sample_add::prepare_targeted(&state, track.as_deref(), base, placement.as_ref(), || {
             Ok(sample_add::Input::Local(local::resolve(&path)?))
         })
     })

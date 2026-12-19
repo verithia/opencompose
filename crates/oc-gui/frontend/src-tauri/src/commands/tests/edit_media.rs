@@ -43,8 +43,13 @@ fn a_preset_file_that_does_not_exist_is_rejected_at_validate_and_apply() {
 
     let mut inner = state.lock_inner();
     let expected = inner.dsl_source.clone();
-    let error =
-        apply_edit_to_project(&mut inner, dsl.into(), "preset:grand".into(), expected).unwrap_err();
+    let error = apply_edit_to_project(
+        &mut inner,
+        dsl.into(),
+        "preset:grand".into(),
+        expected.into_inner(),
+    )
+    .unwrap_err();
     assert!(error.contains("media/grand.sf2"), "{error}");
     assert!(
         inner.project.presets.is_empty(),
@@ -56,8 +61,13 @@ fn a_preset_file_that_does_not_exist_is_rejected_at_validate_and_apply() {
     std::fs::write(dir.path().join("media/grand.sf2"), b"soundfont").unwrap();
     let mut inner = state.lock_inner();
     let expected = inner.dsl_source.clone();
-    let snapshot =
-        apply_edit_to_project(&mut inner, dsl.into(), "preset:grand".into(), expected).unwrap();
+    let snapshot = apply_edit_to_project(
+        &mut inner,
+        dsl.into(),
+        "preset:grand".into(),
+        expected.into_inner(),
+    )
+    .unwrap();
     assert_eq!(snapshot.project.presets.len(), 1);
     assert_eq!(snapshot.project.presets[0].name, "grand");
 }

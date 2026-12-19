@@ -1,5 +1,6 @@
 use super::*;
 use crate::{commands, state::clip_document::Candidate};
+use oc_device_schema::clip_controls::Accepts;
 use oc_dsl::{
     address::RouteTap,
     authored::{ClipContent, Level, validation::BusRouteOption},
@@ -49,16 +50,21 @@ fn score(project: &Project, index: usize) -> &InstrumentClip {
 fn request(state: &AppState, action: Value) -> OutputEdit {
     let inner = state.lock_inner();
     let project = &inner.authored.as_ref().unwrap().project;
-    let part = &score(project, 0).instruments[0];
+    let definition = project.placed_clip_slot(0, 0, None).unwrap();
+    let ClipContent::Instrument(clip) = &definition.get(project).unwrap().content else {
+        panic!("expected instrument clip");
+    };
+    let part = &clip.instruments[0];
     serde_json::from_value(json!({
         "base":Base::capture(&inner),
-        "placement_id":project.tracks[0].placements[0].id,"clip_id":project.clips[0].id,"instrument_id":part.id,
+        "placement_id":project.tracks[0].placements[0].id,"clip_id":definition.id(),"instrument_id":part.id,
         "scope":"linked","action":action
     })).unwrap()
 }
 
 fn submit(state: &AppState, request: OutputEdit) -> Result<Project, Issue> {
-    let snapshot = tauri::async_runtime::block_on(apply(state, request))?;
+    tauri::async_runtime::block_on(apply(state, request))?;
+    let snapshot = crate::commands::snapshot(&state.lock_inner());
     let document = snapshot.authored.unwrap();
     assert!(document.playback_gap.is_none());
     Ok(document.project)
@@ -74,6 +80,67 @@ fn sends(project: &Project) -> &[Route] {
         panic!()
     };
     r
+}
+
+#[test]
+fn definition_route_options_and_edits_work_without_a_timeline_occurrence() {
+    let source = SONG.split("@track").next().unwrap();
+    let (_dir, state) = opened(source);
+    let edit: OutputEdit = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        serde_json::from_value(json!({
+            "base":Base::capture(&inner), "clip_id":project.clips[0].id, "scope":"definition",
+            "instrument_id":score(project, 0).instruments[0].id,
+            "action":{"kind":"add", "to":{"kind":"bus", "bus_id":project.buses[0].id}}
+        }))
+        .unwrap()
+    };
+    let choices = tauri::async_runtime::block_on(options(
+        &state,
+        options_request(
+            OutputEdit {
+                action: Action::Gain { db: 0.0 },
+                ..edit
+            },
+            Scope::Definition,
+            None,
+        ),
+    ))
+    .unwrap()
+    .routes;
+    assert!(
+        choices
+            .choices
+            .iter()
+            .any(|choice| choice.refusal.is_none())
+    );
+    let project = submit(&state, edit).unwrap();
+    assert!(project.tracks.is_empty());
+    assert_eq!(project.clips.len(), 1);
+    assert_eq!(
+        sends(&project)[1].destination,
+        RouteDestination::Bus("room".into())
+    );
+    let mut inner = state.lock_inner();
+    assert!(inner.dsl_source.contains("C4 q // retain the note"));
+    assert_eq!(inner.undo.applied_level(), 1);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
+fn an_implicit_instrument_main_send_materializes_with_its_own_level() {
+    let (_dir, state) = opened(SONG);
+    let project = submit(
+        &state,
+        request(&state, json!({"kind":"level","index":0,"db":-3.0})),
+    )
+    .unwrap();
+    let part = &score(&project, 0).instruments[0];
+    assert!(part.main_mix.as_ref().unwrap().gain.is_none());
+    assert_eq!(sends(&project)[0].destination, RouteDestination::Master);
+    assert_eq!(sends(&project)[0].level, Some(Level::Db(-3.0)));
 }
 
 #[test]
@@ -146,15 +213,15 @@ fn authored_master_detector_keeps_the_main_send_and_reopens() {
         "master.fx(duck).sidechain1"
     );
     let mut inner = state.lock_inner();
-    let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+    let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
     assert_eq!(sends(&reopened.document.project), sends(&changed));
-    let key = reopened.score.master.unwrap().effects[0]
+    let key = reopened.prepared_score().master.as_ref().unwrap().effects[0]
         .sidechain_source
         .clone()
         .unwrap();
     // A performance feeds its insert and fader before sending to the key bus.
-    assert_eq!(reopened.score.tracks.len(), 2);
-    for track in &reopened.score.tracks {
+    assert_eq!(reopened.prepared_score().tracks.len(), 2);
+    for track in &reopened.prepared_score().tracks {
         let mut seen = std::collections::HashSet::new();
         let mut pending: Vec<_> = track.mix.sends.iter().map(|s| s.target.as_str()).collect();
         pending.push(track.mix.output.as_deref().unwrap_or("master"));
@@ -162,7 +229,7 @@ fn authored_master_detector_keeps_the_main_send_and_reopens() {
             if seen.insert(bus)
                 && bus != key
                 && let Some(stage) = reopened
-                    .score
+                    .prepared_score()
                     .buses
                     .iter()
                     .find(|b| b.name == bus && !b.mute)
@@ -253,15 +320,21 @@ fn authored_detector_targets_the_selected_numbered_or_named_output() {
                 .code,
             "clip.target"
         );
-        let changed = tauri::async_runtime::block_on(apply(&state, connect(effect))).unwrap();
-        let changed = changed.authored.unwrap().project;
+        tauri::async_runtime::block_on(apply(&state, connect(effect))).unwrap();
+        let changed = state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clone();
         assert_eq!(sends(&changed)[0].destination, RouteDestination::Master);
         assert_eq!(
             sends(&changed)[1].destination.canonical_text(),
             format!("clip(returns).aux.out({address}).fx(duck).sidechain1")
         );
         let mut inner = state.lock_inner();
-        let reopened = Candidate::parse(inner.dsl_source.clone()).unwrap();
+        let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
         assert_eq!(sends(&reopened.document.project), sends(&changed));
         assert_eq!(inner.undo.applied_level(), 1);
         inner.undo_step().unwrap();
@@ -290,6 +363,170 @@ fn last_send_disconnects_and_master_reconnects_with_revision_and_history_checks(
     assert_eq!(inner.dsl_source, SONG);
     inner.redo_step().unwrap();
     assert!(sends(&inner.authored.as_ref().unwrap().project).is_empty());
+}
+
+#[test]
+fn changing_output_gain_does_not_create_an_explicit_send_and_undoes_independently() {
+    let (_dir, state) = opened(SONG);
+    let gain = |db| request(&state, json!({"kind":"gain","db":db}));
+    let level = |db| request(&state, json!({"kind":"level","index":0,"db":db}));
+    let no_change = submit(&state, level(0.0)).unwrap();
+    assert!(score(&no_change, 0).instruments[0].main_mix.is_none());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+
+    let doc = submit(&state, gain(-2.375)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(-2.375)));
+    assert_eq!(mix.routes, AuthoredRoutes::Omitted);
+    let doc = submit(&state, level(-6.5)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(-2.375)));
+    let mut master = route(RouteDestination::Master);
+    master.level = Some(Level::Db(-6.5));
+    assert_eq!(sends(&doc), [master]);
+
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 2);
+    inner.undo_step().unwrap();
+    let project = &inner.authored.as_ref().unwrap().project;
+    assert_eq!(
+        score(project, 0).instruments[0]
+            .main_mix
+            .as_ref()
+            .unwrap()
+            .routes,
+        AuthoredRoutes::Omitted
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, SONG);
+}
+
+#[test]
+fn linked_instrument_mix_and_secondary_output_level_refresh_only_their_clip() {
+    let local = r#"@preset p | source: clap, plugin: "instrument"
+@bus room
+@clip song
+  - x | preset: p, vol: -3dB, routes: [master] // main
+    C4 q // retain its spelling
+  - x.out2 | routes: [room: {level: 60%, pan: -0, tap: pre, name: dry}] // send
+@track row
+  clip: song [0 - 1]
+"#;
+    let unrelated = format!(
+        "@clip unrelated\n  - untouched | preset: p\n{}",
+        "    A4 q // unrelated\n".repeat(256)
+    );
+    let source = format!("{local}{unrelated}").replace('\n', "\r\n");
+    let (_dir, state) = opened(&source);
+    let mut snapshots = vec![source.clone()];
+    for change_port in [false, true] {
+        let action = if change_port {
+            json!({"kind":"level","index":0,"db":-5.5})
+        } else {
+            json!({"kind":"gain","db":-2.375})
+        };
+        let mut edit = request(&state, action);
+        if change_port {
+            edit.output_id = Some(
+                score(&state.lock_inner().authored.as_ref().unwrap().project, 0).outputs[0].id,
+            );
+        }
+        let work = oc_dsl::probe::scope();
+        let project = submit(&state, edit).unwrap();
+        assert_eq!(work.counts().identity_walks, 0);
+        assert_eq!(work.counts().renders, 0);
+        assert!(work.parsed_bytes() < unrelated.len(), "{:?}", work.counts());
+        drop(work);
+
+        let content = score(&project, 0);
+        assert_eq!(
+            content.instruments[0].main_mix.as_ref().unwrap().gain,
+            Some(Level::Db(-2.375))
+        );
+        let AuthoredRoutes::Explicit(routes) = &content.outputs[0].mix.routes else {
+            panic!("expected the authored send");
+        };
+        let send = &routes[0];
+        assert_eq!(send.destination, RouteDestination::Bus("room".into()));
+        assert_eq!(
+            send.level,
+            Some(if change_port {
+                Level::Db(-5.5)
+            } else {
+                Level::Percent(60.0)
+            })
+        );
+        assert_eq!(send.pan.map(f64::to_bits), Some((-0.0f64).to_bits()));
+        assert_eq!(send.tap, Some(RouteTap::Pre));
+        assert_eq!(send.name.as_deref(), Some("dry"));
+
+        let inner = state.lock_inner();
+        let edited = inner.dsl_source.to_string();
+        assert!(edited.contains("C4 q // retain its spelling\r\n"));
+        assert!(edited.contains("// main\r\n"));
+        assert!(edited.contains("// send\r\n"));
+        assert!(edited.ends_with(&unrelated.replace('\n', "\r\n")));
+        assert!(!edited.replace("\r\n", "").contains('\n'));
+        let cold = Candidate::parse(edited.clone()).unwrap();
+        assert_eq!(&inner.project, cold.prepared_score());
+        snapshots.push(edited);
+    }
+
+    let mut inner = state.lock_inner();
+    for (undo, expected) in [
+        (true, &snapshots[1]),
+        (true, &snapshots[0]),
+        (false, &snapshots[1]),
+        (false, &snapshots[2]),
+    ] {
+        if undo {
+            inner.undo_step().unwrap();
+        } else {
+            inner.redo_step().unwrap();
+        }
+        assert_eq!(inner.dsl_source.as_str(), expected.as_str());
+    }
+}
+
+#[test]
+fn inline_instrument_gain_refreshes_only_its_placement() {
+    let local = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@track row
+  @clip song [0 - 1]
+    - x | preset: p, vol: -3dB // keep the instrument
+      C4 q // keep the note
+"#;
+    let unrelated = format!(
+        "@clip unrelated\n  - untouched | preset: p\n{}",
+        "    A4 q // unrelated\n".repeat(256)
+    );
+    let source = format!("{local}{unrelated}").replace('\n', "\r\n");
+    let (_dir, state) = opened(&source);
+    let expected = source.replace("vol: -3dB", "vol: -2.375dB");
+    let edit = request(&state, json!({"kind":"gain","db":-2.375}));
+    let work = oc_dsl::probe::scope();
+    let project = submit(&state, edit).unwrap();
+    assert_eq!(work.counts().identity_walks, 0);
+    assert_eq!(work.counts().renders, 0);
+    assert!(work.parsed_bytes() < unrelated.len(), "{:?}", work.counts());
+    drop(work);
+
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.dsl_source.as_str(), expected.as_str());
+    let cold = Candidate::parse(expected.clone()).unwrap();
+    assert_eq!(&inner.project, cold.prepared_score());
+    let definition = project.placed_clip_slot(0, 0, None).unwrap();
+    let ClipContent::Instrument(clip) = &definition.get(&project).unwrap().content else {
+        panic!("expected instrument clip");
+    };
+    assert_eq!(
+        clip.instruments[0].main_mix.as_ref().unwrap().gain,
+        Some(Level::Db(-2.375))
+    );
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+    inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source.as_str(), expected.as_str());
 }
 
 #[test]
@@ -401,7 +638,7 @@ fn new_bus_and_parallel_send_publish_as_one_edit_from_no_buses() {
     assert!(edited.contains("clip: song [1 - 2] // second\r\n@bus \"Room 北\"\r\n"));
     assert!(edited.contains("C4 q // note\r\n"));
     assert!(!edited.replace("\r\n", "").contains('\n'));
-    let reopened = Candidate::parse(edited.clone()).unwrap();
+    let reopened = Candidate::parse(edited.to_string()).unwrap();
     assert!(reopened.document.playback_gap.is_none());
     assert_eq!(sends(&reopened.document.project), sends(&changed));
     inner.undo_step().unwrap();
@@ -572,12 +809,13 @@ fn sibling_key_retarget_replaces_one_logical_send_even_when_the_receiver_is_copi
                 assert_eq!(doc.clips.len(), 1);
                 assert_eq!(sends(&doc), hall);
             }
+            Scope::Definition => unreachable!(),
         }
         let mut inner = state.lock_inner();
         assert_eq!(inner.undo.applied_level(), 1);
         let edited = inner.dsl_source.clone();
         assert_eq!(edited.matches("// key").count(), 1);
-        let reopened = Candidate::parse(edited.clone()).unwrap();
+        let reopened = Candidate::parse(edited.to_string()).unwrap();
         assert!(reopened.document.playback_gap.is_none());
         let project = &reopened.document.project;
         assert_eq!(sends(project), sends(&doc));
@@ -628,6 +866,44 @@ fn sibling_key_rejects_an_index_created_only_during_isolation() {
     assert_eq!(inner.dsl_source, SIBLING_KEY);
     assert_eq!(inner.undo.applied_level(), 0);
     assert!(inner.authored.as_ref().unwrap().project.buses.is_empty());
+}
+
+#[test]
+fn occurrence_send_level_preserves_both_definition_wide_receivers_and_other_placements() {
+    let source = SIBLING_KEY.replace(
+        "sidechain1]",
+        "sidechain1: {level: 60%, tap: pre, pan: 0.2, name: key}]",
+    );
+    let (_dir, state) = opened(&source);
+    let edit = |index, db| {
+        let mut edit = request(&state, json!({"kind":"level","index":index,"db":db}));
+        edit.scope = Scope::Occurrence;
+        edit
+    };
+    assert_eq!(
+        submit(&state, edit(1, -4.0)).unwrap_err().code,
+        "clip.target"
+    );
+    assert!(submit(&state, edit(0, 50.0)).is_err());
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    let doc = submit(&state, edit(0, -4.0)).unwrap();
+    let mut expected = sends(&doc).to_vec();
+    assert_eq!(expected.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|send| send.level == Some(Level::Percent(60.0)))
+    );
+    for send in &mut expected {
+        send.level = Some(Level::Db(-4.0));
+    }
+    assert_eq!(isolated_sends(&doc), expected);
+    let mut inner = state.lock_inner();
+    assert_eq!(inner.undo.applied_level(), 1);
+    let reopened = Candidate::parse(inner.dsl_source.to_string()).unwrap();
+    assert_eq!(isolated_sends(&reopened.document.project), expected);
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
 }
 
 fn bus_options(state: &AppState, scope: Scope, replace: Option<usize>) -> Result<Options, Issue> {
@@ -712,17 +988,20 @@ fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
 
     let capture = || {
         let inner = state.lock_inner();
+        let document = inner.authored.as_ref().unwrap();
         (
-            inner.authored.as_ref().unwrap().project.clone(),
+            document.project.clone(),
+            document.session.clone(),
             RouteFactsRead::capture(&inner),
         )
     };
-    let (project, unprepared) = capture();
+    let (project, session, unprepared) = capture();
 
     commands::plugin_host::prepare_clap_playback(&state).unwrap();
     let add_room = || request_for_port(json!({"kind":"add","to":{"kind":"bus","bus_id":room}}));
     let read = || options_request(add_room(), Scope::Linked, None);
-    let stale = tauri::async_runtime::block_on(options_with(&state, read(), project, unprepared));
+    let stale =
+        tauri::async_runtime::block_on(options_with(&state, read(), project, session, unprepared));
     assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
     for scope in [Scope::Linked, Scope::Occurrence] {
         assert_eq!(
@@ -746,13 +1025,18 @@ fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
 
     let error = tauri::async_runtime::block_on(apply(&state, to_back())).unwrap_err();
     assert_eq!(error.code, "authored.routing_cycle");
-    let (project, prepared) = capture();
+    let (project, session, prepared) = capture();
     {
         let mut inner = state.lock_inner();
         inner.audio.sample_rate += 1;
     }
-    let stale =
-        tauri::async_runtime::block_on(options_with(&state, read(), project, prepared.clone()));
+    let stale = tauri::async_runtime::block_on(options_with(
+        &state,
+        read(),
+        project,
+        session,
+        prepared.clone(),
+    ));
     assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
     let stale = tauri::async_runtime::block_on(apply_with(&state, add_room(), prepared));
     assert_eq!(stale.unwrap_err().code, "clip.route_facts_stale");
@@ -762,6 +1046,88 @@ fn verify_native_route_options(output: &str, unprepared_edit_error: &str) {
         assert_eq!(inner.undo.applied_level(), 0);
     }
     assert_eq!(choices(Scope::Linked), unverified);
+}
+
+#[test]
+fn prepared_native_validation_covers_only_existing_mix_dependencies() {
+    use crate::state::clip_document::RouteFactsStamp;
+    use std::sync::Arc;
+
+    let source = r#"@preset p | source: vst3, plugin: "test.fake.two_bus_unity"
+@bus room
+@clip song
+  - x | preset: p, vol: -3dB
+    C4 q
+  - x."Bus 2" | routes: [room]
+@track row
+  clip: song [0 - 1]
+"#;
+    let mut validations = Vec::new();
+    for (send, inject, new_main) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let text = if new_main {
+            // Keep native facts, but give the unconfigured instrument no
+            // auxiliary output. Its main output is implicit and editable.
+            source.replace(", vol: -3dB", "").replace(
+                r#"  - x."Bus 2""#,
+                "  - aux | preset: p\n    E4 q\n  - aux.\"Bus 2\"",
+            )
+        } else {
+            source.into()
+        };
+        let (_dir, state) = opened(&text);
+        commands::plugin_host::prepare_clap_playback(&state).unwrap();
+        let output = {
+            let mut inner = state.lock_inner();
+            let facts = RouteFactsRead::capture(&inner);
+            assert!(!facts.capabilities().native_outputs.is_empty());
+            if inject {
+                let rate = inner.audio.sample_rate;
+                let caps = Arc::new(facts.capabilities().clone());
+                RouteFactsStamp::capture(&inner).publish(&mut inner, rate, &caps);
+            }
+            score(&inner.authored.as_ref().unwrap().project, 0).outputs[0].id
+        };
+        let mut edit = request(
+            &state,
+            if send {
+                json!({"kind":"level","index":0,"db":-5.5})
+            } else {
+                json!({"kind":"gain","db":-5.5})
+            },
+        );
+        if send {
+            edit.output_id = Some(output);
+        }
+        let work = oc_dsl::probe::scope();
+        tauri::async_runtime::block_on(apply(&state, edit)).unwrap_or_else(|issue| {
+            panic!("send={send}, injected={inject}, new_main={new_main}: {issue:?}")
+        });
+        validations.push(work.counts().validations);
+        let inner = state.lock_inner();
+        let clip = score(&inner.authored.as_ref().unwrap().project, 0);
+        if send {
+            assert_eq!(
+                clip.outputs[0].mix.routes.effective()[0].level,
+                Some(Level::Db(-5.5))
+            );
+        } else {
+            assert_eq!(
+                clip.instruments[0].main_mix.as_ref().unwrap().gain,
+                Some(Level::Db(-5.5))
+            );
+        }
+    }
+    if oc_dsl::probe::ENABLED {
+        assert_eq!(validations[1], validations[0] + 1, "{validations:?}");
+        assert_eq!(validations[3], validations[2] + 1, "{validations:?}");
+        assert!(validations[4] > 0, "{validations:?}");
+    }
 }
 
 #[test]
@@ -825,11 +1191,15 @@ fn route_options_classify_control_feedback_and_agree_with_submitted_routes() {
         &state,
         json!({"kind":"retarget","index":0,"to":{"kind":"bus","bus_id":room}}),
     );
-    let next = tauri::async_runtime::block_on(apply(&state, allowed)).unwrap();
-    assert_eq!(
-        sends(&next.authored.unwrap().project),
-        [route(RouteDestination::Bus("room".into()))]
-    );
+    tauri::async_runtime::block_on(apply(&state, allowed)).unwrap();
+    let next = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    assert_eq!(sends(&next), [route(RouteDestination::Bus("room".into()))]);
 }
 
 #[test]
@@ -869,3 +1239,36 @@ fn route_options_keep_the_retargeted_destination_and_reject_a_stale_base() {
         "clip.stale"
     );
 }
+
+#[test]
+fn output_gain_and_send_levels_follow_the_schema_ranges() {
+    use oc_device_schema::clip_controls::{OUTPUT_GAIN_DB, SEND_LEVEL_DB};
+    let (_dir, state) = opened(SONG);
+    let gain = |db| request(&state, json!({"kind":"gain","db":db}));
+    let level = |db| request(&state, json!({"kind":"level","index":0,"db":db}));
+    let Accepts::Within { min, max } = OUTPUT_GAIN_DB.accepts else {
+        panic!("output gain is bounded")
+    };
+    for db in [max + 0.5, min - 0.5] {
+        assert_eq!(
+            submit(&state, gain(db)).unwrap_err().code,
+            "clip.level_range"
+        );
+    }
+    let Accepts::Within { max: send_max, .. } = SEND_LEVEL_DB.accepts else {
+        panic!("send level is bounded")
+    };
+    assert_eq!(
+        submit(&state, level(send_max + 0.5)).unwrap_err().code,
+        "clip.level_range"
+    );
+    assert_eq!(state.lock_inner().undo.applied_level(), 0);
+    assert_eq!(state.lock_inner().dsl_source, SONG);
+    let doc = submit(&state, gain(max)).unwrap();
+    let mix = score(&doc, 0).instruments[0].main_mix.as_ref().unwrap();
+    assert_eq!(mix.gain, Some(Level::Db(max)));
+    let doc = submit(&state, level(min)).unwrap();
+    assert_eq!(sends(&doc)[0].level, Some(Level::Db(min)));
+}
+
+mod effects;

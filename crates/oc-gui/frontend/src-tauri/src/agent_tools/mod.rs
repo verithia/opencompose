@@ -29,3 +29,4 @@ pub mod session;
 pub mod soundfonts;
 pub mod tracks;
 pub mod transport;
+pub(crate) mod warnings;

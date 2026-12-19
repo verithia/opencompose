@@ -17,7 +17,7 @@ fn phrase_and_clip_have_identical_automation_tie_order() {
         swing: None,
         bars: None,
         effects: vec![],
-        events: phrase.events,
+        events: phrase.events.into_vec(),
         pedals: vec![],
         hairpins: Vec::new(),
         controllers: Vec::new(),

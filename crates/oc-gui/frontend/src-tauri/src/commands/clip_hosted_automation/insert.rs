@@ -1,14 +1,19 @@
 //! Bind the shared host picker to labelled authored output and channel inserts.
 use super::{
     Address, AppState, AppStateInner, Candidate, Capture, Control, ControlTarget, Issue,
-    LaneTarget, Project, ProjectSnapshot, TimeRange, instrument, label, parse_document,
-    publication, run_blocking, stage_automation, unavailable, unique_name,
+    LaneTarget, Project, TimeRange, instrument, label, publication, run_blocking, stage_automation,
+    unavailable, unique_name,
 };
 use crate::commands::{clip_scoped::Base, plugin_host::NativeControl};
+use crate::state::clip_document::RouteFactsRead;
 use oc_dsl::{
     address::{EffectSelector, OutputSelector},
     ast::{self, EffectType},
-    authored::{BusId, Effect, EffectId, PresetId, lowering::insert_for_inspection},
+    authored::{
+        BusId, ClipContent, Effect, EffectId, OutputConfigurationId, PresetId,
+        lowering::insert_for_inspection, parse_document, routing::PortCatalog,
+        validation::Capabilities,
+    },
 };
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -17,6 +22,7 @@ pub(crate) enum InsertTarget {
     Clip {
         target: ControlTarget,
         preset_id: PresetId,
+        output_id: Option<OutputConfigurationId>,
         effect_id: EffectId,
     },
     Bus {
@@ -63,18 +69,23 @@ impl Chain {
                 &mut project
                     .presets
                     .get_mut(preset)?
+                    .make_mut()
                     .effects
                     .get_mut(group)?
                     .chain,
             ),
-            Self::Bus(index) => Some(&mut project.buses.get_mut(index)?.effects),
+            Self::Bus(index) => Some(&mut project.buses.get_mut(index)?.make_mut().effects),
             Self::Master => Some(&mut project.master.as_mut()?.effects),
         }
     }
 }
 
 enum Owner<'a> {
-    Clip { clip: &'a str, part: &'a str },
+    Clip {
+        clip: &'a str,
+        part: &'a str,
+        output: OutputSelector,
+    },
     Bus(&'a str),
     Master,
 }
@@ -87,30 +98,35 @@ struct Selection<'a> {
     slot_binding: super::listed::InsertBinding<'a>,
 }
 
-fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, Issue> {
+fn selection<'a>(
+    project: &'a Project,
+    request: InsertTarget,
+    capabilities: &Capabilities,
+) -> Result<Selection<'a>, Issue> {
     let (owner, chain, id) = match request {
         InsertTarget::Clip {
             target,
             preset_id,
+            output_id,
             effect_id,
         } => {
             let (clip, instrument, preset) = instrument(project, target)?;
-            if preset.id != preset_id
-                || (instrument.main_mix.is_none()
-                    && matches!(&clip.content, oc_dsl::authored::ClipContent::Instrument(score)
-                        if score.outputs.iter().any(|output| output.instrument == instrument.id)))
-            {
+            let ClipContent::Instrument(score) = &clip.content else {
+                return Err(unavailable());
+            };
+            if preset.id != preset_id {
                 return Err(unavailable());
             }
-            let mut groups = preset
-                .effects
-                .iter()
-                .enumerate()
-                .filter(|(_, group)| group.selector.is_main_port());
-            let (group, _) = groups.next().ok_or_else(unavailable)?;
-            if groups.next().is_some() {
-                return Err(unavailable());
-            }
+            let catalog = PortCatalog::for_preset(preset, capabilities);
+            let output = catalog
+                .selected_outputs(score, instrument.id, preset.id)
+                .map_err(|_| unavailable())?
+                .into_iter()
+                .find(|output| output.configuration == output_id)
+                .ok_or_else(unavailable)?;
+            let group = catalog
+                .editable_insert_group(preset, &output.port)
+                .ok_or_else(unavailable)?;
             let preset = project
                 .presets
                 .iter()
@@ -120,6 +136,7 @@ fn selection(project: &Project, request: InsertTarget) -> Result<Selection<'_>, 
                 Owner::Clip {
                     clip: &clip.name,
                     part: &instrument.name,
+                    output: output.selector,
                 },
                 Chain::Preset { preset, group },
                 effect_id,
@@ -161,7 +178,8 @@ pub(crate) fn authored_insert(
 ) -> Result<ast::Effect, Issue> {
     target.base().check(inner)?;
     let doc = inner.authored.as_ref().ok_or_else(unavailable)?;
-    insert_for_inspection(selection(&doc.project, target)?.effect)
+    let facts = RouteFactsRead::capture(inner);
+    insert_for_inspection(selection(&doc.project, target, facts.capabilities())?.effect)
         .map_err(|error| publication(error.to_string()))
 }
 
@@ -172,8 +190,8 @@ pub(crate) async fn publish_insert(
     range: TimeRange,
     parameter: u32,
     capture: NativeControl,
-) -> Result<ProjectSnapshot, Issue> {
-    let (project, source) = {
+) -> Result<crate::commands::clip_reply::EditReply, Issue> {
+    let (project, source, facts) = {
         let inner = state.lock_inner();
         request.base().check(&inner)?;
         if inner.insert_editor_serial != Some(session) {
@@ -187,16 +205,26 @@ pub(crate) async fn publish_insert(
                 .project
                 .clone(),
             inner.dsl_source.clone(),
+            RouteFactsRead::capture(&inner),
         )
     };
+    let captured = facts.clone();
     let next = run_blocking(move || {
         Ok(stage_insert(
-            project, &source, request, range, parameter, capture,
+            project,
+            &source,
+            request,
+            range,
+            parameter,
+            capture,
+            captured.capabilities(),
         ))
     })
     .await
     .map_err(publication)??;
     let mut inner = state.lock_inner();
+    request.base().check(&inner)?;
+    facts.check(&inner)?;
     if inner.insert_editor_serial != Some(session) {
         return Err(unavailable());
     }
@@ -214,8 +242,9 @@ fn stage_insert(
     range: TimeRange,
     parameter: u32,
     control: NativeControl,
+    capabilities: &Capabilities,
 ) -> Result<Candidate, Issue> {
-    let chosen = selection(&project, request)?;
+    let chosen = selection(&project, request, capabilities)?;
     let (parameter_identity, receiver) = chosen.slot_binding.parameter(parameter, &control)?;
     let name = label(parameter, &control.label);
     let chain = chosen.chain;
@@ -232,12 +261,12 @@ fn stage_insert(
     });
     let effect = EffectSelector::Label(effect_label.clone());
     let (channel, address) = match chosen.owner {
-        Owner::Clip { clip, part } => (
+        Owner::Clip { clip, part, output } => (
             part,
             Address::ClipOutputEffect {
                 clip: clip.to_owned(),
                 instrument: part.to_owned(),
-                output: OutputSelector::Main,
+                output,
                 effect,
                 parameter: parameter_identity,
             },
@@ -336,6 +365,7 @@ mod tests {
                 instrument_id: score.instruments[0].id,
             },
             preset_id: preset.id,
+            output_id: None,
             effect_id,
         };
         let control = NativeControl {
@@ -354,6 +384,7 @@ mod tests {
             },
             51,
             control,
+            &Capabilities::default(),
         )
         .unwrap();
         let selected = format!("hosted_fx_{}", effect_id.0);
@@ -366,7 +397,7 @@ mod tests {
         );
         assert!(next.document.playback_gap.is_none());
         assert!(
-            next.score
+            next.prepared_score()
                 .buses
                 .iter()
                 .flat_map(|bus| &bus.automation)
@@ -380,13 +411,13 @@ mod tests {
         assert_eq!(replaced.document.dormant_hosted_automation.len(), 1);
         assert!(
             replaced
-                .score
+                .prepared_score()
                 .buses
                 .iter()
                 .all(|bus| bus.automation.is_empty())
         );
         let mut authored = next.document.project;
-        authored.presets[0].effects[0].chain.swap(0, 1);
+        authored.presets[0].make_mut().effects[0].chain.swap(0, 1);
         let lowered = authored.lower().unwrap();
         assert!(
             lowered
@@ -394,6 +425,136 @@ mod tests {
                 .iter()
                 .flat_map(|bus| &bus.automation)
                 .any(|lane| lane.param.starts_with("fx1.native_clap_"))
+        );
+    }
+
+    #[test]
+    fn hosted_capture_addresses_the_selected_secondary_output() {
+        let source = r#"@preset keys | source: clap, plugin: "org.opencompose.instrument"
+  effects:
+    out(main):
+      - plugin("clap:org.opencompose.main"):
+    out(2):
+      - plugin("clap:org.opencompose.cutoff"): // Keep the secondary insert comment
+@clip melody
+  - keys | preset: keys, routes: [master]
+    C4 q
+  - keys.out2 | routes: [master]
+@track music
+  clip: melody [1:1 - 2:1]
+"#;
+        let project = oc_dsl::authored::parse(source).unwrap();
+        let preset = &project.presets[0];
+        let clip = &project.clips[0];
+        let ClipContent::Instrument(score) = &clip.content else {
+            panic!()
+        };
+        let state = AppState::new();
+        let target = ControlTarget {
+            base: Base::capture(&state.lock_inner()),
+            placement_id: project.tracks[0].placements[0].id,
+            clip_id: clip.id,
+            instrument_id: score.instruments[0].id,
+        };
+        let preset_id = preset.id;
+        let main_effect = preset.effects[0].chain[0].id;
+        let aux_effect = preset.effects[1].chain[0].id;
+        let aux = Some(score.outputs[0].id);
+        let request = |output_id, effect_id| InsertTarget::Clip {
+            target,
+            preset_id,
+            output_id,
+            effect_id,
+        };
+        assert!(
+            selection(
+                &project,
+                request(None, aux_effect),
+                &Capabilities::default()
+            )
+            .is_err()
+        );
+        assert!(
+            selection(
+                &project,
+                request(aux, main_effect),
+                &Capabilities::default()
+            )
+            .is_err()
+        );
+        assert!(
+            selection(
+                &project,
+                request(Some(OutputConfigurationId(u64::MAX)), aux_effect),
+                &Capabilities::default(),
+            )
+            .is_err()
+        );
+        let named = oc_dsl::authored::parse(&source.replace("keys.out2", "keys.Snare")).unwrap();
+        let mut facts = Capabilities::default();
+        assert!(selection(&named, request(aux, aux_effect), &facts).is_err());
+        use oc_dsl::authored::routing::NativeOutputPort;
+        facts.native_outputs.insert(
+            preset_id,
+            vec![
+                NativeOutputPort::declared(1, None),
+                NativeOutputPort::declared(2, Some("Snare".into())),
+            ],
+        );
+        let selected = selection(&named, request(aux, aux_effect), &facts).unwrap();
+        assert_eq!(selected.effect.id, aux_effect);
+        assert!(selection(&named, request(aux, main_effect), &facts).is_err());
+
+        let next = stage_insert(
+            project,
+            source,
+            request(aux, aux_effect),
+            TimeRange {
+                start: Position::new(1, 1, 0),
+                end: Position::new(2, 1, 0),
+            },
+            51,
+            NativeControl {
+                key: oc_dsl::automation::clap_automation_key(
+                    "org.opencompose.cutoff",
+                    51,
+                    "Cutoff",
+                ),
+                label: "Cutoff".into(),
+                stepped: false,
+                value: 0.25,
+            },
+            &Capabilities::default(),
+        )
+        .unwrap();
+        assert!(next.document.playback_gap.is_none());
+        let label = format!("hosted_fx_{}", aux_effect.0);
+        assert!(next.source.contains(&format!(
+            "out(2):\n      - {label} | plugin(\"clap:org.opencompose.cutoff\"): // Keep the secondary insert comment"
+        )));
+        assert!(
+            next.source
+                .contains("out(main):\n      - plugin(\"clap:org.opencompose.main\"):")
+        );
+        assert!(next.source.contains(&format!(
+            "clip(melody).keys.out(out2).fx({label}).\"Cutoff\"#51"
+        )));
+
+        let automated: Vec<_> = next
+            .prepared_score()
+            .buses
+            .iter()
+            .filter(|bus| !bus.automation.is_empty())
+            .collect();
+        assert_eq!(automated.len(), 1);
+        assert!(matches!(
+            &automated[0].effects[0].effect_type,
+            EffectType::Plugin(plugin) if plugin == "clap:org.opencompose.cutoff"
+        ));
+        assert!(
+            automated[0].automation[0]
+                .param
+                .starts_with("fx1.native_clap_")
         );
     }
 
@@ -450,6 +611,7 @@ mod tests {
                 },
                 51,
                 control,
+                &Capabilities::default(),
             )
             .unwrap();
             assert!(next.source.contains("// Bus insert"));
@@ -472,14 +634,14 @@ mod tests {
                         .count()
                 }
             };
-            assert_eq!(check(&next.score), 1);
+            assert_eq!(check(next.prepared_score()), 1);
             let changed = Candidate::parse(next.source.replacen(
                 plugin,
                 "org.opencompose.replacement",
                 1,
             ))
             .unwrap();
-            assert_eq!(check(&changed.score), 0);
+            assert_eq!(check(changed.prepared_score()), 0);
             assert_eq!(changed.document.dormant_hosted_automation.len(), 1);
         }
     }

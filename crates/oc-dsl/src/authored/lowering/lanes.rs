@@ -24,17 +24,76 @@ struct Binding {
     hosted: bool,
 }
 
-struct Targets<'a> {
-    tracks: BTreeMap<&'a str, BTreeMap<&'a str, Vec<usize>>>,
-    nodes: &'a mixer::Nodes,
-    ids: Vec<PerformanceId>,
-    lookup: &'a routing::OutputLookup<'a>,
-    catalog: &'a routing::PortCatalog,
-    presets: BTreeMap<&'a str, PresetId>,
-    track_presets: Vec<&'a PresetDefinition>,
-    inherited: BTreeMap<&'a str, Vec<usize>>,
+// Both scopes use the score's schedule order and the same typed receiver.
+struct Receiver<'a> {
+    index: usize,
+    instance: &'a Instance<'a>,
 }
-impl Targets<'_> {
+
+type TrackTargets<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<Receiver<'a>>>>;
+type InheritedTargets<'a> = BTreeMap<&'a str, Vec<Receiver<'a>>>;
+
+struct Targets<'a, 'lookup> {
+    project: &'a Project,
+    instances: &'a BTreeMap<PerformanceId, Instance<'a>>,
+    nodes: &'a mixer::Nodes,
+    lookup: &'a routing::OutputLookup<'lookup>,
+    clip_receivers: std::cell::OnceCell<TrackTargets<'a>>,
+    preset_receivers: std::cell::OnceCell<InheritedTargets<'a>>,
+}
+
+impl<'a> Targets<'a, '_> {
+    // Master and bus addresses bind only through the mixer. A clip address
+    // needs scheduled performances, but not the preset inheritance rules.
+    fn clip_receivers(&self) -> &TrackTargets<'a> {
+        self.clip_receivers.get_or_init(|| {
+            crate::probe::record(crate::probe::Stage::AutomationTargets);
+            let mut tracks = TrackTargets::new();
+            for (index, instance) in self.instances.values().enumerate() {
+                tracks
+                    .entry(instance.clip.name.as_str())
+                    .or_default()
+                    .entry(instance.instrument.name.as_str())
+                    .or_default()
+                    .push(Receiver { index, instance });
+            }
+            tracks
+        })
+    }
+
+    fn preset_receivers(&self) -> &InheritedTargets<'a> {
+        self.preset_receivers.get_or_init(|| {
+            crate::probe::record(crate::probe::Stage::AutomationTargets);
+            let local = self
+                .project
+                .definitions()
+                .filter_map(|clip| match &clip.content {
+                    ClipContent::Automation(lane) => match &lane.target {
+                        Address::ClipParameter {
+                            clip, instrument, ..
+                        } if self.lookup.accepts_automation_receiver(lane) => {
+                            Some((clip.as_str(), instrument.as_str()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let mut tracks = InheritedTargets::new();
+            for (index, instance) in self.instances.values().enumerate() {
+                let key = (
+                    instance.clip.name.as_str(),
+                    instance.instrument.name.as_str(),
+                );
+                let uses = tracks.entry(instance.preset.name.as_str()).or_default();
+                if !local.contains(&key) {
+                    uses.push(Receiver { index, instance });
+                }
+            }
+            tracks
+        })
+    }
+
     // Only scheduled instruments have playback tracks. A bus, even if muted
     // or disconnected, still owns its inserts and fader.
     fn without_instruments(&self, address: &Address) -> bool {
@@ -50,12 +109,12 @@ impl Targets<'_> {
                 instrument: Some(instrument),
                 ..
             } => self
-                .tracks
+                .clip_receivers()
                 .get(clip.as_str())
                 .is_none_or(|entries| !entries.contains_key(instrument.as_str())),
             Address::PresetParameter { preset, .. }
             | Address::PresetOutputEffect { preset, .. } => self
-                .inherited
+                .preset_receivers()
                 .get(preset.as_str())
                 .is_none_or(Vec::is_empty),
             _ => false,
@@ -142,6 +201,11 @@ impl Targets<'_> {
                 if let Some(bounds) = mapped {
                     mapping::check_receiver(device, &parameter, bounds).map_err(|_| bad())?;
                 }
+                if !crate::automation::supports_bezier_effect(device, &parameter)
+                    && clip.points.iter().any(|point| point.bezier.is_some())
+                {
+                    return Err(bad());
+                }
                 Ok(Some(Binding {
                     owner,
                     hosted: is_native_automation_key(&parameter),
@@ -169,7 +233,7 @@ impl Targets<'_> {
         // A definition-level address reaches every performance of the
         // definition. Each performance owns its own fader, inserts and tail.
         let tracks = |clip: &str, name: &str| {
-            self.tracks
+            self.clip_receivers()
                 .get(clip)
                 .and_then(|entries| entries.get(name))
                 .ok_or_else(bad)
@@ -228,14 +292,14 @@ impl Targets<'_> {
                 ..
             } => tracks(clip, name)?
                 .iter()
-                .map(|&i| instrument(i))
+                .map(|receiver| instrument(receiver.index))
                 .collect::<Result<_>>()?,
             Address::PresetParameter { preset, .. } => self
-                .inherited
+                .preset_receivers()
                 .get(preset.as_str())
                 .ok_or_else(bad)?
                 .iter()
-                .map(|&i| instrument(i))
+                .map(|receiver| instrument(receiver.index))
                 .collect::<Result<_>>()?,
             Address::PresetOutputEffect {
                 preset,
@@ -243,19 +307,24 @@ impl Targets<'_> {
                 effect: fx,
                 ..
             } => {
-                let id = *self.presets.get(preset.as_str()).ok_or_else(bad)?;
+                let receivers = self
+                    .preset_receivers()
+                    .get(preset.as_str())
+                    .ok_or_else(bad)?;
+                // Each receiver was resolved by the scheduler against this
+                // preset name. Preview keeps the original preset declarations.
+                let preset = &receivers.first().ok_or_else(bad)?.instance.preset;
                 let port = self
-                    .catalog
-                    .resolve(id, selector)
+                    .lookup
+                    .catalog()
+                    .resolve(preset.id, selector)
                     .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
                 if port.support == routing::PortSupport::NeedsFacts {
                     return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
                 }
-                self.inherited
-                    .get(preset.as_str())
-                    .ok_or_else(bad)?
+                receivers
                     .iter()
-                    .map(|&i| NodeOwner::Output(self.ids[i], port.id.clone()))
+                    .map(|receiver| NodeOwner::Output(receiver.instance.id, port.id.clone()))
                     .filter(|key| self.nodes.inserts.contains_key(key))
                     .map(|key| effect(Some(key), fx))
                     .filter_map(Result::transpose)
@@ -282,16 +351,18 @@ impl Targets<'_> {
             } => {
                 let selector = selector.as_ref().unwrap_or(&OutputSelector::Main);
                 let mut bindings = Vec::new();
-                for &i in tracks(clip, name)? {
+                for receiver in tracks(clip, name)? {
+                    let instance = receiver.instance;
                     let port = self
-                        .catalog
-                        .resolve(self.track_presets[i].id, selector)
+                        .lookup
+                        .catalog()
+                        .resolve(instance.preset.id, selector)
                         .map_err(|_| gap(selector.canonical_text(), PlaybackGap::OutputSelector))?;
                     if port.support == routing::PortSupport::NeedsFacts {
                         return Err(gap(selector.canonical_text(), PlaybackGap::OutputSelector));
                     }
                     let aux = port.number != Some(1);
-                    let key = NodeOwner::Output(self.ids[i], port.id);
+                    let key = NodeOwner::Output(instance.id, port.id);
                     if aux && !self.nodes.faders.contains_key(&key) {
                         return Err(bad());
                     }
@@ -303,7 +374,7 @@ impl Targets<'_> {
                             .faders
                             .get(&key)
                             .copied()
-                            .map_or(Owner::Track(i), Owner::Bus),
+                            .map_or(Owner::Track(receiver.index), Owner::Bus),
                     ));
                 }
                 bindings
@@ -344,7 +415,8 @@ fn prepare(
             None => cursor,
         };
         cursor = super::super::resolve::advance(c.step, q, q)?;
-        if (q.is_negative() && !discrete) || p.bezier.is_some() {
+        let curve = p.playback_curve().map_err(|_| bad())?;
+        if (q.is_negative() && !discrete) || (discrete && matches!(curve, Curve::Bezier(_))) {
             return Err(bad());
         }
         points.push((
@@ -366,7 +438,7 @@ fn prepare(
                     }
                     None => score_adapter::value(&p.value)?,
                 },
-                curve: p.curve.unwrap_or_default(),
+                curve,
                 tension: p.tension,
                 curvature: p.curvature,
             },
@@ -450,12 +522,15 @@ pub(super) struct Projection<'a> {
     pub capabilities: &'a validation::Capabilities,
     pub purpose: ScorePurpose,
     pub preview: Option<&'a projection::Scope<'a>>,
+    /// The caller's proof that validation with these capabilities found no error.
+    pub validated: bool,
 }
 
 pub(super) fn project(
     input: &Project,
     plan: &mut Schedule,
     output: &mut score::Project,
+    clock: &Clock,
     options: Projection<'_>,
 ) -> Result<()> {
     let Projection {
@@ -464,75 +539,32 @@ pub(super) fn project(
         capabilities,
         purpose,
         preview,
+        validated,
     } = options;
-    let (input, mut horizon) = preview.map_or((input, Rational::zero()), |scope| {
-        (scope.original, scope.omitted_end)
+    let (input, horizon) = preview.map_or((input, plan.horizon), |scope| {
+        (scope.original, scope.omitted_end.max(plan.horizon))
     });
-    let mut targets = Targets {
-        tracks: BTreeMap::new(),
+    let targets = Targets {
+        project: input,
+        instances: &plan.instances,
         nodes,
-        catalog: lookup.catalog(),
         lookup,
-        presets: input
-            .presets
-            .iter()
-            .map(|preset| (preset.name.as_str(), preset.id))
-            .collect(),
-        track_presets: plan
-            .instances
-            .values()
-            .map(|instance| instance.preset)
-            .collect(),
-        ids: plan.instances.keys().copied().collect(),
-        inherited: BTreeMap::new(),
+        clip_receivers: Default::default(),
+        preset_receivers: Default::default(),
     };
-    for (i, instance) in plan.instances.values().enumerate() {
-        targets
-            .tracks
-            .entry(instance.clip.name.as_str())
-            .or_default()
-            .entry(instance.instrument.name.as_str())
-            .or_default()
-            .push(i);
-    }
-    let local = input
-        .definitions()
-        .filter_map(|c| match &c.content {
-            ClipContent::Automation(a) if lookup.accepts_automation_receiver(a) => {
-                match &a.target {
-                    Address::ClipParameter {
-                        clip, instrument, ..
-                    } => Some((clip.as_str(), instrument.as_str())),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>();
-    for (i, instance) in plan.instances.values().enumerate() {
-        let key = (
-            instance.clip.name.as_str(),
-            instance.instrument.name.as_str(),
-        );
-        let ids = targets.inherited.entry(&instance.preset.name).or_default();
-        if !local.contains(&key) {
-            ids.push(i)
-        }
-    }
-    let clock = Clock::new(&output.properties)?;
     let mut groups = BTreeMap::<Binding, Vec<Write>>::new();
     // Direct callers of lower() need not have validated the document.
     // Check references, effect selectors and point domains before treating
     // an absent receiver as dormant. Do this at most once per lowering.
     let valid = std::cell::LazyCell::new(|| {
         preview.is_some()
+            || validated
             || input
                 .validate_with(capabilities)
                 .iter()
                 .all(|finding| finding.severity() != validation::Severity::Error)
     });
     for pass in &plan.occurrences {
-        horizon = horizon.max(pass.window.end);
         let ClipContent::Automation(c) = &pass.clip.content else {
             continue;
         };
@@ -567,7 +599,7 @@ pub(super) fn project(
         if let Some(receivers) = c
             .target
             .preset_name()
-            .and_then(|n| targets.inherited.get(n))
+            .and_then(|n| targets.preset_receivers().get(n))
         {
             let bytes = c
                 .target
@@ -608,7 +640,7 @@ pub(super) fn project(
                 .then(|| crate::automation::decode_plugin_automation_param(&binding.parameter))
                 .flatten();
             let patch = name.as_deref().map(patch::PatchControl::new).transpose()?;
-            let mut lane = prepare(&clock, c, pass, patch.as_ref(), binding.hosted)?;
+            let mut lane = prepare(clock, c, pass, patch.as_ref(), binding.hosted)?;
             lane.param.clone_from(&binding.parameter);
             groups.entry(binding).or_default().push(Write {
                 window: w,

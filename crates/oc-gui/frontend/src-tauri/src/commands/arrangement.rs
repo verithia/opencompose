@@ -15,8 +15,8 @@ use crate::state::{UndoEdit, UndoScope};
 
 use super::shared::{ProjectSnapshot, commit_validated_edit, resync_with_undo, snapshot};
 
+crate::commands::score_ipc::score_command! {[]
 /// Replace one performance event at an expected index.
-#[tauri::command]
 pub fn edit_performance_event(
     track_index: usize,
     track_name: String,
@@ -35,6 +35,7 @@ pub fn edit_performance_event(
         replacement,
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn apply_performance_event_edit(
@@ -81,7 +82,7 @@ pub(crate) fn apply_performance_event_edit(
 // Clip management
 // ============================================================================
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 // Tauri command arity is the frontend IPC contract.
 #[allow(clippy::too_many_arguments)]
 /// Place a pattern clip on a track.
@@ -109,6 +110,7 @@ pub fn add_clip(
         loop_quarters,
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Place a pattern clip, optionally with the playback window it should play.
@@ -176,8 +178,8 @@ pub(crate) fn add_clip_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove a pattern clip from a track.
-#[tauri::command]
 pub fn remove_clip(
     track_index: usize,
     clip_index: usize,
@@ -192,6 +194,7 @@ pub fn remove_clip(
         UndoEdit::new("remove clip", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn remove_clip_inner(
@@ -231,11 +234,11 @@ pub const SPLIT_AUDIO_LOOP_SEAM: &str =
 pub const SPLIT_AUDIO_LOOP_PAST_MEDIA: &str =
     "This split would repeat media the file does not have; move the split to a loop boundary.";
 
+crate::commands::score_ipc::score_command! {[]
 /// Split a pattern clip at `at` in one undoable edit.
 ///
 /// The right half resumes where the left stops, so a slipped or looped clip
 /// keeps its playback window instead of restarting at the pattern head.
-#[tauri::command]
 pub fn split_clip(
     track_index: usize,
     clip_index: usize,
@@ -252,6 +255,7 @@ pub fn split_clip(
         ast::BarBeat::new(at_bar, at_beat, at_sub),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// A split the document cannot express leaves the project untouched.
@@ -406,8 +410,8 @@ pub struct BlockSelection {
     pub index: usize,
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Delete every selected lane block in one undo step.
-#[tauri::command]
 pub fn remove_blocks(
     blocks: Vec<BlockSelection>,
     state: State<AppState>,
@@ -415,6 +419,7 @@ pub fn remove_blocks(
     let mut inner = state.lock_inner();
     remove_blocks_inner(&mut inner, &blocks)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn remove_blocks_inner(
@@ -480,8 +485,8 @@ pub(crate) fn remove_blocks_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move a pattern clip to a new bar and beat.
-#[tauri::command]
 pub fn move_clip(
     track_index: usize,
     clip_index: usize,
@@ -517,6 +522,7 @@ pub fn move_clip(
         UndoEdit::new("clip move", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// Keep a clip's duration while moving its start, exact on the notated grid.
@@ -583,8 +589,8 @@ pub(crate) fn resized_range(
     })
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Resize a named clip to a new end, keeping its start. One undo step.
-#[tauri::command]
 pub fn resize_clip(
     track_index: usize,
     clip_index: usize,
@@ -622,6 +628,7 @@ pub fn resize_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
 /// Move a clip between tracks in one step; caller owns undo/resync.
 pub(crate) fn move_clip_between_tracks(
@@ -658,8 +665,8 @@ pub(crate) fn move_clip_between_tracks(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move a clip to another track at a new start, keeping its duration. One undo step.
-#[tauri::command]
 pub fn move_clip_to_track(
     from_track_index: usize,
     clip_index: usize,
@@ -685,6 +692,7 @@ pub fn move_clip_to_track(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
 /// A move the document cannot express leaves the project untouched.
 ///
@@ -706,8 +714,8 @@ pub(crate) fn move_clip_to_track_inner(
     )
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move an inline phrase within its track at a new start, keeping its duration.
-#[tauri::command]
 pub fn move_phrase(
     track_index: usize,
     phrase_index: usize,
@@ -731,6 +739,7 @@ pub fn move_phrase(
         },
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// A phrase move the document cannot express leaves the project untouched.
@@ -794,8 +803,8 @@ pub(crate) fn move_phrase_between_tracks(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move an inline phrase across tracks at a new start. One undo step.
-#[tauri::command]
 pub fn move_phrase_to_track(
     from_track_index: usize,
     phrase_index: usize,
@@ -821,9 +830,10 @@ pub fn move_phrase_to_track(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move an inline drum pattern within its track, keeping its duration and repeat.
-#[tauri::command]
 pub fn move_inline_pattern(
     track_index: usize,
     pattern_index: usize,
@@ -847,6 +857,7 @@ pub fn move_inline_pattern(
         },
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// An inline pattern move the document cannot express leaves it untouched.
@@ -910,8 +921,8 @@ pub(crate) fn move_inline_pattern_between_tracks(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move an inline drum pattern across tracks at a new start. One undo step.
-#[tauri::command]
 pub fn move_inline_pattern_to_track(
     from_track_index: usize,
     pattern_index: usize,
@@ -936,6 +947,7 @@ pub fn move_inline_pattern_to_track(
         },
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 // ============================================================================
@@ -1009,8 +1021,8 @@ pub async fn audio_clip_transients(
     .map_err(|error| format!("Transient analysis failed: {error}"))?
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move an audio clip to a new musical position.
-#[tauri::command]
 pub fn move_audio_clip(
     clip_index: usize,
     start_bar: u32,
@@ -1028,8 +1040,9 @@ pub fn move_audio_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 #[allow(clippy::too_many_arguments)]
 /// Trim an audio clip start or end.
 pub fn trim_audio_clip(
@@ -1053,9 +1066,10 @@ pub fn trim_audio_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Split an audio clip at a musical position.
-#[tauri::command]
 pub fn split_audio_clip(
     clip_index: usize,
     at_bar: u32,
@@ -1071,9 +1085,10 @@ pub fn split_audio_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove an audio clip.
-#[tauri::command]
 pub fn remove_audio_clip(
     clip_index: usize,
     state: State<AppState>,
@@ -1082,9 +1097,10 @@ pub fn remove_audio_clip(
     remove_audio_clip_inner(&mut inner, clip_index)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Choose `take` over one range: split at both edges and mute every other take.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn comp_audio_takes(
     track: String,
@@ -1107,9 +1123,10 @@ pub fn comp_audio_takes(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Mute or unmute every clip of one take in one undoable edit.
-#[tauri::command]
 pub fn set_audio_take_mute(
     track: String,
     take: u32,
@@ -1119,6 +1136,7 @@ pub fn set_audio_take_mute(
     let mut inner = state.lock_inner();
     set_audio_take_mute_inner(&mut inner, &track, take, muted)?;
     Ok(snapshot(&inner))
+}
 }
 
 /// The take auditioned through the live render thread, if any.
@@ -1186,8 +1204,8 @@ pub(crate) fn move_audio_clip_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Move the placement without trimming media or changing its elapsed duration.
-#[tauri::command]
 pub fn audio_clip_set_placement(
     clip_index: usize,
     start_seconds: Option<f64>,
@@ -1199,6 +1217,7 @@ pub fn audio_clip_set_placement(
     guard_gui_clip_edit(&inner, expected_revision)?;
     set_audio_clip_placement_inner(&mut inner, clip_index, start_seconds, nudge_ms)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_audio_clip_placement_inner(
@@ -1694,6 +1713,7 @@ pub const FADE_TOO_SHORT: &str = "A fade needs at least 20 ms.";
 pub const CLIP_HAS_NO_MEDIA: &str =
     "This clip has no audio media, so its gain and fades cannot be edited.";
 
+crate::commands::score_ipc::score_command! {[]
 /// Set any part of an audio clip's gain/fade envelope in one undoable edit.
 ///
 /// A drag gesture changes one field, so every field is optional and only the
@@ -1702,7 +1722,6 @@ pub const CLIP_HAS_NO_MEDIA: &str =
     clippy::too_many_arguments,
     reason = "Tauri preserves the flat IPC argument keys consumed by existing clients"
 )]
-#[tauri::command]
 pub fn set_audio_clip_envelope(
     clip_index: usize,
     gain_db: Option<f64>,
@@ -1725,6 +1744,7 @@ pub fn set_audio_clip_envelope(
         gain_envelope,
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 /// The legacy five-field entry point: gain and fades only, no crossfade or
@@ -1996,7 +2016,7 @@ impl TryFrom<&AudioClipPlayback> for ResizeIntent {
     }
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 pub async fn set_audio_clip_playback(
     clip_index: usize,
     playback: AudioClipPlayback,
@@ -2015,6 +2035,7 @@ pub async fn set_audio_clip_playback(
     guard_gui_clip_edit(&inner, expected_revision)?;
     edit.commit(&mut inner)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(super) fn guard_gui_clip_edit(
@@ -2214,11 +2235,11 @@ pub(crate) fn set_audio_clip_playback_inner(
         .commit(inner)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Hide `offset_seconds` of the clip's media head without moving the clip.
 ///
 /// The offset is clamped to the media that is not already visible, so a slip
 /// never leaves the clip's tail silent. A drag writes one value on release.
-#[tauri::command]
 pub fn set_audio_clip_offset(
     clip_index: usize,
     offset_seconds: f64,
@@ -2229,6 +2250,7 @@ pub fn set_audio_clip_offset(
     guard_gui_clip_edit(&inner, expected_revision)?;
     set_audio_clip_offset_inner(&mut inner, clip_index, offset_seconds)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_audio_clip_offset_inner(
@@ -2265,8 +2287,8 @@ pub(crate) fn set_audio_clip_offset_inner(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Hide `offset_quarters` of a pattern clip's content head without moving it.
-#[tauri::command]
 pub fn set_pattern_clip_offset(
     track_index: usize,
     clip_index: usize,
@@ -2276,6 +2298,7 @@ pub fn set_pattern_clip_offset(
     let mut inner = state.lock_inner();
     set_pattern_clip_offset_inner(&mut inner, track_index, clip_index, offset_quarters)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_pattern_clip_offset_inner(
@@ -2339,8 +2362,8 @@ pub const LOOP_PAST_MEDIA: &str = "The loop must end inside the media.";
 pub const LOOP_TOO_SHORT_PATTERN: &str = "A loop needs at least a 16th note.";
 pub const LOOP_PAST_CONTENT: &str = "The loop must end inside the pattern's content.";
 
+crate::commands::score_ipc::score_command! {[]
 /// Set or clear the loop a clip repeats. `None` restores a single pass.
-#[tauri::command]
 pub fn set_audio_clip_loop(
     clip_index: usize,
     loop_seconds: Option<f64>,
@@ -2351,6 +2374,7 @@ pub fn set_audio_clip_loop(
     guard_gui_clip_edit(&inner, expected_revision)?;
     set_audio_clip_loop_inner(&mut inner, clip_index, loop_seconds)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_audio_clip_loop_inner(
@@ -2409,8 +2433,8 @@ fn pattern_loop_end_quarters(pattern: &ast::PatternDef) -> f64 {
     }
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Set or clear the loop a pattern clip repeats. `None` restores a single pass.
-#[tauri::command]
 pub fn set_pattern_clip_loop(
     track_index: usize,
     clip_index: usize,
@@ -2420,6 +2444,7 @@ pub fn set_pattern_clip_loop(
     let mut inner = state.lock_inner();
     set_pattern_clip_loop_inner(&mut inner, track_index, clip_index, loop_quarters)?;
     Ok(snapshot(&inner))
+}
 }
 
 pub(crate) fn set_pattern_clip_loop_inner(

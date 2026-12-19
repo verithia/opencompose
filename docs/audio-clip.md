@@ -21,6 +21,8 @@ Here, both uses share the same gain. Only the first skips the first quarter-seco
 
 Double-click the sample and open **Sample playback** in the clip editor. When several placements share a clip, the default edit affects all of them. Choose **This occurrence** to change a single hit. Set gain, polarity, reverse, speed, pitch or formants, then choose **Apply**. One undo restores the previous settings and any shared link. **Cancel** discards the pending values.
 
+Each number is a dial: hover to read it, turn it with the wheel or arrow keys, or drag vertically. Double-click a dial or press F2 to type an exact value. **Enter** stages it and **Escape** leaves the field without changing anything. A typed value only has to be one the file accepts, so a stretch of 8 stays 8 even though the dial ends at 4. Clear the **Source tempo** field and press **Enter** to remove a source tempo. The options are switches.
+
 For a drum loop, enter the recording's **Source tempo** before turning on **Follow project tempo**. For a faster vocal, raise **Speed** and leave **Keep Pitch** enabled. **Stretch** scales duration, so setting both speed and stretch to 2 leaves the duration unchanged. Use the source editor for the crop, gain points and warp markers.
 
 With **Keep Pitch** on, raising pitch by an octave doubles the stretch the engine needs. For example, at normal speed, a stretch of 3 and a pitch shift of +12 semitones require a ratio of 6. The maximum is 4. Lower the stretch or the pitch, then apply again. The editor checks the playback rate and export checks the chosen output rate.

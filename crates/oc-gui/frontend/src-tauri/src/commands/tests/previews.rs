@@ -67,7 +67,7 @@ fn app_state(source: &str, rate: u32) -> Arc<AppState> {
     {
         let mut inner = state.lock_inner();
         inner.project = parsed(source);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.audio.sample_rate = rate;
     }
     Arc::new(state)
@@ -938,7 +938,7 @@ fn a_loudness_target_changes_the_export_but_not_the_preview() {
         {
             let mut inner = state.lock_inner();
             inner.project = project.clone();
-            inner.dsl_source = oc_dsl::serialize(&inner.project);
+            inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             inner.audio.sample_rate = rate;
         }
         Arc::new(state)
@@ -1270,7 +1270,7 @@ fn retune_tone(state: &AppState, frequency: f64) {
         .find(|(name, _)| name == "frequency")
         .expect("the tone preset carries a frequency");
     *slot = ("frequency".to_string(), ParamValue::Number(frequency));
-    inner.dsl_source = oc_dsl::serialize(&inner.project);
+    inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     inner.bump_revision();
 }
 

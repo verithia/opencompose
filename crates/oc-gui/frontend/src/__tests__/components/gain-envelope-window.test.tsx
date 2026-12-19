@@ -260,6 +260,7 @@ describe("gain envelope window", () => {
     const first = getLastCallArgs("set_audio_clip_playback")!.playback as Record<string, unknown>;
     expect(first.tempo_follow).toBeUndefined();
     expect(first.stretch).toBe(1);
+    await waitFor(() => expect((screen.getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(false));
     const follow = screen.getByRole("checkbox", { name: "Fit entire source to clip" }) as HTMLInputElement;
     fireEvent.click(follow);
     await waitFor(() => expect(follow.checked).toBe(true));

@@ -1,9 +1,13 @@
+import { installSourceEdit } from "../utils/sourcePublication";
+import { projectTokens } from "../utils/tokenEstimate";
 import { captureParameterAdmission, type ParameterRequestOwner } from "./parameterAdmission";
 /**
  * Global project store — SolidJS signals wrapping the project state.
  */
 import { batch, createSignal, createMemo } from "solid-js";
-import { createStore } from "solid-js/store";
+import { associateEditAuthored, expandClipReply, type EditReply } from "./clipReply";
+import { isPackedEditReply, unpackEditReply } from "./clipReplyTransport";
+import { sourceSplices } from "./editSubtree";
 import type { BarBeat, ExportSettings, ProjectSnapshot, Project, ClipGroup, Track, Phrase, Pattern, TempoPoint, TimeSigPoint } from "../types/project";
 import type { RenderAudioRequest, RenderAudioResult } from "../types/export";
 import type { LibraryListing, LibraryPatch } from "./api";
@@ -11,17 +15,19 @@ import * as api from "./api";
 import { resetPeaks } from "./audioPeaks";
 import { log } from "./log";
 import { invalidatePluginPanelCache } from "./pluginParamsCache";
-import { clipRows } from "../utils/clipRows";
+import { clipRows, reusableClips, type ClipRow } from "../utils/clipRows";
+import { indexClipUses } from "../utils/clipUses";
 import { outputs, portKey, type Score } from "../utils/clipMusic";
 import { createProjectClock, projectClock } from "../utils/projectClock";
 import { uniqueName } from "../utils/naming";
 import { recoveryStore } from "./recovery";
-import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasSampleDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
+import { admitWorkspaceView, captureDocumentDrafts, documentWritePending, type DraftReader, hasClipDraft, hasDocumentDraft, hasTerminalDraft, holdDocumentWrite, workspaceEpoch } from "./documentAdmission";
 import { i18n } from "./i18n";
 import { gainEnvelopeWindow } from "./gainEnvelopeWindow";
 import { createMixerActions } from "./mixerActions";
 import { createNotesActions } from "./notesActions";
 import { createPlaybackStore } from "./playbackStore";
+import { createStoreScope } from "./storeScope";
 import { createTransportRanges } from "./transportRanges";
 import { createUndoStore } from "./undoStore";
 
@@ -31,8 +37,10 @@ export { onTransportSnapshot, type AbCandidateInput, type AuditionKind, type Tak
 // State
 // ============================================================================
 
-const emptyProject: Project = {
+const initialize = createStoreScope(import.meta.hot);
+const emptyProject: Required<Project> = {
   name: "Untitled",
+  ocp_version: null,
   properties: {
     tempo: 120,
     time_signature: { numerator: 4, denominator: 4 },
@@ -48,20 +56,35 @@ const emptyProject: Project = {
   buses: [],
   master: null,
   sections: [],
+  groups: [],
+  markers: [],
 };
 
-const [project, setProject] = createStore<Project>(emptyProject);
+// The backend replaces score snapshots. Track reads by field without walking
+// the immutable arrays and objects retained by a clip edit reply.
+const [score, setScore] = createSignal<Project>(emptyProject);
+let scoreReplyBase: ProjectSnapshot | undefined;
+const scoreReplyGeneration = new WeakMap<ProjectSnapshot, number>();
+const project = initialize(() => Object.defineProperties({} as Project, Object.fromEntries(
+  (Object.keys(emptyProject) as (keyof Project)[]).map(key => [
+    key, { enumerable: true, get: createMemo(() => score()[key]) },
+  ]),
+)));
 const [authored, setAuthored] = createSignal<ProjectSnapshot["authored"]>();
-const authoredRows = createMemo(() => {
-  const doc = authored();
-  return doc ? clipRows(doc.project, projectClock(project.properties)) : [];
+const noRows: ClipRow[] = [];
+const clipUseIndex = indexClipUses();
+const { authoredClipDefinitions, authoredRows, authoredClipUses } = initialize(() => {
+  const authoredClipDefinitions = createMemo(() => reusableClips(authored()?.project));
+  const authoredRows = createMemo<ClipRow[]>(previous => {
+    const doc = authored();
+    return doc ? clipRows(doc.project, projectClock(project.properties), previous) : noRows;
+  });
+  return {
+    authoredClipDefinitions,
+    authoredRows,
+    authoredClipUses: createMemo(() => clipUseIndex(authoredRows())),
+  };
 });
-function findPlacement(id: number) {
-  for (const row of authoredRows()) {
-    const placement = row.placements.find(use => use.id === id);
-    if (placement) return placement;
-  }
-}
 const [documentRevision, setDocumentRevision] = createSignal(-1);
 const [dslSource, setDslSource] = createSignal("");
 const [filePath, setFilePath] = createSignal<string | null>(null);
@@ -105,6 +128,11 @@ function projectError(value: unknown): string {
   }
   return String(value);
 }
+/** The open document as the history sees it; revisions of one document share it. */
+function historyDocument(): string {
+  return `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}`;
+}
+
 const {
   undoState,
   historyView,
@@ -120,9 +148,9 @@ const {
   restoreUndoLevel,
   clearUndoHistory,
 } = createUndoStore(applySnapshot, setError,
-  () => `${projectLoadEpoch}:${loadingDocument() ? documentLoadPending : "ready"}:${documentIdentity().generation}:${documentRevision()}`,
+  () => `${historyDocument()}:${documentRevision()}`,
   () => documentLoadPending === null && appliedRevision >= 0 ? appliedRevision : null,
-  reserveHistoryStep);
+  reserveHistoryStep, resolveEditReply, historyDocument);
 
 const {
   loop,
@@ -194,12 +222,15 @@ const {
   previewTrack,
   previewBlock,
   previewAuthored: startAuthoredPreview,
+  authoredPreviewAction: activeAuthoredPreview,
   endPlaybackForProjectReplacement,
   resetExternalPlayback,
   resetPosition,
   adoptArrangementDuration,
   adoptSettledTransport,
-} = createPlaybackStore(project, applyWithUndo, setError, loop, () => documentIdentity().generation);
+} = initialize(() =>
+  createPlaybackStore(project, applyWithUndo, setError, loop, () => documentIdentity().generation),
+);
 
 /** User library entries, refreshed after every save and on project load. */
 const [libraryPatches, setLibraryPatches] = createSignal<LibraryPatch[]>([]);
@@ -217,10 +248,35 @@ let patchLoadSeq = 0;
 let trackPresetSeq = 0;
 
 const [selectedPlacementId, setSelectedPlacementId] = createSignal<number | null>(null);
+type ClipSelection = { clipId: number; placement: number | null };
+const [recentClipUses, setRecentClipUses] = createSignal<readonly ClipSelection[]>([]);
+const recentPlacements = initialize(() =>
+  createMemo(() => new Map(recentClipUses().map(use => [use.clipId, use.placement]))),
+);
+
+/** A reusable clip inherits color from its most recently selected occurrence. */
+function preferredClipUse(clipId: number) {
+  const { byClip, byPlacement } = authoredClipUses();
+  const last = recentPlacements().get(clipId);
+  const use = last != null ? byPlacement.get(last) : undefined;
+  return use?.item.clipId === clipId ? use : byClip.first(clipId);
+}
+const [openedClipState, setOpenedClipState] = createSignal<{
+  tabs: readonly ClipSelection[];
+  focused: readonly number[];
+}>({ tabs: [], focused: [] });
+const openedClips = () => openedClipState().tabs;
+const activeOpenedClip = () => openedClipState().focused[0];
+// The initial timeline pick becomes a tab only if the editor opens first.
+let initialOpenedPlacement: number | undefined;
+const [clipSoloTracks, setClipSoloTracks] = createSignal<readonly number[]>([]);
+/** The track whose temporary isolation is being changed, until the backend answers. */
+const [clipSoloPendingTrack, setClipSoloPendingTrack] = createSignal<number | null>(null);
+const clipSoloPending = () => clipSoloPendingTrack() !== null;
 // A dock change can unmount the editor. Keep only the local identities,
 // never a reference to its old document or to a rendered track.
 const [selectedClipPart, setSelectedClipPart] = createSignal<{
-  clip: number; placement: number; part: number; name: string; output?: string;
+  clip: number; placement: number | null; part: number; name: string; output?: string;
 }>();
 const [selectedTrackIndex, setSelectedTrackIndex] = createSignal<number | null>(null);
 const [selectedPresetNameValue, setSelectedPresetName] = createSignal<string | null>(null);
@@ -390,7 +446,10 @@ function noteDocument(snap: ProjectSnapshot): void {
     path: snap.file_path,
     generation: documentIdentity().generation + 1,
   });
+  scoreReplyBase = undefined;
   clearDocumentTakes();
+  setRecentClipUses([]);
+  setClipSoloPendingTrack(null);
   setSelectedPatternName(null);
   setBlockSelection([]);
   setEditorSelection(null);
@@ -421,6 +480,9 @@ const [activePanel, setActivePanel] = createSignal<
  * Returns whether the snapshot was adopted.
  */
 function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: SnapshotOrigin): boolean {
+  const originatingGeneration = scoreReplyGeneration.get(snap);
+  if (loadEpoch === undefined && originatingGeneration !== undefined &&
+      originatingGeneration !== documentIdentity().generation) return false;
   const replacing = documentLoadPending !== null;
   if (replacing && loadEpoch !== documentLoadPending) {
     if (loadEpoch === undefined) rememberEdit(snap, origin);
@@ -442,6 +504,7 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   }
   if (!replacing && ((snap.save_epoch !== undefined && snap.save_epoch < appliedSaveEpoch) ||
       (documentStart !== undefined && snap.document_start !== undefined && snap.document_start !== documentStart))) return false;
+  if (!replacing && !snap.authored && !authored() && !scorePublicationAtLeast(snap, scorePublication())) return false;
   if (replacing) documentStart = snap.document_start;
   else if ((snap.save_epoch ?? 0) > appliedSaveEpoch && snap.file_path !== filePath()) {
     rekeyStoredLoop(filePath(), snap.file_path);
@@ -466,34 +529,54 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
   batch(() => {
     setAppliedContentEpoch(previous => sameClip && previous !== undefined && snap.content_epoch !== undefined
       ? Math.max(previous, snap.content_epoch) : snap.content_epoch);
-    setProject(snap.project);
-    // The store merges top-level keys, so a list the backend omits when it is
-    // empty would survive from the previous project. Clear those two explicitly.
-    setProject("groups", snap.project.groups ?? []);
-    setProject("markers", snap.project.markers ?? []);
+    setScore({
+      ...snap.project,
+      groups: snap.project.groups ?? emptyProject.groups,
+      markers: snap.project.markers ?? emptyProject.markers,
+    });
     const selectedPreset = selectedPresetNameValue();
     if (selectedPreset !== null && !snap.project.presets.some(preset => preset.name === selectedPreset)) {
       setSelectedPresetName(null);
     }
-    // A surviving placement ID identifies the same use after a source rewrite.
-    const placement = selectedPlacementId();
     const hadPlacements = authored()?.project.tracks.some(track => track.placements.length);
-    setAuthored(snap.authored);
     const tracks = snap.authored?.project.tracks ?? [];
-    const firstPlacement = tracks.find(track => track.placements.length)?.placements[0].id ?? null;
-    if (replacing || !hadPlacements) {
+    const first = tracks.find(track => track.placements.length)?.placements[0]?.id;
+    let rawPlacements: Set<number> | undefined;
+    const arranged = (id: number) => {
+      if (authoredClipUses().byPlacement.has(id)) return true;
+      // Placements without projected content still belong to the source editor.
+      if (!rawPlacements) {
+        rawPlacements = new Set();
+        for (const track of tracks) for (const placement of track.placements) rawPlacements.add(placement.id);
+      }
+      return rawPlacements.has(id);
+    };
+    setAuthored(snap.authored);
+    if (!sameClip) setClipSoloTracks(snap.clip_solo_tracks ?? []);
+    if (replacing) {
       setSelectedClipPart(undefined);
-      setSelectedPlacementId(firstPlacement);
-    } else if (placement !== null && !tracks.some(track => track.placements.some(use => use.id === placement))) {
-      setSelectedClipPart(undefined);
-      setSelectedPlacementId(null);
-    } else if (!origin && snap.authored && snap.dsl_source !== dslSource()) {
+      initialOpenedPlacement = first;
+      setOpenedClipState({ tabs: [], focused: [] });
+      setSelectedPlacementId(first ?? null);
+    } else {
+      reconcileOpenedClips(arranged);
+      const selected = selectedPlacementId();
+      if (selected === null && activeOpenedClip() === undefined && !hadPlacements && first !== undefined) {
+        setSelectedClipPart(undefined);
+        setSelectedPlacementId(first);
+      } else if (selected !== null && !arranged(selected)) {
+        setSelectedClipPart(undefined);
+        setSelectedPlacementId(null);
+      }
+    }
+    if (!replacing && !origin && snap.authored && snap.dsl_source !== dslSource()) {
       const pick = selectedClipPart();
       if (pick) {
-        // Resolve against the same memo as the timeline. A snapshot can reorder
-        // rows without changing the identity of the selected occurrence.
-        const use = findPlacement(pick.placement);
-        const score = use?.kind === "notes" && use.clipId === pick.clip ? use.data as Score : undefined;
+        // Resolve IDs against the new snapshot, where rows and parts can move.
+        const use = pick.placement === null ? undefined : authoredClipUses().byPlacement.get(pick.placement)?.item;
+        const clip = pick.placement === null ? authoredClipDefinitions().get(pick.clip)
+          : use?.clipId === pick.clip ? use : undefined;
+        const score = clip?.kind === "notes" ? clip.data as Score : undefined;
         const part = score?.instruments.find(part => part.id === pick.part);
         if (!score || !part || (pick.output !== undefined &&
           !outputs(score, part).some(output => portKey(output.selector) === pick.output))) {
@@ -506,6 +589,8 @@ function applySnapshot(snap: ProjectSnapshot, loadEpoch?: number, origin?: Snaps
     if (replacing || snap.file_path !== filePath()) resetPeaks();
   });
   setDocumentRevision(appliedRevision);
+  installSourceEdit(snap, dslSource(), snap.dsl_source, !!replacing);
+  projectTokens.install(snap, snap.dsl_source);
   setDslSource(snap.dsl_source);
   if (!replacing && dslDraft()?.generation === documentIdentity().generation &&
       dslDraft()?.source === snap.dsl_source) setDslDraft(null);
@@ -573,6 +658,55 @@ function applyExternalSnapshot(snap: ProjectSnapshot, replacesDocument = false):
   if (replacesDocument) void restoreLoopForProject(snap.file_path);
   void refreshUndoState();
   return true;
+}
+
+function agentPublicationAtLeast(candidate: EditReply, floor: EditReply | ClockTarget) {
+  return candidate.document_start === floor.document_start
+    && (candidate.save_epoch ?? 0) >= (floor.save_epoch ?? 0)
+    && (candidate.revision > floor.revision ||
+      (candidate.revision === floor.revision && (candidate.content_epoch ?? 0) >= (floor.content_epoch ?? 0)));
+}
+
+/** Agent batches and turns can produce consecutive patches while the view catches up. */
+function applyAgentEditReply(
+  reply: EditReply,
+  options: { replacesDocument?: boolean; provisional?: boolean; current?: () => boolean } = {},
+): boolean | Promise<boolean> {
+  const { replacesDocument = false, provisional = false, current = () => true } = options;
+  if (!current() || (!provisional && reply.transaction_id != null)) return false;
+  const adopt = (snapshot: ProjectSnapshot) => provisional
+    ? snapshot.file_path === filePath() && applyWithUndo(snapshot)
+    : applyExternalSnapshot(snapshot, replacesDocument);
+  const live = clockTarget();
+  if (!isPackedEditReply(reply) && !reply.edit_patch) {
+    if (provisional && reply.document_start !== undefined && live.document_start !== undefined &&
+        !agentPublicationAtLeast(reply, live)) return false;
+    return adopt(reply);
+  }
+
+  if (!Number.isSafeInteger(reply.document_start) || !Number.isSafeInteger(reply.revision)) return false;
+  if (!replacesDocument && !agentPublicationAtLeast(reply, live)) return false;
+  if (provisional && reply.file_path !== filePath()) return false;
+  if (!replacesDocument) {
+    const expanded = expandClipReply(reply, replacementBase(documentRevision()), authored(), score(), dslSource());
+    if (expanded) return adopt(expanded);
+  }
+  if (replacesDocument && documentLoadPending !== null) return false;
+
+  // A stale base needs a fresh snapshot of this installation, not a replay.
+  // A pending Open can retain a read of this document if installation fails.
+  return api.getProject().then(snapshot => {
+    const now = clockTarget();
+    if (!current() || now.generation !== live.generation || (replacesDocument && documentLoadPending !== null)
+        || !agentPublicationAtLeast(snapshot, reply)
+        || (!replacesDocument && !agentPublicationAtLeast(snapshot, now))
+        || (snapshot.workspace_epoch !== undefined && snapshot.workspace_epoch < (workspaceEpoch() ?? 0))
+        || (snapshot.transaction_id != null && (!provisional || snapshot.transaction_id !== reply.transaction_id))) return false;
+    return adopt(snapshot);
+  }, error => {
+    if (current() && documentIdentity().generation === live.generation) log.warn("project", String(error));
+    return false;
+  });
 }
 
 /** Apply a snapshot that already carries its own undo entry (a recorded take). */
@@ -715,8 +849,9 @@ async function addSample(
       const result = await api.finishSampleAdd(ticket, true);
       // A workspace selection can arrive first even when the Add already
       // committed. Let the snapshot's revision and save epoch order that reply.
-      if (result.status !== "ok" || generation !== documentIdentity().generation) return;
-      if (applyWithUndo(result.snapshot, "placementEdit") && panelCurrent()) return result;
+      if (result.status !== "ok") return;
+      const snapshot = await adoptClipEditReply(result.snapshot, generation, "placementEdit");
+      if (snapshot && panelCurrent()) return { ...result, snapshot };
     } finally {
       releaseWrite();
       publish.release();
@@ -839,20 +974,22 @@ async function initProject() {
   finally { if (loadEpoch === projectLoadEpoch) setLoading(false); }
 }
 
+function captureDocumentBase() {
+  return replacementBase(appliedRevision);
+}
+
 /**
  * Give the open project another file. Its edit history moves with it, so the
  * history the panel shows stays; only the path and the title change.
  */
-function moveBase() {
-  return replacementBase(appliedRevision);
-}
-
-async function moveProject(to: string, base = moveBase()): Promise<boolean> {
+async function moveProject(to: string, base = captureDocumentBase()): Promise<boolean> {
   if (!base || !canChangeProjectPath()) return false;
   const release = holdProjectWrite(authored() ? "clip" : undefined);
   const epoch = projectLoadEpoch;
   try {
-    const snap = await api.moveProject(to, base);
+    const reply = await api.moveProject(to, base);
+    if (epoch !== projectLoadEpoch) return false;
+    const snap = await resolvePathEdit(reply, to);
     if (epoch !== projectLoadEpoch) return false;
     if (!applySnapshot(snap)) return false;
     void refreshUndoState();
@@ -1040,6 +1177,11 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
       if (current() && sequence === saveSequence) setError(i18n.t("project.saveCopyOnly"));
       return false;
     }
+    // Expand against the pre-save epoch. Resolving a missed receipt can
+    // await recovery, so perform all publication checks after that read.
+    const relocated = saved.snapshot && generation === documentIdentity().generation &&
+      sequence >= publishedSave && snapshotEpoch === epochAtStart
+      ? await resolvePathEdit(saved.snapshot, saved.path) : undefined;
     while (documentLoadPending !== null && generation === documentIdentity().generation) {
       await new Promise<void>(resolve => pendingSaveReplies.push(resolve));
     }
@@ -1047,6 +1189,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     // A newer request may fail, so only another publication supersedes an
     // accepted path. A later edit owns its text and dirty flag independently.
     if (saved.revision < revision || saved.save_epoch <= expectedSaveEpoch || saved.save_epoch < appliedSaveEpoch) return false;
+    if (relocated && (relocated.revision < saved.revision || relocated.save_epoch !== saved.save_epoch)) return false;
     const currentPath = filePath();
     if (snapshotEpoch !== epochAtStart && currentPath !== previousPath && currentPath !== saved.path) return false;
     const advanceDecision = owner?.current();
@@ -1054,7 +1197,7 @@ async function saveFile(path?: string, owner?: DocumentDecision): Promise<boolea
     appliedSaveEpoch = saved.save_epoch;
     const retainedError = current() && sequence === saveSequence ? null : error();
     if (snapshotEpoch === epochAtStart) {
-      if (saved.snapshot) applySnapshot(saved.snapshot);
+      if (relocated) applySnapshot(relocated);
       else if (saved.revision === appliedRevision) setDirty(false);
     }
     const from = currentPath === saved.path ? previousPath : currentPath;
@@ -1159,6 +1302,10 @@ function movePlacement(placement: number, track: number, start: string, expected
   return placementEdit(expected, () => api.movePlacement(placement, track, start, expected), owner);
 }
 
+function trimPlacement(placement: number, edge: "start" | "end", position: string, expected: number) {
+  return placementEdit(expected, () => api.trimPlacement(placement, edge, position, expected));
+}
+
 function makePlacementUnique(placement: number, name: string, expected: number) {
   return placementEdit(expected, () => api.makePlacementUnique(placement, name, expected));
 }
@@ -1168,16 +1315,145 @@ function makePlacementUnique(placement: number, name: string, expected: number) 
 const clipMenuPending = () => documentWritePending("clip");
 const clipEditBlocked = (owner?: DraftReader) => clipMenuPending() || hasClipDraft(owner);
 
-// A user selection must not unmount a sample form with unapplied input.
+// Keep a live form on its placement until its draft is accepted or cancelled.
 // Snapshot adoption still sets the selection directly.
 function canSelectPlacement(id?: number) {
-  return id === selectedPlacementId() || !hasSampleDraft();
+  return id === selectedPlacementId() || !hasClipDraft();
+}
+
+function activateOpenedClip(clipId: number, placement: number | null, rememberRecent: boolean) {
+  initialOpenedPlacement = undefined;
+  batch(() => {
+    const { tabs, focused } = openedClipState();
+    const previous = tabs.find(tab => tab.clipId === clipId);
+    if (previous?.placement !== placement || focused[0] !== clipId) {
+      const next = { clipId, placement };
+      setOpenedClipState({
+        tabs: !previous ? [...tabs, next]
+          : previous.placement === placement ? tabs : tabs.map(tab => tab === previous ? next : tab),
+        focused: focused[0] === clipId ? focused : [clipId, ...focused.filter(id => id !== clipId)],
+      });
+    }
+    setSelectedPlacementId(placement);
+    if (!rememberRecent) return;
+    const recent = recentClipUses();
+    const recentPlacement = placement ?? recentPlacements().get(clipId) ?? null;
+    if (recent[0]?.clipId === clipId && recent[0].placement === recentPlacement) return;
+    const { byClip } = authoredClipUses();
+    const definitions = authoredClipDefinitions();
+    setRecentClipUses([{ clipId, placement: recentPlacement }, ...recent.filter(entry =>
+      entry.clipId !== clipId && (byClip.has(entry.clipId) || definitions.has(entry.clipId)))]);
+  });
+}
+
+function initializeOpenedClips() {
+  if (initialOpenedPlacement === undefined || documentLoadPending !== null) return;
+  const use = authoredClipUses().byPlacement.get(initialOpenedPlacement);
+  if (use) activateOpenedClip(use.item.clipId, use.item.id, false);
+}
+
+function selectUnprojectedPlacement(id: number) {
+  // The source editor can act on arranged IDs even if no roll or timeline
+  // preview is available for their content.
+  const arranged = authored()?.project.tracks.some(track => track.placements.some(placement => placement.id === id));
+  if (!arranged) return false;
+  initialOpenedPlacement = undefined;
+  setSelectedPlacementId(id);
+  return true;
 }
 
 function selectPlacement(id: number) {
-  if (!canSelectPlacement(id)) return false;
-  setSelectedPlacementId(id);
+  if (documentLoadPending !== null || !canSelectPlacement(id)) return false;
+  const use = authoredClipUses().byPlacement.get(id);
+  if (!use) return selectUnprojectedPlacement(id);
+  activateOpenedClip(use.item.clipId, id, true);
   return true;
+}
+
+function openClipDefinition(clipId: number) {
+  if (documentLoadPending !== null || !authoredClipDefinitions().has(clipId) ||
+      ((activeOpenedClip() !== clipId || selectedPlacementId() !== null) && hasClipDraft())) return false;
+  activateOpenedClip(clipId, null, true);
+  return true;
+}
+
+function focusOpenedClip(clipId: number) {
+  const tab = openedClips().find(entry => entry.clipId === clipId);
+  if (!tab || (clipId !== activeOpenedClip() && clipEditBlocked())) return false;
+  return tab.placement === null ? openClipDefinition(clipId) : selectPlacement(tab.placement);
+}
+
+function closeOpenedClip(clipId: number) {
+  const { tabs, focused } = openedClipState();
+  if (documentLoadPending !== null || !tabs.some(tab => tab.clipId === clipId)) return false;
+  const active = focused[0] === clipId;
+  if (active && clipEditBlocked()) return false;
+  const remaining = tabs.filter(tab => tab.clipId !== clipId);
+  const next = focused.filter(id => id !== clipId);
+  batch(() => {
+    setOpenedClipState({ tabs: remaining, focused: next });
+    if (active) {
+      setSelectedClipPart(undefined);
+      setSelectedPlacementId(remaining.find(tab => tab.clipId === next[0])?.placement ?? null);
+    }
+  });
+  return true;
+}
+
+function reconcileOpenedClips(arranged: (id: number) => boolean) {
+  const { tabs, focused } = openedClipState();
+  if (!tabs.length) {
+    if (initialOpenedPlacement !== undefined && !arranged(initialOpenedPlacement)) initialOpenedPlacement = undefined;
+    return;
+  }
+  const previousActive = tabs.find(tab => tab.clipId === focused[0]);
+  const { byClip, byPlacement } = authoredClipUses();
+  const definitions = authoredClipDefinitions();
+  const ranks = new Map(focused.map((id, rank) => [id, rank]));
+  const remapped = new Map<number, number>();
+  const remaining = new Map<number, { tab: ClipSelection; rank: number }>();
+  for (const tab of tabs) {
+    // Occurrence edits can give a surviving placement a new definition. A tab
+    // opened from Resources keeps its definition as placements come and go.
+    const projected = tab.placement === null ? undefined : byPlacement.get(tab.placement);
+    const survives = projected !== undefined || (tab.placement !== null && arranged(tab.placement));
+    const item = (projected ?? (survives || tab.placement === null ? undefined : byClip.first(tab.clipId)))?.item;
+    if (!item && !survives && !definitions.has(tab.clipId)) continue;
+    const clipId = item?.clipId ?? tab.clipId;
+    const placement = item?.id ?? (survives ? tab.placement : null);
+    const nextTab = clipId === tab.clipId && placement === tab.placement ? tab : { clipId, placement };
+    remapped.set(tab.clipId, nextTab.clipId);
+    const rank = ranks.get(tab.clipId) ?? focused.length;
+    const existing = remaining.get(nextTab.clipId);
+    if (!existing || rank < existing.rank) {
+      remaining.set(nextTab.clipId, { rank, tab: nextTab });
+    }
+  }
+  const nextTabs = Array.from(remaining.values(), row => row.tab);
+  if (tabs.length !== nextTabs.length || !tabs.every((tab, index) => tab === nextTabs[index])) {
+    const next = [...new Set(focused.flatMap(id => {
+      const clip = remapped.get(id);
+      return clip === undefined ? [] : [clip];
+    }))];
+    setOpenedClipState({ tabs: nextTabs, focused: next });
+    const placement = remaining.get(next[0])?.tab.placement ?? null;
+    if (previousActive?.placement === selectedPlacementId() && placement !== selectedPlacementId()) {
+      setSelectedClipPart(undefined);
+      setSelectedPlacementId(placement);
+    }
+  }
+}
+
+function setPlacementSelection(id: number | null) {
+  const use = id === null ? undefined : authoredClipUses().byPlacement.get(id);
+  if (use) activateOpenedClip(use.item.clipId, use.item.id, false);
+  else if (id !== null) selectUnprojectedPlacement(id);
+  else batch(() => {
+    initialOpenedPlacement = undefined;
+    setOpenedClipState({ tabs: [], focused: [] });
+    setSelectedClipPart(undefined);
+    setSelectedPlacementId(null);
+  });
 }
 
 function clipEditRefusal(hasDraft = hasClipDraft): string | null {
@@ -1203,13 +1479,13 @@ function outputOccurrence(source: ProjectSnapshot["authored"]) {
   return source && outputOccurrences.get(source);
 }
 
-function editOutput(expected: number, request: api.OutputEdit) {
+function editOutput(expected: number, request: api.OutputEdit, owner?: DraftReader) {
   return scopedEdit(expected, async base => {
     const snapshot = await api.editOutput(base, request);
-    if (request.scope === "occurrence" && snapshot.authored)
-      outputOccurrences.set(snapshot.authored, request.placement_id);
+    if (request.scope === "occurrence")
+      associateEditAuthored(snapshot, authored => outputOccurrences.set(authored, request.placement_id));
     return snapshot;
-  });
+  }, owner);
 }
 
 async function routeOptions(expected: number, request: api.RouteOptionsRequest) {
@@ -1251,25 +1527,156 @@ function previewAuthored(selection: api.AuthoredPreviewSelection, origin: number
   return startAuthoredPreview(selection, base, origin, label);
 }
 
+function authoredPreviewAction(selection: api.AuthoredPreviewSelection) {
+  const base = documentBase(documentRevision());
+  return base ? activeAuthoredPreview(selection, base) : null;
+}
+
+async function setClipTrackSolo(track: number, enabled: boolean) {
+  if (clipSoloPending() || documentLoadPending !== null || documentDecisionActive() || !authored()) return;
+  const base = documentBase(documentRevision());
+  if (!base) return;
+  const generation = documentIdentity().generation;
+  setClipSoloPendingTrack(track);
+  try {
+    const tracks = await api.clipTrackSolo(base, track, enabled);
+    if (generation === documentIdentity().generation && base.content_epoch === appliedContentEpoch())
+      setClipSoloTracks(tracks);
+  } catch (error) {
+    if (generation === documentIdentity().generation)
+      setError((error as { message?: string })?.message ?? String(error));
+  } finally {
+    if (generation === documentIdentity().generation) setClipSoloPendingTrack(null);
+  }
+}
+
 function replacementBase(expected: number): api.ClipBase | undefined {
   const base = documentBase(expected);
   const workspace = workspaceEpoch();
   return base && workspace !== undefined ? { ...base, workspace_epoch: workspace } : base;
 }
 
-async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<ProjectSnapshot>, owner?: DraftReader) {
+async function scopedEdit(expected: number, submit: (base: api.ClipBase) => Promise<EditReply>, owner?: DraftReader) {
   const base = documentBase(expected);
   return base ? placementEdit(expected, () => submit(base), owner) : false;
 }
 
-async function placementEdit(expected: number, submit: () => Promise<ProjectSnapshot>, owner?: DraftReader) {
+/** Recover a missed patch by reading the current publication. */
+function resolveEditReply(reply: EditReply) {
+  return expandClipReply(reply, replacementBase(documentRevision()), authored(), score(), dslSource()) ?? recoverEditReply(reply);
+}
+
+type ScorePublication = Pick<ProjectSnapshot,
+  "document_start" | "revision" | "content_epoch" | "save_epoch" | "workspace_epoch">;
+
+function scorePublication(): ScorePublication {
+  return {
+    document_start: documentStart, revision: appliedRevision, content_epoch: appliedContentEpoch(),
+    save_epoch: appliedSaveEpoch, workspace_epoch: workspaceEpoch(),
+  };
+}
+
+function scorePublicationAtLeast(candidate: ScorePublication, floor: ScorePublication) {
+  const atLeast = (value: number | undefined, previous: number | undefined) =>
+    value === undefined || previous === undefined || value >= previous;
+  return (candidate.document_start === undefined || floor.document_start === undefined ||
+      candidate.document_start === floor.document_start) &&
+    // A rollback restores the pre-turn audio epoch at a newer revision.
+    (candidate.revision > floor.revision ||
+      (candidate.revision === floor.revision && atLeast(candidate.content_epoch, floor.content_epoch))) &&
+    atLeast(candidate.save_epoch, floor.save_epoch) && atLeast(candidate.workspace_epoch, floor.workspace_epoch);
+}
+
+function sameEditContent(candidate: ScorePublication, expected: ScorePublication) {
+  return candidate.document_start === expected.document_start && candidate.revision === expected.revision &&
+    candidate.content_epoch === expected.content_epoch;
+}
+
+async function recoverEditReply(reply: EditReply) {
+  const snapshot = await api.getProject();
+  if (snapshot.transaction_id != null || snapshot.document_start !== reply.document_start ||
+      !scorePublicationAtLeast(snapshot, reply) || !scorePublicationAtLeast(snapshot, scorePublication())) {
+    throw new StaleScoreEditReply();
+  }
+  return snapshot;
+}
+
+/** A missed move can recover a later committed edit at the same destination. */
+async function resolvePathEdit(reply: EditReply, path: string) {
+  const snap = await resolveEditReply(reply);
+  if (snap.transaction_id != null || snap.file_path !== path || !scorePublicationAtLeast(snap, reply) ||
+      snap.document_start !== reply.document_start || snap.save_epoch !== reply.save_epoch) {
+    throw new StaleScoreEditReply();
+  }
+  return snap;
+}
+
+export class StaleScoreEditReply extends Error {
+  constructor() { super(i18n.t("dsl.stale")); }
+}
+
+/** Expand score command results before action code reads the affected tracks or presets. */
+export function captureScoreEditReply() {
+  const generation = documentIdentity().generation;
+  const current = () => generation === documentIdentity().generation;
+  const remember = (snapshot: ProjectSnapshot) => {
+    scoreReplyGeneration.set(snapshot, generation);
+    if (!snapshot.authored && (!scoreReplyBase || scorePublicationAtLeast(snapshot, scoreReplyBase))) {
+      scoreReplyBase = snapshot;
+    }
+    return snapshot;
+  };
+  return (reply: EditReply): ProjectSnapshot | Promise<ProjectSnapshot> => {
+    if (!current() || reply.transaction_id != null || !scorePublicationAtLeast(reply, scorePublication())) {
+      throw new StaleScoreEditReply();
+    }
+    const plain = unpackEditReply(reply);
+    if (plain && !plain.edit_patch) return remember(plain);
+    // Some automation gestures adopt only the final snapshot. Their
+    // intermediate replies still form a chain of exact native publications.
+    const prior = scoreReplyBase;
+    const base = prior?.document_start !== undefined && prior.content_epoch !== undefined && prior.save_epoch !== undefined
+      ? { document_start: prior.document_start, revision: prior.revision, content_epoch: prior.content_epoch,
+          save_epoch: prior.save_epoch, workspace_epoch: prior.workspace_epoch } : undefined;
+    if (plain) {
+      const expanded = (prior && base && !authored()
+        ? expandClipReply(plain, base, undefined, prior.project, prior.dsl_source) : undefined) ??
+        expandClipReply(plain, replacementBase(documentRevision()), authored(), score(), dslSource());
+      if (expanded) return remember(expanded);
+    }
+    return recoverEditReply(reply).then(snapshot => {
+      if (!current() || !scorePublicationAtLeast(snapshot, scorePublication())) throw new StaleScoreEditReply();
+      remember(snapshot);
+      if (sameEditContent(snapshot, reply)) return snapshot;
+      // A newer committed publication can repair the view. Its contents cannot
+      // serve as the original command's result or drive that command's selection.
+      applyWithUndo(snapshot);
+      throw new StaleScoreEditReply();
+    });
+  };
+}
+
+async function adoptClipEditReply(reply: EditReply, generation: number, origin?: SnapshotOrigin) {
+  if (reply.transaction_id != null || generation !== documentIdentity().generation) return;
+  try {
+    const resolved = resolveEditReply(reply);
+    const snapshot = resolved instanceof Promise ? await resolved : resolved;
+    if (generation !== documentIdentity().generation ||
+        (resolved instanceof Promise && !scorePublicationAtLeast(snapshot, scorePublication()))) return;
+    const exact = sameEditContent(snapshot, reply);
+    if (applyWithUndo(snapshot, exact ? origin : undefined) && exact) return snapshot;
+  } catch (error) {
+    if (!(error instanceof StaleScoreEditReply)) throw error;
+  }
+}
+
+async function placementEdit(expected: number, submit: () => Promise<EditReply>, owner?: DraftReader) {
   if (dslDraft() || clipEditBlocked(owner)) return false;
   if (documentLoadPending !== null || documentDecisionActive() || expected !== documentRevision()) return false;
   const release = holdProjectWrite("clip");
   const generation = documentIdentity().generation;
   try {
-    const snapshot = await submit();
-    return generation === documentIdentity().generation && applyWithUndo(snapshot, "placementEdit");
+    return !!await adoptClipEditReply(await submit(), generation, "placementEdit");
   } catch (error) {
     if (documentLoadPending !== null || generation !== documentIdentity().generation) return false;
     throw error;
@@ -1299,8 +1706,12 @@ async function applyDraft() {
 async function updateDsl(source: string, expected = appliedRevision) {
   const generation = documentIdentity().generation;
   try {
-    const snap = authored() ? await api.updateClipSource(source, expected) : await api.updateDsl(source);
-    if (generation !== documentIdentity().generation || !applyWithUndo(snap)) throw new Error(i18n.t("dsl.stale"));
+    if (expected !== appliedRevision) throw new Error(i18n.t("dsl.stale"));
+    const before = dslSource();
+    const base = replacementBase(expected);
+    const edit = base ? { base, source_units: before.length, edits: sourceSplices(before, source) } : source;
+    const reply = authored() ? await api.updateClipSource(edit, expected) : await api.updateDsl(edit);
+    if (!await adoptClipEditReply(reply, generation)) throw new Error(i18n.t("dsl.stale"));
   } catch (e) {
     if (generation === documentIdentity().generation) setError(String(e));
     throw e;
@@ -1338,7 +1749,7 @@ async function addTrack(
 ): Promise<number> {
   try {
     const snap = await api.addTrack(name, category, instrument, preset);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return -1;
     const idx = snap.project.tracks.length - 1;
     setSelectedTrackIndex(idx);
     return idx;
@@ -1357,7 +1768,7 @@ async function addInstrumentTrack(
 ): Promise<number> {
   try {
     const snap = await api.addInstrumentTrack(presetName, source, plugin, program, trackName, category, instrument);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return -1;
     const idx = snap.project.tracks.length - 1;
     setSelectedTrackIndex(idx);
     return idx;
@@ -1371,7 +1782,7 @@ async function duplicateTrack(trackIndex: number): Promise<number> {
   const name = uniqueName(track.name, project.tracks.map((t) => t.name));
   try {
     const snap = await api.duplicateTrack(trackIndex, name);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return -1;
     const idx = snap.project.tracks.length - 1;
     setSelectedTrackIndex(idx);
     return idx;
@@ -1388,7 +1799,7 @@ async function saveTrackPresetAsNew(trackIndex: number): Promise<boolean> {
 }
 
 function applyMidiImportSnapshot(snapshot: ProjectSnapshot, firstNewTrack: number | null) {
-  applyWithUndo(snapshot);
+  if (!applyWithUndo(snapshot)) return;
   setSelectedPatternName(null);
   setEditorSelection(null);
   if (firstNewTrack !== null && firstNewTrack < snapshot.project.tracks.length) {
@@ -1414,11 +1825,11 @@ function reindexAfterRemoval(removed: number, selected: number | null, count: nu
 }
 
 async function removeTrack(trackIndex: number) {
-  // The snapshot's clamped pick is not the one this removal must preserve.
-  const selected = selectedTrackIndex();
   try {
     const snap = await api.removeTrack(trackIndex);
-    applyWithUndo(snap);
+    // The snapshot clamps the pick before the removed row can be reindexed.
+    const selected = selectedTrackIndex();
+    if (!applyWithUndo(snap)) return;
     const count = snap.project.tracks.length;
     reindexAfterRemoval(trackIndex, selected, count);
     // A block or editor pick on the removed track names nothing now.
@@ -1493,16 +1904,16 @@ async function changeClock(edit: api.ClockEdit, target: ClockTarget) {
   if (reason) { setError(reason); return; }
   const release = holdProjectWrite(target.clips ? "clip" : undefined);
   try {
-    let snap: ProjectSnapshot;
     if (target.clips) {
       const { document_start, revision, content_epoch, save_epoch } = target;
       if (document_start === undefined || content_epoch === undefined) return;
-      snap = await api.clipClock({ document_start, revision, content_epoch, save_epoch, edit });
-    } else {
-      snap = edit.kind === "tempo" ? await api.setTempo(edit.tempo)
-        : await api.setTimeSignature(edit.numerator, edit.denominator);
+      const reply = await api.clipClock({ document_start, revision, content_epoch, save_epoch, edit });
+      await adoptClipEditReply(reply, target.generation, "clipClock");
+      return;
     }
-    if (target.generation === documentIdentity().generation) applyWithUndo(snap, target.clips ? "clipClock" : undefined);
+    const snap = edit.kind === "tempo" ? await api.setTempo(edit.tempo)
+      : await api.setTimeSignature(edit.numerator, edit.denominator);
+    if (target.generation === documentIdentity().generation) applyWithUndo(snap);
   } catch (error) {
     if (!current() || !unchanged()) return;
     if (!target.clips) { setError(String(error)); return; }
@@ -1888,7 +2299,7 @@ async function randomizePreset(name: string, token?: api.UndoGestureToken): Prom
   try {
     const snap = await withParameterGesture(ownsRequest, token, opened => api.randomizePresetOwned(opened, name, seed));
     if (!ownsRequest()) return i18n.t("synth.ui.ownerChanged");
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return i18n.t("synth.ui.ownerChanged");
     nextRandomizeSeed += 1;
     return null;
   } catch (e) {
@@ -2070,7 +2481,7 @@ async function trimPatternToBars(patternName: string, bars: number): Promise<str
 async function addPattern(name: string, instrumentCategory: string, instrumentName: string, preset?: string) {
   try {
     const snap = await api.addPattern(name, instrumentCategory, instrumentName, preset);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return;
     setSelectedPatternName(name);
   } catch (e) { setError(String(e)); }
 }
@@ -2078,7 +2489,7 @@ async function addPattern(name: string, instrumentCategory: string, instrumentNa
 async function removePattern(patternName: string) {
   try {
     const snap = await api.removePattern(patternName);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return;
     if (selectedPatternName() === patternName) setSelectedPatternName(null);
   } catch (e) { setError(String(e)); }
 }
@@ -2113,7 +2524,7 @@ async function removeBlocks(blocks: TimelineBlockRef[]) {
   if (blocks.length === 0) return;
   try {
     const snap = await api.removeBlocks(blocks);
-    applyWithUndo(snap);
+    if (!applyWithUndo(snap)) return;
     setBlockSelection([]);
     setEditorSelection(null);
   } catch (e) { setError(String(e)); }
@@ -2135,8 +2546,7 @@ async function moveClipToTrack(
     const snap = await api.moveClipToTrack(
       fromTrackIndex, clipIndex, toTrackIndex, startBar, startBeat, startSub,
     );
-    applyWithUndo(snap);
-    setSelectedTrackIndex(toTrackIndex);
+    if (applyWithUndo(snap)) setSelectedTrackIndex(toTrackIndex);
   } catch (e) { setError(String(e)); return String(e); }
   return null;
 }
@@ -2164,8 +2574,7 @@ async function movePhraseToTrack(
     const snap = await api.movePhraseToTrack(
       fromTrackIndex, phraseIndex, toTrackIndex, startBar, startBeat, startSub,
     );
-    applyWithUndo(snap);
-    setSelectedTrackIndex(toTrackIndex);
+    if (applyWithUndo(snap)) setSelectedTrackIndex(toTrackIndex);
   } catch (e) { setError(String(e)); }
 }
 
@@ -2184,8 +2593,7 @@ async function moveInlinePatternToTrack(
     const snap = await api.moveInlinePatternToTrack(
       fromTrackIndex, patternIndex, toTrackIndex, startBar, startBeat, startSub,
     );
-    applyWithUndo(snap);
-    setSelectedTrackIndex(toTrackIndex);
+    if (applyWithUndo(snap)) setSelectedTrackIndex(toTrackIndex);
   } catch (e) { setError(String(e)); }
 }
 
@@ -2403,25 +2811,26 @@ async function setExportSettings(settings: ExportSettings) {
 // Derived state
 // ============================================================================
 
-const selectedTrack = createMemo<Track | null>(() => {
-  const idx = selectedTrackIndex();
-  if (idx === null) return null;
-  return project.tracks[idx] ?? null;
-});
-
-const selectedPattern = createMemo(() => {
-  const name = selectedPatternName();
-  if (!name) return null;
-  // Check top-level patterns first
-  const p = project.patterns.find((pd) => pd.name === name);
-  if (p) return p;
-  // Also check inline_patterns on all tracks
-  for (const track of project.tracks) {
-    const ip = track.inline_patterns.find((pd) => pd.name === name);
-    if (ip) return ip;
-  }
-  return null;
-});
+const { selectedTrack, selectedPattern } = initialize(() => ({
+  selectedTrack: createMemo<Track | null>(() => {
+    const idx = selectedTrackIndex();
+    if (idx === null) return null;
+    return project.tracks[idx] ?? null;
+  }),
+  selectedPattern: createMemo(() => {
+    const name = selectedPatternName();
+    if (!name) return null;
+    // Check top-level patterns first
+    const p = project.patterns.find((pd) => pd.name === name);
+    if (p) return p;
+    // Also check inline_patterns on all tracks
+    for (const track of project.tracks) {
+      const ip = track.inline_patterns.find((pd) => pd.name === name);
+      if (ip) return ip;
+    }
+    return null;
+  }),
+}));
 
 // ============================================================================
 // Export
@@ -2432,6 +2841,8 @@ export const store = {
   project,
   authored,
   authoredRows,
+  authoredClipUses,
+  authoredClipDefinitions,
   documentRevision,
   dslSource,
   dslDraft,
@@ -2447,6 +2858,7 @@ export const store = {
   buildFloor,
   dirty,
   loading,
+  rendering,
   playbackLoading,
   audition,
   auditionActive,
@@ -2468,6 +2880,10 @@ export const store = {
   selectedTrack,
   selectedPresetName,
   selectedPlacementId,
+  recentClipUses,
+  preferredClipUse,
+  openedClips,
+  activeOpenedClip,
   selectedClipPart,
   selectedPatternName,
   selectedPattern,
@@ -2487,16 +2903,19 @@ export const store = {
   initStartupProject,
   newProjectAt,
   movePlacement,
+  trimPlacement,
   makePlacementUnique,
   scopedEdit,
   clipMenuPending,
   clipEditBlocked,
   outputOccurrence,
   editOutput,
+  documentBase,
   routeOptions,
   captureLabelEdit,
   moveProject,
-  moveBase,
+  moveBase: captureDocumentBase,
+  captureDocumentBase,
   setProjectName,
   openFile,
   saveFile,
@@ -2525,6 +2944,7 @@ export const store = {
    */
   applyPreviewSnapshot: applySnapshot,
   applyExternalSnapshot,
+  applyAgentEditReply,
   acceptsTerminalEdit: (revision: number) => documentLoadPending === null
     && appliedRevision === revision && !documentDecisionPending()
     && !dslDraft() && !hasTerminalDraft(),
@@ -2643,6 +3063,11 @@ export const store = {
   auditionAction,
   previewBlock,
   previewAuthored,
+  authoredPreviewAction,
+  clipSoloTracks,
+  clipSoloPending,
+  clipSoloPendingTrack,
+  setClipTrackSolo,
   play,
   pause,
   stop,
@@ -2683,9 +3108,13 @@ export const store = {
   setExportSettings,
   restoreFromRecovery,
   setSelectedTrackIndex,
-  setSelectedPlacementId,
+  setSelectedPlacementId: setPlacementSelection,
   canSelectPlacement,
   selectPlacement,
+  openClipDefinition,
+  initializeOpenedClips,
+  focusOpenedClip,
+  closeOpenedClip,
   setSelectedClipPart,
   setSelectedPresetName,
   setSelectedPatternName,

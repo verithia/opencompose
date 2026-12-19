@@ -86,20 +86,22 @@ impl AudioState {
     /// A length that did not shrink leaves the transport alone, even with the
     /// cursor in the ring-out past the written end: nothing the cursor named
     /// went away. A take in progress keeps running; its own stop decides.
-    pub(super) fn settle_cursor_on(&mut self, project: &Project) {
+    /// Return the written duration for the same score, using zero if it
+    /// cannot supply an extent for publication.
+    pub(super) fn settle_cursor_on(&mut self, project: &Project) -> f64 {
         let previous = self.remember_arrangement(project);
         let (Some(seconds), Some(previous)) = (self.arrangement_seconds, previous) else {
-            return;
+            return self.arrangement_seconds.unwrap_or_default();
         };
         if seconds >= previous || self.recorder.recording() || self.midi_recorder.recording() {
-            return;
+            return seconds;
         }
         let end = written_end_frame(seconds, self.sample_rate);
         if self.timeline_cursor_frame() <= end {
-            return;
+            return seconds;
         }
         let Ok(clock) = oc_dsl::timing::ProjectClock::new(&project.properties) else {
-            return;
+            return seconds;
         };
         if self.playback_state == PlaybackState::Playing {
             self.pause();
@@ -110,6 +112,7 @@ impl AudioState {
             // The load in flight describes the document the edit replaced.
             self.build_floor = crate::build_progress::retire();
         }
+        seconds
     }
 
     /// The cursor an edit settled, while the transport still rests there.

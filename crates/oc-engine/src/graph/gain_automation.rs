@@ -93,8 +93,7 @@ impl GainEnvelope {
                             if c.value_mapping.is_some()
                                 || c.preserve_discontinuities
                                 || c.points.iter().any(|p| {
-                                    p.curvature.is_some()
-                                        || p.curve == oc_dsl::ast::Curve::Exponential
+                                    p.curvature.is_some() || p.curve.needs_segments()
                                 })
                             {
                                 return Err(
@@ -509,5 +508,27 @@ mod tests {
             chunked.process(&mut actual, rate);
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn bezier_gain_reaches_the_nonlinear_midpoint_after_seek() {
+        let p = oc_dsl::parse("@project\n  tempo: 120\n@bus b\n  gain_automation: segments [1:1 - 1:3] {1:1=0 curve=bezier(0.25, 0, 0.75, 0), 1:3=1}\n").unwrap();
+        oc_dsl::validate(&p).unwrap();
+        let mut envelope = GainEnvelope::new(&p.buses[0].gain_automation, 120.0, 48_000);
+        let mut center = [1.0; 2];
+        envelope.process_with_transport(
+            &mut center,
+            48_000,
+            Some(PluginTransport::new(24_000, 48_000, 120.0)),
+        );
+        assert!((center[0] - 0.125).abs() < 1e-7);
+        assert_eq!(center[0], center[1]);
+        let mut after = [1.0; 2];
+        envelope.process_with_transport(
+            &mut after,
+            48_000,
+            Some(PluginTransport::new(48_000, 48_000, 120.0)),
+        );
+        assert_eq!(after, [1.0; 2]);
     }
 }

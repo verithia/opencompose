@@ -103,6 +103,7 @@ pub fn serialize(project: &ast::Project) -> String {
 }
 
 pub mod preset;
+pub mod probe;
 
 /// Validate a Project AST for semantic correctness.
 pub fn validate(project: &ast::Project) -> Result<(), Vec<error::ValidationError>> {

@@ -14,6 +14,7 @@ import { openContextMenu } from "./ContextMenu";
 import { For, Index, Show, batch, createEffect, createSignal, createMemo, on, onMount, onCleanup, untrack } from "solid-js";
 import { aiApi } from "../stores/api";
 import { store } from "../stores/project";
+import type { ClipBase } from "../stores/projectApi";
 import { previewStore } from "../stores/preview";
 import { log } from "../stores/log";
 import type { ApprovalRequest, TurnStop, UserQuestion, WireMessage } from "../ai/wire";
@@ -27,7 +28,7 @@ import {
   type PermissionMode,
 } from "../ai/permission";
 import { SessionSwitcher, type SessionMenu } from "./SessionSwitcher";
-import { buildSystemPrompt } from "../ai/system-prompt";
+import { buildSystemPrompt, needsProjectSource } from "../ai/system-prompt";
 import { contextMeter, contextUsed, estimateFromBase, resetContextCalibration, setCompactAt, setRequestOverhead, textTokens } from "../stores/aiContext";
 import { beginUsageHydration, cancelUsageHydration, hydrateSessionUsage, usageHydrationNeedsReconcile, noteSentEstimate, resetSentEstimate, selectStatsSession, startAiStatsSession } from "../stores/aiStats";
 import { readProjectInstructions } from "../ai/projectInstructions";
@@ -79,6 +80,7 @@ import { i18n, type I18nKey } from "../stores/i18n";
 import { confirm } from "../stores/fileDialogs";
 import { bytesText } from "../utils/bytesText";
 import { authorName } from "../stores/historyText";
+import { CHARACTERS_PER_TOKEN, projectTokens, tokenUnits } from "../utils/tokenEstimate";
 import { aiLimits, effectiveLimits, type ModelLimitsView } from "../stores/aiLimits";
 import { aiSession, type QueuedMessage } from "../stores/aiSession";
 import { workspaceStore } from "../stores/workspace";
@@ -488,22 +490,21 @@ export function AiPanel(props: { onClose?: () => void }) {
   const modelBadge = () => currentModel()?.status === "deprecated" ? i18n.t("ai.model.deprecated") : undefined;
   /** The dialog and this header share one list and one update path. */
   const modelChoices = createMemo(() => listModelChoices(catalog()));
-  /** The transcript and the project text, not the draft: this half is counted
-   * once per change instead of once per keystroke. */
-  const estimateBase = createMemo(() =>
-    `${messages().map(message => message.content).join("\n")}\n${store.dslSource()}`);
-  const estimateBaseTokens = createMemo(() => textTokens(estimateBase()) + pager.olderTokens());
+  const historyUnits = createMemo(() => tokenUnits(messages().map(message => message.content).join("\n")));
+  const projectUnits = createMemo(() => projectTokens.read(store.dslSource()));
+  // One newline separates transcript and source in the prompt.
+  const estimateBaseTokens = createMemo(() =>
+    Math.ceil((historyUnits() + 1 + projectUnits()) / CHARACTERS_PER_TOKEN) + pager.olderTokens());
   /** The estimate for a draft: the floor the composer shows, and the send guard. */
   const estimateFor = (draft: string) => estimateFromBase(estimateBaseTokens(), draft);
   /** The same estimate split into the parts a compaction would remove or keep. */
   const contextBreakdown = createMemo<ContextBreakdown>(() => {
     const ratio = contextMeter.ratio();
-    const history = messages().map(message => message.content).join("\n");
     return {
       system: Math.round((contextMeter.systemChars() / 4) * ratio),
       tools: Math.round((contextMeter.toolChars() / 4) * ratio),
-      history: Math.round((textTokens(history) + pager.olderTokens()) * ratio),
-      project: Math.round(textTokens(store.dslSource()) * ratio),
+      history: Math.round((Math.ceil(historyUnits() / CHARACTERS_PER_TOKEN) + pager.olderTokens()) * ratio),
+      project: Math.round(Math.ceil(projectUnits() / CHARACTERS_PER_TOKEN) * ratio),
       draft: Math.round(textTokens(input()) * ratio),
       attachments: attachments().filter(item => !item.missing).length,
       attachmentBytes: attachments()
@@ -1112,10 +1113,12 @@ export function AiPanel(props: { onClose?: () => void }) {
         author: authorName(other.author),
       });
 
-  const recallConfirmText = (others: RecallOther[]): string =>
-    i18n.t("ai.recall.confirm", {
-      edits: others.map(recallOtherText).join(", "),
-    });
+  const recallConfirmText = (others: RecallOther[], moreEdits = 0): string => {
+    const edits = others.map(recallOtherText);
+    if (moreEdits === 1) edits.push(i18n.t("ai.recall.oneMoreEdit"));
+    if (moreEdits > 1) edits.push(i18n.t("ai.recall.moreEdits", { count: String(moreEdits) }));
+    return i18n.t("ai.recall.confirm", { edits: edits.join(", ") });
+  };
 
   const recallRefusalText = (reason: RecallRefusal): string => i18n.t(RECALL_REFUSAL_KEYS[reason]);
 
@@ -1156,7 +1159,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       }
       let outcome = await aiApi.recall(id, keep, undoEdits, false);
       if (outcome.status === "needs_confirmation") {
-        const confirmed = await confirm(recallConfirmText(outcome.others), {
+        const confirmed = await confirm(recallConfirmText(outcome.others, outcome.more_edits), {
           title: i18n.t("ai.recall.andUndoEdits"),
         });
         if (!confirmed) return;
@@ -1170,7 +1173,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       // The backend already moved this document, so it is published for the
       // project it names even when the panel moved on or closed; only the
       // repaint of a conversation that is off screen is skipped.
-      if (outcome.snapshot?.file_path === store.filePath()) store.applyAiSnapshot(outcome.snapshot);
+      if (outcome.snapshot?.file_path === store.filePath()) await store.applyAgentEditReply(outcome.snapshot);
       // The recall stands either way; a file that did not take it is the one
       // thing the person must hear, so it is never replaced by a success.
       const unsaved = outcome.unsaved;
@@ -1242,8 +1245,8 @@ export function AiPanel(props: { onClose?: () => void }) {
   const refreshTurnProject = async (epoch: number) => {
     const file = store.filePath();
     try {
-      const snapshot = await aiApi.getProject();
-      if (!disposed && epoch === scopeEpoch && store.filePath() === file && snapshot.file_path === file) {
+      const snapshot = await aiApi.getProject(store.captureDocumentBase());
+      if (snapshot && !disposed && epoch === scopeEpoch && store.filePath() === file && snapshot.file_path === file) {
         store.applyAiSnapshot(snapshot);
       }
     } catch (error) {
@@ -1768,7 +1771,8 @@ export function AiPanel(props: { onClose?: () => void }) {
       // A stop of an inherited turn waits for that turn to commit, so its edits
       // still reach the project on screen.
       if (!disposed && (loading() || reattached() || stoppingInherited()) && snapshot.file_path === store.filePath()) {
-        store.applyAiSnapshot(snapshot);
+        const epoch = scopeEpoch;
+        void store.applyAgentEditReply(snapshot, { provisional: true, current: () => !disposed && epoch === scopeEpoch });
       }
     });
     // A panel unmounted while the listeners registered ran its cleanup with
@@ -2117,6 +2121,7 @@ export function AiPanel(props: { onClose?: () => void }) {
   const executeTurn = async (turn: {
     user?: ChatMessage;
     resume?: StoppedTurn;
+    documentBase?: ClipBase;
     /** The project path this request reads; the whole project when absent. */
     reference?: string | null;
     /** The queued row this turn sends; a turn that fails to start puts it back. */
@@ -2126,10 +2131,9 @@ export function AiPanel(props: { onClose?: () => void }) {
     // Captured once: a later draft or a switch of reference must not move the
     // context of a turn that already started.
     const reference = turn.reference ?? null;
-    const documentGeneration = store.documentIdentity().generation;
-    const revision = store.projectRevision;
-    const path = store.filePath();
+    const sameAuthority = store.captureDocumentAuthority();
     const source = store.dslSource();
+    const documentCurrent = () => sameAuthority() && source === store.dslSource();
     const question = turn.user ?? (resumed ? userTurnOf(resumed.messages) : null);
     if (!question) return false;
     // Installing the conversation's own store slot clears the staged goal when
@@ -2208,13 +2212,18 @@ export function AiPanel(props: { onClose?: () => void }) {
       // The prompt and the backend's parser read one fact: the protocol the
       // prompt was built for travels with the turn.
       const textProtocol = (sent && resumed?.textProtocol) ?? !provider.capabilities.nativeToolCalling;
+      const toolsets = selectedSets();
       if (!sent) {
-        const tools = await aiApi.listTools(selectedSets());
+        const tools = await aiApi.listTools(toolsets);
         if (!liveTurn(token)) return posted;
         const clips = store.authored?.();
-        const context = clips
-          ? { dsl_context: store.dslSource() }
-          : await aiApi.buildContext(reference ?? targetPath(), question.content);
+        const projectPath = clips ? "project" : reference ?? targetPath();
+        let projectDsl = "";
+        if (needsProjectSource(tools)) {
+          projectDsl = clips
+            ? store.dslSource()
+            : (await aiApi.buildContext(projectPath, question.content)).dsl_context || store.dslSource();
+        }
         if (!liveTurn(token)) return posted;
         // The backend owns the skill index; it is read only when the tools that
         // can serve it are offered, and a failure just drops the index.
@@ -2230,7 +2239,8 @@ export function AiPanel(props: { onClose?: () => void }) {
         const systemPrompt = buildSystemPrompt({
           clips: !!clips,
           projectName: store.project.name || "Untitled",
-          projectDsl: context.dsl_context || store.dslSource(),
+          projectDsl,
+          projectPath,
           tempo: store.project.properties.tempo,
           timeSig: `${store.project.properties.time_signature.numerator}/${store.project.properties.time_signature.denominator}`,
           key: store.project.properties.key
@@ -2248,8 +2258,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       }
       // A context reply can arrive after a same-folder load or a provisional edit.
       if (cancelledFor(token)) return posted;
-      if (documentGeneration !== store.documentIdentity().generation || revision !== store.projectRevision ||
-          path !== store.filePath() || source !== store.dslSource() || sessionId !== openId()) {
+      if (!documentCurrent() || sessionId !== openId()) {
         throw new Error(i18n.t("ai.turn.notStarted"));
       }
       const outbound = resumed ? sent.filter(message => message.role === "system") : sent;
@@ -2264,7 +2273,8 @@ export function AiPanel(props: { onClose?: () => void }) {
           requestId: id,
           sessionId,
           messages: outbound,
-          toolsets: selectedSets(),
+          documentBase: turn.documentBase,
+          toolsets,
           label: i18n.t("ai.undo.turn"),
           // Destructive tools this conversation already answered "always
           // allow" for; the backend adds the answers given during the turn.
@@ -2279,6 +2289,16 @@ export function AiPanel(props: { onClose?: () => void }) {
       settleOutcome(outcome, sent, textProtocol);
     } catch (e) {
       if (cancelledFor(token)) return posted;
+      if (!resumed && (errorKind(e) === "stale_document" || (!posted && !documentCurrent()))) {
+        setMessages(previous => previous.filter(row => row !== turn.user));
+        if (!turn.queued) {
+          if (!input().trim()) setScope(knownReference(reference));
+          restoreComposer(question);
+        }
+        handedBack = true;
+        notify(i18n.t("ai.turn.notStarted"), "error");
+        return false;
+      }
       // A file opened while the send was on its way is not a turn failure:
       // nothing was saved, the conversation follows the open file, and the
       // message returns so the next send carries the binding notice.
@@ -2364,19 +2384,23 @@ export function AiPanel(props: { onClose?: () => void }) {
     // the provider can authoritatively reject the request. It counts the text
     // being sent, not whatever draft the composer holds now.
     const estimatedBeforeSend = estimateFor(text);
-    // Snapshot the project before the message goes out, so this row can roll
-    // the document back to what it was when the user asked.
+    // Capture the document at dispatch, so even a queued message can rewind
+    // to the project left by the turn before it.
     let dslSha: string | undefined;
     const sessionId = openId();
-    if (sessionId) {
+    const base = store.captureDocumentBase();
+    const stillCurrent = store.captureDocumentAuthority();
+    if (sessionId && base) {
       try {
-        dslSha = (await aiApi.saveSessionSnapshot(sessionId, store.dslSource())).sha;
+        const snapshot = await aiApi.saveSessionSnapshot(sessionId, base);
+        if (snapshot === null) return false;
+        dslSha = snapshot.sha;
       } catch {
         // A session that cannot store the snapshot still sends the message.
       }
     }
     // Only consume a draft once the snapshot still belongs to this send.
-    if (!admit()) return false;
+    if (!stillCurrent() || !admit()) return false;
     const userMsg: ChatMessage = {
       role: "user",
       content: text,
@@ -2392,7 +2416,7 @@ export function AiPanel(props: { onClose?: () => void }) {
       log.warn("ai", `estimated context ${budget.used} exceeds ${budget.context}`);
       setMessages((prev) => [...prev, { role: "system", content: i18n.t("ai.limits.over"), timestamp: Date.now() }]);
     }
-    const ran = await executeTurn({ user: userMsg, reference, ...(queued ? { queued } : {}) });
+    const ran = await executeTurn({ user: userMsg, documentBase: base, reference, ...(queued ? { queued } : {}) });
     if (ran && !sessionNamed() && openId()) void nameSession(openId()!);
     return ran;
   };

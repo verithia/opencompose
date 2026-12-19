@@ -6,6 +6,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { ProjectSnapshot } from "../types/project";
+import { scoreEditEnvelope } from "./scoreEditApi";
 
 // ============================================================================
 // Import
@@ -130,7 +131,7 @@ export function startMidiImport(
       .then((progress) => { if (progress) onProgress(progress); })
       .catch(() => {});
   }, 120);
-  const result = invoke<MidiImportResult>("midi_import_apply", {
+  const result = scoreEditEnvelope<MidiImportResult, "snapshot">("snapshot", "midi_import_apply", {
     path, options, jobId,
   }).finally(() => clearInterval(timer));
   return {

@@ -138,8 +138,8 @@ pub(crate) fn apply_move_clip_group(
     Ok(())
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Group clips into one move.
-#[tauri::command]
 pub fn group_clips(clips: Vec<ClipRef>, state: State<AppState>) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     let old = inner.project.clone();
@@ -151,9 +151,10 @@ pub fn group_clips(clips: Vec<ClipRef>, state: State<AppState>) -> Result<Projec
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Ungroup clips.
-#[tauri::command]
 pub fn ungroup_clips(
     clips: Vec<ClipRef>,
     state: State<AppState>,
@@ -168,9 +169,10 @@ pub fn ungroup_clips(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move a clip group.
-#[tauri::command]
 pub fn move_clip_group(
     track_index: usize,
     clip_index: usize,
@@ -199,4 +201,5 @@ pub fn move_clip_group(
         UndoEdit::new("clip move", UndoScope::Project),
     )?;
     Ok(snapshot(&inner))
+}
 }

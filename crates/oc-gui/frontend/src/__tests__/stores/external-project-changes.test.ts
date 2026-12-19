@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { invokeMock, listenMock, makeAuditionTransport, makeSavedFile, makeSnapshot, TRANSPORT_PLAYING, TRANSPORT_STOPPED } from "../setup";
 import type { TransportSnapshot } from "../../types/transport";
+import type { PlainEditReply } from "../../stores/clipReply";
 import { store } from "../../stores/project";
 import { recordStore, type RecordState } from "../../stores/record";
 import { mountExternalProjectChanges, retryTerminalRefresh, terminalAttached, terminalEditing, terminalRefreshNeeded, type ExternalProjectChange } from "../../stores/externalProjectChanges";
@@ -34,7 +35,197 @@ async function mount(ready: Promise<unknown> = Promise.resolve()) {
   await Promise.resolve();
 }
 
+const placement = { id: 5, content: { Shared: { id: 3, name: "Lead" } },
+  pass: { start: { bar: 1, beat: 1, subdivision: 0 }, end: { bar: 2, beat: 1, subdivision: 0 } } };
+
+function authored(revision: number, name: string, content_epoch = revision, transaction_id: number | null = null) {
+  return {
+    ...snapshot(revision), document_start: 8, content_epoch, save_epoch: 2, workspace_epoch: 9, transaction_id,
+    dsl_source: `@clip Lead\n@track Keys | ${name}`,
+    authored: {
+      project: {
+        tracks: [{ id: 1, name: "Keys", placements: [
+          { ...placement, name }, { ...placement, id: 6, name: "Unchanged" },
+        ] }],
+        clips: [{ id: 3, name: "Lead", content: { Instrument: { instruments: [] } } }],
+        buses: [], presets: [],
+      },
+      playback_gap: null,
+    },
+  };
+}
+
+function trackPatch(before: ReturnType<typeof authored>, after: ReturnType<typeof authored>): PlainEditReply {
+  const empty = { length: 0, changed: [] };
+  const retain = { length: 1, changed: [] };
+  const { document_start, revision, content_epoch, save_epoch, workspace_epoch } = before;
+  const row = after.authored.project.tracks[0];
+  const project = { ...after.authored.project, tracks: [{ ...row, placements: [row.placements[0]] }], clips: [] };
+  return {
+    ...after,
+    authored: { ...after.authored, project },
+    project: { ...after.project, presets: [] },
+    edit_patch: {
+      base: { document_start, revision, content_epoch, save_epoch, workspace_epoch },
+      prefix: 0, suffix: 0, audio: empty, audio_clips: [],
+      authored: { tracks: { length: 1, changed: [0] }, definitions: retain, presets: empty, buses: empty },
+      placements: [[0, { length: 2, changed: [0] }]],
+      score: { tracks: empty, definitions: empty, presets: retain, buses: empty },
+    },
+  };
+}
+
 describe("external project synchronization", () => {
+  it("merges a terminal track patch against the current authored revision without reading the project", async () => {
+    const before = authored(10, "Intro");
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    const definition = store.authoredClipDefinitions().get(3);
+    const unchanged = store.authoredRows()[0].placements[1];
+    invokeMock.mockClear();
+
+    emit({ snapshot: trackPatch(before, authored(11, "Theme")), replaces_document: false });
+
+    expect(store.documentRevision()).toBe(11);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Theme");
+    expect(store.authoredClipDefinitions().get(3)).toBe(definition);
+    expect(store.authoredRows()[0].placements[1]).toBe(unchanged);
+    expect(calls("get_project")).toHaveLength(0);
+  });
+
+  it("merges an agent patch in a score project without reading the entire score", async () => {
+    const before = { ...snapshot(10), document_start: 8, content_epoch: 10, save_epoch: 2, workspace_epoch: 9 };
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    const presets = store.project.presets;
+    const empty = { length: 0, changed: [] };
+    invokeMock.mockClear();
+    emit({
+      replaces_document: false,
+      snapshot: {
+        ...before,
+        revision: 11, content_epoch: 11,
+        dsl_source: "// changed",
+        project: { ...before.project, name: "Renamed score", presets: [] },
+        edit_patch: {
+          base: { document_start: 8, revision: 10, content_epoch: 10, save_epoch: 2, workspace_epoch: 9 },
+          prefix: 0, suffix: 0, audio: empty, audio_clips: [], authored: null,
+          score: { tracks: empty, definitions: empty, presets: { length: 1, changed: [] }, buses: empty },
+        },
+      },
+    });
+    expect(store.project.name).toBe("Renamed score");
+    expect(store.project.presets).toBe(presets);
+    expect(calls("get_project")).toHaveLength(0);
+  });
+
+  it("rejects an agent patch and its recovery read from an older workspace", async () => {
+    const before = authored(10, "Intro");
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    const stale = { ...authored(11, "Foreign edit"), workspace_epoch: 8 };
+    const patch = trackPatch({ ...before, workspace_epoch: 8 }, stale);
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async (name, args) => {
+      if (name === "get_project") return stale;
+      return fallback(name, args);
+    });
+    emit({ snapshot: patch, replaces_document: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(calls("get_project")).toHaveLength(1);
+    expect(store.documentRevision()).toBe(10);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Intro");
+  });
+
+  it("never applies a stale agent fallback after a different project is installed", async () => {
+    const before = authored(10, "Intro");
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    let complete!: (value: ReturnType<typeof authored>) => void;
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async name => name === "get_project"
+      ? new Promise(resolve => { complete = resolve; })
+      : { can_undo: true, can_redo: false });
+    const after = authored(12, "Missed edit");
+    emit({ snapshot: trackPatch(authored(11, "Unknown"), after), replaces_document: false });
+    expect(calls("get_project")).toHaveLength(1);
+    emit({ snapshot: { ...snapshot(20, "Replacement", "/music/next.ocp"), document_start: 20 }, replaces_document: true });
+    complete(after);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.filePath()).toBe("/music/next.ocp");
+    expect(store.projectRevision).toBe(20);
+  });
+
+  it("retains a recovered agent edit when a concurrent Open fails", async () => {
+    const before = authored(10, "Intro");
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    const committed = authored(12, "Recovered");
+    let rejectOpen!: (error: Error) => void;
+    invokeMock.mockImplementation(async name => {
+      if (name === "clip_project") return new Promise((_, reject) => { rejectOpen = reject; });
+      if (name === "get_project") return committed;
+      if (name === "get_undo_state") return { can_undo: true, can_redo: false };
+    });
+    const opening = store.openFile("/music/busy.ocp");
+    await vi.waitFor(() => expect(rejectOpen).toBeDefined());
+    emit({ snapshot: trackPatch(authored(11, "Missed"), committed), replaces_document: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    rejectOpen(new Error("Open failed"));
+    await opening;
+    expect(store.filePath()).toBe(before.file_path);
+    expect(store.documentRevision()).toBe(12);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Recovered");
+  });
+
+  it("keeps a newer patch that arrives during a same-document fallback read", async () => {
+    const before = authored(10, "Intro");
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    let complete!: (value: ReturnType<typeof authored>) => void;
+    invokeMock.mockClear();
+    invokeMock.mockImplementation(async name => name === "get_project"
+      ? new Promise(resolve => { complete = resolve; })
+      : { can_undo: true, can_redo: false });
+    const missed = authored(12, "Missed edit");
+    emit({ snapshot: trackPatch(authored(11, "Unknown"), missed), replaces_document: false });
+    expect(calls("get_project")).toHaveLength(1);
+    emit({ snapshot: trackPatch(before, authored(13, "Latest")), replaces_document: false });
+    complete(missed);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.documentRevision()).toBe(13);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Latest");
+  });
+
+  it("adopts a provisional turn and its rollback, then discards a delayed provisional update", async () => {
+    const before = authored(10, "Intro");
+    const during = authored(10, "Working edit", 11, 4);
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    await mount();
+    invokeMock.mockClear();
+
+    emit({ snapshot: trackPatch(before, during), replaces_document: false });
+    expect(store.authoredRows()[0].placements[0].label).toBe("Intro");
+    expect(store.applyAgentEditReply(trackPatch(before, during), { provisional: true })).toBe(true);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Working edit");
+    expect(store.applyAgentEditReply(trackPatch(during, authored(11, "Intro", 10)), { provisional: true })).toBe(true);
+    expect(store.authoredRows()[0].placements[0].label).toBe("Intro");
+    expect(store.applyAgentEditReply(trackPatch(before, during), { provisional: true })).toBe(false);
+    expect(calls("get_project")).toHaveLength(0);
+  });
+
   it("adopts an edit and refreshes backend history without creating another undo entry", async () => {
     await mount();
     emit({ snapshot: snapshot(11, "Edited"), replaces_document: false });
@@ -895,6 +1086,35 @@ describe("terminal admission", () => {
     expect(store.dslSource()).toBe(next.dsl_source);
     emit({ snapshot: next, replaces_document: false });
     expect(calls("get_undo_state")).toHaveLength(1);
+  });
+
+  it("applies a sparse notification that arrives after release without reading the project", async () => {
+    const before = authored(10, "Intro", 4);
+    const after = authored(11, "Theme", 5);
+    invokeMock.mockResolvedValueOnce(before);
+    await store.initProject();
+    invokeMock.mockClear();
+    await mount();
+    const check = listenMock.mock.calls.find(call => call[0] === "terminal_edit_check")![1];
+    const unchanged = store.authoredRows()[0].placements[1];
+    vi.useFakeTimers();
+    try {
+      const release = delayAnswer();
+      check({ payload: { ...stamp, reply: token("a") } });
+      release(after);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(terminalEditing()).toBe(true);
+      expect(calls("get_project")).toHaveLength(0);
+
+      emit({ snapshot: trackPatch(before, after), replaces_document: false });
+      expect(terminalEditing()).toBe(false);
+      expect(store.authoredRows()[0].placements[0].label).toBe("Theme");
+      expect(store.authoredRows()[0].placements[1]).toBe(unchanged);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(calls("get_project")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets the notification win over a delayed project read without replaying it", async () => {

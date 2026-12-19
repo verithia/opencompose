@@ -346,9 +346,8 @@ Merge state (`merge_base`, the open gesture) is cleared on:
 
 ### Undo
 
-```rust
-pub fn undo(&mut self, project: &mut Project) -> Result<String, String>
-```
+The desktop stages the score with `UndoStack::undo_candidate` and retains the
+displaced document until it has built the reply.
 
 1. Read the newest `UndoEntry` without removing it
 2. Decode inverse patch: `decode_patch(entry.inverse)` → decompress → JSON → `ProjectPatch`
@@ -370,11 +369,56 @@ Mirror of undo:
 
 ### Jump to a level
 
-`restore_undo_level(level, project)` decodes the selected inverse (backwards) or
-forward (forwards) patches and applies the entire batch before moving history
-entries. A failure in a later patch cannot leave an earlier edit applied. Level `0` is the state before the first entry; `history()` returns every
-level with `{index, changes, cause, author, scopes, timestamp, applied}`. The
-frontend renders that list and calls the command from the history panel.
+Level zero precedes the first edit. Select a level in History to move backward
+through inverse patches or forward through the original patches. The panel
+loads descriptions one page at a time.
+
+For a score, the stack applies the selected patches to one staging tree.
+When the jump crosses the in-memory window, each journal page passes its
+result to the next page through `oc_dsl::diff::apply_owned_patches`.
+The desktop installs the result and moves the cursor only after every page
+succeeds. A malformed entry leaves the previous project and cursor intact.
+
+For an authored clip project, history replays reversible subtree changes and
+text splices. The journal writer adds a restart point to the first pending
+row without a nearby predecessor and at intervals of 32 rows. If the patch
+and snapshot cannot fit in one row, the next row is eligible. A checkpoint
+in redo can cover subsequent rows, but the saved cursor can refer only to an
+applied entry. Without a suitable ancestor the cursor stores its own snapshot.
+The writer prepares the new rows and cursor before replacing a redo branch.
+A distant jump can start at a nearby journal checkpoint. A branch keeps the
+highest identity already allocated, even if it discards the edit that created
+that identity.
+
+A scoped journal entry (`OC-CLIP` version 4) carries the typed subtree
+change and the source edits in each direction. A placement transfer
+records two track edits and the boundary between their source changes.
+Replay checks both tracks and preserves the intervening declarations.
+One undo restores both rows. The installed reader
+indexes declaration byte counts, UTF-16 lengths and source fingerprints.
+A second tree covers session identities. Updating a declaration replaces
+the affected leaves and recomputes the paths to the roots. The endpoint
+fingerprint binds both roots, the declaration kind and index, and its typed
+value. Replay checks the base, stages both representations and verifies
+the result before publishing. Several edits to one declaration can reuse
+the original siblings when computing the transaction's net change.
+For a single indexed undo or redo, the reader takes the replacement bytes
+directly from the verified declarations. It constructs a separate replay
+string only for general replay or when local readback fails. The cursor
+moves after the complete candidate passes verification.
+History compares fixed automation point slots once per direction while
+building the typed list change. It matches IDs and exact point fields,
+including position spelling and signed zero. An insertion, deletion or
+reorder uses the existing list splice or layout. Scoped replay assembles
+each replacement from the checked UTF-8 spans of its original declaration.
+
+A structural change or a legacy row can invalidate the index. General
+replay verifies the complete result before installing it. Version 2
+entries retain their original checks. The journal format is independent
+of the version of the project language.
+
+The [desktop reply](components/oc-gui.md#desktop-edit-publications) describes
+the change from the visible project to the destination in one publication.
 
 ---
 

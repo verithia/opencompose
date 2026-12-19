@@ -536,6 +536,7 @@ fn with_local(mut result: Value, request: &SearchArgs, catalogue: &local::Catalo
     }
     let Ok(query) = local::LocalQuery::from_args(&local::LocalSearchArgs {
         query: request.query.clone(),
+        browse: false,
         kind: request.kind.clone(),
         min_seconds: request.min_seconds,
         max_seconds: request.max_seconds,

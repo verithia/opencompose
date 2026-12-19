@@ -2,14 +2,15 @@
  * Waveform peak helpers: decode the Rust pyramid payload, pick a level for the
  * current zoom, and aggregate buckets into per-pixel columns.
  */
+import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import type {
   AudioClip,
-  AudioFadeBezier,
   AudioFadeCurves,
   AudioWarpMarker,
   ClipGainInterpolation,
   GainEnvelopePoint,
 } from "../types/project";
+import { bezierProgress } from "./bezier";
 
 export interface PeakLevel {
   bucket_frames: number;
@@ -152,9 +153,9 @@ export function waveformColumns(
   return { min, max };
 }
 
-/** Clip gain range the timeline accepts, in dB. */
-export const CLIP_GAIN_MIN_DB = -60;
-export const CLIP_GAIN_MAX_DB = 24;
+/** Clip gain range the timeline accepts, in dB; the sample gain dial's range. */
+export const CLIP_GAIN_MIN_DB = CLIP_CONTROLS.sampleGainDb.min;
+export const CLIP_GAIN_MAX_DB = CLIP_CONTROLS.sampleGainDb.max;
 /** Shortest fade the timeline accepts; a shorter ramp clicks instead of fading. */
 export const MIN_FADE_SECONDS = 0.02;
 /** Fraction of the half-height the gain line spans at either limit. */
@@ -202,22 +203,6 @@ export function formatClipBeats(beats: number): string {
   return `${text} q`;
 }
 
-function easeFade(phase: number, [x1, y1, x2, y2]: AudioFadeBezier): number {
-  if (phase === 0 || phase === 1) return phase;
-  const cubic = (u: number, a: number, b: number) => {
-    const v = 1 - u;
-    return ((3 * a * v + 3 * b * u) * v + u * u) * u;
-  };
-  let lo = 0;
-  let hi = 1;
-  for (let step = 0; step < 25; step++) {
-    const u = (lo + hi) / 2;
-    if (cubic(u, x1, x2) < phase) lo = u;
-    else hi = u;
-  }
-  return cubic((lo + hi) / 2, y1, y2);
-}
-
 /** Fade envelope at `seconds` into a clip of `duration` seconds. */
 export function fadeEnvelope(
   seconds: number,
@@ -229,11 +214,11 @@ export function fadeEnvelope(
   let envelope = 1;
   if (fadeIn > 0 && seconds < fadeIn) {
     const phase = Math.max(0, seconds / fadeIn);
-    envelope *= curves?.fade_in ? easeFade(phase, curves.fade_in) : phase;
+    envelope *= curves?.fade_in ? bezierProgress(phase, curves.fade_in) : phase;
   }
   if (fadeOut > 0 && seconds > duration - fadeOut) {
     const remaining = Math.max(0, (duration - seconds) / fadeOut);
-    envelope *= curves?.fade_out ? 1 - easeFade(1 - remaining, curves.fade_out) : remaining;
+    envelope *= curves?.fade_out ? 1 - bezierProgress(1 - remaining, curves.fade_out) : remaining;
   }
   return Math.min(1, envelope);
 }

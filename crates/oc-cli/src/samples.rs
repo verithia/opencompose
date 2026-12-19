@@ -38,6 +38,7 @@ pub fn measurement(project: &Project) -> Result<ast::Project> {
         .map(|(i, c)| (Some(c.id), i))
         .collect();
     for row in &mut input.tracks {
+        let row = row.make_mut();
         row.muted = false;
         for placement in &mut row.placements {
             placement.muted = false;
@@ -47,8 +48,9 @@ pub fn measurement(project: &Project) -> Result<ast::Project> {
                         .get(&r.id)
                         .ok_or_else(|| anyhow!("Unknown clip {}", r.name))?]
                 }
-                PlacedContent::Inline(d) => d.as_mut(),
-            };
+                PlacedContent::Inline(d) => d,
+            }
+            .make_mut();
             if let ClipContent::Sample(sample) = &mut clip.content {
                 if placement.loop_length.is_some()
                     || names
@@ -83,7 +85,7 @@ fn sample_mut<'a>(
     let placement = project
         .tracks
         .iter_mut()
-        .flat_map(|t| &mut t.placements)
+        .flat_map(|t| &mut t.make_mut().placements)
         .find(|p| match &p.content {
             PlacedContent::Inline(c) => c.name == name,
             PlacedContent::Shared(r) => r.name == name,
@@ -95,9 +97,9 @@ fn sample_mut<'a>(
             .iter_mut()
             .find(|c| Some(c.id) == r.id)
             .ok_or_else(|| anyhow!("Unknown clip {name}"))?,
-        PlacedContent::Inline(c) => c.as_mut(),
+        PlacedContent::Inline(c) => c,
     };
-    let ClipContent::Sample(sample) = &mut clip.content else {
+    let ClipContent::Sample(sample) = &mut clip.make_mut().content else {
         bail!("Expected a sample clip")
     };
     Ok((sample, &mut placement.offset))

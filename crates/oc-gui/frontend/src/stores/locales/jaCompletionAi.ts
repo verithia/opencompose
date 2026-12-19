@@ -110,6 +110,8 @@ export const jaCompletionAi = {
   "ai.recall.confirm": "{edits}も元に戻ります。続けますか？",
   "ai.recall.otherEdit": "{author}による1件の編集",
   "ai.recall.otherEdits": "{author}による{count}件の編集",
+  "ai.recall.oneMoreEdit": "ほか1件の編集",
+  "ai.recall.moreEdits": "ほか{count}件の編集",
   "ai.recall.refused.batchOpen": "編集バッチがまだ開いています。終了してから呼び戻してください。",
   "ai.recall.refused.otherProject": "このメッセージは別のプロジェクトファイルに対して送信されました。そのファイルを開いて編集を元に戻してください。",
   "ai.recall.refused.noRecordedPosition": "このメッセージには履歴位置が記録されていないため、編集を元に戻せません。",

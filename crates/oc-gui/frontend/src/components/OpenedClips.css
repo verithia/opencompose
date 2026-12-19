@@ -1,0 +1,56 @@
+.ce-clips {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  grid-column: 1;
+  grid-row: 1 / -1;
+  border-inline-end: 1px solid var(--border);
+}
+.ce-open-list { overflow: auto; overflow-anchor: none; flex: 1; min-width: 0; }
+/* One row fits its label at every interface scale and font minimum. */
+.ce-open-rows {
+  --ce-open-row: max(23px, 1.9em);
+  position: relative;
+  height: calc(var(--ce-open-row) * var(--ce-open-count, 0));
+}
+.ce-open-probe {
+  position: absolute;
+  top: 0;
+  width: 0;
+  height: var(--ce-open-row);
+  visibility: hidden;
+  pointer-events: none;
+}
+.ce-open-row {
+  position: absolute;
+  inset-inline: 0;
+  top: calc(var(--ce-open-row) * var(--ce-open-index, 0));
+  height: var(--ce-open-row);
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  border-inline-start: 3px solid var(--ce-ink);
+  border-bottom: 1px solid var(--border);
+}
+.ce-open-row:hover { background: var(--bg-secondary); }
+.ce-open-row.is-active { background: var(--accent-dim); }
+.clip-editor .ce-open-row button {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.ce-open-row button[data-clip-id] { flex: 1; padding-inline-start: 4px; }
+.ce-open-row button[data-clip-id] svg { flex: none; margin-inline-end: 4px; color: var(--text-secondary); }
+.ce-open-row button[data-clip-id] span { min-width: 0; }
+.ce-open-row .ce-clip-suffix { flex-shrink: 0; max-width: 66%; }
+.clip-editor .ce-open-row .ce-close-clip {
+  justify-content: center;
+  flex: 0 0 21px;
+  color: var(--text-secondary);
+}
+.clip-editor .ce-open-row .ce-close-clip:hover { color: var(--text-primary); background: var(--bg-surface); }

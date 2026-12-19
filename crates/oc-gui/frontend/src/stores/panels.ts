@@ -9,7 +9,7 @@
  *     P = Presets    — preset browser for selected pattern's instrument
  *     M = Mixer      — bus graph + selected node detail
  *     D = Detail     — (no shortcut) split: pattern attrs+preset left, piano roll right
- *   Right: Sidebar with tabs (DSL, Plugins, Store, AI)
+ *   Left: Resources. Right: Sidebar with tabs (DSL, Plugins, Store, AI)
  *
  * Selection model:
  *   Selecting a pattern (in C list, in Timeline, or anywhere) syncs
@@ -125,6 +125,7 @@ const [isDividerDragging, setIsDividerDragging] = createSignal(false);
 const [sidebarOpen, setSidebarOpen] = createSignal(false);
 const [sidebarTab, setSidebarTab] = createSignal<SidebarPanelId>("plugins");
 const [sidebarWidth, setSidebarWidth] = createSignal(320);
+const [resourcesOpen, setResourcesOpen] = createSignal(false);
 
 // Floating panels
 const [floatingPanels, setFloatingPanels] = createStore<FloatingPanelState[]>([]);
@@ -168,6 +169,10 @@ function leavesSampleEditor(next: BottomMode | null) {
 function openBottom(mode: BottomMode, ratio?: number) {
   const current = bottomMode();
   if (current === mode || leavesSampleEditor(mode)) return;
+  if (mode === "history") {
+    performance.clearMarks?.("history:switch");
+    performance.mark?.("history:switch", { detail: current ?? "closed" });
+  }
   log.info("panels", `Bottom → ${mode}`);
   setBottomMode(mode);
   if (ratio !== undefined) {
@@ -405,6 +410,10 @@ export const panelStore = {
   closeSidebar,
   toggleSidebar,
   selectSidebarTab,
+
+  resourcesOpen,
+  openResources: () => setResourcesOpen(true),
+  toggleResources: () => setResourcesOpen(open => !open),
 
   // Floating
   floatingPanels,

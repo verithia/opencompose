@@ -712,3 +712,123 @@ fn oversize_publication_preserves_selection_and_both_history_stacks() {
     e.redo().unwrap();
     assert_eq!(first(&e).name.as_deref(), Some("second"));
 }
+
+#[test]
+fn a_deferred_preview_validates_only_when_asked_and_refuses_like_a_preview() {
+    use oc_dsl::probe;
+    let lanes = "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n@clip a\n  - x | preset: p\n    C4 w\n@clip fade | automation: clip(a).x.mix.vol\n  @0 50%\n  @2 25%\n@track row\n  clip: a [0 - 8]\n@track lanes\n  clip: fade [0 - 4], name: early\n  clip: fade [8 - 12], name: late\n";
+    let e = editor(lanes);
+    let late = e.project().tracks[1].placements[1].id;
+    let lane_row = e.project().tracks[1].id;
+    for (start, refused) in [(16, false), (2, true)] {
+        let g = gesture(
+            &e,
+            vec![Edit::Move {
+                id: late,
+                to: lane_row,
+                start: at(start),
+                scope: Scope::Single,
+            }],
+        );
+        let scope = probe::scope();
+        let (deferred, text) = e
+            .with_deferred_preview(&g, |_, document| document.source.text.to_owned())
+            .unwrap();
+        let staged = scope.take();
+        assert_eq!(text, serialize(deferred.project()));
+        if probe::ENABLED {
+            assert_eq!((staged.identity_walks, staged.validations), (1, 0));
+            assert_eq!(staged.parses, 1);
+        }
+        let preview = e.preview(&g);
+        assert_eq!(deferred.validate().err().as_ref(), preview.as_ref().err());
+        assert_eq!(preview.is_err(), refused);
+        if !refused {
+            let checked = deferred.into_validated();
+            assert_eq!(checked.project(), &preview.unwrap());
+            assert_eq!(checked.last_id(), e.project().checked_last_id().unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_session_proof_covers_only_the_declarations_it_walked() {
+    use oc_dsl::probe;
+    let mut project = parse(SHARED).unwrap();
+    project.identity_high_water = 0;
+    let proof = SessionProof::new(&project).unwrap();
+    let last = project.checked_last_id().unwrap();
+    assert_eq!(proof.last_id_for(&project), Some(last));
+
+    // Revision and watermark are not declarations.
+    let mut copy = project.clone();
+    copy.revision += 3;
+    copy.identity_high_water = last + 40;
+    assert_eq!(proof.last_id_for(&copy), Some(last + 40));
+
+    // An equal value in a separate allocation is still covered.
+    let row = copy.tracks[0].as_ref().clone();
+    copy.tracks[0] = row.into();
+    assert_eq!(proof.last_id_for(&copy), Some(last + 40));
+
+    // Any changed, added or respelled declaration needs a new walk.
+    let mut moved = project.clone();
+    moved.tracks[0].make_mut().placements[1].name = Some("c".into());
+    assert_eq!(proof.last_id_for(&moved), None);
+    let mut added = project.clone();
+    let clip = added.clips[0].as_ref().clone();
+    added.clips.push(clip.into());
+    assert_eq!(proof.last_id_for(&added), None);
+    let mut grouped = project.clone();
+    grouped.placement_groups.clear();
+    grouped.tracks.pop();
+    assert_eq!(proof.last_id_for(&grouped), None);
+
+    let scope = probe::scope();
+    Editor::with_proof(copy.clone(), 2, Some(&proof)).unwrap();
+    let covered = scope.take();
+    Editor::with_proof(moved, 2, Some(&proof)).unwrap();
+    let uncovered = scope.take();
+    if probe::ENABLED {
+        assert_eq!(covered.identity_walks, 0);
+        assert_eq!(uncovered.identity_walks, 1);
+    }
+
+    // A proof never certifies an invalid copy of the same shape.
+    let mut duplicate = project.clone();
+    let id = duplicate.tracks[0].placements[0].id;
+    duplicate.tracks[0].make_mut().placements[1].id = id;
+    assert_eq!(proof.last_id_for(&duplicate), None);
+    assert!(Editor::with_proof(duplicate, 2, Some(&proof)).is_err());
+}
+
+#[test]
+fn a_move_copies_only_the_rows_it_changes() {
+    use oc_dsl::probe;
+    let e = editor(SHARED);
+    let id = first(&e).id;
+    let to = e.project().tracks[1].id;
+    let g = gesture(
+        &e,
+        vec![Edit::Move {
+            id,
+            to,
+            start: at(20),
+            scope: Scope::Single,
+        }],
+    );
+    let scope = probe::scope();
+    let moved = e.preview(&g).unwrap();
+    let counts = scope.take();
+    assert!(Shared::ptr_eq(&moved.clips[0], &e.project().clips[0]));
+    assert!(!Shared::ptr_eq(&moved.tracks[0], &e.project().tracks[0]));
+    assert!(!Shared::ptr_eq(&moved.tracks[1], &e.project().tracks[1]));
+    if probe::ENABLED {
+        assert_eq!(counts.definition_copies, 0);
+        assert_eq!((counts.identity_walks, counts.validations), (1, 1));
+    }
+    assert_eq!(
+        serde_json::to_value(&moved).unwrap()["tracks"][1]["placements"][0]["id"],
+        serde_json::json!(id.0)
+    );
+}

@@ -137,6 +137,7 @@ pub fn resolve(project: &Project) -> Result<Project, String> {
 }
 
 pub(crate) fn resolve_checked(project: &Project) -> Result<Project, PresetResolutionError> {
+    crate::probe::record(crate::probe::Stage::PresetResolution);
     let mut resolved = project.clone();
     resolved.presets = project
         .presets

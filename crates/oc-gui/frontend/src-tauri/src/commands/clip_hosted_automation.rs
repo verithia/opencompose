@@ -1,10 +1,11 @@
 //! Capture a live hosted control and insert one source-preserving authored edit.
 use super::{
+    clip_reply::EditReply,
     clip_scoped::{Base, Ids, publication},
     plugin_host::{
         NativePluginTouch, load_plugin_for_preset_blocking, on_main, read_native_control,
     },
-    shared::{ProjectSnapshot, run_blocking},
+    shared::run_blocking,
 };
 use crate::state::{
     AppState, AppStateInner,
@@ -16,9 +17,8 @@ use oc_dsl::{
     ast::{Curve, TimeRange},
     authored::{
         AutomationClip, AutomationPoint, BoundaryFades, ClipContent, ClipDefinition, ClipId,
-        HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId, PointId, Project,
-        ProjectRange, StepMode, TrackId, TrackRow, Value, lowering::performance_key,
-        parse_document,
+        Document, HostedReceiver, InstrumentId, PlacedContent, Placement, PlacementId, PointId,
+        Project, ProjectRange, StepMode, TrackId, TrackRow, Value, lowering::performance_key,
     },
     position::Position,
     units::Rational,
@@ -343,7 +343,7 @@ pub(crate) async fn create_clip_hosted_automation(
     request: CaptureRequest,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     let owner = request.target;
     let parameter = request.parameter_id;
     let touch = request.touch;
@@ -464,7 +464,7 @@ fn stage_automation(
             "Choose a positive automation range.",
         ));
     }
-    let mut ids = Ids::for_project(&project, ClipId(0))?;
+    let mut ids = Ids::for_project(&project, ClipId(0), None)?;
     let track = TrackId(ids.next()?);
     let placement = PlacementId(ids.next()?);
     let clip_id = ClipId(ids.next()?);
@@ -497,7 +497,7 @@ fn stage_automation(
         amount: None,
         points: vec![point],
     };
-    project.tracks.push(TrackRow {
+    project.tracks.push(oc_dsl::authored::Shared::new(TrackRow {
         id: track,
         name: row_name,
         color: None,
@@ -505,7 +505,7 @@ fn stage_automation(
         placements: vec![Placement {
             id: placement,
             name: None,
-            content: PlacedContent::Inline(Box::new(ClipDefinition {
+            content: PlacedContent::Inline(oc_dsl::authored::Shared::new(ClipDefinition {
                 id: clip_id,
                 name: clip_name,
                 color: None,
@@ -531,8 +531,8 @@ fn stage_automation(
             stereo_offset: None,
             muted: false,
         }],
-    });
-    Candidate::from_edit(project, |canonical| append_row(source, &canonical))
+    }));
+    Candidate::from_edit(project, |canonical| append_row(source, canonical))
 }
 
 fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String {
@@ -546,8 +546,7 @@ fn unique_name<'a>(title: &str, names: impl Iterator<Item = &'a str>) -> String 
         .expect("a finite set leaves a free suffix")
 }
 
-fn append_row(source: &str, canonical: &str) -> Result<String, Issue> {
-    let document = parse_document(canonical)?;
+fn append_row(source: &str, document: &Document<'_>) -> Result<String, Issue> {
     let row = document.project.tracks.last().ok_or_else(unavailable)?;
     let span = document
         .lines
@@ -563,7 +562,7 @@ fn append_row(source: &str, canonical: &str) -> Result<String, Issue> {
     while let Some(child) = last.children.last() {
         last = child;
     }
-    let row = &canonical[block.span.start()..last.span.end()];
+    let row = &document.source.text[block.span.start()..last.span.end()];
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -653,7 +652,7 @@ mod tests {
             let mut choice = capture();
             choice.control.label = "Output Level".into();
             let next = stage(project, &source, owner, range(), choice).unwrap();
-            let lane = next.score.tracks[1].automation().next().unwrap();
+            let lane = next.prepared_score().tracks[1].automation().next().unwrap();
             assert_eq!(
                 oc_dsl::automation::decode_plugin_automation_param(&lane.param).as_deref(),
                 Some("Output Level")
@@ -687,14 +686,18 @@ mod tests {
                 .contains("receiver: \"clap:org.opencompose.fixture\"")
         );
         assert!(next.source.contains("hold"));
-        assert_eq!(next.score.tracks[0].automation().count(), 0);
-        assert_eq!(next.score.tracks[1].automation().count(), 1);
-        let snap = owner
+        assert_eq!(next.prepared_score().tracks[0].automation().count(), 0);
+        assert_eq!(next.prepared_score().tracks[1].automation().count(), 1);
+        let reply = owner
             .base
             .publish(&mut inner, Some(next), "create hosted automation clip")
             .unwrap();
         assert_eq!(inner.undo.applied_level(), 1);
-        assert_eq!(snap.authored.unwrap().project.tracks.len(), 2);
+        assert_eq!(inner.authored.as_ref().unwrap().project.tracks.len(), 2);
+        assert_eq!(
+            serde_json::to_value(reply).unwrap()["edit_patch"]["authored"]["tracks"]["length"],
+            2
+        );
         inner.undo_step().unwrap();
         assert_eq!(inner.dsl_source, source);
         assert_eq!(owner.base.check(&inner).unwrap_err().code, "clip.stale");

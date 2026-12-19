@@ -110,6 +110,19 @@ it("edits the real rack coefficient through typed IPC and rejects an out-of-doma
   expect(invokeMock).not.toHaveBeenCalled();
 });
 
+it("reads a score Bézier in the rack without invoking a legacy shape change", () => {
+  const shaped = lane();
+  shaped.points[0].curve = { bezier: [0.15, 0, 0.6, 1] };
+  store.applyAiSnapshot(makeSnapshot({ tracks: [{ ...makeTrack("synth", 0), automation: [shaped] }] }));
+  invokeMock.mockClear();
+  const view = render(() => <EffectAutomation target="track:0" />);
+  const select = view.getAllByRole("combobox", { name: "Curve" })[0];
+  expect(select).toHaveValue("bezier");
+  expect(select).toBeDisabled();
+  fireEvent.change(select, { target: { value: "linear" } });
+  expect(invokeMock.mock.calls.some(([command]) => command === "set_automation_point_curve")).toBe(false);
+});
+
 it("keeps exponential unavailable on non-effect targets while preserving legacy edits",()=>{
   const p=props(lane({param:"volume",points:[{position:position(0),value:{Number:0}},{position:position(2),value:{Number:1}}]}));
   const view=render(()=> <><AutomationLaneRow {...p}/><ContextMenuLayer/></>);

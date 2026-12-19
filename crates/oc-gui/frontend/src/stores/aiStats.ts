@@ -3,6 +3,7 @@ import { createMemo, createSignal } from "solid-js";
 import { observeUsage } from "./aiContext";
 import { listen } from "@tauri-apps/api/event";
 import { i18n } from "./i18n";
+import { createStoreScope } from "./storeScope";
 import type { AccountingError, AccountingUpdate, SessionUsageSnapshot, StatsEvent } from "../ai/sessions";
 
 export interface StatsUsage {
@@ -63,7 +64,7 @@ let pendingWriteWarning: { incarnation: string; revision: number; error: Account
 interface Estimate { requestId: string; sessionId: string | null; tokens: number; consumed: boolean }
 let estimate: Estimate | null = null;
 
-const session = createMemo<SessionStats>(() => {
+const session = createStoreScope(import.meta.hot)(() => createMemo<SessionStats>(() => {
   const saved = snapshot();
   const total = saved?.totals;
   return {
@@ -77,7 +78,7 @@ const session = createMemo<SessionStats>(() => {
     legacyUnknown: total?.legacy_unknown ?? activeSession() !== null,
     pending: saved?.pending_requests ?? 0, known: saved !== null,
   };
-});
+}));
 
 export function selectStatsSession(id: string | null): void {
   if (activeSession() === id) return;

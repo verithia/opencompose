@@ -416,6 +416,20 @@ pub fn validate_device_param(effect: &Effect, param: &str) -> Result<(), String>
     validate_effect_parameter(&effect.effect_type, param)
 }
 
+/// A compact continuous segment cannot be applied to a stepped receiver.
+pub(crate) fn supports_bezier_effect(effect: &crate::ast::EffectType, param: &str) -> bool {
+    use oc_device_schema::{ParamKind, effect_slot::SlotControl};
+    match SlotControl::from_id(param) {
+        Some(SlotControl::Enabled) => false,
+        Some(SlotControl::Wet) => true,
+        None => effect
+            .device_id()
+            .and_then(oc_device_schema::find_device)
+            .and_then(|device| device.param(param))
+            .is_none_or(|schema| schema.kind == ParamKind::Continuous && schema.steps.is_none()),
+    }
+}
+
 pub(crate) fn validate_effect_parameter(
     effect: &crate::ast::EffectType,
     param: &str,
@@ -762,6 +776,10 @@ impl LaneCurve {
         });
         let mut raw = Vec::with_capacity(lane.points.len());
         for point in &lane.points {
+            if matches!(point.curve, Curve::Bezier(_)) && (switch || point.value.as_f64().is_none())
+            {
+                return Err("Bézier interpolation requires a continuous numeric receiver".into());
+            }
             if !oc_device_schema::automation_curves::valid_curvature(point.curvature.unwrap_or(0.0))
                 || (point.curvature.is_some() && point.curve != Curve::Exponential)
             {
@@ -1251,7 +1269,112 @@ pub fn shape(curve: Curve, tension: f64, position: f64) -> f64 {
             let smoothstep = position * position * (3.0 - 2.0 * position);
             position + (smoothstep - position) * tension
         }
+        Curve::Bezier(controls) => bezier_progress(position, controls.coordinates()),
     }
+}
+
+#[inline]
+fn unit_cubic(u: f64, a: f64, b: f64) -> f64 {
+    let v = 1.0 - u;
+    ((3.0 * a * v + 3.0 * b * u) * v + u * u) * u
+}
+
+/// Evaluate a unit cubic by inverting its monotone time axis. Used with
+/// validated controls and progress in 0..=1 on the render path.
+#[inline]
+pub fn bezier_progress(phase: f64, [x1, y1, x2, y2]: [f64; 4]) -> f64 {
+    if phase == 0.0 || phase == 1.0 || (x1 == y1 && x2 == y2) {
+        return phase;
+    }
+    unit_cubic(bezier_parameter(phase, x1, x2), y1, y2).clamp(0.0, 1.0)
+}
+
+#[inline(never)]
+fn bezier_parameter(phase: f64, x1: f64, x2: f64) -> f64 {
+    // The flat points of these time cubics have closed-form inverses.
+    if x1 == 1.0 && x2 == 0.0 {
+        return 0.5 + ((phase - 0.5) * 0.25).cbrt();
+    }
+    if x1 == 0.0 && x2 == 0.0 {
+        return phase.cbrt();
+    }
+    if x1 == 1.0 && x2 == 1.0 {
+        let root = (1.0 - phase).cbrt();
+        // Rationalize 1 - root to avoid cancellation near the start.
+        return phase / (1.0 + root + root * root);
+    }
+    // Near a flat interior, subtracting two values around 0.5 would
+    // round away the time error. Evaluate that part around the midpoint.
+    let near_flat = x1 > 0.99 && x2 < 0.01;
+    let residual = |u: f64| {
+        let t = u - 0.5;
+        if near_flat && t.abs() <= 0.25 {
+            let gap = 1.0 - x1;
+            let bias = x2 - gap;
+            let cubic_term = 1.0 + 3.0 * (x1 - x2);
+            (0.5 - phase)
+                + 0.375 * bias
+                + t * (0.75 * (gap + x2) + t * (-1.5 * bias + t * cubic_term))
+        } else {
+            unit_cubic(u, x1, x2) - phase
+        }
+    };
+    let mut lo = 0.0;
+    let mut hi = 1.0;
+    let mut u = phase;
+    // A Newton step that leaves the bracket or approaches a flat point
+    // falls back to bisection. Neither loop depends on input accuracy.
+    for _ in 0..8 {
+        let error = residual(u);
+        if error == 0.0 {
+            return u;
+        }
+        if error < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        let v = 1.0 - u;
+        let slope = 3.0 * (x1 * v * v + 2.0 * (x2 - x1) * v * u + (1.0 - x2) * u * u);
+        if slope > 1e-5 {
+            let step = error / slope;
+            let next = u - step;
+            if next >= lo && next <= hi {
+                if step.abs() < 1e-12 {
+                    return next;
+                }
+                u = next;
+                continue;
+            }
+        }
+        u = (lo + hi) * 0.5;
+    }
+    for _ in 0..40 {
+        let error = residual(u);
+        if error == 0.0 {
+            return u;
+        }
+        if error < 0.0 {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = (lo + hi) * 0.5;
+    }
+    u
+}
+
+#[test]
+fn bezier_preserves_flat_axes_and_exact_reference_points() {
+    let flat = [1.0, 0.0, 0.0, 1.0];
+    assert_eq!(bezier_progress(0.0, flat), 0.0);
+    assert_eq!(bezier_progress(0.5, flat), 0.5);
+    assert_eq!(bezier_progress(1.0, flat), 1.0);
+    let just_above_midpoint = f64::from_bits(0.5_f64.to_bits() + 1);
+    assert!((bezier_progress(just_above_midpoint, flat) - 0.500_004_541_590_839_3).abs() < 1e-12);
+    assert!((bezier_progress(0.125, [0.0, 1.0, 0.0, 1.0]) - 0.875).abs() < 1e-12);
+    assert!((bezier_progress(0.875, [1.0, 0.0, 1.0, 0.0]) - 0.125).abs() < 1e-12);
+    assert_eq!(bezier_progress(0.5, [0.25, 0.0, 0.75, 0.0]), 0.125);
 }
 
 /// Cycle phase after the skew bend and the pulse-width split, in 0..1.

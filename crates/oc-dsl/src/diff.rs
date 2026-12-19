@@ -398,12 +398,20 @@ pub fn apply_patches<'a>(
     if patches.peek().is_none() {
         return Ok(());
     }
-    let mut candidate = project.clone();
+    *project = apply_owned_patches(project.clone(), patches)?;
+    Ok(())
+}
+
+/// Apply a batch to an owned staging tree. A caller replaying several journal
+/// pages can pass the same tree to each page and publish only the final result.
+pub fn apply_owned_patches<'a>(
+    mut candidate: Project,
+    patches: impl IntoIterator<Item = &'a ProjectPatch>,
+) -> Result<Project, PatchApplyError> {
     for patch in patches {
         apply_patch_in_place(&mut candidate, patch)?;
     }
-    *project = candidate;
-    Ok(())
+    Ok(candidate)
 }
 
 fn apply_patch_in_place(

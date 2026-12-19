@@ -1,12 +1,6 @@
 /**
- * BusGraph — DAG visualization of the audio routing graph.
- *
- * Structure:
- * - Leaves = Tracks (top, deepest depth)
- * - Internal nodes = Buses (effects/mixing nodes)
- * - Root = Master (bottom)
- *
- * Depth = max(depth(children)) + 1. Deeper nodes sit on top.
+ * BusGraph — visualization of audio routing with sources, buses and master in
+ * three columns.
  * Nodes are thumbnails (level, pan, fx slots, sends, M/S). Click selects the
  * node; the mixer inspector on the left shows its full configuration.
  * The SVG renders at the graph's natural pixel size, which is often larger
@@ -27,14 +21,14 @@ import type { InputRoute } from "../types/project";
 // DAG Model
 // ============================================================================
 
-export type NodeKind = "track" | "bus" | "master";
+export type NodeKind = "track" | "output" | "bus" | "master";
 
 export interface GraphNode {
   id: string;           // "track:0", "bus:reverb_bus", "master"
   kind: NodeKind;
   label: string;
-  depth: number;        // computed: max(depth of children) + 1
   effects: Effect[];
+  authoredEffects?: Effect["effect_type"][];
   // For tracks:
   volumeDb?: number;
   pan?: number;
@@ -75,7 +69,10 @@ export interface GraphEdge extends RoutingEdge {
   from: string;  // source node id (deeper, sits above)
   to: string;    // target node id (shallower, sits below)
   amount?: number; // send amount if applicable
+  label?: string;
 }
+
+export interface GraphModel { nodes: GraphNode[]; edges: GraphEdge[] }
 
 /** Stable identity for edge selection; target and tap are part of it. */
 export function edgeId(edge: RoutingEdge): string {
@@ -106,35 +103,17 @@ export function edgeSourceNode(edge: RoutingEdge): string {
 }
 
 /** Build the DAG from project state. */
-function buildGraph(
-  tracks: Track[],
-  buses: Bus[],
-  hasMaster: boolean,
-): { nodes: GraphNode[]; edges: GraphEdge[] } {
-  const nodes: GraphNode[] = [];
+function buildGraph(tracks: Track[], buses: Bus[]): GraphModel {
+  const nodes: GraphNode[] = [{
+    id: "master", kind: "master", label: i18n.t("mixer.master"), effects: store.project.master?.effects ?? [],
+  }];
   const edges: GraphEdge[] = [];
-  const depthMap = new Map<string, number>();
 
-  // Add master node
-  if (hasMaster || true) { // Always show master
-    nodes.push({
-      id: "master",
-      kind: "master",
-      label: i18n.t("mixer.master"),
-      depth: 0,
-      effects: store.project.master?.effects ?? [],
-    });
-    depthMap.set("master", 0);
-  }
-
-  // Add bus nodes — determine depth based on routing
-  // Buses can route to other buses or to master
   for (const bus of buses) {
     nodes.push({
       id: `bus:${bus.name}`,
       kind: "bus",
       label: bus.name,
-      depth: 1, // placeholder, computed below
       effects: bus.effects,
       routes: bus.routes,
     });
@@ -147,7 +126,6 @@ function buildGraph(
       id: `track:${i}`,
       kind: "track",
       label: t.mix.overrides?.display_name || t.name,
-      depth: 2, // placeholder
       effects: t.effects,
       volumeDb: t.mix.volume_db,
       pan: t.mix.pan,
@@ -269,38 +247,6 @@ function buildGraph(
   }
   collectControlRoutes("master", store.project.master?.effects ?? [], store.project.master?.input_routes);
 
-  // Compute depth as longest path FROM this node TO master.
-  // Master = 0, direct feeders to master = 1, their feeders = 2, etc.
-  function longestPathToMaster(nodeId: string, memo: Map<string, number>, visiting?: Set<string>): number {
-    if (memo.has(nodeId)) return memo.get(nodeId)!;
-    if (nodeId === "master") { memo.set(nodeId, 0); return 0; }
-
-    // Cycle detection: if we're already visiting this node, break the cycle
-    const visited = visiting ?? new Set<string>();
-    if (visited.has(nodeId)) { memo.set(nodeId, 1); return 1; }
-    visited.add(nodeId);
-
-    const outEdges = edges.filter(e => e.from === nodeId);
-    if (outEdges.length === 0) {
-      // Disconnected — treat as direct to master
-      memo.set(nodeId, 1);
-      return 1;
-    }
-
-    let maxD = 0;
-    for (const e of outEdges) {
-      const d = longestPathToMaster(e.to, memo, visited);
-      if (d + 1 > maxD) maxD = d + 1;
-    }
-    memo.set(nodeId, maxD);
-    return maxD;
-  }
-
-  const memo = new Map<string, number>();
-  for (const node of nodes) {
-    node.depth = longestPathToMaster(node.id, memo);
-  }
-
   return { nodes, edges };
 }
 
@@ -350,8 +296,9 @@ function nodePreview(node: GraphNode): string {
       lines.push(`Sends: ${node.sends.map(s => `${s.target} (${Math.round(s.amount * 100)}%)`).join(", ")}`);
     }
   }
-  if (node.effects.length > 0) {
-    lines.push(`FX: ${node.effects.map(e => effectLabel(e.effect_type)).join(" → ")}`);
+  const effects = node.authoredEffects ?? node.effects.map(effect => effect.effect_type);
+  if (effects.length > 0) {
+    lines.push(`FX: ${effects.map(effectLabel).join(" → ")}`);
   }
   if (node.kind === "bus" && node.routes) {
     lines.push(`Routes: ${node.routes.join(", ")}`);
@@ -395,7 +342,10 @@ export function BusGraph(props: {
   onSelectNode: (id: string) => void;
   /** Edge selection is optional so the graph can stay a pure viewer. */
   selectedEdge?: RoutingEdge | null;
-  onSelectEdge?: (edge: RoutingEdge | null) => void;
+  selectedEdgeId?: string | null;
+  onSelectEdge?: (edge: GraphEdge | null) => void;
+  /** An authored mixer supplies its graph and uses the authored inspector. */
+  model?: GraphModel;
 }) {
   const [hoveredNode, setHoveredNode] = createSignal<string | null>(null);
   const [hoveredEdge, setHoveredEdge] = createSignal<string | null>(null);
@@ -409,12 +359,12 @@ export function BusGraph(props: {
   let svgRef: SVGSVGElement | null = null;
 
   onMount(() => {
-    void loadDevicesCatalog().then(setDevices);
+    if (!props.model) void loadDevicesCatalog().then(setDevices);
   });
 
   const isSelectedEdge = (edge: GraphEdge) =>
-    props.selectedEdge !== undefined && props.selectedEdge !== null
-    && edgeId(props.selectedEdge) === edge.id;
+    props.selectedEdgeId !== undefined ? props.selectedEdgeId === edge.id
+      : props.selectedEdge != null && edgeId(props.selectedEdge) === edge.id;
 
   // Drag-to-pan. A press on the background grabs the graph and the pointer
   // delta scrolls the panel; pointer capture keeps the grab if it leaves.
@@ -472,48 +422,63 @@ export function BusGraph(props: {
 
   onCleanup(detachPan);
 
-  const graph = createMemo(() => buildGraph(
-    store.project.tracks,
-    store.project.buses,
-    store.project.master !== null,
-  ));
+  const graph = createMemo(() => props.model ?? buildGraph(store.project.tracks, store.project.buses));
 
-  // Group nodes into fixed layers: tracks (top), buses (middle), master (bottom)
-  // This avoids the confusing mixed-depth rows from the original depth-based layout.
+  const connections = createMemo(() => {
+    const incoming = new Map<string, GraphEdge[]>();
+    const firstTarget = new Map<string, string>();
+    const parallel = new Map<string, GraphEdge[]>();
+    for (const edge of graph().edges) {
+      const inputs = incoming.get(edge.to);
+      if (inputs) inputs.push(edge);
+      else incoming.set(edge.to, [edge]);
+      if (edge.to !== "master" && !firstTarget.has(edge.from)) firstTarget.set(edge.from, edge.to);
+      if (props.model) {
+        const key = `${edge.from}\0${edge.to}`;
+        const chain = parallel.get(key);
+        if (chain) chain.push(edge);
+        else parallel.set(key, [edge]);
+      }
+    }
+    const offsets = new Map<string, number>();
+    for (const edges of parallel.values()) {
+      if (edges.length < 2) continue;
+      edges.forEach((edge, i) => offsets.set(edge.id, (i / (edges.length - 1) - 0.5) * 18));
+    }
+    return { incoming, firstTarget, offsets };
+  });
+
+  // Keep sources, buses and master in separate columns.
   const rows = createMemo(() => {
     const g = graph();
-    const tracks = g.nodes.filter(n => n.kind === "track");
+    const tracks = g.nodes.filter(n => n.kind === "track" || n.kind === "output");
     const buses = g.nodes.filter(n => n.kind === "bus");
     const master = g.nodes.filter(n => n.kind === "master");
 
     // Sort tracks to reduce edge crossings: group by primary send target,
     // then within each group sort by original index.
     // Tracks with no sends (direct to master) go in the center.
-    const busOrder = buses.map(b => b.id);
+    const busOrder = new Map(buses.map((bus, index) => [bus.id, index]));
+    const { firstTarget, incoming } = connections();
     tracks.sort((a, b) => {
-      const aEdges = g.edges.filter(e => e.from === a.id && e.to !== "master");
-      const bEdges = g.edges.filter(e => e.from === b.id && e.to !== "master");
-      const aBus = aEdges.length > 0 ? busOrder.indexOf(aEdges[0].to) : busOrder.length;
-      const bBus = bEdges.length > 0 ? busOrder.indexOf(bEdges[0].to) : busOrder.length;
-      if (aBus !== bBus) return aBus - bBus;
-      // Same bus group — preserve original track order
-      const ai = parseInt(a.id.split(":")[1]) || 0;
-      const bi = parseInt(b.id.split(":")[1]) || 0;
-      return ai - bi;
+      const order = (id: string) => {
+        const target = firstTarget.get(id);
+        return target === undefined ? busOrder.size : busOrder.get(target) ?? -1;
+      };
+      return order(a.id) - order(b.id);
     });
 
     // Sort buses by median position of their incoming tracks (reduce crossings)
-    buses.sort((a, b) => {
-      const aIncoming = tracks.filter(t => g.edges.some(e => e.from === t.id && e.to === a.id));
-      const bIncoming = tracks.filter(t => g.edges.some(e => e.from === t.id && e.to === b.id));
-      const median = (arr: typeof tracks) => {
-        if (arr.length === 0) return tracks.length / 2;
-        const indices = arr.map(t => tracks.indexOf(t));
-        indices.sort((x, y) => x - y);
-        return indices[Math.floor(indices.length / 2)];
-      };
-      return median(aIncoming) - median(bIncoming);
-    });
+    const sourceOrder = new Map(tracks.map((track, index) => [track.id, index]));
+    const busMedians = new Map(buses.map(bus => {
+      const sources = new Set(incoming.get(bus.id)?.map(edge => edge.from));
+      const indices = [...sources].flatMap(source => {
+        const index = sourceOrder.get(source);
+        return index === undefined ? [] : [index];
+      }).sort((a, b) => a - b);
+      return [bus.id, indices[Math.floor(indices.length / 2)] ?? tracks.length / 2];
+    }));
+    buses.sort((a, b) => busMedians.get(a.id)! - busMedians.get(b.id)!);
 
     const result: GraphNode[][] = [];
     if (tracks.length > 0) result.push(tracks);
@@ -528,7 +493,7 @@ export function BusGraph(props: {
 
   const nodePositions = createMemo(() => {
     const r = rows();
-    const g = graph();
+    const incoming = connections().incoming;
     const positions = new Map<string, { x: number; y: number }>();
     const colHeight = (n: number) => n * NODE_H + Math.max(0, n - 1) * ROW_GAP;
     const tallest = Math.max(...r.map((col) => colHeight(col.length)), NODE_H);
@@ -541,7 +506,7 @@ export function BusGraph(props: {
       // Later columns sit at the mean height of what feeds them, then are
       // pushed apart so they never overlap.
       const wanted = col.map((node) => {
-        const feeders = g.edges.filter((e) => e.to === node.id).map((e) => positions.get(e.from)).filter(Boolean);
+        const feeders = (incoming.get(node.id) ?? []).map(edge => positions.get(edge.from)).filter(Boolean);
         return feeders.length > 0
           ? feeders.reduce((sum, p) => sum + p!.y, 0) / feeders.length
           : PADDING + (tallest - NODE_H) / 2;
@@ -620,6 +585,7 @@ export function BusGraph(props: {
   });
 
   const sidechainInputs = createMemo(() => {
+    if (props.model) return [];
     const devicesById = new Map(devices().map(device => [device.id, device]));
     return graph().nodes.flatMap(node => {
       const position = nodePositions().get(node.id);
@@ -848,15 +814,17 @@ export function BusGraph(props: {
               const tp = toPos();
               if (!fp || !tp) return null;
               const x1 = fp.x + NODE_W;
-              const y1 = fp.y + NODE_H / 2;
+              const offset = connections().offsets.get(edge.id) ?? 0;
+              const y1 = fp.y + NODE_H / 2 + offset;
               // Two tracks share a column: a control cable between them loops
               // out to the right so it never runs through the node stack.
               const sameColumn = fp.x === tp.x;
               const keyInput = edge.sidechain && sidechainOffsets().get(`${edge.to}:${edge.sidechain.index}`);
               const x2 = keyInput ? keyInput.x : sameColumn ? tp.x + NODE_W + 10 : tp.x;
-              const y2 = keyInput ? keyInput.y : tp.y + NODE_H / 2;
+              const y2 = keyInput ? keyInput.y : tp.y + NODE_H / 2 + offset;
               const dx = Math.max(24, Math.abs(x2 - x1) * 0.5);
-              return { x1, y1, x2, y2, d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}` };
+              const bend = sameColumn && props.model ? x2 + dx : x2 - dx;
+              return { x1, y1, x2, y2, d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${bend} ${y2}, ${x2} ${y2}` };
             };
             const selected = () => isSelectedEdge(edge);
             const focused = () =>
@@ -891,7 +859,7 @@ export function BusGraph(props: {
                       stroke-width={edge.kind === "control" ? (selected() ? 2.6 : 1.8) : selected() ? 2.6 : focused() ? 1.8 : edge.amount !== undefined ? 1.1 + edge.amount * 1.1 : 1}
                       stroke-dasharray={edge.kind === "sidechain" ? "7,3" : edge.kind === "control" ? "2,3" : edge.amount !== undefined ? "4,3" : "none"}
                     />
-                    <Show when={edge.sidechain}>
+                    <Show when={edge.kind === "sidechain"}>
                       <circle cx={geo().x2} cy={geo().y2} r={3} fill="var(--accent-cool)" />
                       <text x={(geo().x1 + geo().x2) / 2} y={(geo().y1 + geo().y2) / 2 + 10} text-anchor="end"
                         font-size="10" fill="var(--accent-cool)" stroke="var(--bg-primary)"
@@ -937,7 +905,7 @@ export function BusGraph(props: {
                       role="button"
                       tabIndex={0}
                       aria-pressed={selected()}
-                      aria-label={edgePreview(edge)}
+                      aria-label={edge.label ?? edgePreview(edge)}
                       style={{ "pointer-events": "stroke", cursor: "pointer" }}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -966,16 +934,17 @@ export function BusGraph(props: {
             const isHovered = () => hoveredNode() === node.id;
             const trackIndex = () => node.kind === "track" ? parseInt(node.id.split(":")[1]) || 0 : -1;
             const badge = () => node.mute ? "M" : node.solo ? "S" : null;
-            const level = () => node.kind === "track" ? node.volumeDb ?? 0
+            const level = () => props.model ? node.volumeDb ?? 0 : node.kind === "track" ? node.volumeDb ?? 0
               : node.kind === "bus" ? store.project.buses.find((b) => `bus:${b.name}` === node.id)?.volume_db ?? 0
               : store.project.master?.volume_db ?? 0;
+            const effects = createMemo(() => node.authoredEffects ?? node.effects.map(effect => effect.effect_type));
             const sendCount = () => node.sends?.length ?? 0;
 
             const fill = () => {
               if (isSelected()) return "var(--bg-track-selected)";
               if (isHovered()) return "var(--bg-elevated)";
               switch (node.kind) {
-                case "track": return "var(--bg-surface)";
+                case "track": case "output": return "var(--bg-surface)";
                 case "bus": return "color-mix(in srgb, var(--bg-surface) 82%, var(--accent-cool) 18%)";
                 case "master": return "color-mix(in srgb, var(--bg-surface) 80%, var(--accent) 20%)";
               }
@@ -984,12 +953,13 @@ export function BusGraph(props: {
               if (isSelected()) return "var(--accent)";
               if (node.solo) return "var(--accent-cool)";
               switch (node.kind) {
-                case "track": return "var(--border-light)";
+                case "track": case "output": return "var(--border-light)";
                 case "bus": return "var(--accent-cool)";
                 case "master": return "var(--accent)";
               }
             };
             const railColor = () => node.kind === "track" ? `var(--track-color-${trackIndex() % 8})`
+              : node.kind === "output" ? "var(--text-secondary)"
               : node.kind === "bus" ? "var(--accent-cool)" : "var(--accent)";
             const label = () => node.label.length > 18 ? node.label.slice(0, 17) + "…" : node.label;
             const activate = () => {
@@ -1009,7 +979,7 @@ export function BusGraph(props: {
               <Show when={pos()}>
                 {(p) => {
                   const meterX = () => p().x + 10;
-                  const meterW = NODE_W - 26 - FX_STEP * Math.min(node.effects.length, FX_MAX) - (node.effects.length > FX_MAX ? 12 : 0);
+                  const meterW = () => NODE_W - 26 - FX_STEP * Math.min(effects().length, FX_MAX) - (effects().length > FX_MAX ? 12 : 0);
                   const meterY = () => p().y + NODE_H - 7;
                   return (
                     <g
@@ -1065,17 +1035,17 @@ export function BusGraph(props: {
                         font-size="9"
                         fill="var(--text-secondary)"
                         font-family="var(--font-mono)"
-                      >{`${level() > 0 ? "+" : ""}${level().toFixed(1)}dB`}</text>
+                      >{Number.isFinite(level()) ? `${level() > 0 ? "+" : ""}${level().toFixed(1)}dB` : "−∞ dB"}</text>
                       {/* Fader thumbnail: track + fill to the fader position */}
                       <line
                         class="bus-graph-meter"
-                        x1={meterX()} y1={meterY()} x2={meterX() + meterW} y2={meterY()}
+                        x1={meterX()} y1={meterY()} x2={meterX() + meterW()} y2={meterY()}
                         stroke="var(--fader-track)" stroke-width={3} stroke-linecap="round"
                       />
                       <line
                         class="bus-graph-meter-fill"
                         x1={meterX()} y1={meterY()}
-                        x2={meterX() + Math.max(1, meterW * levelToPos(level()))} y2={meterY()}
+                        x2={meterX() + Math.max(1, meterW() * levelToPos(level()))} y2={meterY()}
                         stroke={node.mute ? "var(--text-muted)" : "var(--fader-fill)"}
                         stroke-width={3} stroke-linecap="round"
                       />
@@ -1083,31 +1053,31 @@ export function BusGraph(props: {
                       <Show when={node.kind === "track"}>
                         <line
                           class="bus-graph-pan"
-                          x1={meterX() + meterW / 2 + (node.pan ?? 0) * (meterW / 2)} y1={meterY() - 4}
-                          x2={meterX() + meterW / 2 + (node.pan ?? 0) * (meterW / 2)} y2={meterY() + 4}
+                          x1={meterX() + meterW() / 2 + (node.pan ?? 0) * (meterW() / 2)} y1={meterY() - 4}
+                          x2={meterX() + meterW() / 2 + (node.pan ?? 0) * (meterW() / 2)} y2={meterY() + 4}
                           stroke="var(--text-primary)" stroke-width={1.5}
                         />
                       </Show>
                       {/* Effect chain thumbnail: one glyph per device, in signal order */}
                       <g class="bus-graph-fx" style={{ color: "var(--accent)" }}>
-                        <For each={node.effects.slice(0, FX_MAX)}>
-                          {(effect, i) => (
+                        <For each={effects().slice(0, FX_MAX)}>
+                          {(type, i) => (
                             <EffectGlyph
-                              type={effect.effect_type}
-                              x={p().x + NODE_W - 12 - FX_STEP * (Math.min(node.effects.length, FX_MAX) - i()) - (sendCount() > 0 ? 14 : 0)}
+                              type={type}
+                              x={p().x + NODE_W - 12 - FX_STEP * (Math.min(effects().length, FX_MAX) - i()) - (sendCount() > 0 ? 14 : 0)}
                               y={meterY() - 5}
                               size={10}
                             />
                           )}
                         </For>
-                        <Show when={node.effects.length > FX_MAX}>
+                        <Show when={effects().length > FX_MAX}>
                           <text
                             x={p().x + NODE_W - 10 - (sendCount() > 0 ? 14 : 0)}
                             y={meterY() + 3}
                             font-size="8"
                             fill="var(--text-secondary)"
                             font-family="var(--font-mono)"
-                          >{`+${node.effects.length - FX_MAX}`}</text>
+                          >{`+${effects().length - FX_MAX}`}</text>
                         </Show>
                       </g>
                       {/* Send count (tracks) */}

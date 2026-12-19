@@ -1,10 +1,11 @@
+import { scoreEdit } from "./scoreEditApi";
 /**
  * Automation lane reads and mutations.
  *
  * `api.ts` re-exports this module so the panel keeps its existing imports.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { AutomationMode, GainAutomation, ParameterTargetStamp, LaneLfo, ProjectSnapshot } from "../types/project";
+import type { AutomationMode, GainAutomation, ParameterTargetStamp, LaneLfo } from "../types/project";
 
 /** The value a lane drives into one parameter, or why nothing drives it. */
 export type AutomationReadout =
@@ -44,7 +45,7 @@ export const setAutomationSmoothing = (
   smoothingMs: number,
   laneIndex: number | null = null,
 ) =>
-  invoke<ProjectSnapshot>("set_automation_smoothing", {
+  scoreEdit("set_automation_smoothing", {
     target,
     laneParam,
     laneIndex,
@@ -60,7 +61,7 @@ export const setAutomationPointCurve = (
   laneIndex: number | null = null,
   curvature?: number | null,
 ) =>
-  invoke<ProjectSnapshot>("set_automation_point_curve", {
+  scoreEdit("set_automation_point_curve", {
     target,
     laneParam,
     laneIndex,
@@ -76,14 +77,14 @@ export const setAutomationMode = (
   laneParam: string,
   mode: AutomationMode,
   laneIndex: number | null = null,
-) => invoke<ProjectSnapshot>("set_automation_mode", { target, laneParam, laneIndex, mode });
+) => scoreEdit("set_automation_mode", { target, laneParam, laneIndex, mode });
 
 export const setAutomationLfo = (
   target: string,
   laneParam: string,
   lfo: LaneLfo,
   laneIndex: number | null = null,
-) => invoke<ProjectSnapshot>("set_automation_lfo", { target, laneParam, laneIndex, lfo });
+) => scoreEdit("set_automation_lfo", { target, laneParam, laneIndex, lfo });
 
 /** Add one point at a quarter-note position. */
 export const addAutomationPoint = (
@@ -93,7 +94,7 @@ export const addAutomationPoint = (
   positionBeats: number,
   value: number,
 ) =>
-  invoke<ProjectSnapshot>("add_automation_point", {
+  scoreEdit("add_automation_point", {
     target,
     laneParam,
     laneIndex,
@@ -108,7 +109,7 @@ export const removeAutomationPoint = (
   laneIndex: number | null,
   pointIndex: number,
 ) =>
-  invoke<ProjectSnapshot>("remove_automation_point", {
+  scoreEdit("remove_automation_point", {
     target,
     laneParam,
     laneIndex,
@@ -124,7 +125,7 @@ export const moveAutomationPoint = (
   positionBeats: number,
   value: number,
 ) =>
-  invoke<ProjectSnapshot>("move_automation_point", {
+  scoreEdit("move_automation_point", {
     target,
     laneParam,
     laneIndex,
@@ -140,7 +141,7 @@ export const setAutomationLaneMute = (
   laneIndex: number | null,
   muted: boolean,
 ) =>
-  invoke<ProjectSnapshot>("set_automation_lane_mute", {
+  scoreEdit("set_automation_lane_mute", {
     target,
     laneParam,
     laneIndex,
@@ -159,7 +160,7 @@ export const moveAutomationClip = (
   toBeat: number,
   toSubdivision: number,
 ) =>
-  invoke<ProjectSnapshot>("move_automation_clip", {
+  scoreEdit("move_automation_clip", {
     owner,
     laneParam,
     laneIndex,
@@ -178,7 +179,7 @@ export const resizeAutomationClip = (
   toBeat: number,
   toSubdivision: number,
 ) =>
-  invoke<ProjectSnapshot>("resize_automation_clip", {
+  scoreEdit("resize_automation_clip", {
     owner,
     laneParam,
     laneIndex,
@@ -197,7 +198,7 @@ export const duplicateAutomationClip = (
   atBeat: number,
   atSubdivision: number,
 ) =>
-  invoke<ProjectSnapshot>("duplicate_automation_clip", {
+  scoreEdit("duplicate_automation_clip", {
     owner,
     laneParam,
     laneIndex,
@@ -215,7 +216,7 @@ export const splitAutomationClip = (
   atBeat: number,
   atSubdivision: number,
 ) =>
-  invoke<ProjectSnapshot>("split_automation_clip", {
+  scoreEdit("split_automation_clip", {
     owner,
     laneParam,
     laneIndex,
@@ -230,7 +231,7 @@ export const deleteAutomationClip = (
   laneParam: string,
   laneIndex: number | null,
 ) =>
-  invoke<ProjectSnapshot>("delete_automation_clip", {
+  scoreEdit("delete_automation_clip", {
     owner,
     laneParam,
     laneIndex,
@@ -242,7 +243,7 @@ export const removeAutomationLane = (
   laneParam: string,
   laneIndex: number | null,
 ) =>
-  invoke<ProjectSnapshot>("remove_automation_lane", {
+  scoreEdit("remove_automation_lane", {
     owner,
     laneParam,
     laneIndex,
@@ -250,4 +251,4 @@ export const removeAutomationLane = (
 
 /** Expected-current comparison keeps a draft from replacing a newer envelope. */
 export const replaceGainAutomation = (target: string, index: number, expected: GainAutomation, replacement: GainAutomation, expectedStamp: ParameterTargetStamp, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("replace_gain_automation", { request: {target, index, expected, replacement, expected_stamp: expectedStamp, expected_revision: expectedRevision} });
+  scoreEdit("replace_gain_automation", { request: {target, index, expected, replacement, expected_stamp: expectedStamp, expected_revision: expectedRevision} });

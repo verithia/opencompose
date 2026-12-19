@@ -298,13 +298,16 @@ impl<'a> Context<'a> {
         r: &mut Report,
     ) -> Check<Vec<CanonicalTarget>> {
         let CanonicalOwner::Preset(name) = &target.owner else {
-            if let CanonicalOwner::Clip { clip, .. } = &target.owner
-                && !self
-                    .clips
-                    .get(clip.as_str())
-                    .is_some_and(|c| self.active.contains(&c.id))
-            {
-                return Ok(vec![]);
+            if let CanonicalOwner::Clip { clip, .. } = &target.owner {
+                let Some(clip) = self.clips.get(clip.as_str()) else {
+                    return Ok(vec![]);
+                };
+                if let Some(proof) = &mut r.placements {
+                    proof.active.insert(clip.id);
+                }
+                if !self.active.contains(&clip.id) {
+                    return Ok(vec![]);
+                }
             }
             return Ok(vec![target]);
         };
@@ -312,10 +315,14 @@ impl<'a> Context<'a> {
         r.charge(self.entries.len(), site)?;
         let bytes = payload(&target);
         for (&key @ (clip, instrument), entry) in &self.entries {
-            if entry.preset == *name
-                && !self.local.contains(&key)
-                && self.active.contains(&self.clips[clip].id)
-            {
+            if entry.preset == *name && !self.local.contains(&key) {
+                let clip_id = self.clips[clip].id;
+                if let Some(proof) = &mut r.placements {
+                    proof.active.insert(clip_id);
+                }
+                if !self.active.contains(&clip_id) {
+                    continue;
+                }
                 if matches!(target.point, CanonicalPoint::EffectParameter { .. }) {
                     if let CanonicalOutput::Named(s) = &target.output {
                         r.reserve(s.len(), site)?;
@@ -340,19 +347,19 @@ impl<'a> Context<'a> {
     }
 
     pub(super) fn automation(&mut self, r: &mut Report) -> Check {
+        if self.automation_lanes.is_empty() {
+            return Ok(());
+        }
         let lookup = OutputLookup::new(self.project, &self.ports, self.caps);
         // An unavailable captured owner does not displace inherited controls.
         self.local = self
-            .project
-            .definitions()
-            .filter_map(|clip| match &clip.content {
-                ClipContent::Automation(lane) if lookup.accepts_automation_receiver(lane) => {
-                    match &lane.target {
-                        Address::ClipParameter {
-                            clip, instrument, ..
-                        } => Some((clip.as_str(), instrument.as_str())),
-                        _ => None,
-                    }
+            .automation_lanes
+            .iter()
+            .filter_map(|&(_, lane)| match &lane.target {
+                Address::ClipParameter {
+                    clip, instrument, ..
+                } if lookup.accepts_automation_receiver(lane) => {
+                    Some((clip.as_str(), instrument.as_str()))
                 }
                 _ => None,
             })
@@ -362,10 +369,7 @@ impl<'a> Context<'a> {
         let mut streams = Vec::new();
         let mut modes: HashMap<_, automation::DynamicEqLaneMode> = HashMap::new();
         let mut eq_lanes = Vec::new();
-        for clip in self.project.definitions() {
-            let ClipContent::Automation(a) = &clip.content else {
-                continue;
-            };
+        for &(clip, a) in &self.automation_lanes {
             let site = r
                 .site(clip.id.0, &clip.name)
                 .at(r.field(clip.id.0, "automation"));
@@ -454,6 +458,11 @@ impl<'a> Context<'a> {
                 });
                 groups.push(i);
             }
+            if !groups.is_empty()
+                && let Some(proof) = &mut r.placements
+            {
+                proof.writers.insert(clip.id);
+            }
             targets.insert(clip.id, (clip, a, groups));
         }
         for (site, target, eq, bounds) in eq_lanes {
@@ -468,29 +477,26 @@ impl<'a> Context<'a> {
                 )?;
             }
         }
-        for row in &self.project.tracks {
-            for p in &row.placements {
-                let Some(&(start, end)) = self.windows.get(&p.id) else {
-                    continue;
-                };
-                let id = match &p.content {
-                    PlacedContent::Shared(c) => c.id,
-                    PlacedContent::Inline(c) => Some(c.id),
-                };
-                let Some(&(clip, lane, ref groups)) = id.and_then(|id| targets.get(&id)) else {
-                    continue;
-                };
-                r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
-                for &g in groups {
-                    streams[g].push(Write {
-                        start,
-                        end,
-                        clip,
-                        lane,
-                        row,
-                        p,
-                    });
-                }
+        for &AutomationPlacement {
+            clip,
+            row,
+            placement: p,
+            window: (start, end),
+        } in &self.automation_placements
+        {
+            let Some(&(clip, lane, ref groups)) = targets.get(&clip) else {
+                continue;
+            };
+            r.expand::<Write>(groups.len(), r.site(p.id.0, &clip.name))?;
+            for &g in groups {
+                streams[g].push(Write {
+                    start,
+                    end,
+                    clip,
+                    lane,
+                    row,
+                    p,
+                });
             }
         }
         // Several instruments can inherit the same pair of automation clips.
@@ -534,6 +540,13 @@ impl<'a> Context<'a> {
         }
         Ok(())
     }
+}
+
+pub(super) struct AutomationPlacement<'a> {
+    pub(super) clip: ClipId,
+    pub(super) row: &'a TrackRow,
+    pub(super) placement: &'a Placement,
+    pub(super) window: (Rational, Rational),
 }
 
 #[derive(Clone, Copy)]

@@ -80,7 +80,7 @@ impl Rig {
         self.app.state::<AppState>().inner()
     }
     fn source(&self) -> String {
-        self.state().lock_inner().dsl_source.clone()
+        self.state().lock_inner().dsl_source.to_string()
     }
     fn revision(&self) -> u64 {
         self.state().lock_inner().revision
@@ -100,6 +100,7 @@ impl Rig {
             &|id, args, owner| self.dispatch(id, args, owner),
             ready,
             &|event| {
+                let event = json!(event);
                 assert_eq!(event["snapshot"]["revision"], self.revision());
                 assert_eq!(event["replaces_document"], false);
                 self.events.fetch_add(1, Ordering::SeqCst);
@@ -109,24 +110,33 @@ impl Rig {
         .handle(body.to_string().as_bytes())
     }
 
-    fn dispatch(&self, id: ToolId, args: &Value, owner: &str) -> Result<Value> {
+    fn dispatch(
+        &self,
+        id: ToolId,
+        args: &Value,
+        owner: &str,
+    ) -> Result<crate::ai::agent_loop::Dispatched> {
         let state = self.state();
-        if let Some(reply) = crate::agent_tools::clips::dispatch(state, id, args, owner) {
+        if let Some(reply) =
+            crate::agent_tools::clips::dispatch_with_changes(state, id, args, owner, false)
+        {
             return Ok(reply);
         }
         if let Some(reply) = super::super::dispatch_skill(id, args) {
-            return reply.map_err(|_| Error::ToolFailed);
+            return reply.map(Into::into).map_err(|_| Error::ToolFailed);
         }
         use crate::agent_tools::project_mutation::{Request, execute};
         let request = Request::decode(id, args).map_err(|_| Error::InvalidArgs)?;
-        execute(self.app.state(), request).map_err(|_| Error::ToolFailed)
+        execute(self.app.state(), request)
+            .map(Into::into)
+            .map_err(|_| Error::ToolFailed)
     }
 
     fn client<'a>(
         &'a self,
-        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<Value>,
+        dispatch: &'a dyn Fn(ToolId, &Value, &str) -> Result<crate::ai::agent_loop::Dispatched>,
         ready: &'a dyn Fn(permit::Preflight) -> bool,
-        notify: &'a dyn Fn(Value) -> bool,
+        notify: &'a dyn Fn(&DesktopProjectNotification) -> bool,
     ) -> Client<'a> {
         Client {
             host: &self.host,
@@ -272,7 +282,7 @@ fn expanded_clip_projection_releases_the_document_and_discards_a_stale_reply() {
         );
         let revision = rig.revision();
         resume.wait();
-        assert_eq!(reply.unwrap()["ok"], true);
+        assert_eq!(reply.unwrap().value["ok"], true);
         assert_eq!(read.join().unwrap()["tool_code"], "clip.stale");
         assert_eq!(rig.revision(), revision);
     });
@@ -504,6 +514,61 @@ fn clip_base_accepts_small_edit_and_refuses_mixed_stale_or_oversized_requests() 
         "clip.source_changed"
     );
     assert_eq!(rig.revision(), revision + 1);
+}
+
+#[test]
+fn a_small_agent_edit_does_not_republish_unrelated_project_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    for i in 0..50 {
+        source.push_str(&format!(
+            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n"
+        ));
+    }
+    source.push_str("@track t\n  clip: c0 [0 - 1]\n");
+    fs::write(dir.path().join("Warnings.ocp"), &source).unwrap();
+    let rig = Rig::with_project(dir.path(), true, None, "Warnings.ocp");
+    let id = rig
+        .state()
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clips[0]
+        .id
+        .0;
+    let path = format!("clip:{id}");
+    let read = rig.call("inspect", "project_extract", json!({"path":path}));
+    let dsl = read["result"]["dsl_text"]
+        .as_str()
+        .unwrap()
+        .replace("C4 q", "D4 q");
+    let reply = rig.call(
+        "edit", "project_edit",
+        json!({"path":path,"dsl":dsl,"base":read["result"]["base"],"expected_revision":rig.revision()}),
+    );
+    assert_eq!(reply["changed"], true, "{reply}");
+    let result = &reply["result"];
+    assert!(reply.to_string().len() < 4096);
+    assert_eq!(result["warning_count"], 50, "{result}");
+    let offset = result["next_warning_offset"].as_u64().unwrap();
+    assert_eq!(
+        offset as usize,
+        result["warnings"].as_array().unwrap().len()
+    );
+    let page = rig.call(
+        "more",
+        "project_validate",
+        json!({"path":path,"dsl":dsl,"warning_offset":offset}),
+    );
+    assert_eq!(page["result"]["warning_count"], result["warning_count"]);
+    assert!(page["result"]["next_warning_offset"].as_u64().unwrap() > offset);
+    assert_ne!(
+        page["result"]["warnings"][0]["span"],
+        result["warnings"][0]["span"]
+    );
+    assert_eq!(rig.source(), source.replacen("C4 q", "D4 q", 1));
 }
 
 #[test]
@@ -826,10 +891,35 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     let dir = tempfile::tempdir().unwrap();
     let rig = Rig::new(dir.path(), true, None);
     // Start from canonical source so the inverse restores the exact base text.
-    let seed =
+    let first =
         rig.send(json!({"action":"invoke","id":"seed","calls":[placement_move(&rig,"2:1")]}));
+    assert_eq!(first["ok"], true, "{first}");
+    let second =
+        rig.send(json!({"action":"invoke","id":"seed-redo","calls":[placement_move(&rig,"3:1")]}));
+    assert_eq!(second["ok"], true, "{second}");
+    let future = rig.source();
+    let seed = rig.call(
+        "undo-seed-redo",
+        "undo",
+        json!({"expected_revision":rig.revision()}),
+    );
     assert_eq!(seed["ok"], true, "{seed}");
+    assert_eq!(seed["outcome"]["journaled"]["state"], "done");
     let base = rig.source();
+    let retained_history = |inner: &AppStateInner| {
+        let payload =
+            |entry: &state::UndoEntry| (entry.id, entry.forward.as_ptr(), entry.inverse.as_ptr());
+        (
+            payload(&inner.undo.undo_entries()[0]),
+            payload(&inner.undo.redo_entries()[0]),
+        )
+    };
+    let (retained, cursor) = {
+        let inner = rig.state().lock_inner();
+        let cursor = state::HistoryCursor::captured(&inner.undo).unwrap();
+        assert!(cursor.matches(&inner.undo));
+        (retained_history(&inner), cursor)
+    };
     let away = placement_move(&rig, "4:1");
     let back = placement_move(&rig, "2:1");
     let mut invalid = away.clone();
@@ -843,6 +933,9 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
         assert_eq!(inner.revision, seed["revision"].as_u64().unwrap());
         assert_eq!(inner.dsl_source, base);
         assert_eq!(inner.undo.undo_entries().len(), 1);
+        assert_eq!(inner.undo.redo_entries().len(), 1);
+        assert_eq!(retained_history(&inner), retained);
+        assert!(cursor.matches(&inner.undo));
         assert!(inner.transaction.is_none());
         assert_eq!(rig.events.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), base);
@@ -876,6 +969,15 @@ fn placement_batch_restores_the_epoch_on_failure_or_cancel_after_an_inverse() {
     assert_eq!(accepted["revision"], seed["revision"]);
     assert_ne!(accepted["content_epoch"], seed["content_epoch"]);
     assert_eq!(rig.events.load(Ordering::SeqCst), 0);
+    let redo = rig.call(
+        "redo-preserved",
+        "redo",
+        json!({"expected_revision":rig.revision()}),
+    );
+    assert_eq!(redo["ok"], true, "{redo}");
+    assert_eq!(redo["outcome"]["journaled"]["state"], "done");
+    assert_eq!(rig.source(), future);
+    assert_eq!(fs::read_to_string(&rig.binding.project).unwrap(), future);
 }
 
 #[test]
@@ -903,7 +1005,7 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
             &|id, args, owner| rig.dispatch(id, args, owner),
             &|_| true,
             &|event| {
-                events.borrow_mut().push(event);
+                events.borrow_mut().push(json!(event));
                 true
             },
         )
@@ -920,7 +1022,11 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["replaces_document"], false);
     let snap = &events[0]["snapshot"];
-    assert_eq!(snap["dsl_source"], source);
+    let patch = &snap["edit_patch"];
+    assert_eq!(patch["base"]["content_epoch"], before["content_epoch"]);
+    assert_eq!(patch["prefix"], source.encode_utf16().count() as u64);
+    assert_eq!(patch["suffix"], 0);
+    assert_eq!(snap["dsl_source"], "");
     assert!(snap["transaction_id"].is_null());
     let current = json!({"document_start":snap["document_start"], "revision":snap["revision"],
         "content_epoch":snap["content_epoch"], "save_epoch":snap["save_epoch"]});
@@ -946,8 +1052,104 @@ fn desktop_inverse_batch_refreshes_the_clip_edit_base_without_another_edit() {
         apply(before),
         Err(crate::commands::ClipClockError::Stale)
     ));
-    assert_eq!(apply(current).unwrap().revision, rig.revision());
+    let reply = serde_json::to_value(apply(current).unwrap()).unwrap();
+    assert_eq!(reply["revision"], rig.revision());
+    assert!(reply["edit_patch"].is_object());
     assert_ne!(rig.source(), source);
+}
+
+#[test]
+fn desktop_terminal_edit_and_undo_publish_exact_base_patches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let initial = rig.source();
+    let events = std::cell::RefCell::new(Vec::new());
+    let run = |request: Value| {
+        let source = rig.source();
+        let revision = rig.revision();
+        let reply = rig
+            .client(
+                &|id, args, owner| {
+                    let dispatched = rig.dispatch(id, args, owner)?;
+                    assert!(dispatched.clip_edit.is_some());
+                    crate::project_extent::take_extent_calls();
+                    Ok(dispatched)
+                },
+                &|_| true,
+                &|event| {
+                    assert_eq!(crate::project_extent::take_extent_calls(), 0);
+                    events.borrow_mut().push(json!(event));
+                    true
+                },
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(reply["ok"], true, "{reply}");
+        let event = events.borrow_mut().pop().unwrap();
+        let snapshot = &event["snapshot"];
+        let patch = &snapshot["edit_patch"];
+        assert_eq!(patch["base"]["revision"], revision);
+        assert_eq!(snapshot["authored"]["project"]["clips"], json!([]));
+        let prefix = patch["prefix"].as_u64().unwrap() as usize;
+        let suffix = patch["suffix"].as_u64().unwrap() as usize;
+        let mut source = source.encode_utf16().collect::<Vec<_>>();
+        source.splice(
+            prefix..source.len() - suffix,
+            snapshot["dsl_source"].as_str().unwrap().encode_utf16(),
+        );
+        assert_eq!(String::from_utf16(&source).unwrap(), rig.source());
+    };
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"move",
+        "calls":[placement_move(&rig,"2:1")]
+    }));
+    assert_ne!(rig.source(), initial);
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"undo",
+        "calls":[{"tool":"undo","args":{"expected_revision":rig.revision()}}]
+    }));
+    assert_eq!(rig.source(), initial);
+    run(json!({
+        "action":"invoke","binding":rig.binding,"id":"redo",
+        "calls":[{"tool":"redo","args":{"expected_revision":rig.revision()}}]
+    }));
+    assert_ne!(rig.source(), initial);
+}
+
+#[test]
+fn desktop_terminal_rolls_back_an_exact_edit_with_a_stale_publication() {
+    for saved in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(dir.path(), true, None);
+        rig.as_desktop();
+        let source = rig.source();
+        let revision = rig.revision();
+        let request = json!({
+            "action":"invoke","binding":rig.binding,"id":"stale",
+            "calls":[placement_move(&rig,"2:1")]
+        });
+        let reply = rig
+            .client(
+                &|id, args, owner| {
+                    let result = rig.dispatch(id, args, owner)?;
+                    assert!(result.clip_edit.is_some());
+                    let mut inner = rig.state().lock_inner();
+                    if saved {
+                        inner.save_epoch += 1;
+                    } else {
+                        inner.content_epoch += 1;
+                    }
+                    Ok(result)
+                },
+                &|_| true,
+                &|_| panic!("a stale edit cannot publish"),
+            )
+            .handle(request.to_string().as_bytes());
+        assert_eq!(reply["code"], "stale", "{reply}");
+        assert_eq!(rig.source(), source);
+        assert_eq!(rig.revision(), revision);
+        assert!(rig.state().lock_inner().transaction.is_none());
+    }
 }
 
 #[test]
@@ -1014,6 +1216,50 @@ fn cancelled_audio_compare_skips_retained_archive_resolution() {
     assert!(matches!(compare(), Err(Error::Cancelled)));
     flag.store(false, Ordering::Release);
     assert!(matches!(compare(), Err(Error::Archive)));
+}
+
+#[test]
+fn standalone_admission_rechecks_control_after_document_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::new(dir.path(), true, None);
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| false);
+    let attached = rig.host.control.lock().unwrap().attached.clone();
+
+    let mut held = Some(rig.state().lock_inner());
+    let (control, document) = client
+        .recheck_document_with(attached.as_ref(), || {
+            assert!(rig.host.control.try_lock().is_ok());
+            drop(held.take().expect("one wait"));
+            true
+        })
+        .unwrap();
+    assert_eq!(control.attached.as_deref(), Some(&rig.binding));
+    assert!(client.check_selection(&rig.binding, &document).is_ok());
+    drop(document);
+    drop(control);
+
+    let mut held = Some(rig.state().lock_inner());
+    let result = client.recheck_document_with(attached.as_ref(), || {
+        rig.host.control.try_lock().unwrap().running =
+            Some(execution::Job::new(&rig.binding, "competing", 1));
+        drop(held.take().expect("one wait"));
+        true
+    });
+    assert!(matches!(result, Err(Error::Busy)));
+}
+
+#[test]
+fn desktop_admission_refuses_document_contention_without_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = Rig::new(dir.path(), true, None);
+    rig.as_desktop();
+    let client = rig.client(&|_, _, _| unreachable!(), &|_| true, &|_| false);
+    let attached = rig.host.control.lock().unwrap().attached.clone();
+    let _held = rig.state().lock_inner();
+    let result = client.recheck_document_with(attached.as_ref(), || {
+        panic!("desktop admission must not wait");
+    });
+    assert!(matches!(result, Err(Error::Busy)));
 }
 
 #[test]
@@ -1313,7 +1559,9 @@ fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edi
                     }
                     let before = rig.dispatch(id, args, owner);
                     let edit = edit(CLIPS, &next, revision);
-                    let result = rig.dispatch(ToolId::ProjectEdit, &edit["args"], "http")?;
+                    let result = rig
+                        .dispatch(ToolId::ProjectEdit, &edit["args"], "http")?
+                        .value;
                     assert_ne!(result["ok"], false, "{result}");
                     assert_eq!(rig.source(), next);
                     if branch == "provisional" {
@@ -1339,7 +1587,11 @@ fn read_does_not_publish_an_older_document_with_a_new_stamp_or_a_provisional_edi
         if branch == "provisional" {
             assert_eq!(rig.revision(), revision);
             rig.state()
-                .rollback_owned_transaction(Some("http"))
+                .close_owned_transaction(
+                    Some("http"),
+                    state::TransactionAction::Rollback,
+                    state::TransactionBaseMode::Close,
+                )
                 .unwrap();
             assert_eq!(rig.source(), CLIPS);
         }
@@ -2377,26 +2629,45 @@ fn placement_comments_on_desktop_and_direct_agent_edits_use_the_same_source() {
     let source = placement_comments_fixture(dir.path());
     let rig = Rig::new(dir.path(), true, None);
     let run = |call: Value| {
-        let op = crate::agent_tools::clips::ClipOperation::decode(&call["args"]).unwrap();
-        tauri::async_runtime::block_on(crate::commands::clip_operation(
+        let op = crate::commands::clip_operation::ClipOperation::decode(&call["args"]).unwrap();
+        let previous = rig.source();
+        let reply = tauri::async_runtime::block_on(crate::commands::clip_operation(
             op,
             rig.app.state::<AppState>(),
         ))
-        .unwrap()
+        .unwrap();
+        let wire = serde_json::to_value(reply).unwrap();
+        let patch = &wire["edit_patch"];
+        let prefix = patch["prefix"].as_u64().unwrap() as usize;
+        let suffix = patch["suffix"].as_u64().unwrap() as usize;
+        let mut text = previous.encode_utf16().collect::<Vec<_>>();
+        if let Some(edits) = patch["text_edits"].as_array() {
+            // Sparse edits: (retained units, removed units, inserted text).
+            let mut cursor = 0;
+            for edit in edits {
+                let retain = edit[0].as_u64().unwrap() as usize;
+                let remove = edit[1].as_u64().unwrap() as usize;
+                let insert = edit[2].as_str().unwrap().encode_utf16().collect::<Vec<_>>();
+                cursor += retain;
+                let inserted = insert.len();
+                text.splice(cursor..cursor + remove, insert);
+                cursor += inserted;
+            }
+        } else {
+            text.splice(
+                prefix..text.len() - suffix,
+                wire["dsl_source"].as_str().unwrap().encode_utf16(),
+            );
+        }
+        let text = String::from_utf16(&text).unwrap();
+        assert_eq!(text, rig.source());
+        text
     };
     let moved = run(placement_move(&rig, "2:1"));
-    assert!(
-        moved
-            .dsl_source
-            .starts_with(source.split("  clip:").next().unwrap())
-    );
-    assert!(moved.dsl_source.contains(", x2 // arrangement"));
+    assert!(moved.starts_with(source.split("  clip:").next().unwrap()));
+    assert!(moved.contains(", x2 // arrangement"));
     let isolated = run(placement_unique(&rig));
-    assert!(
-        isolated
-            .dsl_source
-            .starts_with(&moved.dsl_source.replace("clip: line", "clip: solo"))
-    );
+    assert!(isolated.starts_with(&moved.replace("clip: line", "clip: solo")));
     let args = placement_move(&rig, "3:1");
     let result = crate::agent_tools::clips::dispatch(
         rig.state(),

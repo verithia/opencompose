@@ -1,7 +1,7 @@
 /**
  * The `@` palette scopes one request to a project path: the composer shows the
- * chosen path, `ai_build_context` receives it, and a queued message keeps it
- * until that message is the one being sent.
+ * chosen path and the prompt carries it until the message is sent. A turn
+ * without source tools builds its inline context for that path.
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, waitFor } from "@solidjs/testing-library";
@@ -13,6 +13,7 @@ import { aiSession } from "../stores/aiSession";
 import { resetStats } from "../stores/aiStats";
 import { i18n } from "../stores/i18n";
 import { cancelFakeTurn, resetFakeTurns, runFakeTurn, type TurnStartArgs } from "./helpers/fakeTurn";
+import type { ToolDef } from "../ai/wire";
 
 const CAPABILITIES = { text: true, audio_in: false, audio_out: false, native_tool_calling: true, streaming: true };
 
@@ -58,6 +59,7 @@ const backend = {
   /** The path each `ai_build_context` call asked for, in order. */
   contexts: [] as string[],
   context: null as Promise<{ dsl_context: string }> | null,
+  tools: [] as ToolDef[],
 };
 
 function installBackend() {
@@ -70,7 +72,7 @@ function installBackend() {
       case "ai_catalog": return CATALOG;
       case "ai_model_limits": return { provider_id: "x", model_id: "y", bundled: null, overridden: null };
       case "ai_toolsets": return SETS;
-      case "ai_tools": return [];
+      case "ai_tools": return backend.tools;
       // Nothing to recover: a snapshot here would replace the open project.
       case "ai_batch_recover": return null;
       case "ai_active_turn": return null;
@@ -131,6 +133,7 @@ beforeEach(() => {
   backend.chatCalls = 0;
   backend.contexts = [];
   backend.context = null;
+  backend.tools = [];
   i18n.setLocale("en");
   aiLimits.setActiveContext(null);
   resetStats();
@@ -222,6 +225,25 @@ describe("the @ palette", () => {
     expect(backend.contexts).toEqual(["track:Bass"]);
     // The path covers one request; the next one reads the whole project again.
     await waitFor(() => expect(chip()).toBeFalsy());
+  });
+
+  it("passes the chosen target to an agent with a source reader without fetching inline context", async () => {
+    backend.tools = [{
+      name: "project_extract",
+      description: "Read a subtree",
+      area: "project",
+      inputSchema: { type: "object", properties: { path: { type: "string" } } },
+    }];
+    await mount();
+    await scopeTo("make this louder @ba");
+    fireEvent.click(sendButton());
+    await waitFor(() => expect(backend.chatCalls).toBe(1));
+    expect(backend.contexts).toEqual([]);
+    const started = invokeMock.mock.calls.find(([command]) => command === "ai_turn_start")?.[1] as TurnStartArgs;
+    const prompt = started.messages.find(message => message.role === "system")?.content;
+    expect(prompt).toContain('Current editor target: "track:Bass"');
+    expect(prompt).toContain("`project_extract`");
+    expect(prompt).not.toContain("## Project source");
   });
 
   it("drops the token on Escape instead of sending", async () => {

@@ -229,7 +229,7 @@ impl Reader {
         {
             return Err(expected(
                 token,
-                "a receiver on a hosted clip instrument or labelled main insert",
+                "a receiver on a hosted clip instrument or labelled insert",
             ));
         }
         Ok(lane)

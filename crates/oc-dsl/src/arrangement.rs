@@ -1,6 +1,7 @@
 //! Section arrangement: map written positions onto the repeated rendered timeline.
 //! Semantics and limits are documented in `docs/arrangement.md`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::ast::*;
@@ -283,10 +284,16 @@ fn automation_quarter(
 /// when the sections already describe the written timeline, otherwise the result
 /// carries rendered section spans with `repeat` cleared.
 pub fn expand(project: &Project) -> Result<Project, String> {
+    expanded_timeline(project).map(Cow::into_owned)
+}
+
+// Extent queries run during edit publication. An identity arrangement can
+// read the score in place, including its performance and plug-in data.
+fn expanded_timeline(project: &Project) -> Result<Cow<'_, Project>, String> {
     let clock = ProjectClock::new(&project.properties)?;
     let arrangement = Arrangement::from_project(project)?;
     if arrangement.is_identity(project, &clock)? {
-        return Ok(project.clone());
+        return Ok(Cow::Borrowed(project));
     }
     if project
         .tracks
@@ -362,7 +369,7 @@ pub fn expand(project: &Project) -> Result<Project, String> {
         }
     }
     out.sections = arrangement.rendered_sections(project, &grid)?;
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 fn shift_position(
@@ -1239,7 +1246,7 @@ pub fn rendered_clock(project: &Project) -> Result<ProjectClock, String> {
 /// Unlike [`rendered_end_quarter`] this is defined without sections, so callers
 /// can report a project's length as soon as it opens.
 pub fn content_end_quarter(project: &Project) -> Result<f64, String> {
-    let expanded = expand(project)?;
+    let expanded = expanded_timeline(project)?;
     let clock = ProjectClock::new(&expanded.properties)?;
     let mut end = rendered_end_quarter(&expanded)?.unwrap_or(0.0);
     end = end.max(phrase_end_quarter(&expanded, &clock)?);
@@ -1553,10 +1560,10 @@ mod tests {
             swing: None,
             bars: None,
             effects: Vec::new(),
-            events: phrase.events,
+            events: phrase.events.into_vec(),
             pedals: phrase.pedals,
             hairpins: Vec::new(),
-            controllers: phrase.controllers,
+            controllers: phrase.controllers.into_vec(),
             hits: Vec::new(),
             color: None,
         });
@@ -1917,6 +1924,37 @@ mod tests {
     }
 
     #[test]
+    fn extent_borrows_the_written_score_until_sections_change_playback() {
+        let mut project = crate::parse(
+            r#"@project "Extent"
+  tempo: 120
+@section part [1:1 - 3:1]
+  repeat: 2
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            expanded_timeline(&project).unwrap(),
+            Cow::Owned(_)
+        ));
+        assert_eq!(content_end_quarter(&project).unwrap(), 16.0);
+
+        project.sections[0].repeat = None;
+        assert!(matches!(
+            expanded_timeline(&project).unwrap(),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(content_end_quarter(&project).unwrap(), 8.0);
+
+        project.sections.clear();
+        assert!(matches!(
+            expanded_timeline(&project).unwrap(),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(content_end_quarter(&project).unwrap(), 0.0);
+    }
+
+    #[test]
     fn contiguous_sections_keep_a_release_that_continues_the_written_timeline() {
         let project = crate::parse(
             r#"@project "tiling"
@@ -1969,10 +2007,10 @@ mod tests {
             swing: None,
             bars: None,
             effects: Vec::new(),
-            events: phrase.events,
+            events: phrase.events.into_vec(),
             pedals: phrase.pedals,
             hairpins: Vec::new(),
-            controllers: phrase.controllers,
+            controllers: phrase.controllers.into_vec(),
             hits: Vec::new(),
             color: None,
         });

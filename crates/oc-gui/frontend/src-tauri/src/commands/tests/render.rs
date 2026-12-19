@@ -97,7 +97,7 @@ fn render_state() -> Arc<AppState> {
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(PROJECT).unwrap();
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     Arc::new(state)
 }
@@ -1835,7 +1835,7 @@ fn a_track_that_needs_a_soundfont_refuses_with_the_playable_skill() {
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(SOUNDFONT_PROJECT).unwrap();
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         // The refusal is about *no* playable source; a machine with a default
         // SoundFont installed would otherwise render and the test would pass or
         // fail depending on the host.
@@ -2895,7 +2895,7 @@ fn the_project_export_block_selects_the_written_depth() {
     {
         let mut inner = state.lock_inner();
         inner.project.properties.export = Some(export_block(oc_dsl::ast::SampleFormat::I24, true));
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     let dir = output_dir("project-format");
     let output = dir.join("mix.wav");

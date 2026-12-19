@@ -236,9 +236,9 @@ audio_clip_gain_interpolation_prop = { "gain_envelope_interpolation:" ~ audio_cl
 audio_clip_gain_interpolation = { "decibels" | "linear_amplitude" }
 audio_clip_fade_in_prop  = { "fade_in:" ~ time_value }
 audio_clip_fade_out_prop = { "fade_out:" ~ time_value }
-audio_clip_fade_in_curve_prop = { "fade_in_curve:" ~ audio_clip_bezier }
-audio_clip_fade_out_curve_prop = { "fade_out_curve:" ~ audio_clip_bezier }
-audio_clip_bezier = { "bezier" ~ "(" ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ ")" }
+audio_clip_fade_in_curve_prop = { "fade_in_curve:" ~ bezier_controls }
+audio_clip_fade_out_curve_prop = { "fade_out_curve:" ~ bezier_controls }
+bezier_controls = { "bezier" ~ "(" ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ "," ~ signed_number ~ ")" }
 audio_clip_invert_prop    = { "invert:" ~ boolean }
 audio_clip_reverse_prop   = { "reverse:" ~ boolean }
 audio_clip_crossfade_prop = { "crossfade:" ~ time_value }
@@ -1130,7 +1130,7 @@ automation_pw = { "pw=" ~ number }
 
 automation_skew = { "skew=" ~ signed_number }
 
-automation_curve = { "curve=" ~ curve_name }
+automation_curve = { "curve=" ~ (bezier_controls | curve_name) }
 
 // One rule serves both scopes: a lane's cycle tension before `{`, a point's
 // segment tension inside it.

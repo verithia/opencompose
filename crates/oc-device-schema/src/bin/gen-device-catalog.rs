@@ -12,7 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let gm = std::fs::read_to_string(default_path.with_file_name("gmPrograms.gen.ts"))?;
         let automation =
             std::fs::read_to_string(default_path.with_file_name("automationCurves.gen.ts"))?;
+        let clip_controls =
+            std::fs::read_to_string(default_path.with_file_name("clipControls.gen.ts"))?;
         if gm == oc_device_schema::gm::render_typescript()
+            && clip_controls == oc_device_schema::clip_controls::render_typescript()
             && on_disk == oc_device_schema::frontend::render_typescript()
             && units == oc_device_schema::units::render_typescript()
             && automation == oc_device_schema::automation_curves::render_typescript()
@@ -38,6 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(
         path.with_file_name("automationCurves.gen.ts"),
         oc_device_schema::automation_curves::render_typescript(),
+    )?;
+    std::fs::write(
+        path.with_file_name("clipControls.gen.ts"),
+        oc_device_schema::clip_controls::render_typescript(),
     )?;
     println!("wrote {}", path.display());
     Ok(())

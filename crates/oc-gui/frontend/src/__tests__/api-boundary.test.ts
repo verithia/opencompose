@@ -46,8 +46,10 @@ describe("component Tauri boundary", () => {
   it("re-exports every store API domain from the barrel", () => {
     const stores = path.join(process.cwd(), "src/stores");
     const barrel = readFileSync(path.join(stores, "api.ts"), "utf8");
+    // The score transport supports the domain modules with generic command names.
+    const helpers = new Set(["api.ts", "scoreEditApi.ts"]);
     const missing = readdirSync(stores, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.endsWith("Api.ts") && entry.name !== "api.ts")
+      .filter((entry) => entry.isFile() && entry.name.endsWith("Api.ts") && !helpers.has(entry.name))
       .map((entry) => `./${entry.name.slice(0, -3)}`)
       .filter((domain) => !barrel.includes(`export * from "${domain}";`));
     expect(missing).toEqual([]);

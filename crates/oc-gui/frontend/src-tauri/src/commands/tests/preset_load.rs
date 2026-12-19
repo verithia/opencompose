@@ -108,7 +108,7 @@ fn unknown_synth_parameters_are_refused_by_batches_and_dsl_edits_atomically() {
         &mut inner,
         source.clone(),
         "project".into(),
-        before.clone(),
+        before.to_string(),
     )
     .unwrap_err();
     assert!(error.contains("env.3.decay"), "{error}");

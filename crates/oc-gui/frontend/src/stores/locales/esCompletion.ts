@@ -115,6 +115,8 @@ export const esCompletion = {
   "ai.recall.confirm": "Esto también deshace {edits}. ¿Continuar?",
   "ai.recall.otherEdit": "1 cambio de {author}",
   "ai.recall.otherEdits": "{count} cambios de {author}",
+  "ai.recall.oneMoreEdit": "1 cambio adicional",
+  "ai.recall.moreEdits": "{count} cambios adicionales",
   "ai.recall.refused.batchOpen": "Todavía hay un lote de cambios abierto; termínalo antes de recuperar.",
   "ai.recall.refused.otherProject": "Este mensaje se envió contra otro archivo del proyecto; abre ese archivo para deshacer sus cambios.",
   "ai.recall.refused.noRecordedPosition": "Este mensaje no tiene una posición del historial guardada, así que sus cambios no se pueden deshacer.",

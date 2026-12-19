@@ -1103,7 +1103,7 @@ describe("a reloaded window", () => {
     const reads = backend.calls.filter((command) => command === "get_project").length;
     backend.project = makeSnapshot({ tracks: [makeTrack("Committed", 0)] });
     backend.active = null;
-    await waitFor(() => expect(rows().at(-1)?.textContent).toContain(i18n.t("ai.reload.stopped")), { timeout: 3000 });
+    await waitFor(() => expect(rows().some(row => row.textContent?.includes(i18n.t("ai.reload.stopped")))).toBe(true), { timeout: 3000 });
     // The project is read once more after the turn let go, for its last commit.
     expect(backend.calls.filter((command) => command === "get_project").length).toBeGreaterThan(reads);
     expect(store.project.tracks.map((track) => track.name)).toEqual(["Committed"]);

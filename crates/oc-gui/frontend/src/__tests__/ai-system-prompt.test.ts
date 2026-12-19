@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSystemPrompt,
+  needsProjectSource,
   noteTokens,
   PROJECT_NOTE_MAX_CHARS,
   PROJECT_NOTE_TOKEN_BUDGET,
@@ -32,17 +33,58 @@ const tools = (): ToolDef[] => [
 ];
 
 describe("panel system prompt", () => {
-  it("discovers large clip documents without embedding the source when paging is available", () => {
-    const projectDsl = "private marker" + "x".repeat(90_000);
-    const clips = { ...ctx, clips: true, projectDsl };
-    const prompt = buildSystemPrompt(clips, capabilities, [def("project_get", "project")]);
+  it("discovers clip documents through revision-bound pages regardless of source size", () => {
+    const projectDsl = "// private marker";
+    const readers = [def("project_get", "project")];
+    const prompt = buildSystemPrompt({ ...ctx, clips: true, projectDsl }, capabilities, readers);
     expect(prompt).toContain('project_get {"view":"summary"}');
     expect(prompt).toContain("expected_content_epoch");
     expect(prompt).toContain("next_offset");
     expect(prompt).not.toContain("private marker");
+    expect(prompt).not.toContain("project_extract");
     expect(prompt).not.toContain("clip_operation");
     expect(prompt).not.toContain("edit_subtree");
-    expect(buildSystemPrompt(clips, capabilities, [])).toContain(projectDsl);
+    expect(buildSystemPrompt({ ...ctx, clips: true, projectDsl: projectDsl.repeat(90_000) }, capabilities, readers)).toBe(prompt);
+  });
+
+  it("keeps the score target and advertises only the available project readers", () => {
+    const projectDsl = "// private marker".repeat(90_000);
+    const projectPath = "track:Chosen part";
+    const readers = [def("project_get", "project"), def("project_search", "project"), def("project_extract", "project")];
+    expect(needsProjectSource(readers)).toBe(false);
+    const prompt = buildSystemPrompt({ ...ctx, projectDsl, projectPath }, capabilities, readers);
+    expect(prompt).toContain('project_get {"view":"summary"}');
+    expect(prompt).toContain('Current editor target: "track:Chosen part"');
+    expect(prompt).toContain("with `project_extract`");
+    expect(prompt).toContain("call `project_search`");
+    expect(prompt).not.toContain("private marker");
+    expect(prompt).not.toContain("next_offset");
+    expect(prompt).not.toContain("project_dsl");
+  });
+
+  it.each(["project_extract", "project_context", "project_dsl"])("uses %s on demand without an inline source", name => {
+    const offered = [def(name, "project")];
+    expect(needsProjectSource(offered)).toBe(false);
+    const prompt = buildSystemPrompt({ ...ctx, clips: true, projectDsl: "// only on request" }, capabilities, offered);
+    expect(prompt).toContain(`\`${name}\``);
+    expect(prompt).not.toContain("only on request");
+    expect(prompt).not.toContain("project_get");
+  });
+
+  it.each([false, true])("bounds project excerpts when source readers are unavailable (clips=%s)", clips => {
+    expect(needsProjectSource([])).toBe(true);
+    const limitedTools = [def("project_search", "project")];
+    expect(needsProjectSource(limitedTools)).toBe(true);
+    const projectDsl = `// ${"x".repeat(7_996)}🎼 omitted tail`;
+    const prompt = buildSystemPrompt({ ...ctx, clips, projectDsl }, capabilities, limitedTools);
+    const excerpt = prompt.split("## Project source excerpt")[1];
+    expect(excerpt).toContain("Ask for the complete target before proposing a replacement");
+    expect(excerpt.match(/```ocp\n([\s\S]*?)\n```/)?.[1]).toBe(projectDsl.slice(0, 7_999));
+    expect(excerpt).not.toContain("omitted tail");
+    const readOnly = buildSystemPrompt({ ...ctx, clips, projectDsl: "// short source" }, capabilities, []);
+    expect(readOnly).toContain("// short source");
+    expect(readOnly).not.toContain("project_extract");
+    expect(readOnly).not.toContain("project_get");
   });
 
   it("tells an audio-capable model it can hear, and says nothing about ears otherwise", () => {
@@ -161,14 +203,15 @@ describe("panel system prompt", () => {
     expect(half).not.toContain("## Skills");
   });
 
-  it("orders tool docs before the skill index and the project DSL last", () => {
+  it("orders tool docs before the skill index and project inspection last", () => {
     const prompt = buildSystemPrompt(ctx, capabilities, skillTools(), skillIndex);
     const toolDocs = prompt.indexOf("### Project");
     const skills = prompt.indexOf("## Skills");
-    const projectDsl = prompt.indexOf("## Current project DSL");
+    const inspection = prompt.indexOf("## Project inspection");
     expect(toolDocs).toBeGreaterThan(-1);
     expect(skills).toBeGreaterThan(toolDocs);
-    expect(projectDsl).toBeGreaterThan(skills);
+    expect(inspection).toBeGreaterThan(skills);
+    expect(prompt).not.toContain("## Project source");
   });
 
   it("never carries a skill body into the prompt", () => {

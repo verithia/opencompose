@@ -513,8 +513,8 @@ pub(crate) fn remove_automation_lane_inner(
     commit(inner, candidate, "remove automation lane")
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Shift one automation clip; every point moves by the same delta.
-#[tauri::command]
 pub fn move_automation_clip(
     owner: String,
     lane_param: String,
@@ -534,14 +534,14 @@ pub fn move_automation_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Move one edge of an automation clip.
 #[expect(
     clippy::too_many_arguments,
     reason = "Tauri preserves the flat IPC argument keys consumed by existing clients"
 )]
-/// Resize an automation clip.
-#[tauri::command]
 pub fn resize_automation_clip(
     owner: String,
     lane_param: String,
@@ -563,9 +563,10 @@ pub fn resize_automation_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Copy an automation clip to the first free position at or after `at`.
-#[tauri::command]
 pub fn duplicate_automation_clip(
     owner: String,
     lane_param: String,
@@ -585,9 +586,10 @@ pub fn duplicate_automation_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Split an automation clip at a position strictly inside its span.
-#[tauri::command]
 pub fn split_automation_clip(
     owner: String,
     lane_param: String,
@@ -607,9 +609,10 @@ pub fn split_automation_clip(
     )?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove an automation clip lane.
-#[tauri::command]
 pub fn delete_automation_clip(
     owner: String,
     lane_param: String,
@@ -620,9 +623,10 @@ pub fn delete_automation_clip(
     delete_automation_clip_inner(&mut inner, &owner, &lane_param, lane_index)?;
     Ok(snapshot(&inner))
 }
+}
 
+crate::commands::score_ipc::score_command! {[]
 /// Remove one automation lane, clip or whole-timeline.
-#[tauri::command]
 pub fn remove_automation_lane(
     owner: String,
     lane_param: String,
@@ -632,4 +636,5 @@ pub fn remove_automation_lane(
     let mut inner = state.lock_inner();
     remove_automation_lane_inner(&mut inner, &owner, &lane_param, lane_index)?;
     Ok(snapshot(&inner))
+}
 }

@@ -1,6 +1,7 @@
 import { createComputed, createRoot, createSignal, onCleanup } from "solid-js";
 import { listen } from "@tauri-apps/api/event";
-import type { ProjectSnapshot } from "../types/project";
+import type { EditReply } from "./clipReply";
+import { isPackedEditReply } from "./clipReplyTransport";
 import { dialogOpen } from "./dialog";
 import { holdDocumentWrite } from "./documentAdmission";
 import { store } from "./project";
@@ -22,6 +23,7 @@ type Grant = { request: Check; released?: TerminalEditStamp | null; retry?: bool
 // A granted write survives listener and panel remounts. Only a replacement
 // document or its own completion can retire it, never another client's reply.
 const [grant, setGrant] = createSignal<Grant>();
+const PUBLICATION_GRACE_MS = 100;
 
 function validStamp(s: Partial<TerminalEditStamp>): s is TerminalEditStamp {
   return [s.document_start, s.content_epoch, s.revision].every(n =>
@@ -109,6 +111,12 @@ async function vote(owner: Grant, accept: boolean): Promise<void> {
   if (current() !== owner) return;
   const completed = { ...owner, released };
   setGrant(completed);
+  if (current() !== completed) return;
+  // The backend emits before releasing the permit, but the event and invoke
+  // reply can reach the webview in either order.
+  if (accept && released) {
+    await new Promise<void>(resolve => setTimeout(resolve, PUBLICATION_GRACE_MS));
+  }
   // A publication can retire this read and admit another writer in the same document.
   if (current() !== completed || await refresh(completed) === "superseded") return;
   if (!accept && store.clockTarget().document_start === owner.request.document_start)
@@ -145,18 +153,19 @@ async function answer(request: Check, ready: boolean) {
 }
 
 export interface ExternalProjectChange {
-  snapshot: ProjectSnapshot;
+  snapshot: EditReply;
   replaces_document: boolean;
 }
 
-function newerPublication(next: ProjectSnapshot, queued: ProjectSnapshot): boolean {
+function newerPublication(next: EditReply, queued: EditReply): boolean {
   if (next.revision !== queued.revision) return next.revision > queued.revision;
   if ((next.save_epoch ?? 0) !== (queued.save_epoch ?? 0))
     return (next.save_epoch ?? 0) > (queued.save_epoch ?? 0);
   // An inverse can advance the next edit base without a new revision or save.
-  return !!next.authored && !!queued.authored && next.transaction_id == null &&
+  const packed = isPackedEditReply(next) || isPackedEditReply(queued);
+  return (packed || !!next.authored && !!queued.authored) && next.transaction_id == null &&
     validStamp(next) && validStamp(queued) && next.document_start === queued.document_start &&
-    next.file_path === queued.file_path && next.dsl_source === queued.dsl_source &&
+    next.file_path === queued.file_path && (packed || next.edit_patch || queued.edit_patch || next.dsl_source === queued.dsl_source) &&
     next.content_epoch > queued.content_epoch;
 }
 
@@ -196,7 +205,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
   let unlisten: (() => void) | undefined;
   void listen<ExternalProjectChange>("agent_project_changed", ({ payload }) => {
     if (!alive) return;
-    if (ready) store.applyExternalSnapshot(payload.snapshot, payload.replaces_document);
+    if (ready) void store.applyAgentEditReply(payload.snapshot, { replacesDocument: payload.replaces_document, current: () => alive });
     else if (!pending || newerPublication(payload.snapshot, pending.snapshot)) {
       pending = {
         ...payload,
@@ -221,7 +230,7 @@ export function mountExternalProjectChanges(startupReady: Promise<unknown>): () 
   void startupReady.then(() => {
     if (!alive) return;
     ready = true;
-    if (pending) store.applyExternalSnapshot(pending.snapshot, pending.replaces_document);
+    if (pending) void store.applyAgentEditReply(pending.snapshot, { replacesDocument: pending.replaces_document, current: () => alive });
     pending = undefined;
   }).catch(error => { if (alive) log.warn("project", String(error)); });
   return () => {

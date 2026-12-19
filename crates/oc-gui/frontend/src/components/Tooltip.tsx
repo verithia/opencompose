@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { blockGesture } from "../stores/gesture";
 import { isContextMenuOpen } from "./ContextMenu";
@@ -28,8 +28,8 @@ export interface TooltipAttachment {
 
 interface TooltipState {
   id: string;
-  content: TooltipContent;
-  anchor: Pick<DOMRect, "left" | "top" | "right" | "bottom" | "width" | "height">;
+  content: () => TooltipContent | null | undefined;
+  anchor: Element;
 }
 
 interface TooltipPosition extends TooltipPlacement {
@@ -101,24 +101,13 @@ export function useTooltip(
   const id = `oc-tooltip-${++nextTooltipId}`;
   const delay = options?.delay ?? DEFAULT_DELAY;
 
-  const show = (event: MouseEvent & { currentTarget: Element }) => {
-    const value = content();
-    if (!value) return;
-    showTooltip({ id, content: value, anchor: event.currentTarget.getBoundingClientRect() }, delay);
-  };
-  const showFocused = (event: FocusEvent & { currentTarget: Element }) => {
-    const value = content();
-    if (!value) return;
-    showTooltip({ id, content: value, anchor: event.currentTarget.getBoundingClientRect() }, 0);
-  };
-
   onCleanup(() => hideTooltip(id));
 
   return {
     "aria-describedby": id,
-    onMouseEnter: show,
+    onMouseEnter: event => showTooltip({ id, content, anchor: event.currentTarget }, delay),
     onMouseLeave: () => hideTooltip(id),
-    onFocusIn: showFocused,
+    onFocusIn: event => showTooltip({ id, content, anchor: event.currentTarget }, 0),
     onFocusOut: () => hideTooltip(id),
   };
 }
@@ -178,6 +167,14 @@ function cancelFrame(handle: number): void {
 export function TooltipLayer(): JSX.Element {
   let element: HTMLDivElement | undefined;
   const [position, setPosition] = createSignal<TooltipPosition | null>(null);
+  // Read the live details only for the visible attachment so source edits
+  // and undo can update the card even when the same DOM anchor stays mounted.
+  const visible = createMemo(() => {
+    if (tooltipSuppressed()) return;
+    const state = activeTooltip();
+    const content = state?.content();
+    if (state && content) return { ...state, content };
+  });
 
   // A gesture or an open menu dismisses whatever hover card is already up.
   createEffect(() => {
@@ -187,7 +184,7 @@ export function TooltipLayer(): JSX.Element {
   });
 
   createEffect(() => {
-    const state = activeTooltip();
+    const state = visible();
     setPosition(null);
     if (!state) return;
     let live = true;
@@ -196,7 +193,7 @@ export function TooltipLayer(): JSX.Element {
     // The card's height changes when its rows and fonts finish laying out, so
     // measure after the first paint and keep re-placing while it settles.
     const apply = () => {
-      if (!live || !element || !activeTooltip()) return;
+      if (!live || !element || !state.anchor.isConnected) return;
       const rect = element.getBoundingClientRect();
       const border = Math.max(0, rect.height - element.clientHeight);
       const size = {
@@ -208,8 +205,8 @@ export function TooltipLayer(): JSX.Element {
         width: window.innerWidth || 1024,
         height: window.innerHeight || 768,
       };
-      const placement = placeTooltip(activeTooltip()!.anchor, size, viewport);
-      setPosition({ id: activeTooltip()!.id, ...placement });
+      const placement = placeTooltip(state.anchor.getBoundingClientRect(), size, viewport);
+      setPosition({ id: state.id, ...placement });
     };
     const frame = nextFrame(() => {
       if (!live || !element) return;
@@ -231,7 +228,7 @@ export function TooltipLayer(): JSX.Element {
 
   return (
     <Portal>
-      <Show when={tooltipSuppressed() ? null : activeTooltip()}>
+      <Show when={visible()}>
         {(state) => {
           const placed = () => (position()?.id === state().id ? position() : null);
           return (

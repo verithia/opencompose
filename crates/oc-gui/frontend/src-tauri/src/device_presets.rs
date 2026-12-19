@@ -508,8 +508,8 @@ pub fn delete_device_preset(id: String) -> Result<PresetListing, String> {
     delete(&user_path(), &id)
 }
 
+crate::commands::score_ipc::score_command! {[]
 /// Apply a device preset to an effect slot.
-#[tauri::command]
 pub fn apply_device_preset(
     id: String,
     target: String,
@@ -518,6 +518,7 @@ pub fn apply_device_preset(
     state: State<AppState>,
 ) -> Result<ProjectSnapshot, String> {
     apply_to(&state, &id, &target, effect_index, &device)
+}
 }
 
 #[cfg(test)]

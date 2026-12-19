@@ -4,13 +4,14 @@
  * there; the header shows the space the history occupies and clears older
  * entries on request.
  */
-import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
 import { store } from "../stores/project";
 import { i18n, type I18nKey } from "../stores/i18n";
 import * as api from "../stores/api";
 import type { HistoryFailure, HistoryRefusal, UndoHistoryEntry, UndoScope } from "../stores/api";
 import { authorName, entryText as historyEntryText } from "../stores/historyText";
 import { bytesText } from "../utils/bytesText";
+import { measureHistory } from "../utils/historyTiming";
 import { historyStorage } from "../stores/historyStorage";
 import { confirm } from "../stores/fileDialogs";
 import "./HistoryPanel.css";
@@ -43,12 +44,15 @@ function failureText(reason: HistoryFailure, detail?: string): string {
   return i18n.t(FAILURE_KEYS[reason]);
 }
 
+const timestampOptions: Intl.DateTimeFormatOptions = {
+  month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+};
+
 /** An entry's time in the app's language, not the system's. */
-export function formatTimestamp(timestamp: number): string {
-  if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
-  return new Date(timestamp).toLocaleString(i18n.locale(), {
-    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
+export function formatTimestamp(timestamp: number, formatter?: Intl.DateTimeFormat): string {
+  const date = new Date(timestamp);
+  if (timestamp <= 0 || !Number.isFinite(date.getTime())) return "";
+  return (formatter ?? new Intl.DateTimeFormat(i18n.locale(), timestampOptions)).format(date);
 }
 
 function entryText(entry: UndoHistoryEntry): string {
@@ -56,6 +60,10 @@ function entryText(entry: UndoHistoryEntry): string {
 }
 
 export function HistoryPanel() {
+  const started = performance.now();
+  const switched = performance.getEntriesByName?.("history:switch", "mark").at(-1) as PerformanceMark | undefined;
+  performance.clearMarks?.("history:switch");
+  const format = createMemo(() => new Intl.DateTimeFormat(i18n.locale(), timestampOptions));
   const [keep, setKeep] = createSignal(DEFAULT_KEEP);
   const [clearing, setClearing] = createSignal(false);
   const [report, setReport] = createSignal<string | null>(null);
@@ -63,11 +71,20 @@ export function HistoryPanel() {
   let closed = false;
   onCleanup(() => { closed = true; });
   onMount(() => {
+    measureHistory("mount", started);
+    if (switched) measureHistory("switch-to-mount", switched.startTime, switched.detail);
     onCleanup(store.watchHistory());
-    void historyStorage.refresh();
+    if (typeof requestAnimationFrame === "function") {
+      let frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          measureHistory("first-frame", switched?.startTime ?? started, switched?.detail);
+        });
+      });
+      onCleanup(() => cancelAnimationFrame(frame));
+    }
   });
-  // The size follows the history: a new entry or a reopened project moves it.
-  createEffect(on(() => store.historyView().total, () => void historyStorage.refresh(), { defer: true }));
+  // Revisions can merge into the latest level while growing the journal.
+  createEffect(on(() => [store.documentIdentity().generation, store.documentRevision()], () => void historyStorage.refresh()));
 
   const view = () => store.historyView();
   const hasOlder = () => (view().entries.at(-1)?.index ?? 1) > 1;
@@ -191,7 +208,7 @@ export function HistoryPanel() {
                       )}
                     </For>
                   </span>
-                  <span class="undo-history-time">{formatTimestamp(entry.timestamp)}</span>
+                  <span class="undo-history-time">{formatTimestamp(entry.timestamp, format())}</span>
                   <Show when={!entry.applied}>
                     <span class="undo-history-state">{i18n.t("history.redoAvailable")}</span>
                   </Show>

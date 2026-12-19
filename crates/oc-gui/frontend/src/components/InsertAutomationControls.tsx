@@ -1,3 +1,4 @@
+import { isPackedEditReply } from "../stores/clipReplyTransport";
 import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import * as api from "../stores/api";
 import { i18n } from "../stores/i18n";
@@ -27,8 +28,13 @@ export function InsertAutomationControls(props: Props) {
     props.plugin;
     if (props.authored) {
       props.authored.effect_id;
-      if (props.authored.kind === "clip") props.authored.placement_id;
-      else if (props.authored.kind === "bus") props.authored.bus_id;
+      if (props.authored.kind === "clip") {
+        props.authored.placement_id;
+        props.authored.clip_id;
+        props.authored.instrument_id;
+        props.authored.preset_id;
+        props.authored.output_id;
+      } else if (props.authored.kind === "bus") props.authored.bus_id;
       store.authored();
       store.filePath();
     }
@@ -141,8 +147,10 @@ export function InsertAutomationControls(props: Props) {
         const ok = await store.scopedEdit(store.documentRevision(), submit);
         if (current === generation && !ok) setError(i18n.t("dsl.stale"));
       } else {
-        const snapshot = await submit();
-        if (current === generation) { store.applyAiSnapshot(snapshot); setPick(null); setParameter(null); }
+        const reply = await submit();
+        if (current !== generation) return;
+        if (isPackedEditReply(reply) || reply.edit_patch) setError(i18n.t("dsl.stale"));
+        else { store.applyAiSnapshot(reply); setPick(null); setParameter(null); }
       }
     } catch (reason) {
       if (current === generation) setError(String(reason));

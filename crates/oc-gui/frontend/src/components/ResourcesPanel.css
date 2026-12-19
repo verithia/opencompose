@@ -1,0 +1,189 @@
+.daw-root { --resources-width: var(--track-header-width); }
+
+.clip-resources {
+  display: flex;
+  flex: 0 0 var(--resources-width);
+  box-sizing: border-box;
+  margin-top: var(--ruler-height);
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  border-inline-end: 1px solid var(--border);
+  color: var(--text-primary);
+  background: var(--panel-bg);
+}
+
+.resources-controls {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding: 8px 10px 4px;
+}
+.resources-controls input { flex: 1 1 auto; }
+/* A square icon action that shares the search field's height. */
+.resources-new {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 30px;
+  min-height: 30px;
+  aspect-ratio: 1;
+  padding: 0;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--bg-surface) 76%, var(--accent) 24%);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.resources-new:enabled:hover {
+  background: color-mix(in srgb, var(--bg-surface) 64%, var(--accent) 36%);
+}
+.resources-new:disabled { opacity: .55; cursor: default; }
+
+.clip-resources input,
+.new-clip-dialog input,
+.new-clip-dialog select {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.resources-categories {
+  display: flex;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.resources-categories button {
+  flex: 1 1 auto;
+  padding: 7px 3px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.resources-categories button[aria-pressed="true"] {
+  border-bottom-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.resources-results { flex: 1; min-height: 0; overflow: auto; }
+
+.resources-results p,
+.new-clip-dialog p {
+  margin: 8px 10px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.resource-list-row {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  width: 100%;
+  column-gap: 6px;
+  padding-block: 3px;
+  padding-inline: 5px 8px;
+  border: 0;
+  border-inline-start: 3px solid var(--resource-ink, transparent);
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: start;
+  box-sizing: border-box;
+}
+
+button.resource-list-row:not(:disabled) { cursor: grab; }
+button.resource-list-row:not(:disabled):hover { background: var(--bg-surface); }
+.resource-list-row > svg { color: var(--text-secondary); }
+.resource-list-labels {
+  display: grid;
+  min-width: 0;
+  line-height: 1.2;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+.resource-list-labels > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.resource-list-labels small {
+  color: var(--text-secondary);
+  font-size: calc(var(--font-size-xs) - 1px);
+  line-height: calc(var(--font-size-xs) * 1.2);
+  font-weight: 400;
+}
+
+.resource-sample-heading {
+  margin: 4px 8px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+
+.resource-sample-header,
+.resource-with-action {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.resource-sample-header { flex-wrap: wrap; justify-content: space-between; padding-inline-end: 4px; }
+.resource-with-action > .resource-list-row { min-width: 0; }
+.resource-with-action > .toolbar-btn { margin-inline-end: 4px; }
+button.resource-list-row:not(:disabled)[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--bg-surface) 80%, var(--resource-ink, var(--accent)) 20%);
+}
+/* Hover stays visible on the selected row without hiding the selection. */
+button.resource-list-row:not(:disabled)[aria-pressed="true"]:hover {
+  background: color-mix(in srgb, var(--bg-surface) 68%, var(--resource-ink, var(--accent)) 32%);
+}
+.resource-provider[data-state="needs-setup"] .resource-list-labels small { color: var(--accent); }
+.resource-provider[data-state="unavailable"] { opacity: .6; }
+.resource-list-row[draggable="false"]:enabled { cursor: pointer; }
+
+.clip-resources :is(button, input):focus-visible,
+.new-clip-dialog :is(button, input, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.clip-resources .resources-new:focus-visible {
+  outline-color: var(--text-primary);
+}
+
+.new-clip-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg-void) 60%, transparent);
+}
+
+.new-clip-dialog {
+  width: min(430px, calc(100% - 28px));
+  max-height: calc(100% - 28px);
+  padding: 14px;
+  overflow: auto;
+  box-sizing: border-box;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  background: var(--bg-float);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-elevated);
+}
+
+.new-clip-dialog h2 { margin: 0 0 10px; font-size: var(--font-size-lg); }
+.new-clip-dialog form { display: grid; gap: 10px; }
+.new-clip-dialog label { display: grid; gap: 4px; }
+.new-clip-dialog footer { display: flex; justify-content: flex-end; gap: 8px; }

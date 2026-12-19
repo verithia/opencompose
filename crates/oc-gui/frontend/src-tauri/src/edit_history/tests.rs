@@ -104,6 +104,119 @@ fn journal_appends_truncates_and_reopens_with_its_cursor_and_head() {
 }
 
 #[test]
+fn the_journal_counts_the_bytes_its_directory_holds_without_walking_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let on_disk = |journal: &Journal| crate::project_data::dir_bytes(journal.dir());
+    let mut journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.append(&[entry(1), entry(2), entry(3)]).unwrap();
+    journal.write_state(3, "head three").unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    // A dropped redo branch leaves its lines in the entries file.
+    journal.truncate(1).unwrap();
+    journal.write_state(1, "head one, which is longer").unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.append(&[entry(7), entry(8)]).unwrap();
+    journal
+        .write_marker(&journal::Marker::new(&path, Some("ab".repeat(32))))
+        .unwrap();
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    journal.write_state(3, "h").unwrap();
+    assert_eq!(journal.clear_older(1).unwrap(), 2);
+    assert_eq!(journal.bytes(), on_disk(&journal));
+    let size = journal.bytes();
+    drop(journal);
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(reopened.bytes(), size);
+    assert_eq!(reopened.bytes(), on_disk(&reopened));
+}
+
+#[test]
+fn history_info_reports_the_marker_a_save_records_in_the_open_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    set_tempo(&mut inner, 120.0);
+    inner.sync_history();
+    let path = project_file(dir.path());
+    inner.record_written(&path, Some("cd".repeat(32)));
+    let info = inner.undo.history_info();
+    assert!(info.journaled);
+    assert_eq!(
+        info.bytes,
+        crate::project_data::dir_bytes(&journal::dir_for(&path))
+    );
+}
+
+#[test]
+fn a_window_budgets_encoded_rows_and_keeps_oversize_adjacent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let mut journal = Journal::open(&path).unwrap();
+    let mut large = entry(3);
+    large.forward = vec![1; 8_192];
+    let small = serde_json::to_vec(&entry(1)).unwrap().len() as u64;
+    journal
+        .append(&[entry(1), entry(2), large, entry(4), entry(5)])
+        .unwrap();
+
+    assert_eq!(journal.cursor_window(2, 10, 10, small * 2), 0..3);
+    assert_eq!(journal.cursor_window(3, 10, 10, small * 2), 2..5);
+    assert_eq!(journal.cursor_window(3, 10, 10, 0), 2..4);
+}
+
+#[test]
+fn a_failed_stream_rewinds_rows_already_written_by_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = project_file(dir.path());
+    let mut journal = Journal::open(&path).unwrap();
+    journal.append(&[entry(1)]).unwrap();
+    let entries = journal.dir().join("entries.jsonl");
+    let before = std::fs::metadata(&entries).unwrap().len();
+
+    let stream = [Ok(entry(2)), Err(std::io::Error::other("invalid stream"))];
+    assert!(journal.append_entries(stream).is_err());
+    assert_eq!(std::fs::metadata(&entries).unwrap().len(), before);
+    assert_eq!(journal.len(), 1);
+    journal.append(&[entry(3)]).unwrap();
+    assert_eq!(journal.read_range(0..2).unwrap(), [entry(1), entry(3)]);
+}
+
+#[test]
+fn a_captured_history_page_spans_the_journal_and_memory_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&project_file(dir.path())).unwrap();
+    journal
+        .append(&(1..=200).map(entry).collect::<Vec<_>>())
+        .unwrap();
+    journal.write_state(130, SOURCE).unwrap();
+    let mut stack = UndoStack::new();
+    stack.attach_journal(journal).unwrap();
+    let properties = Default::default();
+
+    // The oldest two entries and newest six entries are outside the window.
+    // A clear rewrites the journal, but an in-flight read owns its file range.
+    let older = stack.capture_history_page(Some(4), 4, &properties).unwrap();
+    let newer = stack.capture_history_page(None, 8, &properties).unwrap();
+    assert_eq!(stack.clear_older(100).unwrap(), 100);
+    for (read, indexes, applied) in [(older, 1..=4, true), (newer, 193..=200, false)] {
+        let page = read.read().unwrap();
+        assert_eq!((page.total, page.applied), (200, 130));
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| (entry.index, entry.timestamp, entry.applied))
+                .collect::<Vec<_>>(),
+            indexes
+                .rev()
+                .map(|index| (index, index as u64 * 10, applied))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
 fn a_failed_index_write_rewinds_the_entries_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = project_file(dir.path());
@@ -726,7 +839,7 @@ fn a_batch_keeps_a_person_edit_between_agent_runs() {
         }
         stack.squash_since(
             batch,
-            old,
+            std::borrow::Cow::Owned(old),
             &project,
             UndoEdit::new("turn", UndoScope::Project).by(agent.clone()),
         );
@@ -1272,11 +1385,15 @@ fn a_history_page_entry_carries_typed_changes_and_no_display_text() {
     let state = opened(dir.path(), SOURCE);
     let mut inner = state.lock_inner();
     set_tempo(&mut inner, 132.0);
-    inner.sync_history();
+    // Reading the live window must not flush or require already synced edits.
+    assert!(inner.undo.is_dirty());
+    let storage_before = inner.undo.history_info().bytes;
     let page = inner
         .undo
         .history_page(None, 64, &inner.project.properties)
         .unwrap();
+    assert!(inner.undo.is_dirty());
+    assert_eq!(inner.undo.history_info().bytes, storage_before);
     let entry = &page.entries[0];
     assert_eq!(
         entry.changes.changes,
@@ -1292,6 +1409,152 @@ fn a_history_page_entry_carries_typed_changes_and_no_display_text() {
         wire["changes"]["changes"],
         serde_json::json!([{"kind": "tempo", "from": 100.0, "to": 132.0}])
     );
+}
+
+fn history_since(inner: &AppStateInner, from: usize, known: &[u64]) -> (Vec<(usize, u64)>, usize) {
+    let (read, kept) = inner
+        .undo
+        .capture_history_since(from, known, &inner.project.properties)
+        .unwrap();
+    let page = read.read().unwrap();
+    assert_eq!(page.total, inner.undo.total_levels());
+    assert_eq!(page.applied, inner.undo.applied_level());
+    let levels = page.entries.iter().map(|e| (e.index, e.id)).collect();
+    (levels, kept)
+}
+
+/// The ids of levels `from..=to`, oldest first, as a view holding them sends.
+fn held(inner: &AppStateInner, from: usize, to: usize) -> Vec<u64> {
+    let page = inner
+        .undo
+        .history_page(Some(to), to + 1 - from, &inner.project.properties)
+        .unwrap();
+    page.entries.iter().rev().map(|entry| entry.id).collect()
+}
+
+#[test]
+fn a_history_update_carries_only_the_levels_a_view_does_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    for step in 0..5 {
+        set_tempo(&mut inner, 101.0 + step as f64);
+    }
+    inner.sync_history();
+    let known = held(&inner, 1, 5);
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 5));
+
+    // A new edit adds one level above the five the view holds.
+    set_tempo(&mut inner, 140.0);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 5);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0].0, 6);
+    assert_eq!(levels[0].1, inner.undo.mark().at.unwrap());
+    let known = held(&inner, 1, 6);
+
+    // An undo or redo changes only the cursor.
+    inner.undo_step().unwrap();
+    inner.undo_step().unwrap();
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 6));
+    inner.redo_step().unwrap();
+    assert_eq!(history_since(&inner, 1, &known), (vec![], 6));
+
+    // An edit below the tip replaces the redo branch.
+    set_tempo(&mut inner, 90.0);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 5);
+    assert_eq!(levels.iter().map(|level| level.0).collect::<Vec<_>>(), [6]);
+    assert_ne!(levels[0].1, known[5]);
+    let known = held(&inner, 1, 6);
+
+    // A merge into the newest level gives it a new id; a view holding only
+    // the newest levels keeps the unchanged ones it has.
+    inner.undo.begin_gesture(UndoScope::Transport);
+    set_tempo(&mut inner, 91.0);
+    set_tempo(&mut inner, 92.0);
+    inner.undo.end_gesture();
+    let (levels, kept) = history_since(&inner, 3, &known[2..]);
+    assert_eq!(kept, 6);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(levels[0].0, 7);
+
+    let known = held(&inner, 3, 7);
+    let (levels, kept) = history_since(&inner, 3, &known);
+    assert_eq!((levels.len(), kept), (0, 7));
+    // A view whose oldest held level changed keeps nothing.
+    let mut stale = known.clone();
+    stale[0] ^= 1;
+    let (levels, kept) = history_since(&inner, 3, &stale);
+    assert_eq!(kept, 2);
+    assert_eq!(
+        levels.iter().map(|level| level.0).collect::<Vec<_>>(),
+        [7, 6, 5, 4, 3]
+    );
+}
+
+#[test]
+fn a_history_update_past_one_page_sends_the_newest_page_and_keeps_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    set_tempo(&mut inner, 101.0);
+    inner.sync_history();
+    let known = held(&inner, 1, 1);
+    let page = crate::state::HISTORY_PAGE;
+    for step in 0..page + 1 {
+        set_tempo(&mut inner, 102.0 + step as f64);
+        if step % 50 == 0 {
+            inner.sync_history();
+        }
+    }
+    let total = inner.undo.total_levels();
+    assert_eq!(total, page + 2);
+    let (levels, kept) = history_since(&inner, 1, &known);
+    assert_eq!(kept, 0);
+    assert_eq!(levels.len(), page);
+    assert_eq!(levels[0].0, total);
+    assert_eq!(levels[page - 1].0, total - page + 1);
+    // Exactly one page of changes still keeps the held levels.
+    let known = held(&inner, total - 9, total);
+    for step in 0..page {
+        set_tempo(&mut inner, 300.0 + step as f64);
+    }
+    inner.sync_history();
+    let (levels, kept) = history_since(&inner, total - 9, &known);
+    assert_eq!((levels.len(), kept), (page, total));
+}
+
+#[test]
+fn a_history_update_compares_held_levels_the_journal_keeps_outside_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = opened(dir.path(), SOURCE);
+    let mut inner = state.lock_inner();
+    let edits = MAX_UNDO + 150;
+    for step in 0..edits {
+        set_tempo(&mut inner, 101.0 + step as f64);
+        if step % 50 == 0 {
+            inner.sync_history();
+        }
+    }
+    inner.sync_history();
+    for _ in 0..MAX_UNDO + 40 {
+        inner.undo_step().unwrap();
+        inner.sync_history();
+    }
+    let total = inner.undo.total_levels();
+    assert!(
+        inner.undo.applied_level() + inner.undo.redo_entries().len() < total - 29,
+        "the newest levels are only on disk"
+    );
+    let known = held(&inner, total - 29, total);
+    assert_eq!(history_since(&inner, total - 29, &known), (vec![], total));
+    let mut stale = known.clone();
+    stale[20] ^= 1;
+    let (levels, kept) = history_since(&inner, total - 29, &stale);
+    assert_eq!(kept, total - 10);
+    assert_eq!(levels.len(), 10);
+    assert_eq!(levels.last().unwrap(), &(total - 9, known[20]));
 }
 
 #[test]
@@ -1563,7 +1826,7 @@ fn level_of_finds_a_mark_on_either_side_of_the_cursor() {
 }
 
 #[test]
-fn entries_between_reads_only_the_requested_applied_levels() {
+fn applied_authors_cover_only_the_requested_applied_levels() {
     for journaled in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut stack = stack(journaled, dir.path());
@@ -1590,45 +1853,63 @@ fn entries_between_reads_only_the_requested_applied_levels() {
         if journaled {
             stack.sync_journal(&oc_dsl::serialize(&project)).unwrap();
         }
-        let entries = stack.entries_between(1, 3, &project.properties).unwrap();
-        assert_eq!(entries.len(), 2);
+        let mut authors = Vec::new();
+        stack
+            .for_each_applied_author(1, 3, |author| authors.push(author.clone()))
+            .unwrap();
         assert_eq!(
-            entries[0].0,
-            Author::Agent {
-                session: Some("s2".into())
-            }
+            authors,
+            [
+                Author::Agent {
+                    session: Some("s2".into())
+                },
+                Author::Agent {
+                    session: Some("s1".into())
+                },
+            ]
         );
-        assert_eq!(
-            entries[0].2.changes,
-            vec![Change::Tempo {
-                from: 110.0,
-                to: 120.0,
-            }]
-        );
-        assert_eq!(
-            entries[1].0,
-            Author::Agent {
-                session: Some("s1".into())
-            }
-        );
-        assert_eq!(
-            entries[1].2.changes,
-            vec![Change::Tempo {
-                from: 120.0,
-                to: 130.0,
-            }]
-        );
-        assert!(stack.entries_between(2, 1, &project.properties).is_err());
-        assert!(stack.entries_between(0, 4, &project.properties).is_err());
+        assert!(stack.for_each_applied_author(2, 1, |_| {}).is_err());
+        assert!(stack.for_each_applied_author(0, 4, |_| {}).is_err());
         stack.undo(&mut project).unwrap();
         if journaled {
             stack.sync_journal(&oc_dsl::serialize(&project)).unwrap();
         }
         assert!(
-            stack.entries_between(0, 3, &project.properties).is_err(),
+            stack.for_each_applied_author(0, 3, |_| {}).is_err(),
             "redo levels are not applied entries"
         );
     }
+}
+
+#[test]
+fn applied_author_scan_spans_disk_and_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&project_file(dir.path())).unwrap();
+    let entries: Vec<_> = (1..=200)
+        .map(|id| {
+            let mut value = entry(id);
+            value.author = Author::Client {
+                owner: format!("author-{id}"),
+            };
+            value
+        })
+        .collect();
+    journal.append(&entries).unwrap();
+    journal.write_state(130, SOURCE).unwrap();
+    let mut stack = UndoStack::new();
+    stack.attach_journal(journal).unwrap();
+    assert!(stack.undo_entries().len() < 130);
+    let mut authors = Vec::new();
+    stack
+        .for_each_applied_author(0, 4, |author| authors.push(author.clone()))
+        .unwrap();
+    assert_eq!(
+        authors,
+        entries[..4]
+            .iter()
+            .map(|entry| entry.author.clone())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

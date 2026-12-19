@@ -16,12 +16,22 @@ export function resetClockBuilds(): void { builds = 0; }
  * the identity is the document revision. */
 const clocks = new WeakMap<ProjectProperties, ProjectClock>();
 
-/** The last segment whose key is at or before `target`; the lists are ascending. */
-function lastAtOrBefore<T>(list: readonly T[], key: (item: T) => number, target: number): T {
-  for (let i = list.length - 1; i >= 0; i--) {
-    if (key(list[i]) <= target) return list[i];
+/** The index just past the matching segments in an ascending list. */
+export function firstAfter<T>(list: readonly T[], key: (item: T) => number, target: number): number {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const middle = low + Math.floor((high - low) / 2);
+    if (key(list[middle]) <= target) low = middle + 1;
+    else high = middle;
   }
-  throw new Error("Invalid clock position");
+  return low;
+}
+
+function lastAtOrBefore<T>(list: readonly T[], key: (item: T) => number, target: number): T {
+  const index = firstAfter(list, key, target);
+  if (index === 0) throw new Error("Invalid clock position");
+  return list[index - 1];
 }
 
 /** Musical-axis companion to Rust ProjectClock. Coordinates are quarter notes;
@@ -91,8 +101,11 @@ export function createProjectClock(properties: ProjectProperties) {
     nonnegative(quarter);
     return lastAtOrBefore(tempos, (t) => t.quarter, quarter).bpm;
   };
-  const tempoChangesBetween = (start: number, end: number) =>
-    tempos.some((segment, i) => i > 0 && segment.quarter > start && segment.quarter < end);
+  const tempoChangesBetween = (start: number, end: number) => {
+    if (!(start < end)) return false;
+    const first = Math.max(1, firstAfter(tempos, segment => segment.quarter, start));
+    return first < tempos.length && tempos[first].quarter < end;
+  };
   builds += 1;
   return { quarterAt, barBeatAt, secondsAt, quarterAtSeconds, meterAtBar, barStartQuarter, tempoAt, tempoChangesBetween };
 }

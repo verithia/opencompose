@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager};
 use oc_dsl::ast::Project;
 use oc_engine::midi::MidiError as CoreMidiError;
 
+use crate::commands::score_ipc::{desktop_score_envelope, score_command};
 use crate::commands::{self, HandoffVersion, ProjectSnapshot};
 use crate::midi_bridge::{
     self, ExportOptions, ExportReport, ImportOptions, ImportResult, ImportStage, ImportSummary,
@@ -121,10 +122,12 @@ impl MidiJobs {
 
 #[derive(Debug, Serialize)]
 /// Result of applying a MIDI import.
-pub struct MidiImportOutcome {
+pub struct MidiImportOutcome<S = ProjectSnapshot> {
     pub summary: ImportSummary,
-    pub snapshot: ProjectSnapshot,
+    pub snapshot: S,
 }
+
+desktop_score_envelope!(MidiImportOutcome { snapshot, summary });
 
 fn project_base(app: &AppHandle) -> Project {
     app.state::<AppState>().lock_inner().project.clone()
@@ -219,7 +222,7 @@ pub async fn midi_import_preview(
     result.map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+score_command! { []
 /// Apply a MIDI import as one undoable edit.
 pub async fn midi_import_apply(
     path: String,
@@ -265,6 +268,7 @@ pub async fn midi_import_apply(
     };
     app.state::<MidiJobs>().finish(&job_id);
     Ok(MidiImportOutcome { summary, snapshot })
+}
 }
 
 #[tauri::command]
@@ -494,7 +498,7 @@ mod tests {
         {
             let mut inner = state.lock_inner();
             inner.project = project;
-            inner.dsl_source = source.to_owned();
+            inner.dsl_source = source.to_owned().into();
             inner.file_path = Some(path.to_path_buf());
         }
         state

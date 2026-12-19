@@ -141,7 +141,7 @@ mod tests {
 
             let lowered_key = format!("fx1.{}", control.key);
             let lane = next
-                .score
+                .prepared_score()
                 .buses
                 .iter()
                 .flat_map(|bus| &bus.automation)
@@ -160,7 +160,7 @@ mod tests {
                 assert_eq!(replaced.document.dormant_hosted_automation.len(), 1);
                 assert!(
                     replaced
-                        .score
+                        .prepared_score()
                         .buses
                         .iter()
                         .all(|bus| bus.automation.is_empty())

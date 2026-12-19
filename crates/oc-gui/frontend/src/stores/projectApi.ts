@@ -1,3 +1,7 @@
+import { scoreEdit, scoreEditPreview, scoreEditTransport } from "./scoreEditApi";
+import type { EditReply } from "./clipReply";
+import { packSourceEdits } from "./clipReplyTransport";
+import type { TextEdit } from "./editSubtree";
 /**
  * Undo history, project open/save, edit preview and DSL commands.
  *
@@ -5,17 +9,18 @@
  * their owners.
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
-import type { TransportSnapshot } from "../types/transport";
-import type { Destination } from "../utils/clipMusic";
+import type { AutomationCurve, ParameterTargetStamp, Project, ProjectSnapshot, RecoveryEntry } from "../types/project";
+import type { Destination, Level, Port } from "../utils/clipMusic";
+import type { Decimal } from "../utils/clipRows";
+import type { InstrumentSource } from "./clipInstruments";
 import { startNativeAudio } from "./webAudioFocus";
 
 import type {
-  HistoryClearOutcome, HistoryInfo, HistoryPage, HistoryStep, UndoGestureToken, UndoScope, UndoState,
+  HistoryClearOutcome, HistoryInfo, HistoryPage, HistoryStep, HistoryUpdate, UndoGestureToken, UndoScope, UndoState,
 } from "../types/undo";
 export type {
   HistoryAuthor, HistoryBrief, HistoryClearOutcome, HistoryFailure, HistoryInfo, HistoryPage, HistoryRefusal,
-  HistoryStep,
+  HistoryStep, HistoryUpdate,
   UndoHistoryEntry, UndoScope, UndoState,
 } from "../types/undo";
 
@@ -24,16 +29,19 @@ export type {
 // ============================================================================
 
 export const historyUndo = (expectedRevision: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_undo", { expectedRevision });
+  invoke<HistoryStep<EditReply>>("history_undo", { expectedRevision });
 export const historyRedo = (expectedRevision: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_redo", { expectedRevision });
+  invoke<HistoryStep<EditReply>>("history_redo", { expectedRevision });
 /** Move the cursor so `level` entries are applied; 0 is before the oldest kept one. */
 export const historyJump = (level: number, expectedRevision: number, expectedTotal: number) =>
-  invoke<HistoryStep<ProjectSnapshot>>("history_jump", { level, expectedRevision, expectedTotal });
+  invoke<HistoryStep<EditReply>>("history_jump", { level, expectedRevision, expectedTotal });
 /** Up to `limit` (at most 64) entries older than level `before`, newest first. */
 export const historyPage = (expectedRevision: number, before?: number, limit?: number) =>
   invoke<HistoryPage>("history_page", { expectedRevision, before: before ?? null, limit: limit ?? null });
-export const historyInfo = () => invoke<HistoryInfo>("history_info");
+/** The levels newer than those a view holds unchanged; `known` lists its ids from level `from` up. */
+export const historySince = (expectedRevision: number, from: number, known: number[]) =>
+  invoke<HistoryUpdate>("history_since", { expectedRevision, from, known });
+export const historyInfo = (expectedRevision: number) => invoke<HistoryInfo>("history_info", { expectedRevision });
 export const historyClearOlder = (
   keep: number, expectedRevision: number, expectedTotal: number, expectedApplied: number,
 ) => invoke<HistoryClearOutcome>("history_clear_older", { keep, expectedRevision, expectedTotal, expectedApplied });
@@ -56,7 +64,41 @@ export const endOwnedUndoGesture = (token: UndoGestureToken) =>
 // ============================================================================
 
 export type ClipBase = { document_start: number; revision: number; content_epoch: number; save_epoch: number; workspace_epoch?: number };
+export type SourcePatch = { base: ClipBase; source_units: number; edits: TextEdit[] };
+
+const sourceArgs = (edit: string | SourcePatch) =>
+  typeof edit === "string" ? { source: edit } : { sourcePatch: { ...edit, edits: packSourceEdits(edit.edits) } };
 export type ClipScope = "linked" | "occurrence";
+export type ClipEditTarget =
+  | { placement_id: number; clip_id: number; scope: ClipScope }
+  | { placement_id?: never; clip_id: number; scope: "definition" };
+
+export function clipEditTarget(clip: number, placement: number | null, scope: ClipScope): ClipEditTarget {
+  return placement === null ? { clip_id: clip, scope: "definition" }
+    : { placement_id: placement, clip_id: clip, scope };
+}
+
+export type ClipCreateSource =
+  | { kind: "track"; position: { kind: "end" } | { kind: "before" | "after"; track: number }; label: string }
+  | { kind: "blank" }
+  | { kind: "reuse"; clip_id: number }
+  | { kind: "instrument"; source: InstrumentSource }
+  | { kind: "automation";
+      target: { MasterMix: { control: "Vol" } } | { BusMix: { bus: string; control: "Vol" } };
+      value: { Level: Level } };
+export interface ClipCreateRequest {
+  base: ClipBase;
+  track_id?: number | null;
+  start?: string;
+  duration?: string;
+  source: ClipCreateSource;
+}
+export interface ClipCreateOutcome {
+  snapshot: EditReply;
+  track_id: number;
+  placement_id: number | null;
+}
+export const clipCreate = (request: ClipCreateRequest) => invoke<ClipCreateOutcome>("clip_create", { request });
 
 /** Create, name and write a project in one command. */
 export const newProjectAt = (path: string, template?: "starter", base?: ClipBase) =>
@@ -66,7 +108,7 @@ export const newProjectAt = (path: string, template?: "starter", base?: ClipBase
 // Edit preview
 // ============================================================================
 
-import type { PreviewSnapshot, PreviewState } from "../types/preview";
+import type { PreviewState } from "../types/preview";
 export type {
   PreviewClipRef,
   PreviewEffectRef,
@@ -77,23 +119,23 @@ export type {
 } from "../types/preview";
 
 export const previewBegin = (newDsl: string, targetPath: string, expectedDsl: string) =>
-  invoke<PreviewSnapshot>("preview_begin", { newDsl, targetPath, expectedDsl });
+  scoreEditPreview("preview_begin", { newDsl, targetPath, expectedDsl });
 export const previewShow = (side: "base" | "proposal") =>
-  invoke<PreviewSnapshot>("preview_show", { side });
-export const previewAccept = () => invoke<ProjectSnapshot>("preview_accept");
-export const previewCancel = () => invoke<ProjectSnapshot>("preview_cancel");
+  scoreEditPreview("preview_show", { side });
+export const previewAccept = () => scoreEdit("preview_accept");
+export const previewCancel = () => scoreEdit("preview_cancel");
 export const previewState = () => invoke<PreviewState | null>("preview_state");
 export const openFile = (path: string, expectedRevision: number, base?: ClipBase) =>
   invoke<ProjectSnapshot>("open_file", { path, expectedRevision, ...(base && { base }) });
 /** Give the project another file; its history and backup move with it. */
-export const moveProject = (to: string, base: ClipBase) => invoke<ProjectSnapshot>("move_project", { to, base });
+export const moveProject = (to: string, base: ClipBase) => invoke<EditReply>("move_project", { to, base });
 export interface SavedFile {
   path: string;
   /** False when the write succeeded but the open document did not accept it. */
   published: boolean;
   save_epoch: number;
   revision: number;
-  snapshot: ProjectSnapshot | null;
+  snapshot: EditReply | null;
 }
 export const saveFile = (path: string | undefined, expectedRevision: number, expectedPath: string | null, expectedSaveEpoch: number) =>
   invoke<SavedFile>("save_file", { path: path ?? null, expectedRevision, expectedPath, expectedSaveEpoch });
@@ -104,11 +146,11 @@ export const prepareQuit = () => invoke<{
   dirty: boolean;
   recording: boolean;
 }>("prepare_quit");
-export const stopRecording = () => invoke<TransportSnapshot>("stop_recording");
+export const stopRecording = () => scoreEditTransport("stop_recording");
 /** Leave the application after the quit prompt was answered. */
 export const quitNow = () => invoke<void>("quit_now");
 export const setTimeSignature = (numerator: number, denominator: number) =>
-  invoke<ProjectSnapshot>("set_time_signature", { numerator, denominator });
+  scoreEdit("set_time_signature", { numerator, denominator });
 export const getProject = () => invoke<ProjectSnapshot>("get_project");
 export type TerminalEditStamp = Pick<ClipBase, "document_start" | "revision" | "content_epoch">;
 export const terminalEditAnswer = (reply: string, accept: boolean) =>
@@ -125,15 +167,15 @@ export const clipProject = (path: string, create: boolean, expectedRevision: num
   invoke<ProjectSnapshot>("clip_project", {
     path, create, expectedRevision, ...(base && { base }), ...(restoreWorkspace && { restoreWorkspace }),
   });
-export const updateClipSource = (source: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("update_clip_source", { source, expectedRevision });
+export const updateClipSource = (edit: string | SourcePatch, expectedRevision: number) =>
+  invoke<EditReply>("update_clip_source", { ...sourceArgs(edit), expectedRevision });
 export type ClockEdit =
   | { kind: "tempo"; tempo: number }
   | { kind: "meter"; numerator: number; denominator: number };
 
 export const clipClock = (request: {
   document_start: number; revision: number; content_epoch: number; save_epoch: number; edit: ClockEdit;
-}) => invoke<ProjectSnapshot>("clip_clock", { request });
+}) => invoke<EditReply>("clip_clock", { request });
 
 export type DetectorReceiver =
   | { kind: "master"; effect_id: number }
@@ -141,24 +183,73 @@ export type DetectorReceiver =
   | { kind: "clip"; clip_id: number; instrument_id: number; output_id?: number | null; preset_id: number; effect_id: number };
 export type BusTarget = { kind: "master" } | { kind: "bus"; bus_id: number } | { kind: "new_bus"; name: string }
   | { kind: "detector"; receiver: DetectorReceiver; input: number; port_label: string };
-export type OutputAction = { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
-  | { kind: "remove"; index: number };
-export type OutputEdit = {
-  placement_id: number; clip_id: number; instrument_id: number; output_id?: number; scope: ClipScope; action: OutputAction;
+export type EffectSetting = { kind: "bypass"; value: boolean } | { kind: "factor"; value: number };
+export type EffectAction =
+  | { kind: "append_effect"; preset_id: number; device: "gain" | "compression" }
+  | { kind: "effect"; preset_id: number; effect_id: number; setting: EffectSetting };
+export type OutputAction = EffectAction | { kind: "add"; to: BusTarget } | { kind: "retarget"; index: number; to: BusTarget }
+  | { kind: "remove"; index: number } | { kind: "level"; index: number; db: number } | { kind: "gain"; db: number };
+type OutputTarget = ClipEditTarget & { instrument_id: number; output_id?: number };
+export type OutputEdit = OutputTarget & {
+  action: OutputAction;
 };
 
 export type SampleSettingNumber = "gain_db" | "speed" | "stretch" | "pitch_st" | "source_tempo" | "formant";
 export type SampleSettingFlag = "reverse" | "keep_pitch" | "preserve_formants" | "tempo_follow" | "invert" | "bypass_processing";
-export type SampleSettingChanges = Partial<Record<SampleSettingNumber, number> & Record<SampleSettingFlag, boolean>>;
-export type SampleSettingsEdit = {
-  placement_id: number; clip_id: number; scope: ClipScope; changes: SampleSettingChanges;
-};
+/** `source_tempo: null` clears a set tempo back to unset. */
+export type SampleSettingChanges = Partial<Record<Exclude<SampleSettingNumber, "source_tempo">, number>
+  & { source_tempo: number | null } & Record<SampleSettingFlag, boolean>>;
+export type SampleSettingsEdit = ClipEditTarget & { changes: SampleSettingChanges };
 
 export const editSampleSettings = (base: ClipBase, request: SampleSettingsEdit) =>
-  invoke<ProjectSnapshot>("clip_sample_settings", { request: { base, ...request } });
+  invoke<EditReply>("clip_sample_settings", { request: { base, ...request } });
+
+export type AutomationSeconds = Decimal | { exact_mantissa: string; scale: number };
+export type AuthoredAutomationValue =
+  | { Number: number }
+  | { Level: Level }
+  | { Hertz: number }
+  | { Kilohertz: number }
+  | { Seconds: AutomationSeconds }
+  | { Semitones: number }
+  | { Cents: number }
+  | { TruePeak: number }
+  | { Bool: boolean }
+  | { Symbol: string }
+  | { Text: string }
+  | { Ratio: [number, number] }
+  | { Band: { gain: Level; frequency: { Hertz: number } | { Kilohertz: number } } };
+
+export type ClipAutomationShape = {
+  curve: AutomationCurve | null;
+  curvature?: number | null;
+  tension?: number | null;
+  bezier?: [number, number, number, number] | null;
+};
+export type ClipAutomationChange =
+  | { action: "insert"; position: string; value: AuthoredAutomationValue; shape?: ClipAutomationShape }
+  | { action: "update"; point_id: number; position?: string; value?: AuthoredAutomationValue; shape?: ClipAutomationShape }
+  | { action: "delete"; point_id: number };
+export type ClipAutomationEdit = ClipEditTarget & { change: ClipAutomationChange; timing_placement_id?: number };
+
+export const editClipAutomation = (base: ClipBase, request: ClipAutomationEdit) =>
+  invoke<EditReply>("clip_automation_points", { request: { base, ...request } });
 
 export const editOutput = (base: ClipBase, request: OutputEdit) =>
-  invoke<ProjectSnapshot>("clip_edit_output", { request: { base, ...request } });
+  invoke<EditReply>("clip_edit_output", { request: { base, ...request } });
+
+/** One instrument output, addressed by its definition. */
+export type MixerOutput = { clip_id: number; instrument_id: number; output_id: number | null };
+export type MixerInputSource = { kind: "bus"; bus_id: number } | { kind: "sample"; clip_id: number }
+  | ({ kind: "instrument" } & MixerOutput);
+/** Every mixer fader edits one of these nodes: its own gain or one incoming send. */
+export type MixerNode = { kind: "master" } | MixerInputSource;
+export type MixerNodeEdit = {
+  node: MixerNode;
+  change: { kind: "gain"; db: number } | { kind: "input"; source: MixerInputSource; index: number; db: number };
+};
+export const editMixerNode = (base: ClipBase, request: MixerNodeEdit) =>
+  invoke<EditReply>("clip_edit_mixer_node", { request: { base, ...request } });
 
 type RouteRefusal = "duplicate" | "feedback" | "needs_output_facts" | null;
 export type BusRouteOption = { to: Extract<BusTarget, { kind: "master" | "bus" }>; refusal: RouteRefusal };
@@ -167,20 +258,30 @@ export type DetectorRouteOption = {
   slot: number; label: string; refusal: RouteRefusal;
 };
 export type RouteOptions = { choices: BusRouteOption[]; detectors: DetectorRouteOption[] };
-export type RouteOptionsRequest = Omit<OutputEdit, "action"> & { replace?: number };
+export type RouteOptionsRequest = OutputTarget & { replace?: number };
 export const clipRouteOptions = (base: ClipBase, request: RouteOptionsRequest) =>
   invoke<{ base: ClipBase } & RouteOptions>("clip_route_options", { request: { base, ...request } });
+
+export type OutputPortRequest = { slot: number; preset_id: number; selectors: Port[] };
+export type OutputPortFacts = { base: ClipBase; presets: { preset_id: number; ports: { selector: Port; number: number }[] }[] };
+export const readOutputPorts = (base: ClipBase, presets: OutputPortRequest[]) =>
+  invoke<OutputPortFacts>("clip_read_output_ports", { request: { base, presets } });
 
 export const clipDetectorPorts = (base: ClipBase, receiver: DetectorReceiver) =>
   invoke<string[]>("clip_detector_ports", { request: { base, receiver } });
 
 type ClipNoteKey = { pitch: number } | { pad: string };
 export type ClipNoteUpdate = { pitch?: number; pad?: string; start?: string; duration?: string; velocity?: number };
+type ClipNoteMemberUpdate = { action: "update"; event_id: number; member: number } & ClipNoteUpdate;
+type ClipNoteInsert = { action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey;
+// A batch appends its inserts after the edited events, in request order.
+export type ClipNoteMemberChange = ClipNoteMemberUpdate | { action: "delete"; event_id: number; member: number } | ClipNoteInsert;
 export type ClipNoteChange =
   | { action: "channel"; channel: number | null }
   | { action: "delete"; event_id: number }
-  | ({ action: "insert"; start: string; duration: string; velocity: number } & ClipNoteKey)
-  | ({ action: "update"; event_id: number; member: number } & ClipNoteUpdate);
+  | ClipNoteInsert
+  | ClipNoteMemberUpdate
+  | { action: "batch"; changes: ClipNoteMemberChange[] };
 
 export type LabelEdit =
   | { action: "track_name" | "placement_name" | "clip_name"; id: number; name: string }
@@ -188,20 +289,30 @@ export type LabelEdit =
   | { action: "track_mute" | "placement_mute"; id: number; muted: boolean };
 
 export const clipLabel = (base: ClipBase, edit: LabelEdit) =>
-  invoke<ProjectSnapshot>("clip_label", { base, edit });
+  invoke<EditReply>("clip_label", { base, edit });
+export const clipTrackSolo = (base: ClipBase, track: number, enabled: boolean) =>
+  invoke<number[]>("clip_track_solo", { base, track, enabled });
 
-export const editClipNote = (base: ClipBase, request: {
-  placement_id: number; instrument_id: number; scope: ClipScope; change: ClipNoteChange;
-}) => invoke<ProjectSnapshot>("clip_notes", { base, request });
+export const editClipNote = (base: ClipBase, target: ClipEditTarget, instrument_id: number, change: ClipNoteChange) => {
+  const address = target.scope === "definition" ? target : { placement_id: target.placement_id, scope: target.scope };
+  return invoke<EditReply & {
+    /** Sorted pre-edit slots of events physically removed from this instrument. */
+    retired_event_slots?: number[];
+  }>("clip_notes", { base, request: { ...address, instrument_id, change } });
+};
 
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("clip_operation", {
+  invoke<EditReply>("clip_operation", {
     request: { action: "move", placement_id: placement, track_id: track, start, expected_revision: expectedRevision },
   });
+export const trimPlacement = (placement: number, edge: "start" | "end", position: string, expectedRevision: number) =>
+  invoke<EditReply>("clip_operation", {
+    request: { action: "trim", placement_id: placement, edge, position, expected_revision: expectedRevision },
+  });
 export const makePlacementUnique = (placement: number, name: string, expectedRevision: number) =>
-  invoke<ProjectSnapshot>("clip_operation", {
+  invoke<EditReply>("clip_operation", {
     request: { action: "make_unique", placement_id: placement, name, expected_revision: expectedRevision },
   });
-export const updateDsl = (source: string) => invoke<ProjectSnapshot>("update_dsl", { source });
+export const updateDsl = (edit: string | SourcePatch) => invoke<EditReply>("update_dsl", sourceArgs(edit));
 export const previewDrumPad = (presetName: string, note: number, velocity: number | undefined, startPaused: boolean) =>
   startNativeAudio(() => invoke<void>("preview_drum_pad", { presetName, note, velocity: velocity ?? null, startPaused }));

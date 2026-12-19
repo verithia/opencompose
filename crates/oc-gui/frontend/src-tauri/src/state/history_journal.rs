@@ -16,7 +16,7 @@ use super::{
     AppStateInner, HISTORY_PAGE, MAX_UNDO, NEXT_ENTRY_ID, UndoEdit, UndoEntry, UndoHistoryEntry,
     UndoScope, UndoStack, entry_changes,
 };
-use crate::edit_history::journal::{self, Journal, StoredEntry};
+use crate::edit_history::journal::{self, Journal, JournalRange, StoredEntry};
 use crate::edit_history::{
     Author, Brief, EditCause, HistoryMark, MAX_OUTSIDE_COUNT, MAX_OUTSIDE_ENTRIES, OutsideChanges,
     OutsideEntry,
@@ -26,6 +26,7 @@ use crate::project_ownership::ProjectLease;
 
 /// Entries a window reload keeps below the cursor; the rest stay on disk.
 const WINDOW_BELOW: usize = 2 * HISTORY_PAGE;
+const WINDOW_BYTES_PER_SIDE: u64 = 32 * 1024 * 1024;
 
 /// Why a history operation was refused.
 #[derive(Debug)]
@@ -133,6 +134,38 @@ pub struct HistoryPage {
     pub journaled: bool,
 }
 
+/// A bounded view of the live window and any older or newer journal rows it
+/// does not hold. Resolving it does not need the project lock.
+pub(crate) struct HistoryPageRead {
+    page: HistoryPage,
+    start: usize,
+    below: Option<JournalRange>,
+    window: Vec<StoredEntry>,
+    above: Option<JournalRange>,
+    properties: ProjectProperties,
+}
+
+impl HistoryPageRead {
+    pub(crate) fn read(self) -> Result<HistoryPage, HistoryError> {
+        let mut page = self.page;
+        page.entries = self
+            .below
+            .into_iter()
+            .flat_map(JournalRange::entries)
+            .chain(self.window.into_iter().map(Ok))
+            .chain(self.above.into_iter().flat_map(JournalRange::entries))
+            .enumerate()
+            .map(|(offset, entry)| {
+                entry.map(|entry| {
+                    page_entry(self.start + offset, page.applied, entry, &self.properties)
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        page.entries.reverse();
+        Ok(page)
+    }
+}
+
 /// Where the history lives and what it occupies.
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryInfo {
@@ -140,6 +173,8 @@ pub struct HistoryInfo {
     pub applied: usize,
     pub journaled: bool,
     pub bytes: u64,
+    /// The periodic journal writer still has changes to commit.
+    pub pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -152,11 +187,11 @@ fn millis(time: SystemTime) -> u64 {
 
 /// The stored form: patches in their forward orientation, whichever side of
 /// the cursor the entry is on.
-fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry {
+fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry<&[u8]> {
     let (forward, inverse) = if redo_side {
-        (entry.inverse.clone(), entry.forward.clone())
+        (entry.inverse.as_slice(), entry.forward.as_slice())
     } else {
-        (entry.forward.clone(), entry.inverse.clone())
+        (entry.forward.as_slice(), entry.inverse.as_slice())
     };
     StoredEntry {
         id: entry.id,
@@ -169,7 +204,8 @@ fn stored(entry: &UndoEntry, redo_side: bool) -> StoredEntry {
     }
 }
 
-fn from_stored(entry: StoredEntry, redo_side: bool) -> UndoEntry {
+fn from_stored(mut entry: StoredEntry, redo_side: bool) -> UndoEntry {
+    entry.forward = super::clip_document::window_patch(entry.forward);
     let (forward, inverse) = if redo_side {
         (entry.inverse, entry.forward)
     } else {
@@ -188,6 +224,34 @@ fn from_stored(entry: StoredEntry, redo_side: bool) -> UndoEntry {
     }
 }
 
+/// The live clip window retains reversible patches. Checkpoint sidecars are
+/// on-disk recovery data and have a separate bound when the window is loaded.
+fn live_clip_window_len(entries: &[UndoEntry], bytes: u64) -> usize {
+    let mut total = 0u64;
+    entries
+        .iter()
+        .rev()
+        .take(MAX_UNDO)
+        .enumerate()
+        .take_while(|(index, entry)| {
+            let author_bytes = match &entry.author {
+                Author::Agent { session: Some(id) } | Author::Client { owner: id } => id.capacity(),
+                _ => 0,
+            };
+            for size in [
+                std::mem::size_of::<UndoEntry>(),
+                entry.forward.capacity(),
+                entry.inverse.capacity(),
+                entry.tag.capacity(),
+                author_bytes,
+            ] {
+                total = total.saturating_add(size as u64);
+            }
+            *index == 0 || total <= bytes
+        })
+        .count()
+}
+
 fn page_entry(
     position: usize,
     applied: usize,
@@ -196,6 +260,7 @@ fn page_entry(
 ) -> UndoHistoryEntry {
     UndoHistoryEntry {
         index: position + 1,
+        id: entry.id,
         changes: entry_changes(&entry.forward, &entry.inverse, properties),
         cause: entry.cause,
         author: entry.author,
@@ -269,26 +334,37 @@ impl UndoStack {
             .find(|&level| self.id_at_level(level - 1) == Some(id))
     }
 
-    /// The applied entries in `from_level..to_level`, oldest first, as the
-    /// author, cause and typed changes each one describes.
-    pub fn entries_between(
+    /// Visit applied authors oldest first without decoding their edit patches.
+    pub(crate) fn for_each_applied_author(
         &self,
         from_level: usize,
         to_level: usize,
-        properties: &ProjectProperties,
-    ) -> Result<Vec<(Author, EditCause, oc_dsl::change::ChangeSet)>, String> {
+        mut visit: impl FnMut(&Author),
+    ) -> Result<(), String> {
         let applied = self.applied_level();
         if from_level > to_level || to_level > applied {
             return Err("The requested history levels are not applied".into());
         }
-        (from_level..to_level)
-            .map(|position| {
-                let (author, cause, forward, inverse) = self
-                    .applied_entry_at(position)
-                    .ok_or_else(|| "An applied history entry could not be read".to_string())?;
-                Ok((author, cause, entry_changes(&forward, &inverse, properties)))
-            })
-            .collect()
+        let disk_end = to_level.min(self.below);
+        if from_level < disk_end {
+            let journal = self
+                .journal
+                .as_ref()
+                .ok_or("The history journal is missing")?;
+            for start in (from_level..disk_end).step_by(HISTORY_PAGE) {
+                let end = (start + HISTORY_PAGE).min(disk_end);
+                let range = journal
+                    .capture_range(start..end)
+                    .map_err(|err| err.to_string())?;
+                for author in range.authors() {
+                    visit(&author.map_err(|err| err.to_string())?);
+                }
+            }
+        }
+        for position in from_level.max(self.below)..to_level {
+            visit(&self.undo[position - self.below].author);
+        }
+        Ok(())
     }
 
     /// Where a zero-based position in the whole history lives.
@@ -563,10 +639,34 @@ impl UndoStack {
         self.dirty = true;
     }
 
+    /// Only entries after this prefix may receive new checkpoint bytes.
+    /// Appending and checkpoint preparation must agree even after a partial write.
+    fn journal_prefix(&self) -> usize {
+        let Some(journal) = &self.journal else {
+            return 0;
+        };
+        let base = self.below.min(journal.len());
+        self.undo
+            .iter()
+            .chain(self.redo.iter().rev())
+            .enumerate()
+            .take_while(|(offset, entry)| journal.id_at(base + offset) == Some(entry.id))
+            .count()
+    }
+
     /// Write the window's changes and the cursor to the journal, then move
     /// entries beyond the window out of memory. `head` is the document text at
     /// the cursor. Nothing leaves memory unless its write succeeded.
     pub(crate) fn sync_journal(&mut self, head: &str) -> Result<(), HistoryError> {
+        self.sync_document(head, None)
+    }
+
+    fn sync_document(
+        &mut self,
+        source: &str,
+        clip: Option<&super::clip_document::ClipDocument>,
+    ) -> Result<(), HistoryError> {
+        let common = self.journal_prefix();
         let Some(journal) = self.journal.as_mut() else {
             return Ok(());
         };
@@ -579,6 +679,14 @@ impl UndoStack {
         let undo = &self.undo;
         let redo = &self.redo;
         let window = undo.len() + redo.len();
+        let mut checkpoints = clip
+            .map(|doc| {
+                super::clip_document::Checkpoints::new(
+                    doc, source, undo, redo, journal, base, common,
+                )
+            })
+            .transpose()
+            .map_err(restore_text)?;
         let at = |offset: usize| -> (&UndoEntry, bool) {
             if offset < undo.len() {
                 (&undo[offset], false)
@@ -586,30 +694,74 @@ impl UndoStack {
                 (&redo[redo.len() - 1 - (offset - undo.len())], true)
             }
         };
-        let mut common = 0;
-        while common < window && journal.id_at(base + common) == Some(at(common).0.id) {
-            common += 1;
+        let mut head = None;
+        if common == window {
+            head = checkpoints
+                .take()
+                .map(|writer| writer.head())
+                .transpose()
+                .map_err(restore_text)?;
         }
         if !(common == window && journal.len() == base + common + self.above) {
-            journal.truncate(base + common).map_err(io_text)?;
-            self.above = 0;
-            let fresh: Vec<StoredEntry> = (common..window)
-                .map(|offset| {
-                    let (entry, redo_side) = at(offset);
-                    stored(entry, redo_side)
+            let pending = (common..window).map(|offset| {
+                let (entry, redo_side) = at(offset);
+                let row = stored(entry, redo_side);
+                let forward = match &mut checkpoints {
+                    Some(writer) => writer
+                        .forward(base + offset + 1, row.id, row.forward, row.inverse)
+                        .map_err(std::io::Error::other)?,
+                    None => std::borrow::Cow::Borrowed(row.forward),
+                };
+                // Finish the cursor while a failure can still leave the entire
+                // previous index intact, including its redo entries.
+                if offset + 1 == window {
+                    head = checkpoints
+                        .take()
+                        .map(|writer| writer.head())
+                        .transpose()
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(StoredEntry {
+                    forward,
+                    inverse: std::borrow::Cow::Borrowed(row.inverse),
+                    id: row.id,
+                    at_ms: row.at_ms,
+                    cause: row.cause,
+                    author: row.author,
+                    scopes: row.scopes,
                 })
-                .collect();
-            journal.append(&fresh).map_err(io_text)?;
+            });
+            journal
+                .append_after(pending, |journal| {
+                    super::clip_document::protect_clip_branch(journal, base + common)
+                        .map_err(std::io::Error::other)?;
+                    journal.truncate(base + common)?;
+                    self.above = 0;
+                    Ok(())
+                })
+                .map_err(io_text)?;
         }
+        let applied = base + undo.len();
         journal
-            .write_state(base + undo.len(), head)
+            .write_state(applied, head.as_deref().unwrap_or(source))
             .map_err(io_text)?;
-        let excess = self.undo.len().saturating_sub(MAX_UNDO);
+        let kept = if clip.is_some() {
+            applied - live_clip_window_len(undo, WINDOW_BYTES_PER_SIDE)
+                ..applied + live_clip_window_len(redo, WINDOW_BYTES_PER_SIDE)
+        } else {
+            journal.cursor_window(
+                applied,
+                undo.len().min(MAX_UNDO),
+                redo.len().min(MAX_UNDO),
+                WINDOW_BYTES_PER_SIDE,
+            )
+        };
+        let excess = kept.start - base;
         if excess > 0 {
             self.undo.drain(..excess);
             self.below += excess;
         }
-        let excess = self.redo.len().saturating_sub(MAX_UNDO);
+        let excess = self.redo.len() - (kept.end - applied);
         if excess > 0 {
             self.redo.drain(..excess);
             self.above += excess;
@@ -624,19 +776,25 @@ impl UndoStack {
         let journal = self.journal.as_ref().ok_or(HistoryError::NotJournaled)?;
         let len = journal.len();
         let applied = applied.min(len);
-        let low = applied.saturating_sub(WINDOW_BELOW);
-        let high = (applied + HISTORY_PAGE).min(len);
-        let older = journal.read_range(low..applied).map_err(io_text)?;
-        let newer = journal.read_range(applied..high).map_err(io_text)?;
-        self.undo = older
-            .into_iter()
-            .map(|entry| from_stored(entry, false))
-            .collect();
-        self.redo = newer
-            .into_iter()
+        let kept =
+            journal.cursor_window(applied, WINDOW_BELOW, HISTORY_PAGE, WINDOW_BYTES_PER_SIDE);
+        let low = kept.start;
+        let high = kept.end;
+        let older = journal.capture_range(low..applied).map_err(io_text)?;
+        let newer = journal.capture_range(applied..high).map_err(io_text)?;
+        let undo = older
+            .entries()
+            .map(|entry| entry.map(|entry| from_stored(entry, false)))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io_text)?;
+        let redo = newer
+            .entries()
             .rev()
-            .map(|entry| from_stored(entry, true))
-            .collect();
+            .map(|entry| entry.map(|entry| from_stored(entry, true)))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(io_text)?;
+        self.undo = undo;
+        self.redo = redo;
         self.below = low;
         self.above = len - high;
         self.merge_base = None;
@@ -650,13 +808,16 @@ impl UndoStack {
     pub(super) fn restore_from_journal(
         &mut self,
         level: usize,
-        project: &mut Project,
-    ) -> Result<Option<String>, HistoryError> {
+        project: &Project,
+    ) -> Result<(Option<String>, Project), HistoryError> {
         if self.is_dirty() {
             return Err(HistoryError::NotSynced);
         }
         let journal = self.journal.as_ref().ok_or(HistoryError::NotJournaled)?;
         let current = self.below + self.undo.len();
+        if current.max(level) > journal.len() {
+            return Err(restore_text("History position out of range".into()));
+        }
         let mut candidate = project.clone();
         let decode = |bytes: &[u8]| {
             compressed::decode_patch(bytes).map_err(|reason| {
@@ -668,14 +829,20 @@ impl UndoStack {
         if level < current {
             let mut end = current;
             while end > level {
-                let start = end.saturating_sub(HISTORY_PAGE).max(level);
-                let entries = journal.read_range(start..end).map_err(io_text)?;
+                let range = journal.cursor_window(
+                    end,
+                    (end - level).min(HISTORY_PAGE),
+                    0,
+                    WINDOW_BYTES_PER_SIDE,
+                );
+                let start = range.start;
+                let entries = journal.capture_range(range).map_err(io_text)?;
                 let patches = entries
-                    .iter()
+                    .entries()
                     .rev()
-                    .map(|entry| decode(&entry.inverse))
+                    .map(|entry| decode(&entry.map_err(io_text)?.inverse))
                     .collect::<Result<Vec<_>, _>>()?;
-                diff::apply_patches(&mut candidate, &patches).map_err(|reason| {
+                candidate = diff::apply_owned_patches(candidate, &patches).map_err(|reason| {
                     restore_text(format!("could not restore history: {reason}"))
                 })?;
                 end = start;
@@ -683,13 +850,19 @@ impl UndoStack {
         } else {
             let mut start = current;
             while start < level {
-                let end = (start + HISTORY_PAGE).min(level);
-                let entries = journal.read_range(start..end).map_err(io_text)?;
+                let range = journal.cursor_window(
+                    start,
+                    0,
+                    (level - start).min(HISTORY_PAGE),
+                    WINDOW_BYTES_PER_SIDE,
+                );
+                let end = range.end;
+                let entries = journal.capture_range(range).map_err(io_text)?;
                 let patches = entries
-                    .iter()
-                    .map(|entry| decode(&entry.forward))
+                    .entries()
+                    .map(|entry| decode(&entry.map_err(io_text)?.forward))
                     .collect::<Result<Vec<_>, _>>()?;
-                diff::apply_patches(&mut candidate, &patches).map_err(|reason| {
+                candidate = diff::apply_owned_patches(candidate, &patches).map_err(|reason| {
                     restore_text(format!("could not restore history: {reason}"))
                 })?;
                 start = end;
@@ -697,43 +870,106 @@ impl UndoStack {
         }
         self.reload_window(level)?;
         self.dirty = true;
-        *project = candidate;
-        Ok(self.undo.last().map(|entry| entry.tag.clone()))
+        Ok((self.undo.last().map(|entry| entry.tag.clone()), candidate))
     }
 
-    /// Up to `limit` (at most one page) entries older than level `before`,
-    /// newest first. With a journal the window must be synced. Only the
-    /// returned entries decode their patches.
+    /// Capture up to one page. New and merged entries come from the live
+    /// window even if the periodic writer has yet to commit them.
+    pub(crate) fn capture_history_page(
+        &self,
+        before: Option<usize>,
+        limit: usize,
+        properties: &ProjectProperties,
+    ) -> Result<HistoryPageRead, HistoryError> {
+        let total = self.total_levels();
+        let end = before.unwrap_or(total).min(total);
+        let start = end.saturating_sub(limit.clamp(1, HISTORY_PAGE));
+        self.capture_history_levels(start..end, properties)
+    }
+
+    /// Capture the entries a History view no longer has: every level above
+    /// the ones it holds unchanged. `known` lists the ids the view holds from
+    /// level `from` upward. An entry never keeps its id when its content
+    /// changes (a merge takes a fresh one), so an equal id is an equal entry.
+    /// More than one page of changes captures the newest page and keeps none.
+    pub(crate) fn capture_history_since(
+        &self,
+        from: usize,
+        known: &[u64],
+        properties: &ProjectProperties,
+    ) -> Result<(HistoryPageRead, usize), HistoryError> {
+        let total = self.total_levels();
+        let base = from.saturating_sub(1).min(total);
+        let matched = known
+            .iter()
+            .take(total - base)
+            .enumerate()
+            .take_while(|&(offset, &id)| self.id_at_level(base + offset) == Some(id))
+            .count();
+        let kept = if from == 0 { 0 } else { base + matched };
+        if total - kept > HISTORY_PAGE {
+            let read = self.capture_history_levels(total - HISTORY_PAGE..total, properties)?;
+            return Ok((read, 0));
+        }
+        Ok((self.capture_history_levels(kept..total, properties)?, kept))
+    }
+
+    /// Capture the zero-based positions `start..end`, newest first once read.
+    fn capture_history_levels(
+        &self,
+        std::ops::Range { start, end }: std::ops::Range<usize>,
+        properties: &ProjectProperties,
+    ) -> Result<HistoryPageRead, HistoryError> {
+        let total = self.total_levels();
+        let applied = self.applied_level();
+        let journal_range = |from, to| {
+            (from < to)
+                .then(|| {
+                    self.journal
+                        .as_ref()
+                        .ok_or(HistoryError::NotJournaled)?
+                        .capture_range(from..to)
+                        .map_err(io_text)
+                })
+                .transpose()
+        };
+        let window_end = applied + self.redo.len();
+        let window = (start.max(self.below)..end.min(window_end))
+            .map(|position| {
+                if position < applied {
+                    stored(&self.undo[position - self.below], false).into_owned()
+                } else {
+                    stored(&self.redo[window_end - 1 - position], true).into_owned()
+                }
+            })
+            .collect();
+        Ok(HistoryPageRead {
+            start,
+            below: journal_range(start, end.min(self.below))?,
+            window,
+            above: journal_range(start.max(window_end), end)?,
+            properties: properties.clone(),
+            page: HistoryPage {
+                entries: Vec::new(),
+                total,
+                applied,
+                journaled: self.journal.is_some(),
+            },
+        })
+    }
+
+    #[cfg(test)]
     pub fn history_page(
         &self,
         before: Option<usize>,
         limit: usize,
         properties: &ProjectProperties,
     ) -> Result<HistoryPage, HistoryError> {
-        let total = self.total_levels();
-        let applied = self.applied_level();
-        let end = before.unwrap_or(total).min(total);
-        let start = end.saturating_sub(limit.clamp(1, HISTORY_PAGE));
-        let entries = match self.journal.as_ref() {
-            Some(journal) => journal
-                .read_range(start..end)
-                .map_err(io_text)?
-                .into_iter()
-                .enumerate()
-                .map(|(offset, entry)| page_entry(start + offset, applied, entry, properties))
-                .rev()
-                .collect(),
-            None => {
-                let all = self.history(properties);
-                all[start..end].iter().rev().cloned().collect()
-            }
-        };
-        Ok(HistoryPage {
-            entries,
-            total,
-            applied,
-            journaled: self.journal.is_some(),
-        })
+        self.capture_history_page(before, limit, properties)?.read()
+    }
+
+    pub(crate) fn history_storage_path(&self) -> Option<&Path> {
+        self.journal.as_ref().map(Journal::dir)
     }
 
     pub fn history_info(&self) -> HistoryInfo {
@@ -742,10 +978,10 @@ impl UndoStack {
             applied: self.applied_level(),
             journaled: self.journal.is_some(),
             bytes: self.journal.as_ref().map(Journal::bytes).unwrap_or(0),
+            pending: self.journaled() && self.is_dirty(),
             path: self
-                .journal
-                .as_ref()
-                .map(|journal| journal.dir().display().to_string()),
+                .history_storage_path()
+                .map(|path| path.display().to_string()),
         }
     }
 
@@ -766,6 +1002,12 @@ impl UndoStack {
         }
         let journal = self.journal.as_mut().expect("the journal was checked");
         let applied = journal.applied();
+        if journal.len().saturating_sub(keep).min(applied) > 0
+            && let Some(head) = super::clip_document::recoverable_branch_head(journal, applied)
+                .map_err(restore_text)?
+        {
+            journal.write_state(applied, &head).map_err(io_text)?;
+        }
         let dropped = journal.clear_older(keep).map_err(io_text)?;
         self.reload_window(applied - dropped)?;
         self.dirty = false;
@@ -860,9 +1102,11 @@ impl AppStateInner {
             return Ok(());
         }
         if let Some(doc) = &self.authored {
-            let head =
-                super::clip_document::encode_head(doc, &self.dsl_source).map_err(restore_text)?;
-            self.undo.sync_journal(&head)?;
+            if !self.undo.is_dirty() && self.undo.journal.as_ref().and_then(Journal::head).is_some()
+            {
+                return Ok(());
+            }
+            self.undo.sync_document(&self.dsl_source, Some(doc))?;
         } else {
             self.undo.sync_journal(&self.dsl_source)?;
         }
@@ -925,8 +1169,10 @@ impl AppStateInner {
             && file_sha.is_some()
             && file_sha == crate::project_data::content_sha256_bytes(self.dsl_source.as_bytes())
         {
-            self.saved_clip
-                .replace(file_sha.clone().map(|hash| (path.clone(), hash)));
+            self.saved_clip.record(
+                file_sha.clone().map(|hash| (path.clone(), hash)),
+                self.authored.as_ref().and_then(|doc| doc.source_key()),
+            );
         }
         let dir = journal::dir_for(&path);
         let has_history = match journal::recover_owner(&dir) {
@@ -975,13 +1221,13 @@ impl AppStateInner {
         };
         let typed = journal
             .head()
-            .filter(|head| head.starts_with(super::clip_document::HEAD_PREFIX));
+            .filter(|head| super::clip_document::typed_head(head));
         if typed.is_some() && self.authored.is_none() {
             log::warn!("[history] opening a score leaves the clip journal untouched");
             return;
         }
         if self.authored.is_some() {
-            let saved = typed.map(super::clip_document::decode_head);
+            let saved = typed.map(|head| super::clip_document::journal_head(&journal, head));
             if let Err(error) = self.undo.attach_journal(journal) {
                 log::warn!("[history] {error}");
                 self.undo.clear();
@@ -989,6 +1235,14 @@ impl AppStateInner {
             }
             match saved.map_or_else(|| self.undo.clip_head(), |result| result.map(Some)) {
                 Ok(Some(head)) if head.source == self.dsl_source => {
+                    let head = match head.into_prepared() {
+                        Ok(head) => head,
+                        Err(reason) => {
+                            log::warn!("[history] {reason}");
+                            return;
+                        }
+                    };
+                    self.dsl_source = head.source;
                     self.authored = Some(head.document);
                     if let Some(doc) = &mut self.authored {
                         doc.project.revision = self.revision;
@@ -1062,7 +1316,13 @@ impl AppStateInner {
     /// document lock, so the marker write cannot race a history rewrite.
     pub(crate) fn record_written(&mut self, path: &std::path::Path, sha256: Option<String>) {
         let dir = journal::dir_for(path);
-        if let Err(error) = journal::Marker::new(path, sha256).write(&dir) {
+        let marker = journal::Marker::new(path, sha256);
+        // The open journal keeps its own byte count, so it writes its marker.
+        let written = match self.undo.journal.as_mut() {
+            Some(journal) if journal.dir() == dir => journal.write_marker(&marker),
+            _ => marker.write(&dir).map(drop),
+        };
+        if let Err(error) = written {
             log::warn!("[history] cannot record {}: {error}", path.display());
         }
     }
@@ -1104,6 +1364,35 @@ impl AppStateInner {
 mod tests {
     use super::*;
     use crate::project_data::{content_sha256, content_sha256_bytes};
+
+    #[test]
+    fn live_clip_window_does_not_charge_checkpoint_sidecars() {
+        let root = tempfile::tempdir().unwrap();
+        let _history = journal::test_root(root.path().join("history"));
+        let mut journal = Journal::open(&root.path().join("project.ocp")).unwrap();
+        let entries = (1..=3)
+            .map(|id| UndoEntry {
+                id,
+                author: Author::Person,
+                cause: EditCause::Edit,
+                forward: vec![1; 64],
+                inverse: vec![2; 64],
+                tag: String::new(),
+                scopes: Default::default(),
+                timestamp: UNIX_EPOCH,
+            })
+            .collect::<Vec<_>>();
+        let bytes = (3 * (std::mem::size_of::<UndoEntry>() + 128)) as u64;
+        let mut durable = entries
+            .iter()
+            .map(|entry| stored(entry, false).into_owned())
+            .collect::<Vec<_>>();
+        durable[1].forward.resize(bytes as usize * 2, 0);
+        journal.append(&durable).unwrap();
+        assert_eq!(journal.cursor_window(3, 3, 0, bytes), 2..3);
+        assert_eq!(live_clip_window_len(&entries, bytes), 3);
+        assert_eq!(live_clip_window_len(&entries, 1), 1);
+    }
 
     #[test]
     fn history_attachment_reuses_verified_bytes_without_hashing_the_file_again() {

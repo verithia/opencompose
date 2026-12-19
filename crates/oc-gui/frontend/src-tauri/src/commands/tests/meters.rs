@@ -30,7 +30,7 @@ fn state_with_stream() -> std::sync::Arc<AppState> {
     {
         let mut inner = state.lock_inner();
         inner.project = oc_dsl::parse(PROJECT).unwrap();
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
         inner.audio.sample_rate = 8_000;
         inner.audio.render_thread = Some(crate::render_thread::RenderThreadHandle::spawn(8_000));
         inner

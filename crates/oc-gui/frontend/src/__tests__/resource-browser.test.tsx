@@ -12,6 +12,8 @@ import { ResourceBrowser } from "../components/ResourceBrowser";
 import { store } from "../stores/project";
 import { i18n } from "../stores/i18n";
 import { pluginStore } from "../stores/pluginStore";
+import { Toolbar } from "../components/Toolbar";
+import { openProviderSearch, providerSearchRequest } from "../stores/clipResources";
 
 const PROVIDERS = [
   {
@@ -183,6 +185,26 @@ describe("the resource browser", () => {
     fireEvent.keyDown(close, { key: "Escape" });
     expect(container.querySelector(".resource-browser")).toBeNull();
     expect(opener).toHaveFocus();
+  });
+
+  it("opens a Resources provider on its sample search and returns focus to the row", async () => {
+    const backend = invokeMock.getMockImplementation()!;
+    const commons = { ...PROVIDERS[0], id: "commons", label: "Commons" };
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) =>
+      cmd === "sample_market_providers" ? [...PROVIDERS, commons] : backend(cmd, args));
+    const { container, getByRole } = render(() => <><button>Commons row</button><Toolbar /></>);
+    const row = getByRole("button", { name: "Commons row" });
+    row.focus();
+    openProviderSearch("commons", row);
+    await vi.waitFor(() => expect(container.querySelector('[data-tab="samples"]')).toHaveAttribute("aria-selected", "true"));
+    fireEvent.input(container.querySelector(".sample-market-search")!, { target: { value: "break" } });
+    fireEvent.submit(container.querySelector(".sample-market-header")!);
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledWith("sample_market_search",
+      { args: expect.objectContaining({ query: "break", providers: ["commons"] }) }));
+    fireEvent.click(container.querySelector(".resource-browser-close")!);
+    expect(container.querySelector(".resource-browser")).toBeNull();
+    expect(providerSearchRequest()).toBeUndefined();
+    await vi.waitFor(() => expect(row).toHaveFocus());
   });
 
   it("offers the three tabs and opens on the plugin list", async () => {

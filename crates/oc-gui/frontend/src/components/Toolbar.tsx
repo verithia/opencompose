@@ -1,3 +1,5 @@
+import { ResourcesToggle } from "./ResourcesPanel";
+import { closeProviderSearch, providerSearchRequest } from "../stores/clipResources";
 /**
  * Main application toolbar — transport, file ops, tempo, panels.
  *
@@ -137,15 +139,9 @@ export function Toolbar() {
     store.adoptPunch(store.transport().punch);
   });
 
-  const recordDisabled = () =>
-    recordStore.pending() || (!recordStore.armed() && recordStore.disabledReason() !== null);
   const recordReason = () => {
     if (recordStore.pending()) return "";
     return recordStore.disabledReason() ?? (recordStore.armed() ? "" : i18n.t("toolbar.recordArmFirst"));
-  };
-  const toggleRecording = () => {
-    if (recordStore.recording()) void recordStore.stop();
-    else void recordStore.start();
   };
 
   // The punch fields show the live range, and a default one before it is set.
@@ -254,9 +250,13 @@ export function Toolbar() {
 
   const closePreferences = () => preferencesUi.close();
 
+  // A Resources provider row opens Browse on that provider's sample search.
+  createEffect(on(providerSearchRequest, request => { if (request) setBrowseOpen(true); }));
+  createEffect(on(browseOpen, open => { if (!open) closeProviderSearch(); }, { defer: true }));
   const closeBrowse = () => {
+    const from = providerSearchRequest()?.from;
     setBrowseOpen(false);
-    queueMicrotask(() => browseButtonRef?.focus());
+    queueMicrotask(() => (from?.isConnected ? from : browseButtonRef)?.focus());
   };
 
   return (
@@ -348,6 +348,7 @@ export function Toolbar() {
             </div>
           </Show>
         </div>
+        <Show when={store.authored() && !workspaceStore.startSurface()}><ResourcesToggle /></Show>
       </div>
 
       <div class="toolbar-separator" />
@@ -406,8 +407,8 @@ export function Toolbar() {
           classList={{ active: recordStore.recording() }}
           aria-pressed={recordStore.recording()}
           aria-label={i18n.t("toolbar.record")}
-          disabled={recordDisabled()}
-          onClick={toggleRecording}
+          disabled={!recordStore.canToggle()}
+          onClick={recordStore.toggle}
           {...useTooltip(() => recordReason() || i18n.t("toolbar.record"))}
         >
           <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor">
@@ -421,6 +422,7 @@ export function Toolbar() {
           <button
             class="toolbar-btn text-btn record-stop"
             aria-label={i18n.t("toolbar.recordStop")}
+            disabled={recordStore.pending()}
             onClick={() => void recordStore.stop()}
           >
             {i18n.t("toolbar.recordStop")}
@@ -867,7 +869,7 @@ export function Toolbar() {
     </div>
 
     <PreferencesHost onClose={closePreferences} />
-    <ResourceBrowser open={browseOpen()} onClose={closeBrowse} />
+    <ResourceBrowser open={browseOpen()} provider={providerSearchRequest()?.provider} onClose={closeBrowse} />
 
     <WindowControls />
     </div>

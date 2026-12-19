@@ -2,15 +2,16 @@
 mod replace;
 
 use super::{
-    clip_scoped::{self, Base, Ids, Scope, body},
-    shared::{ProjectSnapshot, run_blocking},
+    clip_reply::EditReply,
+    clip_scoped::{self, Base, Ids, Scope},
+    shared::run_blocking,
 };
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
     authored::{
-        ClipId, DeviceKind, InstrumentDefinition, InstrumentId, Pad, PlacementId, PresetDefinition,
-        PresetId, PresetSource, Project,
+        ClipContent, ClipId, DefinitionSlot, DeviceKind, InstrumentDefinition, InstrumentId, Pad,
+        PlacementId, PresetDefinition, PresetId, PresetSource, Project,
     },
 };
 use oc_host::{PluginCategory, PluginFormat, PluginInfo};
@@ -21,7 +22,7 @@ use std::{collections::HashSet, path::Path};
 #[serde(deny_unknown_fields)]
 pub(crate) struct AddInstrument {
     base: Base,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     scope: Scope,
     source: Source,
@@ -29,7 +30,7 @@ pub(crate) struct AddInstrument {
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Source {
+pub(super) enum Source {
     Reuse {
         preset_id: PresetId,
     },
@@ -43,6 +44,17 @@ enum Source {
         plugin_id: String,
         inventory_stamp: Option<u64>,
     },
+}
+
+impl Source {
+    pub(super) fn inventory_stamp(&self) -> Option<u64> {
+        match self {
+            Self::Plugin {
+                inventory_stamp, ..
+            } => *inventory_stamp,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -167,7 +179,7 @@ fn plugin_section(
     )
 }
 
-fn stale_inventory() -> Issue {
+pub(super) fn stale_inventory() -> Issue {
     Issue::refusal(
         "clip.instrument_source_stale",
         "The plugin inventory changed. Select the instrument again.",
@@ -247,9 +259,9 @@ fn available<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
     }
 }
 
-fn add(
+pub(super) fn add(
     project: &mut Project,
-    clip: ClipId,
+    definition: DefinitionSlot,
     ids: &mut Ids,
     source: Source,
     font: Option<&Path>,
@@ -262,7 +274,7 @@ fn add(
                 .find(|p| p.id == preset_id)
                 .map(|p| p.name.clone())
                 .ok_or_else(unavailable)?;
-            return append(project, clip, ids, preset);
+            return append(project, definition, ids, preset);
         }
         Source::Synth {} => (
             "OpenSynth".into(),
@@ -321,22 +333,35 @@ fn add(
     };
     let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
     let id = PresetId(ids.next()?);
-    append(project, clip, ids, name.clone())?;
-    project.presets.push(PresetDefinition {
-        id,
-        name,
-        source: new.1,
-        create_from: None,
-        state: None,
-        bend_range: None,
-        params: vec![],
-        effects: vec![],
-    });
+    append(project, definition, ids, name.clone())?;
+    project
+        .presets
+        .push(oc_dsl::authored::Shared::new(PresetDefinition {
+            id,
+            name,
+            source: new.1,
+            create_from: None,
+            state: None,
+            bend_range: None,
+            params: vec![],
+            effects: vec![],
+        }));
     Ok(())
 }
 
-fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) -> Result<(), Issue> {
-    let clip = body(project, clip)?;
+fn append(
+    project: &mut Project,
+    definition: DefinitionSlot,
+    ids: &mut Ids,
+    preset: String,
+) -> Result<(), Issue> {
+    let ClipContent::Instrument(clip) = &mut definition
+        .get_mut(project)
+        .ok_or_else(clip_scoped::target)?
+        .content
+    else {
+        return Err(clip_scoped::target());
+    };
     let name = available(
         &preset,
         clip.instruments.iter().map(|part| part.name.as_str()),
@@ -357,7 +382,7 @@ fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) ->
 pub(crate) async fn clip_replace_preset(
     request: replace::Request,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     replace::apply(&state, request).await
 }
 
@@ -365,29 +390,26 @@ pub(crate) async fn clip_replace_preset(
 pub(crate) async fn clip_add_instrument(
     request: AddInstrument,
     state: tauri::State<'_, AppState>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<EditReply, Issue> {
     apply(&state, request).await
 }
 
-async fn apply(state: &AppState, request: AddInstrument) -> Result<ProjectSnapshot, Issue> {
+async fn apply(state: &AppState, request: AddInstrument) -> Result<EditReply, Issue> {
     let font = state.lock_inner().audio.soundfont_path.clone();
-    let stamp = match &request.source {
-        Source::Plugin {
-            inventory_stamp, ..
-        } => *inventory_stamp,
-        _ => None,
-    };
+    let stamp = request.source.inventory_stamp();
     clip_scoped::edit_if(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Add instrument",
-        move |project, clip, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(clip_scoped::target());
-            }
-            add(project, clip, ids, request.source, font.as_deref())
+        move |project, _, ids, _| {
+            add(
+                project,
+                ids.selected_definition_slot()?,
+                ids,
+                request.source,
+                font.as_deref(),
+            )
         },
         move |_| {
             stamp

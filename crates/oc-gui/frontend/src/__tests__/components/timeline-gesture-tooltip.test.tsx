@@ -131,7 +131,7 @@ afterEach(() => {
 
 describe("hover tooltip during a block gesture", () => {
   it("hides from pointer-down through the drop and returns on the next hover", async () => {
-    const { container, clip, state } = await mountWithClip();
+    const { container, clip } = await mountWithClip();
     vi.useFakeTimers();
     hover(clip);
     expect(tooltip()).toBeTruthy();
@@ -147,7 +147,7 @@ describe("hover tooltip during a block gesture", () => {
     expect(tooltip()).toBeNull();
 
     vi.useRealTimers();
-    await vi.waitFor(() => expect(state.tracks[0].clips[0].time_range.start)
+    await vi.waitFor(() => expect(store.project.tracks[0].clips[0].time_range.start)
       .toMatchObject({ bar: 1, beat: 3, subdivision: 0 }));
     vi.useFakeTimers();
     const moved = container.querySelector(".clip-block") as HTMLElement;
@@ -158,7 +158,7 @@ describe("hover tooltip during a block gesture", () => {
   });
 
   it("stays hidden while the right edge is resized and returns afterwards", async () => {
-    const { container, clip, state } = await mountWithClip();
+    const { container, clip } = await mountWithClip();
     vi.useFakeTimers();
     hover(clip);
     expect(tooltip()).toBeTruthy();
@@ -172,7 +172,7 @@ describe("hover tooltip during a block gesture", () => {
     expect(tooltip()).toBeNull();
 
     vi.useRealTimers();
-    await vi.waitFor(() => expect(state.tracks[0].clips[0].time_range.end)
+    await vi.waitFor(() => expect(store.project.tracks[0].clips[0].time_range.end)
       .toMatchObject({ bar: 2, beat: 1, subdivision: 0 }));
     vi.useFakeTimers();
     const resized = container.querySelector(".clip-block") as HTMLElement;

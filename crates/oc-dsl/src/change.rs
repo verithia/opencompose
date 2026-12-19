@@ -22,6 +22,9 @@ use crate::ast::{
 use crate::diff::{Mutation, OrderChange, OrderedList, Side, SubtreeChange};
 use crate::timing::ProjectClock;
 
+mod authored;
+pub use authored::{describe_authored, describe_authored_edit};
+
 /// Largest number of facts one change set carries.
 pub const MAX_CHANGES: usize = 8;
 
@@ -291,6 +294,34 @@ impl ChangeSet {
     pub fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.more == 0
     }
+
+    fn empty() -> Self {
+        Self {
+            changes: Vec::new(),
+            more: 0,
+        }
+    }
+
+    fn record(&mut self, change: impl FnOnce() -> Change) {
+        if self.changes.len() < MAX_CHANGES {
+            self.changes.push(change());
+        } else {
+            self.omit(1);
+        }
+    }
+
+    fn omit(&mut self, count: usize) {
+        self.more = self.more.saturating_add(count_u32(count));
+    }
+
+    fn bounded(mut self) -> Self {
+        self.omit(self.changes.len().saturating_sub(MAX_CHANGES));
+        self.changes.truncate(MAX_CHANGES);
+        for change in &mut self.changes {
+            change.clip(MAX_FACT_TEXT_CHARS);
+        }
+        self
+    }
 }
 
 /// Describe the edit between a forward and inverse patch.
@@ -447,15 +478,11 @@ fn describe_in(context: &Context, mutations: &[Mutation]) -> ChangeSet {
         describe_mutation(context, mutation, &renames, &mut out);
     }
 
-    let more = out.len().saturating_sub(MAX_CHANGES);
-    out.truncate(MAX_CHANGES);
-    for change in &mut out {
-        change.clip(MAX_FACT_TEXT_CHARS);
-    }
     ChangeSet {
         changes: out,
-        more: count_u32(more),
+        more: 0,
     }
+    .bounded()
 }
 
 fn clip_text(text: &mut String, max: usize) {
@@ -1974,6 +2001,19 @@ fn inline_containers_differ(before: &[PatternDef], after: &[PatternDef]) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_changes_count_omitted_facts_without_materializing_them() {
+        let mut changes = ChangeSet::empty();
+        for _ in 0..MAX_CHANGES {
+            changes.record(|| Change::ProjectSettings);
+        }
+        changes.record(|| panic!("omitted fact"));
+        assert_eq!(changes.changes.len(), MAX_CHANGES);
+        assert_eq!(changes.more, 1);
+        changes.omit(usize::MAX);
+        assert_eq!(changes.bounded().more, u32::MAX);
+    }
 
     #[test]
     fn many_identical_renames_describe_each_rename() {

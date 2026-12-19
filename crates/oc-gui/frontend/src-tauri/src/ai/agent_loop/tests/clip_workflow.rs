@@ -48,10 +48,14 @@ impl Fake {
         let definition = tool_registry::panel_tool(tool).map_err(failure)?;
         tool_registry::validate_args(&definition, args).map_err(failure)?;
         let id = ToolId::parse(tool).unwrap();
-        let mut value = if id == ToolId::TransactionBegin {
-            crate::agent_api::transaction_begin(state, None, &self.owner()).map_err(failure)?
+        let mut dispatched = if id == ToolId::TransactionBegin {
+            crate::agent_api::transaction_begin(state, None, &self.owner())
+                .map_err(failure)?
+                .into()
         } else if id == ToolId::TransactionRollback {
-            crate::agent_api::transaction_rollback(state, &self.owner()).map_err(failure)?
+            crate::agent_api::transaction_rollback(state, &self.owner())
+                .map_err(failure)?
+                .into()
         } else if id == ToolId::AuditionRange {
             let request = RangeRequest {
                 start_s: args["start"].as_f64(),
@@ -69,6 +73,7 @@ impl Fake {
                 )
                 .map_err(failure)?
             )
+            .into()
         } else if id == ToolId::RenderRange {
             let request = RangeRequest {
                 start_s: args["start"].as_f64(),
@@ -84,14 +89,12 @@ impl Fake {
                 )
                 .map_err(failure)?
             )
+            .into()
         } else {
-            clips::dispatch(state, id, args, &self.owner()).unwrap()
+            clips::dispatch_with_changes(state, id, args, &self.owner(), true).unwrap()
         };
-        crate::project_persist::after_tool(state, tool, &mut value);
-        Ok(Dispatched {
-            value,
-            changes: None,
-        })
+        crate::project_persist::after_tool(state, tool, &mut dispatched.value);
+        Ok(dispatched)
     }
     fn queue(&self, id: &str, tool: &str, args: Value) {
         let mut message = round(&[(id, tool)]);
@@ -132,6 +135,28 @@ fn open(path: &Path, create: bool) -> AppState {
     .unwrap();
     drop(inner);
     state
+}
+
+#[test]
+fn panel_warning_cursor_counts_the_candidate_once() {
+    let fake = Fake::clip_fixture();
+    let mut next = String::from("@preset p | source: vst3, plugin: \"instrument\"\n");
+    for i in 0..50 {
+        next.push_str(&format!(
+            "@clip c{i} | length: 257/256q\n  - i | preset: p\n    C4 q\n  - i.Snare\n"
+        ));
+    }
+    next.push_str("@track t\n  clip: c0 [0 - 1]\n");
+    fake.edit_clip("edit", &next);
+    block_on(fake.run(SessionPermission::Write));
+    let reply = &fake.results()[0].1;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert!(reply["warning_count"].as_u64().unwrap() >= 50);
+    assert_eq!(
+        reply["next_warning_offset"],
+        reply["warnings"].as_array().unwrap().len()
+    );
+    assert!(reply["playback_gap"].is_object(), "{reply}");
 }
 
 #[test]
@@ -621,6 +646,143 @@ fn discovered_sample_pitch_and_crop_distinguish_renderable_audio_from_authored_s
 }
 
 #[test]
+fn autoreview_checks_and_can_undo_a_clip_write_at_the_same_revision() {
+    for intervening_edit in [false, true] {
+        let fake = Fake::clip_fixture();
+        let state = fake.clips.as_ref().unwrap();
+        let (before, placement) = {
+            let inner = state.lock_inner();
+            let placement = inner.authored.as_ref().unwrap().project.tracks[0].placements[0].id;
+            (Document::capture(&inner), placement)
+        };
+        fake.queue(
+            "reviewed",
+            "clip_operation",
+            json!({
+                "action": "mute",
+                "placement_id": placement.0,
+                "expected_revision": before.revision,
+                "expected_content_epoch": before.epoch,
+            }),
+        );
+        let newer = SOURCE.replace("C4 q", "E4 q");
+        {
+            let mut world = fake.world();
+            world.clip_review_error = true;
+            world.clip_edit_during_review = intervening_edit.then(|| newer.clone());
+        }
+
+        let outcome = block_on(fake.run(SessionPermission::Autoreview));
+        assert!(!outcome.failed, "{outcome:?}");
+        let reviewed = fake.world().clip_reviewed.clone();
+        assert_eq!(reviewed.len(), 1);
+        assert_eq!(reviewed[0].revision, before.revision);
+        assert_ne!(reviewed[0].epoch, before.epoch);
+        assert_ne!(reviewed[0].dsl, before.dsl);
+        let result = &fake.results()[0].1;
+        assert_eq!(result["errors"], json!(["bad"]));
+
+        let inner = state.lock_inner();
+        if intervening_edit {
+            assert!(result.get("undone").is_none());
+            assert_eq!(inner.dsl_source, newer);
+            assert_eq!(inner.undo.applied_level(), 1);
+        } else {
+            assert_eq!(result["undone"], true);
+            assert_eq!(inner.dsl_source, SOURCE);
+            assert_eq!(inner.undo.applied_level(), 0);
+        }
+    }
+}
+
+#[test]
+fn approved_clip_proposal_and_review_reuse_the_checked_source() {
+    let fake = Fake::clip_fixture();
+    let state = fake.clips.as_ref().unwrap();
+    let owner = fake.owner();
+    let before = Document::capture(&state.lock_inner());
+    let replacement = SOURCE.replace("C4 q", "D4 q");
+    let prepared = clips::prepare_proposal(state, "project", &replacement, &before, &owner)
+        .unwrap_or_else(|issue| panic!("{}", issue.message));
+    let expected = {
+        let mut inner = state.lock_inner();
+        inner
+            .begin_transaction("approval".into(), owner.clone())
+            .unwrap();
+        Document::capture(&inner)
+    };
+
+    let work = oc_dsl::probe::scope();
+    let applied = prepared.apply(state, &expected).unwrap();
+    assert_eq!(applied.document.dsl, replacement);
+    assert!(
+        commands::reviewed_edit_errors(state, &before.dsl, &applied.document, &owner)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(work.counts().parses, 0);
+    assert_eq!(work.counts().lowerings, 0);
+    drop(work);
+
+    let mut stale = applied.document.clone();
+    stale.epoch = stale.epoch.map(|epoch| epoch ^ 1);
+    let work = oc_dsl::probe::scope();
+    assert!(
+        commands::reviewed_edit_errors(state, &before.dsl, &stale, &owner)
+            .unwrap()
+            .is_empty()
+    );
+    if oc_dsl::probe::ENABLED {
+        assert!(work.counts().parses > 0);
+    }
+    drop(work);
+
+    let mut detached = applied.document;
+    detached.dsl = "@invalid_declaration".into();
+    assert!(
+        !commands::reviewed_edit_errors(state, &before.dsl, &detached, &owner)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_replaced_batch_cannot_apply_an_approved_clip_proposal() {
+    let fake = Fake::clip_fixture();
+    let state = fake.clips.as_ref().unwrap();
+    let owner = fake.owner();
+    let before = {
+        let mut inner = state.lock_inner();
+        inner
+            .begin_transaction("first".into(), owner.clone())
+            .unwrap();
+        Document::capture(&inner)
+    };
+    let prepared = clips::prepare_proposal(
+        state,
+        "project",
+        &SOURCE.replace("C4 q", "D4 q"),
+        &before,
+        &owner,
+    )
+    .unwrap_or_else(|issue| panic!("{}", issue.message));
+    let replacement_batch = {
+        let mut inner = state.lock_inner();
+        inner.commit_transaction().unwrap();
+        inner.begin_transaction("second".into(), owner).unwrap();
+        Document::capture(&inner)
+    };
+    assert_ne!(before.transaction_id, replacement_batch.transaction_id);
+    assert_eq!(before.revision, replacement_batch.revision);
+    assert_eq!(before.epoch, replacement_batch.epoch);
+    assert_eq!(before.dsl, replacement_batch.dsl);
+    assert!(prepared.apply(state, &replacement_batch).is_err());
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, SOURCE);
+    assert_eq!(inner.undo.applied_level(), 0);
+}
+
+#[test]
 fn a_move_during_approval_survives_the_pending_agent_replacement() {
     let fake = Fake::clip_fixture();
     let state = fake.clips.as_ref().unwrap();
@@ -635,27 +797,28 @@ fn a_move_during_approval_survives_the_pending_agent_replacement() {
         track_count: 1,
     };
     drop(inner);
+    let prepared = clips::prepare_proposal(
+        state,
+        "project",
+        &SOURCE.replace("C4", "G4"),
+        &expected,
+        &fake.owner(),
+    )
+    .unwrap_or_else(|issue| panic!("{}", issue.message));
+    assert_eq!(prepared.original_text(), SOURCE);
     let answer = clips::dispatch(state, ToolId::ClipOperation, &args, "desktop").unwrap();
     let mut inner = state.lock_inner();
     assert_eq!(answer["ok"], true, "{answer}");
     let moved = inner.dsl_source.clone();
     assert_ne!(moved, SOURCE);
+    assert_eq!(prepared.original_text(), SOURCE);
     inner
         .begin_transaction("approval".into(), fake.owner())
         .unwrap();
     let mut pending = expected;
     pending.transaction_id = inner.transaction.as_ref().map(|tx| tx.id);
     drop(inner);
-    assert!(
-        clips::apply_proposal(
-            state,
-            "project",
-            &SOURCE.replace("C4", "G4"),
-            &pending,
-            &fake.owner()
-        )
-        .is_err()
-    );
+    assert!(prepared.apply(state, &pending).is_err());
     let mut inner = state.lock_inner();
     inner.commit_transaction().unwrap();
     assert_eq!(inner.dsl_source, moved);

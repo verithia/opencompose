@@ -1980,14 +1980,14 @@ fn notes_to_phrase(
         playlist_lane: None,
         name,
         channel: None,
-        controllers: Vec::new(),
+        controllers: Default::default(),
         pedals: Vec::new(),
         hairpins: Vec::new(),
         time_range: Some(TimeRange {
             start: BarBeat::new(1, 1, 0),
             end: BarBeat::new(end_bar, 1, 0),
         }),
-        events,
+        events: events.into(),
     })
 }
 

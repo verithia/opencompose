@@ -85,13 +85,265 @@ checks the selected folder and its identity before restoring it. Directory
 listing runs separately and the store ignores replies for an earlier
 document or folder. Recent entries never broaden a conversation scope.
 
-The clip editor keeps the selection by placement, instrument and output.
+The clip editor keeps the selection by clip, optional placement, instrument
+and output.
+The note roll selects notes only on request and names a group by event and
+chord member. Each gesture or key becomes one note request for the
+chosen instrument, so one revision and one undo step. A batch can update,
+delete and insert members; its inserts follow the edited events in request
+order. The roll previews a gesture while an earlier request is in flight and
+queues the result. The queued request is built from the published notes when
+its turn comes, and a refusal drops the requests queued behind it.
 History and attached edits use the reconciled IDs in the published document.
-The editor resolves those IDs against the timeline rows. Changing a preset
+The project store indexes the timeline rows by placement and clip. Explicit
+selections in the timeline and editor record the most recent use of each clip
+for the open document. Resources uses that order for search. The editor stores
+one tab per opened clip in opening order, with a separate focus order for
+choosing the next tab on close. It mounts only rows near its viewport, its
+focused row and its tab target. Closing changes selection only. Reconciliation
+follows the placement through an edit, falls back to another placement of
+the same clip and keeps the shared definition open for editing if no placement
+survives. Closing the last tab clears the selection. A click highlights a row
+in Resources. Double-click or **Enter** opens a named clip's shared definition
+regardless of placement. A drop or explicit add action requests placement.
+The panel opts in to bounded empty-query browsing of the local sample
+catalogue. A visited category stays mounted while hidden, so its folder and
+provider queries run once; a credential change refreshes providers. Every
+surface that places a local file records it in one recency list. A provider row
+hands its ID to Browse, which opens the market search restricted to it. Sample
+add replies carry `placement_id`, so the editor opens the exact placement
+instead of matching a track name. Changing a preset
 uses the scoped edit owner to validate the base, isolate an occurrence when
 requested and publish one history entry. The command checks the old preset
 identity, pad mapping, output compatibility and control targets. The shared
 publication check rejects a new playback gap.
+
+## Desktop edit publications
+
+A piano roll erase can remove an event, keep a rest to advance the cursor or
+preserve a chord with fewer members. For an inferred clip, the editor uses
+`InstrumentClip::visit_event_ends` to check whether a generated rest sets the
+clip length. A successful note edit reports the sorted pre-edit indices of
+removed events as `retired_event_slots`. This lets the roll follow a surviving
+note across placement isolation when its ID changes. Selection and queued
+gestures share this mapping. A missing or ambiguous target stops the gesture.
+
+Clip renaming can affect several owners. The editor reuses the original
+syntax tree only when the installed reader matches the source and the
+session covers the project. Cold edits parse that source. Both paths check
+the rewritten source against the edited project and refresh playback because
+clip names can appear in generated track keys.
+
+`commands::clip_reply` builds `EditReply` for desktop mutations, history steps
+and attached agent updates.
+An edit can carry changed subtrees of the authored document and its playback
+score, together with source text splices. Its base identifies the document,
+workspace, revision, content epoch and save epoch. Splices count UTF-16 code
+units and retain unchanged text, including comments. Project audio follows its
+own document order when a track moves. Eligible large replies use bounded gzip
+with the publication metadata outside the compressed body.
+
+When you edit a clip, move through history or rewind an agent turn, the
+desktop retains the displaced document until it has built the reply. It
+compares that base with the installed document, so a comment edit that keeps
+existing identities never advertises the parser's temporary IDs. A source-only
+edit can leave the score in place. Its reply can borrow that score while the
+publication stamps match and no mixer touch is active. A detached reply
+uses its captured baseline or sends a complete snapshot. External edits use
+the last publication visible to the desktop. A source-only install cancels a
+pending legacy mixer touch by restoring its last published score. Sparse
+replies copy selected rows and header fields. History still validates the
+restored text before publishing it and prepares a playback score when needed.
+
+A scoped note edit can retain the installed playback score when no placement
+uses the clip and the edit preserves its instrument headers, outputs and
+routes. The editor still validates the changed events and extent, and records
+the authored edit. Adjacent undo and redo use the same proof.
+
+Panel and local `/call` notifications capture publication metadata and the
+document views under the state lock, then calculate their sparse replies
+after releasing it. When a source-only edit receipt ties the retained
+baseline to the installed publication, both views share the retained score.
+An exact clip batch close updates the retained publication stamps and
+reuses its document views.
+When the desktop only sees the final batch result, the commit transfers its
+pre-batch document, published score and shared source to the reply builder.
+Standalone commits release that base when they close. Standalone request
+admission can wait briefly for the document mutex, releasing session control
+between checks so a running writer can reach its checkpoints. A batch that
+makes no edits leaves an in-progress mixer gesture open.
+Rollback selects the base under the same lock that checks ownership and
+restores the document. Both replies use the stamp captured when the batch
+opened, so a workspace change calls for a complete snapshot.
+
+When an audio refresh checks the cursor against the written arrangement, its
+publication receipt carries the duration along with any source ranges. A
+desktop reply reuses the duration when the document stamps and published
+score match that edit. A reply without matching evidence calculates the
+duration from the score it publishes.
+
+A score automation drag publishes its changes with the point updates. Closing
+the gesture confirms the latest revision with an empty edit. A client missing
+a point cannot apply that confirmation to an older revision.
+
+A move publishes a path and save epoch using the same edit protocol. Save As
+usually needs only a save acknowledgement. When it collects a library patch
+and rewrites its path, the editor expands the changed fields and source text
+against the previous save epoch before adopting the new one. The backend
+captures that reply before unlocking for history relocation. Concurrent edits
+retain their own source and dirty state.
+
+Deleting several groups of events in one gesture can leave long stretches
+untouched. For a pure deletion or insertion, the desktop can describe up to
+4,096 disjoint ranges in the original array. Undo uses the same coordinates
+relative to its own base. The editor checks lengths, order and bounds before
+publishing the result. Mixed changes, permutations and longer lists of
+ranges reuse the same slot protocol as the outer columns. An edit can name
+its original slot when an instrument moves and its gain changes together.
+The projector verifies the complete wire value before reusing a candidate.
+For a moved track, both ends resolve its placements by the track ID.
+
+On a scoped edit, history and the reply reuse the staged ranges in both
+source versions. `PublishedEdits::bind` checks the exact source buffers and
+direct reader lineage once for the authored columns and UTF-16 splices. An
+inverse can reuse the owner when its ranges match in reverse. New publication
+paths pass the same receipt to `commands::clip_reply`. If lineage is missing,
+the reply compares the full owner tables. Both paths use the same nested slot
+encoder. The reply uses the published text ranges when they still match the
+buffers, or computes a text diff otherwise.
+A local authored change can affect several playback tracks through automation
+and routing. The reply compares the lowered score separately. For fixed-slot
+authored automation and score master gain lists, the nested encoder compares
+typed points before converting changed values to JSON. A typed pass converts
+at most 64 candidate point pairs per owner and includes edits to sibling
+metadata. Other layouts or a budget miss use the general nested diff. The
+client applies both through the same stamped edit format, keeping the
+position object when only a point's value changes.
+
+The reader and the installed source share a `Shared<String>` handle.
+Capture the handle for a save, an agent turn or a transaction. A journal
+head, undo to the batch base and rollback must restore the source paired
+with the selected reader. Equal length does not establish that pairing.
+The desktop checks allocation identity before using the index.
+
+The same reverse index that records which tracks use a clip records the
+original row and slot of each placement ID. A transfer changes only its
+destination entry. The lookup verifies the requested ID at the saved slot
+and, if a neighbour shifted it, searches that row alone. Resolve live IDs
+from the checked document, even when parser IDs differ after a move.
+A new placement identity requires rebuilding the layout.
+
+Agent extraction and external commit evidence share a lazy SHA-256 of the
+exact source for one indexed publication. A formatting-only edit creates a
+new cache. Capture the immutable reader under the state lock and compute
+the digest after releasing it. The history tree digest has a different
+contract and cannot serve as a file fingerprint.
+
+For source changes without that evidence, use the following fallback.
+A relative draft that changes no bytes still has to match the current
+publication, source length and every character boundary. A verified no-op
+returns an empty edit using the installed UTF-16 index, without preparing
+another project or recording a history step.
+
+The source editor and the desktop projector first look for nearby matching
+lines. For longer moves, each uses overlapping windows of up to 65,536
+lines per side. Equal-width edits within a long line can reuse the text
+between them at character boundaries. Both sides cap the offset table at
+32,768 edits. Once full, it groups nearby edits by position in the changed
+span. The resulting groups can include unchanged text within each group. A distant
+history jump starts at the nearest eligible checkpoint before copying
+any live project data.
+If the next redo row is pending and supplies a new checkpoint, the journal
+head can reuse its compressed snapshot when no earlier checkpoint is
+available and its scoped inverse verifies against the live cursor. Recovery
+checks that inverse and preserves the current ID watermark. Branching writes
+a recoverable head before discarding the redo row.
+
+Desktop Undo, Redo, Jump and history clearing run on the blocking pool. Their
+document checks, cursor changes and journal sync share the document lock.
+The desktop awaits the result before applying its reply. History status
+reads also wait off the native event loop. A first Undo can still prepare
+and sync the first pending checkpoint. Its request time includes this work
+along with restoring the document and building the reply.
+
+A save job holds either the authored document or the standalone playback
+score, according to which representation the writer uses.
+
+A terminal edit can deliver its acknowledgement before the window processes
+the change event. The editor keeps the write reservation until it sees the
+acknowledged version. After 100 ms without that version it requests recovery.
+A missing release stamp requires immediate reconciliation. An AI panel
+reattaching to a background turn sends its complete document base. A match
+outside a transaction returns no document. A missed edit, a different
+workspace or a new save can require the current publication.
+
+Placement moves and trims locate the original header by its track and placement
+order. They reuse the checked preview for the replacement ranges and validate
+the final text against the typed edit. When the writer has already produced
+canonical text, the document retains its digest locally. Different digests
+rule out a formatting-only change. Matching or missing digests require an
+exact comparison before reusing identities.
+Structural source edits reuse the reconciled identity walk to prepare
+playback and the verified canonical text to compute the digest and size.
+
+The store expands a reply against the exact base and retains the identities of
+unchanged rows and placements. The timeline reuses those rows and updates the
+affected projections. For a stale or unusable reply, recovery reads the current
+document under the same document guard.
+Opening, replacing or recovering a document can supply a complete snapshot.
+During a drag, the editor moves a local preview. Release submits one operation
+for all selected notes in the gesture.
+
+The automation editor reuses the drawn curve during a drag. While the
+edited anchor keeps its time order, it recomputes the bounded chunk that
+contains the anchor and the preceding chunk if they share that endpoint.
+A change in time order uses the full curve projector. Release submits
+one anchor edit. When the accepted reply supplies exact fixed slots against
+the current point array, the editor reuses timing if the clock, placement
+origin, step advance, and the touched points' IDs and positions are unchanged.
+It keeps the axis domain if the same finite target bounds contain both the old
+and new values at the changed slots. With unchanged domain, scale, and numeric
+point membership, it redraws only the touched curve chunks and shared seams.
+Without the necessary proof, each stage recalculates from the current lane.
+
+The DSL editor indexes highlighted lines in groups of 128. An accepted
+reply on the exact base identifies the affected ranges in UTF-16 units.
+Repaint their complete lines and keep the DOM nodes between disjoint edits.
+An unrelated load, a missed reply or a raw textarea draft has no such proof.
+Use a text comparison in that case. The placement menu tracks entries by
+row and refreshes labels only for rows whose names or placements changed.
+
+The DSL editor can submit a `SourcePatch` with the draft's exact document base,
+the base source length and ordered text splices. Each splice gives the number of
+UTF-16 code units to keep and remove from the preceding position, then the text
+to insert. Large splice lists in either direction can travel as one gzip
+member if the encoded result saves space. The document stamp stays outside.
+The encoder and receiver bound the compressed bytes to 8 MiB and decoded
+bytes to 32 MiB. The reader rejects a second member, a length mismatch or
+a nested envelope before applying any changes. Explicit document replacements
+and small edits use plain input.
+The backend checks the base, source length and character boundaries
+before reconstructing the text. It validates the resulting document before
+recording the change as one undo step. The same commands accept complete source
+text for explicit replacement.
+
+## Agent clip inspection
+
+Snapshots of an authored document share a lazy target index. Preset and
+effect extraction uses the edit path's exact source range and reads the
+owning preset's placement count from that index. Multiple parts using the
+same preset count once per placement. Clip and instrument extraction uses
+the installed reader's placement proof to count references in the rows
+that use the clip. Search can also report an effect's
+selected-port usage. Publishing changed authored content gives it a fresh
+index.
+
+## Clip routes
+
+The authored mixer reuses its topology for exact event-only edits to
+shared or inline clips. The editor checks the retained slots and unchanged
+siblings from the project down to the event arrays. Native output facts
+still expire with their document stamp.
 
 The clip route picker binds its choices to the document base, placement,
 instrument output, edit scope and send being replaced. Native validation
@@ -101,7 +353,11 @@ isolation. The picker and submitted route edits use native output facts from
 explicit playback or export preparation for the current document base and
 device rate. A sidechain receiver named in a route needs those facts even if
 its clip output is configured by number. A change to the device rate or the
-prepared facts invalidates an in-flight read or edit. The query leaves the
+prepared facts invalidates an in-flight read or edit. A gain or send-level
+edit on an existing instrument mix can reuse the native validation from
+that same preparation when the output and send dependencies remain
+unchanged. Creating a mix, materializing an implicit send, or isolating a
+clip still follows ordinary route validation. The query leaves the
 document and undo history intact.
 
 Detector options retain the graph node, declared output and insert ID from
@@ -111,6 +367,36 @@ budget. Validation without the picker skips this index. The UI requests
 input labels only for the selected detector and confirms them against the
 current proof on submission. An ordinary send stays connected when adding
 a detector path.
+
+The clip output effects editor uses the preset's chain for the selected port.
+Its scope is independent of the output gain and route scope. Linked and
+definition edits change the shared preset. An occurrence edit isolates a
+repeated placement and copies a reused preset when needed. The edit
+retargets the selected instrument and publishes any copies and the insert
+change in one undo step. Isolation preserves sidechain and control targets
+through the scoped edit operations and refuses unsupported automation
+dependencies. A stale, refused or unchanged edit publishes no copies or
+history entry.
+
+The command checks the document base, instrument, output and preset before
+resolving an existing insert by ID. It updates built-in bypass or the
+schema-validated Gain factor, or appends Gain or bypassed Compression at
+the end of the selected chain. Main and output 1 share a group. Appending
+requires a main or numbered output and a preset with no named effect groups.
+An edit to an existing slot retains its ID, and appending retains earlier
+IDs and positions so automation and detector addresses stay valid. Copied
+inserts receive fresh IDs. Direct edits splice the affected source entry or
+insert group and validate the result before publication.
+
+The clip editor and mixer use the authored output selectors for display.
+When different spellings may address the same port, the views request only
+the relevant selectors. The read uses the DSL port catalog and facts already
+prepared for the current document and device rate. It never opens a plug-in.
+A note edit invalidates the old proof without requesting another lookup for
+unchanged selectors. Opening the view or preparing playback can refresh it.
+An unmatched sidechain on a placed clip stays visible at a selectable
+unverified endpoint, with its authored level, tap and placement scope. Its
+fader becomes editable on the verified receiving channel.
 
 The authored instrument picker reads the selected placement's live instance.
 It publishes a definition-scoped automation clip with the lane and placement
@@ -138,8 +424,9 @@ A later explicit selection or document change supersedes the pending reply.
 
 The desktop answers each edit request once. The backend holds the permit
 through publication or rollback. The frontend keeps the editor reserved until
-a snapshot covers the released document, revision and content epoch. A late
-snapshot cannot overwrite a newer document or clear another request.
+its published state covers the released document, revision and content epoch.
+Late replies are checked against the current document and the request that
+owns the reservation.
 
 If an approval reply is lost, the frontend sends a refusal with the same
 request ID. This joins or retires the original decision before recovery reads
@@ -160,6 +447,8 @@ prioritizes contributing tracks, and muted media failures surface when a
 mix needs those clips again.
 
 An arrangement rebuild reuses lanes with matching resolved source inputs.
+After the new graph is ready, the render worker installs the score it
+received with the load request.
 When playback changed native state, an instrument that cannot safely restart
 gets a fresh owner. Failed preparation returns borrowed lanes to the previous
 mix. At an untouched origin, a clip-gain edit refreshes clip media while
@@ -234,3 +523,163 @@ after 30 seconds. A one-use ticket links that decision to the prepared placement
 save and workspace epochs at publication. Sample Add adopts the copy and any
 credit file with one placement and undo entry. The market pull index records
 standalone pulls.
+
+### Playback after a clip edit
+
+A score delta invalidates the affected rendered tracks and their mix. A loaded
+arrangement can accept the existing mixer or chain update when that update
+covers every changed field. A route change, a combined mixer and chain edit,
+a topology change or a live CLAP instrument requires a reload. A pending
+chain edit must land before the mixer can advance the worker's baseline.
+Preview and solo retain their own playback scopes.
+
+Undo, redo and history rewind use the same score delta when replay verifies a
+local source change against the installed document. An adjacent step can
+keep the proof verified by the journal after the refreshed reader matches
+the same base and replacement bytes. Detached history restores and returns
+to a transaction's saved base take the full refresh path. Playback gaps
+keep the graph cleared until a playable document returns.
+
+### Reusing timeline rows
+
+The store expands a sparse edit against the matching base and records
+which slots changed. Timeline rows index shared definitions by both name
+and ID, including unresolved names. A definition change refreshes its
+users. Changing a binding invalidates the reverse index. With the same
+clock and shared bindings, a row can reproject just the changed placement
+slots when each authored slot still maps to the same visible placement.
+Insertions, removals and unresolved bindings can require reprojecting
+the whole row. A move removes both old rows from the placement index
+before adding either new row. An unrelated snapshot or a different clock
+requires a fresh projection. Transport requests reuse the current
+project clock until the revision changes or a rollback replaces the
+document.
+
+The clip-use index keeps placement bindings and group order when the
+changed slots retain their placement and clip IDs. Lookups materialize
+immutable views of the current rows. Placement views use weak row keys,
+and each publication drops cached group views so the index releases old
+row arrays.
+
+Piano roll and arrangement thumbnails share the authored event timing
+step. The roll keeps exact cursor positions for edits and reuses timing
+for retained event slots. Thumbnails use display coordinates at each
+placement's origin and crop to its pass and offset. Their sampler reuses
+bounded scratch from counting visible events and can replay timing for
+larger parts.
+
+Automation thumbnails place their dots in screen coordinates after mapping
+the authored timing into the placement's pass. Dense passages and repeated
+passes share a bounded marker budget. Only mounted thumbnails keep prepared
+curve geometry, with one pixel-resolution tier of the rendered path per
+thumbnail. Zoom within that tier reuses the path. Other tiers reuse normalized
+samples while they fit the bounded buffer. On overflow the thumbnail retains
+the normalized vertices and streams their samples through the pixel compressor
+as needed. The editor's curve and playback retain the authored points and timing.
+
+The piano roll retains note buttons within a document by event ID, member ordinal and
+chord size. Unchanged display values keep their DOM attributes, while
+keyboard and pointer handlers read each note's current timing and address.
+Bulk edits use the authored event slots from that timing pass to resolve
+selection after placement isolation changes event IDs. Pointer selection
+and pointer edits preserve the roll's scroll position. Entering an
+instrument or using keyboard navigation can reveal the selected note.
+A keyboard move follows the note after publication if the same selection
+is still active and its pitch or start changed. That reveal requires the
+original scroll position and no newer pointer gesture. A hidden roll
+waits for its first usable viewport before revealing the selection.
+Later resizes respect manual scroll.
+
+The AI context meter measures the source when it is first needed.
+Verified text edits subtract the removed spans and add their replacements.
+The count belongs to the reply until the store accepts it. The transcript,
+source and draft have separate dependencies, so typing in the composer
+does not walk the project. A full replacement resets the cached count.
+
+### Source checks and history
+
+Put new clip edit rules in `oc_dsl::authored`. `authored::ops::Editor` stages
+typed changes against the checked session. Desktop and agent placement
+commands share `state::clip_document::placement` and the bounded source
+writers in `state::clip_document::splice`. Source edits refresh the installed
+reader and reconcile parser IDs with the live document. Each path verifies
+through `state::clip_document::Candidate`, which ties the typed edit and the
+reader refresh to the same owner on the exact installed base. It checks
+canonical text, the size limit and diagnostics before preparing playback.
+An indexed point replacement can refresh only the owner. When the canonical
+headers, point count and spelling table agree, the check writes the
+previous owner once and compares the canonical lines of up to 64 differing
+point slots. The scoped check preserves the typed session IDs independently
+of the reader's parser IDs. Scoped validation can reuse findings whose
+spans survive the replacement. A mismatch in the sparse prerequisites
+uses complete canonical comparison of the owner. Detached text,
+unsupported owners and edits outside the retained scope use complete
+verification. A formatting edit can reuse playback when both the
+typed owner and identity watermark fit the installed predecessor.
+
+Structured instrument commands splice only the selected definition or
+inline placement when its clip header and external declarations are retained.
+The shared candidate verifies that owner against the installed reader before
+publication. Adding a preset or bus and isolating a shared occurrence use
+the structural path.
+
+`state::clip_document::publication` rechecks the live document and applies
+the caller's policy.
+Structured desktop and agent edits check for a new playback gap and enforce
+transposition limits. Source replacement and recovery can retain text with a
+playback gap so you can edit it. The same installation path updates the
+authored document, source and score together.
+
+The agent holds the checked candidate and the original source region while
+an edit waits for approval. Publication rechecks the source handle, revision,
+content epoch and batch ownership. Automatic review reuses diagnostics from
+the matching installed reader and validates detached source separately.
+Provisional writes enter review when they advance the content epoch. Taking
+back a failed review requires that tool's source, revision, content epoch
+and owned batch to match under the project lock.
+`oc_dsl::change::describe_authored_edit` classifies scoped changes using
+verified owners and indexed clip users. `describe_authored` applies the same
+rules after comparing the authored trees. Both return a `ChangeSet`. Score
+history uses `oc_dsl::diff::ProjectPatch` over `ast::Project`.
+`agent_api::edit_publication` attaches summaries only while the tool's
+publication revision and content epoch match.
+
+`state::clip_document::inspection` owns declaration discovery, placement use
+counts and the index built on the first indexed read. Agent tools use these
+facts to build operation paths, paginate results and write JSON replies.
+
+`state::clip_document::delta` records authored values, source ranges and
+identity evidence. `state::clip_document::history` verifies both ends of a
+local step before installation and restores the target identities even when
+canonical text matches. Its `checkpoints` module selects replay bases and
+verifies the [adjacent checkpoint fallback](#desktop-edit-publications)
+before the journal head can use it. Scoped replay composes the replacement
+fragments directly from checked UTF-8 spans of the original source. Inline
+placements with the same immutable clip handle reuse that body during
+comparison. Detached and legacy entries keep their existing replay checks
+and fallback. The scoped delta tests cover corrupt endpoints, signed-zero
+values and a move across untouched declarations.
+
+The first provisional edit prepares one typed reverse change for the
+journal entry and the description-free rollback entry. The batch tracks the
+encoded size of its retained rollback entries when adding or removing a step.
+Bound terminal clip edits keep those entries in the transaction until
+commit. On failure or cancellation, rollback restores the document and
+leaves the published undo and redo entries in place.
+
+Repeating a mute on an already muted placement returns the current warnings
+without preparing a score, adding a history entry or publishing a revision.
+The server still checks the transaction owner, revision and content epoch.
+
+The same mechanism handles a bus gain or a level on an existing send.
+The editor keeps the original route destination and tap. Changing either
+requires a new routing check. The shared reader is bound to a publication,
+so a replacement with the same byte length still invalidates old edits.
+
+A row transfer stages both declarations together and keeps the two splices
+separate. Inside a transaction, the journal entry spans the whole batch. The
+step's inverse and `EditReply` describe that step. Agent moves, undo, redo
+and review rewind carry the same receipt as desktop edits. If a reply misses
+its base, the desktop can recover a current committed snapshot of the same
+document. It applies the command's selection only when the recovered
+revision and content epoch match the reply.

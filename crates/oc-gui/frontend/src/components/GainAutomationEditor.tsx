@@ -21,7 +21,7 @@ import { i18n } from "../stores/i18n";
 import { gainAutomationUi } from "../stores/gainAutomationUi";
 import { AUTOMATION_CURVES } from "../data/automationCurves.gen";
 import { gainAutomationGroups } from "../utils/gainAutomationView";
-import { mappedAutomationValue, pointValue } from "../utils/automationRow";
+import { automationBezier, automationCurveName, mappedAutomationValue, pointValue } from "../utils/automationRow";
 import { projectClock } from "../utils/projectClock";
 import { GainAutomationPreview } from "./GainAutomationPreview";
 
@@ -123,6 +123,7 @@ function GainCurveEditor(props: {
     }
   });
   const segments = () => draft().interpolation === "Segments";
+  const hasBezier = createMemo(() => draft().points.some(automationBezier));
   const update = (change: Partial<GainAutomation>) =>
     setDraft((current) => ({ ...current, ...change }));
   const point = (index: number, change: Partial<AutomationPoint>) =>
@@ -311,7 +312,9 @@ function GainCurveEditor(props: {
           {i18n.t("gainEditor.mode")}
           <select
             value={draft().interpolation}
+            disabled={hasBezier()}
             onChange={(e) => {
+              if (hasBezier()) return;
               const mode = e.currentTarget
                 .value as GainAutomation["interpolation"];
               if (mode === "Segments")
@@ -511,11 +514,13 @@ function GainCurveEditor(props: {
               </output>
               <Show when={segments()}>
                 <select
-                  value={anchor.curve ?? "linear"}
+                  value={automationCurveName(anchor)}
+                  disabled={!!automationBezier(anchor)}
                   aria-label={i18n.t("gainEditor.anchorCurve", {
                     index: index() + 1,
                   })}
                   onChange={(e) => {
+                    if (automationBezier(anchor)) return;
                     const curve = e.currentTarget.value as AutomationCurve;
                     point(index(), {
                       curve,
@@ -528,6 +533,7 @@ function GainCurveEditor(props: {
                     });
                   }}
                 >
+                  <Show when={automationBezier(anchor)}><option value="bezier">{i18n.t("clipEditor.automationBezier")}</option></Show>
                   <For each={SHAPES}>
                     {(shape) => (
                       <option value={shape}>

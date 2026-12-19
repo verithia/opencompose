@@ -1,0 +1,190 @@
+.ce-envelope {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ce-envelope-chart {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 4px;
+  padding: 7px 8px 0;
+  min-width: 0;
+}
+
+.ce-envelope-graph { grid-column: 2; grid-row: 1; }
+.ce-envelope-scale { grid-column: 2; grid-row: 2; }
+
+/* Value axis: the top, middle and bottom of the drawn range, in its unit. */
+.ce-envelope-axis {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-end;
+  color: var(--text-secondary);
+  font: var(--font-size-xs) var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ce-envelope-graph {
+  position: relative;
+  min-height: clamp(96px, 18vh, 176px);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--accent);
+  touch-action: none;
+}
+
+.ce-envelope-graph svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.ce-envelope-graph path {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.ce-envelope-grid {
+  stroke: var(--border);
+}
+
+.ce-envelope-line {
+  stroke: currentColor;
+  stroke-width: 1.5;
+}
+
+.ce-envelope-handle-arms {
+  stroke: currentColor;
+  opacity: .6;
+  stroke-dasharray: 3 2;
+}
+
+/* The button is the hit target. Only the centered point is visible. */
+.ce-envelope .ce-envelope-graph > button:is(.ce-envelope-anchor, .ce-envelope-handle) {
+  position: absolute;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  height: 16px;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  appearance: none;
+  background: transparent;
+  box-shadow: none;
+  cursor: grab;
+}
+
+.ce-envelope .ce-envelope-graph > button.ce-envelope-handle { z-index: 3; }
+
+.ce-envelope-anchor-dot {
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  background: var(--bg-secondary);
+  pointer-events: none;
+}
+
+.ce-envelope-handle-dot {
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border: 1px solid currentColor;
+  background: var(--bg-secondary);
+  pointer-events: none;
+}
+
+.ce-envelope-anchor[aria-pressed="true"] > .ce-envelope-anchor-dot {
+  background: var(--accent);
+}
+
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor[aria-pressed="true"] {
+  z-index: 2;
+}
+
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor.ce-envelope-dragging {
+  cursor: grabbing;
+}
+
+.ce-envelope .ce-envelope-graph > button:is(.ce-envelope-anchor, .ce-envelope-handle):focus-visible {
+  outline: none;
+}
+
+:is(.ce-envelope-anchor, .ce-envelope-handle):focus-visible > :is(.ce-envelope-anchor-dot, .ce-envelope-handle-dot) {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 2px;
+}
+
+.ce-envelope-scale,
+.ce-envelope-tools {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ce-envelope-scale,
+.ce-envelope-nav {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ce-envelope-scale { margin-top: 4px; }
+
+.ce-envelope-nav,
+.ce-envelope-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ce-envelope-inspector {
+  display: grid;
+  gap: 8px;
+}
+
+.ce-envelope-inspector fieldset {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+  gap: 6px 10px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.ce-envelope-inspector label {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ce-envelope-inspector input,
+.ce-envelope-inspector select {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.ce-envelope-inspector .ce-envelope-silence {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ce-envelope-silence input { width: auto; }

@@ -121,7 +121,7 @@ fn probe_preset_click_latency() {
         let mut inner = state.lock_inner();
         let project = crate::probe_project::parse(&source).unwrap();
         inner.project = with_hosted_presets(project);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
 
     let batch = factory_batch();

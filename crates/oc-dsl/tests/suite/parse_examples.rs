@@ -713,6 +713,35 @@ fn the_json_shape_keeps_the_three_stores_where_they_were() {
 }
 
 #[test]
+fn standalone_track_serialization_matches_the_project_track_wire() {
+    use oc_dsl::ast::TrackWire;
+
+    let project = oc_dsl::parse(THREE_STORES).unwrap();
+    let wire = serde_json::to_value(&project).unwrap();
+    assert_eq!(project.tracks[0].audio_clips().count(), 2);
+    assert_eq!(project.tracks[1].automation().count(), 1);
+    assert_eq!(project.tracks[1].phrases[0].events.len(), 3);
+    for (index, track) in project.tracks.iter().enumerate() {
+        let bytes = serde_json::to_vec(track).unwrap();
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&TrackWire::from(track.clone())).unwrap()
+        );
+        assert_eq!(serde_json::to_value(track).unwrap(), wire["tracks"][index]);
+    }
+}
+
+#[cfg(feature = "json-schema")]
+#[test]
+fn standalone_track_schema_matches_the_track_wire_schema() {
+    use oc_dsl::ast::{Track, TrackWire};
+
+    let track = serde_json::to_value(schemars::schema_for!(Track)).unwrap();
+    let wire = serde_json::to_value(schemars::schema_for!(TrackWire)).unwrap();
+    assert_eq!(track, wire);
+}
+
+#[test]
 fn internal_score_json_and_text_preserve_all_three_clip_stores() {
     fn stores(project: &oc_dsl::ast::Project) -> (serde_json::Value, Vec<serde_json::Value>) {
         let value = serde_json::to_value(project).unwrap();

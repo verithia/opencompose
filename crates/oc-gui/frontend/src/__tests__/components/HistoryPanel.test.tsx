@@ -23,6 +23,8 @@ function set(...changes: Change[]): ChangeSet {
   return { changes, more: 0 };
 }
 
+let nextId = 1;
+
 function entry(
   index: number,
   changes: ChangeSet,
@@ -31,7 +33,7 @@ function entry(
   extra: Partial<UndoHistoryEntry> = {},
 ): UndoHistoryEntry {
   return {
-    index, changes, cause: "edit", scopes, timestamp: 1_700_000_000_000 + index * 1000, applied,
+    index, id: nextId++, changes, cause: "edit", scopes, timestamp: 1_700_000_000_000 + index * 1000, applied,
     author: { kind: "person" }, ...extra,
   };
 }
@@ -68,6 +70,13 @@ beforeEach(async () => {
     if (cmd === "get_transport_state") return TRANSPORT_STOPPED();
     if (cmd === "get_undo_state") return UNDO_STATE;
     if (cmd === "history_page") return page(typed.before);
+    if (cmd === "history_since") {
+      const { from, known } = args as { from: number; known: number[] };
+      let kept = from - 1;
+      while (kept - from + 1 < known.length && history[kept]?.id === known[kept - from + 1]) kept++;
+      if (history.length - kept > 64) return { ...page(), kept: 0 };
+      return { ...page(), entries: history.slice(kept).reverse(), kept };
+    }
     if (cmd === "history_info") {
       return { total: history.length, applied: 2, journaled: true, bytes, path: "/config/history/0123456789abcdef" };
     }
@@ -188,6 +197,29 @@ describe("HistoryPanel", () => {
     expect(container.querySelector('[data-level="1"]')).not.toBeNull();
   });
 
+  it("shows the panel while its reads are pending and reuses both results on reopening", async () => {
+    const invoke = invokeMock.getMockImplementation()!;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    invokeMock.mockImplementation(async (command, args) => {
+      if (command === "history_page" || command === "history_info") await pending;
+      return invoke(command, args);
+    });
+    const first = render(() => <HistoryPanel />);
+    expect(first.getByRole("region", { name: "History" })).toBeDefined();
+    expect(first.getByLabelText("Keep newest")).toBeEnabled();
+    first.unmount();
+    const second = render(() => <HistoryPanel />);
+    release();
+    await waitFor(() => expect(second.getByLabelText("Restore level 2")).toBeEnabled());
+    await waitFor(() => expect(second.getByText("2.0 KiB on disk")).toBeDefined());
+    second.unmount();
+    const third = render(() => <HistoryPanel />);
+    expect(third.getByLabelText("Restore level 2")).toBeEnabled();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "history_page")).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "history_info")).toHaveLength(1);
+  });
+
   it("follows a new edit that dropped the redo levels", async () => {
     const { container } = render(() => <HistoryPanel />);
     await waitFor(() => expect(container.querySelectorAll(".undo-history-entry.redo").length).toBe(1));
@@ -198,6 +230,23 @@ describe("HistoryPanel", () => {
     await store.setTempo(140);
     await waitFor(() => expect(container.querySelectorAll(".undo-history-entry.redo").length).toBe(0));
     expect(container.querySelector('[data-level="3"]')).toBeNull();
+  });
+
+  it("reads only the new level after an edit and keeps the rows it holds", async () => {
+    const { container } = render(() => <HistoryPanel />);
+    await waitFor(() => expect(container.querySelectorAll(".undo-history-entry.redo").length).toBe(1));
+    const kept = container.querySelector('[data-level="1"]');
+    const known = history.map(item => item.id);
+    history = [history[0], history[1], entry(3, set({ kind: "tempo", from: 128, to: 140 }), ["transport"])];
+    invokeMock.mockClear();
+    await store.setTempo(140);
+    await waitFor(() => expect(container.querySelector('[data-level="3"]')?.textContent).toContain("128 to 140"));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === "history_page")).toHaveLength(0);
+    const since = invokeMock.mock.calls.filter(([cmd]) => cmd === "history_since");
+    expect(since).toHaveLength(1);
+    expect(since[0][1]).toMatchObject({ from: 1, known });
+    expect(container.querySelector('[data-level="1"]')).toBe(kept);
+    expect(container.querySelectorAll(".undo-history-entry.redo").length).toBe(0);
   });
 
   it("clears older entries after confirmation and reports the space freed", async () => {

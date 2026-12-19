@@ -5,6 +5,7 @@ use super::*;
 use crate::{ast as score, error::PlaybackGap, units::UnitError};
 use contributions::ContributionMap;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A disconnected audio output still owns its MIDI performance and can
 /// still be requested explicitly as an isolated source.
@@ -83,6 +84,8 @@ pub fn performance_key(clip: &str, entry: &str, placement: PlacementId) -> Strin
 pub struct ScheduledEvent<'a> {
     pub placement: PlacementId,
     pub pass: usize,
+    /// Position of `event` in its instrument's event list.
+    pub index: usize,
     pub event: &'a InstrumentEvent,
     pub start: Rational,
     /// Exclusive note end. Controllers are instantaneous.
@@ -98,9 +101,12 @@ pub struct Instance<'a> {
     pub id: PerformanceId,
     /// Score-facing track and preset name derived from `id`.
     pub name: String,
-    pub clip: &'a ClipDefinition,
+    /// Keep the handles already resolved by the scheduler. A cache miss
+    /// can retain these declarations without indexing the project again.
+    pub clip: &'a Shared<ClipDefinition>,
+    pub placement: &'a Placement,
     pub instrument: &'a InstrumentDefinition,
-    pub preset: &'a PresetDefinition,
+    pub preset: &'a Shared<PresetDefinition>,
     pub events: Vec<ScheduledEvent<'a>>,
 }
 
@@ -120,6 +126,35 @@ struct Occurrence<'a> {
     window: Window,
 }
 
+#[derive(Clone, Copy)]
+struct PerformanceInput<'a> {
+    placement: &'a Placement,
+    clip: &'a Shared<ClipDefinition>,
+    instrument: &'a InstrumentDefinition,
+}
+
+impl PerformanceInput<'_> {
+    fn id(self) -> PerformanceId {
+        PerformanceId {
+            placement: self.placement.id,
+            instrument: self.instrument.id,
+        }
+    }
+
+    fn reuse(
+        self,
+        fill: &cache::Refill<'_>,
+        preset: &PresetDefinition,
+    ) -> Option<Arc<cache::Fragment>> {
+        fill.reuse(cache::Key {
+            id: self.id(),
+            placement: self.placement,
+            clip: self.clip,
+            preset,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Schedule<'a> {
     /// One performance per placement and instrument use. The map is ordered by
@@ -129,7 +164,11 @@ pub struct Schedule<'a> {
     /// projection. The name never replaces `PerformanceId` for identity.
     names: BTreeMap<String, PerformanceId>,
     occurrences: Vec<Occurrence<'a>>,
+    horizon: Rational,
+    placement_processing_gap: Option<&'a str>,
     budget: Budget,
+    /// Performances whose events and score fragments come from a cache.
+    reused: BTreeMap<PerformanceId, Arc<cache::Fragment>>,
 }
 
 impl<'a> Schedule<'a> {
@@ -141,6 +180,38 @@ impl<'a> Schedule<'a> {
     /// Identity behind a score track name.
     pub fn performance_id(&self, name: &str) -> Option<PerformanceId> {
         self.names.get(name).copied()
+    }
+
+    fn register(
+        &mut self,
+        input: PerformanceInput<'a>,
+        preset: Option<&'a Shared<PresetDefinition>>,
+        retained: Option<Arc<cache::Fragment>>,
+    ) -> Result<()> {
+        let id = input.id();
+        let name = retained.as_ref().map_or_else(
+            || performance_key(&input.clip.name, &input.instrument.name, id.placement),
+            |fragment| fragment.track.name.clone(),
+        );
+        self.budget.payload(2 * name.len())?;
+        let preset = preset.ok_or(LowerError::MissingPreset(id.instrument))?;
+        self.names.insert(name.clone(), id);
+        if let Some(retained) = retained {
+            self.reused.insert(id, retained);
+        }
+        self.instances.insert(
+            id,
+            Instance {
+                id,
+                name,
+                clip: input.clip,
+                placement: input.placement,
+                instrument: input.instrument,
+                preset,
+                events: Vec::new(),
+            },
+        );
+        Ok(())
     }
 }
 
@@ -164,41 +235,296 @@ impl Budget {
     }
 }
 
+/// A session check covers one immutable document, including its allocation
+/// watermark. No caller can reuse this proof after modifying a declaration.
+struct CheckedProject<'a> {
+    document: &'a Project,
+    last_id: u64,
+    /// Semantic validation with unknown capabilities found no error.
+    validated: bool,
+}
+
+/// An owned project with the result of its single session identity walk.
+/// The proof moves with the value and ends when the project is released,
+/// so an editor can stage, verify and lower one candidate without walking
+/// its identities again.
+#[derive(Debug)]
+pub struct Checked {
+    project: Project,
+    /// The largest identity in use, excluding the allocation watermark.
+    ids: u64,
+    validated: bool,
+    reuse: Option<LoweringCache>,
+    subtree: Option<super::session::SubtreeProof>,
+}
+
+/// A prepared editor candidate.
+#[derive(Debug)]
+pub struct Prepared {
+    pub project: Project,
+    pub score: Result<score::Project>,
+    /// The walk and the performances to reuse for the next edit.
+    pub proof: SessionProof,
+}
+
+impl Checked {
+    /// Walk the session identities once. A failure returns the project
+    /// unchanged; lowering it reports [`LowerError::InvalidProject`].
+    pub fn new(project: Project) -> std::result::Result<Self, Box<Project>> {
+        match project.walk_ids() {
+            Ok(ids) => Ok(Self::from_walk(project, ids)),
+            Err(_) => Err(Box::new(project)),
+        }
+    }
+
+    /// Check typed replacements from the editor or history against their
+    /// immutable base. A miss returns the candidate for full verification.
+    /// This checks identity and scope, not the meaning of the new source.
+    pub fn from_subtree(
+        project: Project,
+        proof: &SessionProof,
+        owner: EditOwner,
+    ) -> std::result::Result<Self, Box<Project>> {
+        let result = match owner {
+            EditOwner::Clip(i) => proof.clip_edit_ids(&project, i),
+            EditOwner::Track(i) => proof.track_edit_ids(&project, i),
+            EditOwner::Bus(i) => proof.bus_edit_ids(&project, i),
+            EditOwner::Tracks(a, b) => {
+                return match proof.track_transfer_ids(&project, a, b) {
+                    Some((ids, scope)) => Ok(Self::from_owner_walk(project, ids, scope)),
+                    None => Err(Box::new(project)),
+                };
+            }
+        };
+        match result {
+            Some(ids) => Ok(Self::from_owner_walk(
+                project,
+                ids,
+                proof.subtree_proof(owner),
+            )),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Reuse the scope established during staging. Candidates without scope
+    /// evidence still need to check the retained declarations.
+    pub fn covers_subtree(&self, proof: &SessionProof, owner: EditOwner) -> bool {
+        match &self.subtree {
+            Some(scope) => scope.matches(proof, owner),
+            None => proof.covers_local_edit(&self.project, owner),
+        }
+    }
+
+    pub(super) fn transfer_slots(&self) -> Option<super::session::TrackMoveSlots> {
+        self.subtree.as_ref()?.transfer
+    }
+
+    /// Resolve the source and destination slots once, and retain the scope
+    /// for publication if a deferred edit has supplied only identity evidence.
+    pub fn track_move_slots(
+        &mut self,
+        proof: &SessionProof,
+        first: usize,
+        second: usize,
+    ) -> Option<((usize, usize), (usize, usize))> {
+        if self.subtree.is_none() {
+            self.subtree = Some(proof.track_transfer_scope(&self.project, first, second)?);
+        }
+        let scope = self.subtree.as_ref()?;
+        scope
+            .matches(proof, EditOwner::Tracks(first, second))
+            .then_some(scope.transfer)
+            .flatten()
+    }
+
+    pub(super) fn from_owner_walk(
+        project: Project,
+        ids: u64,
+        scope: super::session::SubtreeProof,
+    ) -> Self {
+        let mut checked = Self::from_walk(project, ids);
+        checked.subtree = Some(scope);
+        checked
+    }
+
+    /// Check one clip against the identities it owned and the session allocation
+    /// watermark. With unchanged external bindings and sibling declarations,
+    /// only new IDs above that watermark can enter the set. Use [Self::new]
+    /// when the remaining maximum cannot be proved. Neither validates semantics.
+    pub fn from_clip_edit(
+        project: Project,
+        proof: &SessionProof,
+        index: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        Self::from_subtree(project, proof, EditOwner::Clip(index))
+    }
+
+    /// Check scalar levels and pan on a bus and its existing sends. The
+    /// edited mix must preserve bus and insert IDs and the route topology.
+    pub fn from_bus_edit(
+        project: Project,
+        proof: &SessionProof,
+        index: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        Self::from_subtree(project, proof, EditOwner::Bus(index))
+    }
+
+    /// Keep the original identity walk for a track name, color or mute edit
+    /// or for changes to placement mute flags on that track. The caller must
+    /// still validate the changed semantics before publication.
+    pub fn from_track_header(
+        project: Project,
+        proof: &SessionProof,
+        row: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        match proof.track_header_ids(&project, row) {
+            Some(ids) => Ok(Self::from_owner_walk(
+                project,
+                ids,
+                proof.subtree_proof(EditOwner::Track(row)),
+            )),
+            None => Err(Box::new(project)),
+        }
+    }
+
+    /// Recheck a transfer of one placement between two retained track rows.
+    /// The placement keeps its subtree and IDs. Its pass may change.
+    pub fn from_track_transfer(
+        project: Project,
+        proof: &SessionProof,
+        first: usize,
+        second: usize,
+    ) -> std::result::Result<Self, Box<Project>> {
+        Self::from_subtree(project, proof, EditOwner::Tracks(first, second))
+    }
+
+    pub(super) fn from_walk(project: Project, ids: u64) -> Self {
+        Self {
+            project,
+            ids,
+            validated: false,
+            reuse: None,
+            subtree: None,
+        }
+    }
+
+    /// Keep this walk for the next edit of the same declarations.
+    pub fn proof(&self) -> SessionProof {
+        SessionProof::from_walk(&self.project, self.ids)
+    }
+
+    /// Reuse the instrument performances that an earlier preparation of this
+    /// lineage built, wherever their declarations are unchanged.
+    pub fn reusing(mut self, previous: Option<&SessionProof>) -> Self {
+        self.reuse = previous.map(|proof| proof.lowering.clone());
+        self
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// The validated allocation watermark, including retired identities.
+    pub fn last_id(&self) -> u64 {
+        self.ids.max(self.project.identity_high_water)
+    }
+
+    pub fn into_project(self) -> Project {
+        self.project
+    }
+
+    /// Record that semantic validation of this project, or of a copy reopened
+    /// from its canonical text, found no error with unknown capabilities.
+    /// Reopening only renumbers identities, which validation does not observe.
+    /// Lowering then skips its own check before treating a receiver as dormant.
+    pub fn validated(mut self) -> Self {
+        self.validated = true;
+        self
+    }
+
+    /// Prepare an editor candidate as [`Project::prepare_playback`] does,
+    /// reusing this proof instead of walking the identities again.
+    pub fn prepare_playback(self) -> (Project, Result<score::Project>) {
+        let Prepared { project, score, .. } = self.prepare();
+        (project, score)
+    }
+
+    /// Keep the checked authored changes and the previous lowering cache
+    /// when the edit has independently proved that playback is unchanged.
+    pub fn into_session_reusing(self, previous: &SessionProof) -> (Project, SessionProof) {
+        self.into_session(previous.lowering.clone(), previous.playable)
+    }
+
+    fn into_session(mut self, lowering: LoweringCache, playable: bool) -> (Project, SessionProof) {
+        self.project.identity_high_water = self.last_id();
+        let mut proof = SessionProof::from_walk(&self.project, self.ids);
+        proof.lowering = lowering;
+        proof.playable = playable;
+        (self.project, proof)
+    }
+
+    /// Prepare the candidate and keep what the next edit can reuse.
+    pub fn prepare(mut self) -> Prepared {
+        let checked = CheckedProject {
+            document: &self.project,
+            last_id: self.last_id(),
+            validated: self.validated,
+        };
+        let (score, lowering) = checked.playback_reusing(&self.reuse.take().unwrap_or_default());
+        let (project, proof) = self.into_session(lowering, score.is_ok());
+        Prepared {
+            project,
+            score,
+            proof,
+        }
+    }
+}
+
 impl Project {
+    fn checked_for_lowering(&self) -> Result<CheckedProject<'_>> {
+        let last_id = self
+            .checked_last_id()
+            .map_err(|_| LowerError::InvalidProject)?;
+        Ok(CheckedProject {
+            document: self,
+            last_id,
+            validated: false,
+        })
+    }
+
     /// Project the active windows, independently of playback capabilities.
     /// Ordered controller intent survives even on hosts without a receiver.
     pub fn schedule(&self) -> Result<Schedule<'_>> {
-        self.schedule_for(None, None, None)
-    }
-
-    fn schedule_for(
-        &self,
-        contributions: Option<&mut ContributionMap>,
-        preview: Option<&projection::Scope<'_>>,
-        swing: Option<swing::Grid>,
-    ) -> Result<Schedule<'_>> {
-        self.check_session()
-            .map_err(|_| LowerError::InvalidProject)?;
-        self.resolve_schedule(contributions, preview.map(|scope| &scope.excluded), swing)
+        self.checked_for_lowering()?.document.resolve_schedule(
+            &Clock::new(&self.properties())?,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Resolve a checked snapshot into timed instances and their presets.
     pub(super) fn resolve_schedule(
         &self,
+        clock: &Clock,
         mut contributions: Option<&mut ContributionMap>,
         excluded_instruments: Option<&BTreeSet<InstrumentId>>,
         swing: Option<swing::Grid>,
+        mut reuse: Option<&mut cache::Refill<'_>>,
     ) -> Result<Schedule<'_>> {
-        let clock = Clock::new(&self.properties())?;
         let limits = crate::source_map::SourceLimits::default();
         let mut plan = Schedule {
             instances: BTreeMap::new(),
             names: BTreeMap::new(),
             occurrences: Vec::new(),
+            horizon: Rational::zero(),
+            placement_processing_gap: None,
             budget: Budget {
                 work: limits.max_index_entries,
                 payload: limits.document.max_decoded_bytes,
             },
+            reused: BTreeMap::new(),
         };
         let mut clips = BTreeMap::new();
         let presets = self
@@ -206,70 +532,142 @@ impl Project {
             .iter()
             .map(|p| (p.name.as_str(), p))
             .collect::<BTreeMap<_, _>>();
-        for c in self.definitions() {
-            clips.insert(c.id, c);
-            if matches!(c.extent()?,Extent::Musical(q) if !q.is_positive()) {
-                return Err(LowerError::Empty(c.id));
-            }
+        for clip in &self.clips {
+            clips.insert(clip.id, clip);
+            cache::check_extent(clip, reuse.as_deref_mut())?;
         }
+        let mut inline_slots = Vec::with_capacity(self.tracks.len());
         for row in &self.tracks {
+            let previous = reuse.as_deref().and_then(|fill| fill.previous_row(row));
+            let slots = if let Some(previous) = previous {
+                previous.inline.clone()
+            } else {
+                cache::inline_slots(row).collect()
+            };
+            for &slot in slots.iter() {
+                let PlacedContent::Inline(clip) = &row.placements[slot].content else {
+                    unreachable!("inline slots come from this immutable row");
+                };
+                clips.insert(clip.id, clip);
+                cache::check_extent(clip, reuse.as_deref_mut())?;
+            }
+            inline_slots.push(slots);
+        }
+
+        let mut retained = Vec::new();
+        for (row, inline) in self.tracks.iter().zip(inline_slots) {
             if let Some(map) = contributions.as_deref_mut() {
                 map.row(row);
             }
-            for p in &row.placements {
+            let cached = reuse
+                .as_deref()
+                .and_then(|fill| fill.reuse_row(row, &clips));
+            let mut next = if cached.is_none() && reuse.is_some() {
+                Some(cache::ScheduleRow::new(row, inline))
+            } else {
+                None
+            };
+            let count = cached
+                .as_ref()
+                .map_or(row.placements.len(), |row| row.active.len());
+            for index in 0..count {
+                let prepared = cached.as_ref().map(|row| row.active[index]);
+                let slot = prepared.map_or(index, |prepared| prepared.slot);
+                let p = &row.placements[slot];
                 let clip = match &p.content {
-                    PlacedContent::Inline(c) => c.as_ref(),
+                    PlacedContent::Inline(c) => c,
                     PlacedContent::Shared(r) => {
-                        r.id.and_then(|id| clips.get(&id).copied())
-                            .ok_or(LowerError::MissingClip(p.id))?
+                        let clip =
+                            r.id.and_then(|id| clips.get(&id).copied())
+                                .ok_or(LowerError::MissingClip(p.id))?;
+                        if let Some(next) = &mut next {
+                            next.dependencies
+                                .entry(clip.id)
+                                .or_insert_with(|| clip.clone());
+                        }
+                        clip
                     }
                 };
-                if let Some(map) = contributions.as_deref_mut() {
-                    map.placement(row, p, clip);
-                }
-                if row.muted || p.muted {
-                    continue;
-                }
-                let (start, period, total) = clock.span(p)?;
-                let end = start.checked_add(total)?;
-                let work = match &clip.content {
-                    ClipContent::Instrument(c) => {
-                        1 + c
-                            .instruments
-                            .iter()
-                            .map(|e| 1 + e.events.len())
-                            .sum::<usize>()
+                let timing = if let Some(prepared) = prepared {
+                    prepared.timing
+                } else {
+                    crate::probe::record(crate::probe::Stage::SchedulePlacement);
+                    if let Some(map) = contributions.as_deref_mut() {
+                        map.placement(row, p, clip);
                     }
-                    ClipContent::Automation(c) => 1 + c.points.len(),
-                    ClipContent::Sample(_) => 1,
+                    if row.muted || p.muted {
+                        continue;
+                    }
+                    let timing = cache::ScheduleTiming::resolve(clock, p, clip)?;
+                    if let Some(next) = &mut next {
+                        next.active.push(cache::SchedulePlacement { slot, timing });
+                    }
+                    timing
                 };
+                let cache::ScheduleTiming {
+                    start,
+                    period,
+                    total,
+                    end,
+                    work,
+                    pass_bytes,
+                    quadratic_budget,
+                    processing_gap,
+                } = timing;
                 let mut max_passes = plan.budget.work / work;
-                let pass_bytes = match &clip.content {
-                    ClipContent::Sample(s) => {
-                        s.sample.len()
-                            + 2 * instance_key(&clip.name, "sample").len()
-                            + p.take_group.as_ref().map_or(0, String::len)
-                    }
-                    ClipContent::Automation(c) if c.lfo.is_none() => {
-                        // The score validator compares every pair of lanes for
-                        // one target. Reject large repetitions before expansion.
-                        max_passes = max_passes.min((plan.budget.work * 2).isqrt() + 1);
-                        c.target.canonical_text().len()
-                    }
-                    _ => 0,
-                };
+                if quadratic_budget {
+                    // The score validator compares every pair of lanes for
+                    // one target. Reject large repetitions before expansion.
+                    max_passes = max_passes.min((plan.budget.work * 2).isqrt() + 1);
+                }
                 if let Some(limit) = plan.budget.payload.checked_div(pass_bytes) {
                     max_passes = max_passes.min(limit);
                 }
                 if total > period.checked_mul(Rational::from_i128(max_passes as i128))? {
                     return Err(LowerError::Limit);
                 }
+                plan.horizon = plan.horizon.max(end);
+                if processing_gap {
+                    plan.placement_processing_gap.get_or_insert(&clip.name);
+                }
+                let input = |instrument| PerformanceInput {
+                    placement: p,
+                    clip,
+                    instrument,
+                };
+                let preset =
+                    |entry: &InstrumentDefinition| presets.get(entry.preset.as_str()).copied();
+                if let ClipContent::Instrument(content) = &clip.content
+                    && let Some(fill) = reuse.as_deref().filter(|fill| fill.can_reuse())
+                    && content.instruments.iter().all(|entry| {
+                        let input = input(entry);
+                        if let Some(preset) = preset(entry)
+                            && let Some(fragment) = input.reuse(fill, preset)
+                        {
+                            retained.push((input, preset, fragment));
+                            return true;
+                        }
+                        false
+                    })
+                    && let Some(passes) = retained.first().map(|(_, _, fragment)| fragment.passes)
+                {
+                    // The fragments share one placement from the previous
+                    // schedule, so their completed pass count is the same.
+                    plan.budget
+                        .charge(work.checked_mul(passes).ok_or(LowerError::Limit)?)?;
+                    for (input, preset, fragment) in retained.drain(..) {
+                        plan.register(input, Some(preset), Some(fragment))?;
+                    }
+                    continue;
+                }
+                retained.clear();
                 let mut at = start;
                 let mut index = 0;
                 while at < end {
                     plan.budget.charge(1)?;
                     plan.budget.payload(pass_bytes)?;
                     let stop = at.checked_add(period)?.min(end);
+                    crate::probe::record(crate::probe::Stage::ScheduledPass);
                     let occurrence = Occurrence {
                         clip,
                         placement: p,
@@ -286,38 +684,29 @@ impl Project {
                                 continue;
                             }
                             plan.budget.charge(1)?;
-                            let id = PerformanceId {
-                                placement: p.id,
-                                instrument: entry.id,
-                            };
-                            let instance = match plan.instances.entry(id) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let name = performance_key(&clip.name, &entry.name, p.id);
-                                    plan.budget.payload(2 * name.len())?;
-                                    let preset = *presets
-                                        .get(entry.preset.as_str())
-                                        .ok_or(LowerError::MissingPreset(entry.id))?;
-                                    plan.names.insert(name.clone(), id);
-                                    slot.insert(Instance {
-                                        id,
-                                        name,
-                                        clip,
-                                        instrument: entry,
-                                        preset,
-                                        events: Vec::new(),
-                                    })
-                                }
-                            };
-                            instance.append(
-                                &clock,
-                                content.step,
-                                &occurrence,
-                                &mut plan.budget,
-                                swing,
-                            )?;
+                            let input = input(entry);
+                            let id = input.id();
+                            if index == 0 {
+                                let preset = preset(entry);
+                                let retained =
+                                    reuse.as_deref().and_then(|fill| input.reuse(fill, preset?));
+                                plan.register(input, preset, retained)?;
+                            }
+                            if plan.reused.contains_key(&id) {
+                                // The cached events were built under the same charge.
+                                plan.budget.charge(entry.events.len())?;
+                            } else {
+                                plan.instances
+                                    .get_mut(&id)
+                                    .ok_or(LowerError::InvalidProject)?
+                                    .append(
+                                        clock,
+                                        content.step,
+                                        &occurrence,
+                                        &mut plan.budget,
+                                        swing,
+                                    )?;
+                            }
                         }
                     }
                     if let Some(map) = contributions.as_deref_mut() {
@@ -328,7 +717,14 @@ impl Project {
                     at = stop;
                 }
             }
+            if let Some(fill) = reuse.as_deref_mut()
+                && let Some(snapshot) = cached.or_else(|| next.map(Arc::new))
+            {
+                fill.rows.insert(row.id, snapshot);
+            }
         }
+        // On a hit the score is already ordered. Its cached note spans
+        // suffice for any post-routing ownership checks still needed.
         for instance in plan.instances.values_mut() {
             // Stable ties preserve the source stream, including a selective
             // pedal written between two note-ons.
@@ -379,7 +775,7 @@ impl<'a> Instance<'a> {
             return Err(gap(self.label(), PlaybackGap::SwingWindow));
         }
         let mut cursor = w.origin;
-        for event in &self.instrument.events {
+        for (index, event) in self.instrument.events.iter().enumerate() {
             let (start, end) = event_time(clock, w.origin, step, &mut cursor, event)?;
             if matches!(event.kind, EventKind::Rest { .. })
                 || start >= w.end
@@ -394,6 +790,7 @@ impl<'a> Instance<'a> {
             self.events.push(ScheduledEvent {
                 placement: pass.placement.id,
                 pass: pass.index,
+                index,
                 window_end: w.end,
                 event,
                 start: start.max(w.start),
@@ -408,6 +805,10 @@ impl<'a> Instance<'a> {
     }
 }
 
+mod cache;
+pub use cache::LoweringCache;
+mod delta;
+pub use delta::ScoreDelta;
 pub mod contributions;
 mod ownership;
 mod patch;

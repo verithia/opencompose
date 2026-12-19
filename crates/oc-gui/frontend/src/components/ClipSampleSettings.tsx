@@ -1,29 +1,46 @@
 import { createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { CLIP_CONTROLS, type ClipControlRange } from "../data/clipControls.gen";
 import { useDocumentDraft } from "../stores/documentAdmission";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
-import { editSampleSettings, type ClipScope, type SampleSettingChanges, type SampleSettingFlag,
+import { editSampleSettings, type ClipEditTarget, type SampleSettingChanges, type SampleSettingFlag,
   type SampleSettingNumber } from "../stores/projectApi";
 import type { Sample } from "../utils/clipInfo";
-import type { ClipRowPlacement } from "../utils/clipRows";
+import { ParameterKnob } from "./ParameterKnob";
+import "./ClipSampleSettings.css";
 
 const t = i18n.t;
+type SampleNumber = {
+  field: SampleSettingNumber;
+  label: Parameters<typeof t>[0];
+  range: ClipControlRange;
+  format: (value: number) => string;
+};
+const exact = (value: number) => String(Number(value.toFixed(6)));
 const numbers = [
-  ["gain_db", "clipEditor.sampleGain"], ["speed", "clipPlayback.speed"],
-  ["stretch", "clipEditor.sampleStretch"], ["pitch_st", "clipPlayback.pitch"],
-  ["source_tempo", "clipEditor.sampleTempo"], ["formant", "clipPlayback.formant"],
-] as const satisfies readonly [SampleSettingNumber, Parameters<typeof t>[0]][];
+  { field: "gain_db", label: "clipEditor.sampleGain", range: CLIP_CONTROLS.sampleGainDb,
+    format: value => t("units.decibelValue", { value: exact(value) }) },
+  { field: "speed", label: "clipPlayback.speed", range: CLIP_CONTROLS.sampleSpeed,
+    format: value => t("units.ratioValue", { value: exact(value) }) },
+  { field: "stretch", label: "clipEditor.sampleStretch", range: CLIP_CONTROLS.sampleStretch,
+    format: value => t("units.ratioValue", { value: exact(value) }) },
+  { field: "pitch_st", label: "clipPlayback.pitch", range: CLIP_CONTROLS.samplePitchSt,
+    format: value => t("units.semitoneValue", { value: exact(value) }) },
+  { field: "source_tempo", label: "clipEditor.sampleTempo", range: CLIP_CONTROLS.sampleSourceTempoBpm,
+    format: value => t("units.bpmValue", { value: exact(value) }) },
+  { field: "formant", label: "clipPlayback.formant", range: CLIP_CONTROLS.sampleFormantSt,
+    format: value => t("units.semitoneValue", { value: exact(value) }) },
+] as const satisfies readonly SampleNumber[];
 const flags = [
   ["reverse", "clipPlayback.reverse"], ["keep_pitch", "clipPlayback.keepPitch"],
   ["preserve_formants", "clipPlayback.preserve"], ["tempo_follow", "clipEditor.sampleFollowTempo"],
   ["invert", "clipEditor.sampleInvert"], ["bypass_processing", "clipPlayback.bypass"],
 ] as const satisfies readonly [SampleSettingFlag, Parameters<typeof t>[0]][];
 
-export function ClipSampleSettings(props: { placement: ClipRowPlacement; revision: number; scope: ClipScope }) {
-  // The editor remounts this form when its placement or revision changes.
-  const placement = props.placement;
+export function ClipSampleSettings(props: { sample: Sample; revision: number; target: ClipEditTarget }) {
+  // The editor remounts this form when its clip or revision changes.
   const revision = props.revision;
-  const sample = placement.data as Sample;
+  const sample = props.sample;
   const gain = sample.gain;
   const initial: Partial<Record<SampleSettingNumber, number>> = {
     gain_db: !gain ? 0 : gain === "Silence" ? undefined : "Db" in gain ? gain.Db
@@ -35,7 +52,8 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     formant: sample.formant ?? 0,
   };
   const initialFlags = (field: SampleSettingFlag) => sample[field] ?? (field === "keep_pitch");
-  // Null represents an unfinished or cleared existing number, never a wire value.
+  // Null clears an optional number back to unset. Exact entry keeps
+  // unfinished text in its own field until Enter confirms it.
   const [values, setValues] = createSignal<Partial<Record<SampleSettingNumber, number | null>>>({});
   const [checks, setChecks] = createSignal<Partial<Record<SampleSettingFlag, boolean>>>({});
   const [pending, setPending] = createSignal(false);
@@ -54,13 +72,24 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     const draft = draftState();
     if (!draft) return;
     const changes: SampleSettingChanges = { ...draft.flags };
-    for (const [field] of numbers) {
+    for (const { field } of numbers) {
       const value = draft.numeric[field];
-      if (value === null) return;
-      if (value !== undefined) changes[field] = value;
+      if (value === null && field === "source_tempo") changes.source_tempo = null;
+      else if (value != null) changes[field] = value;
     }
     return changes;
   });
+
+  function changeNumber(field: SampleSettingNumber, value: number | undefined) {
+    if (blocked() || (value === undefined && field !== "source_tempo")) return;
+    setValues(previous => {
+      const next = { ...previous };
+      if (value === initial[field]) delete next[field];
+      else next[field] = value ?? null;
+      return next;
+    });
+    setError(undefined);
+  }
 
   function reset() {
     setValues({});
@@ -77,7 +106,7 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     setError(undefined);
     try {
       const applied = await store.scopedEdit(revision, base => editSampleSettings(base, {
-        placement_id: placement.id, clip_id: placement.clipId, scope: props.scope, changes,
+        ...props.target, changes,
       }), owner);
       if (current) {
         if (applied) form.reset();
@@ -104,34 +133,25 @@ export function ClipSampleSettings(props: { placement: ClipRowPlacement; revisio
     <fieldset disabled={blocked()}>
       <legend>{t("clipEditor.sampleSettings")}</legend>
       <div class="ce-sample-grid">
-        <For each={numbers}>{([field, label]) =>
-          <label>{t(label)}
-            <input type="number" step="any"
-              ref={input => {
-                input.defaultValue = String(initial[field] ?? "");
-                input.value = input.defaultValue;
-              }}
-              aria-invalid={values()[field] === null ? true : undefined}
-              onInput={event => {
-                const input = event.currentTarget;
-                const value = input.valueAsNumber;
-                setValues(previous => {
-                  const next = { ...previous };
-                  if (!input.validity.badInput && (value === initial[field] || (!input.value && initial[field] === undefined))) {
-                    delete next[field];
-                  } else {
-                    next[field] = Number.isFinite(value) ? value : null;
-                  }
-                  return next;
-                });
-                setError(undefined);
-              }} />
-          </label>
-        }</For>
+        <For each={numbers}>{setting => {
+          const field = setting.field;
+          const value = () => {
+            const staged = values()[field];
+            return staged === undefined ? initial[field] : staged ?? undefined;
+          };
+          // Silence has no dB value; its dial rests at the bottom of the range.
+          const fallback = field === "source_tempo" ? store.project.properties.tempo
+            : field === "gain_db" ? setting.range.min : setting.range.default;
+          return <ParameterKnob label={t(setting.label)} value={value()} fallback={fallback}
+            range={setting.range} disabled={blocked()} clearable={field === "source_tempo"}
+            format={next => next !== undefined ? setting.format(next)
+              : field === "gain_db" ? t("units.decibelValue", { value: "−∞" }) : "—"}
+            capture={() => next => changeNumber(field, next)} />;
+        }}</For>
       </div>
       <div class="ce-sample-flags">
         <For each={flags}>{([field, label]) =>
-          <label><input type="checkbox" ref={input => { input.defaultChecked = initialFlags(field); }}
+          <label><input type="checkbox" role="switch" ref={input => { input.defaultChecked = initialFlags(field); }}
             onChange={event => {
               const checked = event.currentTarget.checked;
               setChecks(previous => {

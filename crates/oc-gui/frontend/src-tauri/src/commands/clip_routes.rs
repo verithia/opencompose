@@ -1,33 +1,36 @@
 //! One authored output or send per operation. Route indices belong to the
 //! exact base revision, including when cloning expands a detector send.
 use super::{
-    clip_scoped::{self, Base, Ids, Scope, body, publication, target},
-    shared::{ProjectSnapshot, run_blocking},
+    clip_scoped::{self, Base, Ids, Scope, publication, target},
+    shared::run_blocking,
 };
 use crate::state::{
     AppState,
-    clip_document::{Issue, RouteFactsRead},
+    clip_document::{ClipSession, Issue, RouteFactsRead},
 };
+use oc_device_schema::clip_controls::{ControlRange, OUTPUT_GAIN_DB, SEND_LEVEL_DB};
 use oc_dsl::{
     address::{OutputSelector, RouteDestination, RouteScope, SidechainOwner},
     authored::{
-        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, InstrumentClip, InstrumentId,
-        OutputConfigurationId, OutputMix, PlacementId, Project, Route,
+        AuthoredRoutes, Bus, BusId, ClipContent, ClipId, EffectId, InstrumentClip, InstrumentId,
+        Level, OutputConfigurationId, OutputMix, PlacementId, PresetId, Project, Route,
         validation::{
             BusRouteEditError, Capabilities, DetectorRouteReceiver, OutputRouteOptions, Severity,
         },
     },
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 mod detector;
+mod effects;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutputEdit {
     base: Base,
     scope: Scope,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     instrument_id: InstrumentId,
     output_id: Option<OutputConfigurationId>,
@@ -37,9 +40,32 @@ pub(crate) struct OutputEdit {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
-    Add { to: To },
-    Retarget { index: usize, to: To },
-    Remove { index: usize },
+    Add {
+        to: To,
+    },
+    Retarget {
+        index: usize,
+        to: To,
+    },
+    Remove {
+        index: usize,
+    },
+    Level {
+        index: usize,
+        db: f64,
+    },
+    Gain {
+        db: f64,
+    },
+    Effect {
+        preset_id: PresetId,
+        effect_id: EffectId,
+        setting: effects::Setting,
+    },
+    AppendEffect {
+        preset_id: PresetId,
+        device: effects::Builtin,
+    },
 }
 
 #[derive(Deserialize)]
@@ -94,13 +120,13 @@ impl To {
                         "Choose an unused bus name.",
                     ));
                 }
-                project.buses.push(Bus {
+                project.buses.push(oc_dsl::authored::Shared::new(Bus {
                     id: BusId(ids.next()?),
                     name: name.clone(),
                     muted: false,
                     mix: OutputMix::default(),
                     effects: Vec::new(),
-                });
+                }));
                 RouteDestination::Bus(name)
             }
         })
@@ -196,18 +222,25 @@ fn change(
     ports: Option<&detector::Ports>,
     caps: &Capabilities,
 ) -> Result<(), Issue> {
+    if let Action::Gain { db } = action {
+        return set_db(&mut mix.gain, db, &OUTPUT_GAIN_DB);
+    }
     let mut routes = mix.routes.effective().to_vec();
     // The companion is always later, so the submitted index stays valid.
     let index = match action {
-        Action::Retarget { index, .. } | Action::Remove { index } => Some(index),
-        Action::Add { .. } => None,
+        Action::Retarget { index, .. } | Action::Remove { index } | Action::Level { index, .. } => {
+            Some(index)
+        }
+        Action::Add { .. } | Action::Gain { .. } => None,
+        Action::Effect { .. } | Action::AppendEffect { .. } => return Err(target()),
     };
-    if let Some(at) = companion(project, ids.original, selected, &routes, index)? {
-        routes.remove(at);
-    }
+    let companion = companion(project, ids.original, selected, &routes, index)?;
     match action {
         Action::Add { to } => routes.push(route(to.resolve(project, ids, ports, caps)?)),
         Action::Retarget { index, to } => {
+            if let Some(at) = companion {
+                routes.remove(at);
+            }
             let send = routes.get_mut(index).ok_or_else(target)?;
             if matches!(send.scope, Some(RouteScope::Placement(_))) {
                 return Err(target());
@@ -219,13 +252,51 @@ fn change(
             send.destination = to;
         }
         Action::Remove { index } if index < routes.len() => {
+            if let Some(at) = companion {
+                routes.remove(at);
+            }
             routes.remove(index);
         }
         Action::Remove { .. } => return Err(target()),
+        Action::Level { index, db } => {
+            // Isolation can split one definition-wide send into two receivers.
+            // A level edit changes the logical send without changing its destinations.
+            for at in [Some(index), companion].into_iter().flatten() {
+                set_db(
+                    &mut routes.get_mut(at).ok_or_else(target)?.level,
+                    db,
+                    &SEND_LEVEL_DB,
+                )?;
+            }
+            if routes == mix.routes.effective() {
+                return Ok(());
+            }
+        }
+        Action::Gain { .. } | Action::Effect { .. } | Action::AppendEffect { .. } => unreachable!(),
     }
     // The domain validator checks duplicate endpoints, feedback, controls
     // and sidechain selectors. Explicit [] disconnects even the final send.
     mix.routes = AuthoredRoutes::Explicit(routes);
+    Ok(())
+}
+
+/// Write one dB level after checking it against the control's schema range.
+/// An authored value outside the dial stays until the operator writes another.
+pub(super) fn set_db(
+    level: &mut Option<Level>,
+    db: f64,
+    range: &ControlRange,
+) -> Result<(), Issue> {
+    if !range.accepts(db) {
+        return Err(Issue::refusal(
+            "clip.level_range",
+            "Choose a level within the control's range.",
+        ));
+    }
+    let next = Level::Db(db);
+    if level.unwrap_or(Level::Db(0.0)) != next {
+        *level = Some(next);
+    }
     Ok(())
 }
 
@@ -242,7 +313,10 @@ pub(crate) async fn clip_edit_output(
     request: OutputEdit,
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
+    if effects::handles(&request.action) {
+        return effects::apply(&state, request).await;
+    }
     let facts = read_facts(&state, request.base)?;
     let ports = detector_target(&request.action)
         .map(|(receiver, _)| detector::inspect(&app, request.base, receiver))
@@ -250,7 +324,7 @@ pub(crate) async fn clip_edit_output(
     apply_with_ports(&state, request, facts, ports).await
 }
 
-fn resolve_output(
+pub(super) fn resolve_output(
     source: &InstrumentClip,
     instrument: InstrumentId,
     output: Option<OutputConfigurationId>,
@@ -301,7 +375,7 @@ fn detector_target(action: &Action) -> Option<(detector::Receiver, u32)> {
 pub(crate) struct OptionsRequest {
     base: Base,
     scope: Scope,
-    placement_id: PlacementId,
+    placement_id: Option<PlacementId>,
     clip_id: ClipId,
     instrument_id: InstrumentId,
     output_id: Option<OutputConfigurationId>,
@@ -324,28 +398,38 @@ pub(crate) async fn clip_route_options(
 }
 
 async fn options(state: &AppState, request: OptionsRequest) -> Result<Options, Issue> {
-    let (project, facts) = {
+    let (project, session, facts) = {
         let inner = state.lock_inner();
         request.base.check(&inner)?;
+        let document = inner.authored.as_ref().ok_or_else(target)?;
         (
-            inner.authored.as_ref().ok_or_else(target)?.project.clone(),
+            document.project.clone(),
+            document.session.clone(),
             RouteFactsRead::capture(&inner),
         )
     };
-    options_with(state, request, project, facts).await
+    options_with(state, request, project, session, facts).await
 }
 
 async fn options_with(
     state: &AppState,
     request: OptionsRequest,
     project: Project,
+    session: Option<ClipSession>,
     facts: RouteFactsRead,
 ) -> Result<Options, Issue> {
     let base = request.base;
     let captured = facts.clone();
-    let routes = run_blocking(move || Ok(inspect(project, request, captured.capabilities())))
-        .await
-        .map_err(publication)?;
+    let routes = run_blocking(move || {
+        Ok(inspect(
+            project,
+            session.as_ref(),
+            request,
+            captured.capabilities(),
+        ))
+    })
+    .await
+    .map_err(publication)?;
     let inner = state.lock_inner();
     base.check(&inner)?;
     facts.check(&inner)?;
@@ -356,21 +440,23 @@ async fn options_with(
 }
 
 fn inspect(
-    mut project: Project,
+    project: Project,
+    session: Option<&ClipSession>,
     request: OptionsRequest,
     capabilities: &Capabilities,
 ) -> Result<OutputRouteOptions, Issue> {
-    let source = body(&mut project, request.clip_id)?;
-    let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
-    let prepared = clip_scoped::prepare(project, request.placement_id, request.scope)?;
-    if prepared.ids.original != request.clip_id {
-        return Err(target());
-    }
+    let prepared = clip_scoped::prepare(
+        project,
+        session,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
+    )?;
     let project = prepared.project;
-    let clip = project
-        .definitions()
-        .find(|clip| clip.id == prepared.selected)
-        .ok_or_else(target)?;
+    let ClipContent::Instrument(source) = &prepared.ids.original_definition(&project)?.content
+    else {
+        return Err(target());
+    };
+    let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
+    let clip = prepared.ids.selected_definition(&project)?;
     let ClipContent::Instrument(draft) = &clip.content else {
         return Err(target());
     };
@@ -426,7 +512,13 @@ fn read_facts(state: &AppState, base: Base) -> Result<RouteFactsRead, Issue> {
 }
 
 #[cfg(test)]
-async fn apply(state: &AppState, request: OutputEdit) -> Result<ProjectSnapshot, Issue> {
+async fn apply(
+    state: &AppState,
+    request: OutputEdit,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    if effects::handles(&request.action) {
+        return effects::apply(state, request).await;
+    }
     let facts = read_facts(state, request.base)?;
     apply_with(state, request, facts).await
 }
@@ -436,8 +528,52 @@ async fn apply_with(
     state: &AppState,
     request: OutputEdit,
     facts: RouteFactsRead,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
     apply_with_ports(state, request, facts, None).await
+}
+
+/// The level edits a mixer fader makes on an instrument output.
+#[derive(Clone, Copy)]
+pub(super) enum MixAction {
+    Gain { db: f64 },
+    Level { index: usize, db: f64 },
+}
+
+/// How a mixer reaches an instrument definition without isolating it.
+#[derive(Clone, Copy)]
+pub(super) enum Linked {
+    Definition,
+    Placement(PlacementId),
+}
+
+/// Edit one instrument output's gain or send level for every occurrence.
+/// `guard` sees the output's mix before the change and can refuse it.
+pub(super) async fn edit_mix(
+    state: &AppState,
+    base: Base,
+    scope: Linked,
+    (clip_id, instrument_id, output_id): (ClipId, InstrumentId, Option<OutputConfigurationId>),
+    action: MixAction,
+    guard: impl FnOnce(&Project, &OutputMix, &Capabilities) -> Result<(), Issue> + Send + 'static,
+) -> Result<super::clip_reply::EditReply, Issue> {
+    let (placement_id, scope) = match scope {
+        Linked::Definition => (None, Scope::Definition),
+        Linked::Placement(id) => (Some(id), Scope::Linked),
+    };
+    let request = OutputEdit {
+        base,
+        scope,
+        placement_id,
+        clip_id,
+        instrument_id,
+        output_id,
+        action: match action {
+            MixAction::Gain { db } => Action::Gain { db },
+            MixAction::Level { index, db } => Action::Level { index, db },
+        },
+    };
+    let facts = read_facts(state, base)?;
+    apply_guarded(state, request, facts, None, guard).await
 }
 
 async fn apply_with_ports(
@@ -445,7 +581,17 @@ async fn apply_with_ports(
     request: OutputEdit,
     facts: RouteFactsRead,
     ports: Option<detector::Ports>,
-) -> Result<ProjectSnapshot, Issue> {
+) -> Result<super::clip_reply::EditReply, Issue> {
+    apply_guarded(state, request, facts, ports, |_, _, _| Ok(())).await
+}
+
+async fn apply_guarded(
+    state: &AppState,
+    request: OutputEdit,
+    facts: RouteFactsRead,
+    ports: Option<detector::Ports>,
+    guard: impl FnOnce(&Project, &OutputMix, &Capabilities) -> Result<(), Issue> + Send + 'static,
+) -> Result<super::clip_reply::EditReply, Issue> {
     let (label, existing_destination) = match &request.action {
         Action::Add {
             to: To::NewBus { .. },
@@ -456,20 +602,20 @@ async fn apply_with_ports(
         } => ("Create and connect bus", false),
         Action::Add { .. } | Action::Retarget { .. } => ("Edit output", true),
         Action::Remove { .. } => ("Edit output", false),
+        Action::Level { .. } => ("Edit send level", false),
+        Action::Gain { .. } => ("Edit output gain", false),
+        Action::Effect { .. } | Action::AppendEffect { .. } => unreachable!(),
     };
     let captured = facts.clone();
+    let level_only = matches!(&request.action, Action::Gain { .. } | Action::Level { .. });
     let selected = detector_target(&request.action);
     let inspected = ports.clone();
     clip_scoped::edit_if(
         state,
         request.base,
-        request.placement_id,
-        request.scope,
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         label,
         move |project, clip, ids, _| {
-            if ids.original != request.clip_id {
-                return Err(target());
-            }
             if let Some((DetectorRouteReceiver::Clip { clip_id, .. }, _)) = selected
                 && clip_id == ids.original
                 && ids.original != clip
@@ -479,31 +625,47 @@ async fn apply_with_ports(
                     "Make this clip unique before selecting its own detector, or edit all source placements.",
                 ));
             }
-            let source = body(project, ids.original)?;
-            let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
-            let mut mix = match port {
-                Some(index) => source.outputs[index].mix.clone(),
-                None => source.instruments[part]
-                    .main_mix
-                    .clone()
-                    .unwrap_or_default(),
+            let ClipContent::Instrument(source) = &ids.original_definition(project)?.content else {
+                return Err(target());
             };
-            let before = mix.clone();
+            let (part, port) = resolve_output(source, request.instrument_id, request.output_id)?;
+            let original_mix = match port {
+                Some(index) => Some(&source.outputs[index].mix),
+                None => source.instruments[part].main_mix.as_ref(),
+            };
+            let had_mix = original_mix.is_some();
+            let before = original_mix.cloned().unwrap_or_default();
+            guard(project, &before, captured.capabilities())?;
+            let mut mix = before.clone();
             change(&mut mix, request.action, project, ids, clip, inspected.as_ref(), captured.capabilities())?;
             if mix == before {
                 return Ok(());
             }
-            let destination = body(project, clip)?;
+            let reuse_validation = level_only
+                && ids.original == clip
+                && had_mix
+                && captured.covers_mix_edit(&before, &mix);
+            let ClipContent::Instrument(destination) =
+                &mut ids.selected_definition_mut(project, clip)?.content
+            else {
+                return Err(target());
+            };
             if let Some(index) = port {
                 destination.outputs[index].mix = mix;
             } else {
                 destination.instruments[part].main_mix = Some(mix);
             }
-            let mut capabilities = captured.capabilities().clone();
+            let mut capabilities = Cow::Borrowed(captured.capabilities());
             if let Some((receiver, input)) = selected {
-                detector::validate(project, receiver, input, inspected.as_ref(), &mut capabilities)?;
+                detector::validate(
+                    project,
+                    receiver,
+                    input,
+                    inspected.as_ref(),
+                    capabilities.to_mut(),
+                )?;
             }
-            let capabilities = &capabilities;
+            let capabilities = capabilities.as_ref();
             if existing_destination {
                 project.validate_bus_route_edit(capabilities).map_err(|error| match error {
                     BusRouteEditError::Invalid(error) => Issue::from(*error),
@@ -512,7 +674,8 @@ async fn apply_with_ports(
                         "Start playback to verify the named plug-in outputs, then reopen the route picker.",
                     ),
                 })?;
-            } else if !capabilities.native_outputs.is_empty()
+            } else if !reuse_validation
+                && !capabilities.native_outputs.is_empty()
                 && let Some(error) = project.validate_with(capabilities).into_iter()
                     .find(|finding| finding.severity() == Severity::Error)
             {

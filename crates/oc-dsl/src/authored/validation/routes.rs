@@ -622,7 +622,7 @@ impl<'a> Context<'a> {
                 input,
             } => {
                 if let Some(RouteScope::Placement(name)) = route.scope.as_ref()
-                    && !self.placements.contains_key(name.as_str())
+                    && !lookup.has_placement_name(name)
                 {
                     return Err(bad());
                 }

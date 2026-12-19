@@ -68,7 +68,7 @@ fn fixture(label: &str) -> (AppState, TempDir) {
         // without them would make that installation look like a changed subtree.
         let mut inner = state.lock_inner();
         oc_dsl::instruments::apply_defaults(&mut inner.project);
-        inner.dsl_source = oc_dsl::serialize(&inner.project);
+        inner.dsl_source = oc_dsl::serialize(&inner.project).into();
     }
     (state, dir)
 }
@@ -117,7 +117,7 @@ fn a_side_that_defers_loading_silences_the_previous_graph() {
         &mut inner,
         "@preset alternate\n  source: clap\n  plugin: \"test.deferred\"\n".into(),
         "preset:alternate".into(),
-        base,
+        base.into_inner(),
     )
     .unwrap();
     assert_eq!(opened.preview.side, PreviewSide::Proposal);
@@ -164,7 +164,7 @@ fn a_preview_swaps_sides_and_a_decline_restores_the_base_byte_for_byte() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .expect("the proposal applies")
     };
@@ -210,7 +210,59 @@ fn a_preview_swaps_sides_and_a_decline_restores_the_base_byte_for_byte() {
 }
 
 #[test]
+fn accepting_from_base_transmits_the_proposal_against_the_visible_score() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+
+    let (state, _dir) = fixture("preview-accept-from-base");
+    let mut inner = state.lock_inner();
+    let base = inner.dsl_source.clone();
+    let opened = begin_inner(
+        &mut inner,
+        RIFF_BUMPER.into(),
+        "pattern:riff".into(),
+        base.into_inner(),
+    )
+    .unwrap();
+    let wire = serde_json::to_value(opened.desktop_reply()).unwrap();
+    assert_eq!(wire["preview"]["side"], "proposal");
+    assert!(wire.get("edit_patch").is_some());
+    show_inner(&mut inner, PreviewSide::Base).unwrap();
+    let revision = inner.revision;
+    let visible_source = inner.dsl_source.clone();
+
+    let accepted = accept_inner(&mut inner).unwrap();
+    assert!(accepted.dsl_source.contains("A4"));
+    let source = accepted.dsl_source.clone();
+    let wire = serde_json::to_value(accepted.desktop_reply()).unwrap();
+    assert_eq!(wire["edit_patch"]["base"]["revision"], revision);
+    let definitions = &wire["edit_patch"]["score"]["definitions"];
+    assert_eq!(definitions["changed"], serde_json::json!([]));
+    assert_eq!(wire["project"]["patterns"], serde_json::json!([]));
+    let edit = &definitions["edits"][0];
+    assert_eq!(edit[0], 0);
+    let events = &edit[1]["Fields"]["put"][0];
+    assert_eq!(events[0], "events");
+    let changes = &events[1]["Items"]["put"];
+    assert_eq!(changes.as_array().unwrap().len(), 1);
+    assert_eq!(changes[0][0], 3);
+    let prefix = wire["edit_patch"]["prefix"].as_u64().unwrap() as usize;
+    let suffix = wire["edit_patch"]["suffix"].as_u64().unwrap() as usize;
+    assert_eq!(
+        format!(
+            "{}{}{}",
+            &visible_source[..prefix],
+            wire["dsl_source"].as_str().unwrap(),
+            &visible_source[visible_source.len() - suffix..]
+        ),
+        source
+    );
+    assert_eq!(inner.undo.undo_entries().len(), 1);
+}
+
+#[test]
 fn a_preview_accept_leaves_exactly_one_undo_entry() {
+    use crate::commands::score_ipc::DesktopScoreReply;
+
     let (state, _dir) = fixture("preview-accept");
     let base_dsl = state.lock_inner().dsl_source.clone();
     let base_project = state.lock_inner().project.clone();
@@ -221,7 +273,7 @@ fn a_preview_accept_leaves_exactly_one_undo_entry() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .unwrap();
         // Auditioning both sides records nothing.
@@ -235,6 +287,13 @@ fn a_preview_accept_leaves_exactly_one_undo_entry() {
         accept_inner(&mut inner).expect("accept commits the proposal")
     };
     assert!(accepted.dsl_source.contains("A4"));
+    let desktop = serde_json::to_value(accepted.clone().desktop_reply()).unwrap();
+    assert_eq!(desktop["dsl_source"], "");
+    assert_eq!(desktop["edit_patch"]["base"]["revision"], accepted.revision);
+    assert_eq!(
+        desktop["edit_patch"]["score"]["definitions"]["changed"],
+        serde_json::json!([])
+    );
     {
         let inner = state.lock_inner();
         assert_eq!(inner.undo.undo_entries().len(), 1, "accept is one edit");
@@ -272,7 +331,7 @@ fn a_mutation_is_refused_by_the_command_layer_while_a_preview_is_open() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .unwrap();
     }
@@ -294,7 +353,7 @@ fn a_mutation_is_refused_by_the_command_layer_while_a_preview_is_open() {
                 &mut inner,
                 RIFF_BUMPER.to_string(),
                 "pattern:riff".to_string(),
-                shown,
+                shown.into_inner(),
             )
             .unwrap_err(),
             READ_ONLY
@@ -316,7 +375,7 @@ fn a_direct_document_mutation_is_refused_and_leaves_the_shown_side_alone() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl,
+            base_dsl.into_inner(),
         )
         .unwrap();
     }
@@ -376,11 +435,11 @@ fn an_accept_is_refused_when_the_base_moved_under_the_preview() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .unwrap();
         // An edit that bypassed the guard: the preview must not commit over it.
-        inner.dsl_source = format!("{}\n# edited elsewhere\n", inner.dsl_source);
+        inner.dsl_source = format!("{}\n# edited elsewhere\n", inner.dsl_source).into();
     }
     let mut inner = state.lock_inner();
     let error = accept_inner(&mut inner).expect_err("accept refuses a moved document");
@@ -402,7 +461,7 @@ fn preview_commands_are_idempotent() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .unwrap()
     };
@@ -413,7 +472,7 @@ fn preview_commands_are_idempotent() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl.clone(),
+            base_dsl.to_string(),
         )
         .expect("a repeated begin is a no-op")
     };
@@ -451,7 +510,7 @@ fn a_preview_highlight_names_the_changed_pattern_and_its_bar() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl,
+            base_dsl.into_inner(),
         )
         .unwrap()
     };
@@ -477,7 +536,7 @@ fn a_preview_highlight_names_the_changed_pattern_and_its_bar() {
             &mut inner,
             RIFF_EXTRA.to_string(),
             "pattern:riff".to_string(),
-            base_dsl,
+            base_dsl.into_inner(),
         )
         .unwrap()
     };
@@ -495,7 +554,7 @@ fn a_preview_highlight_names_the_changed_track_clip_and_effect() {
             &mut inner,
             TRACK_QUIETER.to_string(),
             "track:keys".to_string(),
-            base_dsl,
+            base_dsl.into_inner(),
         )
         .unwrap()
     };
@@ -530,7 +589,7 @@ fn the_preview_state_query_tracks_the_open_side() {
             &mut inner,
             RIFF_BUMPER.to_string(),
             "pattern:riff".to_string(),
-            base_dsl,
+            base_dsl.into_inner(),
         )
         .unwrap();
         assert_eq!(

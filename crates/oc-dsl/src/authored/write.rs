@@ -21,10 +21,45 @@ pub fn serialize_and_reopen(
     project: &Project,
     limits: SourceLimits,
 ) -> Result<(String, Project), Diagnostic> {
+    reopen(project, limits, |text| {
+        Ok(parse_with_limits(text, limits)?.project)
+    })
+}
+
+/// Give a source editor the canonical text and its syntax and identity maps.
+/// Writing and reopening use the same limits. The caller owns semantic validation.
+pub fn with_serialized_document<T>(
+    project: &Project,
+    limits: SourceLimits,
+    edit: impl FnOnce(Document<'_>) -> T,
+) -> Result<T, Diagnostic> {
+    reopen(project, limits, |text| {
+        Ok(edit(parse_with_limits(text, limits)?))
+    })
+    .map(|(_, result)| result)
+}
+
+/// Reopen the canonical text with the declaration index needed for later edits.
+pub fn with_serialized_edit_session<T>(
+    project: &Project,
+    limits: SourceLimits,
+    edit: impl FnOnce(EditSession<'_>) -> T,
+) -> Result<T, Diagnostic> {
+    reopen(project, limits, |text| {
+        Ok(edit(EditSession::open(text, limits)?))
+    })
+    .map(|(_, result)| result)
+}
+
+fn reopen<T>(
+    project: &Project,
+    limits: SourceLimits,
+    read: impl FnOnce(&str) -> Result<T, Diagnostic>,
+) -> Result<(String, T), Diagnostic> {
     let mut out = Output::new(limits.max_source_bytes());
     render(project, &mut out).map_err(|_| out.limit_error())?;
-    let reopened = parse_with_limits(&out.text, limits)?.project;
-    Ok((out.text, reopened))
+    let result = read(&out.text)?;
+    Ok((out.text, result))
 }
 
 struct Output {
@@ -93,7 +128,165 @@ pub fn serialize(p: &Project) -> String {
     out.text
 }
 
+/// Write only the track metadata. The same wrapping and limits apply to
+/// an in-place header edit and a complete document.
+pub fn serialize_track_header(track: &TrackRow) -> Result<String, Diagnostic> {
+    fragment(|out| track_header(track, out))
+}
+
+/// Write one track declaration and its placements, without a leading separator.
+pub fn serialize_track(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    let track = project
+        .tracks
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("track")).locate("", &[]))?;
+    fragment(|out| render_track(&project.length_spellings, out, track, |_| {}))
+}
+
+/// Write one top-level clip declaration, without a leading separator.
+pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    crate::probe::record(crate::probe::Stage::CanonicalClip);
+    let clip = project
+        .clips
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("clip")).locate("", &[]))?;
+    fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
+}
+
+/// Compare aligned automation point edits without writing each complete owner.
+pub(super) fn canonical_automation_splice(
+    previous: &Project,
+    next: &Project,
+    checked: &Project,
+    owner: usize,
+) -> Option<(usize, usize, bool)> {
+    // A spelling table can affect otherwise identical point fields.
+    if !(previous.length_spellings == next.length_spellings
+        && next.length_spellings == checked.length_spellings)
+    {
+        return None;
+    }
+    let before = previous.clips.get(owner)?;
+    let after = next.clips.get(owner)?;
+    let candidate = checked.clips.get(owner)?;
+    let (
+        ClipContent::Automation(old),
+        ClipContent::Automation(new),
+        ClipContent::Automation(expected),
+    ) = (&before.content, &after.content, &candidate.content)
+    else {
+        return None;
+    };
+    if old.points.len() != new.points.len() || new.points.len() != expected.points.len() {
+        return None;
+    }
+    let header = |clip| {
+        fragment(|out| clips::clip_with_points(&previous.length_spellings, out, clip, None, false))
+            .ok()
+    };
+    let before_header = header(before)?;
+    if before_header != header(after)? || before_header != header(candidate)? {
+        return None;
+    }
+
+    // The original bounded owner rendering proves that every reused line fits.
+    // Delay it until all differing lines have passed the sparse comparison.
+    const MAX_REFINED_POINTS: usize = 64;
+    let mut budget = MAX_REFINED_POINTS;
+    let mut removed = 0_usize;
+    let mut inserted = 0_usize;
+    let mut equivalent = true;
+    let line = |point| {
+        fragment(|out| clips::automation_line(&previous.length_spellings, out, "  ", point)).ok()
+    };
+    for ((old, new), checked) in old.points.iter().zip(&new.points).zip(&expected.points) {
+        let same_source = old.same_canonical_fields(new);
+        let same_candidate = new.same_canonical_fields(checked);
+        if same_source && same_candidate {
+            continue;
+        }
+        budget = budget.checked_sub(1)?;
+        let updated = line(new)?;
+        if !same_candidate && updated != line(checked)? {
+            return None;
+        }
+        if !same_source {
+            let previous = line(old)?;
+            equivalent &= previous == updated;
+            removed += previous.len();
+            inserted += updated.len();
+        }
+    }
+    let previous_len = serialize_clip(previous, owner).ok()?.len();
+    let next_len = previous_len.checked_sub(removed)?.checked_add(inserted)?;
+    (next_len <= SourceLimits::default().max_source_bytes()).then_some((
+        previous_len,
+        next_len,
+        equivalent,
+    ))
+}
+
+/// Write the canonical token range for one automation point.
+pub fn serialize_automation_point(
+    project: &Project,
+    point: &AutomationPoint,
+) -> Result<String, Diagnostic> {
+    fragment(|out| clips::automation_point(&project.length_spellings, out, point))
+}
+
+/// Write one bus declaration, without a leading separator.
+pub fn serialize_bus(project: &Project, index: usize) -> Result<String, Diagnostic> {
+    let bus = project
+        .buses
+        .get(index)
+        .ok_or_else(|| syntax::Issue("", DiagnosticKind::Unresolved("bus")).locate("", &[]))?;
+    fragment(|out| render_bus(&project.length_spellings, out, bus))
+}
+
+/// Write one track child, including its indentation and trailing newline.
+pub fn serialize_placement(project: &Project, placement: &Placement) -> Result<String, Diagnostic> {
+    fragment(|out| clips::placement(&project.length_spellings, out, placement))
+}
+
+fn fragment(write: impl FnOnce(&mut Output) -> fmt::Result) -> Result<String, Diagnostic> {
+    let mut out = Output::new(SourceLimits::default().max_source_bytes());
+    write(&mut out).map_err(|_| out.limit_error())?;
+    Ok(out.text)
+}
+
+fn track_header(t: &TrackRow, out: &mut Output) -> fmt::Result {
+    let mut f = Props::default();
+    f.opt("color", t.color.as_deref().map(quote));
+    f.flag("mute", t.muted);
+    title(out, "@track", Some(&t.name))?;
+    f.finish_header(out)
+}
+
+fn render_track(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    track: &TrackRow,
+    mut visit_placement: impl FnMut(&Placement),
+) -> fmt::Result {
+    track_header(track, out)?;
+    for placement in &track.placements {
+        visit_placement(placement);
+        clips::placement(lengths, out, placement)?;
+    }
+    Ok(())
+}
+
+fn render_bus(lengths: &LengthSpellings, out: &mut Output, bus: &Bus) -> fmt::Result {
+    let mut f = Props::default();
+    mixer::mix(&mut f, &bus.mix);
+    f.flag("mute", bus.muted);
+    write!(out, "@bus {}", name(&bus.name))?;
+    f.finish_header(out)?;
+    mixer::inserts(lengths, out, &bus.effects)
+}
+
 fn render(p: &Project, out: &mut Output) -> fmt::Result {
+    crate::probe::record(crate::probe::Stage::Render);
     let lengths = &p.length_spellings;
     if let Some(version) = &p.version {
         writeln!(out, "@ocp {}\n", quote(version))?;
@@ -175,18 +368,12 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
     mixer::controls(lengths, out, &p.controls)?;
     let mut names = HashMap::new();
     for t in &p.tracks {
-        let mut f = Props::default();
-        f.opt("color", t.color.as_deref().map(quote));
-        f.flag("mute", t.muted);
         out.write_char('\n')?;
-        title(out, "@track", Some(&t.name))?;
-        f.finish_header(out)?;
-        for placement in &t.placements {
+        render_track(lengths, out, t, |placement| {
             if let Some(n) = &placement.name {
                 names.insert(placement.id, name(n));
             }
-            clips::placement(lengths, out, placement)?;
-        }
+        })?;
     }
     for group in &p.placement_groups {
         let ops = group
@@ -225,12 +412,8 @@ fn render(p: &Project, out: &mut Output) -> fmt::Result {
         writeln!(out, "]{end}{tail}")?;
     }
     for bus in &p.buses {
-        let mut f = Props::default();
-        mixer::mix(&mut f, &bus.mix);
-        f.flag("mute", bus.muted);
-        write!(out, "\n@bus {}", name(&bus.name))?;
-        f.finish_header(out)?;
-        mixer::inserts(lengths, out, &bus.effects)?;
+        out.write_char('\n')?;
+        render_bus(lengths, out, bus)?;
     }
     if let Some(master) = &p.master {
         let mut f = Props::default();
@@ -372,6 +555,67 @@ fn value(lengths: &LengthSpellings, v: &Value) -> String {
 }
 
 #[test]
+fn scoped_fragments_match_the_full_document() {
+    let project = parse(
+        "@clip c | length: q\n\
+         @track row\n  clip: c [0 - 1], name: p\n  @clip b [1 - 2] | sample: \"b.wav\"\n\
+         @track other\n\
+         @group g | members: [p]\n",
+    )
+    .unwrap();
+    let full = serialize(&project);
+    let (_, body) = full.split_once("\n\n").unwrap();
+    let (clip, body) = body.split_once("\n\n").unwrap();
+    let (track, body) = body.split_once("\n\n").unwrap();
+    let (other, group) = body.split_once("\n\n").unwrap();
+
+    assert_eq!(serialize_clip(&project, 0).unwrap(), format!("{clip}\n"));
+    assert_eq!(serialize_track(&project, 0).unwrap(), format!("{track}\n"));
+    assert_eq!(serialize_track(&project, 1).unwrap(), format!("{other}\n"));
+    let row = &project.tracks[0];
+    let mut rebuilt = serialize_track_header(row).unwrap();
+    for placement in &row.placements {
+        let child = serialize_placement(&project, placement).unwrap();
+        assert!(child.starts_with("  "));
+        assert!(child.ends_with('\n'));
+        rebuilt.push_str(&child);
+    }
+    assert_eq!(rebuilt, format!("{track}\n"));
+    assert!(group.contains("members: [p]"));
+}
+
+#[test]
+fn scoped_fragments_reject_missing_declarations_and_overlong_lines() {
+    let mut project = parse("@clip c | length: q\n@track row\n  clip: c [0 - 1]").unwrap();
+    assert_eq!(
+        serialize_clip(&project, 1).unwrap_err().kind,
+        DiagnosticKind::Unresolved("clip")
+    );
+    assert_eq!(
+        serialize_track(&project, 1).unwrap_err().kind,
+        DiagnosticKind::Unresolved("track")
+    );
+
+    let long = "🎵".repeat(MAX_LINE_BYTES / '🎵'.len_utf8() + 1);
+    project.clips[0].make_mut().name = long.clone();
+    project.tracks[0].make_mut().placements[0].name = Some(long);
+    assert_eq!(
+        serialize_clip(&project, 0).unwrap_err().kind,
+        DiagnosticKind::Limit
+    );
+    assert_eq!(
+        serialize_placement(&project, &project.tracks[0].placements[0])
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::Limit
+    );
+    assert_eq!(
+        serialize_track(&project, 0).unwrap_err().kind,
+        DiagnosticKind::Limit
+    );
+}
+
+#[test]
 fn repeated_group_titles_stop_at_the_first_excess_scalar() {
     let mut text = String::from("@clip c | length: q\n@track row\n  clip: c [0 - 1], name: p\n");
     for n in 0..16 {
@@ -394,9 +638,23 @@ fn repeated_group_titles_stop_at_the_first_excess_scalar() {
         assert_eq!(err.span.start(), start);
         assert_eq!(err.span.text(&full), Some("🎵"));
         assert_eq!(err, parse_with_limits(&full, limits).unwrap_err());
+        assert_eq!(
+            with_serialized_document(&project, limits, |_| panic!("excess output was accepted"))
+                .unwrap_err(),
+            err
+        );
     }
     limits.document.max_encoded_bytes = full.len();
     let (rendered, reopened) = serialize_and_reopen(&project, limits).unwrap();
     assert_eq!(rendered, full);
     assert_eq!(serialize(&reopened), full);
+    with_serialized_document(&project, limits, |document| {
+        let row = &document.project.tracks[0];
+        assert_eq!(
+            document.lines[row.id.0 as usize - 1].text(&full),
+            Some("@track \"row\"")
+        );
+        assert_eq!(document.source.text, full);
+    })
+    .unwrap();
 }

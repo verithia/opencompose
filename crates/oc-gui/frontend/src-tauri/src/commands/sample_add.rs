@@ -9,17 +9,20 @@ use std::sync::{
 use oc_dsl::{
     ast::{Project, TimeRange},
     authored::{self, ClipId, PlacementId, TrackId},
+    position::Position,
     timing::ProjectClock,
+    units::Rational,
 };
 use oc_sample::store::SampleReceipt;
 use serde_json::{Value, json};
 
-use super::clip_scoped::Ids;
+use super::clip_reply::EditReply;
 use super::sample_market::{
     SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
     unique_name,
 };
-use super::shared::{DocumentBase, ProjectSnapshot, project_root, resync_with_undo, snapshot};
+use super::shared::{DocumentBase, project_root, resync_with_undo, snapshot};
+use super::{clip_create, clip_scoped::Ids};
 use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
 use crate::state::{
@@ -54,7 +57,7 @@ enum Target {
     },
     Authored {
         project: authored::Project,
-        source: String,
+        source: oc_dsl::authored::Shared<String>,
         track: Option<TrackId>,
     },
 }
@@ -67,6 +70,14 @@ struct Ticket {
     clock: ProjectClock,
     frame: u64,
     rate: u32,
+    start: Option<Rational>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlacementTarget {
+    track_id: Option<TrackId>,
+    start: String,
 }
 
 impl Ticket {
@@ -74,9 +85,12 @@ impl Ticket {
         inner: &AppStateInner,
         track: Option<&str>,
         expected: Option<DocumentBase>,
+        placement: Option<&PlacementTarget>,
     ) -> Result<Self, SampleCommandError> {
         let base = DocumentBase::capture(inner);
-        if expected.is_some_and(|expected| !expected.matches(inner)) {
+        if expected.is_some_and(|expected| !expected.matches(inner))
+            || (placement.is_some() && expected.is_none())
+        {
             return Err(stale());
         }
         base.check(inner)?;
@@ -87,15 +101,29 @@ impl Ticket {
             )
         })?;
         let root = project_root(inner).ok_or_else(stale)?;
-        let (target, clock) = if let Some(document) = &inner.authored {
+        let (target, clock, start) = if let Some(document) = &inner.authored {
             let project = &document.project;
-            let track = track.and_then(|name| {
-                project
-                    .tracks
-                    .iter()
-                    .find(|row| row.name == name)
-                    .map(|row| row.id)
-            });
+            let (track, start) = if let Some(placement) = placement {
+                if placement
+                    .track_id
+                    .is_some_and(|id| !project.tracks.iter().any(|row| row.id == id))
+                {
+                    return Err(stale());
+                }
+                (
+                    placement.track_id,
+                    Some(clip_create::musical_start(project, &placement.start)?),
+                )
+            } else {
+                let track = track.and_then(|name| {
+                    project
+                        .tracks
+                        .iter()
+                        .find(|row| row.name == name)
+                        .map(|row| row.id)
+                });
+                (track, None)
+            };
             (
                 Target::Authored {
                     project: project.clone(),
@@ -103,8 +131,12 @@ impl Ticket {
                     track,
                 },
                 ProjectClock::new(&project.properties())?,
+                start,
             )
         } else {
+            if placement.is_some() {
+                return Err(stale());
+            }
             let track = track
                 .filter(|name| inner.project.tracks.iter().any(|row| row.name == *name))
                 .map(str::to_owned);
@@ -114,6 +146,7 @@ impl Ticket {
                     track,
                 },
                 ProjectClock::new(&inner.project.properties)?,
+                None,
             )
         };
         Ok(Self {
@@ -124,6 +157,7 @@ impl Ticket {
             clock,
             frame: inner.audio.timeline_cursor_frame(),
             rate: inner.audio.sample_rate,
+            start,
         })
     }
 
@@ -138,6 +172,21 @@ impl Ticket {
     fn range(&self, seconds: f64) -> Result<TimeRange, String> {
         if !seconds.is_finite() || seconds <= 0.0 {
             return Err("The sample has no playable duration.".into());
+        }
+        if let Some(start) = self.start {
+            let q = start.to_f64();
+            let origin = self.clock.seconds_at_quarter(q)?;
+            let end = self
+                .clock
+                .quarter_at_seconds(origin + seconds)?
+                .max(q + MIN_CLIP_QUARTERS);
+            let meter = self
+                .clock
+                .meter_at_bar(self.clock.bar_beat_floor_at_quarter(q)?.bar)?;
+            return Ok(TimeRange {
+                start: Position::from_quarters(start),
+                end: grid_end(&self.clock, end, meter.denominator.into())?,
+            });
         }
         let position = self.clock.position_at_sample(self.frame, self.rate)?;
         let start = self.clock.bar_beat_floor_at_quarter(position.quarter)?;
@@ -156,12 +205,30 @@ impl Ticket {
         Ok(TimeRange { start, end })
     }
 
+    fn authored_position(&self, position: Position) -> Result<Position, String> {
+        if !position.is_legacy() || position.subdivision == 0 {
+            return Ok(position);
+        }
+        // Authored positions represent their notated subdivision as an exact residual.
+        let meter = self.clock.meter_at_bar(position.bar)?;
+        let residual = Rational::new(
+            i128::from(position.subdivision),
+            i128::from(meter.denominator),
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Position::anchored_quarters(
+            position.bar,
+            position.beat,
+            residual,
+        ))
+    }
+
     fn candidate(
         &mut self,
         path: &Path,
         name: &str,
         seconds: f64,
-    ) -> Result<(Placement, String), SampleCommandError> {
+    ) -> Result<(Placement, String, Option<PlacementId>), SampleCommandError> {
         let range = self.range(seconds)?;
         let file = path
             .strip_prefix(&self.root)
@@ -185,33 +252,15 @@ impl Ticket {
                 ))?;
                 oc_dsl::validate(&project)
                     .map_err(|errors| format!("Invalid sample clip: {errors:?}"))?;
-                Ok((Placement::Score(Box::new(project)), track))
+                Ok((Placement::Score(Box::new(project)), track, None))
             }
             Target::Authored {
                 mut project,
                 source,
                 track,
             } => {
-                let mut ids = Ids::for_project(&project, ClipId(0))?;
-                let row = if let Some(id) = track {
-                    project
-                        .tracks
-                        .iter()
-                        .position(|row| row.id == id)
-                        .ok_or_else(stale)?
-                } else {
-                    let name = unique_name("Samples", |name| {
-                        project.tracks.iter().any(|row| row.name == name)
-                    });
-                    project.tracks.push(authored::TrackRow {
-                        id: TrackId(ids.next()?),
-                        name,
-                        color: None,
-                        muted: false,
-                        placements: vec![],
-                    });
-                    project.tracks.len() - 1
-                };
+                let mut ids = Ids::for_project(&project, ClipId(0), None)?;
+                let row = clip_create::row(&mut project, &mut ids, track, "Samples")?;
                 let name = unique_name(sample_name(name), |name| {
                     project.definitions().any(|clip| clip.name == name)
                 });
@@ -242,36 +291,22 @@ impl Ticket {
                         harmonies: vec![],
                     })),
                 };
-                let track = &mut project.tracks[row];
-                track.placements.push(authored::Placement {
-                    id: PlacementId(ids.next()?),
-                    name: None,
-                    content: authored::PlacedContent::Inline(Box::new(clip)),
-                    pass: authored::ProjectRange {
-                        start: range.start,
-                        end: range.end,
+                let placement = PlacementId(ids.next()?);
+                let track = project.tracks[row].make_mut();
+                track.placements.push(clip_create::placement(
+                    placement,
+                    authored::PlacedContent::Inline(clip.into()),
+                    authored::ProjectRange {
+                        start: self.authored_position(range.start)?,
+                        end: self.authored_position(range.end)?,
                     },
-                    offset: None,
-                    loop_length: None,
-                    fades: authored::BoundaryFades {
-                        fade_in: None,
-                        fade_out: None,
-                        fade_in_curve: None,
-                        fade_out_curve: None,
-                        crossfade: None,
-                    },
-                    trim: None,
-                    take_group: None,
-                    take: None,
-                    stereo_offset: None,
-                    muted: false,
-                });
+                ));
                 let track = track.name.clone();
                 project.revision = project.revision.checked_add(1).ok_or_else(stale)?;
                 let next = Candidate::from_edit(project, |canonical| {
-                    crate::agent_tools::clips::append_placement(&source, &canonical, row)
+                    crate::state::clip_document::splice::append_placement(&source, canonical, row)
                 })?;
-                Ok((Placement::Authored(Box::new(next)), track))
+                Ok((Placement::Authored(Box::new(next)), track, Some(placement)))
             }
         }
     }
@@ -292,13 +327,13 @@ impl Placement {
         self,
         base: DocumentBase,
         inner: &mut AppStateInner,
-    ) -> Result<ProjectSnapshot, SampleCommandError> {
+    ) -> Result<EditReply, SampleCommandError> {
         match self {
             Self::Authored(next) => Ok(base.publish(inner, Some(*next), "add sample")?),
             Self::Score(next) => {
                 let old = std::mem::replace(&mut inner.project, *next);
                 resync_with_undo(inner, old, UndoEdit::new("add sample", UndoScope::Project))?;
-                Ok(snapshot(inner))
+                Ok(snapshot(inner).into())
             }
         }
     }
@@ -351,6 +386,8 @@ struct Prepared {
     copy: ProjectCopy,
     candidate: Placement,
     track: String,
+    /// Track names need not be unique, so the reply names the placement.
+    placement: Option<PlacementId>,
     file: String,
 }
 
@@ -409,12 +446,22 @@ pub(super) fn prepare(
     base: Option<DocumentBase>,
     resolve: impl FnOnce() -> Result<Input, SampleCommandError>,
 ) -> Result<Value, SampleCommandError> {
+    prepare_targeted(state, track, base, None, resolve)
+}
+
+pub(super) fn prepare_targeted(
+    state: &AppState,
+    track: Option<&str>,
+    base: Option<DocumentBase>,
+    placement: Option<&PlacementTarget>,
+    resolve: impl FnOnce() -> Result<Input, SampleCommandError>,
+) -> Result<Value, SampleCommandError> {
     let slot = &state.sample_add;
     let _preparing = slot.preparing.try_lock().map_err(|_| SampleCommandError {
         code: Some("sample_add_busy"),
         message: "Wait for the current sample to finish preparing.".into(),
     })?;
-    let mut ticket = Ticket::capture(&state.lock_inner(), track, base)?;
+    let mut ticket = Ticket::capture(&state.lock_inner(), track, base, placement)?;
     let previous = slot
         .pending
         .0
@@ -436,7 +483,7 @@ pub(super) fn prepare(
     let logical_path = ticket
         .root
         .join(copy.path.strip_prefix(&directory).map_err(|_| stale())?);
-    let (candidate, track) = ticket.candidate(&logical_path, &input.name(), seconds)?;
+    let (candidate, track, placement) = ticket.candidate(&logical_path, &input.name(), seconds)?;
     let file = logical_path.to_string_lossy().into_owned();
     ticket.check(&state.lock_inner())?;
     let id = slot.serial.fetch_add(1, Ordering::Relaxed) + 1;
@@ -449,6 +496,7 @@ pub(super) fn prepare(
             copy,
             candidate,
             track,
+            placement,
             file,
         },
     );
@@ -464,6 +512,7 @@ fn publish(
         copy,
         candidate,
         track,
+        placement,
         file,
     }: Prepared,
 ) -> Result<Value, SampleCommandError> {
@@ -480,7 +529,8 @@ fn publish(
     };
     Ok(match input {
         Input::Local(_) => {
-            json!({ "status": "ok", "track": track, "file": file, "snapshot": snapshot })
+            json!({ "status": "ok", "track": track, "placement_id": placement, "file": file,
+                "snapshot": snapshot })
         }
         Input::Market { mut receipt, .. } => {
             let provider_name =
@@ -492,7 +542,7 @@ fn publish(
                 .into_owned();
             receipt.path = file;
             json!({ "status": "ok", "provider": receipt.provider, "provider_name": provider_name,
-                "receipt": receipt, "track": track, "snapshot": snapshot })
+                "receipt": receipt, "track": track, "placement_id": placement, "snapshot": snapshot })
         }
     })
 }
@@ -528,15 +578,16 @@ pub(super) fn place_existing(
     name: &str,
     seconds: f64,
     requested: Option<&str>,
-) -> Result<(ProjectSnapshot, String), String> {
-    let mut ticket = Ticket::capture(inner, requested, None).map_err(|error| error.message)?;
-    let (candidate, track) = ticket
+) -> Result<(super::shared::ProjectSnapshot, String), String> {
+    let mut ticket =
+        Ticket::capture(inner, requested, None, None).map_err(|error| error.message)?;
+    let (candidate, track, _) = ticket
         .candidate(path, name, seconds)
         .map_err(|error| error.message)?;
-    let snapshot = candidate
+    candidate
         .publish(ticket.base, inner)
         .map_err(|error| error.message)?;
-    Ok((snapshot, track))
+    Ok((snapshot(inner), track))
 }
 
 #[cfg(test)]

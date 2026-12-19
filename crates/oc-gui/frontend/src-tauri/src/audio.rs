@@ -6,6 +6,7 @@
 //! 2. **Legacy** (fallback/export): Pre-render entire project into a monolithic buffer.
 //!    Used for WAV export and preview functions.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,7 +20,8 @@ use oc_audio::audio_io::{
 use crate::input::{InputPort, InputSlot, MonitorOnlyOutput, MonitorSource};
 use serde::Serialize;
 
-use oc_dsl::ast::{BarBeat, Project};
+use oc_dsl::ast::{BarBeat, MixState, Project};
+use oc_dsl::authored::lowering::ScoreDelta;
 use oc_engine::render_cache::RenderCache;
 
 use crate::audio_slot::{CallbackRoute, OutputSlot};
@@ -29,6 +31,8 @@ use crate::first_block::{StartPath, now_ns};
 use crate::render_thread::{RenderCommand, RenderThreadHandle, StreamingPlayback};
 #[cfg(test)]
 use oc_engine::render_cache::RangeRenderRequest;
+
+pub(crate) mod clip_track_solo;
 
 // ============================================================================
 // Shared playback state (lock-free, used by audio callback)
@@ -136,6 +140,7 @@ pub struct AudioState {
     /// Take auditioned through the live render thread. Session state: it never
     /// reaches the DSL, so it cannot survive into an export.
     pub(crate) take_solo: Option<(String, u32)>,
+    pub(crate) clip_track_solo: Option<clip_track_solo::ClipTrackSolo>,
     /// Count-in queued for the next play.
     pub(crate) pending_count_in: Option<oc_audio::click::CountInPlan>,
     /// Legacy: Cached render — stays alive across pause/resume (used for previews + export)
@@ -471,6 +476,97 @@ pub(crate) fn take_solo_project(project: &Project, track: &str, take: u32) -> Pr
     copy
 }
 
+#[derive(Clone, Copy)]
+enum ClipGraphPatch {
+    Mixer,
+    Chains,
+}
+
+fn clip_graph_patch(
+    previous: &Project,
+    next: &Project,
+    delta: &ScoreDelta,
+) -> Option<ClipGraphPatch> {
+    if !delta.changed.is_empty() {
+        return None;
+    }
+    // A patch must own every changed field. In particular, the chain owner
+    // cannot install simultaneous mixer changes or rewrite bus routes.
+    let mixer = delta.chains.is_empty()
+        && previous
+            .tracks
+            .iter()
+            .zip(&next.tracks)
+            .all(|(a, b)| mixer_patch_covers(&a.mix, &b.mix))
+        && (!delta.buses || {
+            previous.buses.len() == next.buses.len()
+                && previous.buses.iter().zip(&next.buses).all(|(a, b)| {
+                    let mut covered = a.clone();
+                    covered.volume_db = b.volume_db;
+                    covered.mute = b.mute;
+                    covered.solo = b.solo;
+                    covered == *b
+                })
+        })
+        && (!delta.master || {
+            previous
+                .master
+                .as_ref()
+                .zip(next.master.as_ref())
+                .is_some_and(|(a, b)| {
+                    let mut covered = a.clone();
+                    covered.volume_db = b.volume_db;
+                    covered == *b
+                })
+        });
+    if mixer {
+        return Some(ClipGraphPatch::Mixer);
+    }
+    let chains = delta.mix.is_empty()
+        && previous
+            .tracks
+            .iter()
+            .zip(&next.tracks)
+            .all(|(a, b)| a.mix == b.mix)
+        && (!delta.buses || {
+            previous.buses.len() == next.buses.len()
+                && previous.buses.iter().zip(&next.buses).all(|(a, b)| {
+                    let mut covered = a.clone();
+                    covered.effects.clone_from(&b.effects);
+                    covered == *b
+                })
+        })
+        && (!delta.master || {
+            previous
+                .master
+                .as_ref()
+                .zip(next.master.as_ref())
+                .is_some_and(|(a, b)| {
+                    let mut covered = a.clone();
+                    covered.effects.clone_from(&b.effects);
+                    covered == *b
+                })
+        });
+    chains.then_some(ClipGraphPatch::Chains)
+}
+
+fn mixer_patch_covers(previous: &MixState, next: &MixState) -> bool {
+    if previous == next {
+        return true;
+    }
+    let mut covered = previous.clone();
+    covered.volume_db = next.volume_db;
+    covered.pan = next.pan;
+    covered.mute = next.mute;
+    covered.solo = next.solo;
+    covered.polarity_inverted = next.polarity_inverted;
+    for (a, b) in covered.sends.iter_mut().zip(&next.sends) {
+        a.amount = b.amount;
+        a.pan = b.pan;
+    }
+    covered == *next
+}
+
 impl AudioState {
     fn build(audio_io: Arc<AudioIo>) -> Self {
         let main_stream = Arc::new(OutputSlot::new("main", Arc::clone(&audio_io)));
@@ -502,6 +598,7 @@ impl AudioState {
             recorder: crate::record::Recorder::default(),
             midi_recorder: crate::midi_record::MidiRecorder::default(),
             take_solo: None,
+            clip_track_solo: None,
             pending_count_in: None,
             playback: None,
             audition_playback: None,
@@ -1740,7 +1837,7 @@ impl AudioState {
             || (!load_in_flight && self.render_dirty)
             || stale_state;
         if did_render {
-            let project = Box::new(self.project_for_playback(project));
+            let project = Box::new(self.project_for_playback(project).into_owned());
             let root = self.queued_root();
             let command = match target {
                 PlayTarget::Arrangement => RenderCommand::ProjectChanged {
@@ -1897,6 +1994,11 @@ impl AudioState {
     /// Instruments and DSP state stay untouched, so an A/B mute toggle never
     /// pays for a project reload.
     pub fn apply_mixer_change(&mut self, project: &Project) {
+        self.invalidate_render_cache();
+        self.update_mixer(project);
+    }
+
+    fn update_mixer(&mut self, project: &Project) {
         self.track_preview = None;
         if self.render_dirty && self.render_thread.is_some() {
             // An outstanding full load also carries this mixer edit.
@@ -1909,7 +2011,6 @@ impl AudioState {
             self.mark_dirty();
             return;
         };
-        self.invalidate_render_cache();
         let Some(rt) = self.render_thread.as_ref() else {
             return; // the first load will carry this mixer state
         };
@@ -1932,8 +2033,12 @@ impl AudioState {
     /// ring and the playhead stay as they were. A drag replaces the pending
     /// document instead of queueing one patch per input event.
     pub fn apply_chain_change(&mut self, project: &Project) {
-        self.track_preview = None;
         self.invalidate_render_cache();
+        self.update_chains(project);
+    }
+
+    fn update_chains(&mut self, project: &Project) {
+        self.track_preview = None;
         if self.render_thread.is_none() {
             // Nothing is loaded to patch, so the next load must carry it.
             self.mark_dirty();
@@ -2776,13 +2881,17 @@ impl AudioState {
 
     /// Mark the streaming state and cached renders stale after a structural edit.
     pub fn mark_dirty(&mut self) {
+        self.mark_stream_dirty();
+        self.invalidate_render_cache();
+    }
+
+    fn mark_stream_dirty(&mut self) {
         self.track_preview = None;
         self.render_dirty = true;
         // Any load already queued predates this edit, so it cannot satisfy it.
         self.load_queued = false;
         // A full load carries every chain, so a waiting patch is redundant.
         self.pending_chain = None;
-        self.invalidate_render_cache();
     }
 
     fn invalidate_render_cache(&mut self) {
@@ -2796,31 +2905,106 @@ impl AudioState {
     /// Take solo is an audition overlay: the soloed pass is unmuted and the
     /// other passes of its group are muted, but the document keeps every flag
     /// the user wrote, so an export never hears the audition.
-    fn project_for_playback(&self, project: &Project) -> Project {
+    fn project_for_playback<'a>(&'a self, project: &'a Project) -> Cow<'a, Project> {
+        if let Some(selection) = &self.clip_track_solo {
+            return Cow::Borrowed(selection.score.as_ref());
+        }
         let Some((track, take)) = self.take_solo.as_ref() else {
-            return project.clone();
+            return Cow::Borrowed(project);
         };
-        take_solo_project(project, track, *take)
+        Cow::Owned(take_solo_project(project, track, *take))
     }
 
     /// A clip edit changes the graph within the same document. Keep the worker
     /// and device alive. While idle, Play is the next consumer of the new
     /// graph, so a series of edits needs only one plug-in initialization.
-    pub(crate) fn refresh_clip_graph(&mut self, project: &Project) {
-        if self.track_preview.is_some() {
+    /// Return the full score's extent when this refresh settles the cursor.
+    pub(crate) fn refresh_clip_graph(&mut self, project: &Project) -> Option<f64> {
+        self.refresh_clip_graph_with_edit(project, None)
+    }
+
+    pub(crate) fn refresh_edited_clip_graph(
+        &mut self,
+        previous: &Project,
+        project: &Project,
+        delta: &ScoreDelta,
+    ) -> Option<f64> {
+        self.refresh_clip_graph_with_edit(project, Some((previous, delta)))
+    }
+
+    fn refresh_clip_graph_with_edit(
+        &mut self,
+        project: &Project,
+        edit: Option<(&Project, &ScoreDelta)>,
+    ) -> Option<f64> {
+        let track_preview = self.track_preview.is_some();
+        if track_preview {
             self.stop();
         } else {
             self.stop_audition();
         }
-        self.mark_dirty();
-        if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
-            self.preload_project(project);
-            // A valid clip document may still require an offline renderer.
-            // Only a queued replacement can take over from the playing graph.
-            if !self.render_dirty {
-                return;
+        let edit = edit.filter(|(_, delta)| {
+            !track_preview
+                && self.take_solo.is_none()
+                && self.clip_track_solo.is_none()
+                && !delta.global
+                && delta.added.is_empty()
+                && delta.removed.is_empty()
+        });
+        if let Some((previous, delta)) = edit {
+            if delta.is_empty() {
+                return None;
             }
+            let patch = clip_graph_patch(previous, project, delta);
+            if let Some(cache) = &mut self.render_cache {
+                if (delta.buses || delta.master) && !matches!(patch, Some(ClipGraphPatch::Mixer)) {
+                    cache.mark_all_dirty();
+                } else {
+                    let dirty: std::collections::HashSet<_> =
+                        delta.changed.iter().chain(&delta.chains).collect();
+                    for (index, track) in project.tracks.iter().enumerate() {
+                        if dirty.contains(&track.name) {
+                            cache.mark_track_dirty(index);
+                        }
+                    }
+                    cache.mark_mix_dirty();
+                }
+            }
+            // Only a loaded arrangement can accept a patch. Idle graphs can
+            // hold rendered audio from warm-up; Play prepares their replacement.
+            if self.loaded_clip_arrangement()
+                && let Some(patch) = patch
+                // A full load has the captured CLAP state for source rebuilds.
+                && !live_clap::hosts_clap(project)
+                // A mixer document updates the worker's comparison baseline.
+                // Reload if it would get there ahead of an unsent chain edit.
+                && (!matches!(patch, ClipGraphPatch::Mixer) || self.pending_chain.is_none())
+            {
+                match patch {
+                    ClipGraphPatch::Mixer => self.update_mixer(project),
+                    ClipGraphPatch::Chains => self.update_chains(project),
+                }
+                if !self.render_dirty {
+                    return None;
+                }
+            }
+            self.mark_stream_dirty();
+        } else {
+            self.mark_dirty();
         }
+        let settled_duration =
+            if self.playback_state == PlaybackState::Playing && self.automatic_preload_allowed() {
+                let duration = self.settle_cursor_on(project);
+                self.preload_settled_project(project, None);
+                // A valid clip document may still require an offline renderer.
+                // Only a queued replacement can take over from the playing graph.
+                if !self.render_dirty {
+                    return Some(duration);
+                }
+                Some(duration)
+            } else {
+                None
+            };
         if self.playback_state == PlaybackState::Playing {
             // The old document cannot continue playing when a new load is deferred.
             self.pause();
@@ -2831,8 +3015,33 @@ impl AudioState {
             self.parked_cursor = Some(ParkedCursor::Seek(self.timeline_cursor_frame()));
         }
         self.build_floor = crate::build_progress::retire();
-        self.settle_cursor_on(project);
+        let duration = settled_duration.unwrap_or_else(|| self.settle_cursor_on(project));
         self.retime_loop_on(&project.properties);
+        Some(duration)
+    }
+
+    fn loaded_clip_arrangement(&self) -> bool {
+        self.playback_state == PlaybackState::Playing
+            && self.automatic_preload_allowed()
+            && self.streaming_active
+            && self.pending_start.is_none()
+            && self.parked_cursor.is_none()
+            && !self.render_dirty
+            && !self.load_queued
+            && self.render_thread.as_ref().is_some_and(|thread| {
+                thread.playback.project_loaded.load(Ordering::Acquire)
+                    && thread.load_error().is_none()
+            })
+    }
+
+    pub(crate) fn refresh_clip_track_solo(
+        &mut self,
+        project: &oc_dsl::authored::Project,
+        full: &Project,
+    ) {
+        if let Some(selection) = self.clip_track_solo.take() {
+            self.clip_track_solo = selection.refresh(project, full);
+        }
     }
 
     fn queued_root(&self) -> Option<crate::render_thread::LoadRoot> {
@@ -2858,6 +3067,14 @@ impl AudioState {
         // Before the early returns: whether the worker gets this document now
         // or on the next Play, the transport must not rest past its end.
         self.settle_cursor_on(project);
+        self.preload_settled_project(project, rack_macro);
+    }
+
+    fn preload_settled_project(
+        &mut self,
+        project: &Project,
+        rack_macro: Option<crate::render_thread::RackMacroEdit>,
+    ) {
         // Headless edits and file operations do not request hardware output.
         // Explicit transport commands prepare their own playback on demand.
         if !self.automatic_preload_allowed() {
@@ -2880,18 +3097,19 @@ impl AudioState {
             if self.playback_state != PlaybackState::Playing || self.render_thread.is_none() {
                 return;
             }
-            live_clap::carry_clap_states(&mut playback, &self.clap_states);
+            live_clap::carry_clap_states(playback.to_mut(), &self.clap_states);
         }
         // The predicates below resolve the presets themselves, so building the
         // block sources here would only be thrown away. Building them used to
         // cost most of an open; the render thread builds what it needs when it
         // receives the project.
-        let project = &playback;
         // Plugin/native projects use the authoritative cached renderer in play().
         // Do not create an unrelated SoundFont streaming job on every edit.
-        if project_needs_plugin_aware_render(project) && !supports_block_sources(project) {
+        if project_needs_plugin_aware_render(&playback) && !supports_block_sources(&playback) {
             return;
         }
+        let playback = playback.into_owned();
+        let project = &playback;
         let soundfont_path = self.soundfont_path.clone().unwrap_or_default();
 
         // Ensure render thread is spawned
@@ -4364,7 +4582,7 @@ pub(crate) fn preset_audition_project(project: &Project, name: &str) -> Result<P
         audition_register_offset(project, name)
     };
     audition.tracks[0].phrases[0].events =
-        crate::audition_figure::phrase_events_in(drums, register);
+        crate::audition_figure::phrase_events_in(drums, register).into();
     Ok(audition)
 }
 

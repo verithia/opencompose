@@ -73,7 +73,7 @@ pub(super) fn apply_macro_learn(
     })
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Randomize a preset under an owned undo gesture.
 pub fn randomize_preset_owned(
     name: String,
@@ -83,6 +83,7 @@ pub fn randomize_preset_owned(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     randomize_preset_owned_inner(&mut inner, &name, seed, &token)
+}
 }
 
 fn randomize_preset_owned_inner(
@@ -95,7 +96,7 @@ fn randomize_preset_owned_inner(
     apply_randomize_preset(inner, name, seed)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Assign a control to a synth macro under an owned gesture.
 pub fn synth_macro_learn_owned(
     name: String,
@@ -106,6 +107,7 @@ pub fn synth_macro_learn_owned(
 ) -> Result<MacroLearnResponse, String> {
     let mut inner = state.lock_inner();
     macro_learn_owned_inner(&mut inner, &name, macro_index, &control, &token)
+}
 }
 
 fn macro_learn_owned_inner(
@@ -218,7 +220,7 @@ pub(super) fn apply_parameter_batch(
     Ok(snapshot(&inner))
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Set one preset parameter under an owned gesture.
 pub fn set_preset_param_owned(
     name: String,
@@ -229,6 +231,7 @@ pub fn set_preset_param_owned(
 ) -> Result<ProjectSnapshot, String> {
     let mut inner = state.lock_inner();
     set_preset_param_owned_inner(&mut inner, name, param_name, param_value, &token)
+}
 }
 
 fn set_preset_param_owned_inner(
@@ -242,7 +245,7 @@ fn set_preset_param_owned_inner(
     apply_single_parameter(inner, name, param_name, param_value)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Set several preset parameters under one owned gesture.
 pub async fn set_preset_params_owned(
     name: String,
@@ -277,13 +280,9 @@ pub async fn set_preset_params_owned(
     })
     .await
 }
-
-#[derive(Serialize)]
-/// Result of ending an owned synth gesture.
-pub struct OwnedSynthGestureEnd {
-    pub closed: bool,
-    pub snapshot: ProjectSnapshot,
 }
+
+use crate::commands::score_ipc::ParameterGestureEnd as OwnedSynthGestureEnd;
 
 fn require_mutation_owner(inner: &AppStateInner, token: &UndoGestureToken) -> Result<(), String> {
     require_owner(inner, token)?;
@@ -384,7 +383,7 @@ fn synth_recording_session<'a>(
     Ok(gesture)
 }
 
-#[tauri::command]
+crate::commands::score_ipc::score_command! {[]
 /// Update the live synth parameter value.
 pub fn update_owned_synth_param_gesture(
     preset_name: String,
@@ -408,6 +407,7 @@ pub fn update_owned_synth_param_gesture(
         },
     )?;
     Ok(snapshot(&inner))
+}
 }
 
 struct OwnedSynthPoint<'a> {
@@ -527,7 +527,7 @@ fn end_owned_synth_param_gesture_inner(
     let closed = finish_synth_recording(inner, preset_name, param_key, Some(token))?;
     Ok(OwnedSynthGestureEnd {
         closed,
-        snapshot: snapshot(inner),
+        snapshot: crate::commands::score_ipc::parameter_gesture_close(inner),
     })
 }
 pub(super) fn finish_synth_recording(

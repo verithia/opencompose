@@ -1137,26 +1137,8 @@ impl ClipFades {
     }
 }
 
-/// Evaluate a unit cubic Bézier by inverting its monotone time axis.
-fn eased_gain(phase: f64, [x1, y1, x2, y2]: AudioFadeBezier) -> f32 {
-    if phase == 0.0 || phase == 1.0 {
-        return phase as f32;
-    }
-    let cubic = |u: f64, a: f64, b: f64| {
-        let v = 1.0 - u;
-        ((3.0 * a * v + 3.0 * b * u) * v + u * u) * u
-    };
-    let mut lo = 0.0;
-    let mut hi = 1.0;
-    for _ in 0..25 {
-        let u = (lo + hi) * 0.5;
-        if cubic(u, x1, x2) < phase {
-            lo = u;
-        } else {
-            hi = u;
-        }
-    }
-    cubic((lo + hi) * 0.5, y1, y2) as f32
+fn eased_gain(phase: f64, handles: AudioFadeBezier) -> f32 {
+    oc_dsl::automation::bezier_progress(phase, handles) as f32
 }
 
 /// One frame of the clip envelope: gain, fades, the equal-power ends and

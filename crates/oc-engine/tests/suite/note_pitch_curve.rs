@@ -292,7 +292,7 @@ fn tail_horizon_preserves_note_off_and_voice_identity() {
 fn curve_tokens_follow_playback_not_source_order() {
     let mut p = project();
     let mut second = p.tracks[0].phrases[0].clone();
-    second.events = vec![second.events[0].clone()];
+    second.events = vec![second.events[0].clone()].into();
     // Place the later phrase first in the document to exercise token rebinding.
     let source = oc_dsl::serialize(&p).replace("[1:1 - 2:1]", "[2:1 - 3:1]");
     p = oc_dsl::parse(&source).unwrap();

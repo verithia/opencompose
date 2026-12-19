@@ -1,27 +1,29 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { invokeMock } from "../setup";
+import { invokeMock, makeSnapshot } from "../setup";
 import { DEFAULT_NOTICE_BYTES, historyStorage } from "../../stores/historyStorage";
 import { briefText } from "../../stores/historyText";
 import { bytesText } from "../../utils/bytesText";
 import { rememberSessionTitles } from "../../stores/sessionTitles";
+import { store } from "../../stores/project";
 
 const info = (bytes: number, journaled = true) => ({ total: 3, applied: 3, journaled, bytes });
 
 beforeEach(() => {
   invokeMock.mockReset();
+  store.applyExternalSnapshot({ ...makeSnapshot(), revision: store.documentRevision() + 1 });
   historyStorage.setNoticeBytes(DEFAULT_NOTICE_BYTES);
 });
 
 describe("the history size notice", () => {
   it("offers clearing only past the chosen size, and never for an unsaved document", async () => {
     invokeMock.mockResolvedValue(info(DEFAULT_NOTICE_BYTES + 1));
-    await historyStorage.refresh();
+    await historyStorage.refresh(true);
     expect(historyStorage.overNotice()).toBe(true);
     historyStorage.setNoticeBytes(4 * 1024 ** 3);
     expect(historyStorage.overNotice()).toBe(false);
     historyStorage.setNoticeBytes(1);
     invokeMock.mockResolvedValue(info(10, false));
-    await historyStorage.refresh();
+    await historyStorage.refresh(true);
     expect(historyStorage.overNotice()).toBe(false);
   });
 

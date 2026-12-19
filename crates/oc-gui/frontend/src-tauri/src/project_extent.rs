@@ -4,9 +4,21 @@ use oc_dsl::ast::Project;
 /// Longest declared arrangement the desktop renderer allocates for, in seconds.
 pub(crate) const RENDER_BUDGET_SECONDS: f64 = 600.0;
 
+#[cfg(test)]
+thread_local! {
+    static EXTENT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_extent_calls() -> usize {
+    EXTENT_CALLS.replace(0)
+}
+
 /// Arrangement length in seconds: the expanded sections plus the last container,
 /// read on the clock the arrangement plays. Available before any playback.
 pub fn arrangement_seconds(project: &Project) -> Result<f64, String> {
+    #[cfg(test)]
+    EXTENT_CALLS.set(EXTENT_CALLS.get() + 1);
     let quarter = oc_dsl::arrangement::content_end_quarter(project)?;
     let seconds = oc_dsl::arrangement::rendered_clock(project)?.seconds_at_quarter(quarter)?;
     if !seconds.is_finite() {

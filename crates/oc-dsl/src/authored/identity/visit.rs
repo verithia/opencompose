@@ -4,14 +4,15 @@ use super::*;
 // that bind one object to another and must be remapped through the same map.
 pub(super) fn for_each_id(project: &mut Project, f: &mut dyn FnMut(&mut u64)) {
     for clip in &mut project.clips {
-        for_each_clip_id(clip, f);
+        for_each_clip_id(clip.make_mut(), f);
     }
     for track in &mut project.tracks {
+        let track = track.make_mut();
         f(&mut track.id.0);
         for placement in &mut track.placements {
             f(&mut placement.id.0);
             if let PlacedContent::Inline(clip) = &mut placement.content {
-                for_each_clip_id(clip, f);
+                for_each_clip_id(clip.make_mut(), f);
             }
         }
     }
@@ -19,6 +20,7 @@ pub(super) fn for_each_id(project: &mut Project, f: &mut dyn FnMut(&mut u64)) {
         f(&mut group.id.0);
     }
     for preset in &mut project.presets {
+        let preset = preset.make_mut();
         f(&mut preset.id.0);
         for group in &mut preset.effects {
             for effect in &mut group.chain {
@@ -27,6 +29,7 @@ pub(super) fn for_each_id(project: &mut Project, f: &mut dyn FnMut(&mut u64)) {
         }
     }
     for bus in &mut project.buses {
+        let bus = bus.make_mut();
         f(&mut bus.id.0);
         for effect in &mut bus.effects {
             f(&mut effect.id.0);
@@ -64,17 +67,17 @@ pub(super) fn for_each_clip_id(clip: &mut ClipDefinition, f: &mut dyn FnMut(&mut
 
 pub(super) fn for_each_ref(project: &mut Project, f: &mut dyn FnMut(&mut u64)) {
     for clip in &mut project.clips {
-        for_each_clip_ref(clip, f);
+        for_each_clip_ref(clip.make_mut(), f);
     }
     for track in &mut project.tracks {
-        for placement in &mut track.placements {
+        for placement in &mut track.make_mut().placements {
             match &mut placement.content {
                 PlacedContent::Shared(reference) => {
                     if let Some(id) = &mut reference.id {
                         f(&mut id.0);
                     }
                 }
-                PlacedContent::Inline(clip) => for_each_clip_ref(clip, f),
+                PlacedContent::Inline(clip) => for_each_clip_ref(clip.make_mut(), f),
             }
         }
     }

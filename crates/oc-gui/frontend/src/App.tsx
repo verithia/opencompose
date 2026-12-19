@@ -28,6 +28,7 @@ import { BuildProgressChip } from "./components/BuildProgressChip";
 import { Toolbar } from "./components/Toolbar";
 import { ClipTimeline, showClipSource } from "./components/ClipTimeline";
 import { ClipEditor } from "./components/ClipEditor";
+import { ResourcesDock } from "./components/ResourcesPanel";
 import { AuthoredMixerInserts } from "./components/AuthoredMixerInserts";
 import { Timeline } from "./components/Timeline";
 import { Mixer } from "./components/Mixer";
@@ -121,14 +122,10 @@ export default function App() {
 
   const statusProject = () => store.authored()?.project ?? store.project;
   const statusSelection = createMemo(() => {
-    const doc = store.authored();
-    if (doc) {
+    if (store.authored()) {
       const selected = store.selectedPlacementId();
-      for (const row of store.authoredRows()) {
-        const placement = row.placements.find(p => p.id === selected);
-        if (placement) return row.name + " / " + placement.label;
-      }
-      return i18n.t("status.noSelection");
+      const use = selected === null ? undefined : store.authoredClipUses().byPlacement.get(selected);
+      return use ? use.row.name + " / " + use.item.label : i18n.t("status.noSelection");
     }
     const track = store.selectedTrack();
     const pattern = store.selectedPattern();
@@ -231,7 +228,8 @@ export default function App() {
       buildPollFastUntil = performance.now() + 8000;
     }));
     // Another project has another history; its size decides the notice.
-    createEffect(on(() => store.filePath(), () => void historyStorage.refresh()));
+    createEffect(on(() => [store.documentIdentity().generation, store.filePath(), store.documentLoadPending, store.documentRevision() >= 0],
+      () => void historyStorage.refresh()));
     onCleanup(mountNativeMenu({
       blocked: () => dialogOpen() || onboardingStore.pending() || !languageChosen() || quitPrompt(),
       onQuit: () => void askToQuit(),
@@ -525,6 +523,7 @@ export default function App() {
       <Toolbar />
 
       <div class="daw-body">
+        <Show when={!workspaceStore.startSurface()}><ResourcesDock /></Show>
         {/* ── Main content: split top/bottom ── */}
         <div
           class="daw-main"
@@ -880,10 +879,28 @@ export default function App() {
 }
 
 // ── Bottom panel router ──
-function BottomPanelContent(props: { mode: BottomMode }) {
+export function BottomPanelContent(props: { mode: BottomMode }) {
+  // The clip editor is costly to mount. History opened over it covers it
+  // instead of unmounting it, so returning keeps its state and does no work.
+  const keepClips = createMemo<boolean>(kept => !!store.authored()
+    && (props.mode === "clips" || (kept && props.mode === "history")), false);
+  return (
+    <Show when={keepClips()} fallback={<BottomPanelSwitch mode={props.mode} />}>
+      <div class="bottom-kept">
+        <div class="bottom-kept-editor" classList={{ covered: props.mode !== "clips" }} inert={props.mode !== "clips"}>
+          <ClipEditor />
+        </div>
+        <Show when={props.mode === "history"}>
+          <div class="bottom-kept-cover"><HistoryPanel /></div>
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
+function BottomPanelSwitch(props: { mode: BottomMode }) {
   return (
     <Switch>
-      <Match when={store.authored() && props.mode === "clips"}><ClipEditor /></Match>
       <Match when={store.authored() && props.mode === "mixer"}><AuthoredMixerInserts /></Match>
       <Match when={store.authored() && props.mode !== "history"}>
         <div class="clip-empty">
