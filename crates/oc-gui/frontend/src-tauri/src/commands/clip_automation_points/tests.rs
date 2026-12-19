@@ -344,3 +344,157 @@ fn inline_insertion_and_deletion_round_trip_crlf_and_keep_adjacent_comments() {
         Some(-3.0)
     );
 }
+
+#[test]
+fn dense_anchor_update_publishes_only_the_changed_authored_and_score_points() {
+    verify_dense_anchor_reply(256, 132);
+}
+
+#[test]
+#[ignore = "65,536-point command and wire stress case"]
+fn dense_anchor_update_stress() {
+    verify_dense_anchor_reply(65_536, 34_676);
+}
+
+fn verify_dense_anchor_reply(count: usize, index: usize) {
+    use serde_json::Value as Json;
+    use std::fmt::Write;
+
+    const UPDATED: f64 = -36.8636;
+    let mut source = String::from(
+        "// Dense automation 🎹\n@master | vol: -1dB\n@clip gain | automation: master.vol, length: 256q\n",
+    );
+    let (mut from, mut to) = (0, 0);
+    for i in 0..count {
+        if i == index {
+            let at = position(&format!("{i}/256q"))
+                .unwrap()
+                .canonical_clip_text();
+            write!(source, "  @{at} ").unwrap();
+            from = source.len();
+        } else {
+            write!(source, "  @{i}/256q ").unwrap();
+        }
+        write!(source, "{}", -30.0 + (i % 17) as f64 / 2.0).unwrap();
+        if i == index {
+            to = source.len();
+        }
+        source.push_str(if i % 13 == 0 {
+            "dB curve=smooth\n"
+        } else {
+            "dB\n"
+        });
+    }
+    source.push_str("@track controls\n  clip: gain [0q - 256q]\n");
+    let (_dir, state) = opened(&source);
+    let project = state
+        .lock_inner()
+        .authored
+        .as_ref()
+        .unwrap()
+        .project
+        .clone();
+    let point_id = points(&project, 0)[index].id;
+    assert_eq!(points(&project, 0).len(), count);
+    let change = || {
+        request(
+            &state,
+            0,
+            "linked",
+            json!({"action":"update", "point_id":point_id, "value":{"Level":{"Db":UPDATED}}}),
+        )
+    };
+    let stale = change();
+    let reply = tauri::async_runtime::block_on(apply(&state, change())).unwrap();
+    let bytes = serde_json::to_vec(&reply).unwrap();
+    println!(
+        "dense anchor command reply: {} bytes for {count} points",
+        bytes.len()
+    );
+    assert!(
+        bytes.len() < 8 * 1024,
+        "dense edit sent {} bytes",
+        bytes.len()
+    );
+    let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let patch = &wire["edit_patch"];
+    assert!(patch.is_object(), "expected an ordinary sparse edit");
+    assert_eq!(wire["authored"]["project"]["clips"], json!([]));
+    assert!(wire["project"]["master"].is_null());
+
+    let mut expected_source = source.clone();
+    expected_source.replace_range(from..to, &UPDATED.to_string());
+    let inner = state.lock_inner();
+    assert_eq!(inner.dsl_source, expected_source.as_str());
+    let start = patch["prefix"].as_u64().unwrap() as usize;
+    let end = source.encode_utf16().count() - patch["suffix"].as_u64().unwrap() as usize;
+    let mut expanded = source.encode_utf16().collect::<Vec<_>>();
+    expanded.splice(
+        start..end,
+        wire["dsl_source"].as_str().unwrap().encode_utf16(),
+    );
+    assert_eq!(String::from_utf16(&expanded).unwrap(), expected_source);
+
+    let mut expected = project;
+    let ClipContent::Automation(lane) = &mut expected.clips[0].make_mut().content else {
+        panic!("expected automation");
+    };
+    lane.points[index].value = Value::Level(oc_dsl::authored::Level::Db(UPDATED));
+    let actual = &inner.authored.as_ref().unwrap().project;
+    expected.revision = actual.revision;
+    assert_eq!(actual, &expected);
+
+    let cold = Candidate::parse(expected_source).unwrap();
+    assert_eq!(&inner.project, cold.prepared_score());
+    let score_points = &inner.project.master.as_ref().unwrap().gain_automation[0].points;
+    assert_eq!(score_points.len(), count);
+    let amplitude = score_points[index].value.as_f64().unwrap();
+
+    // Inspect the producer's actual recursive edits. A field-only edit on
+    // the point keeps its position object and the other points in the base.
+    fn field<'a>(change: &'a Json, key: &str) -> &'a Json {
+        let fields = &change["Fields"];
+        assert_eq!(fields["remove"], json!([]));
+        let put = fields["put"].as_array().unwrap();
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0][0], key);
+        &put[0][1]
+    }
+    fn item(change: &Json, len: usize, slot: usize) -> &Json {
+        assert_eq!(change["Items"]["len"], len);
+        let put = change["Items"]["put"].as_array().unwrap();
+        assert_eq!(put.len(), 1);
+        assert_eq!(put[0][0], slot);
+        &put[0][1]
+    }
+    let definitions = &patch["authored"]["definitions"];
+    assert_eq!(definitions["changed"], json!([]));
+    let edits = definitions["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0][0], 0);
+    let mut authored = &edits[0][1];
+    for key in ["content", "Automation", "points"] {
+        authored = field(authored, key);
+    }
+    let authored_point = item(authored, count, index);
+    assert_eq!(
+        field(field(field(authored_point, "value"), "Level"), "Db")["Set"],
+        UPDATED
+    );
+    let master = patch["score"]["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[0] == "master")
+        .unwrap();
+    let lane = item(field(&master[1], "gain_automation"), 1, 0);
+    let score_point = item(field(lane, "points"), count, index);
+    assert_eq!(
+        field(field(score_point, "value"), "Number")["Set"],
+        amplitude
+    );
+    drop(inner);
+
+    let stale = tauri::async_runtime::block_on(apply(&state, stale)).unwrap_err();
+    assert_eq!(stale.code, "clip.stale");
+}
