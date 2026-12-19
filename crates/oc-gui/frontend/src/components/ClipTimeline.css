@@ -98,8 +98,17 @@
   flex: 0 0 18px; font-size: 11px; line-height: 18px; font-weight: 550; color: var(--text-primary);
   padding-inline: 7px; text-align: left; max-width: 100%; box-sizing: border-box;
 }
-.clip-picture { position: relative; min-height: 0; flex: 1; width: 100%; padding: 1px 0 3px; }
-.clip-use[data-kind=automation] { z-index: 1; border-radius: 0; background: color-mix(in srgb, var(--clip-ink) 15%, var(--bg-primary)); }
+.clip-picture {
+  --picture-top: 1px; --picture-bottom: 3px;
+  position: relative; min-height: 0; flex: 1; width: 100%;
+  padding: var(--picture-top) 0 var(--picture-bottom);
+}
+.clip-automation-anchor-layer {
+  position: absolute; left: 0; top: var(--picture-top);
+  height: calc(100% - var(--picture-top) - var(--picture-bottom));
+}
+/* The curve clips within its own SVG. Let boundary cue dots keep their full radius. */
+.clip-use[data-kind=automation] { z-index: 1; border-radius: 0; overflow: visible; background: color-mix(in srgb, var(--clip-ink) 15%, var(--bg-primary)); }
 .clip-use[data-muted] { z-index: 0; }
 .clip-use.inactive, [data-isolation-muted] .clip-use { opacity: .48; outline: 1px dashed currentColor; outline-offset: -2px; }
 .clip-use:hover:where(:not([aria-pressed=true])) { outline-color: currentColor; z-index: 3; }

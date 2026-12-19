@@ -179,6 +179,31 @@ it.each([
   }));
 });
 
+it("centers visual dots on both endpoints while keeping the buttons as the focusable anchors", () => {
+  const snapshot = structuredClone(arrangement(2));
+  const [first, last] = snapshot.authored.project.clips[0].content.Automation.points;
+  first.value = { Level: { Db: 24 } };
+  last.position = anchorPosition(4);
+  last.value = { Level: { Db: -60 } };
+  store.applyPreviewSnapshot(snapshot);
+
+  const start = button("Anchor at 0q"), end = button("Anchor at 4q");
+  const dot = (anchor: HTMLElement) => anchor.querySelector(".ce-envelope-anchor-dot");
+  const startDot = dot(start), endDot = dot(end);
+  expect(startDot).toHaveAttribute("aria-hidden", "true");
+  expect(endDot).toHaveAttribute("aria-hidden", "true");
+  expect([start.style.left, start.style.top]).toEqual(["0%", "0%"]);
+  expect([end.style.left, end.style.top]).toEqual(["100%", "100%"]);
+  start.focus();
+  fireEvent.keyDown(start, { key: "End" });
+  expect(end).toHaveFocus();
+  expect(end).toHaveAttribute("aria-pressed", "true");
+  expect(start).toHaveAttribute("aria-pressed", "false");
+  expect(dot(start)).toBe(startDot);
+  expect(dot(end)).toBe(endDot);
+  expect(requests()).toEqual([]);
+});
+
 it("draws a dense envelope's off-stride spike without mounting every anchor", () => {
   const snapshot = structuredClone(arrangement(2));
   const points = snapshot.authored.project.clips[0].content.Automation.points;
@@ -262,6 +287,37 @@ it("writes the authored silence level instead of a finite dB floor", async () =>
   await waitFor(() => expect(requests()[0]?.change).toEqual({
     action: "update", point_id: 10, value: { Level: "Silence" },
   }));
+});
+
+it("routes an overlapping hit to the closest anchor once and keeps its drag target", async () => {
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  const first = button("Anchor at 0q"), neighbor = button("Anchor at 2q");
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  vi.spyOn(first, "getBoundingClientRect").mockReturnValue(new DOMRect(92, 12, 16, 16));
+  vi.spyOn(neighbor, "getBoundingClientRect").mockReturnValue(new DOMRect(98.5, 12, 16, 16));
+  const original = Object.getOwnPropertyDescriptor(document, "elementsFromPoint");
+  const hits = vi.fn(() => [first, neighbor]);
+  Object.defineProperty(document, "elementsFromPoint", { configurable: true, value: hits });
+  try {
+    expect(first).toHaveAttribute("aria-pressed", "true");
+    // The topmost hit is still the selected button, but its neighbor owns
+    // this center and must receive focus, preview and the submitted edit.
+    synthPointer(first, "pointerdown", 4, 20, { clientX: 106.5 });
+    expect(neighbor).toHaveFocus();
+    expect(neighbor).toHaveAttribute("aria-pressed", "true");
+    synthPointer(window, "pointermove", 4, 27, { clientX: 106.5 });
+    synthPointer(window, "pointermove", 4, 30, { clientX: 106.5 });
+    expect(neighbor).toHaveClass("ce-envelope-dragging");
+    synthPointer(window, "pointerup", 4, 30, { clientX: 106.5 });
+    fireEvent.click(first, { detail: 1 });
+    await waitFor(() => expect(requests()).toHaveLength(1));
+    expect(requests()[0].change).toMatchObject({ action: "update", point_id: 11 });
+    expect(neighbor).toHaveAttribute("aria-pressed", "true");
+    expect(hits).toHaveBeenCalledTimes(1);
+  } finally {
+    if (original) Object.defineProperty(document, "elementsFromPoint", original);
+    else Reflect.deleteProperty(document, "elementsFromPoint");
+  }
 });
 
 it("cancels a drag on Escape and commits a single edit on pointer release outside the graph", async () => {

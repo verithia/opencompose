@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createUniqueId, onCleanup, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
 import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/project";
 import { lanePolyline, valueToY } from "../utils/automationRow";
@@ -162,19 +162,71 @@ function automationStrokes(data: Automation, props: Props, span: number): Stroke
   return [{ d: `M0,${first}L${line}H${width}`, color: "currentColor", anchors }];
 }
 
-/** Dots for authored anchors only, thinned so none sit closer than the
- * spacing on screen, and capped. `unit` is screen pixels per viewBox unit. */
-export function anchorDots(anchors: readonly Anchor[], unit: number): string {
-  const limit = Math.min(MAX_DOTS, Math.floor(width * unit / DOT_SPACING_PX) + 1);
-  let path = "", count = 0, last: Anchor | undefined;
+/** In a physical SVG viewport, a zero-length round stroke draws a circle. */
+function anchorDots(anchors: readonly Anchor[], repeats: number, pixels: { width: number; height: number }) {
+  const end = width * repeats;
+  const horizontal = pixels.width / end, vertical = pixels.height / height;
+  if (!anchors.length || !(horizontal > 0 && vertical > 0 && Number.isFinite(end))) return "";
+  const separated = (left: Anchor, right: Anchor) =>
+    Math.hypot((left.x - right.x) * horizontal, (left.y - right.y) * vertical) >= DOT_SPACING_PX;
+  // Thin one pass in screen geometry, then reuse it. Even thousands of
+  // repetitions do not expand the authored anchor list.
+  const visible: Anchor[] = [];
   for (const anchor of anchors) {
-    if (count >= limit) break;
-    if (last && Math.hypot((anchor.x - last.x) * unit, anchor.y - last.y) < DOT_SPACING_PX) continue;
-    path += `M${anchor.x.toFixed(2)},${anchor.y.toFixed(2)}h0`;
-    last = anchor;
-    count += 1;
+    const previous = visible.at(-1);
+    if (!previous || separated(previous, anchor)) visible.push(anchor);
+    if (visible.length === MAX_DOTS) break;
+  }
+  const ending = anchors.at(-1)!;
+  if (visible.length === MAX_DOTS && separated(visible[MAX_DOTS - 2], ending)) {
+    visible[MAX_DOTS - 1] = ending;
+  }
+  const passes = Math.ceil(repeats);
+  const shown = Math.min(passes, Math.max(1, Math.floor(MAX_DOTS / visible.length)));
+  let path = "", last: Anchor | undefined;
+  for (let index = 0; index < shown; index++) {
+    const pass = shown === 1 ? 0 : Math.round(index * (passes - 1) / (shown - 1));
+    for (const anchor of visible) {
+      const at = { x: pass * width + anchor.x, y: anchor.y };
+      if (at.x > end) break;
+      if (last && !separated(last, at)) continue;
+      path += `M${(at.x * horizontal).toFixed(3)},${(at.y * vertical).toFixed(3)}h0`;
+      last = at;
+    }
   }
   return path;
+}
+
+const measureAnchors = new WeakMap<Element, (size: DOMRectReadOnly) => void>();
+let anchorObserver: ResizeObserver | undefined;
+
+function AutomationAnchors(props: { anchors: readonly Anchor[]; repeats: number; width: number; color: string }) {
+  let overlay!: SVGSVGElement;
+  const [size, setSize] = createSignal<{ width: number; height: number }>();
+  onMount(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    anchorObserver ??= new ResizeObserver(entries => {
+      for (const { target, contentRect } of entries) measureAnchors.get(target)?.(contentRect);
+    });
+    measureAnchors.set(overlay, ({ width, height }) => setSize(previous =>
+      previous?.width === width && previous.height === height ? previous : { width, height }));
+    anchorObserver.observe(overlay);
+    onCleanup(() => {
+      anchorObserver?.unobserve(overlay);
+      measureAnchors.delete(overlay);
+    });
+  });
+  const dots = () => {
+    const dimensions = size() ?? (typeof ResizeObserver === "undefined" ? { width: props.width, height } : undefined);
+    return dimensions ? anchorDots(props.anchors, props.repeats, dimensions) : "";
+  };
+  // Keep this viewport in pixels. WebKit stretches a non-scaling cap in the
+  // curve's differently scaled or tiled viewport.
+  return <svg ref={overlay} class="clip-automation-anchor-layer" aria-hidden="true" width="100%" height="100%"
+    style={{ "pointer-events": "none", overflow: "visible" }}>
+    <path class="clip-automation-anchors" d={dots()} fill="none" stroke={props.color}
+      stroke-width="2.8" stroke-linecap="round" />
+  </svg>;
 }
 
 // Visible placements often share media. Drop requests that scroll away before
@@ -284,11 +336,7 @@ export function ClipThumbnail(props: Props) {
     return strokes;
   });
   const repeats = () => props.pass > 0 && props.duration > props.pass ? props.duration / props.pass : 1;
-  // A pass spans `width` units; zoom decides how many pixels that is.
-  const unit = () => {
-    const span = Math.min(props.duration, props.pass);
-    return props.pixelsPerQuarter && span > 0 ? span * props.pixelsPerQuarter / width : 1;
-  };
+  const automation = () => props.kind === "automation" ? strokes()[0] : undefined;
   // Blend one translucent stroke per part. Overlapping pitches mix in place,
   // while retriggers within the same path keep the same weight.
   const layered = () => props.kind === "notes" && strokes().length > 1;
@@ -299,13 +347,8 @@ export function ClipThumbnail(props: Props) {
       stroke-width={props.kind === "notes" ? 1.65 : 1.35}
       stroke-linecap="round" stroke-linejoin="round"
       vector-effect="non-scaling-stroke" />
-    {/* A round cap on a zero-length stroke stays circular in a stretched viewBox. */}
-    <Show when={stroke.anchors?.length ? anchorDots(stroke.anchors, unit()) : ""}>{dots =>
-      <path class="clip-automation-anchors" d={dots()} fill="none" stroke={stroke.color}
-        stroke-width="2.8" stroke-linecap="round" vector-effect="non-scaling-stroke" />
-    }</Show>
   </>}</For>;
-  return (
+  return (<>
     <svg aria-hidden="true" width="100%" height="100%" style={{ display: "block", "pointer-events": "none", overflow: "hidden" }}
       viewBox={`0 0 ${width * repeats()} ${height}`} preserveAspectRatio="none">
       <Show when={repeats() > 1} fallback={ink()}>
@@ -313,5 +356,9 @@ export function ClipThumbnail(props: Props) {
         <rect width="100%" height="100%" fill={`url(#${id})`} />
       </Show>
     </svg>
-  );
+    <Show when={automation()}>{stroke =>
+      <AutomationAnchors anchors={stroke().anchors ?? []} repeats={repeats()}
+        width={props.pixelsPerQuarter ? props.duration * props.pixelsPerQuarter : width * repeats()} color={stroke().color} />
+    }</Show>
+  </>);
 }

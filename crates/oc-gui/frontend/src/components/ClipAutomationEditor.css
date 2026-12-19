@@ -62,36 +62,55 @@
   stroke-width: 1.5;
 }
 
-.ce-envelope button.ce-envelope-anchor {
+/* The button is the hit target. Only the centered point is visible. */
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor {
   position: absolute;
   z-index: 1;
-  transform: translate(-50%, -50%) rotate(45deg);
-  width: 13px;
-  height: 13px;
+  display: grid;
+  place-items: center;
+  transform: translate(-50%, -50%);
+  width: 16px;
+  height: 16px;
   min-width: 0;
   min-height: 0;
   margin: 0;
   padding: 0;
-  border: 1px solid currentColor;
-  border-radius: 2px;
-  color: inherit;
-  background: var(--bg-secondary);
+  border: 0;
+  border-radius: 50%;
+  appearance: none;
+  background: transparent;
+  box-shadow: none;
   cursor: grab;
 }
 
-.ce-envelope button.ce-envelope-anchor[aria-pressed="true"] {
-  color: var(--accent);
+.ce-envelope-anchor-dot {
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  background: var(--bg-secondary);
+  pointer-events: none;
+}
+
+.ce-envelope-anchor[aria-pressed="true"] > .ce-envelope-anchor-dot {
   background: var(--accent);
-  border-color: var(--text-primary);
+}
+
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor[aria-pressed="true"] {
   z-index: 2;
 }
 
-.ce-envelope button.ce-envelope-anchor.ce-envelope-dragging {
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor.ce-envelope-dragging {
   cursor: grabbing;
 }
 
-.ce-envelope-graph button:focus-visible {
-  outline: 2px solid var(--text-primary);
+.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor:focus-visible {
+  outline: none;
+}
+
+.ce-envelope-anchor:focus-visible > .ce-envelope-anchor-dot {
+  outline: 1px solid var(--text-primary);
   outline-offset: 2px;
 }
 

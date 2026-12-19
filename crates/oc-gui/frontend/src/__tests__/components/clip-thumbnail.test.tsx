@@ -73,13 +73,50 @@ it("marks only authored automation points in the slipped pass and tiles them wit
     kind="automation" data={{ points }} />);
   const path = container.querySelector("pattern path:not(.clip-automation-anchors)")!;
   expect(path.getAttribute("d")).toContain("120.00,2.21 120.00,29.79");
-  const dots = container.querySelector("pattern .clip-automation-anchors")!;
-  expect(dots.getAttribute("d")).toBe("M24.00,2.21h0M120.00,29.79h0M168.00,10.48h0");
+  const dots = container.querySelector(".clip-automation-anchors")!;
+  expect(dots.getAttribute("d")).toBe(
+    "M24.000,2.207h0M120.000,29.793h0M168.000,10.483h0" +
+    "M216.000,2.207h0M312.000,29.793h0M360.000,10.483h0M408.000,2.207h0",
+  );
   expect(dots).toHaveAttribute("stroke-width", "2.8");
   expect(dots).toHaveAttribute("stroke-linecap", "round");
-  expect(dots).toHaveAttribute("vector-effect", "non-scaling-stroke");
+  expect(dots.parentElement).not.toHaveAttribute("viewBox");
+  expect(dots.parentElement).toHaveStyle({ overflow: "visible" });
   expect(container.querySelector("svg")?.getAttribute("viewBox")).toBe(`0 0 ${192 * (4.6 / 2)} 32`);
   expect(container.querySelector("rect")?.getAttribute("fill")).toBe(`url(#${container.querySelector("pattern")!.id})`);
+});
+
+it("centers round markers on the minimum and maximum anchors at exact clip boundaries", () => {
+  const points = [
+    { position: at(0), value: { Number: 1 }, curve: "smooth" },
+    { position: at(2), value: { Number: 0 } },
+  ];
+  for (const zoom of [4, 96, 4000]) {
+    const { container, unmount } = render(() => <ClipThumbnail {...placement}
+      pixelsPerQuarter={zoom} kind="automation" data={{ points }} />);
+    const dots = container.querySelector(".clip-automation-anchors")!;
+    expect(dots).toHaveAttribute("d", `M0.000,2.207h0M${(zoom * 2).toFixed(3)},29.793h0`);
+    expect(dots).toHaveAttribute("stroke-width", "2.8");
+    expect(dots.parentElement).not.toHaveAttribute("viewBox");
+    unmount();
+  }
+
+  const { container } = render(() => <ClipThumbnail {...placement} duration={5}
+    pixelsPerQuarter={96} kind="automation" data={{ points: points.slice(0, 1) }} />);
+  expect(container.querySelector(".clip-automation-anchors"))
+    .toHaveAttribute("d", "M0.000,2.207h0M192.000,2.207h0M384.000,2.207h0");
+});
+
+it("preserves vertically separated authored anchors at the same time and at a repeat seam", () => {
+  const point = (q: number, value: number) => ({ position: at(q), value: { Number: value } });
+  const points = [point(0, 1), point(0, 0), point(0.25, 1), point(2, 0)];
+  const { container } = render(() => <ClipThumbnail {...placement} duration={4}
+    pixelsPerQuarter={4} kind="automation" data={{ points }} />);
+  const dots = container.querySelector(".clip-automation-anchors");
+  expect(dots).toHaveAttribute("d", [
+    "M0.000,2.207h0", "M0.000,29.793h0", "M1.000,2.207h0", "M8.000,29.793h0",
+    "M8.000,2.207h0", "M8.000,29.793h0", "M9.000,2.207h0", "M16.000,29.793h0",
+  ].join(""));
 });
 
 it("draws the actual slipped sample window from shared peaks, without fetching cached media", () => {
@@ -284,15 +321,18 @@ it("thins authored dots closer than four screen pixels and bounds their count at
   };
   for (const zoom of [2, 12, 96, 4000]) {
     const drawn = dots(zoom);
-    // A pass of two quarters spans 192 viewBox units.
-    const unit = 2 * zoom / 192;
     expect(drawn.length).toBeGreaterThan(0);
-    expect(drawn.length).toBeLessThanOrEqual(Math.min(128, Math.floor(192 * unit / 4) + 1));
+    expect(drawn.length).toBeLessThanOrEqual(Math.min(128, Math.floor(2 * zoom / 4) + 1));
     for (let i = 1; i < drawn.length; i++) {
-      expect(Math.hypot((drawn[i].x - drawn[i - 1].x) * unit, drawn[i].y - drawn[i - 1].y)).toBeGreaterThanOrEqual(4);
+      expect(drawn[i].x - drawn[i - 1].x).toBeGreaterThanOrEqual(4);
     }
   }
   expect(dots(2).length).toBeLessThan(dots(96).length);
+  const { container } = render(() => <ClipThumbnail {...placement} duration={100_001}
+    pixelsPerQuarter={4} kind="automation" data={{ points: dense }} />);
+  const markers = container.querySelector(".clip-automation-anchors")?.getAttribute("d") ?? "";
+  expect(markers.match(/h0/g)?.length).toBeLessThanOrEqual(128);
+  expect(container.querySelectorAll(".clip-automation-anchors")).toHaveLength(1);
   // Every dot is an authored anchor: x positions fall on the authored grid.
   for (const { x } of dots(96)) expect(Math.abs(x / 0.48 - Math.round(x / 0.48))).toBeLessThan(0.02);
 });

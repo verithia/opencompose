@@ -382,8 +382,31 @@ export function ClipAutomationEditor(props: Props) {
       Number(compact(source ? clampToBounds(value, bounds(source)) : value)));
   }
 
-  function drag(point: TimedAnchor, event: PointerEvent & { currentTarget: HTMLButtonElement }) {
+  function closestAnchor(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
+    // The browser reports only overlapping hit areas. Resolve their centers
+    // once on press so a selected button cannot steal a neighbor's dot.
+    const { clientX, clientY } = event;
+    const hits = graph.ownerDocument.elementsFromPoint?.(clientX, clientY) ?? [];
+    let nearest = event.currentTarget;
+    let distance = Infinity;
+    for (const hit of hits) {
+      if (!(hit instanceof HTMLButtonElement) || hit.parentElement !== graph || hit.disabled ||
+          hit.dataset.anchorId === undefined) continue;
+      const box = hit.getBoundingClientRect();
+      const next = (box.x + box.width / 2 - clientX) ** 2 + (box.y + box.height / 2 - clientY) ** 2;
+      if (next >= distance) continue;
+      nearest = hit;
+      distance = next;
+    }
+    return nearest;
+  }
+
+  function drag(event: PointerEvent & { currentTarget: HTMLButtonElement }) {
     if (blocked() || edit() || isSecondaryClick(event) || event.button !== 0) return;
+    const target = closestAnchor(event);
+    const point = visible().get(Number(target.dataset.anchorId));
+    if (!point) return;
+    if (target !== event.currentTarget) event.preventDefault();
     select(point);
     const codec = scalar(point.value);
     const box = graph.getBoundingClientRect();
@@ -397,7 +420,6 @@ export function ClipAutomationEditor(props: Props) {
     const startX = event.clientX, startY = event.clientY;
     const y = codec ? valueToY(codec.value, scale, box.height) : 0;
     const limits = bounds(point.value);
-    const target = event.currentTarget;
     target.focus({ preventScroll: true });
     let patch: Extract<ClipAutomationChange, { action: "update" }> | undefined;
     const updateDrag = (x: number, nextY: number) => {
@@ -452,8 +474,10 @@ export function ClipAutomationEditor(props: Props) {
             style={{ left: shown().quarter / end() * 100 + "%",
               top: valueToY(scalar(shown().value)?.value ?? (domain().max + domain().min) / 2, domain(), 100) + "%" }}
             aria-label={t("clipEditor.automationAnchor", { position: anchor().time })} aria-pressed={selected()?.id === id}
-            disabled={busy() || !!edit()} onPointerDown={event => drag(anchor(), event)}
-            onClick={() => select(anchor())} />;
+            disabled={busy() || !!edit()} onPointerDown={drag}
+            onClick={event => { if (!event.detail) select(anchor()); }}>
+            <span class="ce-envelope-anchor-dot" aria-hidden="true" />
+          </button>;
         }}</For>
       </div>
       <div class="ce-envelope-axis" data-value-axis aria-hidden="true">
