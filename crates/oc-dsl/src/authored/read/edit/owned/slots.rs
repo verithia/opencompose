@@ -51,9 +51,7 @@ impl Slots {
         if new == initial && old == initial {
             return Some(Arc::clone(&block.extra));
         }
-        // Only top-level clips can change size independently. Track children
-        // can bind to groups in other declarations.
-        if !matches!(entry.owner, Owner::Clip(_)) || initial == 0 || new == 0 {
+        if !matches!(entry.owner, Owner::Clip(_) | Owner::Track(_)) || initial == 0 || new == 0 {
             return None;
         }
         self.count = self.count.checked_sub(old)?.checked_add(new)?;
@@ -91,27 +89,44 @@ impl Slots {
             Arc::from(extra)
         };
         if new != initial {
-            let [definition] = fragment.project.clips.as_mut_slice() else {
-                return None;
-            };
-            // Reader::definition assigns the header after the last child.
-            if definition.id.0 != (entry.before + new) as u64 {
-                return None;
-            }
-            identity::reindex_clip(definition.make_mut(), |id| {
+            let map = |id: u64| {
                 let local = usize::try_from(id.checked_sub(1)?)
                     .ok()?
                     .checked_sub(entry.before)?;
                 let index = entry.location(local, new, &extra)?;
                 Some((index + 1) as u64)
-            })?;
+            };
+            match entry.owner {
+                Owner::Clip(_) => {
+                    let [definition] = fragment.project.clips.as_mut_slice() else {
+                        return None;
+                    };
+                    // Reader::definition assigns the header after the last child.
+                    if definition.id.0 != (entry.before + new) as u64 {
+                        return None;
+                    }
+                    identity::reindex_clip(definition.make_mut(), map)?;
+                }
+                // The track header also comes last. Owner::replace then
+                // checks every placement ID and name before keeping groups.
+                Owner::Track(_) => {
+                    let [track] = fragment.project.tracks.as_slice() else {
+                        return None;
+                    };
+                    if track.id.0 != (entry.before + new) as u64 {
+                        return None;
+                    }
+                    movement::reindex_track(fragment, map, None)?;
+                }
+                _ => return None,
+            }
         }
         Some(extra)
     }
 }
 
 impl Entry {
-    fn location(&self, local: usize, count: usize, extra: &[usize]) -> Option<usize> {
+    pub(super) fn location(&self, local: usize, count: usize, extra: &[usize]) -> Option<usize> {
         let initial = self.after - self.before;
         if local >= count {
             return None;
@@ -139,12 +154,17 @@ impl Snapshot {
         }
         let i = self.id_block(id)?;
         let entry = &self.index[i];
-        let count = self.blocks[i].ids.len();
-        if id + 1 == entry.after {
-            return Some((i, count.checked_sub(1)?));
-        }
-        let index = id.checked_sub(entry.before)?;
-        (index + 1 < count).then_some((i, index))
+        let block = &self.blocks[i];
+        let count = block.ids.len();
+        let index = if id + 1 == entry.after {
+            count.checked_sub(1)?
+        } else {
+            let index = id.checked_sub(entry.before)?;
+            (index + 1 < count).then_some(index)?
+        };
+        // A transfer can fill a position without reusing the original slot.
+        (block.relocated.is_empty() || block.relocated.get(index) == Some(&id))
+            .then_some((i, index))
     }
 
     pub(super) fn bind_lines(&self, text: &str) -> Vec<ByteSpan> {
@@ -233,6 +253,119 @@ mod tests {
         }
         assert_eq!(reader.text(), BASE);
         assert_eq!(base.0.slots.capacity(), reserve);
+    }
+
+    #[test]
+    fn last_inline_clip_can_resize_and_move_without_rebinding_group_members() {
+        let source = concat!(
+            "@preset p | source: builtin\r\n",
+            "@track from\r\n",
+            "  @clip first [0 - 1], name: early\r\n",
+            "    - keys | preset: p\r\n",
+            "      C4 q\r\n",
+            "  @clip last [1 - 2], name: grouped\r\n",
+            "    - keys | preset: p\r\n",
+            "      D4 q // keep\r\n",
+            "@track to\r\n",
+            "@group g | members: [early, grouped]\r\n",
+        );
+        let base = OwnedEditSession::open(source, Default::default()).unwrap();
+        let start = source.find("C4 q").unwrap();
+        // Growing the first clip would renumber the next group member.
+        assert!(
+            base.refresh_splice(start..start, "E4 q\r\n      ")
+                .is_none()
+        );
+
+        let at = source.find(" // keep").unwrap() + " // keep".len();
+        let patch = "\r\n    - added | preset: p";
+        let next = base.refresh_splice(at..at, patch).unwrap();
+        assert!(next.refreshed_from(&base, EditOwner::Track(0)));
+        let members = &base.project().placement_groups[0].members;
+        assert_eq!(&next.project().placement_groups[0].members, members);
+        assert_eq!(next.project().tracks[0].placements[1].id, members[1]);
+        let block = next.0.owner_block(EditOwner::Track(0)).unwrap();
+        let extra_id = next.0.blocks[block].extra[0] as u64 + 1;
+        let retained_line = next.line_span(extra_id).unwrap().text(next.text());
+        let shrunk = next.refresh_splice(at..at + patch.len(), "").unwrap();
+        assert!(shrunk.line_span(extra_id).is_none());
+        for reader in [&next, &shrunk] {
+            reader.project().check_session().unwrap();
+            assert_eq!(
+                serialize(reader.project()),
+                serialize(&parse(reader.text()).unwrap())
+            );
+            assert_eq!(&reader.project().placement_groups[0].members, members);
+        }
+
+        let text = next.text();
+        let start = text.find("  @clip last").unwrap();
+        let end = text.find("@track to").unwrap();
+        let at = text.find("@group").unwrap();
+        let moved = next
+            .refresh_track_move(
+                (0, 1),
+                (1, 0),
+                [(start..end, ""), (at..at, &text[start..end])],
+            )
+            .unwrap();
+        assert_eq!(moved.project().tracks[1].placements[0].id, members[1]);
+        assert_eq!(&moved.project().placement_groups[0].members, members);
+        assert_eq!(
+            moved.line_span(extra_id).unwrap().text(moved.text()),
+            retained_line
+        );
+        moved.project().check_session().unwrap();
+        assert_eq!(
+            serialize(moved.project()),
+            serialize(&parse(moved.text()).unwrap())
+        );
+    }
+
+    #[test]
+    fn transfer_into_a_shrunk_row_does_not_revive_a_retired_parser_slot() {
+        let source = concat!(
+            "@preset p | source: builtin\n",
+            "@track to\n",
+            "  @clip first [0 - 1], name: early\n",
+            "    - keys | preset: p\n",
+            "      C4 q\n",
+            "      D4 q\n",
+            "@track from\n",
+            "  @clip last [1 - 2], name: grouped\n",
+            "    - keys | preset: p\n",
+            "      E4 q\n",
+            "@group g | members: [early, grouped]\n",
+        );
+        let base = OwnedEditSession::open(source, Default::default()).unwrap();
+        let block = base.0.owner_block(EditOwner::Track(0)).unwrap();
+        let retired = base.0.index[block].after as u64 - 1;
+        let note = "      D4 q\n";
+        let at = source.find(note).unwrap();
+        let shrunk = base.refresh_splice(at..at + note.len(), "").unwrap();
+        assert!(base.line_span(retired).is_some());
+        assert!(shrunk.line_span(retired).is_none());
+
+        let text = shrunk.text();
+        let start = text.find("  @clip last").unwrap();
+        let end = text.find("@group").unwrap();
+        let at = text.find("@track from").unwrap();
+        let moved = shrunk
+            .refresh_track_move(
+                (1, 0),
+                (0, 1),
+                [(start..end, ""), (at..at, &text[start..end])],
+            )
+            .unwrap();
+        assert!(moved.line_span(retired).is_none());
+        let doc = moved.document(moved.text()).unwrap();
+        doc.project.check_session().unwrap();
+        for (index, span) in doc.lines.into_iter().enumerate() {
+            assert_eq!(
+                moved.line_span(index as u64 + 1),
+                (span.start() != span.end()).then_some(span)
+            );
+        }
     }
 
     #[test]

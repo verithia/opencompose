@@ -34,7 +34,10 @@ impl Part {
         let source = &snapshot.blocks[block];
         let ids = if source.relocated.is_empty() {
             let entry = &snapshot.index[block];
-            (entry.before..entry.after).collect()
+            (0..source.ids.len())
+                .map(|local| entry.location(local, source.ids.len(), &source.extra))
+                .collect::<Option<Vec<_>>>()?
+                .into()
         } else {
             Arc::clone(&source.relocated)
         };
@@ -64,21 +67,29 @@ pub(super) fn assign(
     if fragment.lines.len() != ids.len() {
         return None;
     }
-    let [track] = fragment.project.tracks.as_mut_slice() else {
-        return None;
-    };
     let map = |id: u64| {
         let index = usize::try_from(id.checked_sub(1)?)
             .ok()?
             .checked_sub(entry.before)?;
         Some((*ids.get(index)? + 1) as u64)
     };
+    reindex_track(fragment, map, expected)
+}
+
+pub(super) fn reindex_track(
+    fragment: &mut Document<'_>,
+    map: impl Fn(u64) -> Option<u64>,
+    expected: Option<(&Project, &TrackRow)>,
+) -> Option<()> {
+    let [track] = fragment.project.tracks.as_mut_slice() else {
+        return None;
+    };
     let track = track.make_mut();
     track.id.0 = map(track.id.0)?;
     for (slot, placement) in track.placements.iter_mut().enumerate() {
         placement.id.0 = map(placement.id.0)?;
         if let PlacedContent::Inline(clip) = &mut placement.content {
-            identity::reindex_clip(clip.make_mut(), map)?;
+            identity::reindex_clip(clip.make_mut(), &map)?;
             if let Some((project, row)) = expected {
                 // Reuse only identical inline subtrees, including source spellings
                 // that typed equality alone cannot distinguish (e.g. negative zero).

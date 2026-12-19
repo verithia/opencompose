@@ -28,6 +28,9 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   allocation. A later edit builds its own text and keeps older readers valid.
   A clip can grow or shrink without renumbering its siblings. The reader
   recycles vacant parser slots separately from the session's live IDs.
+  A track can resize an inline clip if the placement IDs and names retain
+  group bindings. A row that carries a transfer's relocated slots uses a
+  fresh read for another size change.
   New live IDs must be above the allocation watermark. A transfer between
   two rows uses `refresh_track_move` to move the parser slots with the
   placement. Both edits address the original source. Only the checked pair
