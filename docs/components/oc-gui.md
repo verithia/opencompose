@@ -198,7 +198,13 @@ the reply compares the full owner tables. Both paths use the same nested slot
 encoder. The reply uses the published text ranges when they still match the
 buffers, or computes a text diff otherwise.
 A local authored change can affect several playback tracks through automation
-and routing. The reply compares the lowered score separately.
+and routing. The reply compares the lowered score separately. For fixed-slot
+authored automation and score master gain lists, the nested encoder compares
+typed points before converting changed values to JSON. A typed pass converts
+at most 64 candidate point pairs per owner and includes edits to sibling
+metadata. Other layouts or a budget miss use the general nested diff. The
+client applies both through the same stamped edit format, keeping the
+position object when only a point's value changes.
 
 The reader and the installed source share a `Shared<String>` handle.
 Capture the handle for a save, an agent turn or a transaction. A journal
@@ -561,7 +567,14 @@ The piano roll retains note buttons within a document by event ID, member ordina
 chord size. Unchanged display values keep their DOM attributes, while
 keyboard and pointer handlers read each note's current timing and address.
 Bulk edits use the authored event slots from that timing pass to resolve
-selection after placement isolation changes event IDs.
+selection after placement isolation changes event IDs. Pointer selection
+and pointer edits preserve the roll's scroll position. Entering an
+instrument or using keyboard navigation can reveal the selected note.
+A keyboard move follows the note after publication if the same selection
+is still active and its pitch or start changed. That reveal requires the
+original scroll position and no newer pointer gesture. A hidden roll
+waits for its first usable viewport before revealing the selection.
+Later resizes respect manual scroll.
 
 The AI context meter measures the source when it is first needed.
 Verified text edits subtract the removed spans and add their replacements.
@@ -579,9 +592,15 @@ reader and reconcile parser IDs with the live document. Each path verifies
 through `state::clip_document::Candidate`, which ties the typed edit and the
 reader refresh to the same owner on the exact installed base. It checks
 canonical text, the size limit and diagnostics before preparing playback.
-Scoped validation can reuse findings whose spans survive the replacement.
-Detached text, unsupported owners and edits outside the retained scope use
-complete verification. A formatting edit can reuse playback when both the
+An indexed point replacement can refresh only the owner. When the canonical
+headers, point count and spelling table agree, the check writes the
+previous owner once and compares the canonical lines of up to 64 differing
+point slots. The scoped check preserves the typed session IDs independently
+of the reader's parser IDs. Scoped validation can reuse findings whose
+spans survive the replacement. A mismatch in the sparse prerequisites
+uses complete canonical comparison of the owner. Detached text,
+unsupported owners and edits outside the retained scope use complete
+verification. A formatting edit can reuse playback when both the
 typed owner and identity watermark fit the installed predecessor.
 
 Structured instrument commands splice only the selected definition or

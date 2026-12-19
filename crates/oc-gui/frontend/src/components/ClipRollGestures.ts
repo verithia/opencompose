@@ -83,6 +83,7 @@ export function createRollGestures<N extends Sound>(editor: {
   const [brush, setBrush] = createSignal<QuarterFraction>();
   let cancel: (() => void) | undefined;
   let pending = 0;
+  let gestureVersion = 0;
 
   function remove(notes: N[]) {
     if (!notes.length || editor.blocked()) return;
@@ -92,6 +93,7 @@ export function createRollGestures<N extends Sound>(editor: {
 
   function start(e: PointerEvent, cursor: string, move: (hit: Hit, x: number, y: number) => void,
     finish: () => Build | undefined) {
+    gestureVersion++;
     const owner = editor.scope();
     const generation = store.documentIdentity().generation;
     const unlock = holdDocumentWrite(() => generation === store.documentIdentity().generation);
@@ -287,6 +289,6 @@ export function createRollGestures<N extends Sound>(editor: {
     });
   }
   return { down, track, leave: () => setHover(undefined), hover, dragging, ghosts, box, erasing, remove, tool, setTool,
-    brush, setBrush,
+    brush, setBrush, gestureVersion: () => gestureVersion,
     cancel() { cancel?.(); pending++; preview([]); setHover(undefined); } };
 }

@@ -218,7 +218,7 @@ export function ClipRoll(props: Props) {
   // Edits leave the roll through one queue. While an earlier edit is being
   // published the roll still previews new gestures and sends them afterwards.
   const [busy, setBusy] = createSignal(false);
-  const queue: { build: Build; done: (ok: boolean) => void }[] = [];
+  const queue: { build: Build; mayRevealMotion?: () => boolean; done: (ok: boolean) => void }[] = [];
   // The load flag is a synchronous guard. A replacement publishes a new
   // generation after the snapshot and must also release the old edit lock.
   const hardBlocked = () => terminalEditing() || !!store.dslDraft() || store.documentLoadPending;
@@ -313,22 +313,25 @@ export function ClipRoll(props: Props) {
     cancel?.();
     for (const job of queue.splice(0)) job.done(false);
   });
-  // Auto-reveal follows the note identity, not its current geometry. When
-  // no note is selected, the insertion lane defines the initial scroll.
-  const revealNote = createMemo(() => selected() ? selectedKey() : undefined);
-  const revealLane = createMemo(() => revealNote() === undefined ? roll().indices.get(defaultLane()) : undefined);
-  const revealPart = createMemo(() => props.part.id);
+  // Pointer selection must keep the viewport used to sample the gesture.
+  // Only entering an instrument or deliberately following a note requests a reveal.
+  const [revealRequest, setRevealRequest] = createSignal(0);
+  const requestReveal = () => setRevealRequest(value => value + 1);
+  // An isolated occurrence can acquire fresh IDs while keeping this instrument open.
+  const revealOwner = createMemo(() => `${props.target.placement_id ?? props.target.clip_id}/${props.part.name}`);
   let revealObserver: ResizeObserver | undefined;
   function stopReveal() {
     revealObserver?.disconnect();
     revealObserver = undefined;
   }
-  function revealTarget(key: string | undefined, row?: number) {
+  function revealTarget(mayReveal?: () => boolean) {
+    if (mayReveal && !mayReveal()) return;
     stopReveal();
-    if (key === undefined && row == null) return;
     const reveal = () => {
       const height = viewport.clientHeight, width = viewport.clientWidth - grid.offsetLeft;
       if (height <= 0 || width <= 0) return false;
+      const key = selected() ? selectedKey() : undefined;
+      const row = key === undefined ? roll().indices.get(defaultLane()) : undefined;
       const target = row == null ? active() : lanes.children.item(row);
       if (!(target instanceof HTMLElement)) return false;
       const top = target.offsetTop, left = key === undefined ? 0 : target.offsetLeft;
@@ -343,21 +346,18 @@ export function ClipRoll(props: Props) {
     // Wait for its first usable layout only. Later resizes respect manual scroll.
     if (reveal() || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      if (revealObserver === observer && reveal()) stopReveal();
+      if (revealObserver === observer && (mayReveal?.() === false || reveal())) stopReveal();
     });
     revealObserver = observer;
     observer.observe(viewport);
   }
   onCleanup(stopReveal);
-  createEffect(on([revealNote, revealLane, revealPart, generation], ([key, row]) => revealTarget(key, row)));
+  createEffect(on([revealOwner, generation, revealRequest], () => revealTarget()));
 
   function navigateTo(note: Note) {
-    const key = soundKey(note);
-    const alreadySelected = key === revealNote();
     select(note);
     focusNote();
-    // Home or End can deliberately reveal an already selected note.
-    if (alreadySelected) revealTarget(key);
+    requestReveal();
   }
   // Authored order survives occurrence isolation even when identities change.
   // A split leaves the untouched members before the moved members. Follow
@@ -385,7 +385,7 @@ export function ClipRoll(props: Props) {
     }
     return roll().notes.filter(n => picked.get(n.event)?.has(n.member));
   }
-  async function commit(change: ClipNoteChange, owner?: DraftReader) {
+  async function commit(change: ClipNoteChange, owner?: DraftReader, mayRevealMotion?: () => boolean) {
     if (blocked() || store.documentDecisionActive()) return false;
     const before = context();
     let latest = before;
@@ -414,7 +414,7 @@ export function ClipRoll(props: Props) {
       const prior = latest.part.events;
       const events = props.part.events;
       const inserted = change.action === "batch" && change.changes.every(op => op.action === "insert") ? change.changes.length : 0;
-        if (inserted) {
+      if (inserted) {
         // A batch appends its inserts in request order after every other event.
         const added = new Set(events.slice(-inserted).map(event => event.id));
         highlight(roll().notes.filter(n => added.has(n.event)));
@@ -435,6 +435,10 @@ export function ClipRoll(props: Props) {
       }
       insert(undefined);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
+      if (latest === before && note && mayRevealMotion) {
+        const moved = selected();
+        if (moved && (moved.lane !== note.lane || moved.start !== note.start)) revealTarget(mayRevealMotion);
+      }
       return true;
     } catch (error) {
       // A later selection or queued gesture does not hide this refusal.
@@ -456,9 +460,9 @@ export function ClipRoll(props: Props) {
   // on the notes as the earlier edit published them. A refused edit drops
   // the gestures queued behind it, whose premise no longer holds.
   let sending = 0, sentAt = 0;
-  function submit(build: Build) {
+  function submit(build: Build, mayRevealMotion?: () => boolean) {
     return new Promise<boolean>(done => {
-      queue.push({ build, done });
+      queue.push({ build, mayRevealMotion, done });
       pump();
     });
   }
@@ -474,7 +478,7 @@ export function ClipRoll(props: Props) {
       sending++;
       sentAt = store.documentRevision();
       setBusy(true);
-      void commit(change, dragDraft).then(ok => {
+      void commit(change, dragDraft, job.mayRevealMotion).then(ok => {
         job.done(ok);
         if (!ok) for (const rest of queue.splice(0)) rest.done(false);
         if (--sending === 0) setBusy(false);
@@ -545,12 +549,18 @@ export function ClipRoll(props: Props) {
     if (!notes.length || editBlocked()) return;
     const division = gridDivision(), den = BigInt(division);
     const later = resolve(notes);
-    const key = revealNote(), editGeneration = generation(), part = revealPart();
-    let before: Note | undefined;
+    // An accepted keyboard edit may arrive during a newer pointer gesture
+    // or after manual scrolling, even if the selected identity is unchanged.
+    let mayRevealMotion: (() => boolean) | undefined;
+    if (kind !== "velocity" && !gestures.dragging()) {
+      const pointer = gestures.gestureVersion();
+      const { scrollLeft, scrollTop } = viewport;
+      mayRevealMotion = () => gestures.gestureVersion() === pointer &&
+        viewport.scrollLeft === scrollLeft && viewport.scrollTop === scrollTop;
+    }
     void submit(() => {
       const current = later();
       if (!current) return;
-      if (kind !== "velocity" && key !== undefined) before = current.find(note => soundKey(note) === key);
       const { lanes, indices } = roll();
       if (kind === "key") {
         const edits = [];
@@ -572,15 +582,7 @@ export function ClipRoll(props: Props) {
       const delta = combineQuarters({ num: BigInt(Math.round(target * division)), den }, anchor.exactStart, -1n);
       if (!delta.num || current.some(n => n.start + Number(delta.num) / Number(delta.den) < -1e-9)) return;
       return settle(current.map(note => ({ note, patch: { start: quarterText(combineQuarters(note.exactStart, delta), den) } })));
-    }).then(ok => {
-      // Keyboard motion follows the selected note after publication. A new
-      // selection or part already has its own reveal, and pointer edits do
-      // not take this path.
-      if (!ok || !before || editGeneration !== generation() || part !== revealPart() || !viewport.isConnected) return;
-      const after = selected();
-      if (after && soundKey(after) === key && (before.lane !== after.lane || before.start !== after.start))
-        revealTarget(key);
-    });
+    }, mayRevealMotion);
   }
   function copy(picked: Note[]) {
     // Keep authored order so pasted notes follow the original sequence.
@@ -835,7 +837,7 @@ export function ClipRoll(props: Props) {
               classList={{ "ce-erasing": erasing(key), "ce-dragged": dragged(key) }}
               onClick={e => {
                 const note = latest();
-                if (note && !e.detail && !gestures.dragging()) { select(note); insert(undefined); }
+                if (note && !e.detail && !gestures.dragging()) { select(note); insert(undefined); requestReveal(); }
                 focusEditorSelection(e);
               }}
               onDblClick={() => {

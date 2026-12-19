@@ -413,6 +413,55 @@ it("applies consecutive queued drags of the same note to its new position", asyn
   expect(upper()[0].start).toBe("2q");
 });
 
+it.each(["active drag", "finished press", "finished press and manual scroll", "manual scroll alone"] as const)(
+  "does not follow a delayed keyboard move over a newer %s",
+  async mode => {
+    const { grid, viewport, at } = board();
+    const c4 = button(/^C4 ·/);
+    const height = vi.fn(() => 240);
+    Object.defineProperties(viewport, { clientWidth: { value: 132 }, clientHeight: { get: height } });
+    Object.defineProperty(grid, "offsetLeft", { value: 52 });
+    Object.defineProperties(c4, {
+      offsetLeft: { get: () => store.documentRevision() === 1 ? 0 : 180 },
+      offsetWidth: { value: 20 }, offsetTop: { value: 10 }, offsetHeight: { value: 20 },
+    });
+    fireEvent.click(c4);
+    height.mockClear();
+    let finish!: () => void;
+    const command = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementationOnce((name, args) => new Promise(resolve => { finish = () => resolve(command(name, args)); }));
+
+    fireEvent.keyDown(c4, { key: "ArrowRight", shiftKey: true });
+    expect(store.clipMenuPending()).toBe(true);
+    const movesPointer = mode !== "manual scroll alone";
+    const scrolls = mode === "finished press and manual scroll" || mode === "manual scroll alone";
+    if (movesPointer) fireEvent.pointerDown(c4, { button: 0, ...at(0.1, 60) });
+    if (mode === "active drag") {
+      fireEvent.pointerMove(window, at(1.1, 60));
+      expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(1);
+    } else if (movesPointer) {
+      fireEvent.pointerUp(window, { button: 0, ...at(0.1, 60) });
+    }
+    if (scrolls) {
+      viewport.scrollLeft = 37;
+      fireEvent.scroll(viewport);
+    }
+
+    finish();
+    await settled(2);
+    expect(viewport.scrollLeft).toBe(scrolls ? 37 : 0);
+    expect(height).not.toHaveBeenCalled();
+    expect(upper()[0].start).toBe("1/4q");
+    if (mode === "active drag") {
+      expect(grid.querySelectorAll(".ce-ghost")).toHaveLength(1);
+      fireEvent.pointerUp(window, { button: 0, ...at(1.1, 60) });
+      await settled(3);
+      expect(upper()[0].start).toBe("5/4q");
+    }
+    expect(requests).toHaveLength(mode === "active drag" ? 2 : 1);
+  },
+);
+
 it("drops queued gestures when the pending write is refused and leaves no ghost", async () => {
   const { grid, drag } = board();
   model.refuse = 1;
@@ -448,6 +497,39 @@ it("drops a queued drag when a chord deletion changes its member indices", async
     { action: "batch", changes: [{ action: "delete", event_id: 20, member: 0 }] },
   ]);
   expect(model.parts.get(10)![0].kind.Notes!.pitches).toEqual([pitch(62), pitch(65)]);
+});
+
+it.each(["move", "resize"] as const)("keeps the pressed viewport during a grouped pointer %s", async action => {
+  const { viewport, grid, at } = board();
+  const c4 = button(/^C4 ·/), e4 = button(/^E4 ·/);
+  const height = vi.fn(() => 240);
+  Object.defineProperties(viewport, { clientWidth: { value: 352 }, clientHeight: { get: height } });
+  Object.defineProperty(grid, "offsetLeft", { value: 52 });
+  Object.defineProperties(c4, { offsetLeft: { value: 0 }, offsetWidth: { value: 50 },
+    offsetTop: { value: 1350 }, offsetHeight: { value: 20 } });
+  grid.getBoundingClientRect = () => new DOMRect(52 - viewport.scrollLeft, -1200, 400, 2560);
+
+  fireEvent.pointerDown(c4, { button: 0, ctrlKey: true, ...at(0.1, 60) });
+  fireEvent.pointerDown(e4, { button: 0, ctrlKey: true, ...at(0.6, 64) });
+  expect(pressed(grid)).toEqual(["C4", "E4"]);
+  viewport.scrollLeft = 25;
+  viewport.scrollTop = 1240;
+  height.mockClear();
+  const from = action === "move" ? 0.4 : 0.48;
+  const visible = (q: number) => ({ ...at(q, 60), clientX: at(q, 60).clientX - 25 });
+  const target = action === "move" ? c4 : c4.querySelector(".ce-resize")!;
+  fireEvent.pointerDown(target, { button: 0, ...visible(from) });
+  expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([25, 1240]);
+  fireEvent.pointerMove(window, visible(from + 0.5));
+  expect(grid.querySelectorAll(".ce-ghost:not(.ce-hover)")).toHaveLength(2);
+  expect(requests).toHaveLength(0);
+  fireEvent.pointerUp(window, { button: 0, ...visible(from + 0.5) });
+  await settled(2);
+  expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([25, 1240]);
+  expect(height).not.toHaveBeenCalled();
+  expect(requests).toHaveLength(1);
+  if (action === "move") expect(upper().slice(0, 2).map(note => note.start)).toEqual(["2/4q", "1q"]);
+  else expect(upper().slice(0, 2).map(note => note.gate)).toEqual([{ num: 1, den: 1 }, { num: 1, den: 1 }]);
 });
 
 it("submits nothing when the pointer is cancelled and dims only the dragged originals", async () => {
