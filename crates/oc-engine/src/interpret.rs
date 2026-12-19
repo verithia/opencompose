@@ -146,9 +146,10 @@ fn try_interpret_with_setup(
 ) -> Result<Vec<MidiEvent>, String> {
     for track in &project.tracks {
         for lane in track.automation() {
-            let compact_curve = lane.points.iter().any(|point| {
-                point.curve == oc_dsl::ast::Curve::Exponential || point.curvature.is_some()
-            });
+            let compact_curve = lane
+                .points
+                .iter()
+                .any(|point| point.curve.needs_segments() || point.curvature.is_some());
             let effect_target = lane.effect_lane().is_some();
             let encoded_parameter =
                 oc_dsl::automation::decode_plugin_automation_param(&lane.param).is_some();

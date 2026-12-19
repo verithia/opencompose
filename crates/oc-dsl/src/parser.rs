@@ -6171,11 +6171,25 @@ fn parse_automation_point(
     for attribute in parts {
         match attribute.as_rule() {
             Rule::automation_curve => {
-                point.curve = attribute
-                    .into_inner()
-                    .next()
-                    .and_then(|v| Curve::from_keyword(v.as_str()))
-                    .unwrap_or(Curve::Linear)
+                let shape = attribute.into_inner().next().expect("curve grammar");
+                point.curve = if shape.as_rule() == Rule::bezier_controls {
+                    let (line, col) = shape.line_col();
+                    let error = |message: &str| ParseError::Syntax {
+                        line,
+                        col,
+                        message: message.into(),
+                    };
+                    let mut handles = [0.0; 4];
+                    for (out, number) in handles.iter_mut().zip(shape.into_inner()) {
+                        *out = number
+                            .as_str()
+                            .parse()
+                            .map_err(|_| error("invalid Bézier coordinate"))?;
+                    }
+                    Curve::Bezier(AutomationBezier::try_from(handles).map_err(error)?)
+                } else {
+                    Curve::from_keyword(shape.as_str()).unwrap_or(Curve::Linear)
+                };
             }
             Rule::automation_tension => {
                 point.tension = attribute

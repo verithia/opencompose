@@ -201,6 +201,11 @@ impl<'a> Targets<'a, '_> {
                 if let Some(bounds) = mapped {
                     mapping::check_receiver(device, &parameter, bounds).map_err(|_| bad())?;
                 }
+                if !crate::automation::supports_bezier_effect(device, &parameter)
+                    && clip.points.iter().any(|point| point.bezier.is_some())
+                {
+                    return Err(bad());
+                }
                 Ok(Some(Binding {
                     owner,
                     hosted: is_native_automation_key(&parameter),
@@ -410,7 +415,8 @@ fn prepare(
             None => cursor,
         };
         cursor = super::super::resolve::advance(c.step, q, q)?;
-        if (q.is_negative() && !discrete) || p.bezier.is_some() {
+        let curve = p.playback_curve().map_err(|_| bad())?;
+        if (q.is_negative() && !discrete) || (discrete && matches!(curve, Curve::Bezier(_))) {
             return Err(bad());
         }
         points.push((
@@ -432,7 +438,7 @@ fn prepare(
                     }
                     None => score_adapter::value(&p.value)?,
                 },
-                curve: p.curve.unwrap_or_default(),
+                curve,
                 tension: p.tension,
                 curvature: p.curvature,
             },

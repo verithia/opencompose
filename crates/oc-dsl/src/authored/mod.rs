@@ -586,6 +586,23 @@ pub struct AutomationPoint {
     pub bezier: Option<Bezier>,
 }
 
+impl AutomationPoint {
+    /// Resolve an authored shape without accepting the score's compact wire
+    /// variant or conflicting curve controls in the authored point.
+    pub fn playback_curve(&self) -> Result<Curve, &'static str> {
+        match (self.curve, self.bezier) {
+            (Some(Curve::Bezier(_)), _) => Err("use the authored Bézier field"),
+            (None, Some(Bezier(handles))) if self.tension.is_none() && self.curvature.is_none() => {
+                Ok(Curve::Bezier(crate::ast::AutomationBezier::try_from(
+                    handles,
+                )?))
+            }
+            (_, Some(_)) => Err("Bézier coordinates cannot be combined with another shape"),
+            (curve, None) => Ok(curve.unwrap_or_default()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Value {
@@ -593,7 +610,7 @@ pub enum Value {
     Level(Level),
     Hertz(f64),
     Kilohertz(f64),
-    Seconds(ExactDecimal),
+    Seconds(#[serde(with = "crate::units::automation_decimal")] ExactDecimal),
     Semitones(f64),
     Cents(f64),
     TruePeak(f64),

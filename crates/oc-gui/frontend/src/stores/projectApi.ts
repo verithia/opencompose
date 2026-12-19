@@ -204,12 +204,13 @@ export type SampleSettingsEdit = ClipEditTarget & { changes: SampleSettingChange
 export const editSampleSettings = (base: ClipBase, request: SampleSettingsEdit) =>
   invoke<EditReply>("clip_sample_settings", { request: { base, ...request } });
 
+export type AutomationSeconds = Decimal | { exact_mantissa: string; scale: number };
 export type AuthoredAutomationValue =
   | { Number: number }
   | { Level: Level }
   | { Hertz: number }
   | { Kilohertz: number }
-  | { Seconds: Decimal }
+  | { Seconds: AutomationSeconds }
   | { Semitones: number }
   | { Cents: number }
   | { TruePeak: number }

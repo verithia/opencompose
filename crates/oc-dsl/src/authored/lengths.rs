@@ -141,6 +141,12 @@ impl LengthSpellings {
         (q <= Rational::from_i128(MAX_COEFFICIENT) && q.denominator() <= MAX_PARSE_DENOMINATOR)
             || self.0.contains_key(&(Domain::Elapsed, q))
     }
+    /// A plain decimal time value can be written without a position sum.
+    pub(super) fn supports_exact_seconds(t: ExactDecimal) -> bool {
+        t.to_rational()
+            .and_then(Rational::abs)
+            .is_ok_and(|q| q <= Rational::from_i128(MAX_COEFFICIENT))
+    }
     fn wide(q: Rational) -> bool {
         q.numerator() > MAX_COEFFICIENT || q.denominator() > MAX_PARSE_DENOMINATOR
     }

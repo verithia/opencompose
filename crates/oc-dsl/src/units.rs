@@ -459,6 +459,64 @@ impl<'de> Deserialize<'de> for ExactDecimal {
     }
 }
 
+/// Preserve wide authored automation values on JSON boundaries that only
+/// represent small integers as numbers. Legacy numeric inputs remain exact.
+pub(crate) mod automation_decimal {
+    use super::ExactDecimal;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Components {
+        #[serde(default, deserialize_with = "present")]
+        mantissa: Option<i128>,
+        #[serde(default, deserialize_with = "present")]
+        exact_mantissa: Option<String>,
+        scale: u32,
+    }
+
+    fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &ExactDecimal,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        const MAX_SAFE_INTEGER: u128 = (1 << 53) - 1;
+        if value.mantissa.unsigned_abs() <= MAX_SAFE_INTEGER {
+            return value.serialize(serializer);
+        }
+        #[derive(Serialize)]
+        struct Wide {
+            exact_mantissa: String,
+            scale: u32,
+        }
+        Wide {
+            exact_mantissa: value.mantissa.to_string(),
+            scale: value.scale,
+        }
+        .serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ExactDecimal, D::Error> {
+        let input = Components::deserialize(deserializer)?;
+        let mantissa = match (input.mantissa, input.exact_mantissa) {
+            (Some(mantissa), None) => Some(mantissa),
+            (None, Some(mantissa)) => mantissa.parse::<i128>().ok(),
+            _ => None,
+        }
+        .filter(|mantissa| *mantissa != i128::MIN)
+        .ok_or_else(|| serde::de::Error::custom("invalid automation decimal mantissa"))?;
+        ExactDecimal::new(mantissa, input.scale)
+            .ok_or_else(|| serde::de::Error::custom("invalid decimal scale"))
+    }
+}
+
 impl fmt::Debug for ExactDecimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_plain_string())
@@ -789,6 +847,42 @@ mod tests {
             Rational::new(i128::MIN, 2).unwrap().numerator(),
             i128::MIN / 2
         );
+    }
+}
+
+#[test]
+fn authored_seconds_json_preserves_wide_mantissas() {
+    use crate::authored::Value;
+    use serde_json::{from_str, json, to_value};
+
+    let narrow = Value::Seconds(ExactDecimal::new(123, 18).unwrap());
+    assert_eq!(
+        to_value(&narrow).unwrap(),
+        json!({"Seconds": {"mantissa": 123, "scale": 18}})
+    );
+    let mantissa = 111_234_567_890_123_456_789i128;
+    let wide = Value::Seconds(ExactDecimal::new(mantissa, 18).unwrap());
+    let serialized = to_value(&wide).unwrap();
+    assert_eq!(
+        serialized,
+        json!({"Seconds": {"exact_mantissa": mantissa.to_string(), "scale": 18}})
+    );
+    assert_eq!(serde_json::from_value::<Value>(serialized).unwrap(), wide);
+    assert_eq!(
+        from_str::<Value>(&format!(
+            r#"{{"Seconds":{{"mantissa":{mantissa},"scale":18}}}}"#
+        ))
+        .unwrap(),
+        wide
+    );
+    for invalid in [
+        r#"{"Seconds":{"exact_mantissa":"1.0","scale":18}}"#,
+        r#"{"Seconds":{"exact_mantissa":"1","mantissa":1,"scale":18}}"#,
+        r#"{"Seconds":{"exact_mantissa":"1","mantissa":null,"scale":18}}"#,
+        r#"{"Seconds":{"exact_mantissa":"1","scale":19}}"#,
+        r#"{"Seconds":{"scale":18}}"#,
+    ] {
+        assert!(from_str::<Value>(invalid).is_err(), "{invalid}");
     }
 }
 

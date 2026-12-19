@@ -74,6 +74,79 @@ fn interpolation_precedes_the_transfer_and_keeps_the_original_anchors() {
 }
 
 #[test]
+fn bezier_mapping_interpolates_before_the_transfer_without_extra_points() {
+    use oc_dsl::ast::{AutomationBezier, Curve};
+
+    let handles = [0.25, 0.0, 0.75, 0.0];
+    let source = GAIN.replace(
+        "curve=exponential curvature=3",
+        "curve=bezier(0.25, 0, 0.75, 0)",
+    );
+    let score = roundtrip(&source).lower().unwrap();
+    let lane = &score.buses[0].automation[0];
+    assert_eq!(lane.points.len(), 2);
+    assert_eq!(
+        lane.points[0].curve,
+        Curve::Bezier(AutomationBezier::try_from(handles).unwrap())
+    );
+    let clock = ProjectClock::new(&score.properties).unwrap();
+    let c = curve(lane, &clock, 48_000);
+    let expected = 1.5 * shape(2.0, 0.75 / 8.0);
+    assert!((c.envelope_value(36000.0).unwrap() - expected).abs() < 1e-7);
+    assert_eq!(c.envelope_value(72000.0), None);
+    let mut quantized = lane.clone();
+    quantized
+        .value_mapping
+        .as_mut()
+        .unwrap()
+        .input_quantization_steps = Some(32);
+    let c = curve(&quantized, &clock, 48_000);
+    assert!((c.envelope_value(36_000.0).unwrap() - expected).abs() < 1e-14);
+    assert_eq!(oc_dsl::parse(&oc_dsl::serialize(&score)).unwrap(), score);
+    let wire = serde_json::to_value(lane.points[0].curve).unwrap();
+    assert_eq!(wire, serde_json::json!({"bezier": handles}));
+    assert_eq!(
+        serde_json::from_value::<Curve>(wire).unwrap(),
+        lane.points[0].curve
+    );
+}
+
+#[test]
+fn bezier_refuses_unsafe_shapes_and_discrete_receivers() {
+    use oc_dsl::ast::Curve;
+
+    for controls in [
+        [1.1, 0.0, 0.75, 0.0],
+        [0.25, -0.1, 0.75, 0.0],
+        [f64::NAN, 0.0, 0.0, 0.0],
+    ] {
+        assert!(oc_dsl::ast::AutomationBezier::try_from(controls).is_err());
+    }
+    assert!(
+        serde_json::from_value::<Curve>(serde_json::json!({"bezier": [0.25, 0.0, 0.75, 2.0]}))
+            .is_err()
+    );
+    let source = GAIN.replace(
+        "curve=exponential curvature=3",
+        "curve=bezier(0.25, 0, 0.75, 0)",
+    );
+    let mut wire = serde_json::to_value(parse(&source).unwrap()).unwrap();
+    let point = wire
+        .pointer_mut("/clips/0/content/Automation/points/0")
+        .unwrap();
+    point["bezier"] = serde_json::Value::Null;
+    point["curve"] = serde_json::json!({"bezier": [0.25, 0.0, 0.75, 0.0]});
+    assert!(serde_json::from_value::<Project>(wire).is_err());
+    let malformed = source.replace("0.25, 0, 0.75, 0", "0.25, 2, 0.75, 0");
+    assert!(parse(&malformed).unwrap().lower().is_err());
+    let discrete = source.replace(
+        ".factor, mapping(exponential, curvature=2, scale=1.5)",
+        ".slot/enabled",
+    );
+    assert!(parse(&discrete).unwrap().lower().is_err());
+}
+
+#[test]
 fn quantize_after_mixed_segments_before_conversion_to_hz() {
     let score = roundtrip(FREQ).lower().unwrap();
     let lane = &score.master.as_ref().unwrap().automation[0];

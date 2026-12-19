@@ -353,6 +353,9 @@ keeps that point selected through the drag. With a point focused, use
 **Left** and **Right** to select its neighbors or **Home** and **End** to
 select the first or last point. A focus ring marks the keyboard target.
 
+For a time-valued anchor, enter seconds or milliseconds in **Anchor value**.
+The editor preserves up to 18 decimal places in seconds when you apply the edit.
+
 The timeline thumbnail follows the placement's timing and pass. It shows
 fewer dots when anchors are close together on screen. The editor and
 playback still use the complete authored lane.

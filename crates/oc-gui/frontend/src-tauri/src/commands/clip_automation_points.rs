@@ -5,7 +5,7 @@ use crate::state::{
     clip_document::{ClipSession, Issue},
 };
 use oc_dsl::{
-    ast::Curve,
+    ast::{AutomationBezier, Curve},
     authored::{
         AutomationClip, AutomationPoint, Bezier, ClipContent, ClipId, PlacedContent, PlacementId,
         PointId, Project, Value,
@@ -55,6 +55,22 @@ struct Shape {
 }
 
 impl Shape {
+    fn validate(&self) -> Result<(), Issue> {
+        let invalid = |message| Issue::refusal("clip.curve", message);
+        if matches!(self.curve, Some(Curve::Bezier(_))) {
+            return Err(invalid("Put Bézier handles in the bezier field."));
+        }
+        if let Some(Bezier(handles)) = self.bezier {
+            if self.curve.is_some() || self.tension.is_some() || self.curvature.is_some() {
+                return Err(invalid(
+                    "Bézier handles cannot be combined with another curve shape.",
+                ));
+            }
+            AutomationBezier::try_from(handles).map_err(invalid)?;
+        }
+        Ok(())
+    }
+
     fn apply(self, anchor: &mut AutomationPoint) {
         anchor.curve = self.curve;
         anchor.curvature = self.curvature;
@@ -138,6 +154,15 @@ impl AutomationPointsRequest {
                 at
             }
         };
+        if let Change::Insert {
+            shape: Some(shape), ..
+        }
+        | Change::Update {
+            shape: Some(shape), ..
+        } = &self.change
+        {
+            shape.validate()?;
+        }
         let ClipContent::Automation(lane) =
             &mut ids.selected_definition_mut(project, clip)?.content
         else {

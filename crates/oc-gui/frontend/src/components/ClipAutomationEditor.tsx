@@ -6,11 +6,12 @@ import { isSecondaryClick } from "../stores/gesture";
 import { gridDivision } from "../stores/grid";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
-import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationChange, type ClipAutomationShape,
+import { editClipAutomation, type AuthoredAutomationValue, type AutomationSeconds, type ClipAutomationChange, type ClipAutomationShape,
   type ClipEditTarget } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
 import { automationValueBounds, clampToBounds } from "../utils/automationBounds";
 import { lanePolyline, valueToY, yToValue, type LaneDomain } from "../utils/automationRow";
+import { bezierControlPoint } from "../utils/bezier";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
 import { clipPosition } from "../utils/clipRows";
 import { beginPointerDrag } from "../utils/pointerDrag";
@@ -37,7 +38,13 @@ type CurveBase = {
   ordered: number[]; order: Uint32Array; strokes: string[];
 };
 const emptyAnchors: readonly Anchor[] = [];
-type Fields = { position: string; value: string; frequency: string; silent: boolean; curve: AutomationCurve | "bezier"; shaping: string };
+const handleFields = ["x1", "y1", "x2", "y2"] as const;
+const handleIndices = [0, 1] as const;
+type HandleField = typeof handleFields[number];
+type Bezier = NonNullable<ClipAutomationShape["bezier"]>;
+type Fields = { position: string; value: string; frequency: string; silent: boolean; curve: AutomationCurve | "bezier"; shaping: string }
+  & Record<HandleField, string>;
+type Preview = { id: number; quarter?: number; value?: AuthoredAutomationValue; shape?: ClipAutomationShape };
 type Draft = { point?: TimedAnchor; source: AuthoredAutomationValue; initial: Fields; fields: Fields };
 type Scalar = { value: number; unit: string; encode: (value: number) => AuthoredAutomationValue };
 const t = i18n.t;
@@ -48,11 +55,45 @@ const curveChunk = 512;
 const clamp = (n: number, low: number, high: number) => Math.min(high, Math.max(low, n));
 const fraction = (n: number, d: number) => n % d ? n + "/" + d + "q" : n / d + "q";
 const compact = (n: number) => String(Number(n.toPrecision(6)));
+const defaultBezier: Bezier = [.25, .25, .75, .75];
 
 const gainOf = (value: AuthoredAutomationValue) => "Level" in value ? value.Level : "Band" in value ? value.Band.gain : undefined;
 const withGain = (value: AuthoredAutomationValue, gain: Level): AuthoredAutomationValue =>
   "Band" in value ? { Band: { ...value.Band, gain } } : { Level: gain };
 const frequencyOf = (value: AuthoredAutomationValue) => "Band" in value ? value.Band.frequency : undefined;
+
+const secondsMantissa = (seconds: AutomationSeconds) => "exact_mantissa" in seconds
+  ? seconds.exact_mantissa : seconds.mantissa;
+
+function secondsText(seconds: AutomationSeconds): string {
+  const { scale } = seconds;
+  const signed = String(secondsMantissa(seconds));
+  if (!scale) return signed;
+  const sign = signed.startsWith("-") ? "-" : "";
+  const digits = signed.slice(sign.length).padStart(scale + 1, "0");
+  return sign + digits.slice(0, -scale) + "." + digits.slice(-scale);
+}
+
+function encodeSeconds(text: string): { Seconds: AutomationSeconds } | undefined {
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?\s*(ms|s)?$/.exec(text.trim());
+  if (!match) return;
+  const [, sign, whole, fraction = "", unit] = match;
+  if (!whole && !fraction) return;
+  let digits = (whole + fraction).replace(/^0+/, "") || "0";
+  let scale = fraction.length + (unit === "ms" ? 3 : 0);
+  if (digits === "0") return { Seconds: { mantissa: 0, scale: 0 } };
+  const trailing = Math.min(scale, digits.length - digits.replace(/0+$/, "").length);
+  if (trailing) {
+    scale -= trailing;
+    digits = digits.slice(0, -trailing);
+  }
+  if (scale > 18 || digits.length > 39) return;
+  const magnitude = BigInt(digits);
+  if (magnitude >= (1n << 127n)) return;
+  const mantissa = sign === "-" ? "-" + digits : digits;
+  return { Seconds: magnitude <= BigInt(Number.MAX_SAFE_INTEGER) ? { mantissa: Number(mantissa), scale }
+    : { exact_mantissa: mantissa, scale } };
+}
 
 function scalar(value: AuthoredAutomationValue): Scalar | undefined {
   const level = gainOf(value);
@@ -64,7 +105,7 @@ function scalar(value: AuthoredAutomationValue): Scalar | undefined {
     return { value: level.Percent, unit: "%", encode: n => withGain(value, { Percent: n }) };
   }
   if ("Seconds" in value) return {
-    value: value.Seconds.mantissa / 10 ** value.Seconds.scale, unit: "s",
+    value: Number(secondsMantissa(value.Seconds)) / 10 ** value.Seconds.scale, unit: "s",
     encode: n => ({ Seconds: { mantissa: Math.round(n * 1e6), scale: 6 } }),
   };
   const units = { Number: "", Hertz: "Hz", Kilohertz: "kHz", Semitones: "st",
@@ -80,6 +121,7 @@ function scalar(value: AuthoredAutomationValue): Scalar | undefined {
 }
 
 function sourceText(value: AuthoredAutomationValue): string {
+  if ("Seconds" in value) return secondsText(value.Seconds);
   const numeric = scalar(value);
   if (numeric) return Number.isFinite(numeric.value) ? String(numeric.value) : "0";
   if ("Symbol" in value) return value.Symbol;
@@ -89,6 +131,7 @@ function sourceText(value: AuthoredAutomationValue): string {
 }
 
 function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomationValue | undefined {
+  if ("Seconds" in value) return encodeSeconds(text);
   if ("Symbol" in value) return text.trim() ? { Symbol: text.trim() } : undefined;
   if ("Text" in value) return { Text: text };
   if ("Ratio" in value) {
@@ -98,8 +141,7 @@ function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomatio
   }
   const numeric = scalar(value);
   const n = text.trim() === "" ? NaN : Number(text);
-  return numeric && Number.isFinite(n) && (!("Seconds" in value) || Number.isSafeInteger(Math.round(n * 1e6)))
-    ? numeric.encode(n) : undefined;
+  return numeric && Number.isFinite(n) ? numeric.encode(n) : undefined;
 }
 
 // WebKit exposes a normalized value while it holds an incomplete decimal
@@ -115,20 +157,28 @@ function bindDraftValue(input: HTMLInputElement, value: () => string) {
 function fieldsFor(point: TimedAnchor | undefined, source: AuthoredAutomationValue, position: string): Fields {
   const curve = point?.bezier ? "bezier" : point?.curve ?? "linear";
   const frequency = frequencyOf(source);
+  const [x1, y1, x2, y2] = point?.bezier ?? defaultBezier;
   return { position, value: sourceText(source), curve, silent: gainOf(source) === "Silence",
+    x1: String(x1), y1: String(y1), x2: String(x2), y2: String(y2),
     frequency: frequency ? String("Hertz" in frequency ? frequency.Hertz : frequency.Kilohertz) : "",
     shaping: curve === "smooth" ? String(point?.tension ?? 1)
       : curve === "exponential" ? String(point?.curvature ?? AUTOMATION_CURVES.curvature.default) : "" };
 }
 
 function shapeFor(fields: Fields): ClipAutomationShape | undefined {
-  if (fields.curve === "bezier") return;
+  if (fields.curve === "bezier") {
+    const [x1, y1, x2, y2] = handleFields.map(field => fields[field].trim() ? Number(fields[field]) : NaN);
+    if (![x1, y1, x2, y2].every(unitCoordinate)) return;
+    return { curve: null, bezier: [x1, y1, x2, y2] };
+  }
   if (fields.curve !== "smooth" && fields.curve !== "exponential") return { curve: fields.curve };
   const n = fields.shaping.trim() ? Number(fields.shaping) : NaN;
   if (fields.curve === "smooth") return n >= 0 && n <= 1 ? { curve: fields.curve, tension: n } : undefined;
   const { min, max } = AUTOMATION_CURVES.curvature;
   return n >= min && n <= max ? { curve: fields.curve, curvature: n } : undefined;
 }
+
+const unitCoordinate = (value: number) => value >= 0 && value <= 1;
 
 function editedValue({ fields, initial, source }: Draft): AuthoredAutomationValue | undefined {
   let value = source;
@@ -158,7 +208,8 @@ function changeFor(draft: Draft): ClipAutomationChange | undefined {
   const change: Extract<ClipAutomationChange, { action: "update" }> = { action: "update", point_id: point.id };
   if (fields.position !== initial.position) change.position = position;
   if (value !== source) change.value = value;
-  if (fields.curve !== initial.curve || fields.shaping !== initial.shaping) {
+  if (fields.curve !== initial.curve || fields.shaping !== initial.shaping ||
+    (fields.curve === "bezier" && handleFields.some(field => fields[field] !== initial[field]))) {
     const shape = shapeFor(fields);
     if (!shape) return;
     change.shape = shape;
@@ -169,11 +220,12 @@ function changeFor(draft: Draft): ClipAutomationChange | undefined {
 export function ClipAutomationEditor(props: Props) {
   const [selectedId, setSelectedId] = createSignal<number>();
   const [edit, setEdit] = createSignal<Draft>();
-  const [ghost, setGhost] = createSignal<{ id: number; quarter: number; value: AuthoredAutomationValue }>();
+  const [ghost, setGhost] = createSignal<Preview>();
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<"failed" | "position" | "stale">();
   let stopDrag: (() => void) | undefined;
   let graph!: HTMLDivElement;
+  let inspector: HTMLFormElement | undefined;
   let alive = true;
   onCleanup(() => { alive = false; stopDrag?.(); });
   const context = createMemo(() => ({
@@ -237,6 +289,7 @@ export function ClipAutomationEditor(props: Props) {
   function displayedValue(draft: Draft) {
     const { value, silent } = draft.fields;
     if (silent) return "";
+    if ("Seconds" in draft.source) return value;
     const numeric = Number(value);
     // Only the unfocused presentation is compact. Editing and submission
     // both use the original field string, including its full precision.
@@ -305,16 +358,17 @@ export function ClipAutomationEditor(props: Props) {
     if (dragged !== undefined) indices.add(dragged);
     return new Map([...indices].sort((a, b) => a - b).map(i => [points[i].id, points[i]]));
   });
-  const preview = createMemo(() => {
+  const preview = createMemo<Preview | undefined>(() => {
     const move = ghost();
     if (move) return move;
     const patch = change();
     return patch?.action === "update" && (patch.value !== undefined || patch.shape !== undefined)
-      ? { ...patch.shape, id: patch.point_id, value: patch.value }
+      ? { shape: patch.shape, id: patch.point_id, value: patch.value }
       : undefined;
   });
   const plotted = (point: TimedAnchor, update = preview()): TimedAnchor => update?.id === point.id
-    ? { ...point, ...update, value: update.value ?? point.value }
+    ? { ...point, ...(update.shape && { tension: null, curvature: null, bezier: null, ...update.shape }),
+      quarter: update.quarter ?? point.quarter, value: update.value ?? point.value }
     : point;
 
   function redrawChunks(strokes: string[], ranks: readonly number[], draw: (chunk: number) => string) {
@@ -406,6 +460,73 @@ export function ClipAutomationEditor(props: Props) {
     return chart.prefix(pointAt(chart.first)) + strokes.join("L") + `H${width}`;
   });
 
+  const handles = createMemo(() => {
+    const point = selected();
+    if (!point) return;
+    const chart = curve(), start = plotted(point);
+    const following = chart.ordered[chart.order[index()]];
+    const next = chart.points[following];
+    if (!start.bezier || !next || start.quarter >= next.quarter) return;
+    const a = scalar(start.value)?.value, b = scalar(next.value)?.value;
+    if (a === undefined || b === undefined) return;
+    const from = { x: start.quarter / end(), y: valueToY(a, chart.range, 1) };
+    const to = { x: next.quarter / end(), y: valueToY(b, chart.range, 1) };
+    const [x1, y1, x2, y2] = start.bezier;
+    return { id: start.id, value: start.value, from, to, bezier: start.bezier, points: [
+      bezierControlPoint(from, to, x1, y1), bezierControlPoint(from, to, x2, y2),
+    ] };
+  });
+
+  function dragGraphPoint(target: HTMLButtonElement, pointerId: number, box: DOMRect,
+    move: (x: number, y: number) => void, release: () => void) {
+    stopDrag = beginPointerDrag({ element: target, pointerId, cursor: "grabbing", onMove: move,
+      onEnd(committed, event) {
+        stopDrag = undefined;
+        // Outside the graph, keep the last preview delivered during the drag.
+        if (committed && event && event.clientX >= box.left && event.clientX <= box.right &&
+          event.clientY >= box.top && event.clientY <= box.bottom) move(event.clientX, event.clientY);
+        if (committed) release();
+        setGhost(undefined);
+      },
+    });
+  }
+
+  function dragHandle(event: PointerEvent & { currentTarget: HTMLButtonElement }, index: 0 | 1) {
+    const segment = handles();
+    const exact = edit();
+    if (!segment || blocked() || (exact && exact.point?.id !== segment.id) || isSecondaryClick(event) || event.button !== 0) return;
+    const box = graph.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const { currentTarget: target, pointerId, clientX, clientY } = event;
+    const { from, to, bezier, id } = segment;
+    const before = context();
+    const xIndex = index === 0 ? 0 : 2, yIndex = index === 0 ? 1 : 3;
+    const dx = (to.x - from.x) * box.width, dy = (to.y - from.y) * box.height;
+    if (!dx) return;
+    target.focus({ preventScroll: true });
+    let shape: ClipAutomationShape | undefined;
+    const move = (x: number, y: number) => {
+      shape = undefined;
+      if (context() === before && Math.hypot(x - clientX, y - clientY) >= 3) {
+        const next: Bezier = [...bezier];
+        if (x !== clientX) next[xIndex] = clamp(bezier[xIndex] + (x - clientX) / dx, 0, 1);
+        if (dy && y !== clientY) next[yIndex] = clamp(bezier[yIndex] + (y - clientY) / dy, 0, 1);
+        if (next.every(Number.isFinite) && next.some((value, at) => value !== bezier[at])) shape = { curve: null, bezier: next };
+      }
+      setGhost(shape && { id, shape, value: segment.value });
+    };
+    dragGraphPoint(target, pointerId, box, move, () => {
+      if (!shape?.bezier || !shape.bezier.every(unitCoordinate) || context() !== before || blocked()) return;
+      if (exact && edit() === exact) {
+        const x = shape.bezier[xIndex], y = shape.bezier[yIndex];
+        batch(() => {
+          update(handleFields[xIndex], String(x));
+          update(handleFields[yIndex], String(y));
+        });
+      } else if (!edit()) void commit({ action: "update", point_id: id, shape }, before);
+    });
+  }
+
   function select(point: TimedAnchor) {
     if (busy() || (edit() && edit()?.point?.id !== point.id)) return;
     setSelectedId(point.id);
@@ -419,6 +540,7 @@ export function ClipAutomationEditor(props: Props) {
     if (field === "curve") {
       fields.shaping = value === previous.initial.curve ? previous.initial.shaping
         : value === "smooth" ? "1" : value === "exponential" ? String(AUTOMATION_CURVES.curvature.default) : "";
+      for (const handle of handleFields) fields[handle] = previous.initial[handle];
     }
     const original = previous.point && Object.keys(fields).every(key =>
       fields[key as keyof Fields] === previous.initial[key as keyof Fields]);
@@ -484,7 +606,8 @@ export function ClipAutomationEditor(props: Props) {
   }
 
   function graphNavigate(event: KeyboardEvent) {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || edit() || busy()) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || edit() || ghost() || busy() ||
+      (event.target instanceof HTMLElement && event.target.closest(".ce-envelope-handle"))) return;
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : undefined;
     const next = event.key === "Home" ? 0 : event.key === "End" ? anchors().length - 1
       : step === undefined ? undefined : index() + step;
@@ -567,17 +690,8 @@ export function ClipAutomationEditor(props: Props) {
         ? { action: "update", point_id: point.id, position, value: adjustedValue } : undefined;
       setGhost(patch && { id: point.id, quarter, value });
     };
-    stopDrag = beginPointerDrag({ element: target, pointerId: event.pointerId, cursor: "grabbing",
-      onMove: updateDrag,
-      onEnd(committed, release) {
-        stopDrag = undefined;
-        // An in-graph release may arrive without a last pointer move. Outside
-        // the graph, keep the last preview that was delivered during the drag.
-        if (committed && release && release.clientX >= box.left && release.clientX <= box.right &&
-            release.clientY >= box.top && release.clientY <= box.bottom) updateDrag(release.clientX, release.clientY);
-        if (committed && patch) void commit(patch, before);
-        setGhost(undefined);
-      },
+    dragGraphPoint(target, event.pointerId, box, updateDrag, () => {
+      if (patch) void commit(patch, before);
     });
   }
 
@@ -593,6 +707,10 @@ export function ClipAutomationEditor(props: Props) {
         <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" aria-hidden="true">
           <path class="ce-envelope-grid" d={`M0 ${height / 2}H${width} M${width / 4} 0V${height} M${width / 2} 0V${height} M${width * .75} 0V${height}`} />
           <path class="ce-envelope-line" d={path()} />
+          <Show when={handles()}>{segment => <path class="ce-envelope-handle-arms" d={segment().points.map((point, i) => {
+            const anchor = i === 0 ? segment().from : segment().to;
+            return `M${anchor.x * width},${anchor.y * height}L${clamp(point.x, 0, 1) * width},${clamp(point.y, 0, 1) * height}`;
+          }).join("")} />}</Show>
         </svg>
         <For each={[...visible().keys()]}>{id => {
           const initial = untrack(() => visible().get(id)!);
@@ -608,6 +726,19 @@ export function ClipAutomationEditor(props: Props) {
             <span class="ce-envelope-anchor-dot" aria-hidden="true" />
           </button>;
         }}</For>
+        <Show when={handles()}>{segment => <For each={handleIndices}>{index => {
+          const point = () => segment().points[index];
+          return <button type="button" class="ce-envelope-handle"
+            style={{ left: clamp(point().x, 0, 1) * 100 + "%", top: clamp(point().y, 0, 1) * 100 + "%" }}
+            aria-label={t("clipEditor.automationBezierHandle", { n: index + 1 })}
+            disabled={blocked() || (!!edit() && edit()?.point?.id !== segment().id)}
+            onPointerDown={event => dragHandle(event, index)}
+            onClick={event => {
+              if (!event.detail) inspector?.querySelector<HTMLInputElement>(`[data-bezier-coordinate="x${index + 1}"]`)?.focus();
+            }}>
+            <span class="ce-envelope-handle-dot" aria-hidden="true" />
+          </button>;
+        }}</For>}</Show>
       </div>
       <div class="ce-envelope-axis" data-value-axis aria-hidden="true">
         <For each={axis()}>{label => <span>{label}</span>}</For>
@@ -628,7 +759,7 @@ export function ClipAutomationEditor(props: Props) {
         </div>
       </Show>
     </div>
-    <Show when={draft()}>{current => <form class="ce-envelope-inspector" onSubmit={event => {
+    <Show when={draft()}>{current => <form ref={inspector} class="ce-envelope-inspector" onSubmit={event => {
       event.preventDefault();
       const next = change();
       if (next) void commit(next);
@@ -642,7 +773,9 @@ export function ClipAutomationEditor(props: Props) {
             <Show when={"Bool" in current().source} fallback={<input ref={input => bindDraftValue(input, () => displayedValue(current()))}
               disabled={current().fields.silent}
               onFocus={() => setValueFocused(true)} onBlur={() => setValueFocused(false)}
-              type={scalar(current().source) ? "number" : "text"} step="any" onInput={e => update("value", e.currentTarget.value)} />}>
+              type={"Seconds" in current().source || !scalar(current().source) ? "text" : "number"}
+              inputmode={"Seconds" in current().source ? "decimal" : undefined}
+              step="any" onInput={e => update("value", e.currentTarget.value)} />}>
               <select value={current().fields.value} onChange={e => update("value", e.currentTarget.value)}>
                 <option value="0">0</option><option value="1">1</option>
               </select>
@@ -661,10 +794,19 @@ export function ClipAutomationEditor(props: Props) {
         }</Show>
         <label>{t("device.automation.curve")}
           <select value={current().fields.curve} onChange={e => update("curve", e.currentTarget.value as Fields["curve"])}>
-            <Show when={current().initial.curve === "bezier"}><option value="bezier" disabled>{t("clipEditor.automationBezier")}</option></Show>
             <For each={curves}>{curve => <option value={curve}>{t(`device.automation.curve.${curve}`)}</option>}</For>
+            <option value="bezier">{t("clipEditor.automationBezier")}</option>
           </select>
         </label>
+        <Show when={current().fields.curve === "bezier"}>
+          <For each={handleFields}>{(field, index) => <label>
+            {t(index() % 2 === 0 ? "clipEditor.automationBezierTime" : "clipEditor.automationBezierValue",
+              { n: Math.floor(index() / 2) + 1 })}
+            <input type="number" step="any" required min={0} max={1} data-bezier-coordinate={field}
+              ref={input => bindDraftValue(input, () => current().fields[field])}
+              onInput={e => update(field, e.currentTarget.value)} />
+          </label>}</For>
+        </Show>
         <Show when={current().fields.curve === "smooth" || current().fields.curve === "exponential"}>
           <label>{t(current().fields.curve === "smooth" ? "device.automation.tension" : "device.automation.curvature")}
             <input type="number" step="any" ref={input => bindDraftValue(input, () => current().fields.shaping)}

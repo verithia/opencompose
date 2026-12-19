@@ -3026,7 +3026,7 @@ fn validate_automation_lanes<'a>(
         let compact_curve = lane
             .points
             .iter()
-            .any(|point| point.curve == Curve::Exponential || point.curvature.is_some());
+            .any(|point| point.curve.needs_segments() || point.curvature.is_some());
         let effect_target = if typed_address {
             lane.address
                 .as_ref()
@@ -3183,6 +3183,13 @@ fn validate_automation_lanes<'a>(
                 validate_bar_beat(&point.position, &field, Some(properties), errors);
             }
             validate_param_value(&field, &point.value, errors);
+            if matches!(point.curve, Curve::Bezier(_)) && point.value.as_f64().is_none() {
+                errors.push(ValidationError::InvalidAutomationLane {
+                    owner: owner.to_string(),
+                    lane: lane.param.clone(),
+                    reason: "Bézier interpolation requires numeric anchors".into(),
+                });
+            }
             if let Some(curvature) = point.curvature
                 && (point.curve != Curve::Exponential
                     || !oc_device_schema::automation_curves::valid_curvature(curvature))
@@ -3432,7 +3439,22 @@ fn validate_effect_lane(
                         None
                     }
                     None => {
-                        crate::automation::validate_device_param(&effects[index], parameter).err()
+                        let effect = &effects[index];
+                        if !crate::automation::supports_bezier_effect(
+                            &effect.effect_type,
+                            parameter,
+                        ) && lane
+                            .points
+                            .iter()
+                            .any(|point| matches!(point.curve, Curve::Bezier(_)))
+                        {
+                            Some(
+                                "Bézier interpolation requires a continuous effect parameter"
+                                    .into(),
+                            )
+                        } else {
+                            crate::automation::validate_device_param(effect, parameter).err()
+                        }
                     }
                 },
                 Err(reason) => Some(reason),
@@ -3536,10 +3558,10 @@ fn validate_gain_automation(
         last_end = Some(end);
         let mut previous = None;
         for p in &clip.points {
-            if !segments && (p.curve == Curve::Exponential || p.curvature.is_some()) {
+            if !segments && (p.curve.needs_segments() || p.curvature.is_some()) {
                 errors.push(ValidationError::InvalidValue {
                     field: format!("{owner}.gain_automation.points"),
-                    value: "compact exponential gain points require interpolation=Segments".into(),
+                    value: "compact gain points require interpolation=Segments".into(),
                 });
             }
             validate_bar_beat(&p.position, owner, Some(properties), errors);

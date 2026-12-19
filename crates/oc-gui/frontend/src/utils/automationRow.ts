@@ -7,6 +7,7 @@
  * that scale for a point added or dragged from a pointer.
  */
 import type {
+  AutomationBezier,
   AutomationCurve,
   AutomationLane,
   AutomationPoint,
@@ -241,6 +242,16 @@ function segmentShape({ curve, tension, curvature, bezier }: LaneVertex, positio
   }
 }
 
+/** Authored editor points and lowered score points carry the same curve in different fields. */
+export function automationBezier(point: Pick<AutomationPoint, "curve" | "bezier">): AutomationBezier | undefined {
+  return point.curve && typeof point.curve === "object" ? point.curve.bezier : point.bezier ?? undefined;
+}
+
+export function automationCurveName(point: AutomationPoint): AutomationCurve | "bezier" {
+  if (automationBezier(point)) return "bezier";
+  return typeof point.curve === "string" ? point.curve : "linear";
+}
+
 /** One drawn vertex: its pixel position and the curve leaving it. */
 interface LaneVertex {
   x: number;
@@ -268,10 +279,10 @@ function laneVertices(
         x: quarterAt(point.position) * pxPerBeat,
         y: valueToY(mappedAutomationValue(value ?? domain.min, lane.value_mapping), domain, height),
         value,
-        curve: point.curve ?? "linear",
+        curve: typeof point.curve === "string" ? point.curve : "linear",
         tension: point.tension ?? 1,
         curvature: point.curvature ?? 0,
-        bezier: point.bezier,
+        bezier: automationBezier(point),
       };
     })
     .sort((a, b) => a.x - b.x);

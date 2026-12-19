@@ -234,6 +234,9 @@ fn check_definition<'a>(
             }
             for point in &a.points {
                 ids.add(point.id.0)?;
+                if matches!(point.curve, Some(crate::ast::Curve::Bezier(_))) {
+                    return Err("use the authored Bézier field");
+                }
                 if let Some(p) = &point.position {
                     positions.check(p)?;
                 } else if a.step == StepMode::Follow {
@@ -1058,7 +1061,11 @@ impl LengthSpellings {
     }
     fn value(&self, v: &Value) -> Check {
         match v {
-            Value::Seconds(t) if !self.supports_seconds(*t) => Err("invalid elapsed value"),
+            Value::Seconds(t)
+                if !Self::supports_exact_seconds(*t) && !self.supports_seconds(*t) =>
+            {
+                Err("invalid elapsed value")
+            }
             _ => Ok(()),
         }
     }

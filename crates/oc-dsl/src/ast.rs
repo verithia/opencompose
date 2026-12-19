@@ -3403,6 +3403,34 @@ fn is_one(value: &f64) -> bool {
 /// Upper bound for a lane's smoothing time; longer than any musical gesture.
 pub const MAX_SMOOTHING_MS: f64 = 60_000.0;
 
+/// Control coordinates of a unit cubic. With both axes in 0..=1,
+/// the segment remains within its two endpoint values.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "[f64; 4]")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct AutomationBezier([f64; 4]);
+
+impl AutomationBezier {
+    pub fn coordinates(self) -> [f64; 4] {
+        self.0
+    }
+}
+
+impl TryFrom<[f64; 4]> for AutomationBezier {
+    type Error = &'static str;
+
+    fn try_from(coordinates: [f64; 4]) -> Result<Self, Self::Error> {
+        if coordinates.iter().all(|n| (0.0..=1.0).contains(n)) {
+            Ok(Self(coordinates))
+        } else {
+            Err("Bézier coordinates must be finite and in 0..=1")
+        }
+    }
+}
+
+// All coordinates are finite, so equality is reflexive.
+impl Eq for AutomationBezier {}
+
 /// Shape between one automation point and the next.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -3419,12 +3447,18 @@ pub enum Curve {
     Smooth,
     /// Normalized exponential, shaped by the point’s signed curvature.
     Exponential,
+    /// Normalized cubic with two time and value controls.
+    Bezier(AutomationBezier),
 }
 
 impl Curve {
     /// Whether the curve is linear.
     pub fn is_linear(&self) -> bool {
         *self == Curve::Linear
+    }
+
+    pub fn needs_segments(self) -> bool {
+        matches!(self, Self::Exponential | Self::Bezier(_))
     }
 
     /// Keyword used in the DSL and by the lane editor.
@@ -3435,6 +3469,7 @@ impl Curve {
             Curve::HalfSine => "half_sine",
             Curve::Smooth => "smooth",
             Curve::Exponential => "exponential",
+            Curve::Bezier(_) => "bezier",
         }
     }
 

@@ -693,6 +693,8 @@ export type DrumArticulation =
 
 /** Shape of one automation segment; `tension` only applies to `smooth`. */
 export type AutomationCurve = "linear" | "stairs" | "half_sine" | "smooth" | "exponential";
+export type AutomationBezier = readonly [number, number, number, number];
+export type ScoreAutomationCurve = AutomationCurve | { bezier: AutomationBezier };
 
 /** Envelope anchors, or one cycle of a repeating waveform. */
 export type AutomationMode = "envelope" | "lfo" | "recorded";
@@ -751,13 +753,13 @@ export interface AutomationPoint {
   position: BarBeat;
   value: ParamValue;
   /** Shape from this point to the next; absent is linear. */
-  curve?: AutomationCurve;
+  curve?: ScoreAutomationCurve;
   /** Blend of the smooth curve in 0..1; absent means 1. */
   tension?: number | null;
   /** Signed exponential coefficient; absent means a straight segment. */
   curvature?: number | null;
   /** Authored cubic controls from this point to the next. */
-  bezier?: readonly [number, number, number, number] | null;
+  bezier?: AutomationBezier | null;
 }
 
 export interface Bus {

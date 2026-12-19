@@ -109,6 +109,16 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   their shared handles. Placement renaming uses the same route walker to
   locate sends scoped to that placement. Reference discovery still spans
   the document.
+- **Automation curves.** Authored points hold Bézier coordinates separately
+  from named shapes. `AutomationPoint::playback_curve` checks shape conflicts
+  and turns the four unit coordinates into one score segment. The score wire
+  uses `{"bezier":[x1,y1,x2,y2]}` alongside existing string shapes. Continuous
+  lanes and fades share a bounded cubic evaluator. It inverts the time
+  coordinate before evaluating the value coordinate, without adding anchors.
+  An authored seconds value uses an integer `mantissa` and a decimal `scale`.
+  Above the safe JavaScript integer range the wire uses a decimal string
+  `exact_mantissa` in place of the integer. This representation applies to
+  values, independently of the timing limits on musical positions.
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
   when its placement values and exact pass, clip and preset handles and

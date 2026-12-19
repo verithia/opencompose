@@ -28,6 +28,7 @@ import type { TimelineViewport } from "../utils/timelineViewport";
 import { ownerEffects, supportsExponentialAutomation } from "../utils/automationTarget";
 import {
   AUTOMATION_ROW_HEIGHT,
+  automationBezier,
   automationLaneLabel,
   automationHandleSubset,
   automationTargetKind,
@@ -491,28 +492,31 @@ export function AutomationLaneRow(props: AutomationLaneRowProps) {
     const point = props.lane.points[index];
     if (!point) return;
     const curve = point.curve ?? "linear";
+    const bezier = automationBezier(point);
     const refusal = muted() ? i18n.t("timeline.automation.muted") : undefined;
+    const shapes: ContextMenuItem[] = bezier
+      ? [{ label: i18n.t("clipEditor.automationBezier"), checked: true, disabled: true, onSelect: () => {} }]
+      : [
+        ...CURVES.map((name): ContextMenuItem => ({
+          label: curveLabel(name),
+          checked: curve === name,
+          disabled: muted() || (name === "exponential" && !supportsExponentialAutomation(props.lane)),
+          hint: name === "exponential" && !supportsExponentialAutomation(props.lane) ? i18n.t("device.automation.exponentialUnavailable") : refusal,
+          onSelect: () => name === "exponential"
+            ? props.onCurve(index, name, null, point.curvature ?? AUTOMATION_CURVES.curvature.default)
+            : props.onCurve(index, name, name === "smooth" ? (point.tension ?? 1) : null),
+        })),
+        { type: "separator" },
+        {
+          label: i18n.t(curve === "exponential" ? "device.automation.curvature" : "timeline.automation.tension"),
+          disabled: muted(),
+          hint: refusal,
+          onSelect: () => props.onTension(index),
+        },
+      ];
     const items: ContextMenuItem[] = [
-      {
-        type: "heading",
-        label: `${automationLaneLabel(props.lane)} · ${formatLanePosition(point.position)}`,
-      },
-      ...CURVES.map((name): ContextMenuItem => ({
-        label: curveLabel(name),
-        checked: curve === name,
-        disabled: muted() || (name === "exponential" && !supportsExponentialAutomation(props.lane)),
-        hint: name === "exponential" && !supportsExponentialAutomation(props.lane) ? i18n.t("device.automation.exponentialUnavailable") : refusal,
-        onSelect: () => name === "exponential"
-          ? props.onCurve(index, name, null, point.curvature ?? AUTOMATION_CURVES.curvature.default)
-          : props.onCurve(index, name, name === "smooth" ? (point.tension ?? 1) : null),
-      })),
-      { type: "separator" },
-      {
-        label: i18n.t(curve === "exponential" ? "device.automation.curvature" : "timeline.automation.tension"),
-        disabled: muted(),
-        hint: refusal,
-        onSelect: () => props.onTension(index),
-      },
+      { type: "heading", label: `${automationLaneLabel(props.lane)} · ${formatLanePosition(point.position)}` },
+      ...shapes,
       { type: "separator" },
       {
         label: i18n.t("timeline.automation.deletePoint"),

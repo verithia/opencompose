@@ -1710,6 +1710,9 @@ pub(crate) fn upsert_effect_lane_point(
         .iter_mut()
         .find(|existing| existing.position == position)
     {
+        Some(existing) if matches!(existing.curve, ast::Curve::Bezier(_)) => {
+            existing.value = point.value;
+        }
         Some(existing) => *existing = point,
         None => {
             lane.points.push(point);

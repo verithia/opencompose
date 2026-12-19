@@ -95,7 +95,12 @@ fn score_point(a: &ast::AutomationPoint, b: &ast::AutomationPoint) -> bool {
     } = a;
     position.same_spelling(&b.position)
         && matches!((value, &b.value), (ast::ParamValue::Number(a), ast::ParamValue::Number(b)) if a.to_bits() == b.to_bits())
-        && *curve == b.curve
+        && match (*curve, b.curve) {
+            (ast::Curve::Bezier(a), ast::Curve::Bezier(b)) => {
+                a.coordinates().map(f64::to_bits) == b.coordinates().map(f64::to_bits)
+            }
+            (a, b) => a == b,
+        }
         && curvature.map(f64::to_bits) == b.curvature.map(f64::to_bits)
         && tension.map(f64::to_bits) == b.tension.map(f64::to_bits)
 }
@@ -362,6 +367,23 @@ mod tests {
         after.as_mut().unwrap().gain_automation.clear();
         assert!(master(&before, &after).is_none());
         assert!(serialized(&before, &after).unwrap().is_some());
+    }
+
+    #[test]
+    fn score_gain_refines_bezier_handle_edits() {
+        let project = authored::parse(
+            "@master | vol: -1dB\n@clip gain | automation: master.vol, length: 2q\n  @0q -3dB\n  @1q -1dB\n@track controls\n  clip: gain [0q - 2q]",
+        ).unwrap();
+        let mut before = project.lower().unwrap().master;
+        let cubic =
+            |x| ast::Curve::Bezier(ast::AutomationBezier::try_from([x, 0.0, 0.75, 1.0]).unwrap());
+        before.as_mut().unwrap().gain_automation[0].points[0].curve = cubic(0.25);
+        let mut after = before.clone();
+        after.as_mut().unwrap().gain_automation[0].points[0].curve = cubic(0.5);
+        let diff = master(&before, &after);
+        assert!(diff.as_ref().is_some_and(Option::is_some));
+        parity(&before, &after, diff);
+        parity(&after, &before, master(&after, &before));
     }
 
     #[test]

@@ -87,6 +87,53 @@ it("does not rewrite a native number draft when WebKit normalizes the partial de
   }));
 });
 
+it("keeps exact Seconds visible and submits a decimal literal through blur without rounding", async () => {
+  const initial = structuredClone(arrangement(2));
+  Object.assign(initial.authored.project.clips[0].content.Automation.points[0], {
+    value: { Seconds: { exact_mantissa: "1123456789012345678", scale: 18 } },
+  });
+  store.applyPreviewSnapshot(initial);
+  answer = () => {
+    const published = structuredClone(initial);
+    Object.assign(published, { revision: 3, content_epoch: 3 });
+    const change = requests()[0].change;
+    if (change.action !== "update" || change.value === undefined) throw new Error("Expected a value update");
+    Object.assign(published.authored.project.clips[0].content.Automation.points[0], { value: change.value });
+    return published;
+  };
+  const field = input("Anchor value (s)") as HTMLInputElement;
+  expect(field).toHaveValue("1.123456789012345678");
+  fireEvent.focus(field);
+  fireEvent.input(field, { target: { value: "2." } });
+  expect(field).toHaveValue("2.");
+  fireEvent.input(field, { target: { value: "2123.456789012345679ms" } });
+  fireEvent.blur(field);
+  expect(field).toHaveValue("2123.456789012345679ms");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, value: { Seconds: { exact_mantissa: "2123456789012345679", scale: 18 } },
+  }));
+  await waitFor(() => expect(field).toHaveValue("2.123456789012345679"));
+});
+
+it("keeps an unchanged Seconds value out of a position edit and rejects excess precision", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  Object.assign(snapshot.authored.project.clips[0].content.Automation.points[0], {
+    value: { Seconds: { mantissa: 123, scale: 18 } },
+  });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => ({ ...snapshot, revision: 3, content_epoch: 3 });
+  const value = "Anchor value (s)";
+  expect(input(value)).toHaveValue("0.000000000000000123");
+  update(value, "0.0000000000000001234");
+  expect(button("Apply")).toBeDisabled();
+  expect(requests()).toEqual([]);
+  update(value, "0.000000000000000123");
+  update("Clip position", "1q");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({ action: "update", point_id: 10, position: "1q" }));
+});
+
 it("inspects graphic anchors and applies position, unit-preserving value and curve as one linked edit", async () => {
   expect(screen.getByRole("group", { name: "Automation curve" })).toBeVisible();
   const first = button("Anchor at 0q");
@@ -400,6 +447,78 @@ it("uses the authored Bézier easing rather than a straight line between its end
   const graph = screen.getByRole("group", { name: "Automation curve" });
   const path = graph.querySelector(".ce-envelope-line")!.getAttribute("d")!;
   expect(path).toContain("L400.00,175.00");
+});
+
+it("creates a Bézier anchor with exact control coordinates and changes its shape without moving it", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  const points = snapshot.authored.project.clips[0].content.Automation.points;
+  points.splice(1, 0, {
+    id: 13, position: anchorPosition(1), value: { Level: { Db: -12 } }, curve: "linear",
+  });
+  Object.assign(points[1], { curve: null, bezier: [.125000000001, .25, .75, .75] });
+  answer = () => snapshot;
+  fireEvent.click(button(/Add anchor/));
+  update("Clip position", "1q");
+  fireEvent.change(input("Curve"), { target: { value: "bezier" } });
+  update("Handle 1 time", "0.125000000001");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(button("Anchor at 1q")).toHaveAttribute("aria-pressed", "true"));
+  expect(requests()[0].change).toEqual({ action: "insert", position: "1q", value: { Level: { Db: -12 } },
+    shape: { curve: null, bezier: [.125000000001, .25, .75, .75] } });
+  expect(input("Handle 1 time")).toHaveValue(.125000000001);
+  const handle = button("Bézier handle 1");
+  handle.focus();
+  fireEvent.click(handle, { detail: 0 });
+  expect(input("Handle 1 time")).toHaveFocus();
+
+  answer = () => arrangement(3);
+  update("Handle 2 value", "0.625123456789");
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[1]?.change).toEqual({ action: "update", point_id: 13,
+    shape: { curve: null, bezier: [.125000000001, .25, .75, .625123456789] } }));
+});
+
+it("previews a direct Bézier drag and submits the outgoing shape once on release", async () => {
+  const snapshot = structuredClone(arrangement(2));
+  const [left, right] = snapshot.authored.project.clips[0].content.Automation.points;
+  Object.assign(left, { value: { Number: 0 }, curve: null, bezier: [.25, .25, .75, .75] });
+  Object.assign(right, { value: { Number: 1 }, position: anchorPosition(4) });
+  store.applyPreviewSnapshot(snapshot);
+  answer = () => arrangement(3);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  const path = () => graph.querySelector(".ce-envelope-line")!.getAttribute("d");
+  const original = path();
+  const handle = button("Bézier handle 1");
+  synthPointer(handle, "pointerdown", 4, 75, { clientX: 100 });
+  synthPointer(window, "pointermove", 4, 50, { clientX: 150 });
+  expect(path()).not.toEqual(original);
+  expect(requests()).toHaveLength(0);
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(path()).toEqual(original);
+  expect(requests()).toHaveLength(0);
+
+  synthPointer(handle, "pointerdown", 5, 75, { clientX: 100 });
+  synthPointer(window, "pointermove", 5, 50, { clientX: 150 });
+  synthPointer(window, "pointerup", 5, 50, { clientX: 150 });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0].change).toEqual({ action: "update", point_id: 10,
+    shape: { curve: null, bezier: [.375, .5, .75, .75] } });
+});
+
+it("shapes a new Bézier segment by dragging its draft handles before Apply", async () => {
+  fireEvent.change(input("Curve"), { target: { value: "bezier" } });
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  vi.spyOn(graph, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 100));
+  const handle = button("Bézier handle 1");
+  synthPointer(handle, "pointerdown", 4, 40, { clientX: 50 });
+  synthPointer(window, "pointermove", 4, 40, { clientX: 75 });
+  synthPointer(window, "pointerup", 4, 40, { clientX: 75 });
+  expect(input("Handle 1 time")).toHaveValue(.375);
+  expect(requests()).toHaveLength(0);
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({ action: "update", point_id: 10,
+    shape: { curve: null, bezier: [.375, .25, .75, .75] } }));
 });
 
 it("edits frequency and silent gain while retaining the typed band value", async () => {

@@ -69,6 +69,42 @@ fn points(project: &Project, index: usize) -> &[AutomationPoint] {
 }
 
 #[test]
+fn seconds_edit_round_trips_all_eighteen_places_through_the_command_and_source() {
+    let source = r#"@bus motion
+  effects:
+    - delay: time_l=1ms, time_r=1ms, feedback=0%, mix=100%, interpolate=true
+@clip sweep | automation: bus(motion).fx1.time_l
+  @0 1.123456789012345678s
+  @1 126ms
+@track Sweep
+  clip: sweep [0q - 2q]
+"#;
+    let (_dir, state) = opened(source);
+    let point = {
+        let inner = state.lock_inner();
+        points(&inner.authored.as_ref().unwrap().project, 0)[0].id
+    };
+    let value = json!({"Seconds": {"exact_mantissa": "1123456789012345679", "scale": 18}});
+    let edit = request(
+        &state,
+        0,
+        "linked",
+        json!({"action": "update", "point_id": point, "value": value}),
+    );
+    let published = submit(&state, edit).unwrap();
+    let updated = source.replace("1.123456789012345678s", "1.123456789012345679s");
+    assert_eq!(published.dsl_source, updated);
+    let reopened = Candidate::parse(updated).unwrap();
+    assert_eq!(
+        serde_json::to_value(&points(&reopened.document.project, 0)[0].value).unwrap(),
+        value
+    );
+    let mut inner = state.lock_inner();
+    inner.undo_step().unwrap();
+    assert_eq!(inner.dsl_source, source);
+}
+
+#[test]
 fn definition_automation_inserts_without_a_placement_and_pins_the_successor() {
     let source = SOURCE.split("@track").next().unwrap();
     let (_dir, state) = opened(source);
@@ -536,4 +572,120 @@ fn verify_dense_anchor_reply(count: usize, index: usize) {
 
     let stale = tauri::async_runtime::block_on(apply(&state, stale)).unwrap_err();
     assert_eq!(stale.code, "clip.stale");
+}
+
+#[test]
+fn bezier_clip_edit_publishes_playable_sparse_shape_and_reopens_after_history() {
+    let source = concat!(
+        "@master | vol: -1dB\r\n",
+        "@clip gain | automation: master.vol, length: 2q\r\n",
+        "  @0q -12dB // outgoing shape\r\n",
+        "  @1q -3dB // finish\r\n",
+        "@track controls\r\n  clip: gain [0q - 2q]\r\n",
+    );
+    let (_dir, state) = opened(source);
+    let id = points(&state.lock_inner().authored.as_ref().unwrap().project, 0)[0].id;
+    let handles = [0.25, 0.1, 0.75, 0.9];
+    let edit = request(
+        &state,
+        0,
+        "linked",
+        json!({
+            "action":"update", "point_id":id, "shape":{"curve":null, "bezier":handles}
+        }),
+    );
+    let reply = tauri::async_runtime::block_on(apply(&state, edit)).unwrap();
+    let wire = serde_json::to_value(reply).unwrap();
+    let patch = &wire["edit_patch"];
+    assert!(patch.is_object(), "expected an ordinary sparse edit");
+    assert_eq!(patch["authored"]["definitions"]["changed"], json!([]));
+    assert_eq!(wire["project"]["master"], serde_json::Value::Null);
+
+    let field = |value: &serde_json::Value, name: &str| {
+        value["Fields"]["put"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry[0] == name)
+            .unwrap()[1]
+            .clone()
+    };
+    let master = patch["score"]["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry[0] == "master")
+        .unwrap();
+    let lane = &field(&master[1], "gain_automation")["Items"]["put"][0][1];
+    let outgoing = &field(lane, "points")["Items"]["put"][0];
+    assert_eq!(outgoing[0], 0);
+    assert_eq!(
+        field(&outgoing[1], "curve")["Set"],
+        json!({"bezier":handles})
+    );
+
+    let saved = state.lock_inner().dsl_source.to_string();
+    let expected = source.replace(
+        "-12dB // outgoing shape",
+        "-12dB bezier=bezier(0.25, 0.1, 0.75, 0.9) // outgoing shape",
+    );
+    assert_eq!(saved, expected);
+
+    let controls = oc_dsl::ast::AutomationBezier::try_from(handles).unwrap();
+    let curve = Curve::Bezier(controls);
+    let published_score = {
+        let mut inner = state.lock_inner();
+        let document = inner.authored.as_ref().unwrap();
+        assert!(document.playback_gap.is_none());
+        let point = &points(&document.project, 0)[0];
+        assert_eq!(point.id, id);
+        assert_eq!(point.bezier, Some(Bezier(handles)));
+        assert_eq!(
+            inner.project.master.as_ref().unwrap().gain_automation[0].points[0].curve,
+            curve,
+        );
+        let score = inner.project.clone();
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+        assert_eq!(
+            inner.project.master.as_ref().unwrap().gain_automation[0].points[0].curve,
+            Curve::Linear,
+        );
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source, saved);
+        assert_eq!(inner.project, score);
+        score
+    };
+    let reopened = Candidate::parse(saved).unwrap();
+    assert!(reopened.document.playback_gap.is_none());
+    assert_eq!(*reopened.prepared_score(), published_score);
+}
+
+#[test]
+fn bezier_clip_edit_rejects_invalid_shapes_even_without_a_placement() {
+    let source = "@master | vol: -1dB\n@clip gain | automation: master.vol, length: 2q\n  @0q -12dB\n  @1q -3dB\n";
+    let (_dir, state) = opened(source);
+    for shape in [
+        json!({"curve": null, "bezier": [0.25, -0.1, 0.75, 0.9]}),
+        json!({"curve": "smooth", "bezier": [0.25, 0.1, 0.75, 0.9]}),
+        json!({"curve": null, "bezier": [0.25, 0.1, 0.75, 0.9], "tension": 0.5}),
+        json!({"curve": {"bezier": [0.25, 0.1, 0.75, 0.9]}}),
+    ] {
+        let change = {
+            let inner = state.lock_inner();
+            let clip = &inner.authored.as_ref().unwrap().project.clips[0];
+            serde_json::from_value(json!({
+                "base": {"document_start":inner.document_start, "revision":inner.revision,
+                    "content_epoch":inner.content_epoch, "save_epoch":inner.save_epoch},
+                "clip_id":clip.id, "scope":"definition",
+                "change":{"action":"insert", "position":"1/2q", "value":{"Level":{"Db":-6}}, "shape":shape}
+            }))
+            .unwrap()
+        };
+        let issue = tauri::async_runtime::block_on(apply(&state, change)).unwrap_err();
+        assert_eq!(issue.code, "clip.curve");
+        let inner = state.lock_inner();
+        assert_eq!(inner.dsl_source, source);
+        assert_eq!(inner.undo.applied_level(), 0);
+    }
 }

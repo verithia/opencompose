@@ -62,8 +62,14 @@
   stroke-width: 1.5;
 }
 
+.ce-envelope-handle-arms {
+  stroke: currentColor;
+  opacity: .6;
+  stroke-dasharray: 3 2;
+}
+
 /* The button is the hit target. Only the centered point is visible. */
-.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor {
+.ce-envelope .ce-envelope-graph > button:is(.ce-envelope-anchor, .ce-envelope-handle) {
   position: absolute;
   z-index: 1;
   display: grid;
@@ -83,12 +89,23 @@
   cursor: grab;
 }
 
+.ce-envelope .ce-envelope-graph > button.ce-envelope-handle { z-index: 3; }
+
 .ce-envelope-anchor-dot {
   box-sizing: border-box;
   width: 7px;
   height: 7px;
   border: 1px solid var(--accent);
   border-radius: 50%;
+  background: var(--bg-secondary);
+  pointer-events: none;
+}
+
+.ce-envelope-handle-dot {
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border: 1px solid currentColor;
   background: var(--bg-secondary);
   pointer-events: none;
 }
@@ -105,11 +122,11 @@
   cursor: grabbing;
 }
 
-.ce-envelope .ce-envelope-graph > button.ce-envelope-anchor:focus-visible {
+.ce-envelope .ce-envelope-graph > button:is(.ce-envelope-anchor, .ce-envelope-handle):focus-visible {
   outline: none;
 }
 
-.ce-envelope-anchor:focus-visible > .ce-envelope-anchor-dot {
+:is(.ce-envelope-anchor, .ce-envelope-handle):focus-visible > :is(.ce-envelope-anchor-dot, .ce-envelope-handle-dot) {
   outline: 1px solid var(--text-primary);
   outline-offset: 2px;
 }
