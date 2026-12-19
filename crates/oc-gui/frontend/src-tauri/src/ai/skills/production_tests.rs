@@ -28,6 +28,23 @@ fn the_loop_fit_example_uses_a_duration_ratio_without_changing_the_trim() {
 }
 
 #[test]
+fn the_drum_warp_example_lowers_source_anchors_to_processed_times() {
+    let skill = read("warp-drum-loops-without-flattening-groove").unwrap();
+    let exercise = super::tests::authored_example(&skill.body);
+    assert!(exercise.document.playback_gap.is_none());
+    let markers = &exercise
+        .prepared_score()
+        .audio_clip(0)
+        .unwrap()
+        .warp_markers;
+    let [bar, end] = markers.as_slice() else {
+        panic!("expected two warp markers")
+    };
+    assert_eq!((bar.source_seconds, bar.target_seconds), (2.08, 2.0));
+    assert_eq!((end.source_seconds, end.target_seconds), (4.16, 4.0));
+}
+
+#[test]
 fn the_diagnosis_example_requests_full_rate_stereo_listening_without_alignment() {
     let args = CompareArgs::decode(&example("diagnose-a-sound"))
         .expect("the taught request matches the production argument schema");

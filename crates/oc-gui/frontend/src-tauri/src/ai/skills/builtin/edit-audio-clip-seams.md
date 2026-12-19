@@ -3,7 +3,7 @@ id: edit-audio-clip-seams
 title: Edit clean clip joins and loops
 when: An audio cut, repeated loop or comp clicks, doubles an attack, or leaves a gap at a join.
 category: editing
-version: 4
+version: 5
 tools: [audio_clips_list, audio_clip_edit_range, audio_clip_set_playback, project_extract, edit_subtree, project_validate, render_range, audition_range, audition_clip_source]
 ---
 Find the join in context. Listen for a sharp discontinuity, double attack,
@@ -27,7 +27,7 @@ role, and that intentional spaces still feel like part of the groove.
 ## Verify the seam against the source
 
 Save an audition before changing the seam. Inspect playback readiness first.
-Warp anchors prevent playback. For supported pitch processing try a bypass comparison.
+For pitch or warp edits, try a bypass comparison.
 Keep placement, fades and mix fixed. Compare the same source gesture and timeline window.
 If the cut itself is suspect, compare against an uninterrupted section of
 the original file. Bypass retains the cut.

@@ -50,7 +50,7 @@ unsupported effect parameter: high_shelf
 
 - `audio clip 'intro': file not found: /project/media/intro.flac` 表示 `sample:` 路径没有解析到文件。该路径相对于 `.ocp` 文件，DSL 不接受绝对路径。`ocp validate` 会解码每个引用的片段，所以请在渲染前先运行它。
 - 片段比媒体短时，播放媒体从开头到片段结尾的部分。片段比媒体长时，媒体结束后是静音。`stretch:` 超出 `0.25`–`4.0` 会被拒绝。
-- 使用 `tempo_follow: true` 的片段不能分割，因为两半会从同一媒体推算出不同的比例。请先设置明确的 `stretch:`。
+- 分割或修剪启用了 `tempo_follow: true` 的乐谱音频片段时，OpenCompose 会关闭速度跟随，并把原来的播放比例保存为 `stretch:`，从而保持原有时序。
 - 伸缩后的媒体超出内存中的派生媒体预算（默认 256 MiB，用 `OCP_DERIVED_CACHE_MEMORY_BYTES` 设置）时，会溢出到磁盘上的派生媒体缓存。如果磁盘缓存也放不下，加载就会失败：
 
   ```text

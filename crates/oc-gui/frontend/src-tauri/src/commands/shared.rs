@@ -72,6 +72,7 @@ pub(crate) struct ProjectMedia {
 
 impl ProjectMedia {
     pub(super) const MISSING_FOLDER: &'static str = "The original project folder changed or is inaccessible. Restore it or grant access before playing or rendering relative media.";
+    pub(super) const UNAVAILABLE_DESTINATION: &'static str = "The original project folder changed or is inaccessible. Restore it or grant access before writing project media.";
 
     pub(crate) fn capture(inner: &crate::state::AppStateInner) -> Self {
         Self {
@@ -91,6 +92,29 @@ impl ProjectMedia {
             return None;
         }
         path.parent().map(nonempty_root)
+    }
+
+    /// Distinguish an unsaved document from a saved document whose folder is unavailable.
+    pub(crate) fn destination_root(&self) -> Result<Option<&Path>, String> {
+        match self.path {
+            Some(_) => self
+                .root()
+                .map(Some)
+                .ok_or_else(|| Self::UNAVAILABLE_DESTINATION.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// Resolve a destination path without replacing the recorded folder authority.
+    pub(crate) fn canonical_destination_root(&self) -> Result<Option<PathBuf>, String> {
+        let Some(root) = self.destination_root()? else {
+            return Ok(None);
+        };
+        let canonical = root
+            .canonicalize()
+            .map_err(|_| Self::UNAVAILABLE_DESTINATION)?;
+        self.destination_root()?;
+        Ok(Some(canonical))
     }
 
     /// Only the selected score can require a missing directory. Inspect its

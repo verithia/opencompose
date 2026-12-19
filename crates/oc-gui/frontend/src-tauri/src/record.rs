@@ -13,11 +13,15 @@ use std::io::{BufWriter, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use oc_audio::bounded_file::{FileIdentity, identity_of};
 use oc_audio::click::CountInPlan;
 use oc_dsl::ast::{self, BarBeat};
 use oc_dsl::timing::ProjectClock;
 
-use crate::commands::shared::{commit_validated_edit, project_root};
+use crate::commands::shared::{ProjectMedia, commit_validated_edit};
+use crate::project_ownership::{
+    open_directory_handle, still_names_directory, still_names_media_file, withdraw_if,
+};
 use crate::state::{AppStateInner, UndoEdit, UndoScope};
 
 /// Media folder a take is written into, relative to the project file.
@@ -105,6 +109,8 @@ pub(crate) struct RecordSession {
     path: PathBuf,
     /// Path stored on the clip, relative to the project file.
     media: String,
+    file_identity: FileIdentity,
+    directory: File,
     writer: hound::WavWriter<BufWriter<File>>,
     channels: u16,
     sample_rate: u32,
@@ -156,6 +162,8 @@ pub(crate) struct FinishedTake {
     pub track: String,
     pub media: String,
     pub path: PathBuf,
+    file_identity: FileIdentity,
+    directory: File,
     pub sample_rate: u32,
     pub written_frames: u64,
     pub dropped_frames: u64,
@@ -167,13 +175,13 @@ pub(crate) struct FinishedTake {
 
 impl RecordSession {
     /// Start a take on `track`, writing `media/take-<track>-<take>.wav` under
-    /// `root`. `head_trim_frames` is the count-in plus the reported latency
+    /// the project folder. `head_trim_frames` is the count-in plus the reported latency
     /// in project frames,
     /// applied only to the first pass of a session; the press-to-roll wait is
     /// resolved from the transport position once the take is rolling.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
-        root: &Path,
+        project_media: &ProjectMedia,
         track: &str,
         channels: u16,
         sample_rate: u32,
@@ -185,10 +193,6 @@ impl RecordSession {
         take: u32,
         take_group: Option<String>,
     ) -> Result<Self, RecordRefusal> {
-        let media_dir = root.join(MEDIA_DIR);
-        std::fs::create_dir_all(&media_dir).map_err(|error| {
-            RecordRefusal::Take(format!("create {}: {error}", media_dir.display()))
-        })?;
         let pass_end = plan
             .frames
             .map(|frames| plan.start_frame.saturating_add(frames));
@@ -237,15 +241,46 @@ impl RecordSession {
             bits_per_sample: 32,
             sample_format: hound::SampleFormat::Float,
         };
+        let check_root = || {
+            project_media
+                .destination_root()
+                .map_err(RecordRefusal::Take)?
+                .ok_or(RecordRefusal::UnsavedProject)
+        };
+        let media_dir = check_root()?.join(MEDIA_DIR);
+        std::fs::create_dir_all(&media_dir).map_err(|error| {
+            RecordRefusal::Take(format!("create {}: {error}", media_dir.display()))
+        })?;
+        let changed =
+            || RecordRefusal::Take("The recording media folder changed or is inaccessible.".into());
+        let directory = open_directory_handle(&media_dir).ok_or_else(changed)?;
+        let check_destination = || {
+            check_root()?;
+            still_names_directory(&media_dir, &directory)
+                .then_some(())
+                .ok_or_else(changed)
+        };
+        check_destination()?;
         let (name, path, file) = create_take_file(&media_dir, track, take)?;
+        let file_identity = identity_of(&file)
+            .ok()
+            .flatten()
+            .ok_or_else(|| RecordRefusal::Take(format!("Cannot identify {}.", path.display())))?;
+        if let Err(error) = check_destination() {
+            drop(file);
+            remove_take_file(&path, file_identity, &directory);
+            return Err(error);
+        }
         let writer = hound::WavWriter::new(BufWriter::new(file), spec).map_err(|error| {
-            let _ = std::fs::remove_file(&path);
+            remove_take_file(&path, file_identity, &directory);
             RecordRefusal::Take(format!("create {}: {error}", path.display()))
         })?;
         Ok(Self {
             track: track.to_string(),
             path,
             media: format!("{MEDIA_DIR}/{name}"),
+            file_identity,
+            directory,
             writer,
             channels: channels.max(1),
             sample_rate: sample_rate.max(1),
@@ -358,9 +393,15 @@ impl RecordSession {
 
     /// Close the file without committing a take.
     fn discard(self) {
-        let RecordSession { path, writer, .. } = self;
+        let RecordSession {
+            path,
+            file_identity,
+            directory,
+            writer,
+            ..
+        } = self;
         drop(writer);
-        let _ = std::fs::remove_file(path);
+        remove_take_file(&path, file_identity, &directory);
     }
 
     fn at_pass_end(&self) -> bool {
@@ -390,13 +431,16 @@ impl RecordSession {
 
     /// Close the WAV and report what it holds.
     fn finish(self) -> Result<FinishedTake, String> {
-        self.writer
-            .finalize()
-            .map_err(|error| format!("close {}: {error}", self.path.display()))?;
+        if let Err(error) = self.writer.finalize() {
+            remove_take_file(&self.path, self.file_identity, &self.directory);
+            return Err(format!("close {}: {error}", self.path.display()));
+        }
         Ok(FinishedTake {
             track: self.track,
             media: self.media,
             path: self.path,
+            file_identity: self.file_identity,
+            directory: self.directory,
             sample_rate: self.sample_rate,
             written_frames: self.written,
             dropped_frames: self.dropped,
@@ -406,6 +450,12 @@ impl RecordSession {
             take_group: self.take_group,
         })
     }
+}
+
+fn remove_take_file(path: &Path, identity: FileIdentity, directory: &File) {
+    let _ = withdraw_if(path, |path| {
+        still_names_media_file(path, directory, identity)
+    });
 }
 
 /// Claim the take name atomically so two sessions can share a media folder.
@@ -827,13 +877,13 @@ fn open_session(
             "no space left for the next take".into(),
         ));
     }
-    let root = crate::commands::shared::project_root(inner).ok_or(RecordRefusal::UnsavedProject)?;
+    let project_media = ProjectMedia::capture(inner);
     let (capture_rate, channels) = inner.audio.capture_format().ok_or(RecordRefusal::NoInput)?;
     let project_rate = inner.audio.sample_rate;
     let clock = ProjectClock::new(&inner.project.properties).map_err(RecordRefusal::Take)?;
     let punch = punch_window(inner, &clock, project_rate).map_err(RecordRefusal::Take)?;
     RecordSession::start(
-        &root,
+        &project_media,
         track,
         channels,
         capture_rate,
@@ -1057,7 +1107,7 @@ pub(crate) fn cancel_inner(inner: &mut AppStateInner) {
         session.discard();
     }
     for take in std::mem::take(&mut inner.audio.recorder.finished) {
-        let _ = std::fs::remove_file(&take.path);
+        remove_take_file(&take.path, take.file_identity, &take.directory);
     }
     inner.audio.pending_count_in = None;
 }
@@ -1106,7 +1156,7 @@ fn commit_finished_takes(inner: &mut AppStateInner) -> Result<(), String> {
     let mut takes = Vec::with_capacity(finished.len());
     for take in finished {
         if take.written_frames == 0 {
-            let _ = std::fs::remove_file(&take.path);
+            remove_take_file(&take.path, take.file_identity, &take.directory);
             continue;
         }
         takes.push(take);
@@ -1125,14 +1175,18 @@ fn commit_finished_takes(inner: &mut AppStateInner) -> Result<(), String> {
     } else {
         format!("record {} takes", takes.len())
     };
-    let root = project_root(inner);
+    let project_media = ProjectMedia::capture(inner);
     let result = commit_validated_edit(inner, UndoEdit::new(&label, UndoScope::Project), |next| {
+        let root = project_media.destination_root()?;
         for take in &takes {
-            if root
-                .as_ref()
-                .is_none_or(|root| root.join(&take.media) != take.path)
-            {
+            if root.is_none_or(|root| root.join(&take.media) != take.path) {
                 return Err("The project folder changed during recording.".into());
+            }
+            if !still_names_media_file(&take.path, &take.directory, take.file_identity) {
+                return Err(format!(
+                    "The take file changed during recording: {}.",
+                    take.path.display()
+                ));
             }
             let mut clip = take_clip(next, take)?;
             clip.muted = take.take_group.is_some() && take.take != newest;
@@ -1144,11 +1198,15 @@ fn commit_finished_takes(inner: &mut AppStateInner) -> Result<(), String> {
     if let Err(error) = result {
         let files = takes
             .iter()
+            .filter(|take| still_names_media_file(&take.path, &take.directory, take.file_identity))
             .map(|take| take.path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let line =
-            format!("Recorded audio is on disk ({files}). The project could not add it. {error}");
+        let line = if files.is_empty() {
+            format!("The project could not add the recording. {error}")
+        } else {
+            format!("Recorded audio is on disk ({files}). The project could not add it. {error}")
+        };
         say(inner, Some(line.clone()));
         return Err(line);
     }
@@ -1187,17 +1245,9 @@ fn finish_inner(inner: &mut AppStateInner, playhead: u64) -> Result<(), String> 
 }
 
 fn finish_pass(inner: &mut AppStateInner, session: RecordSession) -> Result<(), String> {
-    let path = session.path.clone();
-    match session.finish() {
-        Ok(take) => {
-            inner.audio.recorder.finished.push(take);
-            Ok(())
-        }
-        Err(error) => {
-            let _ = std::fs::remove_file(path);
-            Err(error)
-        }
-    }
+    let take = session.finish()?;
+    inner.audio.recorder.finished.push(take);
+    Ok(())
 }
 
 /// Drop the open take after a failed write: the file cannot be trusted, so it

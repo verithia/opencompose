@@ -7,12 +7,16 @@
 //! those folders, so the webview cannot name an arbitrary file.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::project_ownership::{FileFingerprint, FileStamp, withdraw_owned_file};
+use crate::project_ownership::{
+    FileFingerprint, FileStamp, identity_of, open_directory_handle, still_names_directory,
+    still_names_media_file, withdraw_if, withdraw_owned_file,
+};
 use crate::project_resources::{CreatedResource, ResourceEvidence, ResourceLocks};
 use oc_audio::bounded_file::open_regular_no_follow;
 use oc_sample::model::{MAX_QUERY_CHARS, SampleKind, classify};
@@ -559,6 +563,8 @@ pub struct ProjectCopy {
     evidence: ResourceEvidence,
     credit: Option<ProjectCredit>,
     kept: bool,
+    project_directory: File,
+    directory: File,
     // The directory stays reserved through acceptance or rollback.
     _directory: ResourceLocks,
 }
@@ -594,8 +600,6 @@ impl ProjectCopy {
 
     /// Match the prepared copy while the placement still owns the directory.
     pub(crate) fn accept(&self) -> Result<AcceptedMedia<'_>, LocalSampleError> {
-        let changed =
-            || LocalSampleError::failed("The project sample changed before it could be placed.");
         if self
             .path
             .parent()
@@ -603,13 +607,25 @@ impl ProjectCopy {
             .as_deref()
             != self.evidence.path().parent()
         {
-            return Err(changed());
+            return Err(Self::changed());
         }
-        self.evidence.verify().map_err(|_| changed())?;
-        if let Some(credit) = &self.credit {
-            credit.verify().map_err(|_| changed())?;
-        }
+        self.check_before_publish()?;
         Ok(AcceptedMedia(self))
+    }
+
+    pub(crate) fn check_before_publish(&self) -> Result<(), LocalSampleError> {
+        if !self.owns_directory() {
+            return Err(Self::changed());
+        }
+        self.evidence.verify().map_err(|_| Self::changed())?;
+        if let Some(credit) = &self.credit {
+            credit.verify().map_err(|_| Self::changed())?;
+        }
+        Ok(())
+    }
+
+    fn changed() -> LocalSampleError {
+        LocalSampleError::failed("The project sample changed before it could be placed.")
     }
 
     pub(crate) fn fingerprint(&self) -> &FileFingerprint {
@@ -619,11 +635,21 @@ impl ProjectCopy {
     pub fn keep(mut self) {
         self.kept = true;
     }
+
+    fn owns_directory(&self) -> bool {
+        self.evidence.path().parent().is_some_and(|directory| {
+            still_names_directory(directory, &self.directory)
+                && directory
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_some_and(|root| still_names_directory(root, &self.project_directory))
+        })
+    }
 }
 
 impl Drop for ProjectCopy {
     fn drop(&mut self) {
-        if self.kept {
+        if self.kept || !self.owns_directory() {
             return;
         }
         if let Some(ProjectCredit::Created(credit)) = &self.credit {
@@ -674,10 +700,10 @@ fn safe_stem(source: &Path) -> String {
 
 /// Check each parent before creating its child, so a redirected media folder
 /// cannot receive a directory from an import into a different project.
-fn media_directory(root: &Path) -> io::Result<PathBuf> {
+pub(super) fn media_directory(root: &Path, subdirectory: &Path) -> io::Result<PathBuf> {
     let root = root.canonicalize()?;
     let mut directory = root.clone();
-    for part in Path::new(PROJECT_DIR) {
+    for part in subdirectory {
         let child = directory.join(part);
         match child.symlink_metadata() {
             Ok(_) => {}
@@ -727,17 +753,65 @@ fn stage_bytes(source: impl Read, destination: &mut impl Write) -> Result<(), Lo
 /// starts with `project_root` as given, so a clip path can be made relative to
 /// it. A file with the same name and bytes is reused, so adding one sample
 /// twice keeps one copy; a different file with that name gets a number.
+#[cfg(test)]
 pub fn copy_into_project(
     source: &Path,
     project_root: &Path,
 ) -> Result<ProjectCopy, LocalSampleError> {
-    copy_with_credit(source, project_root, None)
+    copy_with_credit_checked(source, project_root, None, || Ok(()))
 }
 
-pub(crate) fn copy_with_credit(
+struct SampleStage<'a> {
+    file: Option<tempfile::NamedTempFile>,
+    directory: &'a File,
+}
+
+impl SampleStage<'_> {
+    fn names_file(&self, path: &Path) -> bool {
+        let Some(file) = &self.file else { return false };
+        let Some(identity) = identity_of(file.as_file()).ok().flatten() else {
+            return false;
+        };
+        still_names_media_file(path, self.directory, identity)
+    }
+
+    fn persist(&mut self, target: &Path) -> io::Result<File> {
+        let file = self.file.as_ref().expect("unpublished sample stage");
+        if !self.names_file(file.path()) {
+            return Err(io::Error::other(
+                "The staged sample changed before installation",
+            ));
+        }
+        match self
+            .file
+            .take()
+            .expect("unpublished sample stage")
+            .persist_noclobber(target)
+        {
+            Ok(file) => Ok(file),
+            Err(error) => {
+                self.file = Some(error.file);
+                Err(error.error)
+            }
+        }
+    }
+}
+
+impl Drop for SampleStage<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file
+            && let Err(error) = withdraw_if(file.path(), |path| self.names_file(path))
+        {
+            log::warn!("Could not withdraw the staged sample: {error}");
+        }
+    }
+}
+
+pub(crate) fn copy_with_credit_checked(
     source: &Path,
     project_root: &Path,
     credit: Option<&[u8]>,
+    check_destination: impl Fn() -> Result<(), LocalSampleError>,
 ) -> Result<ProjectCopy, LocalSampleError> {
     let credit_evidence = credit.map(|bytes| FileFingerprint::of_bytes(None, bytes));
     let source_error = LocalSampleError::source;
@@ -757,26 +831,48 @@ pub(crate) fn copy_with_credit(
         ));
     }
     let directory = project_root.join(PROJECT_DIR);
-    let canonical_directory = media_directory(project_root).map_err(target_error)?;
+    check_destination()?;
+    let changed = || LocalSampleError::failed("The project media folder changed while copying.");
+    let canonical_root = project_root.canonicalize().map_err(target_error)?;
+    let project_directory = open_directory_handle(&canonical_root).ok_or_else(changed)?;
+    check_destination()?;
+    let canonical_directory =
+        media_directory(project_root, Path::new(PROJECT_DIR)).map_err(target_error)?;
+    check_destination()?;
+    let directory_handle = open_directory_handle(&canonical_directory).ok_or_else(changed)?;
+    let check_directory = || {
+        check_destination()?;
+        if !still_names_directory(&canonical_root, &project_directory)
+            || !still_names_directory(&canonical_directory, &directory_handle)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    };
     let stem = safe_stem(source);
     let extension = source
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_else(|| "wav".to_string());
-    let mut staged = tempfile::Builder::new()
+    check_directory()?;
+    let stage_handle = directory_handle.try_clone().map_err(target_error)?;
+    let file = tempfile::Builder::new()
         .prefix(".local-sample-")
+        .disable_cleanup(true)
         .tempfile_in(&canonical_directory)
         .map_err(target_error)?;
-    stage_bytes(
-        Read::by_ref(&mut input).take(bytes + 1),
-        staged.as_file_mut(),
-    )?;
-    if staged.as_file().metadata().map_err(target_error)?.len() != bytes {
+    let mut staged = SampleStage {
+        file: Some(file),
+        directory: &stage_handle,
+    };
+    let file = staged.file.as_mut().expect("unpublished sample stage");
+    stage_bytes(Read::by_ref(&mut input).take(bytes + 1), file.as_file_mut())?;
+    if file.as_file().metadata().map_err(target_error)?.len() != bytes {
         return Err(LocalSampleError::source(ErrorKind::InvalidData.into()));
     }
-    staged.as_file().sync_all().map_err(target_error)?;
+    file.as_file().sync_all().map_err(target_error)?;
     let fingerprint =
-        FileFingerprint::of_handle(staged.as_file_mut(), bytes).map_err(target_error)?;
+        FileFingerprint::of_handle(file.as_file_mut(), bytes).map_err(target_error)?;
     if fingerprint.identity.is_none() {
         return Err(target_error(io::Error::other(
             "Cannot identify the staged sample",
@@ -786,6 +882,7 @@ pub(crate) fn copy_with_credit(
     // shared reader before taking the exclusive writer and recheck both
     // source handles below, including when the two directories coincide.
     drop(reading);
+    check_directory()?;
     let guard =
         ResourceLocks::reserve_sample_directory(&canonical_directory).map_err(
             |error| match error {
@@ -795,6 +892,7 @@ pub(crate) fn copy_with_credit(
                 }
             },
         )?;
+    check_directory()?;
     let current = open_regular_no_follow(source).map_err(source_error)?;
     if FileStamp::read(&input).map_err(source_error)? != initial
         || FileStamp::read(&current).map_err(source_error)? != initial
@@ -841,12 +939,15 @@ pub(crate) fn copy_with_credit(
                     } else {
                         None
                     };
+                    check_directory()?;
                     return Ok(ProjectCopy {
                         path: directory.join(&name),
                         created: false,
                         kept: false,
                         credit: reused_credit,
                         evidence,
+                        project_directory,
+                        directory: directory_handle,
                         _directory: guard,
                     });
                 }
@@ -863,7 +964,8 @@ pub(crate) fn copy_with_credit(
                 Err(error) => return Err(target_error(error)),
             }
         }
-        match staged.persist_noclobber(&target) {
+        check_directory()?;
+        match staged.persist(&target) {
             Ok(_installed) => {
                 let verified =
                     ResourceEvidence::capture(target.clone(), bytes).and_then(|evidence| {
@@ -889,20 +991,24 @@ pub(crate) fn copy_with_credit(
                     kept: false,
                     credit: None,
                     evidence,
+                    project_directory,
+                    directory: directory_handle,
                     _directory: guard,
                 };
                 if let Some(credit) = credit {
+                    check_destination()?;
+                    if !copy.owns_directory() {
+                        return Err(changed());
+                    }
                     copy.credit = Some(ProjectCredit::Created(
                         CreatedResource::install(companion, credit, false).map_err(target_error)?,
                     ));
                 }
                 return Ok(copy);
             }
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                staged = error.file;
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
-                return Err(target_error(error.error));
+                return Err(target_error(error));
             }
         }
     }
@@ -914,6 +1020,41 @@ pub(crate) fn copy_with_credit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_staging_keeps_the_foreign_temporary_file_after_a_directory_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let source = temp.path().join("hit.wav");
+        let media = project.join(PROJECT_DIR);
+        let moved = temp.path().join("moved");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(&source, b"sample bytes").unwrap();
+        let foreign = std::cell::OnceCell::new();
+        let result = copy_with_credit_checked(&source, &project, None, || {
+            let Some(name) = std::fs::read_dir(&media)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .find(|name| name.to_string_lossy().starts_with(".local-sample-"))
+            else {
+                return Ok(());
+            };
+            std::fs::rename(&project, &moved).unwrap();
+            std::fs::create_dir_all(&media).unwrap();
+            let file = media.join(name);
+            std::fs::write(&file, b"foreign bytes").unwrap();
+            foreign.set(file).unwrap();
+            Err(LocalSampleError::failed("project folder replaced"))
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(foreign.get().unwrap()).unwrap(),
+            b"foreign bytes"
+        );
+    }
 
     #[test]
     fn sample_access_reports_read_and_write_errors_without_echoing_paths() {

@@ -2271,6 +2271,17 @@ impl AppStateInner {
         &mut self,
         mode: TransactionBaseMode,
     ) -> Result<(String, Option<TransactionBase>), String> {
+        let pending = self
+            .transaction
+            .as_ref()
+            .ok_or("no active project transaction")?;
+        // Keep the transaction available to its caller on refusal. A terminal
+        // batch also restores its private undo snapshot through that path.
+        for media in &pending.handoff_media {
+            media.check_publication(self).map_err(|error| {
+                format!("{error} Roll back the transaction or restore its media before retrying.")
+            })?;
+        }
         let ProjectTransaction {
             authored,
             mut clip_entry,

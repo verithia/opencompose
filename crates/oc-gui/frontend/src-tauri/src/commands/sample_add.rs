@@ -21,7 +21,7 @@ use super::sample_market::{
     SampleCommandError, grid_end, plain_audio_clip, run_sample, sample_track, unique_clip_name,
     unique_name,
 };
-use super::shared::{DocumentBase, project_root, resync_with_undo, snapshot};
+use super::shared::{DocumentBase, ProjectMedia, project_root, resync_with_undo, snapshot};
 use super::{clip_create, clip_scoped::Ids};
 use crate::samples::credit;
 use crate::samples::local::{self, LocalSampleError, LocalSampleRefusal, ProjectCopy};
@@ -65,7 +65,7 @@ enum Target {
 struct Ticket {
     base: DocumentBase,
     root: PathBuf,
-    path: PathBuf,
+    media: ProjectMedia,
     target: Option<Target>,
     clock: ProjectClock,
     frame: u64,
@@ -94,13 +94,13 @@ impl Ticket {
             return Err(stale());
         }
         base.check(inner)?;
-        let path = inner.file_path.clone().ok_or_else(|| {
+        let media = ProjectMedia::capture(inner);
+        let root = project_root(inner).ok_or_else(|| {
             LocalSampleError::refused(
                 LocalSampleRefusal::ProjectUnsaved,
                 "Save the project first: a sample needs a media folder.",
             )
         })?;
-        let root = project_root(inner).ok_or_else(stale)?;
         let (target, clock, start) = if let Some(document) = &inner.authored {
             let project = &document.project;
             let (track, start) = if let Some(placement) = placement {
@@ -152,7 +152,7 @@ impl Ticket {
         Ok(Self {
             base,
             root,
-            path,
+            media,
             target: Some(target),
             clock,
             frame: inner.audio.timeline_cursor_frame(),
@@ -162,10 +162,30 @@ impl Ticket {
     }
 
     fn check(&self, inner: &AppStateInner) -> Result<(), SampleCommandError> {
-        if !self.base.matches(inner) || inner.file_path.as_deref() != Some(&self.path) {
+        if !self.base.matches(inner) || inner.file_path != self.media.path {
             return Err(stale());
         }
         self.base.check(inner)?;
+        Ok(())
+    }
+
+    fn directory(&self) -> Result<PathBuf, LocalSampleError> {
+        let unavailable = |message| {
+            LocalSampleError::refused(LocalSampleRefusal::DestinationUnavailable, message)
+        };
+        self.media
+            .canonical_destination_root()
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable(ProjectMedia::UNAVAILABLE_DESTINATION.into()))
+    }
+
+    fn check_directory(&self, directory: &Path) -> Result<(), LocalSampleError> {
+        if self.directory()? != directory {
+            return Err(LocalSampleError::refused(
+                LocalSampleRefusal::DestinationUnavailable,
+                ProjectMedia::UNAVAILABLE_DESTINATION,
+            ));
+        }
         Ok(())
     }
 
@@ -348,13 +368,18 @@ pub(super) enum Input {
 }
 
 impl Input {
-    fn copy(&self, root: &Path) -> Result<ProjectCopy, SampleCommandError> {
+    fn copy(&self, ticket: &Ticket, root: &Path) -> Result<ProjectCopy, SampleCommandError> {
+        let check = || ticket.check_directory(root);
         match self {
-            Self::Local(path) => Ok(local::copy_into_project(path, root)?),
+            Self::Local(path) => Ok(local::copy_with_credit_checked(path, root, None, check)?),
             Self::Market { receipt, .. } => {
                 let credit_bytes = credit::encode(receipt)?;
-                let copy =
-                    local::copy_with_credit(Path::new(&receipt.path), root, Some(&credit_bytes))?;
+                let copy = local::copy_with_credit_checked(
+                    Path::new(&receipt.path),
+                    root,
+                    Some(&credit_bytes),
+                    check,
+                )?;
                 let fingerprint = copy.fingerprint();
                 if fingerprint.length != receipt.bytes
                     || !credit::matches_audio(&credit_bytes, fingerprint)
@@ -469,16 +494,12 @@ pub(super) fn prepare_targeted(
         .unwrap_or_else(|error| error.into_inner())
         .take();
     drop(previous);
-    let directory = ticket
-        .root
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
+    let directory = ticket.directory()?;
     let input = resolve()?;
     ticket.check(&state.lock_inner())?;
-    if ticket.root.canonicalize().as_ref().ok() != Some(&directory) {
-        return Err(stale());
-    }
-    let copy = input.copy(&directory)?;
+    ticket.check_directory(&directory)?;
+    let copy = input.copy(&ticket, &directory)?;
+    ticket.check_directory(&directory)?;
     let seconds = copy.duration()?;
     let logical_path = ticket
         .root
@@ -516,13 +537,13 @@ fn publish(
         file,
     }: Prepared,
 ) -> Result<Value, SampleCommandError> {
+    ticket.check(&state.lock_inner())?;
+    ticket.check_directory(&directory)?;
+    copy.accept()?;
     let snapshot = {
         let mut inner = state.lock_inner();
         ticket.check(&inner)?;
-        if ticket.root.canonicalize().as_ref().ok() != Some(&directory) {
-            return Err(stale());
-        }
-        copy.accept()?;
+        copy.check_before_publish()?;
         let changed = candidate.publish(ticket.base, &mut inner)?;
         copy.keep();
         changed

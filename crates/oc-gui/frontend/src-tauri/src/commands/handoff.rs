@@ -6,17 +6,21 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use oc_audio::bounded_file::open_regular_no_follow;
 use oc_dsl::ast::{BarBeat, Project, TimeRange};
 use oc_dsl::timing::ProjectClock;
 use oc_engine::midi::{ImportSummary, import_smf};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
+use crate::project_ownership::{
+    FileStamp, identity_of, open_directory_handle, still_names_directory, withdraw_if,
+};
 use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope};
 
 use super::bounce::covering_position;
 use super::sample_market::{plain_audio_clip, sample_track, unique_clip_name};
-use super::shared::{ProjectSnapshot, resync_with_undo, snapshot, validation_text};
+use super::shared::{ProjectMedia, ProjectSnapshot, resync_with_undo, snapshot, validation_text};
 
 const MAX_STEMS: usize = 64;
 const MAX_MIDI_BYTES: u64 = 8 * 1024 * 1024;
@@ -43,7 +47,7 @@ pub(crate) struct HandoffSummary {
 }
 
 pub(crate) struct HandoffVersion {
-    path: PathBuf,
+    media: ProjectMedia,
     revision: u64,
     epoch: u64,
     transaction_id: Option<u64>,
@@ -74,12 +78,12 @@ impl HandoffVersion {
         inner.refuse_in_preview()?;
         let transaction_id = transaction_id(inner, caller)?;
         inner.check_revision(Some(expected_revision))?;
-        let path = inner
-            .file_path
-            .clone()
-            .ok_or("Save the project before using its handoff folder.")?;
+        let media = ProjectMedia::capture(inner);
+        if media.path.is_none() {
+            return Err("Save the project before using its handoff folder.".into());
+        }
         Ok(Self {
-            path,
+            media,
             revision: inner.revision,
             epoch: inner.content_epoch,
             transaction_id,
@@ -87,18 +91,16 @@ impl HandoffVersion {
     }
 
     pub(crate) fn project_root(&self) -> Result<PathBuf, String> {
-        self.path
-            .parent()
-            .ok_or("The project has no media directory.")?
-            .canonicalize()
-            .map_err(|error| format!("Cannot open the project directory: {error}"))
+        self.media
+            .canonical_destination_root()?
+            .ok_or_else(|| "The project has no media directory.".into())
     }
 
     pub(crate) fn verify(&self, inner: &AppStateInner, caller: Option<&str>) -> Result<(), String> {
         inner.refuse_in_preview()?;
         let active_transaction = transaction_id(inner, caller)?;
         inner.check_revision(Some(self.revision))?;
-        if inner.file_path.as_ref() != Some(&self.path)
+        if inner.file_path != self.media.path
             || inner.content_epoch != self.epoch
             || active_transaction != self.transaction_id
         {
@@ -131,7 +133,44 @@ impl Destination {
 /// Prepared copies are removed on refusal and on transaction rollback.
 pub(crate) struct HandoffMedia {
     directory: PathBuf,
+    handle: File,
+    versioned_root: ProjectMedia,
+    stems: Vec<HandoffStem>,
     keep: bool,
+}
+
+struct HandoffStem {
+    path: PathBuf,
+    file: File,
+    stamp: Option<FileStamp>,
+}
+
+impl HandoffStem {
+    fn owns(&self, path: &Path) -> bool {
+        let Ok(current) = open_regular_no_follow(path) else {
+            return false;
+        };
+        if let Some(stamp) = self.stamp {
+            // Parking a name for withdrawal can update its change time.
+            return FileStamp::read(&current).is_ok_and(|current| {
+                current.identity == stamp.identity
+                    && current.length == stamp.length
+                    && current.modified == stamp.modified
+            });
+        }
+        identity_of(&self.file)
+            .ok()
+            .flatten()
+            .is_some_and(|original| identity_of(&current).ok().flatten() == Some(original))
+    }
+
+    fn unchanged(&self) -> bool {
+        self.stamp.is_some_and(|expected| {
+            open_regular_no_follow(&self.path)
+                .and_then(|file| FileStamp::read(&file))
+                .is_ok_and(|current| current == expected)
+        })
+    }
 }
 
 impl HandoffMedia {
@@ -139,7 +178,74 @@ impl HandoffMedia {
         self.keep = true;
     }
 
-    fn create(root: &Path) -> Result<Self, String> {
+    fn check(&self) -> Result<(), String> {
+        self.versioned_root.destination_root()?;
+        if still_names_directory(&self.directory, &self.handle) {
+            return Ok(());
+        }
+        Err("The handoff media folder changed during the import.".into())
+    }
+
+    pub(crate) fn check_publication(&self, inner: &AppStateInner) -> Result<(), String> {
+        if inner.file_path != self.versioned_root.path {
+            return Err("The project path changed during stem import.".into());
+        }
+        self.check()?;
+        if self.stems.iter().any(|stem| !stem.unchanged()) {
+            return Err("A staged stem changed before publication.".into());
+        }
+        self.check()
+    }
+
+    fn copy_wav(
+        &mut self,
+        source: &Path,
+        target: PathBuf,
+        expected_bytes: u64,
+    ) -> Result<(), String> {
+        let mut input = File::open(source)
+            .map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
+        self.check()?;
+        let file = File::create_new(&target)
+            .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
+        self.stems.push(HandoffStem {
+            path: target,
+            file,
+            stamp: None,
+        });
+        let stem = self
+            .stems
+            .last_mut()
+            .expect("the stem is tracked before writing");
+        let copied = std::io::copy(&mut (&mut input).take(expected_bytes + 1), &mut stem.file)
+            .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
+        if copied != expected_bytes {
+            return Err(format!(
+                "{} changed while it was being imported.",
+                source.display()
+            ));
+        }
+        let pin = open_regular_no_follow(&stem.path)
+            .map_err(|error| format!("Cannot verify {}: {error}", stem.path.display()))?;
+        let identity = identity_of(&pin)
+            .map_err(|error| format!("Cannot identify {}: {error}", stem.path.display()))?
+            .ok_or("Cannot identify the staged stem.")?;
+        if identity_of(&stem.file).ok().flatten() != Some(identity) {
+            return Err("A staged stem changed during copying.".into());
+        }
+        // Close the writer before capturing the timestamp used at publication.
+        stem.file = pin;
+        let stamp = FileStamp::read(&stem.file)
+            .map_err(|error| format!("Cannot verify {}: {error}", stem.path.display()))?;
+        stem.stamp = Some(stamp);
+        if stamp.length != expected_bytes || !stem.unchanged() {
+            return Err("A staged stem changed during copying.".into());
+        }
+        self.check()
+    }
+
+    fn create(root: &Path, versioned_root: ProjectMedia) -> Result<Self, String> {
+        versioned_root.destination_root()?;
         let media = root.join("media");
         fs::create_dir_all(&media)
             .map_err(|error| format!("Cannot create the project media directory: {error}"))?;
@@ -157,8 +263,13 @@ impl HandoffMedia {
             let directory = media.join(name);
             match fs::create_dir(&directory) {
                 Ok(()) => {
+                    let handle = open_directory_handle(&directory)
+                        .ok_or("Cannot verify the staged project media directory.")?;
                     return Ok(Self {
                         directory,
+                        handle,
+                        versioned_root,
+                        stems: Vec::new(),
                         keep: false,
                     });
                 }
@@ -171,10 +282,19 @@ impl HandoffMedia {
 
 impl Drop for HandoffMedia {
     fn drop(&mut self) {
-        if !self.keep
-            && let Err(error) = fs::remove_dir_all(&self.directory)
-        {
-            log::warn!("Could not remove unfinished import media: {error}");
+        if self.keep || self.check().is_err() {
+            return;
+        }
+        for stem in &self.stems {
+            if let Err(error) =
+                withdraw_if(&stem.path, |path| self.check().is_ok() && stem.owns(path))
+            {
+                log::warn!("Could not withdraw unfinished import media: {error}");
+            }
+        }
+        if self.check().is_ok() {
+            // An empty-directory removal leaves any unrelated files in place.
+            let _ = fs::remove_dir(&self.directory);
         }
     }
 }
@@ -279,12 +399,18 @@ fn prepare(destination: Destination, paths: Vec<PathBuf>) -> Result<Prepared, St
         .transpose()?;
     let midi_track_count = project.tracks.len();
     let clock = ProjectClock::new(&project.properties)?;
-    let media = HandoffMedia::create(&root)?;
+    if version.project_root()? != root {
+        return Err("The project directory moved during stem import.".into());
+    }
+    let mut media = HandoffMedia::create(&root, version.media.clone())?;
     let stem_count = wav.len();
     let mut origins: Vec<(PathBuf, BroadcastOrigin)> = Vec::new();
     for (index, (source, bytes)) in wav.into_iter().enumerate() {
+        if version.project_root()? != root {
+            return Err("The project directory moved during stem import.".into());
+        }
         let target = media.directory.join(format!("stem-{:02}.wav", index + 1));
-        copy_wav(&source, &target, bytes)?;
+        media.copy_wav(&source, target.clone(), bytes)?;
         let (seconds, stereo, origin) =
             wav_details(&target).map_err(|error| format!("{}: {error}", source.display()))?;
         if let Some(origin) = origin {
@@ -391,22 +517,6 @@ fn import_midi(path: &Path, project: &mut Project) -> Result<ImportSummary, Stri
     Ok(result.summary)
 }
 
-fn copy_wav(source: &Path, target: &Path, expected_bytes: u64) -> Result<(), String> {
-    let mut input =
-        File::open(source).map_err(|error| format!("Cannot read {}: {error}", source.display()))?;
-    let mut output = File::create(target)
-        .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
-    let copied = std::io::copy(&mut (&mut input).take(expected_bytes + 1), &mut output)
-        .map_err(|error| format!("Cannot copy {}: {error}", source.display()))?;
-    if copied != expected_bytes {
-        return Err(format!(
-            "{} changed while it was being imported.",
-            source.display()
-        ));
-    }
-    Ok(())
-}
-
 fn wav_details(path: &Path) -> Result<(f64, bool, Option<BroadcastOrigin>), String> {
     let reader = oc_engine::wav::open_reader(path).map_err(|error| error.to_string())?;
     let spec = reader.spec();
@@ -466,6 +576,11 @@ fn commit(
     caller: Option<&str>,
 ) -> Result<HandoffSummary, String> {
     prepared.version.verify(inner, caller)?;
+    let root = prepared.version.project_root()?;
+    if !prepared.media.directory.starts_with(root) {
+        return Err("The project directory moved during stem import.".into());
+    }
+    prepared.media.check_publication(inner)?;
     let old = std::mem::replace(&mut inner.project, prepared.project);
     resync_with_undo(
         inner,
@@ -539,6 +654,7 @@ mod tests {
             let path = root.join("destination.ocp");
             inner.dsl_source = oc_dsl::serialize(&inner.project).into();
             fs::write(&path, &inner.dsl_source).unwrap();
+            inner.project_origin = Some(crate::project_ownership::ProjectOrigin::capture(&path));
             inner.file_path = Some(path);
         }
         (root, state)
@@ -856,6 +972,80 @@ mod tests {
     }
 
     #[test]
+    fn aligned_stems_refuse_a_late_folder_replacement_and_allow_transaction_rollback() {
+        let (root, state) = state_fixture();
+        let paths = vec!["handoff/Drums.wav".into()];
+        fs::create_dir(root.join("handoff")).unwrap();
+        write_stem(&root.join("handoff/Drums.wav"), 8_000, 1.0);
+        let owner = "panel:stem-test";
+        let original = state.lock_inner().project.clone();
+        let revision = state
+            .begin_transaction("import drums".into(), owner.into())
+            .unwrap();
+        import_aligned_stems_for_agent(&state, paths, revision, owner).unwrap();
+        assert_eq!(state.lock_inner().project.audio_clip_count(), 1);
+
+        let temp = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        fs::rename(&root, temp.path().join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let error = state.commit_transaction().unwrap_err();
+        assert!(error.contains("original project folder changed"), "{error}");
+        assert!(error.contains("Roll back"), "{error}");
+        assert_eq!(state.batch_owner().as_deref(), Some(owner));
+        state.rollback_transaction().unwrap();
+        let inner = state.lock_inner();
+        assert!(inner.transaction.is_none());
+        assert_eq!(inner.project, original);
+        assert!(inner.undo.undo_entries().is_empty());
+        assert!(!root.join("media").exists());
+    }
+
+    #[test]
+    fn aligned_stems_rollback_only_withdraws_owned_copies() {
+        let (root, state) = state_fixture();
+        let paths = vec!["handoff/Drums.wav".into()];
+        fs::create_dir(root.join("handoff")).unwrap();
+        write_stem(&root.join("handoff/Drums.wav"), 8_000, 1.0);
+        let owner = "panel:stem-test";
+        let revision = state
+            .begin_transaction("import drums".into(), owner.into())
+            .unwrap();
+        import_aligned_stems_for_agent(&state, paths, revision, owner).unwrap();
+        let staged = root.join(&state.lock_inner().project.audio_clip(0).unwrap().file);
+        let unrelated = staged.with_file_name("other.wav");
+        fs::write(&unrelated, b"another file").unwrap();
+
+        state.rollback_transaction().unwrap();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"another file");
+        assert!(state.lock_inner().project.audio_clips().is_empty());
+    }
+
+    #[test]
+    fn aligned_stems_refuse_and_preserve_a_replaced_stem_at_transaction_commit() {
+        let (root, state) = state_fixture();
+        let paths = vec!["handoff/Drums.wav".into()];
+        fs::create_dir(root.join("handoff")).unwrap();
+        write_stem(&root.join("handoff/Drums.wav"), 8_000, 1.0);
+        let owner = "panel:stem-test";
+        let revision = state
+            .begin_transaction("import drums".into(), owner.into())
+            .unwrap();
+        import_aligned_stems_for_agent(&state, paths, revision, owner).unwrap();
+        let staged = root.join(&state.lock_inner().project.audio_clip(0).unwrap().file);
+        let original = staged.with_file_name("moved.wav");
+        fs::rename(&staged, &original).unwrap();
+        fs::write(&staged, b"replacement").unwrap();
+
+        let error = state.commit_transaction().unwrap_err();
+        assert!(error.contains("A staged stem changed"), "{error}");
+        state.rollback_transaction().unwrap();
+        assert_eq!(fs::read(staged).unwrap(), b"replacement");
+        assert!(original.is_file());
+        assert!(state.lock_inner().project.audio_clips().is_empty());
+    }
+
+    #[test]
     fn aligned_stems_agent_refuses_replaced_or_edited_transactions_even_at_same_revision() {
         let (root, state) = state_fixture();
         fs::create_dir(root.join("handoff")).unwrap();
@@ -1016,5 +1206,30 @@ mod tests {
         assert!(inner.project.tracks.is_empty());
         assert!(inner.undo.undo_entries().is_empty());
         assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn aligned_stems_refuse_a_replaced_project_root_without_removing_foreign_staging() {
+        let (root, mut inner) = destination_fixture();
+        let directory = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+        let moved = directory.path().join("old");
+        let wav = directory.path().join("valid.wav");
+        write_stem(&wav, 4_000, 1.0);
+        let captured = Destination::capture(&inner, inner.revision, None).unwrap();
+        let prepared = prepare(captured, vec![wav.clone()]).unwrap();
+        let relative = prepared.media.directory.file_name().unwrap().to_owned();
+        let stale = Destination::capture(&inner, inner.revision, None).unwrap();
+        fs::rename(&root, &moved).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(prepare(stale, vec![wav]).is_err());
+        assert!(!root.join("media").exists());
+        let foreign = root.join("media").join(relative);
+        fs::create_dir_all(&foreign).unwrap();
+        let file = foreign.join("stem-01.wav");
+        fs::write(&file, b"foreign file").unwrap();
+        assert!(commit(&mut inner, prepared, None).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"foreign file");
+        assert!(inner.project.tracks.is_empty());
+        assert!(inner.undo.undo_entries().is_empty());
     }
 }

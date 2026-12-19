@@ -343,11 +343,10 @@ fn a_bounce_drops_its_media_when_the_project_changes_during_the_render() {
     let rendered = render_bounce(snapshot).expect("render");
     assert!(!media_files(dir.path()).is_empty(), "the media is staged");
     state.lock_inner().bump_revision();
-    let error = expect_refusal(
+    expect_refusal(
         publish_bounce(&mut state.lock_inner(), rendered),
         "project changed during the bounce",
     );
-    assert!(error.contains("was removed"), "{error}");
     assert!(
         media_files(dir.path()).is_empty(),
         "the staged media is removed: {:?}",
@@ -356,6 +355,85 @@ fn a_bounce_drops_its_media_when_the_project_changes_during_the_render() {
     let inner = state.lock_inner();
     assert_eq!(inner.project.tracks.len(), 1);
     assert!(inner.project.audio_clips().is_empty());
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
+fn a_bounce_preserves_a_media_name_claimed_during_rendering() {
+    let dir = TempDir::new("bounce-claimed-media");
+    let state = bounce_state(&dir);
+    let snapshot =
+        capture_bounce_snapshot(&state, "lead", "2:1", "3:1", BounceMode::NewTrack).unwrap();
+    let occupied = snapshot.path.clone();
+    let rendered = render_bounce(snapshot).unwrap();
+    std::fs::write(&occupied, b"existing media").unwrap();
+
+    expect_refusal(
+        publish_bounce(&mut state.lock_inner(), rendered),
+        "failed to publish",
+    );
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"existing media");
+    let name = occupied.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(media_files(dir.path()), vec![name]);
+    let inner = state.lock_inner();
+    assert!(inner.project.audio_clips().is_empty());
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
+fn a_bounce_refuses_to_stage_in_a_replaced_project_folder() {
+    let dir = TempDir::new("bounce-replaced-root");
+    let root = dir.path().join("song");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = state_with_project(PROJECT, &root);
+    state.lock_inner().project_origin = Some(crate::project_ownership::ProjectOrigin::capture(
+        &root.join("song.ocp"),
+    ));
+    let snapshot =
+        capture_bounce_snapshot(&state, "lead", "2:1", "3:1", BounceMode::NewTrack).unwrap();
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    expect_refusal(render_bounce(snapshot), "original project folder changed");
+    assert!(!root.join("media").exists());
+    let inner = state.lock_inner();
+    assert!(inner.project.audio_clips().is_empty());
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
+fn a_consolidate_preserves_replacement_media_and_the_document_after_staging() {
+    let dir = TempDir::new("consolidate-replaced-root");
+    let root = dir.path().join("song");
+    write_media(&root, "one.wav", 220);
+    write_media(&root, "two.wav", 440);
+    let state = state_with_project(CLIP_PROJECT, &root);
+    state.lock_inner().project_origin = Some(crate::project_ownership::ProjectOrigin::capture(
+        &root.join("song.ocp"),
+    ));
+    let snapshot = capture_consolidate_snapshot(&state, "lead", vec![0, 1]).unwrap();
+    let final_path = snapshot.path.clone();
+    let rendered = render_consolidate(snapshot).unwrap();
+    let staged_name = media_files(&root)
+        .into_iter()
+        .find(|name| name.ends_with(".tmp"))
+        .expect("rendered audio is staged");
+    std::fs::rename(&root, dir.path().join("moved")).unwrap();
+    std::fs::create_dir_all(root.join("media")).unwrap();
+    let replacement_file = root.join("media").join(staged_name);
+    std::fs::write(&replacement_file, b"new folder's temporary file").unwrap();
+
+    expect_refusal(
+        publish_consolidate(&mut state.lock_inner(), rendered),
+        "original project folder changed",
+    );
+    assert_eq!(
+        std::fs::read(replacement_file).unwrap(),
+        b"new folder's temporary file"
+    );
+    assert!(!final_path.exists());
+    let inner = state.lock_inner();
+    assert_eq!(inner.project.audio_clip_count(), 3);
     assert!(inner.undo.undo_entries().is_empty());
 }
 
