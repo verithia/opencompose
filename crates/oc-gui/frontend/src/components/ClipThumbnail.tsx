@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
 import { loadPeaks, peakGeneration, peaksFor, peaksMissing } from "../stores/audioPeaks";
 import { pitchToMidi, type AutomationPoint, type BarBeat } from "../types/project";
-import { lanePolyline, valueToY } from "../utils/automationRow";
+import { prepareLanePolyline, valueToY } from "../utils/automationRow";
 import { fixedStep, timedSounds, type Part, type Score, type Step, type TimedSound } from "../utils/clipMusic";
 import type { Sample } from "../utils/clipInfo";
 import { clipPosition, clipSeconds, seconds, type ClipRowPlacement, type Decimal } from "../utils/clipRows";
@@ -20,7 +20,7 @@ interface Props {
   stereoOffset?: number;
   start: number;
   clock: ProjectClock;
-  /** Timeline zoom; spaces automation dots in screen pixels. */
+  /** Timeline zoom; projects automation in screen pixels. */
   pixelsPerQuarter?: number;
 }
 
@@ -30,7 +30,7 @@ const width = 192;
 const height = 32;
 type Mark = { x: number; end: number; pitch?: number; pad?: number };
 type Anchor = { x: number; y: number };
-type Stroke = { d: string; color: string; anchors?: Anchor[] };
+type Stroke = { d: string; color: string; anchors?: Anchor[]; transform?: string };
 /** Authored dots closer than this on screen merge into one. */
 const DOT_SPACING_PX = 4;
 /** Upper bound on drawn dots per pass, whatever the zoom. */
@@ -125,7 +125,14 @@ function notePaths(data: Score, props: Props, span: number): Stroke[] {
   return strokes;
 }
 
-function automationStrokes(data: Automation, props: Props, span: number): Stroke[] {
+type AutomationGeometry = {
+  draw: (pixels: number) => string;
+  initial: number;
+  anchors: Anchor[];
+  rendered?: { resolution: number; strokes: Stroke[] };
+};
+
+function prepareAutomation(data: Automation, props: Props, span: number): AutomationGeometry | undefined {
   const step = fixedStep(data.step) ?? 0;
   let cursor = 0;
   const points: (AutomationPoint & { value: { Number: number } })[] = [];
@@ -144,22 +151,43 @@ function automationStrokes(data: Automation, props: Props, span: number): Stroke
     positions.set(position, at - props.offset);
     points.push({ ...point, position, value: { Number: amount } });
   }
-  if (!points.length) return [];
+  if (!points.length) return undefined;
   if (min >= 0 && max <= 1) { min = 0; max = 1; }
   const pad = (max - min) * 0.08;
   const domain = { min: min - pad, max: max + pad };
   points.sort((a, b) => positions.get(a.position)! - positions.get(b.position)!);
   const scale = width / span;
-  const line = lanePolyline({ points }, p => positions.get(p)!, scale, domain, height);
   const anchors: Anchor[] = [];
-  for (const { position, value } of points) {
+  let first = 0, end = points.length;
+  for (const [index, { position, value }] of points.entries()) {
     const at = positions.get(position)!;
-    if (at < 0 || at > span) continue;
+    // The neighbouring anchors outside the pass preserve crossing segments.
+    if (at < 0) { first = index; continue; }
+    if (at > span) { end = index + 1; break; }
     anchors.push({ x: at * scale, y: valueToY(value.Number, domain, height) });
   }
-  // Hold the outer anchors up to the edges, even for a one-point reset.
-  const first = valueToY(points[0].value.Number, domain, height);
-  return [{ d: `M0,${first}L${line}H${width}`, color: "currentColor", anchors }];
+  const visible = first === 0 && end === points.length ? points : points.slice(first, end);
+  return {
+    draw: prepareLanePolyline({ points: visible }, p => positions.get(p)! / span, domain, height),
+    // Hold the outer anchors up to the edges, even for a one-point reset.
+    initial: valueToY(visible[0].value.Number, domain, height),
+    anchors,
+  };
+}
+
+function automationStrokes(geometry: AutomationGeometry, pixels?: number): Stroke[] {
+  const { rendered, anchors, initial, draw } = geometry;
+  // A column remains at most one screen pixel up to its tier's upper bound.
+  // Keep some headroom when zooming out so rapid reversals reuse the path.
+  if (rendered && (pixels === undefined ? rendered.resolution === width :
+    pixels <= rendered.resolution && pixels > rendered.resolution / 4)) return rendered.strokes;
+  const resolution = pixels === undefined ? width : 2 ** Math.ceil(Math.log2(pixels));
+  const strokes = [{
+    d: `M0,${initial}L${draw(resolution)}H${resolution}`, color: "currentColor", anchors,
+    transform: resolution === width ? undefined : `scale(${width / resolution} 1)`,
+  }];
+  geometry.rendered = { resolution, strokes };
+  return strokes;
 }
 
 /** In a physical SVG viewport, a zero-length round stroke draws a circle. */
@@ -310,14 +338,21 @@ function samplePath(data: Sample, props: Props, span: number) {
   return path + "H0Z";
 }
 
-// A new snapshot replaces the placement objects. Cache only pure, unscaled
-// geometry; media peaks have their own reactive invalidation and request queue.
+// Scrolling can remount notes for the same immutable placement.
 const paths = new WeakMap<ClipRowPlacement, { clock: ProjectClock; strokes: Stroke[] }>();
 
 export function ClipThumbnail(props: Props) {
   const id = "clip-thumb-" + createUniqueId();
   createEffect(() => {
     if (props.kind === "sample" && props.file && canDrawSample(props)) requestPeaks(props.file);
+  });
+  // Keep dense curves only for mounted thumbnails. Zoom changes the rendered
+  // tier without rerunning this memo or keeping geometry after scrolling away.
+  const envelope = createMemo(() => {
+    if (props.kind !== "automation") return;
+    const span = Math.min(props.duration, props.pass);
+    if (!(span > 0) || !props.data) return;
+    return prepareAutomation(props.data as Automation, props, span);
   });
   const strokes = createMemo<Stroke[]>(() => {
     const span = Math.min(props.duration, props.pass);
@@ -327,11 +362,17 @@ export function ClipThumbnail(props: Props) {
       const d = samplePath(props.data as Sample, props, span);
       return d ? [{ d, color: "currentColor" }] : [];
     }
+    if (props.kind === "automation") {
+      const geometry = envelope();
+      if (!geometry) return [];
+      const zoom = props.pixelsPerQuarter;
+      const pixels = zoom ? Math.max(1, props.duration * zoom) * (span / props.duration) : undefined;
+      return automationStrokes(geometry, pixels);
+    }
     const { placement, clock } = props;
     const cached = placement && paths.get(placement);
     if (cached?.clock === clock) return cached.strokes;
-    const strokes = props.kind === "notes" ? notePaths(props.data as Score, props, span)
-      : automationStrokes(props.data as Automation, props, span);
+    const strokes = notePaths(props.data as Score, props, span);
     if (placement) paths.set(placement, { clock, strokes });
     return strokes;
   });
@@ -341,7 +382,7 @@ export function ClipThumbnail(props: Props) {
   // while retriggers within the same path keep the same weight.
   const layered = () => props.kind === "notes" && strokes().length > 1;
   const ink = () => <For each={strokes()}>{stroke => <>
-    <path d={stroke.d} fill={props.kind === "sample" ? "currentColor" : "none"}
+    <path d={stroke.d} transform={stroke.transform} fill={props.kind === "sample" ? "currentColor" : "none"}
       stroke={props.kind === "sample" ? "none" : stroke.color}
       stroke-opacity={layered() ? 0.88 : undefined}
       stroke-width={props.kind === "notes" ? 1.65 : 1.35}

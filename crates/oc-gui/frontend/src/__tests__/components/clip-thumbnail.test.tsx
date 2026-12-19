@@ -1,8 +1,10 @@
 import { cleanup, render } from "@solidjs/testing-library";
+import { createSignal } from "solid-js";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClipThumbnail } from "../../components/ClipThumbnail";
 import * as peaks from "../../stores/audioPeaks";
 import * as clipMusic from "../../utils/clipMusic";
+import * as automationRow from "../../utils/automationRow";
 import { createProjectClock } from "../../utils/projectClock";
 import { makeSnapshot } from "../setup";
 
@@ -59,6 +61,93 @@ it("holds stepped values until the next anchor and shows a single-point reset", 
   const [step, reset] = Array.from(container.querySelectorAll("path:not(.clip-automation-anchors)"), p => p.getAttribute("d"));
   expect(step).toMatch(/96\.00,2\.21 96\.00,29\.79/);
   expect(reset).toMatch(/0\.00,2\.21H192$/);
+});
+
+it("bounds dense automation geometry at the per-pass zoom and keeps ordered pixel extrema", () => {
+  const points = [
+    { position: at(0), value: { Number: 0.5 } },
+    ...Array.from({ length: 4_000 }, (_, i) => ({
+      position: at(1 + i / 4_000),
+      value: { Number: i === 1 ? 0 : i === 2 ? 1 : 0.5 },
+    })),
+    { position: at(2), value: { Number: 0.5 } },
+  ];
+  const [pixelsPerQuarter, setPixelsPerQuarter] = createSignal(8);
+  const data = { points };
+  const thumbnail = {
+    id: 4, clipId: 2, shared: true, kind: "automation" as const, clipName: "lane", label: "lane",
+    start: 4, end: 9, offset: 0.75, pass: 2, muted: false, data,
+  };
+  const { container } = render(() => <ClipThumbnail {...placement}
+    placement={thumbnail} offset={thumbnail.offset} duration={5}
+    pixelsPerQuarter={pixelsPerQuarter()} kind="automation" data={data} />);
+  for (const zoom of [8, 120, 8]) {
+    setPixelsPerQuarter(zoom);
+    const path = container.querySelector("pattern path")!;
+    const d = path.getAttribute("d")!;
+    const vertices = Array.from(d.matchAll(/(-?[\d.]+),([\d.]+)/g),
+      ([, x, y]) => [Number(x), Number(y)]).slice(1);
+    const resolution = Number(d.match(/H([\d.]+)$/)?.[1]);
+    expect(resolution).toBeGreaterThanOrEqual(2 * zoom);
+    expect(resolution).toBeLessThan(4 * zoom);
+    expect(vertices.length).toBeLessThanOrEqual(4 * (resolution + 1));
+    expect(vertices).toEqual([...vertices].sort((a, b) => a[0] - b[0]));
+    const low = vertices.findIndex(([, y]) => y === 29.79);
+    const high = vertices.findIndex(([, y]) => y === 2.21);
+    expect(low).toBeGreaterThan(0);
+    expect(high).toBeGreaterThan(low);
+    const toPixels = (x: number) => x * 2 * zoom / resolution;
+    expect(toPixels(vertices[low][0])).toBeCloseTo((0.25 + 1 / 4_000) * zoom, 2);
+    expect(toPixels(vertices[high][0])).toBeCloseTo((0.25 + 2 / 4_000) * zoom, 2);
+    expect(path).toHaveAttribute("transform", `scale(${192 / resolution} 1)`);
+  }
+});
+
+it("prepares dense geometry once and only replaces its curve at resolution tiers over ten wheel ticks", () => {
+  const prepare = vi.spyOn(automationRow, "prepareLanePolyline");
+  const [zoom, setZoom] = createSignal(8);
+  const data = { points: Array.from({ length: 65_536 }, (_, i) =>
+    ({ position: at(i / 32_768), value: { Number: (i % 17) / 16 } })) };
+  const thumbnail = {
+    id: 4, clipId: 2, shared: true, kind: "automation" as const, clipName: "lane", label: "lane",
+    start: 4, end: 6, offset: 0, pass: 2, muted: false, data,
+  };
+  const draw = () => <ClipThumbnail {...placement} placement={thumbnail}
+    pixelsPerQuarter={zoom()} kind="automation" data={data} />;
+  const { container, unmount } = render(draw);
+  const path = () => container.querySelector("path:not(.clip-automation-anchors)")!;
+  let previous = path();
+  let updates = 0;
+  for (let tick = 0; tick < 10; tick++) {
+    setZoom(value => value * 1.2);
+    const next = path();
+    if (next !== previous) updates++;
+    previous = next;
+  }
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(updates).toBe(3);
+
+  // Crossing back just below the last tier threshold does not recreate it.
+  setZoom(value => value / 1.2);
+  expect(path()).toBe(previous);
+  expect(prepare).toHaveBeenCalledTimes(1);
+
+  // Scrolling away unmounts the thumbnail. Returning to the same placement
+  // prepares a fresh curve instead of retaining each visited curve.
+  unmount();
+  const remounted = render(draw);
+  expect(prepare).toHaveBeenCalledTimes(2);
+  expect(remounted.container.querySelector("path:not(.clip-automation-anchors)")).toBeTruthy();
+});
+
+it("keeps the exact segments crossing either edge of a slipped pass", () => {
+  const points = [0, 1, 4, 5].map((q, i) => ({ position: at(q), value: { Number: [0.5, 1, 0, 0.5][i] } }));
+  const { container } = render(() => <ClipThumbnail {...placement}
+    offset={2} pixelsPerQuarter={20} kind="automation" data={{ points }} />);
+  const path = container.querySelector("path:not(.clip-automation-anchors)")!;
+  expect(path.getAttribute("d")).toContain("L-32.00,2.21 64.00,29.79 96.00,16.00H64");
+  expect(path).toHaveAttribute("transform", "scale(3 1)");
+  expect(container.querySelector(".clip-automation-anchors")).toHaveAttribute("d", "M40.000,29.793h0");
 });
 
 it("marks only authored automation points in the slipped pass and tiles them with the curve", () => {

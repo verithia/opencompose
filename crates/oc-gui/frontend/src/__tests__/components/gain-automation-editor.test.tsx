@@ -11,6 +11,7 @@ import { gainAutomationView } from "../../utils/gainAutomationView";
 import {
   lanePolyline,
   mappedAutomationValue,
+  prepareLanePolyline,
   unmappedAutomationValue,
 } from "../../utils/automationRow";
 import { AUTOMATION_CURVES } from "../../data/automationCurves.gen";
@@ -131,6 +132,46 @@ it("applies quantization before the value mapping and refuses a fictitious inver
       ).toBe(true);
     expect(c.points).toHaveLength(2);
   }
+});
+
+it("prepared lane geometry matches pixel compression with and without retained samples", () => {
+  const domain = { min: 0, max: 1 };
+  const fraction = (position: { subdivision: number }) => position.subdivision / 32_768;
+  for (const count of [32, 18_000]) {
+    // Smooth segments in the larger case exceed the retained sample cap.
+    const lane = { points: Array.from({ length: count }, (_, i) => ({
+      position: { bar: 1, beat: 1, subdivision: i },
+      value: { Number: (i % 11) / 10 },
+      curve: "smooth" as const,
+    })) };
+    const prepared = prepareLanePolyline(lane, fraction, domain, 38);
+    for (const pixels of [128, 512, 128]) {
+      expect(prepared(pixels)).toBe(lanePolyline(lane, fraction, pixels, domain, 38, true));
+    }
+  }
+});
+
+it("retains the exact sample limit and streams only after an overflow", () => {
+  const cosine = vi.spyOn(Math, "cos");
+  const domain = { min: 0, max: 1 };
+  const fraction = (position: { subdivision: number }) => position.subdivision / 32_768;
+  for (const overflow of [0, 1]) {
+    const lane = { points: Array.from({ length: 16_399 + overflow }, (_, i) => ({
+      position: { bar: 1, beat: 1, subdivision: i },
+      value: { Number: (i % 11) / 10 },
+      // One cosine-sampled segment, 16,382 other curved segments, then
+      // straight segments. Together they hit the cap, or exceed it by one.
+      curve: i === 0 ? "half_sine" as const : i < 16_383 ? "smooth" as const : "linear" as const,
+    })) };
+    const prepared = prepareLanePolyline(lane, fraction, domain, 38);
+    cosine.mockClear();
+    prepared(128);
+    expect(cosine).toHaveBeenCalledTimes(15);
+    cosine.mockClear();
+    prepared(256);
+    expect(cosine).toHaveBeenCalledTimes(15 * overflow);
+  }
+  cosine.mockRestore();
 });
 
 it("exposes quantized raw anchor editing and sends owner/stamp/revision guarded replacement", async () => {

@@ -292,6 +292,75 @@ export function lanePolyline(
   compressPixels = false,
 ): string {
   const vertices = laneVertices(lane, quarterAt, pxPerBeat, domain, height);
+  return writePolyline(push => samplePolyline(vertices, lane.value_mapping, domain, height, push), compressPixels);
+}
+
+type VertexWriter = (x: number, y: number) => void;
+type PolylineSampler = (push: VertexWriter) => void;
+
+function samplePolyline(
+  vertices: readonly LaneVertex[],
+  mapping: AutomationLane["value_mapping"],
+  domain: LaneDomain,
+  height: number,
+  push: VertexWriter,
+) {
+  for (const [index, point] of vertices.entries()) {
+    push(point.x, point.y);
+    const next = vertices[index + 1];
+    // A missing neighbour or a non-numeric height leaves a straight segment.
+    if (!next || point.value === null || next.value === null) continue;
+    if (next.x <= point.x) continue;
+    if (!point.bezier && point.curve === "linear" && mapping?.curve !== "exponential" && mapping?.input_quantization_steps === undefined) continue;
+    if (!point.bezier && point.curve === "stairs") {
+      // Hold the value across the segment, then jump at its end.
+      push(next.x, point.y);
+      continue;
+    }
+    const quantization = mapping?.input_quantization_steps;
+    if (quantization !== undefined && next.value !== point.value) {
+      const first = Math.floor(Math.min(point.value, next.value) * quantization) + 1;
+      const last = Math.floor(Math.max(point.value, next.value) * quantization);
+      // Draw resolvable quantizer transitions without persisting sampled knots.
+      if (last - first < 512) {
+        const thresholds = Array.from({length: Math.max(0, last - first + 1)}, (_,i)=>first+i);
+        if (next.value < point.value) thresholds.reverse();
+        const unquantized = {...mapping!, input_quantization_steps: undefined};
+        const descending = next.value < point.value;
+        if (descending && Number.isInteger(point.value * quantization)) {
+          push(point.x, valueToY(mappedAutomationValue((point.value * quantization - 1) / quantization, unquantized), domain, height));
+        }
+        for (const threshold of thresholds) {
+          const ratio = (threshold / quantization - point.value) / (next.value - point.value);
+          if (!(ratio > 0 && ratio < 1)) continue;
+          let lo = 0, hi = 1;
+          for (let iteration = 0; iteration < 40; iteration++) {
+            const middle = (lo + hi) * .5;
+            if (segmentShape(point, middle) < ratio) lo = middle;
+            else hi = middle;
+          }
+          const x = point.x + (next.x - point.x) * (lo + hi) * .5;
+          const before = (threshold - (next.value > point.value ? 1 : 0)) / quantization;
+          const after = (threshold - (next.value > point.value ? 0 : 1)) / quantization;
+          push(x, valueToY(mappedAutomationValue(before, unquantized), domain, height));
+          push(x, valueToY(mappedAutomationValue(after, unquantized), domain, height));
+        }
+        const endBucket = Math.floor(next.value * quantization) - (!descending && Number.isInteger(next.value * quantization) ? 1 : 0);
+        push(next.x, valueToY(mappedAutomationValue(endBucket / quantization, unquantized), domain, height));
+        continue;
+      }
+    }
+    for (let sample = 1; sample < CURVE_SEGMENT_SAMPLES; sample += 1) {
+      const progress = sample / CURVE_SEGMENT_SAMPLES;
+      const value =
+        point.value +
+        (next.value - point.value) * segmentShape(point, progress);
+      push(point.x + (next.x - point.x) * progress, valueToY(mappedAutomationValue(value, mapping), domain, height));
+    }
+  }
+}
+
+function writePolyline(emit: PolylineSampler, compressPixels: boolean): string {
   const drawn: string[] = [];
   const write = (x: number, y: number) => drawn.push(`${x.toFixed(2)},${y.toFixed(2)}`);
   type Sample = { x: number; y: number; index: number };
@@ -314,61 +383,63 @@ export function lanePolyline(
       if (y > bucket.high.y) bucket.high = sample;
     }
   } : write;
-  for (const [index, point] of vertices.entries()) {
-    push(point.x, point.y);
-    const next = vertices[index + 1];
-    // A missing neighbour or a non-numeric height leaves a straight segment.
-    if (!next || point.value === null || next.value === null) continue;
-    if (next.x <= point.x) continue;
-    if (!point.bezier && point.curve === "linear" && lane.value_mapping?.curve !== "exponential" && lane.value_mapping?.input_quantization_steps === undefined) continue;
-    if (!point.bezier && point.curve === "stairs") {
-      // Hold the value across the segment, then jump at its end.
-      push(next.x, point.y);
-      continue;
-    }
-    const quantization = lane.value_mapping?.input_quantization_steps;
-    if (quantization !== undefined && next.value !== point.value) {
-      const first = Math.floor(Math.min(point.value, next.value) * quantization) + 1;
-      const last = Math.floor(Math.max(point.value, next.value) * quantization);
-      // Draw resolvable quantizer transitions without persisting sampled knots.
-      if (last - first < 512) {
-        const thresholds = Array.from({length: Math.max(0, last - first + 1)}, (_,i)=>first+i);
-        if (next.value < point.value) thresholds.reverse();
-        const mapping = {...lane.value_mapping!, input_quantization_steps: undefined};
-        const descending = next.value < point.value;
-        if (descending && Number.isInteger(point.value * quantization)) {
-          push(point.x, valueToY(mappedAutomationValue((point.value * quantization - 1) / quantization, mapping), domain, height));
-        }
-        for (const threshold of thresholds) {
-          const ratio = (threshold / quantization - point.value) / (next.value - point.value);
-          if (!(ratio > 0 && ratio < 1)) continue;
-          let lo = 0, hi = 1;
-          for (let iteration = 0; iteration < 40; iteration++) {
-            const middle = (lo + hi) * .5;
-            if (segmentShape(point, middle) < ratio) lo = middle;
-            else hi = middle;
-          }
-          const x = point.x + (next.x - point.x) * (lo + hi) * .5;
-          const before = (threshold - (next.value > point.value ? 1 : 0)) / quantization;
-          const after = (threshold - (next.value > point.value ? 0 : 1)) / quantization;
-          push(x, valueToY(mappedAutomationValue(before, mapping), domain, height));
-          push(x, valueToY(mappedAutomationValue(after, mapping), domain, height));
-        }
-        const endBucket = Math.floor(next.value * quantization) - (!descending && Number.isInteger(next.value * quantization) ? 1 : 0);
-        push(next.x, valueToY(mappedAutomationValue(endBucket / quantization, mapping), domain, height));
-        continue;
-      }
-    }
-    for (let sample = 1; sample < CURVE_SEGMENT_SAMPLES; sample += 1) {
-      const progress = sample / CURVE_SEGMENT_SAMPLES;
-      const value =
-        point.value +
-        (next.value - point.value) * segmentShape(point, progress);
-      push(point.x + (next.x - point.x) * progress, valueToY(mappedAutomationValue(value, lane.value_mapping), domain, height));
-    }
-  }
+  emit(push);
   flush();
   return drawn.join(" ");
+}
+
+/** Prepare normalized geometry once and use the same pixel compressor at each scale. */
+export function prepareLanePolyline(
+  lane: Pick<AutomationLane, "points" | "value_mapping">,
+  fractionAt: (position: BarBeat) => number,
+  domain: LaneDomain,
+  height: number,
+): (pixels: number) => string {
+  // Keep either normalized vertices or packed samples after the first draw.
+  let geometry: { vertices: LaneVertex[]; capture: boolean } | { samples: Float64Array } = {
+    vertices: laneVertices(lane, fractionAt, 1, domain, height),
+    capture: true,
+  };
+  const mapping = lane.value_mapping;
+  return (pixels) => {
+    if ("samples" in geometry) {
+      const { samples } = geometry;
+      return writePolyline(push => {
+        for (let i = 0; i < samples.length; i += 2) push(samples[i] * pixels, samples[i + 1]);
+      }, true);
+    }
+    const { vertices, capture } = geometry;
+    const sample: PolylineSampler = push => samplePolyline(vertices, mapping, domain, height, push);
+    if (!capture) return writePolyline(push => sample((x, y) => push(x * pixels, y)), true);
+    const first = capturePolyline(sample, vertices.length, pixels);
+    geometry = first.samples ? { samples: first.samples } : { vertices, capture: false };
+    return first.path;
+  };
+}
+
+function capturePolyline(sample: PolylineSampler, count: number, pixels: number) {
+  // Store at most two coordinates per sample. If the buffer overflows, drop
+  // it and finish streaming the path without retaining any sampled values.
+  const limit = 2 * 262_144;
+  let samples: Float64Array | undefined = new Float64Array(Math.min(limit, Math.max(32, count * 2)));
+  let used = 0;
+  const path = writePolyline(push => sample((x, y) => {
+    if (samples) {
+      if (used === limit) {
+        samples = undefined;
+      } else {
+        if (used === samples.length) {
+          const expanded = new Float64Array(Math.min(limit, used * 2));
+          expanded.set(samples);
+          samples = expanded;
+        }
+        samples[used++] = x;
+        samples[used++] = y;
+      }
+    }
+    push(x * pixels, y);
+  }), true);
+  return { path, samples: used === samples?.length ? samples : samples?.slice(0, used) };
 }
 
 /** The clip block of a lane, or null for a whole-timeline lane. */
