@@ -763,9 +763,9 @@ pub use read::{
 pub use syntax::{Diagnostic, DiagnosticKind, Document, Line, SourceTree, SyntaxSubject};
 mod write;
 pub use write::{
-    serialize, serialize_and_reopen, serialize_bus, serialize_checked, serialize_clip,
-    serialize_placement, serialize_track, serialize_track_header, with_serialized_document,
-    with_serialized_edit_session,
+    serialize, serialize_and_reopen, serialize_automation_point, serialize_bus, serialize_checked,
+    serialize_clip, serialize_placement, serialize_track, serialize_track_header,
+    with_serialized_document, with_serialized_edit_session,
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

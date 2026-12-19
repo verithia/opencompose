@@ -5,7 +5,10 @@ use crate::state::clip_document::{
     SourcePatch,
     splice::{append_canonical_block, document_line, line_at, newline, render_splices},
 };
-use oc_dsl::authored::{AutomationPoint, Document, InstrumentClip, Line, parse_document};
+use oc_dsl::authored::{
+    AutomationPoint, Document, InstrumentClip, Line, OwnedEditSession, Project, parse_document,
+    serialize_automation_point,
+};
 use std::{collections::HashSet, ops::Range};
 
 #[cfg(test)]
@@ -182,6 +185,38 @@ impl Changes {
             Self::Sample(keys) => keys.is_empty(),
             Self::Automation(changes) => changes.is_empty(),
         }
+    }
+
+    /// A point replacement already has its typed value and parser line.
+    /// The candidate still verifies the resulting declaration before adoption.
+    pub(super) fn replace_points(
+        &self,
+        reader: &OwnedEditSession,
+        project: &Project,
+        definition: oc_dsl::authored::DefinitionSlot,
+    ) -> Option<SourcePatch> {
+        let Self::Automation(changes) = self else {
+            return None;
+        };
+        let before = Source::from(definition).clip(reader.project())?;
+        let after = definition.get(project)?;
+        let (ClipContent::Automation(before), ClipContent::Automation(after)) =
+            (&before.content, &after.content)
+        else {
+            return None;
+        };
+        let edits = changes
+            .iter()
+            .map(|change| {
+                let AnchorChange::Replace(old, new) = *change else {
+                    return None;
+                };
+                let span = reader.line_span(before.points.get(old)?.id.0)?;
+                let text = serialize_automation_point(project, after.points.get(new)?).ok()?;
+                Some((span.start()..span.end(), text))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        SourcePatch::new(reader.text(), edits)
     }
 
     /// Bind only the selected declaration. Parser IDs for other owners

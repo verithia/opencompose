@@ -754,6 +754,48 @@ mod tests {
     }
 
     #[test]
+    fn owned_refresh_replaces_a_saturated_owner_and_updates_the_warning_total() {
+        let mut text = String::from(
+            "@marker before @1.23456\r\n@clip gain | automation: master.vol, length: 32q\r\n",
+        );
+        for _ in 0..MAX_AUTHORING_WARNINGS {
+            text.push_str("  @1/256q -30dB\r\n");
+        }
+        text.push_str("@marker after @5.23456\r\n");
+        let initial = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let last = text.rfind("1/256q").unwrap();
+        let next = initial.refresh_splice(last..last + 6, "1/128q").unwrap();
+        assert_eq!(next.refreshed_owner(), Some(EditOwner::Clip(0)));
+        let fresh = EditSession::open(next.text(), Default::default()).unwrap();
+        assert_eq!(next.warnings(), fresh.document().warnings);
+        let next = next.refresh_splice(last..last + 6, "1/256q").unwrap();
+        assert_eq!(next.warnings(), initial.warnings());
+    }
+
+    #[test]
+    fn owned_refresh_refuses_when_hidden_retained_hints_would_become_visible() {
+        let mut text = String::from("@clip gain | automation: master.vol, length: 32q\n");
+        for _ in 0..MAX_AUTHORING_WARNINGS {
+            text.push_str("  @1/256q -30dB\n");
+        }
+        text.push_str("@marker hidden @5.23456\n");
+        let reader = OwnedEditSession::open(&text, Default::default()).unwrap();
+        let last = text.rfind("1/256q").unwrap();
+        assert!(reader.refresh_splice(last..last + 6, "1/128q").is_none());
+
+        // A retained summary after the edited owner locates the first
+        // suppressed warning, but cannot recover the warning itself.
+        let text = text.replace("  @1/256q -30dB\n@marker", "@marker");
+        let reader = OwnedEditSession::open(
+            &format!("{text}@marker later @6.23456\n"),
+            Default::default(),
+        )
+        .unwrap();
+        let last = text.rfind("1/256q").unwrap();
+        assert!(reader.refresh_splice(last..last + 6, "1/128q").is_none());
+    }
+
+    #[test]
     fn owned_editor_rebinds_exact_text_and_refreshes_independent_snapshots() {
         let base = {
             let text = SOURCE.to_owned();

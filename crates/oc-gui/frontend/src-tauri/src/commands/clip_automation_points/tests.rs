@@ -405,7 +405,27 @@ fn verify_dense_anchor_reply(count: usize, index: usize) {
         )
     };
     let stale = change();
+    let work = oc_dsl::probe::scope();
     let reply = tauri::async_runtime::block_on(apply(&state, change())).unwrap();
+    if oc_dsl::probe::ENABLED {
+        assert_eq!(
+            work.counts().parses,
+            1,
+            "only refresh the edited declaration"
+        );
+        assert_eq!(
+            work.counts().identity_walks,
+            0,
+            "admit the retained session identities"
+        );
+        assert_eq!(
+            work.counts().renders,
+            0,
+            "avoid a complete canonical rendering"
+        );
+        assert!(work.work(oc_dsl::probe::Stage::ParsedBytes) < source.len());
+    }
+    drop(work);
     let bytes = serde_json::to_vec(&reply).unwrap();
     println!(
         "dense anchor command reply: {} bytes for {count} points",
@@ -440,11 +460,30 @@ fn verify_dense_anchor_reply(count: usize, index: usize) {
         panic!("expected automation");
     };
     lane.points[index].value = Value::Level(oc_dsl::authored::Level::Db(UPDATED));
-    let actual = &inner.authored.as_ref().unwrap().project;
+    let document = inner.authored.as_ref().unwrap();
+    let readback = document
+        .session
+        .as_ref()
+        .unwrap()
+        .readback(&inner.dsl_source)
+        .unwrap();
+    assert_eq!(
+        readback.refreshed_owner(),
+        Some(oc_dsl::authored::EditOwner::Clip(0))
+    );
+    let actual = &document.project;
     expected.revision = actual.revision;
     assert_eq!(actual, &expected);
 
     let cold = Candidate::parse(expected_source).unwrap();
+    let cold_reader = cold
+        .document
+        .session
+        .as_ref()
+        .unwrap()
+        .readback(&cold.source)
+        .unwrap();
+    assert_eq!(readback.warnings(), cold_reader.warnings());
     assert_eq!(&inner.project, cold.prepared_score());
     let score_points = &inner.project.master.as_ref().unwrap().gain_automation[0].points;
     assert_eq!(score_points.len(), count);

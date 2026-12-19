@@ -401,13 +401,17 @@ fn stage_local_clip(
     changes: &splice::Changes,
 ) -> Option<Result<Candidate, Issue>> {
     let readback = session.readback(source)?;
-    let (text, scratch, owner, slot) = match definition {
-        DefinitionSlot::TopLevel { index, .. } => (
-            serialize_clip(project, index).ok()?,
-            Source::Definition(0),
-            EditOwner::Clip(index),
-            None,
-        ),
+    let (owner, slot) = match definition {
+        DefinitionSlot::TopLevel { index, .. } => (EditOwner::Clip(index), None),
+        DefinitionSlot::Inline { row, slot, .. } => (EditOwner::Track(row), Some(slot)),
+    };
+    if let Some(patch) = changes.replace_points(readback, project, definition) {
+        return Candidate::from_subtree(project, session, &patch, owner, slot);
+    }
+    let (text, scratch) = match definition {
+        DefinitionSlot::TopLevel { index, .. } => {
+            (serialize_clip(project, index).ok()?, Source::Definition(0))
+        }
         DefinitionSlot::Inline { row, slot, .. } => (
             format!(
                 "@track row\n{}",
@@ -415,8 +419,6 @@ fn stage_local_clip(
                     .ok()?
             ),
             Source::Placement { row: 0, slot: 0 },
-            EditOwner::Track(row),
-            Some(slot),
         ),
     };
     let canonical = parse_document(&text).ok()?;

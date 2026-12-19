@@ -86,23 +86,33 @@ pub(super) fn clip(
             }
             f.finish_header(out)?;
             for point in &a.points {
-                let mut f = Props::default();
-                f.opt("curve", point.curve.map(|c| c.keyword()));
-                f.opt("curvature", point.curvature);
-                f.opt("tension", point.tension);
-                f.opt("bezier", point.bezier.map(bezier));
-                writeln!(
-                    out,
-                    "{pad}{}{}{}",
-                    position(&point.position),
-                    value(lengths, &point.value),
-                    f.attributes()
-                )?;
+                out.write_str(pad)?;
+                automation_point(lengths, out, point)?;
+                writeln!(out)?;
             }
         }
     }
     Ok(())
 }
+pub(super) fn automation_point(
+    lengths: &LengthSpellings,
+    out: &mut Output,
+    point: &AutomationPoint,
+) -> fmt::Result {
+    let mut f = Props::default();
+    f.opt("curve", point.curve.map(|c| c.keyword()));
+    f.opt("curvature", point.curvature);
+    f.opt("tension", point.tension);
+    f.opt("bezier", point.bezier.map(bezier));
+    write!(
+        out,
+        "{}{}{}",
+        position(&point.position),
+        value(lengths, &point.value),
+        f.attributes()
+    )
+}
+
 fn position(p: &Option<Position>) -> String {
     p.as_ref()
         .map(|p| format!("@{} ", p.canonical_clip_text()))

@@ -31,11 +31,13 @@ struct Entry {
     before: usize,
     after: usize,
     spent: bounds::Budget,
+    warnings: usize,
 }
 
 pub(super) struct Index {
     remaining: bounds::Budget,
     entries: Vec<(usize, Entry)>,
+    warnings: usize,
 }
 
 impl Reader {
@@ -44,6 +46,8 @@ impl Reader {
             let before = index.entries.last().map_or(0, |(_, p)| p.after);
             let spent = index.remaining.spent(self.budget);
             index.remaining = self.budget;
+            let warnings = self.warnings.total() - index.warnings;
+            index.warnings += warnings;
             index.entries.push((
                 line.span.start(),
                 Entry {
@@ -51,6 +55,7 @@ impl Reader {
                     before,
                     after: self.lines.len(),
                     spent,
+                    warnings,
                 },
             ));
         }
@@ -75,6 +80,7 @@ impl<'s> EditSession<'s> {
         reader.index = Some(Index {
             remaining: reader.budget,
             entries: Vec::new(),
+            warnings: 0,
         });
         let document = read_document(text, limits, &mut reader)?;
         let mut index = reader.index.expect("editor records declaration boundaries");
@@ -241,13 +247,7 @@ impl RefreshBase<'_> {
         let first = declaration.span.start();
         let last = declaration.span.end();
         let limits = self.limits;
-        // A summary cannot supply hidden hint locations when edits
-        // change which occurrences belong inside the retained prefix.
-        if self
-            .warnings
-            .last()
-            .is_some_and(|w| matches!(w.kind, crate::ParseWarningKind::Omitted { .. }))
-            || text.len() > limits.max_source_bytes()
+        if text.len() > limits.max_source_bytes()
             || !self.project.length_spellings.is_empty()
             || replaced.end > last
             || text.len().checked_sub(self.old_len - replaced.end)? < replaced.start
@@ -282,8 +282,11 @@ impl RefreshBase<'_> {
         let new_span = ByteSpan::checked(text, first, after).ok()?;
         let spent = available.spent(reader.budget);
         let mut index = Arc::clone(self.index);
-        if spent != entry.spent {
-            Arc::make_mut(&mut index)[i].spent = spent;
+        let warnings = splice::warning_count(&changed.warnings);
+        if spent != entry.spent || warnings != entry.warnings {
+            let entry = &mut Arc::make_mut(&mut index)[i];
+            entry.spent = spent;
+            entry.warnings = warnings;
         }
         Some(Refreshed {
             old_span: declaration.span,

@@ -152,6 +152,14 @@ pub fn serialize_clip(project: &Project, index: usize) -> Result<String, Diagnos
     fragment(|out| clips::clip(&project.length_spellings, out, clip, None))
 }
 
+/// Write the canonical token range for one automation point.
+pub fn serialize_automation_point(
+    project: &Project,
+    point: &AutomationPoint,
+) -> Result<String, Diagnostic> {
+    fragment(|out| clips::automation_point(&project.length_spellings, out, point))
+}
+
 /// Write one bus declaration, without a leading separator.
 pub fn serialize_bus(project: &Project, index: usize) -> Result<String, Diagnostic> {
     let bus = project
