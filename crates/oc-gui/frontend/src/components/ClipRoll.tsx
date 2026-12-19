@@ -47,22 +47,25 @@ interface Props {
   placement?: { id: number; start: number; end: number };
 }
 
-function performance(props: Props) {
+function performance({ events, midiChannel, kit, step, clock, origin, length }: Pick<Props, "step" | "clock" | "origin" | "length"> & {
+  events: Part["events"];
+  midiChannel: Part["midi_channel"];
+  kit: Preset["source"]["Kit"];
+}) {
   const notes: Note[] = [];
   const flats = new Map<number, string | null>();
-  const kit = props.preset?.source.Kit;
   const pads = new Set(kit?.pads.map(pad => pad.name));
   const keys = new Map(kit?.pads.filter(pad => pad.note).map(pad => [pitchToMidi(pad.note), pad.name]));
-  let low = kit ? Infinity : 0, high = kit ? -Infinity : 127, end = props.length;
+  let low = kit ? Infinity : 0, high = kit ? -Infinity : 127, end = length;
   for (const { event, eventSlot, sound, start, duration, exactStart, exactDuration }
-    of timedSounds(props.part, props.step, props.clock, props.origin, true)) {
+    of timedSounds({ events }, step, clock, origin, true)) {
     end = Math.max(end, start + duration);
     const gate = sound.performance.duration;
     const position = event.position as { authored?: string; exact?: { musical: { num: number; den: number }; has_time: boolean } } | undefined;
     const value = position?.exact?.musical;
     const startText = position?.authored ?? (value && !position?.exact?.has_time
       ? fraction(value.num, value.den) : fmt(start) + "q");
-    const data = { event: event.id, eventSlot, start, duration, channel: event.channel ?? props.part.midi_channel,
+    const data = { event: event.id, eventSlot, start, duration, channel: event.channel ?? midiChannel,
       exactStart: exactStart ?? quarterFraction(start), exactDuration: exactDuration ?? quarterFraction(duration),
       velocity: sound.performance.velocity, startText, gate: gate ? fraction(gate.num, gate.den) : "1q" };
     if ("pads" in sound) sound.pads.forEach((label, member) => {
@@ -104,7 +107,18 @@ const memberCount = (event: Part["events"][number]) => event.kind.Notes?.pitches
 
 // The roll follows the instrument, independently of which audio port is inspected.
 export function ClipRoll(props: Props) {
-  const roll = createMemo(() => performance(props));
+  // Routing edits can replace the part without changing its performance.
+  const events = createMemo(() => props.part.events);
+  const midiChannel = createMemo(() => props.part.midi_channel);
+  const kit = createMemo(() => props.preset?.source.Kit);
+  const step = createMemo(() => props.step);
+  const clock = createMemo(() => props.clock);
+  const origin = createMemo(() => props.origin);
+  const length = createMemo(() => props.length);
+  const roll = createMemo(() => performance({
+    events: events(), midiChannel: midiChannel(), kit: kit(),
+    step: step(), clock: clock(), origin: origin(), length: length(),
+  }));
   const notesByKey = createMemo(() => {
     const notes = new Map<string, Note>();
     for (const note of roll().notes) notes.set(soundKey(note), note);

@@ -13,6 +13,7 @@ import { setGridDivision } from "../../stores/grid";
 import { store } from "../../stores/project";
 import { hasClipDraft, holdDocumentWrite } from "../../stores/documentAdmission";
 import { mountExternalProjectChanges, terminalEditing } from "../../stores/externalProjectChanges";
+import * as clipMusic from "../../utils/clipMusic";
 import { synthPointer as pointer } from "../helpers/synthRange";
 import { invokeMock, listenMock, makeSnapshot, saveDialogMock } from "../setup";
 
@@ -113,6 +114,38 @@ function enterSample(name: string, value: string) {
   fireEvent.input(field, { target: { value } });
   fireEvent.keyDown(field, { key: "Enter" });
 }
+
+it("keeps the open roll's note projection when only instrument gain changes", () => {
+  const initial = fixture();
+  store.applyPreviewSnapshot(initial);
+  store.setSelectedPlacementId(3);
+  const timing = vi.spyOn(clipMusic, "timedSounds");
+  onTestFinished(() => timing.mockRestore());
+  render(() => <ClipEditor />);
+  expect(timing).toHaveBeenCalled();
+  timing.mockClear();
+
+  const { project } = initial.authored;
+  const [clip] = project.clips;
+  const score = clip.content.Instrument;
+  const [part, ...otherParts] = score.instruments;
+  if (!part.main_mix) throw new Error("Expected an instrument with a main mix");
+  const gainEdit = { ...part, main_mix: { ...part.main_mix, gain: { Db: -6 } } };
+  const publish = (revision: number, instrument: typeof part) => {
+    const snapshot = {
+      ...initial, revision, content_epoch: revision,
+      authored: { ...initial.authored, project: { ...project, clips: [{
+        ...clip, content: { Instrument: { ...score, instruments: [instrument, ...otherParts] } },
+      }] } },
+    };
+    return store.applyPreviewSnapshot(snapshot);
+  };
+  expect(publish(2, gainEdit)).toBe(true);
+  expect(timing).not.toHaveBeenCalled();
+
+  expect(publish(3, { ...gainEdit, events: gainEdit.events.slice(0, 1) })).toBe(true);
+  expect(timing).toHaveBeenCalledTimes(1);
+});
 
 it("applies a sparse sample patch with the chosen occurrence scope and original precision", async () => {
   store.applyPreviewSnapshot(repeatedSampleFixture(2));

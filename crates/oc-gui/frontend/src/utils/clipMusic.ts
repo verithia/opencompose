@@ -104,7 +104,7 @@ export function boundedQuarterText(time: QuarterFraction): string | undefined {
 
 // Follow the authored cursor, including rests and instantaneous controllers.
 // The roll shows the whole definition. Only thumbnails crop to a placement.
-export function* timedSounds(part: Part, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {
+export function* timedSounds(part: Pick<Part, "events">, mode: Step | undefined, clock: ProjectClock, origin: number, exact = false) {
   const step = fixedStep(mode);
   const fixed = exact && mode && mode !== "Follow" ? exactFraction(mode.Fixed, step!) : undefined;
   let cursor = 0;
