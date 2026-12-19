@@ -3,7 +3,7 @@ id: edit-vaporwave-sample-collage
 title: Edit a vaporwave sample collage
 when: A vaporwave, eccojams, future funk or signalwave piece needs a stable sampled loop with intentional pitch and space.
 category: production
-version: 6
+version: 7
 tools: [project_extract, project_set_tempo, edit_subtree, project_validate, devices_catalog, render_range, audition_range, audio_clips_list, audio_clip_set_playback, audio_analyze, audio_compare]
 ---
 Keep an untouched authorized source. Mark its phrase, bass movement and
@@ -17,7 +17,8 @@ pitch while changing duration and can smear attacks. Neither is universally
 better for a collage. Compare the actual phrase at the intended final rate.
 
 Extract both the sample definition and its placement. Check `stretch:`, `pitch:`,
-formants, offset and fades before changing the sound. Warp anchors block playback.
+formants, warp anchors, offset and fades before changing the sound. Use a
+copy with warp and tempo following disabled for the speed comparison.
 Compare `speed: 0.5` with and without `keep_pitch: false` at unit stretch and
 zero pitch shift. Both double the duration. Linking pitch to speed lowers it an octave.
 A formant shift changes vowel/body character independently where supported, and

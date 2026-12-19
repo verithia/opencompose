@@ -3,13 +3,19 @@ id: prepare-project-media
 title: Prepare portable project media
 when: A project uses imported audio, sample libraries or hosted patches and needs to reopen reliably elsewhere.
 category: workflow
-version: 10
+version: 11
 tools: [project_get, project_extract, project_validate, edit_subtree, render_range, audition_range]
 ---
 Inventory source clips, sample zones, SoundFonts, tables, hosted states and
 required sibling files with project_extract. Confirm the saved directory using
 project_get. Retain chosen media and provenance beside the project; scratch
 renders and preview files are not permanent dependencies.
+
+If a sample import reports `project_unsaved`, save the project first. If the
+original project folder has moved or is inaccessible, recover its location or
+have the operator restore folder access before retrying. A new folder with
+the same name does not establish the original media identity. For denied
+source access, have the operator select or reauthorize the source folder.
 
 ## Retain the actual sound
 Use distinct render filenames and preserve originals. For a native table or
@@ -33,16 +39,10 @@ When playable, hear a short part exercising each unusual dependency and a dense 
 with complete routing. Check pickups, sample starts, releases and shared tails.
 A file being present or a nonzero meter cannot prove the intended sound.
 
-For a library asset regression, use a disposable two-project control only
-when ownership is uncertain. In A, use media/tables/lead.wav in a named preset and save
-a variation with lower gain. In B, put a different audible table at the same path.
-Save the variation as a library patch, load it into B and reopen B. The resolved
-asset and same-note float render should retain A's table even without A's
-original directory. Keep notes, tempo, gain, effects and render offsets fixed.
-Do not run this fixture for every ordinary media import.
+When a library asset's ownership is uncertain, use two disposable projects.
+Save a preset variation from A and load it into B, where the same relative path
+holds a different table. Reopen B and verify its same-note render uses A's table.
 
-To share a sound, ask the operator to use Share preset and load the .ocppatch
-on the receiving setup. Test the imported source and inserts there; plugin
-licenses and unavailable features remain explicit dependencies.
-Deliver the project, retained media, tempo/map and reference mix together.
-Record missing resources and the exact file/coverage that was heard.
+Use Share preset and test the .ocppatch on the receiver, including its inserts.
+Deliver the project, media, tempo map and reference mix together. Record
+missing resources, required plug-in licenses and what you auditioned.

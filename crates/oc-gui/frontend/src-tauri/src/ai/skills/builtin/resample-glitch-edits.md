@@ -3,7 +3,7 @@ id: resample-glitch-edits
 title: Resample and sequence glitch edits
 when: Turn a print into glitch edits, IDM or deconstructed club fragments, or shape continuous noise into rhythmic pulses.
 category: production
-version: 5
+version: 6
 tools: [project_extract, edit_subtree, project_validate, audition_range, render_range, tracks_list, audio_analyze, audio_compare]
 ---
 Pick a gesture that should remain recognizable: an attack, pitched answer, vowel or noisy decay. Keep the dry source and
@@ -29,7 +29,9 @@ ticks, move the cut or adjust its fade before dulling the entire source.
 ## Give the edits a larger rhythm
 Keep one downbeat or backbeat recognizable while a short burst changes subdivision or pitch. Answer a sustained texture
 with a clipped gesture, then leave a gap that makes the next attack matter. For a continuous noise source, shape
-volume pulses on a dedicated bus with a placed automation clip. Source gain envelopes prevent playback. Use ramps
+volume pulses with a sample gain envelope when they should follow the source
+through stretch or reverse. Use a placed automation clip on a dedicated bus
+when the pulses should follow the arrangement clock. Use ramps
 to remove clicks without softening the accent. Keep pitch fixed. Compare the burst version with dense edits across the
 whole phrase and keep the clearer intended contrast.
 
