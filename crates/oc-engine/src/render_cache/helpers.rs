@@ -6,15 +6,7 @@ use super::*;
 /// The usual clip document already has concrete presets and no score repeats.
 pub(super) fn render_timeline(project: &Project) -> Result<std::borrow::Cow<'_, Project>, String> {
     use std::borrow::Cow;
-    let resolved = if project
-        .presets
-        .iter()
-        .any(|preset| preset.extends.is_some())
-    {
-        Cow::Owned(oc_dsl::preset::resolve(project)?)
-    } else {
-        Cow::Borrowed(project)
-    };
+    let resolved = oc_dsl::preset::resolve_cow(project)?;
     if project.sections.is_empty() {
         Ok(resolved)
     } else {
@@ -754,6 +746,30 @@ fn hash_preset(hash: &mut u64, preset: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_timeline_uses_the_shared_preset_resolution() {
+        use std::borrow::Cow;
+        let mut project = oc_dsl::parse("@project\n@preset first | source: builtin\n").unwrap();
+        assert!(matches!(
+            render_timeline(&project).unwrap(),
+            Cow::Borrowed(resolved) if std::ptr::eq(resolved, &project)
+        ));
+
+        let mut duplicate = project.presets[0].clone();
+        duplicate.source = Some("soundfont".into());
+        project.presets.push(duplicate);
+        let timeline = render_timeline(&project).unwrap();
+        assert!(matches!(timeline, Cow::Owned(_)));
+        assert_eq!(timeline.presets[1], project.presets[0]);
+        drop(timeline);
+
+        project.presets[0].extends = Some("missing".into());
+        assert_eq!(
+            render_timeline(&project).unwrap_err(),
+            "Unknown preset missing"
+        );
+    }
 
     fn project(block: &str) -> Project {
         oc_dsl::parse(&format!(

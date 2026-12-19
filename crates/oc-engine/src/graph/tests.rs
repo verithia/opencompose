@@ -1851,6 +1851,7 @@ fn effect_chain_sums_reported_latency_safely() {
 #[test]
 fn pdc_aligns_unequal_direct_track_latencies() {
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![
             EffectChain::new(),
@@ -1967,6 +1968,7 @@ fn pdc_aligns_dry_and_send_return_paths() {
         },
     );
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![EffectChain::new()],
         bus_chains: buses,
@@ -2060,6 +2062,7 @@ fn nested_bus_routes_process_source_before_target_with_pdc_and_tails() {
         },
     );
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![EffectChain::new()],
         bus_chains: buses,
@@ -2219,6 +2222,7 @@ fn bus_sidechain_dependency_runs_key_before_target_and_delivers_audio() {
         },
     );
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![EffectChain::new(), EffectChain::new()],
         bus_chains: buses,
@@ -2323,6 +2327,7 @@ fn a_late_input_keeps_audio_queued_on_unchanged_routes() {
 fn stable_latency_plan_preserves_streaming_delay_history() {
     let latency = Arc::new(AtomicU32::new(2));
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![
             EffectChain::new(),
@@ -2401,6 +2406,7 @@ fn stable_latency_plan_preserves_streaming_delay_history() {
 fn changed_effect_latency_invalidates_compensation_plan() {
     let latency = Arc::new(AtomicU32::new(2));
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![
             EffectChain::new(),
@@ -2485,6 +2491,7 @@ fn changed_effect_latency_invalidates_compensation_plan() {
 #[test]
 fn pdc_aligns_instrument_source_latency_before_insert_effects() {
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: vec![EffectChain::new(), EffectChain::new()],
         bus_chains: HashMap::new(),
@@ -2876,6 +2883,7 @@ fn staged_graph(
     routing: Vec<TrackRouting>,
 ) -> AudioGraph {
     AudioGraph {
+        preset_effects: super::PresetEffects::Mixer,
         resource_root: None,
         track_chains: latencies
             .iter()
@@ -4087,6 +4095,149 @@ fn a_new_track_is_structural() {
         graph.patch_chains(&project, &next, None, true).unwrap(),
         ChainPatch::Structural
     );
+}
+
+#[test]
+fn source_owned_preset_inserts_stay_out_of_full_and_patched_mixer_chains() {
+    let project = oc_dsl::parse(concat!(
+        "@project\n",
+        "@preset parent\n  effects:\n    - gain: factor=0.5\n",
+        "@preset child\n  extends: parent\n  effects:\n    - gain: factor=0.25\n",
+        "@track line | preset: child, instrument: piano/acoustic_grand\n",
+        "  effects:\n    - gain: factor=0.5\n",
+    ))
+    .unwrap();
+    let view = GraphProject::streaming(&project);
+    assert!(std::ptr::eq(view.project, &project));
+    let mut streaming =
+        AudioGraph::try_from_view_with_live_inputs(view, 48_000, &[], None, Default::default())
+            .unwrap();
+    let mut ordinary =
+        AudioGraph::try_from_project_with_source_latencies(&project, 48_000, &[]).unwrap();
+    let process = |graph: &mut AudioGraph| {
+        let mut audio = [vec![1.0; 16]];
+        graph.process_track_effects(&mut audio, None);
+        audio[0].clone()
+    };
+    assert_eq!(process(&mut streaming), vec![0.5; 16]);
+    assert_eq!(process(&mut ordinary), vec![0.0625; 16]);
+    assert_eq!(project.presets[0].effects.len(), 1);
+    assert_eq!(project.presets[1].effects.len(), 1);
+
+    let mut next = project.clone();
+    next.tracks[0].effects[0].params[0].1 = oc_dsl::ast::ParamValue::Number(0.25);
+    assert_eq!(
+        ordinary.patch_chains(&project, &next, None, false).unwrap(),
+        ChainPatch::Patched { chains: 1 },
+    );
+    assert_eq!(process(&mut ordinary), vec![0.03125; 16]);
+
+    let track_gain = next.clone();
+    next.tracks[0].effects[0].bypass = true;
+    assert_eq!(
+        ordinary
+            .patch_chains(&track_gain, &next, None, false)
+            .unwrap(),
+        ChainPatch::Patched { chains: 1 },
+    );
+    assert_eq!(process(&mut ordinary), vec![0.125; 16]);
+    assert_eq!(
+        streaming
+            .patch_chains(&project, &next, None, false)
+            .unwrap(),
+        ChainPatch::Patched { chains: 1 },
+    );
+    assert_eq!(process(&mut streaming), vec![1.0; 16]);
+
+    let track_bypassed = next.clone();
+    next.presets[0].effects[0].params[0].1 = oc_dsl::ast::ParamValue::Number(0.25);
+    assert_eq!(
+        ordinary
+            .patch_chains(&track_bypassed, &next, None, false)
+            .unwrap(),
+        ChainPatch::Patched { chains: 1 },
+    );
+    assert_eq!(process(&mut ordinary), vec![0.0625; 16]);
+    assert_eq!(
+        streaming
+            .patch_chains(&track_bypassed, &next, None, false)
+            .unwrap(),
+        ChainPatch::Patched { chains: 0 },
+    );
+
+    next.presets[1].extends = Some("missing".into());
+    let projected = AudioGraph::try_from_view_with_live_inputs(
+        GraphProject::streaming(&next),
+        48_000,
+        &[],
+        None,
+        Default::default(),
+    );
+    assert_eq!(projected.err().as_deref(), Some("Unknown preset missing"));
+}
+
+#[test]
+fn preset_insert_latency_is_reported_once_by_its_owning_stage() {
+    let mut project = oc_dsl::parse(concat!(
+        "@project\n@preset keys | source: builtin\n",
+        "@track line | preset: keys, instrument: piano/acoustic_grand\n",
+    ))
+    .unwrap();
+    project.presets[0].effects.push(oc_dsl::ast::Effect {
+        label: None,
+        effect_type: oc_dsl::ast::EffectType::Resonance,
+        params: Vec::new(),
+        bypass: false,
+        sidechain_source: None,
+    });
+    let sample_rate = 48_000;
+    let source =
+        crate::source_lanes::effect_chain(&project, &project.tracks[0], sample_rate).unwrap();
+    let source_latency = source.latency_samples();
+    assert_eq!(source_latency, 2_304);
+
+    let ordinary =
+        AudioGraph::try_from_project_with_source_latencies(&project, sample_rate, &[]).unwrap();
+    let streaming = AudioGraph::try_from_view_with_live_inputs(
+        GraphProject::streaming(&project),
+        sample_rate,
+        &[source_latency],
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(ordinary.track_chains[0].latency_samples(), source_latency);
+    assert_eq!(streaming.track_chains[0].latency_samples(), 0);
+    assert_eq!(
+        ordinary.latency_readout()[0].reported_samples,
+        source_latency
+    );
+    assert_eq!(
+        streaming.latency_readout()[0].reported_samples,
+        source_latency
+    );
+    assert_eq!(
+        track_chain_tail_seconds(&project, 0, sample_rate)
+            .unwrap()
+            .latency,
+        f64::from(source_latency) / f64::from(sample_rate),
+    );
+}
+
+#[test]
+fn mixer_progress_excludes_hosted_presets_owned_by_source_lanes() {
+    let project = oc_dsl::parse(concat!(
+        "@project\n",
+        "@preset parent\n  effects:\n    - plugin(\"test.fake.effect\")\n",
+        "@preset child\n  extends: parent\n",
+        "@track line | preset: child, instrument: piano/acoustic_grand\n",
+        "  effects:\n    - plugin(\"test.fake.effect\"): bypass=true\n",
+        "@master\n  effects:\n    - plugin(\"test.fake.effect\")\n",
+    ))
+    .unwrap();
+    let resolved = oc_dsl::preset::resolve_cow(&project).unwrap();
+    assert_eq!(hosted_effect_count(&resolved), 2);
+    assert_eq!(GraphProject::streaming(&resolved).hosted_effect_count(), 1);
 }
 
 #[test]

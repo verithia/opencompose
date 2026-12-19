@@ -24,7 +24,7 @@ pub fn unplayable_reason(
         return None;
     }
 
-    let resolved = match oc_dsl::preset::resolve(project) {
+    let resolved = match oc_dsl::preset::resolve_cow(project) {
         Ok(resolved) => resolved,
         Err(error) => {
             return Some(format!("Track '{}' cannot render: {error}", track.name));

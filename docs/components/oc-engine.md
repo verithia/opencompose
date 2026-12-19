@@ -141,6 +141,18 @@ pass return an error if its PCM exceeds the budget.
 
 ## Offline graph execution
 
+Playback and cached rendering pass a borrowed project view to the mixer.
+Source lanes own preset inserts, and the mixer owns track, bus and master
+inserts. Full graph builds and hot chain patches use the same ownership rule.
+Ordinary offline graphs that receive dry track sources also process the preset
+inserts in the mixer.
+
+The cache resolves presets through the DSL's shared resolver before expanding
+score sections. Concrete presets on a project without sections let the cache
+borrow the original timeline. Inheritance or repeated sections can require an
+owned projection. Control links still read the same preset parameters and
+address slots in the track's own insert chain.
+
 The render cache prepares source audio before dispatch. A full mix can give
 its working track buffers to the same graph scheduler used for playback.
 Those buffers already contain the audio, so the scheduler adds no source

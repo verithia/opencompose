@@ -683,7 +683,7 @@ fn render_to_buffer_per_track_raw(
     sample_rate: u32,
     resource_root: Option<&Path>,
 ) -> Result<Vec<f32>, String> {
-    let resolved = oc_dsl::preset::resolve(project)?;
+    let resolved = oc_dsl::preset::resolve_cow(project)?;
     let expanded = oc_dsl::arrangement::expand(&resolved)?;
     let project = &expanded;
     validate_gain_project(project)?;

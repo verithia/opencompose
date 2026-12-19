@@ -8,6 +8,7 @@
 //! Track 3 ──┘── [track effects] ──┘── direct ────────────────────┘
 //! ```
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -149,31 +150,101 @@ fn hosted_effects(effects: &[oc_dsl::ast::Effect]) -> usize {
         .count()
 }
 
-/// The hosted plugins a track chain loads: its preset's effects, then its own.
-fn track_hosted_effects(project: &Project, track: &oc_dsl::ast::Track) -> usize {
-    let preset = track
-        .preset
-        .as_ref()
-        .and_then(|name| project.presets.iter().find(|p| &p.name == name))
-        .map_or(0, |preset| hosted_effects(&preset.effects));
-    preset + hosted_effects(&track.effects)
+/// Which stage processes a preset's effects.
+#[derive(Clone, Copy)]
+enum PresetEffects {
+    Mixer,
+    SourceLanes,
 }
 
-/// The hosted plugins a graph build of `project` loads across its track, bus
-/// and master chains.
+/// A borrowed graph input. The same project can feed source-lane preparation
+/// and the mixer without copying its presets, events, routing or automation.
+#[derive(Clone, Copy)]
+pub struct GraphProject<'a> {
+    project: &'a Project,
+    preset_effects: PresetEffects,
+}
+
+impl<'a> GraphProject<'a> {
+    /// For playback and cached rendering where source lanes own preset effects.
+    /// Track, bus and master inserts remain in the mixer.
+    pub fn streaming(project: &'a Project) -> Self {
+        Self {
+            project,
+            preset_effects: PresetEffects::SourceLanes,
+        }
+    }
+
+    fn mixer(project: &'a Project) -> Self {
+        Self {
+            project,
+            preset_effects: PresetEffects::Mixer,
+        }
+    }
+
+    /// Hosted insert work owned by this projection. For inherited presets in
+    /// an ordinary mixer, pass the resolved project to count inherited effects.
+    pub fn hosted_effect_count(self) -> usize {
+        self.chains().hosted_effect_count()
+    }
+
+    fn chains(self) -> GraphChains<'a> {
+        let mut preset_effects = HashMap::new();
+        if matches!(self.preset_effects, PresetEffects::Mixer) {
+            for preset in &self.project.presets {
+                // Keep the first declaration, matching the preset resolver.
+                preset_effects
+                    .entry(preset.name.as_str())
+                    .or_insert(preset.effects.as_slice());
+            }
+        }
+        GraphChains {
+            project: self.project,
+            preset_effects,
+        }
+    }
+}
+
+struct GraphChains<'a> {
+    project: &'a Project,
+    preset_effects: HashMap<&'a str, &'a [oc_dsl::ast::Effect]>,
+}
+
+impl<'a> GraphChains<'a> {
+    fn track_preset_effects(&self, track: &oc_dsl::ast::Track) -> &'a [oc_dsl::ast::Effect] {
+        track
+            .preset
+            .as_deref()
+            .and_then(|name| self.preset_effects.get(name).copied())
+            .unwrap_or_default()
+    }
+
+    fn hosted_effect_count(&self) -> usize {
+        self.project
+            .tracks
+            .iter()
+            .map(|track| {
+                hosted_effects(self.track_preset_effects(track)) + hosted_effects(&track.effects)
+            })
+            .chain(
+                self.project
+                    .buses
+                    .iter()
+                    .map(|bus| hosted_effects(&bus.effects)),
+            )
+            .chain(
+                self.project
+                    .master
+                    .iter()
+                    .map(|master| hosted_effects(&master.effects)),
+            )
+            .sum()
+    }
+}
+
+/// The hosted inserts of a normal mixer, including preset effects.
 pub fn hosted_effect_count(project: &Project) -> usize {
-    project
-        .tracks
-        .iter()
-        .map(|track| track_hosted_effects(project, track))
-        .chain(project.buses.iter().map(|bus| hosted_effects(&bus.effects)))
-        .chain(
-            project
-                .master
-                .iter()
-                .map(|master| hosted_effects(&master.effects)),
-        )
-        .sum()
+    GraphProject::mixer(project).hosted_effect_count()
 }
 
 /// An initially bypassed slot can be enabled by automation. Scheduling must
@@ -192,6 +263,7 @@ pub(crate) fn declares_hosted_inserts(project: &Project) -> bool {
 
 /// A fully instantiated audio graph ready for rendering.
 pub struct AudioGraph {
+    preset_effects: PresetEffects,
     pub track_chains: Vec<EffectChain>,
     pub bus_chains: HashMap<String, BusNode>,
     pub master_chain: EffectChain,
@@ -1373,15 +1445,10 @@ pub fn validate_effect_parameters(
             }
         }
     };
+    let chains = GraphProject::mixer(project).chains();
     for track in &project.tracks {
         let place = format!("track '{}'", track.name);
-        if let Some(preset) = track
-            .preset
-            .as_ref()
-            .and_then(|name| project.presets.iter().find(|preset| &preset.name == name))
-        {
-            check(&preset.effects, &place);
-        }
+        check(chains.track_preset_effects(track), &place);
         check(&track.effects, &place);
     }
     for bus in &project.buses {
@@ -1695,6 +1762,23 @@ impl AudioGraph {
         {
             return Ok(ChainPatch::Structural);
         }
+        let (resolved_previous, resolved_next) = match self.preset_effects {
+            PresetEffects::Mixer => (
+                oc_dsl::preset::resolve_cow(previous)?,
+                oc_dsl::preset::resolve_cow(next)?,
+            ),
+            PresetEffects::SourceLanes => (Cow::Borrowed(previous), Cow::Borrowed(next)),
+        };
+        let before_chains = GraphProject {
+            project: &resolved_previous,
+            preset_effects: self.preset_effects,
+        }
+        .chains();
+        let after_chains = GraphProject {
+            project: &resolved_next,
+            preset_effects: self.preset_effects,
+        }
+        .chains();
         let mut linked_owners = linked_automation::changed_owners(previous, next);
         let replacement_macros = self
             .preset_macros
@@ -1711,20 +1795,29 @@ impl AudioGraph {
         };
         let track_plans: Vec<ChainPlan> = (0..self.track_chains.len())
             .map(|index| {
-                if linked_owners.contains(next.tracks[index].name.as_str())
+                let before = &previous.tracks[index];
+                let after = &next.tracks[index];
+                let preset_effects = after_chains.track_preset_effects(after);
+                if before_chains.track_preset_effects(before) != preset_effects
+                    || linked_owners.contains(after.name.as_str())
                     || midi_input::source_changed(
                         previous,
                         next,
-                        &next.tracks[index].input_routes,
+                        &after.input_routes,
                         self.sample_rate,
                     )?
                 {
                     return Ok(ChainPlan::Rebuild);
                 }
-                Ok(chain_plan(
-                    &track_shape(&previous.tracks[index]),
-                    &track_shape(&next.tracks[index]),
-                ))
+                let mut plan = chain_plan(&track_shape(before), &track_shape(after));
+                // Track automation still addresses its own chain indices.
+                // A direct parameter update addresses the concatenated chain.
+                if let ChainPlan::Fade(changes) = &mut plan {
+                    for (slot, _, _, _) in changes {
+                        *slot += preset_effects.len();
+                    }
+                }
+                Ok(plan)
             })
             .collect::<Result<_, String>>()?;
         let bus_plans: Vec<(usize, ChainPlan)> = next
@@ -1794,7 +1887,6 @@ impl AudioGraph {
             || bus_plans.iter().any(|(_, plan)| rebuild(plan))
             || rebuild(&master_plan)
         {
-            let document = graph_document(next);
             let root = self.resource_root.as_deref();
             let context = ChainContext {
                 sample_rate: self.sample_rate,
@@ -1804,7 +1896,7 @@ impl AudioGraph {
                 hosted: None,
             };
             let linked = linked_automation::LinkedAutomation::new(
-                &document,
+                next,
                 self.sample_rate,
                 linked_automation::LinkedSources {
                     midi: replacement_controls
@@ -1819,15 +1911,21 @@ impl AudioGraph {
                 .enumerate()
                 .filter(|(_, plan)| rebuild(plan))
             {
-                let chain = build_track_chain(&document, index, context, &linked)?;
+                let chain = build_track_chain(
+                    after_chains.project,
+                    index,
+                    after_chains.track_preset_effects(&next.tracks[index]),
+                    context,
+                    &linked,
+                )?;
                 track_replacements.insert(index, chain);
             }
             for (index, _) in bus_plans.iter().filter(|(_, plan)| rebuild(plan)) {
-                let chain = build_bus_chain(&document, *index, context, &linked)?;
+                let chain = build_bus_chain(next, *index, context, &linked)?;
                 bus_replacements.insert(*index, chain);
             }
             if rebuild(&master_plan) {
-                master_replacement = Some(build_master_chain(&document, context)?);
+                master_replacement = Some(build_master_chain(next, context)?);
             }
         }
         let rebuilt = !track_replacements.is_empty()
@@ -1971,7 +2069,7 @@ impl AudioGraph {
         source_latencies: &[u32],
     ) -> Self {
         Self::build_project(
-            project,
+            GraphProject::mixer(project),
             sample_rate,
             source_latencies,
             GraphBuildMode::BestEffort,
@@ -2033,8 +2131,25 @@ impl AudioGraph {
         resource_root: Option<&Path>,
         live: GraphLiveInputs,
     ) -> Result<Self, String> {
+        Self::try_from_view_with_live_inputs(
+            GraphProject::mixer(project),
+            sample_rate,
+            source_latencies,
+            resource_root,
+            live,
+        )
+    }
+
+    /// Prepare a graph with the effect ownership stated by the borrowed view.
+    pub fn try_from_view_with_live_inputs(
+        view: GraphProject<'_>,
+        sample_rate: u32,
+        source_latencies: &[u32],
+        resource_root: Option<&Path>,
+        live: GraphLiveInputs,
+    ) -> Result<Self, String> {
         Self::build_project(
-            project,
+            view,
             sample_rate,
             source_latencies,
             GraphBuildMode::Checked,
@@ -2051,7 +2166,7 @@ impl AudioGraph {
         resource_root: Option<&Path>,
     ) -> Result<(), String> {
         Self::build_project(
-            project,
+            GraphProject::mixer(project),
             sample_rate,
             &[],
             GraphBuildMode::BuiltinsOnly,
@@ -2062,7 +2177,7 @@ impl AudioGraph {
     }
 
     fn build_project(
-        project: &Project,
+        view: GraphProject<'_>,
         sample_rate: u32,
         source_latencies: &[u32],
         mode: GraphBuildMode,
@@ -2073,11 +2188,11 @@ impl AudioGraph {
         // Authoritative render entry points reject resolution errors. Preserve
         // this legacy infallible graph API for already-validated callers.
         let resolved = if checked {
-            Some(oc_dsl::preset::resolve(project)?)
+            oc_dsl::preset::resolve_cow(view.project)?
         } else {
-            oc_dsl::preset::resolve(project).ok()
+            oc_dsl::preset::resolve_cow(view.project).unwrap_or(Cow::Borrowed(view.project))
         };
-        let project = resolved.as_ref().unwrap_or(project);
+        let project = resolved.as_ref();
         // A hairpin is a phrase mark in the source; the graph renders the gain
         // ramp it expands to, so the renderer needs no dynamics of its own.
         let expanded = oc_dsl::dynamics::expand(project)?;
@@ -2091,8 +2206,13 @@ impl AudioGraph {
             preset_macros,
             build_report,
         } = live;
+        let chains = GraphProject {
+            project,
+            preset_effects: view.preset_effects,
+        }
+        .chains();
         let hosted =
-            build_report.map(|report| HostedProgress::start(report, hosted_effect_count(project)));
+            build_report.map(|report| HostedProgress::start(report, chains.hosted_effect_count()));
         let context = ChainContext {
             sample_rate,
             mode,
@@ -2121,7 +2241,13 @@ impl AudioGraph {
 
         for (track_index, track) in project.tracks.iter().enumerate() {
             // Build effect chain for this track
-            track_chains.push(build_track_chain(project, track_index, context, &linked)?);
+            track_chains.push(build_track_chain(
+                project,
+                track_index,
+                chains.track_preset_effects(track),
+                context,
+                &linked,
+            )?);
 
             // Build routing
             let (sends, direct_to_master) = track_send_routes(track);
@@ -2302,6 +2428,7 @@ impl AudioGraph {
         let control_runtime_count = control_runtimes.len();
         let ramps = MixerRamps::for_project(&routing, &bus_chains);
         let mut graph = Self {
+            preset_effects: view.preset_effects,
             track_chains,
             bus_chains,
             master_chain,
@@ -4217,20 +4344,6 @@ pub enum ChainPatch {
     Structural,
 }
 
-/// The document a streaming graph's chains are built from.
-///
-/// A preset's effects run on the pattern lanes, never on the mixer chain, so the
-/// graph document carries only each track's own effects. A full streaming build
-/// and an in-place chain patch both fold the presets away here, so they cannot
-/// disagree about what a chain holds.
-pub fn graph_document(project: &Project) -> Project {
-    let mut document = project.clone();
-    for preset in &mut document.presets {
-        preset.effects.clear();
-    }
-    document
-}
-
 /// The parts of a chain owner that decide the chain's shape.
 struct ChainShape<'a> {
     effects: &'a [oc_dsl::ast::Effect],
@@ -4369,14 +4482,12 @@ fn numeric_param(
     dsp::typed_builtin_value(effect_type, name, value)
 }
 
-/// One track's graph chain.
-///
-/// A streaming build passes a document whose preset effects are folded away:
-/// those belong to the pattern lanes, so the same project builds the same chain
-/// here and when a single chain is replaced in place.
+/// Build preset and track inserts as separate lists. Track links and automation
+/// address their own slots, even when a preset chain precedes them.
 fn build_track_chain(
     project: &Project,
     index: usize,
+    preset_effects: &[oc_dsl::ast::Effect],
     context: ChainContext<'_>,
     linked: &linked_automation::LinkedAutomation<'_>,
 ) -> Result<EffectChain, String> {
@@ -4391,15 +4502,9 @@ fn build_track_chain(
         .tracks
         .get(index)
         .ok_or_else(|| format!("Track {index} out of range"))?;
-    let preset_effects = track
-        .preset
-        .as_ref()
-        .and_then(|name| project.presets.iter().find(|p| &p.name == name))
-        .map(|p| p.effects.clone())
-        .unwrap_or_default();
     let place = format!("track '{}'", track.name);
     let mut chain = build_effect_chain(
-        &preset_effects,
+        preset_effects,
         &[],
         &[],
         EffectChainBuild {

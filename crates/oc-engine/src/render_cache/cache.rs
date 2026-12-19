@@ -2004,13 +2004,12 @@ impl RenderCache {
                 }
             })
             .collect();
-        let mixer_project = crate::graph::graph_document(project);
-        AudioGraph::try_from_project_with_resources(
-            &mixer_project,
+        AudioGraph::try_from_view_with_live_inputs(
+            crate::graph::GraphProject::streaming(project),
             sample_rate,
             &latencies,
             self.resource_root.as_deref(),
-            None,
+            Default::default(),
         )
     }
 

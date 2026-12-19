@@ -446,6 +446,18 @@ Dormant sources and clips keep their prepared state. The clip worker
 prioritizes contributing tracks, and muted media failures surface when a
 mix needs those clips again.
 
+The render worker borrows the resolved project when its presets need no
+projection. The streaming mixer view keeps track, bus and master inserts in
+the graph. Source lanes own preset inserts and contribute their latency to
+that graph. The score interpreter borrows the project for MIDI-only
+arrangements. When native performance is present, it interprets a score
+projection while the worker schedules the performance commands separately.
+
+Only a hosted lane eligible for progressive loading needs its note spans
+before playback. The worker creates detached build snapshots only when it
+defers a lane. An edit that retains pending lanes refreshes those snapshots
+and their note spans while keeping the generation and latency reservations.
+
 An arrangement rebuild reuses lanes with matching resolved source inputs.
 After the new graph is ready, the render worker installs the score it
 received with the load request.
