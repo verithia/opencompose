@@ -129,13 +129,21 @@ patch's own loudness, in the instrument, and every render path shares the law.
   quiet.
 - **Cache.** The trim is keyed on the preset's source, plugin, program, file,
   full parameter list and effect chain. Two patches that share parameters and
-  differ by one effect get their own measurement. Eligible self-contained
-  patches also reuse exact calibration results across launches.
+  differ by one effect get their own measurement. The in-process cache retains
+  the latest 512 completed calibrations and shares active probes with callers
+  of the same preset. Eligible self-contained patches also reuse exact
+  calibration results across launches.
 - **Project warmup.** When several workers share more distinct unprepared
   native patches than can start together, the longest estimated probes start
   first. The estimate uses resolved oscillator unison and envelope release.
   This reduces the chance of a long probe holding up the final batch. Ties keep
   project priority, and all workers use the same calibration figure and cache.
+- **Idle desktop calibration.** While playback is stopped or paused, scoped
+  clip edits can queue a bounded batch of newly used or changed self-contained
+  OpenSynth presets. This work only fills the trim cache. The latest relevant
+  edit replaces waiting work, and a probe already running can finish.
+  Playback uses the measured trim from its first block, even if Play arrives
+  before the background probe finishes.
 - **Application.** The trim rides in the built-in parameter path as
   `output.loudness_trim_db` and scales the patch's master gain when the patch is
   loaded. The document is untouched: `output.gain` and the DSL source stay as
@@ -159,10 +167,9 @@ behind `#[cfg(test)]` as the assertion the tests use, and
 `render_prepared_audition` is test-only, so neither the debug nor the release
 application pre-renders a preview.
 
-The preview still pays for the instrument's per-patch probe the first time a
-patch is heard in a process; after that the trim is cached. The probe is a
-3.5-second render at 48 kHz, so it costs milliseconds in an optimised build
-and nothing on a second click.
+The preview measures the instrument on a trim cache miss. The probe renders
+3.5 seconds at 48 kHz, which takes milliseconds in an optimised build. A
+cached trim skips the probe.
 
 A SoundFont or hosted plugin instrument sits outside the synth's contract: its
 own sample level applies and the preview does not trim it. The bank's own

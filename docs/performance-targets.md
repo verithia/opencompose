@@ -137,6 +137,23 @@ require non-silent PCM from the fresh simulated output instance. The report
 prints first-delivery latency separately from time to non-silent PCM; a silent
 callback alone does not verify that the prepared sources can play.
 
+To measure Play after replacing an authored clip preset, use the same test
+binary for all samples and start a fresh process for each sample. Alternate
+`OCP_PRESET_REPLACE_CONTROL=0` and `OCP_PRESET_REPLACE_CONTROL=1` to compare the
+idle worker with the worker disabled. Keep `OCP_PRESET_TRIM_CACHE_DIR` unset
+and use the same idle delay in each pair. Repeat with
+`OCP_PRESET_REPLACE_IDLE_MS=0` for an immediate press.
+
+```sh
+OCP_PRESET_REPLACE_CONTROL=0 OCP_PRESET_REPLACE_IDLE_MS=1000 OCP_RENDER_THREADS=4 \
+  taskpolicy -t 0 cargo test -p oc-gui --profile perf --lib -- \
+  first_block_tests::review_first_block_after_clip_preset_replace --ignored --exact --nocapture
+```
+
+The report gives the edit time, trim readiness at Play, command dispatch time,
+and first-block delivery time. The simulated device checks that it receives
+audible PCM from the replacement.
+
 ## Perf test set and profile
 
 The timing/throughput harnesses are behind the `perf-tests` feature, so a plain

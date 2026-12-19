@@ -1,6 +1,7 @@
 //! Admission and installation of verified clip candidates from edits and history.
 use super::{Candidate, ClipDocument, Issue, PlaybackGap, delta, history, source_edits};
 use crate::{
+    audio::idle_trim::Batch,
     commands::DocumentBase,
     state::{
         AppStateInner, ClipPublication, PreviousDocument, ProjectTransaction, SourceEdit, UndoEdit,
@@ -14,6 +15,7 @@ pub(super) struct ClipInstallation {
     delta: Option<ScoreDelta>,
     ranges: Option<Vec<SourceEdit>>,
     restores_batch_base: bool,
+    idle_trims: Batch,
 }
 
 impl ProjectTransaction {
@@ -91,7 +93,7 @@ impl AppStateInner {
         transposition.map_err(|message| Issue::refusal("clip.playback", message))
     }
 
-    fn clip_score_delta(&self, next: &Candidate) -> Option<ScoreDelta> {
+    fn clip_score_delta(&self, next: &Candidate, idle_trims: &mut Batch) -> Option<ScoreDelta> {
         let current = self.authored.as_ref()?;
         (current.playback_gap.is_none()
             && next.document.playback_gap.is_none()
@@ -100,7 +102,17 @@ impl AppStateInner {
             next.score
                 .as_ref()
                 .map_or_else(ScoreDelta::default, |score| {
-                    ScoreDelta::between(&self.project, score)
+                    if self.audio.can_warm_idle_trims() {
+                        ScoreDelta::between_with_preset_changes(
+                            &self.project,
+                            score,
+                            |track, preset| {
+                                idle_trims.consider(track, preset);
+                            },
+                        )
+                    } else {
+                        ScoreDelta::between(&self.project, score)
+                    }
                 })
         })
     }
@@ -203,9 +215,10 @@ impl AppStateInner {
             }
             next.score = None;
         }
+        let mut idle_trims = Batch::default();
         let delta = (!restores_batch_base
             && (structured || local.is_some() || retains_score || formatting_only))
-            .then(|| self.clip_score_delta(&next))
+            .then(|| self.clip_score_delta(&next, &mut idle_trims))
             .flatten();
         if structured {
             self.check_clip_transposition(&next, delta.as_ref())?;
@@ -299,6 +312,7 @@ impl AppStateInner {
                 delta,
                 ranges: Some(ranges),
                 restores_batch_base,
+                idle_trims,
             },
         )))
     }
@@ -343,8 +357,9 @@ impl AppStateInner {
             .and_then(|doc| candidate.document.local_edit_from(doc))
             .map(|(_, ranges)| ranges.to_vec());
         let restores_batch_base = self.restore_clip_batch_base(&mut candidate);
+        let mut idle_trims = Batch::default();
         let delta = ((candidate.score.is_none() || ranges.is_some()) && !restores_batch_base)
-            .then(|| self.clip_score_delta(&candidate))
+            .then(|| self.clip_score_delta(&candidate, &mut idle_trims))
             .flatten();
         self.install_clip(
             candidate,
@@ -352,6 +367,7 @@ impl AppStateInner {
                 delta,
                 ranges,
                 restores_batch_base,
+                idle_trims,
             },
         )
     }
@@ -365,6 +381,7 @@ impl AppStateInner {
             delta,
             ranges,
             restores_batch_base,
+            mut idle_trims,
         } = installation;
         let Candidate {
             mut document,
@@ -398,6 +415,11 @@ impl AppStateInner {
             ranges,
             duration_seconds,
         });
+        // A removed lane or unscoped publication can make queued presets obsolete.
+        if delta.as_ref().is_none_or(|delta| !delta.removed.is_empty()) {
+            idle_trims.invalidate();
+        }
+        self.audio.warm_idle_trims(idle_trims);
         previous
     }
     pub(in crate::state) fn restore_clip_level(

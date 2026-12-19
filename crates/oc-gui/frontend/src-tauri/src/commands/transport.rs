@@ -826,6 +826,7 @@ fn play_with_take_policy(
         if !starting_take {
             inner.audio.refuse_during_take("starting playback again")?;
         }
+        inner.audio.retire_idle_trims();
     }
     let prepared = prepare_clap_playback(state)?;
     let resource_root = prepared

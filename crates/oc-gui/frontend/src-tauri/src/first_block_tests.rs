@@ -1038,6 +1038,124 @@ fn review_fresh_project_first_block() {
     }
 }
 
+#[test]
+#[ignore = "load-sensitive; run in a fresh process with --ignored --nocapture"]
+fn review_first_block_after_clip_preset_replace() {
+    use crate::{commands, state::AppState, state::clip_document::Candidate};
+    use oc_dsl::authored::ClipContent;
+    use serde_json::json;
+    use tauri::Manager;
+    use tauri::async_runtime::block_on;
+
+    let idle_ms = std::env::var("OCP_PRESET_REPLACE_IDLE_MS")
+        .map_or(0, |value| value.parse::<u64>().expect("idle delay in ms"));
+    let control = std::env::var("OCP_PRESET_REPLACE_CONTROL").as_deref() == Ok("1");
+    let showcase = include_str!("../../../../../examples/opensynth_showcase.ocp");
+    let (_, pad) = showcase.split_once("@preset glass_pad\n").unwrap();
+    let (pad, _) = pad.split_once("@preset pulse_pluck").unwrap();
+    // Only the replacement preset produces sound, so stale playback fails.
+    let source = format!(
+        r#"@preset glass_pad
+{pad}@preset silent | source: builtin, plugin: "builtin.open_synth"
+  effects:
+    - gain: factor=0
+@clip phrase
+  - keys | preset: silent
+    A4 w
+@track keys
+  clip: phrase [0 - 4]
+"#
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::with_audio_backend(fake_backend());
+    {
+        let mut inner = state.lock_inner();
+        inner.audio.sample_rate = 48_000;
+        inner.audio.soundfont_path = None;
+        commands::install_clip_project(
+            &mut inner,
+            dir.path().join("Preset Replace.ocp"),
+            Candidate::parse(source).unwrap(),
+            true,
+        )
+        .unwrap();
+        let inner = &mut *inner;
+        if !control {
+            inner
+                .audio
+                .enable_idle_trims(tauri::async_runtime::handle());
+        }
+        inner.audio.preload_opened_project(&inner.project);
+        assert!(wait_warm(&inner.audio));
+    }
+    let app = tauri::test::mock_builder()
+        .manage(state)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+    let state = app.state::<AppState>();
+    let request = {
+        let inner = state.lock_inner();
+        let project = &inner.authored.as_ref().unwrap().project;
+        let clip = &project.clips[0];
+        let ClipContent::Instrument(score) = &clip.content else {
+            panic!("expected an instrument clip");
+        };
+        serde_json::from_value(json!({
+            "base": commands::DocumentBase::capture(&inner),
+            "scope": "linked",
+            "placement_id": project.tracks[0].placements[0].id,
+            "clip_id": clip.id,
+            "instrument_id": score.instruments[0].id,
+            "from_preset_id": project.presets.iter().find(|p| p.name == "silent").unwrap().id,
+            "preset_id": project.presets.iter().find(|p| p.name == "glass_pad").unwrap().id
+        }))
+        .unwrap()
+    };
+
+    let edit = Instant::now();
+    block_on(commands::clip_replace_preset(request, app.state())).unwrap();
+    let edit_ms = edit.elapsed().as_secs_f64() * 1_000.0;
+    if idle_ms != 0 {
+        std::thread::sleep(Duration::from_millis(idle_ms));
+    }
+    let trim_ready = {
+        let inner = state.lock_inner();
+        let preset = &inner.project.presets[0];
+        assert!(oc_engine::loudness::can_prepare_in_parallel(preset));
+        oc_engine::loudness::ready_native_trim(preset).is_some()
+    };
+    assert!(
+        !control || !trim_ready,
+        "control must reach Play with a cold trim"
+    );
+    let pressed = Instant::now();
+    block_on(commands::transport_play(app.handle().clone())).unwrap();
+    let dispatch_ms = pressed.elapsed().as_secs_f64() * 1_000.0;
+    let trace = transport_trace(&state.lock_inner().audio).expect("playback must stream");
+    let first = wait_delivered(&trace);
+    let observed_ms = pressed.elapsed().as_secs_f64() * 1_000.0;
+    let first_block_ms = first.latency_ms.expect("first block delivery timestamp");
+    let mut samples = Samples::default();
+    samples.push(first);
+    assert_streams("clip_preset_replace", &samples);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.lock_inner().audio.simulated_output_heard_peak() <= 0.0001 {
+        assert!(
+            Instant::now() < deadline,
+            "the replacement preset never played"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    eprintln!(
+        "[first-block] clip_preset_replace control={control} idle_ms={idle_ms} \
+         trim_ready={trim_ready} edit_ms={edit_ms:.2} \
+         dispatch_ms={dispatch_ms:.2} first_block_ms={first_block_ms:.2} \
+         command_to_observation_ms={observed_ms:.2} audible_ms={:.2}",
+        pressed.elapsed().as_secs_f64() * 1_000.0
+    );
+}
+
 /// Open a project from `OCP_STREAM_PROJECT`, press Play at once and keep the
 /// simulated device running for `OCP_STREAM_SECONDS` (default 40): the time
 /// to the first block, when the last background instrument joins, and how

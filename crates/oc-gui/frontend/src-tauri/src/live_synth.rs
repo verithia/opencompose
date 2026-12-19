@@ -9,7 +9,7 @@ use oc_synth::synth::{LiveParameterLayout, MpeConfig, OpenSynth, SynthPatch};
 
 pub(crate) use oc_synth::synth::load_project_patch as patch;
 
-static CALIBRATION_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+pub(crate) static CALIBRATION_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static WARM_CALIBRATION_GENERATION: AtomicU64 = AtomicU64::new(0);
 const CALIBRATION_PENDING: u64 = f64::NAN.to_bits();
 const CALIBRATION_RETIRED: u64 = u64::MAX;

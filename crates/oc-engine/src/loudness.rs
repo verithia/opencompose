@@ -12,7 +12,7 @@
 //! parameters but differ by an effect are measured separately.
 
 use oc_dsl::ast::{BaseDuration, Duration, NoteEvent, ParamValue, Pitch, PresetDef, Project};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,10 +52,28 @@ const LOW_CUTOFF_HZ: f64 = 500.0;
 /// At or above this cutoff the figure stays where it is.
 const MID_CUTOFF_HZ: f64 = 1_200.0;
 
-/// Trims already decided, keyed by the whole preset's content.
 type TrimKey = [u8; 16];
-type TrimCache = Mutex<HashMap<TrimKey, Arc<OnceLock<Option<f64>>>>>;
+type TrimCache = Mutex<TrimEntries>;
 static TRIMS: LazyLock<TrimCache> = LazyLock::new(TrimCache::default);
+
+#[derive(Default)]
+struct TrimEntries {
+    entries: HashMap<TrimKey, Arc<OnceLock<Option<f64>>>>,
+    // Only successful initializers enqueue their key, once their value is
+    // visible to waiters. In-flight entries never enter the eviction order.
+    completed: VecDeque<TrimKey>,
+}
+
+impl TrimEntries {
+    fn retain_completed(&mut self, key: TrimKey) {
+        if self.completed.len() == usize::from(TRIM_CACHE_SLOTS)
+            && let Some(oldest) = self.completed.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.completed.push_back(key);
+    }
+}
 
 // Bump for changes to the on-disk record format.
 const TRIM_CACHE_VERSION: &str = "1";
@@ -64,9 +82,8 @@ const TRIM_CACHE_SLOTS: u16 = 512;
 
 /// Trim in dB that the preset's instrument applies to its master gain.
 ///
-/// The first call for a preset content renders the probe and caches the
-/// result for the process; later calls are a lookup. A preset that is not
-/// OpenSynth is left alone.
+/// Look up the preset's trim or render its probe on a cache miss.
+/// A preset that is not OpenSynth is left alone.
 pub fn trim_db(preset: &PresetDef) -> f64 {
     trim_db_at(preset, None)
 }
@@ -78,7 +95,32 @@ pub fn ready_native_trim(preset: &PresetDef) -> Option<f64> {
         return None;
     }
     let key = preset_key(preset);
-    TRIMS.try_lock().ok()?.get(&key)?.get().copied().flatten()
+    TRIMS
+        .try_lock()
+        .ok()?
+        .entries
+        .get(&key)?
+        .get()
+        .copied()
+        .flatten()
+}
+
+/// Return the identity of an eligible native calibration that might need work.
+/// A busy cache admits the candidate to the bounded queue. The render path
+/// checks ownership again before it starts a probe.
+pub fn pending_native_trim_key(preset: &PresetDef) -> Option<[u8; 16]> {
+    pending_native_trim_key_in(&TRIMS, preset)
+}
+
+fn pending_native_trim_key_in(cache: &TrimCache, preset: &PresetDef) -> Option<TrimKey> {
+    if !can_prepare_in_parallel(preset) {
+        return None;
+    }
+    let key = preset_key(preset);
+    let claimed = cache
+        .try_lock()
+        .is_ok_and(|cache| cache.entries.contains_key(&key));
+    (!claimed).then_some(key)
 }
 
 fn trim_db_at(preset: &PresetDef, resource_root: Option<&Path>) -> f64 {
@@ -109,20 +151,31 @@ fn memoized_trim(
     let entry = cache
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+        .entries
         .entry(key)
         .or_default()
         .clone();
     // Independent presets can render in parallel. A second request for this
     // preset waits on its own result without holding the map lock.
-    let result = *entry.get_or_init(calculate);
+    let mut initialized = false;
+    let result = *entry.get_or_init(|| {
+        initialized = true;
+        calculate()
+    });
     if result.is_none() {
-        let mut entries = cache.lock().unwrap_or_else(|error| error.into_inner());
-        if entries
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if cache
+            .entries
             .get(&key)
             .is_some_and(|current| Arc::ptr_eq(current, &entry))
         {
-            entries.remove(&key);
+            cache.entries.remove(&key);
         }
+    } else if initialized {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain_completed(key);
     }
     result
 }
@@ -240,6 +293,7 @@ impl<'a> TrimQueue<'a> {
             if TRIMS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .entries
                 .contains_key(&key)
             {
                 continue;
@@ -505,6 +559,50 @@ mod tests {
     }
 
     #[test]
+    fn pending_native_trim_skips_claimed_and_completed_keys() {
+        let preset = preset("output.gain: 0.03294718");
+        let key = preset_key(&preset);
+        let cache = TrimCache::default();
+        assert_eq!(pending_native_trim_key_in(&cache, &preset), Some(key));
+
+        let entry = Arc::new(OnceLock::new());
+        let mut entries = cache.lock().unwrap();
+        entries.entries.insert(key, Arc::clone(&entry));
+        assert_eq!(pending_native_trim_key_in(&cache, &preset), Some(key));
+        drop(entries);
+
+        assert!(pending_native_trim_key_in(&cache, &preset).is_none());
+        entry.set(Some(-2.5)).unwrap();
+        assert!(pending_native_trim_key_in(&cache, &preset).is_none());
+    }
+
+    #[test]
+    fn completed_trim_retention_is_bounded_in_completion_order() {
+        let cache = TrimCache::default();
+        let oldest = 0u128.to_le_bytes();
+        let limit = u128::from(TRIM_CACHE_SLOTS);
+        for index in 0..limit {
+            memoized_trim(&cache, index.to_le_bytes(), || Some(0.0));
+        }
+        assert_eq!(
+            memoized_trim(&cache, oldest, || panic!("cache hit rendered again")),
+            Some(0.0)
+        );
+        memoized_trim(&cache, limit.to_le_bytes(), || Some(1.0));
+        {
+            let cache = cache.lock().unwrap();
+            assert_eq!(cache.completed.len(), usize::from(TRIM_CACHE_SLOTS));
+            assert_eq!(cache.entries.len(), usize::from(TRIM_CACHE_SLOTS));
+            assert!(!cache.entries.contains_key(&oldest));
+        }
+        assert_eq!(memoized_trim(&cache, oldest, || Some(2.0)), Some(2.0));
+        assert_eq!(
+            cache.lock().unwrap().entries.len(),
+            usize::from(TRIM_CACHE_SLOTS)
+        );
+    }
+
+    #[test]
     fn concurrent_calibration_reuses_the_same_probe_and_allows_independent_work() {
         use std::sync::mpsc::channel;
         use std::time::Duration;
@@ -524,6 +622,14 @@ mod tests {
                 })
             });
             start.recv_timeout(Duration::from_secs(5)).unwrap();
+            for index in 3..=u128::from(TRIM_CACHE_SLOTS) + 3 {
+                memoized_trim(cache, index.to_le_bytes(), || Some(0.0));
+            }
+            {
+                let cache = cache.lock().unwrap();
+                assert_eq!(cache.entries.len(), usize::from(TRIM_CACHE_SLOTS) + 1);
+                assert!(cache.entries[&key].get().is_none());
+            }
             let repeated = scope
                 .spawn(move || memoized_trim(cache, key, || panic!("the same probe ran twice")));
             scope.spawn(move || {
@@ -627,7 +733,7 @@ mod tests {
         let keys = unique.map(preset_key);
         {
             let trims = TRIMS.lock().unwrap();
-            assert!(keys.iter().all(|key| !trims.contains_key(key)));
+            assert!(keys.iter().all(|key| !trims.entries.contains_key(key)));
         }
         let workers = crate::render_parallel::RenderWorkerOptions::new(
             std::num::NonZeroUsize::new(2).unwrap(),
@@ -637,7 +743,14 @@ mod tests {
             workers,
         );
         let trims = TRIMS.lock().unwrap();
-        let actual = keys.map(|key| trims[&key].get().copied().flatten().unwrap().to_bits());
+        let actual = keys.map(|key| {
+            trims.entries[&key]
+                .get()
+                .copied()
+                .flatten()
+                .unwrap()
+                .to_bits()
+        });
         assert_eq!(actual, expected);
     }
 
