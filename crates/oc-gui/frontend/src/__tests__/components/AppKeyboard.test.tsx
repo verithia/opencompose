@@ -3,7 +3,7 @@
  * Tests that global shortcuts (Ctrl+Z, Space, etc) are handled.
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, fireEvent } from "@solidjs/testing-library";
+import { render, fireEvent, waitFor } from "@solidjs/testing-library";
 import { invokeMock, makeSavedFile, makeSnapshot, makeTrack, TRANSPORT_PLAYING, TRANSPORT_STOPPED, expectInvoked, saveDialogMock } from "../setup";
 import { store } from "../../stores/project";
 import { panelStore } from "../../stores/panels";
@@ -55,6 +55,26 @@ beforeEach(async () => {
   panelStore.closeBottom();
   panelStore.setActiveRegion("timeline");
   store.setSelectedPresetName(null);
+});
+
+it("shows the selected authored placement and row in the status bar", async () => {
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0 });
+  const snapshot = {
+    ...makeSnapshot(), document_start: 3, revision: 1, content_epoch: 1,
+    authored: { playback_gap: null, project: {
+      buses: [], clips: [{ id: 1, name: "Tone", content: { Sample: { sample: "tone.wav" } } }],
+      tracks: [{ id: 2, name: "Samples", placements: [
+        { id: 3, name: "First", pass: { start: at(1), end: at(2) }, content: { Shared: { id: 1, name: "Tone" } } },
+        { id: 4, name: "Second", pass: { start: at(2), end: at(3) }, content: { Shared: { id: 1, name: "Tone" } } },
+      ] }],
+    } },
+  };
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation((cmd, args) => cmd === "get_project" ? Promise.resolve(snapshot) : fallback(cmd, args));
+  const view = render(() => <App />);
+  await waitFor(() => expect(store.authoredClipUses().byPlacement.has(4)).toBe(true));
+  expect(store.selectPlacement(4)).toBe(true);
+  expect(view.container.querySelector(".status-chip.selected")).toHaveTextContent("Samples / Second");
 });
 
 describe("App keyboard shortcuts", () => {

@@ -122,14 +122,10 @@ export default function App() {
 
   const statusProject = () => store.authored()?.project ?? store.project;
   const statusSelection = createMemo(() => {
-    const doc = store.authored();
-    if (doc) {
+    if (store.authored()) {
       const selected = store.selectedPlacementId();
-      for (const row of store.authoredRows()) {
-        const placement = row.placements.find(p => p.id === selected);
-        if (placement) return row.name + " / " + placement.label;
-      }
-      return i18n.t("status.noSelection");
+      const use = selected === null ? undefined : store.authoredClipUses().byPlacement.get(selected);
+      return use ? use.row.name + " / " + use.item.label : i18n.t("status.noSelection");
     }
     const track = store.selectedTrack();
     const pattern = store.selectedPattern();

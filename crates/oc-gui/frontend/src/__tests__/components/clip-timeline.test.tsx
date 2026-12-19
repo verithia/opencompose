@@ -252,6 +252,29 @@ it("keeps Space on transport after pointer selection and zoom but respects keybo
   }
 });
 
+it("previews a row from its earliest unmuted placement, regardless of authored order", () => {
+  const project = snapshot.authored.project;
+  const [row, empty] = project.tracks;
+  const at = (bar: number) => ({ bar, beat: 1, subdivision: 0, authored: bar + ":1" });
+  const [first, next] = row.placements;
+  const updated = {
+    ...snapshot, revision: 2, content_epoch: 2,
+    authored: { ...snapshot.authored, project: { ...project, tracks: [
+      { ...row, placements: [
+        { ...first, pass: { start: at(3), end: at(4) } },
+        { ...next, pass: { start: at(2), end: at(3) } },
+        { ...first, id: 10, muted: true },
+      ] }, empty,
+    ] } },
+  };
+  expect(store.applyExternalSnapshot(updated)).toBe(true);
+  const preview = vi.spyOn(store, "previewAuthored").mockImplementation(() => undefined);
+  render(() => <ClipTimeline />);
+  expect(screen.getByRole("button", { name: "Empty · Preview" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Opening · Preview" }));
+  expect(preview).toHaveBeenCalledWith({ kind: "track", id: 5 }, 4, "Opening");
+});
+
 it("auditions stable authored placement and row IDs through the same paused handoff", async () => {
   const regular = invokeMock.getMockImplementation()!;
   invokeMock.mockImplementation(async (cmd, args) => {

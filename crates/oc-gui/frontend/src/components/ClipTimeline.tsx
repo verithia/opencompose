@@ -323,8 +323,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     !!store.dslDraft() || store.clipEditBlocked(owner);
   const header = (track: number, control = ".clip-row-button") =>
     viewport.querySelector<HTMLElement>(`[data-clip-row="${track}"] ${control}`);
-  const previewOrigin = (placements: readonly ClipRowPlacement[]) => placements.reduce((start, placement) =>
-    placement.muted || placement.kind === "automation" ? start : Math.min(start, placement.start), Infinity);
+  const canPreviewPlacement = (placement: ClipRowPlacement) =>
+    !placement.muted && placement.kind !== "automation" && Number.isFinite(placement.start);
   const previewBlocked = () => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending;
   function muteOthersAction(row: ClipRow, current: () => boolean): ContextMenuItem {
     const checked = isIsolated(row.id);
@@ -354,8 +354,11 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
         generation === store.documentIdentity().generation && revision === store.documentRevision())],
     });
   }
-  function previewTrack(row: ClipRow, origin: number) {
-    if (previewBlocked() || row.muted || !Number.isFinite(origin)) return;
+  function previewTrack(row: ClipRow) {
+    if (previewBlocked() || row.muted) return;
+    const origin = row.placements.reduce((start, placement) =>
+      canPreviewPlacement(placement) ? Math.min(start, placement.start) : start, Infinity);
+    if (!Number.isFinite(origin)) return;
     viewport.focus({ preventScroll: true });
     void store.previewAuthored({ kind: "track", id: row.id }, origin, row.name);
   }
@@ -550,7 +553,6 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
     };
     const menu = { x, y, className: "timeline-label-menu", keepActiveVisible: true };
     if (!p) {
-      const origin = previewOrigin(row.placements);
       openContextMenu({ ...menu, items: [
         { type: "heading", label: row.name }, ...labels, muteOthersAction(row, current), { type: "separator" },
         { label: t("resources.newClip"), disabled: blocked() || !Number.isFinite(cursor()), onSelect: () => {
@@ -562,8 +564,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
         { label: t("arrangement.insertTrackAfter"), disabled: blocked(), onSelect: () => {
           if (current()) void addTrack({ kind: "after", track: row.id }, opener);
         } },
-        { label: t("tooltip.preview"), disabled: row.muted || !Number.isFinite(origin),
-          onSelect: () => preview({ kind: "track", id: row.id }, origin, row.name) },
+        { label: t("tooltip.preview"), disabled: row.muted || !row.placements.some(canPreviewPlacement),
+          onSelect: () => { if (current()) previewTrack(row); } },
       ] });
       return;
     }
@@ -721,7 +723,7 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
           });
           const muted = createMemo(() => row().muted);
           const name = createMemo(() => row().name);
-          const trackPreviewStart = createMemo(() => previewOrigin(placements()));
+          const trackCanPreview = createMemo(() => !muted() && placements().some(canPreviewPlacement));
           const previewAction = createMemo(() => store.authoredPreviewAction({ kind: "track", id }));
           const previewLabel = () => t(previewAction() === "pause" ? "tooltip.previewPause"
             : previewAction() === "resume" ? "tooltip.previewResume" : "tooltip.preview");
@@ -789,8 +791,8 @@ export function ClipTimeline(props: { cursorLayer?: HTMLElement } = {}) {
                 <span title={name()}>{name()}</span>
               </button>
               <button type="button" aria-label={name() + " · " + previewLabel()}
-                aria-pressed={previewAction() === "pause"} disabled={previewBlocked() || muted() || !Number.isFinite(trackPreviewStart())}
-                onClick={() => previewTrack(row(), trackPreviewStart())} {...useTooltip(previewLabel)}>
+                aria-pressed={previewAction() === "pause"} disabled={previewBlocked() || !trackCanPreview()}
+                onClick={() => previewTrack(row())} {...useTooltip(previewLabel)}>
                 {previewAction() === "pause" ? "Ⅱ" : "▸"}
               </button>
               <button type="button" data-track-action="mute" data-isolated={isIsolated(id) || undefined}
