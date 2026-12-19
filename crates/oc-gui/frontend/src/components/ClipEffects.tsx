@@ -6,6 +6,7 @@ import type { ClipEditTarget, ClipScope, EffectAction, EffectSetting } from "../
 import { port } from "../utils/clipInfo";
 import { clipEffectName, isNamedPort, type ClipEffect, type Output, type Preset } from "../utils/clipMusic";
 import { ParameterKnob } from "./ParameterKnob";
+import { useContextMenuTrigger, type ContextMenuItem } from "./ContextMenu";
 
 const t = i18n.t;
 const attribute = (effect: ClipEffect, name: string) =>
@@ -14,7 +15,10 @@ const attribute = (effect: ClipEffect, name: string) =>
 export function ClipEffects(props: {
   output: Output; preset?: Preset; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; target: ClipEditTarget; fxScope: ClipScope; setFxScope: (scope: ClipScope) => void;
   disabled: (owner?: DraftReader) => boolean;
-  capture: (scope: ClipEditTarget["scope"], owner?: DraftReader) => (action: EffectAction) => Promise<boolean>;
+  capture: (scope: ClipEditTarget["scope"], owner?: DraftReader) => {
+    available: () => boolean;
+    apply: (action: EffectAction) => Promise<boolean>;
+  };
 }) {
   const scope = () => props.target.scope === "definition" ? "definition" : props.fxScope;
   const preset = () => props.preset;
@@ -70,17 +74,36 @@ export function ClipEffects(props: {
           const expectedScope = scope();
           const commit = props.capture(expectedScope, owner);
           const presetId = preset()!.id!;
-          return (setting: EffectSetting) => {
-            if (expectedScope !== scope() || props.disabled(owner)) return false;
-            return commit({ kind: "effect", preset_id: presetId, effect_id: effect.id!, setting });
+          const sameScope = () => expectedScope === scope() && !props.disabled(owner);
+          return {
+            available: () => sameScope() && commit.available(),
+            apply: (setting: EffectSetting) => {
+              if (!sameScope()) return false;
+              return commit.apply({ kind: "effect", preset_id: presetId, effect_id: effect.id!, setting });
+            },
           };
         };
-        return <div class="cr-fx-slot">
+        const menu = useContextMenuTrigger(() => {
+          if (blocked() || !editable(effect)) return;
+          const { available, apply } = capture();
+          const range = factor(effect);
+          const items: ContextMenuItem[] = [{
+            label: t("menu.effect.bypass"), checked: bypass, checkType: "checkbox",
+            onSelect: () => { void apply({ kind: "bypass", value: !bypass }); },
+          }];
+          if (range) items.push({
+            label: t("plugin.panel.reset"), hint: String(range.default),
+            disabled: (attribute(effect, "factor")?.Number ?? range.default) === range.default,
+            onSelect: () => { void apply({ kind: "factor", value: range.default }); },
+          });
+          return { ariaLabel: name(), available, items: () => items };
+        });
+        return <div class="cr-fx-slot" {...menu}>
           <span>{name()}</span>
           <Show when={editable(effect)}>
             <button type="button" disabled={blocked()} aria-pressed={bypass}
-              aria-label={t("menu.effect.bypass") + " · " + name()}
-              onClick={() => void capture()({ kind: "bypass", value: !bypass })}>
+              aria-label={t("menu.effect.bypass") + " · " + name()} aria-keyshortcuts="Shift+F10 ContextMenu"
+              onClick={() => void capture().apply({ kind: "bypass", value: !bypass })}>
               {bypass ? t("effects.bypassed") : t("menu.effect.bypass")}
             </button>
             <Show when={factor(effect)}>{range =>
@@ -91,7 +114,7 @@ export function ClipEffects(props: {
                     curve: "linear", accepts: { kind: "within", min: range().min, max: range().max } }}
                   disabled={false} draftBlocked={props.disabled} interruptOn={scope}
                   capture={owner => {
-                    const apply = capture(owner);
+                    const { apply } = capture(owner);
                     return value => value === undefined ? undefined : apply({ kind: "factor", value });
                   }} />
               </div>
@@ -104,7 +127,7 @@ export function ClipEffects(props: {
           <Show when={findDevice(devicesCatalog(), device)}>{entry =>
             <button type="button" disabled={blocked()} onClick={() => {
               if (blocked()) return;
-              void props.capture(scope())({ kind: "append_effect", preset_id: preset()!.id!, device });
+              void props.capture(scope()).apply({ kind: "append_effect", preset_id: preset()!.id!, device });
             }}>{t("clipEditor.fxAppend", { name: entry().name })}
               {device === "compression" ? " · " + t("effects.bypassed") : ""}</button>
           }</Show>

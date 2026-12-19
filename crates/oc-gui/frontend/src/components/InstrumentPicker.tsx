@@ -49,7 +49,8 @@ const selectedTarget = (placement: number | null, clip: number) =>
 // to the same request, even if another panel selects a placement meanwhile.
 export function createInstrumentPicker(added: (placement: number) => void, editedDefinition?: () => void) {
   const [target, setTarget] = createSignal<Target>();
-  const blocked = () => terminalEditing() || store.documentLoadPending || !!store.dslDraft() || store.loading() || store.clipEditBlocked();
+  const blocked = () => terminalEditing() || store.documentLoadPending || store.documentDecisionActive() ||
+    !!store.dslDraft() || store.loading() || store.clipEditBlocked();
   function open(id: number, scope?: ClipScope, replace?: Part) {
     if (blocked() || dialogOpen() || store.selectedPlacementId() !== id) return false;
     const item = locate(id);

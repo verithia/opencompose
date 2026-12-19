@@ -6,7 +6,7 @@ import { editorShortcutTarget } from "../stores/commands";
 import { commandAriaKeyShortcuts, commandBindingLabel } from "../stores/keymap";
 import { sampleCredentialsChanged } from "../stores/sampleCredentials";
 import {
-  closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
+  captureResourceDocument, closeNewClip, createResourceClip, defaultResourceTarget, dragResource, endResourceDrag, importResourceSample,
   initializeResources, newClipRequest, openNewClip, openProviderSearch, openResourceClip, placeResource, recentResourceSamples,
   resourcesBlocked,
   type ClipResource,
@@ -18,6 +18,7 @@ import { store } from "../stores/project";
 import { clipInk } from "../utils/clipRows";
 import type { Level } from "../utils/clipMusic";
 import { ClipKindIcon, type ClipKind } from "./ClipKindIcon";
+import { useContextMenuTrigger, type ContextMenuItem } from "./ContextMenu";
 import { useDialogFocus } from "./dialogFocus";
 import { useTopmostEscape } from "./modalEscape";
 import "./ResourcesPanel.css";
@@ -113,15 +114,47 @@ function ResourceRow(props: {
     if (item.kind !== "clip") return;
     return clipInk(store.preferredClipUse(item.clipId), store.authoredClipDefinitions().get(item.clipId)?.color);
   });
+  const { onKeyDown: menuKeyDown, ...menuTrigger } = useContextMenuTrigger(() => {
+    if (resourcesBlocked()) return;
+    const documentCurrent = captureResourceDocument();
+    const item = props.item;
+    const clipId = item.kind === "clip" ? item.clipId : undefined;
+    const placement = clipId === undefined ? undefined : store.preferredClipUse(clipId)?.item.id;
+    const available = () => documentCurrent() && !resourcesBlocked();
+    const canPlace = () => item.kind === "sample" || (props.draggable !== false && store.authoredClipDefinitions().has(item.clipId));
+    return {
+      ariaLabel: item.label, available,
+      items: (opener: HTMLElement): ContextMenuItem[] => {
+        const current = () => available() && opener.isConnected && !opener.closest("[hidden]");
+        const items: ContextMenuItem[] = [];
+        if (clipId !== undefined) {
+          items.push({ label: t("clipEditor.open"), onSelect: () => { if (current()) openClip(); } });
+          if (placement !== undefined) items.push({
+            label: t("resources.showInTimeline"), onSelect: () => {
+              if (current() && store.selectPlacement(placement)) {
+                window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id: placement } }));
+              }
+            },
+          });
+        }
+        if (canPlace()) items.push({ label: t("resources.placeAtPlayhead"), onSelect: () => {
+          if (current() && canPlace()) void placeResource(item, defaultResourceTarget());
+        } });
+        return items;
+      },
+    };
+  });
   const row = <button type="button" class="resource-list-row" disabled={resourcesBlocked()}
+    {...menuTrigger} aria-haspopup="menu"
     style={{ "--resource-ink": ink() }}
     aria-label={props.item.label + ", " + props.detail} aria-pressed={props.selection.selected() === key()}
-    aria-keyshortcuts={props.item.kind === "clip" ? "Enter" : undefined}
+    aria-keyshortcuts={props.item.kind === "clip" ? "Enter Shift+F10" : "Shift+F10"}
     draggable={props.draggable !== false && !resourcesBlocked()} title={props.item.label + " · " + props.detail}
     onDragStart={event => props.draggable === false ? event.preventDefault() : dragResource(event, props.item)}
     onDragEnd={endResourceDrag} onClick={() => props.selection.select(key())} onDblClick={openClip}
     onKeyDown={event => {
-      if (event.key !== "Enter" || props.item.kind !== "clip") return;
+      menuKeyDown(event);
+      if (event.defaultPrevented || event.key !== "Enter" || props.item.kind !== "clip") return;
       event.preventDefault();
       if (!event.repeat) openClip();
     }}>
@@ -216,17 +249,37 @@ function ProviderResources(props: { query: string }) {
       // settings; a market the app cannot search stays listed but inert.
       const searchable = () => provider.available && provider.search;
       const configurable = () => !searchable() && provider.requires_key;
+      const command = () => searchable() ? "search" : configurable() ? "settings" : undefined;
       const detail = () => searchable() ? provider.license : provider.requires_key
         ? t("sample.source.needsKey", { provider: provider.label })
         : t("sample.source.unavailable", { provider: provider.label });
+      const activate = (action: ReturnType<typeof command>, opener: HTMLElement) => {
+        if (action === "search") openProviderSearch(provider.id, opener);
+        else if (action === "settings") preferencesUi.openOn("sources", undefined, opener);
+      };
+      const menuTrigger = useContextMenuTrigger(() => {
+        const action = command();
+        if (!action || providers.loading || resourcesBlocked()) return;
+        const credentials = sampleCredentialsChanged();
+        const available = () => !resourcesBlocked() && !providers.loading && sampleCredentialsChanged() === credentials
+          && matching().includes(provider) && command() === action;
+        return {
+          ariaLabel: provider.label, available,
+          items: (opener: HTMLElement) => [{
+            label: t(action === "search" ? "resources.searchProvider" : "resources.configureProvider"),
+            onSelect: () => {
+              if (available() && opener.isConnected && !opener.closest("[hidden]")) activate(action, opener);
+            },
+          }],
+        };
+      });
       return <button type="button" class="resource-list-row resource-provider" data-provider={provider.id}
+        {...menuTrigger} aria-haspopup={searchable() || configurable() ? "menu" : undefined}
+        aria-keyshortcuts={searchable() || configurable() ? "Shift+F10" : undefined}
         data-state={searchable() ? "ready" : configurable() ? "needs-setup" : "unavailable"}
         disabled={!searchable() && !configurable()} draggable={false}
         aria-label={provider.label + ", " + detail()} title={provider.label + " · " + detail()}
-        onClick={event => {
-          if (searchable()) openProviderSearch(provider.id, event.currentTarget);
-          else if (configurable()) preferencesUi.openOn("sources", undefined, event.currentTarget);
-        }}>
+        onClick={event => activate(command(), event.currentTarget)}>
         <ResourceDetails kind="provider" label={provider.label} detail={detail()} />
       </button>;
     }}</For>

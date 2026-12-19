@@ -57,7 +57,7 @@ export const openProviderSearch = (provider: string, from?: HTMLElement) => setP
 export const closeProviderSearch = () => setProviderSearch(undefined);
 export const endResourceDrag = () => setDrag(undefined);
 
-function documentGuard() {
+export function captureResourceDocument() {
   const stamp = store.clockTarget();
   return () => {
     const now = store.clockTarget();
@@ -81,7 +81,7 @@ export function dragResource(event: DragEvent, resource: ClipResource) {
   }
   event.dataTransfer.effectAllowed = "copy";
   event.dataTransfer.setData("application/x-opencompose-resource", resource.kind);
-  setDrag({ resource, current: documentGuard() });
+  setDrag({ resource, current: captureResourceDocument() });
 }
 
 export function defaultResourceTarget(): PlacementTarget {
@@ -92,7 +92,7 @@ export function defaultResourceTarget(): PlacementTarget {
 
 export function openNewClip(target: Partial<PlacementTarget> = {}) {
   if (resourcesBlocked() || dialogOpen()) return;
-  setNewClip({ target: { ...defaultResourceTarget(), ...target }, current: documentGuard() });
+  setNewClip({ target: { ...defaultResourceTarget(), ...target }, current: captureResourceDocument() });
 }
 
 export function openResourceClip(clipId: number) {

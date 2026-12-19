@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, untrack, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { i18n } from "../stores/i18n";
+import { hasClipDraft } from "../stores/documentAdmission";
 import { useTooltip } from "./Tooltip";
 
 import type { ContextMenuItem } from "../types/contextMenu";
@@ -14,6 +15,8 @@ export interface ContextMenuOptions {
   /** Keep keyboard navigation in long, expanding menus visible. */
   keepActiveVisible?: boolean;
   ariaLabel?: string;
+  /** Dismiss when the menu's captured target stops accepting actions. */
+  available?: () => boolean;
 }
 
 interface OpenMenu extends ContextMenuOptions {
@@ -28,6 +31,8 @@ interface MenuPosition {
 }
 
 const MARGIN = 8;
+const triggerAttribute = "data-context-menu-trigger";
+const editableControl = "input, select, textarea, [contenteditable]";
 let nextMenuId = 0;
 const [openMenu, setOpenMenu] = createSignal<OpenMenu | null>(null);
 
@@ -36,7 +41,52 @@ export function openContextMenu(options: ContextMenuOptions) {
   const opener = active instanceof HTMLElement && active.closest(".context-menu")
     ? openMenu()?.opener ?? null
     : active instanceof HTMLElement ? active : null;
-  setOpenMenu({ ...options, opener, id: ++nextMenuId });
+  const id = ++nextMenuId;
+  setOpenMenu({ ...options, opener, id });
+  return () => {
+    if (openMenu()?.id === id) closeContextMenu(false);
+  };
+}
+
+/** Bind a row's menu to its enabled buttons and retire it with the captured edit target. */
+export function useContextMenuTrigger(capture: () => {
+  ariaLabel: string;
+  available: () => boolean;
+  items: (opener: HTMLElement) => ContextMenuItem[];
+} | undefined) {
+  let retire: (() => void) | undefined;
+  onCleanup(() => retire?.());
+
+  function open(event: (MouseEvent | KeyboardEvent) & { currentTarget: HTMLElement }) {
+    if (event.defaultPrevented || !(event.target instanceof Element) ||
+      !event.currentTarget.contains(event.target) || event.target.closest(editableControl)) return;
+    const keyboard = event instanceof KeyboardEvent;
+    if (keyboard && (event.repeat || event.isComposing || event.altKey || event.ctrlKey || event.metaKey ||
+      (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)))) return;
+    const button = event.target.closest<HTMLButtonElement>("button");
+    if (button?.matches(":disabled") || event.target.closest('[aria-disabled="true"]')) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    const opener = button ?? Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"))
+      .find(candidate => !candidate.closest('[aria-disabled="true"]'));
+    if (!opener || !event.currentTarget.contains(opener)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const menu = capture();
+    if (!menu || !menu.available()) return;
+    opener.focus({ preventScroll: true });
+    const rect = opener.getBoundingClientRect();
+    retire = openContextMenu({
+      x: keyboard || (event.clientX === 0 && event.clientY === 0) ? rect.left : event.clientX,
+      y: keyboard || (event.clientX === 0 && event.clientY === 0) ? rect.bottom : event.clientY,
+      ariaLabel: menu.ariaLabel,
+      items: menu.items(opener),
+      available: menu.available,
+    });
+  }
+  return { [triggerAttribute]: "", onContextMenu: open, onKeyDown: open };
 }
 
 export function closeContextMenu(restoreFocus = true) {
@@ -190,6 +240,26 @@ export function ContextMenuLayer(): JSX.Element {
   let element: HTMLDivElement | undefined;
   const [position, setPosition] = createSignal<MenuPosition | null>(null);
   const [activeKey, setActiveKey] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    const current = openMenu();
+    if (current?.available && !current.available()) closeContextMenu();
+  });
+
+  createEffect(() => {
+    if (!hasClipDraft()) return;
+    function keepDraftFocused(event: PointerEvent) {
+      const contextClick = event.button === 2 || (event.button === 0 && event.ctrlKey);
+      const target = event.target;
+      if (!contextClick || !(target instanceof Element) || !target.closest(`[${triggerAttribute}]`) ||
+        target.closest(editableControl)) return;
+      // The dial's outside-pointer handler runs in document capture, before contextmenu.
+      event.preventDefault();
+      event.stopPropagation();
+    }
+    window.addEventListener("pointerdown", keepDraftFocused, true);
+    onCleanup(() => window.removeEventListener("pointerdown", keepDraftFocused, true));
+  });
 
   const items = () => openMenu()?.items ?? [];
   const [chip, setChip] = createSignal(0);

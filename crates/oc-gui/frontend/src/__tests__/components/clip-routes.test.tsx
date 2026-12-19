@@ -3,6 +3,7 @@ import { CLIP_CONTROLS } from "../../data/clipControls.gen";
 import { afterEach, beforeEach, expect, it, onTestFinished } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
+import { closeContextMenu, ContextMenuLayer } from "../../components/ContextMenu";
 import { i18n, LOCALES } from "../../stores/i18n";
 import type { BusRouteOption, ClipBase, DetectorReceiver, DetectorRouteOption, RouteOptionsRequest } from "../../stores/projectApi";
 import { store } from "../../stores/project";
@@ -86,7 +87,7 @@ beforeEach(async () => {
   store.setSelectedPlacementId(2);
   render(() => <ClipEditor />);
 });
-afterEach(() => { cleanup(); store.editDraft(store.dslSource()); i18n.setLocale("en"); });
+afterEach(() => { closeContextMenu(false); cleanup(); store.editDraft(store.dslSource()); i18n.setLocale("en"); });
 
 it("shows the existing graph, skips duplicate, feedback and unsupported inputs, and restores focus", async () => {
   const opener = add();
@@ -926,6 +927,159 @@ it("submits a route with the newest inverse epoch buffered at startup", async ()
   fireEvent.click(button(/^Remove send to Master/));
   await waitFor(() => expect(store.documentRevision()).toBe(11));
   expect(requests()[0].base).toMatchObject({ revision: 10, content_epoch: 13 });
+});
+
+it("opens the authored send picker without writing and resets only that send", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.clips[0].content.Instrument.outputs[1].mix, {
+    routes: { Explicit: [{ destination: { Bus: "Room" }, level: { Db: -3.14159265359 }, tap: "pre" }] },
+  });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(button(/^out3/));
+  const send = button(/^Connection target .*Room/);
+  fireEvent.keyDown(send, { key: "F10", shiftKey: true });
+  const menu = screen.getByRole("menu", { name: /Room/ });
+  await waitFor(() => expect(menu).toHaveFocus());
+  fireEvent.keyDown(menu, { key: "Enter" });
+  await waitFor(() => expect(input()).toHaveFocus());
+  expect(optionsRequest()).toMatchObject({ output_id: 34, replace: 0 });
+  key("Escape");
+  expect(send).toHaveFocus();
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(send, { clientX: 60, clientY: 70 });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ instrument_id: 21, output_id: 34,
+    action: { kind: "level", index: 0, db: 0 } });
+});
+
+it("lets a placement-specific send be removed while keeping its destination protected", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  const part = snapshot.authored.project.clips[0].content.Instrument.instruments[0];
+  Object.assign(part.main_mix, { routes: { Explicit: [
+    { destination: "Master" },
+    { destination: keyReturn, scope: { kind: "placement", name: "Verse" }, name: "Pump" },
+  ] } });
+  store.applyPreviewSnapshot(snapshot);
+  const send = button(/^Connection target · Pump .* Verse/);
+  const row = send.closest(".cr-send")!;
+  fireEvent.contextMenu(row);
+  expect(screen.getByRole("menuitem", { name: /^Replace · Pump/ })).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Pump/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ action: { kind: "remove", index: 1 } });
+});
+
+it("retires output actions after a scope change and preserves an exact output draft", async () => {
+  render(() => <ContextMenuLayer />);
+  const gain = button(/^Level · out1/);
+  fireEvent.contextMenu(gain);
+  expect(screen.getByRole("menu")).toBeVisible();
+  localScope();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(requests()).toEqual([]);
+
+  fireEvent.keyDown(gain, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: /^Level · out1/ });
+  fireEvent.input(exact, { target: { value: "-4.123456789" } });
+  const send = button(/^Connection target · Master/);
+  fireEvent.pointerDown(send, { button: 2 });
+  fireEvent.contextMenu(send, { button: 2 });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(exact).toHaveFocus();
+  expect(exact).toHaveValue(-4.123456789);
+  fireEvent.keyDown(exact, { key: "Escape" });
+  fireEvent.contextMenu(gain);
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "occurrence", action: { kind: "gain", db: 0 } });
+});
+
+it("retires a route menu and picker when the content epoch advances at the same revision", async () => {
+  render(() => <ContextMenuLayer />);
+  const authored = store.authored();
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  const staleRemove = screen.getByRole("menuitem", { name: /^Remove send to Master/ });
+  expect(store.applyExternalSnapshot({ ...fixture(), content_epoch: 12, dsl_source: store.dslSource(),
+    file_path: store.filePath() })).toBe(true);
+  expect(store.authored()).toBe(authored);
+  expect(store.documentRevision()).toBe(10);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(staleRemove);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Replace · Master/ }));
+  const staleOption = await option(/^Bus · Room/);
+  expect(optionsRequest().base).toMatchObject({ revision: 10, content_epoch: 12 });
+  expect(store.applyExternalSnapshot({ ...fixture(), content_epoch: 13, dsl_source: store.dslSource(),
+    file_path: store.filePath() })).toBe(true);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(staleOption);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to Master/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ base: { revision: 10, content_epoch: 13 }, action: { kind: "remove", index: 0 } });
+});
+
+it("retires the output menu on an output switch", async () => {
+  render(() => <ContextMenuLayer />);
+  fireEvent.contextMenu(button(/^Connection target · Master/));
+  const stale = screen.getByRole("menuitem", { name: /^Remove send to Master/ });
+  fireEvent.click(button(/^out3/));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(stale);
+  expect(requests()).toEqual([]);
+
+  fireEvent.contextMenu(button(/^Connection target · Bus · Room/));
+  fireEvent.click(screen.getByRole("menuitem", { name: /^Remove send to .*Room/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ output_id: 34, action: { kind: "remove", index: 0 } });
+});
+
+it("applies an effect context toggle to the selected preset scope and exact slot", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2.375 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  const bypass = button(/^Bypass · Trim/);
+  fireEvent.contextMenu(bypass);
+  expect(screen.getByRole("menuitemcheckbox", { name: "Bypass" })).toHaveAttribute("aria-checked", "false");
+  expect(screen.getByRole("menuitem", { name: /Reset to default/ })).not.toHaveAttribute("aria-disabled");
+  fireEvent.change(screen.getByLabelText("Instrument Preset scope"), { target: { value: "occurrence" } });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(requests()).toEqual([]);
+  fireEvent.contextMenu(bypass);
+  fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Bypass" }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ clip_id: 8, placement_id: 2, scope: "occurrence", instrument_id: 21,
+    action: { kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "bypass", value: true } } });
+});
+
+it("resets only the selected insert factor to its schema default", async () => {
+  render(() => <ContextMenuLayer />);
+  const snapshot = fixture(11);
+  Object.assign(snapshot.authored.project.presets[0], { effects: [{
+    selector: "Main", chain: [{ id: 71, label: "Trim", device: "Gain",
+      attributes: [[{ SchemaPath: ["factor"] }, { Number: 2.375 }]] }],
+  }] });
+  store.applyPreviewSnapshot(snapshot);
+  fireEvent.click(screen.getByLabelText(i18n.t("plugin.addEffect")));
+  fireEvent.keyDown(button(/^Gain factor · Trim/), { key: "ContextMenu" });
+  fireEvent.click(screen.getByRole("menuitem", { name: /Reset to default/ }));
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(requests()[0]).toMatchObject({ scope: "linked", action: {
+    kind: "effect", preset_id: 11, effect_id: 71, setting: { kind: "factor", value: 1 },
+  } });
 });
 
 it("appends an insert to the explicitly selected output using the independent preset scope", async () => {

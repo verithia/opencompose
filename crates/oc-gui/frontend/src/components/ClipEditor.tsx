@@ -1,6 +1,5 @@
 import { ClipAutomationEditor } from "./ClipAutomationEditor";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js";
-import { fileName } from "../utils/clipContent";
 import { pluginFormatLabel } from "../devices/labels";
 import { i18n } from "../stores/i18n";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
@@ -19,11 +18,12 @@ import { ClipRoll } from "./ClipRoll";
 import { OpenedClips } from "./OpenedClips";
 import { showClipSource } from "./ClipTimeline";
 import { useTooltip } from "./Tooltip";
+import { useContextMenuTrigger } from "./ContextMenu";
 import "./ClipEditor.css";
 
 const t = i18n.t;
 
-function sourceName(preset?: Preset, compact = false) {
+function sourceName(preset?: Preset) {
   if (preset?.source.Kit) return t("preset.drumkit");
   const device = preset?.source.Device;
   if (!device) return "";
@@ -31,7 +31,7 @@ function sourceName(preset?: Preset, compact = false) {
     : device.kind === "Soundfont" ? "SoundFont" : pluginFormatLabel(device.kind);
   const source = device.plugin ?? device.file;
   const name = source === "builtin.open_synth" ? "OpenSynth" : source === "builtin.drumkit" ? t("preset.drumkit") : source;
-  return [format, compact && name ? fileName(name) : name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
+  return [format, name, device.program == null ? "" : "#" + device.program].filter(Boolean).join(" · ");
 }
 
 const portName = (output: Output) => portKey(output.selector) === "out1" ? t("clipEditor.main") : port(output.selector);
@@ -195,13 +195,48 @@ export function ClipEditor() {
   function reveal(id: number) {
     window.dispatchEvent(new CustomEvent("oc:reveal-placement", { detail: { id } }));
   }
-  function openInstrumentPicker(opener: HTMLButtonElement, part?: Part) {
+  function openInstrumentPicker(opener: HTMLElement, part?: Part) {
     // WebKit does not focus a button on pointer activation.
     opener.focus({ preventScroll: true });
-    if (part) selectPart(part, output());
+    if (part && selected()?.part.id !== part.id) selectPart(part);
     const placement = placementId();
     if (placement === null) picker.openDefinition(clipId()!, part);
     else picker.open(placement, scope(), part);
+  }
+  function instrumentMenu(voice: () => ReturnType<typeof instruments>[number]) {
+    return useContextMenuTrigger(() => {
+      if (picker.blocked()) return;
+      const { part, preset } = voice();
+      const source = store.authored();
+      const path = store.filePath();
+      const stamp = store.clockTarget();
+      const target = editTarget();
+      const currentVoice = () => {
+        if (picker.blocked() || store.authored() !== source || store.filePath() !== path || editTarget() !== target) return;
+        const live = store.clockTarget();
+        if (live.generation !== stamp.generation || live.document_start !== stamp.document_start ||
+          live.revision !== stamp.revision || live.content_epoch !== stamp.content_epoch || live.save_epoch !== stamp.save_epoch) return;
+        return instruments().find(entry => entry.part.id === part.id);
+      };
+      return {
+        ariaLabel: t("clipEditor.instrumentMenu", { name: part.name }),
+        available: () => !!currentVoice(),
+        items: opener => [
+          { label: t("clipEditor.changePreset"), disabled: preset?.id == null, onSelect: () => {
+            const entry = currentVoice();
+            if (opener.isConnected && entry?.preset?.id != null) openInstrumentPicker(opener, entry.part);
+          } },
+          { label: t("clipEditor.showOutputs"), onSelect: () => {
+            const entry = currentVoice();
+            if (!opener.isConnected || !entry) return;
+            if (selected()?.part.id !== entry.part.id) selectPart(entry.part);
+            setCompactOutputs(false);
+            setColumn("outputs");
+            outputToggle?.focus({ preventScroll: true });
+          } },
+        ],
+      };
+    });
   }
   const useLabel = (use: NonNullable<ReturnType<typeof current>>) =>
     [use.item.label === use.item.clipName ? "" : use.item.label, use.row.name,
@@ -242,7 +277,7 @@ export function ClipEditor() {
     data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}>
     <picker.View />
     <div class="ce-workspace">
-    <OpenedClips clock={clock()} reveal={reveal} />
+    <OpenedClips clock={clock()} reveal={reveal} showInEditor={focusRoll} />
     <div class="ce-heading">
       <div class="ce-identity">
         <Show when={hasContent()} fallback={<span>{t("clipEditor.empty")}</span>}>
@@ -334,15 +369,17 @@ export function ClipEditor() {
               const active = () => selected() === voice();
               const source = () => sourceName(voice().preset);
               return <button type="button" aria-pressed={active()} tabIndex={active() ? 0 : -1}
+                aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...instrumentMenu(voice)}
                 onClick={() => { if (!active()) selectPart(voice().part); }}
                 {...useTooltip(() => {
                   const lookup = active() ? effectChain() : effectChainLookup(indexEffectPorts(voice().preset), portFacts.number());
-                  return { title: name, subtitle: voice().part.preset + " · " + source(),
+                  const preset = voice().part.preset;
+                  return { title: name, subtitle: [preset === name ? "" : preset, source()].filter(Boolean).join(" · "),
                     rows: voice().ports.map(out => ({ label: portName(out), value: [level(out.mix.gain),
                       lookup(out.selector)?.map(clipEffectName).join(" → "), "→ " + routes(out.mix)].filter(Boolean).join(" · ") })) };
                 })}>
                 <strong>{name}</strong>
-                <span>{[voice().part.preset, sourceName(voice().preset, true)].filter(Boolean).join(" · ")}</span>
+                <Show when={voice().part.preset !== name}><span>{voice().part.preset}</span></Show>
                 <Show when={voice().ports.length > 1}><small>{t("clipEditor.outputs", { n: voice().ports.length })}</small></Show>
               </button>;
             }}</For>

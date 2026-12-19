@@ -17,6 +17,7 @@ import { InsertAutomationControls } from "./InsertAutomationControls";
 import { CLIP_CONTROLS } from "../data/clipControls.gen";
 import { ParameterKnob } from "./ParameterKnob";
 import { ClipEffects } from "./ClipEffects";
+import { useContextMenuTrigger, type ContextMenuItem } from "./ContextMenu";
 import "./InstrumentPicker.css";
 import "./ClipRoutes.css";
 
@@ -38,12 +39,7 @@ type BusChoice = { name: string; bus?: string; context: string; to: BusTarget | 
 type Props = { target: ClipEditTarget; clipName: string; part: Part; output: Output; preset?: Preset; hostPlacement?: number; uses: number;
   fxScope: ClipScope; setFxScope: (scope: ClipScope) => void; fx: { chain: ClipEffect[]; namedGroups: boolean; unverified: boolean }; refreshPorts?: () => void; invalidatePorts?: () => void };
 
-const stamp = () => {
-  const revision = store.documentRevision();
-  const base = store.documentBase(revision);
-  return { generation: store.documentIdentity().generation, revision, path: store.filePath(), saved: base?.save_epoch };
-};
-type Intent = ReturnType<typeof stamp> & { index?: number; target: ClipEditTarget };
+type Intent = ReturnType<typeof store.clockTarget> & { path: ReturnType<typeof store.filePath>; index?: number; target: ClipEditTarget };
 const pending = store.clipMenuPending;
 
 function ClipLevel(props: {
@@ -83,9 +79,14 @@ export function ClipRoutes(props: Props) {
   const same = () => store.authored() === source && !store.dslDraft();
   const selected = () => store.selectedPlacementId() === (placement_id ?? null) &&
     (placement_id !== undefined || store.activeOpenedClip() === clip_id);
-  const currentIntent = (target: Intent) => same() && target.target.scope === props.target.scope && target.path === store.filePath()
-    && target.revision === store.documentRevision() && target.generation === store.documentIdentity().generation
-    && target.saved === store.documentBase(target.revision)?.save_epoch;
+  const captureIntent = (): Intent => ({ ...store.clockTarget(), path: store.filePath(), target: props.target });
+  const currentIntent = (target: Intent) => {
+    const current = store.clockTarget();
+    return same() && target.target.scope === props.target.scope && target.path === store.filePath() &&
+      target.revision === current.revision && target.generation === current.generation &&
+      target.document_start === current.document_start && target.content_epoch === current.content_epoch &&
+      target.save_epoch === current.save_epoch;
+  };
   const blocked = (owner?: DraftReader) => terminalEditing() || store.documentDecisionActive() || store.documentLoadPending || store.loading() ||
     !live || !same() || !selected() || store.clipEditBlocked(owner);
   const close = () => { setIntent(undefined); setError(""); };
@@ -93,11 +94,11 @@ export function ClipRoutes(props: Props) {
     const target = intent();
     if (target && (hasNoteDraft() || !currentIntent(target))) close();
   });
-  function open(opener?: HTMLButtonElement, index?: number) {
-    if (blocked() || dialogOpen()) return;
+  function open(opener?: HTMLElement, index?: number, target: Intent = captureIntent()) {
+    if (blocked() || dialogOpen() || !currentIntent(target)) return;
     opener?.focus({ preventScroll: true });
     setError("");
-    setIntent({ ...stamp(), index, target: props.target });
+    setIntent({ ...target, index });
   }
   const shortcut = createMemo(() => resolveBinding({ key: "b", shift: true, mod: false, alt: false }) ? undefined : "Shift+B");
   onMount(() => {
@@ -113,7 +114,7 @@ export function ClipRoutes(props: Props) {
     editor.addEventListener("keydown", key);
     onCleanup(() => editor.removeEventListener("keydown", key));
   });
-  async function change(action: OutputAction, target: Intent = { ...stamp(), target: props.target },
+  async function change(action: OutputAction, target: Intent = captureIntent(),
     editTarget = target.target, owner?: DraftReader) {
     if (blocked(owner)) return false;
     if (!currentIntent(target)) {
@@ -166,18 +167,58 @@ export function ClipRoutes(props: Props) {
     }
   }
   function captureLevel(action: (db: number) => OutputAction, owner?: DraftReader) {
-    const target = { ...stamp(), target: props.target };
+    const target = captureIntent();
     return (db: number) => change(action(db), target, target.target, owner);
   }
   function captureEffect(scope: ClipEditTarget["scope"], owner?: DraftReader) {
-    const target = { ...stamp(), target: props.target };
+    const target = captureIntent();
     const editTarget = placement_id === undefined || scope === "definition" ? target.target
       : { clip_id, placement_id, scope };
-    return (action: EffectAction) => change(action, target, editTarget, owner);
+    return {
+      available: () => !blocked(owner) && currentIntent(target),
+      apply: (action: EffectAction) => change(action, target, editTarget, owner),
+    };
   }
   const levelBlocked = (owner?: DraftReader) => blocked(owner) || dialogOpen();
+  function routeMenu(route?: { send: Send; index: () => number }) {
+    return useContextMenuTrigger(() => {
+      if (levelBlocked()) return;
+      const target = captureIntent();
+      const available = () => !levelBlocked() && currentIntent(target);
+      const index = route?.index();
+      const gain = route ? route.send.level : output.mix.gain;
+      const db = (route ? CLIP_CONTROLS.sendLevelDb : CLIP_CONTROLS.outputGainDb).default;
+      const reset = {
+        label: t("plugin.panel.reset"),
+        hint: level({ Db: db }),
+        disabled: clipLevelDb(gain) === db,
+        onSelect: () => {
+          if (!available()) return;
+          void change(index === undefined ? { kind: "gain", db } : { kind: "level", index, db }, target);
+        },
+      };
+      return {
+        ariaLabel: route ? sendName(route.send) : label(), available,
+        items: (opener: HTMLElement): ContextMenuItem[] => !route || index === undefined ? [
+          reset,
+          { label: t("mixer.addSendTarget", { name: label() }), onSelect: () => open(opener, undefined, target) },
+        ] : [
+          {
+            label: t("clipEditor.replaceSend", { name: sendName(route.send) }),
+            disabled: route.send.scope?.kind === "placement",
+            onSelect: () => open(opener, index, target),
+          },
+          reset,
+          { type: "separator" },
+          { label: t("mixer.removeSend", { target: sendName(route.send) }), danger: true, onSelect: () => {
+            if (available()) void change({ kind: "remove", index }, target);
+          } },
+        ],
+      };
+    });
+  }
   return <div ref={mix} class="ce-mix">
-    <div class="cr-output-level">
+    <div class="cr-output-level" {...routeMenu()}>
       <strong>{t("routing.level")}</strong>
       <ClipLevel label={t("routing.level") + " · " + port(output.selector)} level={output.mix.gain}
         focus="gain" scope={props.target.scope} draftBlocked={levelBlocked}
@@ -196,9 +237,10 @@ export function ClipRoutes(props: Props) {
     <For each={current} fallback={<div>{t("clipEditor.disconnected")}</div>}>{(send, at) => {
       const name = () => sendName(send);
       const remove = () => t("mixer.removeSend", { target: name() });
-      return <div class="cr-send">
+      return <div class="cr-send" {...routeMenu({ send, index: at })}>
         <button type="button" data-route={at()} aria-label={t("routing.targetLabel") + " · " + name()}
-          title={sendText(send)} aria-description={sendText(send)} disabled={blocked() || send.scope?.kind === "placement"}
+          title={sendText(send)} aria-description={sendText(send)} aria-keyshortcuts="Shift+F10 ContextMenu"
+          disabled={blocked() || send.scope?.kind === "placement"}
           onClick={e => open(e.currentTarget, at())}>
           <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
         </button>
@@ -233,7 +275,7 @@ export function ClipRoutes(props: Props) {
         error={error()} close={close} clearError={() => setError("")} choose={(to, index) => {
           if (intent() !== selection || !currentIntent(selection) ||
             (selection.index != null && selection.index !== index)) return;
-          void change(index == null ? { kind: "add", to } : { kind: "retarget", index, to });
+          void change(index == null ? { kind: "add", to } : { kind: "retarget", index, to }, selection);
         }} />
     }</Show>
   </div>;

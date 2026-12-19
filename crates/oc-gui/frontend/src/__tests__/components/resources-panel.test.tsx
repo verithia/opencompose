@@ -1,14 +1,18 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { closeContextMenu, ContextMenuLayer } from "../../components/ContextMenu";
 import { OpenedClips } from "../../components/OpenedClips";
+import { ParameterKnob } from "../../components/ParameterKnob";
 import { ResourcesDock, ResourcesToggle } from "../../components/ResourcesPanel";
 import { Toolbar } from "../../components/Toolbar";
+import { CLIP_CONTROLS } from "../../data/clipControls.gen";
 import { localSampleAdd } from "../../stores/api";
 import {
   closeNewClip, closeProviderSearch, importResourceSample, newClipRequest, openNewClip, placeResource,
   providerSearchRequest, recentResourceSamples,
   rememberSampleUse, resourceDrag,
 } from "../../stores/clipResources";
+import { gridDivision } from "../../stores/grid";
 import { i18n } from "../../stores/i18n";
 import { dispatchKeydown, resetBinding, setBinding } from "../../stores/keymap";
 import { parseBinding } from "../../stores/commands";
@@ -65,6 +69,7 @@ const provider = (id: string, label: string, state: { available: boolean; requir
 let providers = [provider("library", "Open Library", { available: true, requires_key: false, search: true })];
 beforeEach(async () => {
   i18n.setLocale("en");
+  store.adoptTransport(TRANSPORT_STOPPED());
   opened = snapshot(1, [row()]);
   catalogue = { folders: 1, items: [localSample] };
   providers = [provider("library", "Open Library", { available: true, requires_key: false, search: true })];
@@ -90,6 +95,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  closeContextMenu();
   cleanup();
   closeNewClip();
   closeProviderSearch();
@@ -297,7 +303,7 @@ it("opens project samples with no sound folders and refreshes browse when folder
   opened = snapshot(1, [row([placed(10, dawn), placed(15, rain, 2), inline])], [dawn, rain]);
   catalogue = { folders: 0, items: [] };
   await store.initProject();
-  render(() => <><ResourcesToggle /><ResourcesDock /></>);
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
   fireEvent.click(screen.getByRole("button", { name: "Resources" }));
   fireEvent.click(screen.getByRole("button", { name: "Samples" }));
 
@@ -315,6 +321,12 @@ it("opens project samples with no sound folders and refreshes browse when folder
 
   const inlineEntry = project.getByRole("button", { name: "Pickup, media/local-samples/pickup.wav" });
   expect(inlineEntry.draggable).toBe(false);
+  fireEvent.contextMenu(inlineEntry);
+  const inlineMenu = within(screen.getByRole("menu", { name: "Pickup" }));
+  expect(inlineMenu.getAllByRole("menuitem").map(item => item.textContent)).toEqual([
+    "Open clip editor", "Show in timeline",
+  ]);
+  closeContextMenu();
   fireEvent.dblClick(inlineEntry);
   expect(store.selectedPlacementId()).toBe(16);
   expect(store.activeOpenedClip()).toBe(pickup.id);
@@ -406,6 +418,139 @@ it("opens an unplaced project clip as a definition without adding a timeline pla
 });
 
 const calls = (command: string) => invokeMock.mock.calls.filter(([name]) => name === command).length;
+
+it("opens, reveals, or places a clip only after choosing its context command", async () => {
+  store.selectPlacement(11);
+  const reveal = vi.fn();
+  window.addEventListener("oc:reveal-placement", reveal);
+  onTestFinished(() => window.removeEventListener("oc:reveal-placement", reveal));
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const target = screen.getByRole("button", { name: "Dawn, Instrument" });
+  fireEvent.contextMenu(target.querySelector("path")!, { clientX: 12, clientY: 20 });
+  expect(target).toHaveAttribute("aria-pressed", "false");
+  expect(store.selectedPlacementId()).toBe(11);
+  expect(calls("clip_create")).toBe(0);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Open clip editor" }));
+  expect(store.openedClips()).toContainEqual({ clipId: dawn.id, placement: null });
+
+  target.focus();
+  fireEvent.keyDown(target, { key: "F10", shiftKey: true });
+  await waitFor(() => expect(screen.getByRole("menu", { name: "Dawn" })).toHaveFocus());
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(target).toHaveFocus();
+  fireEvent.keyDown(target, { key: "ContextMenu" });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Show in timeline" }));
+  expect(store.selectedPlacementId()).toBe(10);
+  expect(reveal.mock.calls[0]?.[0].detail).toEqual({ id: 10 });
+
+  fireEvent.contextMenu(target);
+  store.adoptTransport({ ...TRANSPORT_STOPPED(), position_beats: 2.5 });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Place at playhead" }));
+  await waitFor(() => expect(store.selectedPlacementId()).toBe(12));
+  const division = gridDivision();
+  expect(invokeMock).toHaveBeenCalledWith("clip_create", { request: expect.objectContaining({
+    track_id: 9, start: `${Math.round(2.5 * division)}/${division}q`, source: { kind: "reuse", clip_id: dawn.id },
+  }) });
+});
+
+it("imports a local sample only on menu activation and dismisses a menu when the source draft changes", async () => {
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Samples" }));
+  const sample = await screen.findByRole("button", { name: /^Kick\.wav,/ });
+  fireEvent.contextMenu(sample);
+  expect(calls("local_sample_add")).toBe(0);
+  const place = screen.getByRole("menuitem", { name: "Place at playhead" });
+  const original = store.dslSource();
+  try {
+    store.editDraft(original + "\n// uncommitted text");
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(place);
+    expect(calls("local_sample_add")).toBe(0);
+  } finally {
+    store.editDraft(original);
+  }
+  fireEvent.contextMenu(sample);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Place at playhead" }));
+  await waitFor(() => expect(store.selectedPlacementId()).toBe(12));
+  expect(invokeMock).toHaveBeenCalledWith("local_sample_add", expect.objectContaining({
+    path: localSample.path, placement: { track_id: 9, start: `0/${gridDivision()}q` },
+  }));
+});
+
+it("keeps an exact clip value focused when right-clicking a resource row", async () => {
+  const apply = vi.fn();
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer />
+    <ParameterKnob label="Clip gain" value={0} disabled={false} range={CLIP_CONTROLS.outputGainDb}
+      format={String} draftBlocked={store.clipEditBlocked} capture={() => apply} />
+  </>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  const gain = screen.getByRole("button", { name: "Clip gain" });
+  gain.focus();
+  fireEvent.keyDown(gain, { key: "F2" });
+  const exact = await screen.findByRole("spinbutton", { name: "Clip gain" });
+  fireEvent.input(exact, { target: { value: "-5.25" } });
+
+  const target = screen.getByRole("button", { name: "Dawn, Instrument" });
+  fireEvent.pointerDown(target, { button: 2, buttons: 2 });
+  fireEvent.contextMenu(target);
+  expect(exact).toHaveValue(-5.25);
+  expect(exact).toHaveFocus();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(apply).not.toHaveBeenCalled();
+  expect(calls("clip_create")).toBe(0);
+});
+
+it("dispatches provider search and setup from their menus without starting a search on right-click", async () => {
+  providers = [...providers,
+    provider("keyed", "Keyed Sounds", { available: false, requires_key: true, search: true }),
+    provider("pages", "Page Only", { available: false, requires_key: false, search: false }),
+  ];
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  const ready = await screen.findByRole("button", { name: "Open Library, CC0" });
+  fireEvent.contextMenu(ready);
+  expect(providerSearchRequest()).toBeUndefined();
+  expect(calls("sample_market_providers")).toBe(1);
+  expect(calls("sample_market_search")).toBe(0);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Search this provider" }));
+  expect(providerSearchRequest()).toEqual({ provider: "library", from: ready });
+  closeProviderSearch();
+
+  fireEvent.contextMenu(screen.getByRole("button", { name: /^Page Only,/ }));
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.contextMenu(screen.getByRole("button", { name: /^Keyed Sounds,/ }));
+  expect(preferencesUi.open()).toBe(false);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Open source settings" }));
+  expect(preferencesUi.page()).toBe("sources");
+  expect(calls("sample_market_search")).toBe(0);
+});
+
+it("retires a search menu if the provider now needs source settings", async () => {
+  const library = provider("library", "Open Library", { available: true, requires_key: true, search: true });
+  providers = [library];
+  render(() => <><ResourcesToggle /><ResourcesDock /><ContextMenuLayer /></>);
+  fireEvent.click(screen.getByRole("button", { name: "Resources" }));
+  fireEvent.click(screen.getByRole("button", { name: "Providers" }));
+  const ready = await screen.findByRole("button", { name: "Open Library, CC0" });
+  fireEvent.contextMenu(ready);
+  const search = screen.getByRole("menuitem", { name: "Search this provider" });
+
+  providers = [{ ...library, available: false }];
+  notifySampleCredentialsChanged();
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(search);
+  expect(providerSearchRequest()).toBeUndefined();
+  expect(preferencesUi.open()).toBe(false);
+
+  const needsKey = await screen.findByRole("button", { name: /^Open Library, Add an? Open Library API key/ });
+  fireEvent.contextMenu(needsKey);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Open source settings" }));
+  expect(preferencesUi.page()).toBe("sources");
+  expect(calls("sample_market_search")).toBe(0);
+});
 
 it("puts New clip as a labelled icon beside search and keeps one creation action in the dock", () => {
   render(() => <><ResourcesToggle /><ResourcesDock /></>);

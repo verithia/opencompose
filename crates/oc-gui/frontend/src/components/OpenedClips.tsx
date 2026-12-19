@@ -1,12 +1,14 @@
 import { createEffect, createMemo, createSelector, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
+import { terminalEditing } from "../stores/externalProjectChanges";
 import { dragResource, endResourceDrag, resourcesBlocked } from "../stores/clipResources";
 import { clipInk } from "../utils/clipRows";
 import { positionLabel } from "../utils/clipInfo";
 import type { ProjectClock } from "../utils/projectClock";
 import { useTooltip } from "./Tooltip";
 import { ClipKindIcon } from "./ClipKindIcon";
+import { useContextMenuTrigger } from "./ContextMenu";
 import "./OpenedClips.css";
 
 const t = i18n.t;
@@ -15,7 +17,7 @@ const t = i18n.t;
 const estimatedRowHeight = 23;
 const overscan = 4;
 
-export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) => void }) {
+export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) => void; showInEditor?: () => void }) {
   const [scrollTop, setScrollTop] = createSignal(0);
   const [height, setHeight] = createSignal(240);
   const [rowHeight, setRowHeight] = createSignal(estimatedRowHeight);
@@ -105,6 +107,33 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
     return true;
   }
 
+  function clipMenu(id: number, name: () => string) {
+    return useContextMenuTrigger(() => {
+      const blocked = () => terminalEditing() || store.documentLoadPending || store.clipEditBlocked();
+      if (blocked()) return;
+      const generation = store.documentIdentity().generation;
+      const revision = store.documentRevision();
+      const placement = opened().get(id);
+      const title = name();
+      const available = () => !blocked() &&
+        generation === store.documentIdentity().generation && revision === store.documentRevision() &&
+        placement !== undefined && opened().get(id) === placement;
+      return {
+        ariaLabel: t("clipEditor.openedClipMenu", { name: title }),
+        available,
+        items: opener => [
+          { label: t("clipEditor.showInEditor"), onSelect: () => {
+            if (opener.isConnected && available() && activate(id)) props.showInEditor?.();
+          } },
+          { type: "separator" },
+          { label: t("clipEditor.closeClip", { name: title }), onSelect: () => {
+            if (opener.isConnected && available()) close(id);
+          } },
+        ],
+      };
+    });
+  }
+
   function navigate(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const id = Number((event.target as HTMLButtonElement).dataset.clipId);
@@ -137,10 +166,12 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
           const draggable = () => opened().get(id) === null && !!definition() && !resourcesBlocked();
           const suffix = createMemo(() => name().match(/\d+$/)?.[0] ?? "");
           const closeLabel = () => t("clipEditor.closeClip", { name: name() });
+          const menu = clipMenu(id, name);
           return <div class="ce-open-row" classList={{ "is-active": selected(id) }}
             style={{ "--ce-open-index": indices().get(id) ?? 0,
               "--ce-ink": clipInk(use() ?? store.preferredClipUse(id), definition()?.color) }}>
             <button type="button" data-clip-id={id} aria-pressed={selected(id)} aria-label={name()}
+              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...menu}
               draggable={draggable()}
               disabled={!selected(id) && !canSwitch()} tabIndex={tabStop() === id ? 0 : -1}
               onFocus={() => setFocusedId(id)} onClick={() => activate(id)}
@@ -160,6 +191,7 @@ export function OpenedClips(props: { clock: ProjectClock; reveal: (id: number) =
               <Show when={suffix()}><span class="ce-clip-suffix">{suffix()}</span></Show>
             </button>
             <button class="ce-close-clip" type="button" aria-label={closeLabel()} title={closeLabel()}
+              aria-haspopup="menu" aria-keyshortcuts="Shift+F10 ContextMenu" {...menu}
               disabled={selected(id) && store.clipEditBlocked()} tabIndex={selected(id) ? 0 : -1}
               onFocus={() => setFocusedId(id)} onClick={() => close(id)}>
               <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">

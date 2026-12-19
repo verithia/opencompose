@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { ClipEditor } from "../../components/ClipEditor";
+import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { ClipTimeline } from "../../components/ClipTimeline";
 import { DslEditor } from "../../components/DslEditor";
 import { Toolbar } from "../../components/Toolbar";
@@ -95,6 +96,7 @@ beforeEach(async () => {
   await store.initProject();
 });
 afterEach(() => {
+  closeContextMenu();
   cleanup();
   setGridDivision(4);
   panelStore.closeSidebar();
@@ -1026,7 +1028,7 @@ it("holds the output column when WebKit focuses the editor before a button click
 });
 
 it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
-  "keeps the folder of %s in the instrument tooltip only", async path => {
+  "shows only the preset name below the instrument and keeps %s in the tooltip", async path => {
     const snap = fixture();
     snap.authored.project.presets[0].source.Device!.plugin = path;
     invokeMock.mockImplementation(async cmd => {
@@ -1037,12 +1039,115 @@ it.each(["C:\\Instruments\\Bright Keys.clap", "/Instruments/Bright Keys.clap"])(
     await store.initProject();
     render(() => <><ClipEditor /><TooltipLayer /></>);
     const part = button(/^Upper/);
-    expect(part).toHaveTextContent("Bright Keys.clap");
-    expect(part).not.toHaveTextContent("Instruments");
+    expect(part.querySelector(":scope > span")).toHaveTextContent(/^Keys$/);
+    expect(part).not.toHaveTextContent(/CLAP|Bright Keys|Instruments/);
     fireEvent.focusIn(part);
     expect(screen.getByRole("tooltip")).toHaveTextContent(path);
   },
 );
+
+it("renders a matching instrument and preset name once while preserving the source tooltip", () => {
+  const snap = fixture(2);
+  snap.authored.project.clips[0].content.Instrument.instruments[0].name = "Keys";
+  expect(store.applyPreviewSnapshot(snap)).toBe(true);
+  render(() => <><ClipEditor /><TooltipLayer /></>);
+  const part = button(/^Keys/);
+  expect(part).toHaveTextContent(/^Keys2 outputs$/);
+  fireEvent.focusIn(part);
+  expect(part).toHaveAccessibleDescription(/CLAP · Bright Keys/);
+});
+
+it("opens an unselected instrument menu without changing the roll and directs each action to that instrument", async () => {
+  const fallback = invokeMock.getMockImplementation();
+  invokeMock.mockImplementation(async (command, args) => command === "clip_instrument_sources"
+    ? { plugins: [], programs: [], inventory_stamp: null, plugin_inventory: "ready" } : fallback?.(command, args));
+  const { container } = render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const upper = button(/^Upper/);
+  const groove = button(/^Groove/);
+  const menu = () => screen.getByRole("menu", { name: "Instrument options for Groove" });
+  upper.focus();
+  fireEvent.contextMenu(groove, { clientX: 99, clientY: 70, button: 2 });
+  expect(upper).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(menu()).toHaveFocus());
+  fireEvent.keyDown(menu(), { key: "Escape" });
+  expect(groove).toHaveFocus();
+  expect(store.selectedClipPart()?.part).toBe(10);
+
+  fireEvent.keyDown(groove, { key: "F10", shiftKey: true });
+  fireEvent.click(within(menu()).getByRole("menuitem", { name: "Show audio outputs" }));
+  expect(groove).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^Shells/)).toBeVisible();
+  expect(container.querySelector(".clip-editor")).toHaveAttribute("data-column", "outputs");
+
+  fireEvent.click(upper);
+  fireEvent.contextMenu(groove);
+  fireEvent.click(within(menu()).getByRole("menuitem", { name: "Change preset" }));
+  expect(screen.getByRole("dialog", { name: "Change preset" })).toHaveTextContent("Groove · Kit");
+  expect(store.selectedClipPart()?.part).toBe(11);
+});
+
+it("refuses an instrument menu during a note draft and ignores an action from the previous placement", () => {
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const groove = button(/^Groove/);
+  fireEvent.contextMenu(groove);
+  const outputs = screen.getByRole("menuitem", { name: "Show audio outputs" });
+  expect(store.selectPlacement(4)).toBe(true);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(outputs);
+  expect(store.selectedClipPart()).toMatchObject({ placement: 4, part: 10 });
+
+  showNoteDetails();
+  enter("Gate", "1/3q");
+  const gate = screen.getByLabelText("Gate");
+  expect(hasClipDraft()).toBe(true);
+  gate.focus();
+  expect(fireEvent.pointerDown(groove, { button: 2 })).toBe(false);
+  fireEvent.contextMenu(groove);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(gate).toHaveFocus();
+  expect(gate).toHaveValue("1/3q");
+  expect(store.selectedClipPart()?.part).toBe(10);
+});
+
+it("retires an instrument menu when a save publishes without changing the document revision", () => {
+  const snap = fixture();
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  const groove = button(/^Groove/);
+  fireEvent.contextMenu(groove);
+  const change = screen.getByRole("menuitem", { name: "Change preset" });
+  expect(store.applyExternalSnapshot({ ...snap, save_epoch: snap.save_epoch + 1 })).toBe(true);
+  expect(store.documentRevision()).toBe(snap.revision);
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.click(change);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(store.selectedClipPart()?.part).toBe(10);
+});
+
+it("keeps an exact output gain draft through right pointerdown and contextmenu on another route", async () => {
+  render(() => <><ClipEditor /><ContextMenuLayer /></>);
+  fireEvent.keyDown(button(/^Level · out1$/), { key: "F2" });
+  const gain = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  await waitFor(() => expect(gain).toHaveFocus());
+  fireEvent.input(gain, { target: { value: "-19.25" } });
+  expect(hasClipDraft()).toBe(true);
+  const route = button(/^Send level to Master$/);
+  const revision = store.documentRevision();
+  invokeMock.mockClear();
+  expect(fireEvent.pointerDown(route, { button: 2, clientX: 60, clientY: 70 })).toBe(false);
+  fireEvent.contextMenu(route, { button: 2, clientX: 60, clientY: 70 });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(gain).toHaveFocus();
+  expect(gain).toHaveValue(-19.25);
+  expect(hasClipDraft()).toBe(true);
+  expect(store.documentRevision()).toBe(revision);
+  expect(invokeMock).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(gain, { key: "Escape" });
+  expect(hasClipDraft()).toBe(false);
+  fireEvent.pointerDown(route, { button: 2 });
+  fireEvent.contextMenu(route, { button: 2 });
+  expect(screen.getByRole("menu", { name: "Master" })).toBeVisible();
+});
 
 it("keeps a named output on the second use across an attached edit, undo and redo", async () => {
   render(() => <ClipEditor />);

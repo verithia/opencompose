@@ -35,6 +35,11 @@ sound folders or available sample providers. Each category remembers its search
 and its list, so switching categories does not search the folders or providers
 again.
 
+Right-click a resource row or focus it and press **Shift+F10**. You can open a
+clip in the editor, show one of its placements in the timeline, or place a
+reusable clip or local sample at the playhead. From a provider row, choose
+**Search this provider** or **Open source settings** when setup is required.
+
 Click a project clip once to highlight it in Resources. Double-click it or
 focus it and press **Enter** to open the shared clip in the editor, even before
 it has a placement. A sample defined directly on the timeline opens at its
@@ -799,6 +804,9 @@ that entry. Closing leaves the project and its history untouched. Search reusabl
 recently used clips appear first. Open a named clip there to edit its shared
 definition. Open a timeline block to work from a specific placement.
 
+Right-click an item in **Opened clips** or focus it and press **Shift+F10** to
+show it in the editor or close it.
+
 In a score project, right-click a clip to read its properties without changing
 the selection or moving playback. The menu shows the placement and duration, the track, the
 effective preset, plugin, patch or source sample file, and any relevant offsets,
@@ -814,9 +822,12 @@ trim, gain, fades, stretch and pitch, without a note editor.
 
 ### Edit notes in a clip
 
-Select an instrument in the clip editor to open its roll. The ruler above the
-notes shows bar numbers on the project clock and stays in place while you
-scroll. Click or drag the ruler, or drag its play head, to move the playhead.
+Select an instrument in the clip editor to open its roll. The editor header
+holds the drawing and selection tools and the grid control. On narrow layouts,
+use **…** for zoom and other roll controls.
+
+The ruler above the notes shows bar numbers on the project clock and stays in
+place while you scroll. Click or drag the ruler, or drag its play head, to move the playhead.
 The move happens when you release the pointer, so scrubbing plays nothing.
 When you edit a placement, drag the **Clip end** handle to trim where the
 placement ends.
@@ -870,12 +881,22 @@ isolates the placement. Select **Add to all** to edit every use of the clip.
 Undo reverses the addition and any isolation together. Only successful choices
 move to the top of their section.
 
+Under **Instruments**, a distinct preset name appears below the instrument
+name. Hover over the instrument for its sound source, output levels, effects
+and routes. Right-click the instrument or focus it and press **Shift+F10** to
+choose **Change preset** or **Show audio outputs**.
+
 ### Edit clip output effects
 
 In the clip editor, choose an instrument and its **Audio output**. Under
 **Effect stages**, open **+ FX** or the chain summary. The chain belongs to the
 instrument preset on that output. The output's **Level** knob adjusts its
-mix level separately.
+mix level separately. Its **0 dB** position is at the center of the dial.
+Click the **Audio output** header to collapse or expand the panel. The panel
+keeps its selected output.
+
+Right-click a built-in effect row or focus one of its controls and press
+**Shift+F10** to toggle bypass or reset an editable Gain factor.
 
 - Choose **Add Gain** or **Add Compression** to append a device. Gain
   starts at 1 (unity) and Compression starts bypassed.
@@ -909,6 +930,10 @@ select other notes and inspect instruments.
   beside **Routes** or press **Shift+B** in the editor to add another path.
   Parallel sends can raise the level. Removing the last send with **×**
   disconnects the output.
+- Right-click the output level or a send row, or focus one of its controls and
+  press **Shift+F10**. Use the menu to reset the level to **0 dB**. The output
+  menu also adds sends. The send menu can replace an eligible destination or
+  remove the send.
 - Type a bus name and use the arrow keys and **Enter** to connect. **Escape**
   closes the picker. If the project uses control links, edit connections to
   existing buses in the project source so the full graph can be checked.

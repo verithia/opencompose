@@ -1,6 +1,7 @@
-import { cleanup, fireEvent, render, screen, within } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { OpenedClips } from "../../components/OpenedClips";
+import { ContextMenuLayer, closeContextMenu } from "../../components/ContextMenu";
 import { i18n } from "../../stores/i18n";
 import { store } from "../../stores/project";
 import { projectClock } from "../../utils/projectClock";
@@ -26,14 +27,14 @@ beforeEach(async () => {
   await store.initProject();
 });
 
-afterEach(cleanup);
+afterEach(() => { closeContextMenu(); cleanup(); });
 
 it("closes entries without a backend call or history change and focuses the most recently used survivor", () => {
   // Open in tab order Dawn, Wind, Moss, then return to Dawn: recency is Dawn, Moss, Wind.
   for (const id of [10, 11, 12, 10]) expect(store.selectPlacement(id)).toBe(true);
   const reveal = vi.fn();
   render(() => <div class="clip-editor" tabIndex={-1}>
-    <OpenedClips clock={projectClock(store.project.properties)} reveal={reveal} />
+    <OpenedClips clock={projectClock(store.project.properties)} reveal={reveal} showInEditor={vi.fn()} />
   </div>);
   const tabs = within(screen.getByRole("region", { name: "Opened clips" }));
   const entry = (name: string) => tabs.getByRole("button", { name });
@@ -67,4 +68,34 @@ it("closes entries without a backend call or history change and focuses the most
   expect(store.documentRevision()).toBe(revision);
   expect(store.dslSource()).toBe(source);
   expect(store.authoredRows()[0].placements.map(use => use.id)).toEqual([10, 11, 12]);
+});
+
+it("targets the exact tab on right-click, restores keyboard focus, and closes tabs without editing", async () => {
+  for (const id of [10, 11, 12, 10]) expect(store.selectPlacement(id)).toBe(true);
+  const reveal = vi.fn(), showInEditor = vi.fn();
+  render(() => <><OpenedClips clock={projectClock(store.project.properties)} reveal={reveal} showInEditor={showInEditor} /><ContextMenuLayer /></>);
+  const wind = screen.getByRole("button", { name: "Wind" });
+  const moss = screen.getByRole("button", { name: "Moss" });
+  const revision = store.documentRevision();
+  invokeMock.mockClear();
+
+  fireEvent.contextMenu(wind);
+  expect(store.activeOpenedClip()).toBe(3);
+  await waitFor(() => expect(screen.getByRole("menu", { name: "Options for Wind" })).toHaveFocus());
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(wind).toHaveFocus();
+
+  fireEvent.keyDown(wind, { key: "ContextMenu" });
+  fireEvent.click(screen.getByRole("menuitem", { name: "Show in Clip Editor" }));
+  expect(store.selectedPlacementId()).toBe(11);
+  expect(reveal).toHaveBeenLastCalledWith(11);
+  expect(showInEditor).toHaveBeenCalledOnce();
+
+  fireEvent.contextMenu(moss);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Close Moss" }));
+  expect(store.activeOpenedClip()).toBe(4);
+  expect(screen.queryByRole("button", { name: "Moss" })).toBeNull();
+
+  expect(store.documentRevision()).toBe(revision);
+  expect(invokeMock).not.toHaveBeenCalled();
 });
