@@ -10,10 +10,11 @@ import { editClipAutomation, type AuthoredAutomationValue, type ClipAutomationCh
   type ClipEditTarget } from "../stores/projectApi";
 import type { AutomationCurve, AutomationPoint, BarBeat } from "../types/project";
 import { automationValueBounds, clampToBounds } from "../utils/automationBounds";
-import { lanePolyline, valueToY, yToValue } from "../utils/automationRow";
+import { lanePolyline, valueToY, yToValue, type LaneDomain } from "../utils/automationRow";
 import { fixedStep, type Level, type Step } from "../utils/clipMusic";
 import { clipPosition } from "../utils/clipRows";
 import { beginPointerDrag } from "../utils/pointerDrag";
+import { changedSlots, rememberRetainedSlots } from "../utils/retainedSlots";
 import type { ProjectClock } from "../utils/projectClock";
 import "./ClipAutomationEditor.css";
 
@@ -27,6 +28,15 @@ type Anchor = ClipAutomationShape & {
 };
 type Lane = { target?: unknown; points?: Anchor[]; step?: Step };
 type TimedAnchor = Anchor & { quarter: number; time: string };
+type TimedLane = {
+  points: readonly Anchor[]; anchors: TimedAnchor[]; slots: Map<number, number>;
+  clock: ProjectClock; origin: number; advance: number; latest: number;
+};
+type CurveBase = {
+  points: TimedAnchor[]; range: LaneDomain; scale: number;
+  ordered: number[]; order: Uint32Array; strokes: string[];
+};
+const emptyAnchors: readonly Anchor[] = [];
 type Fields = { position: string; value: string; frequency: string; silent: boolean; curve: AutomationCurve | "bezier"; shaping: string };
 type Draft = { point?: TimedAnchor; source: AuthoredAutomationValue; initial: Fields; fields: Fields };
 type Scalar = { value: number; unit: string; encode: (value: number) => AuthoredAutomationValue };
@@ -183,10 +193,23 @@ export function ClipAutomationEditor(props: Props) {
 
   const exactPosition = (quarter: number, division = gridDivision()) => fraction(Math.round(quarter * division), division);
   const lane = () => props.data as Lane;
-  const timed = createMemo(() => {
-    const { points = [], step } = lane();
+  const timed = createMemo<TimedLane>(previous => {
+    const { points = emptyAnchors, step } = lane();
     const origin = props.origin, clock = props.clock;
     const advance = fixedStep(step) ?? 0;
+    const edits = previous && previous.clock === clock && Object.is(previous.origin, origin) &&
+      previous.advance === advance && changedSlots(previous.points, points);
+    if (previous && edits && edits.every(i => previous.points[i].id === points[i].id &&
+      previous.points[i].position === points[i].position)) {
+      if (previous.points === points) return previous;
+      const anchors = previous.anchors.slice();
+      for (const i of edits) {
+        const { quarter, time } = anchors[i];
+        anchors[i] = { ...points[i], quarter, time };
+      }
+      rememberRetainedSlots(previous.anchors, anchors, edits);
+      return { ...previous, points, anchors };
+    }
     const slots = new Map<number, number>();
     let cursor = 0, latest = 0;
     const anchors = points.map((point, i) => {
@@ -196,7 +219,7 @@ export function ClipAutomationEditor(props: Props) {
       latest = Math.max(latest, quarter);
       return { ...point, quarter, time: point.position?.authored ?? compact(quarter) + "q" };
     });
-    return { anchors, slots, latest };
+    return { points, anchors, slots, clock, origin, advance, latest };
   });
   const anchors = () => timed().anchors;
   const slot = (id: number | undefined) => id === undefined ? undefined : timed().slots.get(id);
@@ -228,12 +251,21 @@ export function ClipAutomationEditor(props: Props) {
   const bounds = (value: AuthoredAutomationValue) => automationValueBounds(lane().target, value);
   // A target with a known finite range draws that whole range, widened to any
   // authored value outside it, so a drag can reach every value it accepts.
-  const domain = createMemo(() => {
+  let domainBase: { anchors: TimedAnchor[]; span?: LaneDomain } | undefined;
+  const domain = createMemo<LaneDomain>(previous => {
     let min = Infinity, max = -Infinity;
-    const first = anchors()[0];
+    const points = anchors(), before = domainBase, first = points[0];
     const known = first && bounds(first.value);
     const span = known && Number.isFinite(known.min) && Number.isFinite(known.max) ? known : undefined;
-    for (const point of anchors()) {
+    domainBase = { anchors: points, span };
+    // Inside the same fixed target range, these edits cannot add or remove
+    // an authored outlier. The range remains valid without another walk.
+    if (previous && before && span && before.span?.min === span.min && before.span.max === span.max &&
+      changedSlots(before.anchors, points)?.every(i => [before.anchors[i], points[i]].every(point => {
+        const n = scalar(point.value)?.value ?? NaN;
+        return n >= span.min && n <= span.max;
+      }))) return previous;
+    for (const point of points) {
       const n = scalar(point.value)?.value;
       if (n === -Infinity) {
         min = Math.min(min, span?.min ?? -60);
@@ -285,22 +317,40 @@ export function ClipAutomationEditor(props: Props) {
     ? { ...point, ...update, value: update.value ?? point.value }
     : point;
 
-  const curve = createMemo(() => {
-    const points = anchors();
-    const range = domain();
-    const scale = width / end();
-    const ordered: number[] = [];
-    let previous = -Infinity, needsSort = false;
-    points.forEach((point, i) => {
-      if (!scalar(point.value)) return;
-      needsSort ||= point.quarter < previous;
-      previous = point.quarter;
-      ordered.push(i);
-    });
-    if (needsSort) ordered.sort((a, b) => points[a].quarter - points[b].quarter);
+  function redrawChunks(strokes: string[], ranks: readonly number[], draw: (chunk: number) => string) {
+    const changed = new Set<number>();
+    for (const rank of ranks) {
+      if (rank < 0) continue;
+      const chunk = Math.floor(rank / curveChunk);
+      changed.add(chunk);
+      if (chunk && rank % curveChunk === 0) changed.add(chunk - 1);
+    }
+    if (!changed.size) return strokes;
+    const next = strokes.slice();
+    for (const chunk of changed) next[chunk] = draw(chunk);
+    return next;
+  }
+
+  function buildCurve(points: TimedAnchor[], range: LaneDomain, scale: number, previous?: CurveBase) {
+    const edits = previous && previous.range === range && previous.scale === scale && changedSlots(previous.points, points);
+    const reuse = previous && edits && edits.every(i => !!previous.order[i] === !!scalar(points[i].value));
+    let ordered: number[], order: Uint32Array;
+    if (reuse) {
+      ({ ordered, order } = previous);
+    } else {
+      ordered = [];
+      let previousQuarter = -Infinity, needsSort = false;
+      points.forEach((point, i) => {
+        if (!scalar(point.value)) return;
+        needsSort ||= point.quarter < previousQuarter;
+        previousQuarter = point.quarter;
+        ordered.push(i);
+      });
+      if (needsSort) ordered.sort((a, b) => points[a].quarter - points[b].quarter);
+      order = new Uint32Array(points.length);
+      ordered.forEach((slot, i) => { order[slot] = i + 1; });
+    }
     const first = ordered[0];
-    const order = new Uint32Array(points.length);
-    ordered.forEach((slot, i) => { order[slot] = i + 1; });
 
     function draw(indices: readonly number[], changedSlot?: number, changed?: TimedAnchor,
       start = 0, stop = indices.length) {
@@ -328,10 +378,14 @@ export function ClipAutomationEditor(props: Props) {
     // same pixel column. The shared vertex keeps the stroke continuous.
     const drawChunk = (chunk: number, changedSlot?: number, changed?: TimedAnchor) =>
       draw(ordered, changedSlot, changed, chunk * curveChunk, Math.min(ordered.length, (chunk + 1) * curveChunk + 1));
-    const strokes = Array.from({ length: Math.ceil(ordered.length / curveChunk) }, (_, chunk) => drawChunk(chunk));
+    const strokes = reuse
+      ? redrawChunks(previous.strokes, edits.map(i => order[i] - 1), drawChunk)
+      : Array.from({ length: Math.ceil(ordered.length / curveChunk) }, (_, chunk) => drawChunk(chunk));
     const base = first === undefined ? "" : prefix(points[first]) + strokes.join("L") + `H${width}`;
-    return { points, first, ordered, order, strokes, base, prefix, draw, drawChunk };
-  });
+    return { points, range, scale, first, ordered, order, strokes, base, prefix, draw, drawChunk };
+  }
+
+  const curve = createMemo<ReturnType<typeof buildCurve>>(previous => buildCurve(anchors(), domain(), width / end(), previous));
   const path = createMemo(() => {
     const chart = curve(), update = preview();
     const changedSlot = slot(update?.id);
@@ -348,10 +402,7 @@ export function ClipAutomationEditor(props: Props) {
       const reordered = chart.ordered.slice().sort((a, b) => pointAt(a).quarter - pointAt(b).quarter || a - b);
       return chart.prefix(pointAt(reordered[0])) + chart.draw(reordered, changedSlot, changed) + `H${width}`;
     }
-    const strokes = chart.strokes.slice();
-    const chunk = Math.floor(rank / curveChunk);
-    strokes[chunk] = chart.drawChunk(chunk, changedSlot, changed);
-    if (chunk && rank % curveChunk === 0) strokes[chunk - 1] = chart.drawChunk(chunk - 1, changedSlot, changed);
+    const strokes = redrawChunks(chart.strokes, [rank], chunk => chart.drawChunk(chunk, changedSlot, changed));
     return chart.prefix(pointAt(chart.first)) + strokes.join("L") + `H${width}`;
   });
 

@@ -278,7 +278,13 @@ The automation editor reuses the drawn curve during a drag. While the
 edited anchor keeps its time order, it recomputes the bounded chunk that
 contains the anchor and the preceding chunk if they share that endpoint.
 A change in time order uses the full curve projector. Release submits
-one anchor edit.
+one anchor edit. When the accepted reply supplies exact fixed slots against
+the current point array, the editor reuses timing if the clock, placement
+origin, step advance, and the touched points' IDs and positions are unchanged.
+It keeps the axis domain if the same finite target bounds contain both the old
+and new values at the changed slots. With unchanged domain, scale, and numeric
+point membership, it redraws only the touched curve chunks and shared seams.
+Without the necessary proof, each stage recalculates from the current lane.
 
 The DSL editor indexes highlighted lines in groups of 128. An accepted
 reply on the exact base identifies the affected ranges in UTF-16 units.
@@ -544,8 +550,12 @@ larger parts.
 
 Automation thumbnails place their dots in screen coordinates after mapping
 the authored timing into the placement's pass. Dense passages and repeated
-passes share a bounded marker budget. The editor's curve and playback retain
-the authored points and timing.
+passes share a bounded marker budget. Only mounted thumbnails keep prepared
+curve geometry, with one pixel-resolution tier of the rendered path per
+thumbnail. Zoom within that tier reuses the path. Other tiers reuse normalized
+samples while they fit the bounded buffer. On overflow the thumbnail retains
+the normalized vertices and streams their samples through the pixel compressor
+as needed. The editor's curve and playback retain the authored points and timing.
 
 The piano roll retains note buttons within a document by event ID, member ordinal and
 chord size. Unchanged display values keep their DOM attributes, while

@@ -7,6 +7,7 @@ import { store } from "../../stores/project";
 import type { ClipAutomationEdit, ClipBase, ClipScope } from "../../stores/projectApi";
 import { projectClock } from "../../utils/projectClock";
 import * as automationRow from "../../utils/automationRow";
+import { applyChange } from "../../stores/editSubtree";
 import { synthPointer } from "../helpers/synthRange";
 import { invokeMock, makeSnapshot } from "../setup";
 
@@ -303,6 +304,57 @@ it("reuses the dense curve on selection and cancellation and redraws only connec
     expect(requests()[0].change).toMatchObject({ action: "update", point_id: 2512 });
     finish(arrangement(3));
     await waitFor(() => expect(store.documentRevision()).toBe(3));
+  } finally {
+    draw.mockRestore();
+  }
+});
+
+it("reuses only position-stable published chunks and rechecks the axis on wider values", () => {
+  const snapshot = structuredClone(arrangement(2));
+  const source = snapshot.authored.project.clips[0];
+  const lane = source.content.Automation;
+  lane.points = Array.from({ length: 1600 }, (_, i) => {
+    const position = anchorPosition(i / 16);
+    position.exact.musical = { num: i, den: 16 };
+    return { id: i + 2000, position, curve: "linear", value: { Level: { Db: -15 } } };
+  });
+  store.applyPreviewSnapshot(snapshot);
+  const graph = screen.getByRole("group", { name: "Automation curve" });
+  const path = () => graph.querySelector(".ce-envelope-line")!.getAttribute("d");
+  const initial = path();
+  const draw = vi.spyOn(automationRow, "lanePolyline");
+  try {
+    let revision = 2;
+    let points = lane.points;
+    function publish(i: number, db: number, indexed = true) {
+      const updated = { ...points[i], value: { Level: { Db: db } } };
+      if (indexed) {
+        points = applyChange(points, { Items: { len: points.length, put: [[i, { Set: updated }]] } }) as typeof points;
+      } else {
+        points = points.map((point, at) => at === i ? updated : point);
+      }
+      revision++;
+      const next = { ...snapshot, revision, content_epoch: revision,
+        authored: { ...snapshot.authored, project: { ...snapshot.authored.project,
+          clips: [{ ...source, content: { Automation: { ...lane, points } } }],
+        } } };
+      store.applyPreviewSnapshot(next);
+    }
+
+    publish(512, -3); // Seam affects both adjacent chunks.
+    expect(draw).toHaveBeenCalledTimes(2);
+    expect(path()).not.toBe(initial);
+    draw.mockClear();
+    publish(513, -4);
+    expect(draw).toHaveBeenCalledTimes(1);
+    draw.mockClear();
+
+    publish(514, -7, false);
+    expect(draw).toHaveBeenCalledTimes(4);
+    draw.mockClear();
+    publish(515, 30);
+    expect(draw).toHaveBeenCalledTimes(4);
+    expect(document.querySelector("[data-value-axis]")?.textContent).toContain("30 dB");
   } finally {
     draw.mockRestore();
   }
