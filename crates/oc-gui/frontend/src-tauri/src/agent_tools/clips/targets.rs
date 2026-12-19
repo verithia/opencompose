@@ -89,12 +89,43 @@ fn source_start(document: &authored::Document<'_>, id: u64) -> Option<usize> {
     Some(document.lines.get(index)?.start())
 }
 
-pub(super) fn locate(
+pub(super) fn locate(document: &ClipDocument, source: &str, path: &str) -> Result<Region, Issue> {
+    let session = document.session.as_ref();
+    let readback = session.and_then(|session| session.readback(source));
+    locate_with_reader(
+        &document.project,
+        source,
+        path,
+        readback,
+        session,
+        Some(document),
+    )
+}
+
+#[cfg(test)]
+fn locate_detached(
+    project: &Project,
+    source: &str,
+    path: &str,
+    reader: Option<&authored::OwnedEditSession>,
+) -> Result<Region, Issue> {
+    locate_with_reader(
+        project,
+        source,
+        path,
+        matching_source(reader, source),
+        None,
+        None,
+    )
+}
+
+fn locate_with_reader(
     project: &Project,
     source: &str,
     path: &str,
     readback: Option<&authored::OwnedEditSession>,
     session: Option<&ClipSession>,
+    document: Option<&ClipDocument>,
 ) -> Result<Region, Issue> {
     if path == "project" {
         return Ok(Region {
@@ -103,14 +134,11 @@ pub(super) fn locate(
         });
     }
     let (kind, id) = target_key(path).ok_or_else(missing)?;
-    let readback = matching_source(readback, source);
-    if let Some(reader) = readback
-        && matches!(kind, "track" | "placement" | "clip" | "instrument")
-    {
+    if let Some(reader) = readback {
         let slot = Slot::find(project, kind, id, session).ok_or_else(missing)?;
         if let Some((owner, local_id)) = matching_target(slot, project, reader.project())
             && let Some(bytes) = indexed_range(slot, reader, local_id)
-            && let Some(count) = slot.extract_count(project)
+            && let Some(count) = slot.extract_count(project, document)
         {
             return Ok(Region {
                 bytes,
@@ -365,7 +393,7 @@ fn target_lookup_keeps_live_ids_and_exact_paths() {
     let mut live = authored::parse(source).unwrap();
     let track = authored::TrackId(700);
     live.tracks[0].make_mut().id = track;
-    let region = locate(&live, source, "track:700", None, None).unwrap();
+    let region = locate_detached(&live, source, "track:700", None).unwrap();
     assert_eq!(&source[region.bytes], "@track Keys\n  clip: c [0 - 1]");
     let owner = region.owner.unwrap();
     assert_eq!(owner.id, track.0);
@@ -373,7 +401,10 @@ fn target_lookup_keeps_live_ids_and_exact_paths() {
     assert_eq!(owner.affected_placements, 1);
     for path in ["track:0700", "track:+700", "clip:700", "track:701"] {
         assert_eq!(
-            locate(&live, source, path, None, None).err().unwrap().code,
+            locate_detached(&live, source, path, None)
+                .err()
+                .unwrap()
+                .code,
             "clip.target"
         );
     }
@@ -442,9 +473,9 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
         ),
         ("instrument:701", 2, "- voice | preset: p\r\n    C4 q"),
     ] {
-        let old = locate(&live, source, path, None, None).unwrap();
+        let old = locate_detached(&live, source, path, None).unwrap();
         let fallbacks = LOCATE_FALLBACKS.get();
-        let extracted = locate(&live, source, path, Some(&reader), None).unwrap();
+        let extracted = locate_detached(&live, source, path, Some(&reader)).unwrap();
         let edited = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
         assert_eq!(LOCATE_FALLBACKS.get(), fallbacks);
         assert_eq!(extracted.bytes, old.bytes);
@@ -461,7 +492,7 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     let fallbacks = LOCATE_FALLBACKS.get();
     for path in ["clip:0700", "track:+702", "placement:700", "instrument:707"] {
         assert_eq!(
-            locate(&live, source, path, Some(&reader), None)
+            locate_detached(&live, source, path, Some(&reader))
                 .err()
                 .unwrap()
                 .code,
@@ -471,23 +502,75 @@ fn indexed_targets_keep_exact_subtree_boundaries_and_live_id_counts() {
     assert_eq!(LOCATE_FALLBACKS.get(), fallbacks);
     let changed = source.replace("Preamble", "Detached");
     assert_eq!(changed.len(), source.len());
-    let detached = locate(&live, &changed, "track:702", Some(&reader), None).unwrap();
+    let detached = locate_detached(&live, &changed, "track:702", Some(&reader)).unwrap();
     assert_eq!(LOCATE_FALLBACKS.get(), fallbacks + 1);
     assert_eq!(&changed[detached.bytes], track_text);
 }
 
 #[test]
-fn mixer_edit_lookup_uses_the_exact_indexed_subtree() {
+fn installed_clip_extraction_counts_placements_only_in_referencing_rows() {
+    use crate::state::clip_document::inspection::{CLIP_USE_SCANS, INDEX_BUILDS};
     let source = concat!(
-        "@preset p | source: builtin\r\n",
+        "@preset p | source: builtin, plugin: \"builtin.open_synth\"\n",
+        "@clip shared\n  - voice | preset: p\n    C4 q\n",
+        "@clip other\n  - voice | preset: p\n    E4 q\n",
+        "@track refs\n",
+        "  clip: shared [0 - 1]\n",
+        "  clip: shared [1 - 2], mute\n",
+        "  @clip inline [2 - 3]\n    - voice | preset: p\n      D4 q\n",
+        "@track other\n  clip: other [0 - 1]\n",
+    );
+    let candidate = Candidate::parse(source.to_owned()).unwrap();
+    let document = &candidate.document;
+    let project = &document.project;
+    let session = document.session.as_ref().unwrap();
+    let reader = session.readback(source).unwrap();
+    let clip = &project.clips[0];
+    let ClipContent::Instrument(body) = &clip.content else {
+        panic!("expected instruments");
+    };
+    let PlacedContent::Inline(inline) = &project.tracks[0].placements[2].content else {
+        panic!("expected inline clip");
+    };
+    let builds = INDEX_BUILDS.get();
+    for (path, count) in [
+        (format!("clip:{}", clip.id.0), 2),
+        (format!("instrument:{}", body.instruments[0].id.0), 2),
+        (format!("clip:{}", inline.id.0), 1),
+    ] {
+        let scans = CLIP_USE_SCANS.get();
+        let indexed = locate(document, source, &path).unwrap();
+        assert_eq!(CLIP_USE_SCANS.get(), scans);
+        assert_eq!(indexed.owner.unwrap().affected_placements, count);
+        let detached = locate_detached(project, source, &path, Some(reader)).unwrap();
+        assert_eq!(CLIP_USE_SCANS.get(), scans + 1);
+        assert_eq!(detached.owner.unwrap().affected_placements, count);
+    }
+    assert_eq!(INDEX_BUILDS.get(), builds);
+}
+
+#[test]
+fn mixer_extract_and_edit_use_the_exact_indexed_subtree() {
+    use crate::state::clip_document::inspection::DETAIL_WALKS;
+    let source = concat!(
+        "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n",
         "  effects:\r\n",
-        "    - compression: ratio=2:1 // preset comment\r\n",
+        "    out(2):\r\n",
+        "      - compression: ratio=2:1 // preset comment\r\n",
         "@bus aux\r\n",
         "  effects:\r\n",
         "    - compression: ratio=3:1 // bus comment\r\n",
         "@master\r\n",
         "  effects:\r\n",
         "    - limiter: ceiling=-1dB // master comment\r\n",
+        "@clip shared\r\n",
+        "  - a | preset: p\r\n    C4 q\r\n",
+        "  - b | preset: p\r\n    G4 q\r\n",
+        "@track row\r\n",
+        "  clip: shared [0 - 1]\r\n",
+        "  clip: shared [1 - 2], mute\r\n",
+        "  @clip inline [2 - 3]\r\n",
+        "    - c | preset: p\r\n      E4 q\r\n",
     );
     let reader = authored::OwnedEditSession::open(source, Default::default()).unwrap();
     let mut live = reader.project().clone();
@@ -496,26 +579,75 @@ fn mixer_edit_lookup_uses_the_exact_indexed_subtree() {
     live.presets[0].make_mut().effects[0].chain[0].id = authored::EffectId(702);
     live.buses[0].make_mut().effects[0].id = authored::EffectId(703);
     live.master.as_mut().unwrap().effects[0].id = authored::EffectId(704);
-    for (path, expected) in [
+    let mut document = Candidate::parse(source.into()).unwrap().document;
+    document.project = live.clone();
+    let snapshot = document.clone();
+    for (path, count, expected) in [
         (
             "preset:700",
-            "@preset p | source: builtin\r\n  effects:\r\n    - compression: ratio=2:1",
+            3,
+            "@preset p | source: vst3, plugin: \"test.fake.two_bus_unity\"\r\n  effects:\r\n    out(2):\r\n      - compression: ratio=2:1",
         ),
         (
             "bus:701",
+            0,
             "@bus aux\r\n  effects:\r\n    - compression: ratio=3:1",
         ),
-        ("effect:702", "- compression: ratio=2:1"),
-        ("effect:703", "- compression: ratio=3:1"),
-        ("effect:704", "- limiter: ceiling=-1dB"),
+        ("effect:702", 3, "- compression: ratio=2:1"),
+        ("effect:703", 0, "- compression: ratio=3:1"),
+        ("effect:704", 0, "- limiter: ceiling=-1dB"),
     ] {
-        let cold = locate_for_edit(&live, source, path, None, None).unwrap();
-        let before = LOCATE_FALLBACKS.get();
-        let warm = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
-        assert_eq!(LOCATE_FALLBACKS.get(), before, "{path}");
-        assert_eq!(warm.bytes, cold.bytes, "{path}");
-        assert_eq!(&source[warm.bytes], expected, "{path}");
+        let cold = locate_detached(&live, source, path, None).unwrap();
+        let fallbacks = LOCATE_FALLBACKS.get();
+        let walks = DETAIL_WALKS.get();
+        let extracted = locate(&snapshot, source, path).unwrap();
+        let edited = locate_for_edit(&live, source, path, Some(&reader), None).unwrap();
+        assert_eq!(LOCATE_FALLBACKS.get(), fallbacks, "{path}");
+        // Preset extraction builds the index once. Reading the installed
+        // document thereafter uses the same allocation as the captured copy.
+        assert_eq!(
+            DETAIL_WALKS.get(),
+            walks + usize::from(path == "preset:700"),
+            "{path}"
+        );
+        assert!(std::ptr::eq(
+            snapshot.inspection_targets().rows(),
+            document.inspection_targets().rows()
+        ));
+        assert_eq!(extracted.bytes, cold.bytes, "{path}");
+        assert_eq!(edited.bytes, extracted.bytes, "{path}");
+        assert_eq!(&source[extracted.bytes], expected, "{path}");
+        let owner = extracted.owner.unwrap();
+        assert_eq!(owner.affected_placements, count, "{path}");
+        assert_eq!(
+            serde_json::to_value(owner).unwrap(),
+            serde_json::to_value(cold.owner.unwrap()).unwrap(),
+            "{path}"
+        );
     }
+    let different = source.replace("preset comment", "stale snapshot");
+    let before = LOCATE_FALLBACKS.get();
+    let detached = locate_detached(&live, &different, "effect:702", Some(&reader)).unwrap();
+    assert_eq!(LOCATE_FALLBACKS.get(), before + 1);
+    assert_eq!(&different[detached.bytes], "- compression: ratio=2:1");
+    assert_eq!(detached.owner.unwrap().affected_placements, 3);
+    let edited = Candidate::parse_edit(
+        source.replace("  clip: shared [1 - 2], mute\r\n", ""),
+        &document.project,
+    )
+    .unwrap()
+    .document;
+    let preset = edited.project.presets[0].id;
+    assert_eq!(
+        edited.inspection_targets().preset_owner_uses(0, preset),
+        Some(2)
+    );
+    assert_eq!(
+        document
+            .inspection_targets()
+            .preset_owner_uses(0, authored::PresetId(700)),
+        Some(3)
+    );
 }
 
 #[test]

@@ -392,7 +392,11 @@ fn panel_inspection_schema_matches_the_active_reader() {
 
 #[test]
 fn many_one_row_pages_reuse_the_prepared_index() {
-    use crate::{agent_tools::clips::WALKS, state::clip_document::inspection::INDEX_BUILDS};
+    use crate::{
+        agent_tools::clips::WALKS,
+        state::clip_document::inspection::{BEFORE_INDEX_BUILD, INDEX_BUILDS},
+    };
+    use std::sync::Arc;
     INDEX_BUILDS.set(0);
     WALKS.set(0);
     let mut source = String::from("@track row\n");
@@ -402,7 +406,14 @@ fn many_one_row_pages_reuse_the_prepared_index() {
             i + 1
         ));
     }
-    let state = from_source(source);
+    let state = Arc::new(from_source(source));
+    let captured = Arc::clone(&state);
+    BEFORE_INDEX_BUILD.set(Some(Box::new(move || {
+        assert!(
+            captured.try_lock_inner().is_some(),
+            "index build must release the document"
+        );
+    })));
     let summary = get(&state, json!({"view":"summary"}));
     let mut args = json!({"view":"targets","limit":1,
         "expected_revision":summary["revision"],"expected_content_epoch":summary["content_epoch"]});
@@ -567,10 +578,43 @@ fn scoped_agent_edits_reuse_the_installed_source_reader() {
 }
 
 #[test]
+fn search_preflights_without_an_index_and_reuses_a_warm_index_without_cloning() {
+    use crate::state::clip_document::inspection::INDEX_BUILDS;
+
+    let state = state();
+    let search = |query| {
+        clips::dispatch(
+            &state,
+            ToolId::ProjectSearch,
+            &json!({"query":query}),
+            "agent",
+        )
+        .unwrap()
+    };
+    let before = INDEX_BUILDS.get();
+    assert_eq!(search("")["code"], "clip.search");
+    assert_eq!(INDEX_BUILDS.get(), before);
+    assert_eq!(search("Keys")["count"], 2);
+    assert_eq!(INDEX_BUILDS.get(), before + 1);
+    let probe = oc_dsl::probe::scope();
+    assert_eq!(search("Keys")["count"], 2);
+    assert_eq!(probe.counts().project_clones, 0);
+    assert_eq!(INDEX_BUILDS.get(), before + 1);
+}
+
+#[test]
 fn search_releases_the_document_lock_and_rechecks_the_working_stamp() {
+    use crate::state::clip_document::inspection::BEFORE_INDEX_BUILD;
     use std::sync::Arc;
 
     let state = Arc::new(state());
+    let captured = Arc::clone(&state);
+    BEFORE_INDEX_BUILD.set(Some(Box::new(move || {
+        assert!(
+            captured.try_lock_inner().is_some(),
+            "index build must release the document"
+        );
+    })));
     let replacement = Candidate::parse(SONG.replace("@track Keys", "@track Bass")).unwrap();
     let captured = Arc::clone(&state);
     BEFORE_SEARCH.set(Some(Box::new(move || {

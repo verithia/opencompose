@@ -1,14 +1,17 @@
 //! Inline and shared clip declarations and the placements that use them.
 
-use oc_dsl::authored::{self, ClipContent, OutputSelector, PlacedContent, Project};
+use oc_dsl::authored::{self, ClipContent, OutputSelector, PlacedContent, Project, TrackRow};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[cfg(test)]
 thread_local! {
     pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CLIP_USE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DETAIL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static BEFORE_INDEX_BUILD: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct Count {
@@ -90,6 +93,8 @@ pub(crate) fn visit_details<E>(
         Option<&'static str>,
     ) -> Result<(), E>,
 ) -> Result<(), E> {
+    #[cfg(test)]
+    DETAIL_WALKS.set(DETAIL_WALKS.get() + 1);
     let mut uses = BTreeMap::new();
     let mut inline = BTreeMap::new();
     for placement in project.tracks.iter().flat_map(|t| &t.placements) {
@@ -235,18 +240,57 @@ pub(crate) struct IndexedTarget {
     pub clip_kind: Option<&'static str>,
 }
 
+/// Only the project and its cache are needed for index creation off the lock.
+pub(crate) struct TargetInput {
+    project: Option<Project>,
+    index: Arc<OnceLock<TargetIndex>>,
+}
+
+impl TargetInput {
+    pub(crate) fn capture(document: &super::ClipDocument) -> Self {
+        Self {
+            project: document
+                .inspection_targets
+                .get()
+                .is_none()
+                .then(|| document.project.clone()),
+            index: Arc::clone(&document.inspection_targets),
+        }
+    }
+
+    pub(crate) fn index(&self) -> Option<&TargetIndex> {
+        match self.project.as_ref() {
+            Some(project) => Some(self.index.get_or_init(|| TargetIndex::new(project))),
+            None => self.index.get(),
+        }
+    }
+}
+
 /// Immutable declaration metadata for repeated reads of one clip document.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct TargetIndex(Arc<[IndexedTarget]>);
+#[derive(Debug, Default)]
+pub(crate) struct TargetIndex {
+    rows: Vec<IndexedTarget>,
+    // Preset declaration order gives extraction the same ordinal as its
+    // source slot. Preset effect rows keep their separate selected count.
+    preset_owner_uses: Vec<(u64, usize)>,
+}
 
 impl TargetIndex {
     pub(super) fn new(project: &Project) -> Self {
         #[cfg(test)]
-        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+        {
+            INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+            if let Some(check) = BEFORE_INDEX_BUILD.take() {
+                check();
+            }
+        }
         oc_dsl::probe::record(oc_dsl::probe::Stage::DocumentIndex);
         let mut labels = HashMap::<Arc<str>, ()>::new();
-        let mut rows = Vec::new();
+        let mut targets = Self::default();
         let Ok(()) = visit_details(project, |kind, id, name, count, parent, clip_kind| {
+            if kind == "preset" {
+                targets.preset_owner_uses.push((id, count.owner));
+            }
             let label = match labels.get_key_value(name) {
                 Some((label, ())) => Arc::clone(label),
                 None => {
@@ -255,7 +299,7 @@ impl TargetIndex {
                     label
                 }
             };
-            rows.push(IndexedTarget {
+            targets.rows.push(IndexedTarget {
                 kind,
                 id,
                 name: label,
@@ -265,18 +309,31 @@ impl TargetIndex {
             });
             Ok::<(), std::convert::Infallible>(())
         });
-        Self(rows.into())
+        targets
     }
 
     pub(crate) fn rows(&self) -> &[IndexedTarget] {
-        &self.0
+        &self.rows
+    }
+
+    pub(crate) fn preset_owner_uses(&self, slot: usize, id: authored::PresetId) -> Option<usize> {
+        let &(owner, count) = self.preset_owner_uses.get(slot)?;
+        (owner == id.0).then_some(count)
     }
 }
 
 pub(crate) fn clip_uses(project: &Project, id: authored::ClipId) -> usize {
-    project
-        .tracks
-        .iter()
+    #[cfg(test)]
+    CLIP_USE_SCANS.set(CLIP_USE_SCANS.get() + 1);
+    clip_uses_in_rows(project.tracks.iter().map(|track| track.as_ref()), id)
+}
+
+pub(super) fn clip_uses_in_rows<'a>(
+    tracks: impl IntoIterator<Item = &'a TrackRow>,
+    id: authored::ClipId,
+) -> usize {
+    tracks
+        .into_iter()
         .flat_map(|track| &track.placements)
         .filter(|placement| match &placement.content {
             PlacedContent::Shared(reference) => reference.id == Some(id),

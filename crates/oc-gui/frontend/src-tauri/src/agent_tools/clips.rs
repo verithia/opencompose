@@ -15,6 +15,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+use crate::state::clip_document::inspection::TargetInput;
+
 mod inspect;
 mod projection;
 pub(crate) use projection::TOO_LARGE as RESULT_TOO_LARGE;
@@ -61,6 +63,10 @@ struct ClipStamp {
     epoch: u64,
     document_start: u64,
     transaction: Option<u64>,
+}
+
+fn target_index_unavailable() -> Issue {
+    Issue::refusal("clip.stale", "Read the current document and retry.")
 }
 
 impl ClipStamp {
@@ -130,18 +136,7 @@ impl ClipInput {
     }
 
     pub fn extract(&self, path: &str) -> Result<Value, Issue> {
-        let readback = self
-            .document
-            .session
-            .as_ref()
-            .and_then(|s| s.readback(&self.source));
-        let region = targets::locate(
-            &self.document.project,
-            &self.source,
-            path,
-            readback,
-            self.document.session.as_ref(),
-        )?;
+        let region = targets::locate(&self.document, &self.source, path)?;
         Ok(self.with_base(
             json!({"content_epoch":self.stamp.epoch,"revision":self.stamp.revision,"path":path,"owner":region.owner,
                   "dsl_text":self.source[region.bytes],"playback_gap":self.document.playback_gap}),
@@ -377,22 +372,44 @@ fn execute(
         let view = request.check(inner.revision, inner.content_epoch).map_err(|code| {
             Issue::refusal(code, "Read project_get with view summary and pass its revision and content_epoch to each page.")
         })?;
+        if view == query::View::Targets {
+            let stamp = ClipStamp::capture(&inner);
+            let targets = TargetInput::capture(inner.authored.as_ref().unwrap());
+            drop(inner);
+            let index = targets.index().ok_or_else(target_index_unavailable)?;
+            let inner = state.lock_inner();
+            stamp.current(&inner)?;
+            return inspect::read(
+                &inner,
+                inner.authored.as_ref().unwrap(),
+                view,
+                &request,
+                Some(index),
+            )
+            .map(Dispatched::from);
+        }
         if view != query::View::Full {
-            return inspect::read(&inner, inner.authored.as_ref().unwrap(), view, &request)
-                .map(Dispatched::from);
+            return inspect::read(
+                &inner,
+                inner.authored.as_ref().unwrap(),
+                view,
+                &request,
+                None,
+            )
+            .map(Dispatched::from);
         }
     }
     if id == ToolId::ProjectSearch {
         let args = SearchArgs::decode(args).map_err(invalid)?;
         let stamp = ClipStamp::capture(&inner);
-        let targets = inner
-            .authored
-            .as_ref()
-            .unwrap()
-            .inspection_targets()
-            .clone();
+        let targets = TargetInput::capture(inner.authored.as_ref().unwrap());
         drop(inner);
-        let result = inspect::search(&targets, args, stamp.revision, stamp.epoch)?;
+        let result = inspect::search(
+            || targets.index().ok_or_else(target_index_unavailable),
+            args,
+            stamp.revision,
+            stamp.epoch,
+        )?;
         stamp.current(&state.lock_inner())?;
         return Ok(result.into());
     }

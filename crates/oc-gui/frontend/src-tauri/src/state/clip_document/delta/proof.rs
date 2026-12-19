@@ -697,6 +697,14 @@ impl Proof {
         Some(self.users.query(slot, 0).1)
     }
 
+    pub(in crate::state::clip_document) fn referencing_rows(
+        &self,
+        clip: usize,
+    ) -> Option<Vec<usize>> {
+        self.layout.clips.get(clip)?;
+        Some(self.users.query(clip, usize::MAX).0)
+    }
+
     pub(in crate::state::clip_document) fn clip_slot_for_name(&self, name: &str) -> Option<usize> {
         self.layout.clip_by_name.get(name).copied()
     }

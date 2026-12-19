@@ -295,6 +295,17 @@ before reconstructing the text. It validates the resulting document before
 recording the change as one undo step. The same commands accept complete source
 text for explicit replacement.
 
+## Agent clip inspection
+
+Snapshots of an authored document share a lazy target index. Preset and
+effect extraction uses the edit path's exact source range and reads the
+owning preset's placement count from that index. Multiple parts using the
+same preset count once per placement. Clip and instrument extraction uses
+the installed reader's placement proof to count references in the rows
+that use the clip. Search can also report an effect's
+selected-port usage. Publishing changed authored content gives it a fresh
+index.
+
 ## Clip routes
 
 The clip route picker binds its choices to the document base, placement,

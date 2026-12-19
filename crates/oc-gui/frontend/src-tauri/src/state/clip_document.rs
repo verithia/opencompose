@@ -49,9 +49,9 @@ pub struct ClipDocument {
     /// A wire projection or a plain source read has no such receipt.
     #[serde(skip)]
     pub(crate) canonical_digest: Option<[u8; 32]>,
-    /// Built on the first inspection, never on the edit path.
+    /// Shared by snapshots of this document, and built only for inspection.
     #[serde(skip)]
-    pub(crate) inspection_targets: std::sync::OnceLock<inspection::TargetIndex>,
+    pub(crate) inspection_targets: Arc<std::sync::OnceLock<inspection::TargetIndex>>,
     /// None means the engine can attempt preparation. Resource loading and
     /// rendering are separate checks and can still fail.
     pub playback_gap: Option<PlaybackGap>,

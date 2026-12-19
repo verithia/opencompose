@@ -1,4 +1,4 @@
-use super::ClipSession;
+use super::{ClipDocument, ClipSession};
 use crate::state::clip_document::inspection::clip_uses;
 use oc_dsl::authored::{
     self, ClipContent, ClipDefinition, Effect, IdentityAnchor, PlacedContent, PlacementId, Project,
@@ -215,14 +215,32 @@ impl Slot {
         }
     }
 
-    pub(super) fn extract_count(self, project: &Project) -> Option<usize> {
+    pub(super) fn extract_count(
+        self,
+        project: &Project,
+        document: Option<&ClipDocument>,
+    ) -> Option<usize> {
         match self {
             Self::Track(i) => Some(project.tracks.get(i)?.placements.len()),
             Self::Placement(..) => Some(1),
             Self::Clip(slot) | Self::Instrument(slot, _) => {
-                Some(clip_uses(project, slot.definition(project)?.id))
+                let id = slot.definition(project)?.id;
+                let definition = match slot {
+                    ClipSlot::Shared(index) => authored::DefinitionSlot::TopLevel { index, id },
+                    ClipSlot::Inline(row, slot) => {
+                        authored::DefinitionSlot::Inline { row, slot, id }
+                    }
+                };
+                Some(
+                    document
+                        .and_then(|doc| doc.indexed_clip_uses(definition))
+                        .unwrap_or_else(|| clip_uses(project, id)),
+                )
             }
-            _ => None,
+            Self::Preset(slot) | Self::PresetEffect(slot, ..) => document?
+                .inspection_targets()
+                .preset_owner_uses(slot, project.presets.get(slot)?.id),
+            Self::Bus(_) | Self::BusEffect(..) | Self::MasterEffect(_) => Some(0),
         }
     }
 }

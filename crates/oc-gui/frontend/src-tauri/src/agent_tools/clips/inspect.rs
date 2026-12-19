@@ -29,8 +29,8 @@ thread_local! {
     static BEFORE_SEARCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn search(
-    targets: &TargetIndex,
+pub(super) fn search<'a>(
+    targets: impl FnOnce() -> Result<&'a TargetIndex, Issue>,
     args: crate::agent_tools::search::SearchArgs,
     revision: u64,
     epoch: u64,
@@ -65,7 +65,7 @@ pub(super) fn search(
     let mut hits = Vec::new();
     let mut remaining = MAX_SENT_CHARS - 512;
     let mut truncated = false;
-    for target in targets.rows() {
+    for target in targets()?.rows() {
         if kinds
             .as_ref()
             .is_some_and(|kinds| !kinds.contains(target.kind))
@@ -201,6 +201,7 @@ pub(super) fn read(
     doc: &ClipDocument,
     view: View,
     args: &GetArgs,
+    targets: Option<&TargetIndex>,
 ) -> Result<Value, Issue> {
     let p = &doc.project;
     let mut reply = if view == View::Summary {
@@ -214,8 +215,8 @@ pub(super) fn read(
             more: false,
             rows: vec![],
         };
-        if view == View::Targets {
-            target_page(doc.inspection_targets(), &mut page);
+        if let Some(index) = targets {
+            target_page(index, &mut page);
         } else {
             collect(p, view, args.owner_id, &mut page);
         }
