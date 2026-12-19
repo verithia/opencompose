@@ -18,8 +18,8 @@ use oc_dsl::{
     address::Address,
     authored::{
         AutomationClip, AutomationPoint, BoundaryFades, ClipContent, ClipDefinition, ClipId,
-        ClipReference, Extent, InstrumentClip, Master, PlacedContent, Placement, PlacementId,
-        PointId, Project, ProjectRange, StepMode, TrackId, TrackRow, Value,
+        ClipReference, DefinitionSlot, Extent, InstrumentClip, Master, PlacedContent, Placement,
+        PlacementId, PointId, Project, ProjectRange, StepMode, TrackId, TrackRow, Value,
     },
     position::{Position, PositionContext, parse_event_duration, parse_position},
     timing::ProjectClock,
@@ -291,7 +291,11 @@ pub(super) fn stage(
                 content,
             }));
         if let Some(instrument) = instrument {
-            clip_instruments::add(&mut project, clip_id, &mut ids, instrument, font)?;
+            let definition = DefinitionSlot::TopLevel {
+                index: clips,
+                id: clip_id,
+            };
+            clip_instruments::add(&mut project, definition, &mut ids, instrument, font)?;
         }
         (clip_id, length, name)
     };

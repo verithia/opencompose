@@ -3,15 +3,15 @@ mod replace;
 
 use super::{
     clip_reply::EditReply,
-    clip_scoped::{self, Base, Ids, Scope, body},
+    clip_scoped::{self, Base, Ids, Scope},
     shared::run_blocking,
 };
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
     authored::{
-        ClipId, DeviceKind, InstrumentDefinition, InstrumentId, Pad, PlacementId, PresetDefinition,
-        PresetId, PresetSource, Project,
+        ClipContent, ClipId, DefinitionSlot, DeviceKind, InstrumentDefinition, InstrumentId, Pad,
+        PlacementId, PresetDefinition, PresetId, PresetSource, Project,
     },
 };
 use oc_host::{PluginCategory, PluginFormat, PluginInfo};
@@ -261,7 +261,7 @@ fn available<'a>(base: &str, names: impl Iterator<Item = &'a str>) -> String {
 
 pub(super) fn add(
     project: &mut Project,
-    clip: ClipId,
+    definition: DefinitionSlot,
     ids: &mut Ids,
     source: Source,
     font: Option<&Path>,
@@ -274,7 +274,7 @@ pub(super) fn add(
                 .find(|p| p.id == preset_id)
                 .map(|p| p.name.clone())
                 .ok_or_else(unavailable)?;
-            return append(project, clip, ids, preset);
+            return append(project, definition, ids, preset);
         }
         Source::Synth {} => (
             "OpenSynth".into(),
@@ -333,7 +333,7 @@ pub(super) fn add(
     };
     let name = available(&new.0, project.presets.iter().map(|p| p.name.as_str()));
     let id = PresetId(ids.next()?);
-    append(project, clip, ids, name.clone())?;
+    append(project, definition, ids, name.clone())?;
     project
         .presets
         .push(oc_dsl::authored::Shared::new(PresetDefinition {
@@ -349,8 +349,19 @@ pub(super) fn add(
     Ok(())
 }
 
-fn append(project: &mut Project, clip: ClipId, ids: &mut Ids, preset: String) -> Result<(), Issue> {
-    let clip = body(project, clip)?;
+fn append(
+    project: &mut Project,
+    definition: DefinitionSlot,
+    ids: &mut Ids,
+    preset: String,
+) -> Result<(), Issue> {
+    let ClipContent::Instrument(clip) = &mut definition
+        .get_mut(project)
+        .ok_or_else(clip_scoped::target)?
+        .content
+    else {
+        return Err(clip_scoped::target());
+    };
     let name = available(
         &preset,
         clip.instruments.iter().map(|part| part.name.as_str()),
@@ -391,7 +402,15 @@ async fn apply(state: &AppState, request: AddInstrument) -> Result<EditReply, Is
         request.base,
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Add instrument",
-        move |project, clip, ids, _| add(project, clip, ids, request.source, font.as_deref()),
+        move |project, _, ids, _| {
+            add(
+                project,
+                ids.selected_definition_slot()?,
+                ids,
+                request.source,
+                font.as_deref(),
+            )
+        },
         move |_| {
             stamp
                 .map(|stamp| {

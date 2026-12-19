@@ -1,6 +1,6 @@
 //! Reuse diagnostics for edits with unchanged semantic dependencies.
 use super::*;
-use crate::authored::{equality::same_mix_dependencies, session::same_bus_dependencies};
+use crate::authored::session::same_bus_dependencies;
 use std::{fmt, ops::Range, sync::Arc};
 
 #[derive(Default)]
@@ -363,7 +363,7 @@ impl PlacementValidation {
                 // this declaration. Routing and point ordering are checked by
                 // the report, so require their inputs to be identical.
                 if a.sample != b.sample
-                    || !same_mix_dependencies(&a.mix, &b.mix)
+                    || !a.mix.same_dependencies(&b.mix)
                     || a.gain_envelope != b.gain_envelope
                     || a.warp != b.warp
                 {
@@ -377,7 +377,7 @@ impl PlacementValidation {
                         a.id == b.id
                             && a.instrument == b.instrument
                             && a.selector == b.selector
-                            && same_mix_dependencies(&a.mix, &b.mix)
+                            && a.mix.same_dependencies(&b.mix)
                     })
                     || a.instruments.len() != b.instruments.len()
                     || self.dependencies.timing.contains(&old.id)
@@ -526,7 +526,7 @@ fn independent_events(old: &InstrumentDefinition, new: &InstrumentDefinition) ->
     // Presence of an explicit main mix can enable a main output alongside
     // separately configured outputs.
     match (main_mix, &new.main_mix) {
-        (Some(a), Some(b)) if same_mix_dependencies(a, b) => (),
+        (Some(a), Some(b)) if a.same_dependencies(b) => (),
         (None, None) => (),
         _ => return false,
     }

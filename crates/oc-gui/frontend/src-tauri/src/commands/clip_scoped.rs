@@ -8,8 +8,8 @@ use crate::state::{
     clip_document::{Candidate, ClipSession, Issue, PlaybackGap},
 };
 use oc_dsl::authored::{
-    ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, InstrumentClip, PlacedContent,
-    PlacementId, Project, SessionProof, Shared, TrackRow,
+    ClipContent, ClipDefinition, ClipId, DefinitionSlot, EditOwner, PlacedContent, PlacementId,
+    Project, SessionProof, Shared, TrackRow,
     ops::{Edit, EditError, Editor},
     parse_document, serialize_clip, serialize_placement,
 };
@@ -155,12 +155,29 @@ impl Ids {
             .ok_or_else(target)
     }
 
+    pub(super) fn selected_definition_slot(&self) -> Result<DefinitionSlot, Issue> {
+        self.definitions
+            .map(|(_, selected)| selected)
+            .ok_or_else(target)
+    }
+
+    pub(super) fn selected_definition<'a>(
+        &self,
+        project: &'a Project,
+    ) -> Result<&'a ClipDefinition, Issue> {
+        self.selected_definition_slot()?
+            .get(project)
+            .map(|clip| clip.as_ref())
+            .ok_or_else(target)
+    }
+
+    /// Writing copies only this definition, and its row for an inline clip.
     pub(super) fn selected_definition_mut<'a>(
         &self,
         project: &'a mut Project,
         id: ClipId,
     ) -> Result<&'a mut ClipDefinition, Issue> {
-        let (_, selected) = self.definitions.ok_or_else(target)?;
+        let selected = self.selected_definition_slot()?;
         if selected.id() != id {
             return Err(target());
         }
@@ -180,13 +197,6 @@ impl Ids {
 /// Writing copies only this definition, and its row for an inline clip.
 pub(super) fn definition(project: &mut Project, id: ClipId) -> Result<&mut ClipDefinition, Issue> {
     project.definition_mut(id).ok_or_else(target)
-}
-
-pub(super) fn body(project: &mut Project, id: ClipId) -> Result<&mut InstrumentClip, Issue> {
-    match &mut definition(project, id)?.content {
-        ClipContent::Instrument(body) => Ok(body),
-        _ => Err(target()),
-    }
 }
 
 pub(super) struct Prepared {
@@ -223,10 +233,19 @@ impl From<DefinitionSlot> for Source {
 }
 
 pub(super) fn prepare(
-    mut project: Project,
+    project: Project,
     session: Option<&ClipSession>,
     selection: Target,
 ) -> Result<Prepared, Issue> {
+    prepare_with(project, session, selection, |_, _| Ok(())).map(|(prepared, ())| prepared)
+}
+
+pub(super) fn prepare_with<T>(
+    mut project: Project,
+    session: Option<&ClipSession>,
+    selection: Target,
+    preflight: impl FnOnce(&Project, &ClipDefinition) -> Result<T, Issue>,
+) -> Result<(Prepared, T), Issue> {
     let mut last = session.and_then(|session| session.last_id_for(&project));
     let indexed = session.filter(|_| last.is_some());
     let (source, definition, isolate) = match selection {
@@ -245,6 +264,7 @@ pub(super) fn prepare(
             (Source::Placement { row, slot }, definition, isolate)
         }
     };
+    let admitted = preflight(&project, definition.get(&project).ok_or_else(target)?)?;
     let original = definition.id();
     let mut selected = definition;
     if isolate
@@ -295,16 +315,19 @@ pub(super) fn prepare(
         Some(last) => last,
         None => project.checked_last_id().map_err(|_| target())?,
     };
-    Ok(Prepared {
-        project,
-        selected: selected.id(),
-        ids: Ids {
-            original,
-            last,
-            definitions: Some((definition, selected)),
+    Ok((
+        Prepared {
+            project,
+            selected: selected.id(),
+            ids: Ids {
+                original,
+                last,
+                definitions: Some((definition, selected)),
+            },
+            source,
         },
-        source,
-    })
+        admitted,
+    ))
 }
 
 pub(super) fn stage(
@@ -314,16 +337,31 @@ pub(super) fn stage(
     selection: Target,
     apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
 ) -> Result<Option<Candidate>, Issue> {
+    stage_prepared(
+        prepare(project, session, selection)?,
+        session,
+        source,
+        apply,
+    )
+}
+
+pub(super) fn stage_prepared(
+    prepared: Prepared,
+    session: Option<&ClipSession>,
+    source: &str,
+    apply: impl FnOnce(&mut Project, ClipId, &mut Ids) -> Result<(), Issue>,
+) -> Result<Option<Candidate>, Issue> {
     let proof = session.map(|session| &**session);
     let Prepared {
         mut project,
         selected,
         mut ids,
         source: selection,
-    } = prepare(project, session, selection)?;
+    } = prepared;
     let (_, definition) = ids.definitions.ok_or_else(target)?;
     let before = definition.get(&project).ok_or_else(target)?.clone();
     let preset_count = project.presets.len();
+    let bus_count = project.buses.len();
     apply(&mut project, selected, &mut ids)?;
     let same_presets = project.presets.len() == preset_count;
     let after = definition.get(&project).ok_or_else(target)?;
@@ -341,7 +379,8 @@ pub(super) fn stage(
     // Keep the selected declaration in place for a scoped source refresh.
     if selected == ids.original
         && same_presets
-        && changes.is_local()
+        && project.buses.len() == bus_count
+        && !changes.is_empty()
         && before.same_header(after)
         && let Some(session) = session
         && let Some(candidate) = stage_local_clip(&project, session, source, definition, &changes)

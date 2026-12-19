@@ -1,9 +1,6 @@
 //! Session snapshots can carry IDs from any revision. Validate links before
 //! exposing them to editors or resolving a name for the canonical writer.
-use super::{
-    equality::{level_sign, same_mix_dependencies},
-    *,
-};
+use super::{equality::level_sign, *};
 use crate::{ast::PitchBendValue, midi, probe};
 use std::{
     collections::{HashMap, HashSet},
@@ -1012,7 +1009,7 @@ pub(super) fn same_bus_dependencies(a: &Bus, b: &Bus) -> bool {
         && *muted == b.muted
         && *effects == b.effects
         && same_effect_signs(effects, &b.effects)
-        && same_mix_dependencies(mix, &b.mix)
+        && mix.same_dependencies(&b.mix)
 }
 
 fn mix(m: &OutputMix) -> Check {

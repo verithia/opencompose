@@ -1,4 +1,4 @@
-use super::super::{Target, body, stage};
+use super::super::{Target, stage};
 use crate::state::clip_document::Candidate;
 use oc_dsl::{
     authored::{ClipContent, EditOwner, EventId, Project, Shared},
@@ -48,7 +48,12 @@ fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
         &original.source,
         target,
         |project, clip, ids| {
-            let notes = &mut body(project, clip)?.instruments[0].events;
+            let ClipContent::Instrument(body) =
+                &mut ids.selected_definition_mut(project, clip)?.content
+            else {
+                return Err(super::super::target());
+            };
+            let notes = &mut body.instruments[0].events;
             for start in [2, 3] {
                 let mut note = notes[0].clone();
                 note.id = EventId(ids.next()?);
@@ -87,8 +92,13 @@ fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
         appended.document.session.as_ref(),
         &appended.source,
         target,
-        |project, clip, _| {
-            body(project, clip)?.instruments[0].events.remove(0);
+        |project, clip, ids| {
+            let ClipContent::Instrument(body) =
+                &mut ids.selected_definition_mut(project, clip)?.content
+            else {
+                return Err(super::super::target());
+            };
+            body.instruments[0].events.remove(0);
             Ok(())
         },
     )
@@ -115,8 +125,13 @@ fn event_count_changes_keep_the_indexed_owner_and_exact_source() {
         deleted.document.session.as_ref(),
         &deleted.source,
         Target::Definition(reply),
-        |project, clip, _| {
-            body(project, clip)?.instruments[0].events[0].position =
+        |project, clip, ids| {
+            let ClipContent::Instrument(body) =
+                &mut ids.selected_definition_mut(project, clip)?.content
+            else {
+                return Err(super::super::target());
+            };
+            body.instruments[0].events[0].position =
                 Some(Position::from_quarters(Rational::from_i128(0)));
             Ok(())
         },

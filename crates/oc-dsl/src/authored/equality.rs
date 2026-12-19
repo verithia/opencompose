@@ -267,10 +267,12 @@ impl Route {
     }
 }
 
-// Levels and pan leave output and send selection, graph edges and automation
-// bindings unchanged.
-pub(super) fn same_mix_dependencies(a: &OutputMix, b: &OutputMix) -> bool {
-    same_routes(&a.routes, &b.routes, Route::same_dependencies)
+impl OutputMix {
+    /// Gain, send levels and pan leave output and send selection, graph edges
+    /// and automation bindings unchanged. Compare mixes on the same output.
+    pub fn same_dependencies(&self, other: &Self) -> bool {
+        same_routes(&self.routes, &other.routes, Route::same_dependencies)
+    }
 }
 
 fn same_routes(

@@ -1,6 +1,9 @@
 //! Source-preserving edits to authored automation anchors.
-use super::clip_scoped::{self, Base, Ids, Scope, definition, target};
-use crate::state::{AppState, clip_document::Issue};
+use super::clip_scoped::{self, Base, Ids, Scope, target};
+use crate::state::{
+    AppState,
+    clip_document::{ClipSession, Issue},
+};
 use oc_dsl::{
     ast::Curve,
     authored::{
@@ -88,16 +91,19 @@ fn pin_successor(lane: &mut AutomationClip, index: usize) -> Result<(), Issue> {
 }
 
 impl AutomationPointsRequest {
-    fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
+    fn apply(
+        self,
+        project: &mut Project,
+        clip: ClipId,
+        ids: &mut Ids,
+        session: Option<&ClipSession>,
+    ) -> Result<(), Issue> {
         if self.timing_placement_id.is_some()
             && (self.placement_id.is_some() || !matches!(&self.change, Change::Insert { .. }))
         {
             return Err(target());
         }
-        let original = project
-            .definitions()
-            .find(|c| c.id == ids.original)
-            .ok_or_else(target)?;
+        let original = ids.original_definition(project)?;
         let lane = automation(&original.content)?;
         // An occurrence copy gets fresh IDs. Look up the original ID and edit
         // the corresponding anchor without depending on parser line numbers.
@@ -113,12 +119,9 @@ impl AutomationPointsRequest {
             Change::Insert { position: text, .. } => {
                 let position = position(text)?;
                 let at = if let Some(id) = self.placement_id.or(self.timing_placement_id) {
-                    let placement = project
-                        .tracks
-                        .iter()
-                        .flat_map(|t| &t.placements)
-                        .find(|p| p.id == id)
-                        .ok_or_else(target)?;
+                    let (row, slot) =
+                        ClipSession::placement_slot(session, project, id).ok_or_else(target)?;
+                    let placement = &project.tracks[row].placements[slot];
                     // A reference clock cannot redirect a definition edit or borrow
                     // timing from a placement of another clip.
                     if self.timing_placement_id.is_some()
@@ -135,7 +138,9 @@ impl AutomationPointsRequest {
                 at
             }
         };
-        let ClipContent::Automation(lane) = &mut definition(project, clip)?.content else {
+        let ClipContent::Automation(lane) =
+            &mut ids.selected_definition_mut(project, clip)?.content
+        else {
             return Err(target());
         };
         match self.change {
@@ -200,12 +205,18 @@ async fn apply(
         Change::Update { .. } => "Edit automation anchor",
         Change::Delete { .. } => "Delete automation anchor",
     };
-    clip_scoped::edit(
+    let selection =
+        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?;
+    clip_scoped::edit_staged(
         state,
         request.base,
-        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         label,
-        move |project, id, ids, _| request.apply(project, id, ids),
+        move |project, session, source, _| {
+            clip_scoped::stage(project, session, source, selection, |project, id, ids| {
+                request.apply(project, id, ids, session)
+            })
+        },
+        |_| Ok(()),
     )
     .await
 }

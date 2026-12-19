@@ -11,12 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State};
 
-use oc_dsl::{
-    ast,
-    authored::{Project as AuthoredProject, validation::Capabilities},
-};
+use oc_dsl::ast;
 
-use crate::state::clip_document::RouteFactsStamp;
+use crate::state::clip_document::RouteFactsSource;
 use crate::state::{AppState, Vst3EditorSession, Vst3EditorTouches};
 use crate::state::{UndoEdit, UndoScope, lock_vst3_preview};
 
@@ -285,23 +282,6 @@ impl ClapPlaybackPreparation {
     }
 }
 
-pub(crate) fn prepare_authored_route_facts(
-    state: &AppState,
-    stamp: RouteFactsStamp,
-    project: &AuthoredProject,
-    sample_rate: u32,
-    root: Option<&std::path::Path>,
-) -> Result<Arc<Capabilities>, String> {
-    let capabilities = Arc::new(oc_engine::authored_routes::capabilities(
-        project,
-        sample_rate,
-        root,
-    )?);
-    oc_engine::authored_routes::validate_captured(project, &capabilities)?;
-    stamp.publish(&mut state.lock_inner(), sample_rate, &capabilities);
-    Ok(capabilities)
-}
-
 pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPreparation, String> {
     let warnings = ensure_clap_instances_ready(state);
     let (mut preparation, plans, authored) = {
@@ -321,29 +301,27 @@ pub(crate) fn prepare_clap_playback(state: &AppState) -> Result<ClapPlaybackPrep
                 sample_rate: inner.audio.sample_rate,
             },
             plans,
-            inner.authored.as_ref().map(|doc| {
+            RouteFactsSource::capture(&inner).map(|source| {
                 (
-                    doc.project.clone(),
-                    doc.playback_gap.clone(),
-                    RouteFactsStamp::capture(&inner),
+                    source,
+                    inner
+                        .authored
+                        .as_ref()
+                        .and_then(|doc| doc.playback_gap.clone()),
                 )
             }),
         )
     };
-    if let Some((project, gap, stamp)) = authored {
-        let capabilities = prepare_authored_route_facts(
-            state,
-            stamp,
-            &project,
-            preparation.sample_rate,
-            preparation.media.root(),
-        )?;
+    if let Some((source, gap)) = authored {
+        let capabilities =
+            source.prepare(state, preparation.sample_rate, preparation.media.root())?;
         if capabilities.native_outputs.is_empty() {
             if let Some(gap) = gap {
                 return Err(gap.message);
             }
         } else {
-            preparation.project = project
+            preparation.project = source
+                .project()
                 .lower_with_capabilities(
                     oc_dsl::authored::lowering::ScorePurpose::Playback,
                     &capabilities,

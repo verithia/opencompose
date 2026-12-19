@@ -305,7 +305,11 @@ isolation. The picker and submitted route edits use native output facts from
 explicit playback or export preparation for the current document base and
 device rate. A sidechain receiver named in a route needs those facts even if
 its clip output is configured by number. A change to the device rate or the
-prepared facts invalidates an in-flight read or edit. The query leaves the
+prepared facts invalidates an in-flight read or edit. A gain or send-level
+edit on an existing instrument mix can reuse the native validation from
+that same preparation when the output and send dependencies remain
+unchanged. Creating a mix, materializing an implicit send, or isolating a
+clip still follows ordinary route validation. The query leaves the
 document and undo history intact.
 
 Detector options retain the graph node, declared output and insert ID from
@@ -526,6 +530,12 @@ Scoped validation can reuse findings whose spans survive the replacement.
 Detached text, unsupported owners and edits outside the retained scope use
 complete verification. A formatting edit can reuse playback when both the
 typed owner and identity watermark fit the installed predecessor.
+
+Structured instrument commands splice only the selected definition or
+inline placement when its clip header and external declarations are retained.
+The shared candidate verifies that owner against the installed reader before
+publication. Adding a preset or bus and isolating a shared occurrence use
+the structural path.
 
 `state::clip_document::publication` rechecks the live document and applies
 the caller's policy.

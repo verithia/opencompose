@@ -1,10 +1,9 @@
 //! Keep the performance and its output mixes on the instrument. The new
 //! reference plays the chosen preset's own source, state and output effects.
 use super::*;
-use crate::state::clip_document::Candidate;
 use oc_dsl::{
     address::{Address, RouteDestination, SidechainOwner},
-    authored::{AuthoredRoutes, ClipContent, OutputMix},
+    authored::{AuthoredRoutes, OutputMix},
 };
 
 #[derive(Deserialize)]
@@ -102,12 +101,12 @@ fn check_bindings(
     Ok(())
 }
 
-fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, Issue> {
+fn replacement(
+    project: &Project,
+    clip: &oc_dsl::authored::ClipDefinition,
+    request: &Request,
+) -> Result<(usize, String), Issue> {
     let target = clip_scoped::target;
-    let clip = project
-        .definitions()
-        .find(|c| c.id == request.clip_id)
-        .ok_or_else(target)?;
     let ClipContent::Instrument(score) = &clip.content else {
         return Err(target());
     };
@@ -127,7 +126,7 @@ fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, 
         .iter()
         .find(|p| p.id == request.preset_id)
         .ok_or_else(target)?;
-    if old.id == new.id {
+    if old.id == new.id || part.preset == new.name {
         return Err(target());
     }
     // The project alone cannot prove auxiliary port compatibility across
@@ -145,40 +144,40 @@ fn stage(project: Project, source: &str, request: Request) -> Result<Candidate, 
     {
         return Err(incompatible());
     }
-    check_bindings(&project, &clip.name, part, &new.name)?;
-    let name = new.name.clone();
-    clip_scoped::stage(
-        project,
-        None,
-        source,
-        clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
-        |project, selected, _| {
-            // Isolation assigns new IDs and retains declaration order.
-            body(project, selected)?
-                .instruments
-                .get_mut(index)
-                .ok_or_else(target)?
-                .preset = name;
-            Ok(())
-        },
-    )?
-    .ok_or_else(target)
+    check_bindings(project, &clip.name, part, &new.name)?;
+    Ok((index, new.name.clone()))
 }
 
 pub(super) async fn apply(state: &AppState, request: Request) -> Result<EditReply, Issue> {
-    let base = request.base;
-    let (project, source) = {
-        let inner = state.lock_inner();
-        base.check(&inner)?;
-        let doc = inner.authored.as_ref().ok_or_else(clip_scoped::target)?;
-        (doc.project.clone(), inner.dsl_source.clone())
-    };
-    let next = run_blocking(move || Ok(stage(project, &source, request)))
-        .await
-        .map_err(|message| Issue::refusal("clip.publication", message))??;
-    base.publish(
-        &mut state.lock_inner(),
-        Some(next),
+    let target = clip_scoped::target;
+    clip_scoped::edit_staged(
+        state,
+        request.base,
         "Change instrument preset",
+        move |project, session, source, _| {
+            let selection = clip_scoped::Target::request(
+                request.placement_id,
+                Some(request.clip_id),
+                request.scope,
+            )?;
+            // Check the original recipe and bindings before isolation can
+            // reject or change how the copied declaration is addressed.
+            let (prepared, (index, name)) =
+                clip_scoped::prepare_with(project, session, selection, |project, clip| {
+                    replacement(project, clip, &request)
+                })?;
+            clip_scoped::stage_prepared(prepared, session, source, |project, selected, ids| {
+                // Isolation assigns new IDs and retains declaration order.
+                let ClipContent::Instrument(score) =
+                    &mut ids.selected_definition_mut(project, selected)?.content
+                else {
+                    return Err(target());
+                };
+                score.instruments.get_mut(index).ok_or_else(target)?.preset = name;
+                Ok(())
+            })
+        },
+        |_| Ok(()),
     )
+    .await
 }

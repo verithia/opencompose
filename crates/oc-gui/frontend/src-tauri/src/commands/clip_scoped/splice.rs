@@ -1,11 +1,11 @@
 //! Session IDs survive edits, parser IDs index source spans. Bridge the two
 //! by declaration order, never by assuming an ID is also a line number.
-use super::{ClipContent, InstrumentClip, Issue, Source, target};
+use super::{ClipContent, Issue, Source, target};
 use crate::state::clip_document::{
     SourcePatch,
     splice::{append_canonical_block, document_line, line_at, newline, render_splices},
 };
-use oc_dsl::authored::{AutomationPoint, Document, Line, parse_document};
+use oc_dsl::authored::{AutomationPoint, Document, InstrumentClip, Line, parse_document};
 use std::{collections::HashSet, ops::Range};
 
 #[cfg(test)]
@@ -176,22 +176,11 @@ impl Changes {
         Ok(output)
     }
 
-    pub(super) fn is_local(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         match self {
-            Self::Instruments(changes) => {
-                !changes.is_empty()
-                    && changes.iter().all(|change| {
-                        matches!(
-                            change,
-                            Change::Replace(..)
-                                | Change::Remove(..)
-                                | Change::Insert(..)
-                                | Change::Append(..)
-                        )
-                    })
-            }
-            Self::Sample(keys) => !keys.is_empty(),
-            Self::Automation(changes) => !changes.is_empty(),
+            Self::Instruments(changes) => changes.is_empty(),
+            Self::Sample(keys) => keys.is_empty(),
+            Self::Automation(changes) => changes.is_empty(),
         }
     }
 
@@ -625,7 +614,7 @@ fn local_clip_splice_matches_full_canonical_splice() {
     ));
     let changes =
         Changes::between(&original.project.clips[1].content, &edited.clips[1].content).unwrap();
-    assert!(changes.is_local());
+    assert!(!changes.is_empty());
     let full = serialize(&edited);
     let local = serialize_clip(&edited, 1).unwrap();
     let canonical = parse_document(&local).unwrap();

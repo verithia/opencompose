@@ -1580,7 +1580,7 @@ pub enum WorkspaceChoice {
 pub struct AppStateInner {
     terminal_writer: Option<std::thread::ThreadId>,
     pub authored: Option<clip_document::ClipDocument>,
-    pub(crate) route_facts: Option<clip_document::PreparedRouteFacts>,
+    pub(crate) route_facts: Option<Arc<clip_document::PreparedRouteFacts>>,
     pub(crate) saved_clip: clip_document::SavedClip,
     pub project: Project,
     pub dsl_source: oc_dsl::authored::Shared<String>,

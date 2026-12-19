@@ -1,7 +1,7 @@
 //! A clip workspace owns its source and identities. Only a checked, disposable
 //! playback projection reaches the engine. History pairs authored changes
 //! with exact source changes so reopening keeps session identities.
-use super::AppStateInner;
+use super::{AppState, AppStateInner};
 use crate::commands::DocumentBase;
 use oc_dsl::{
     ast,
@@ -77,21 +77,69 @@ impl RouteFactsStamp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(
         self,
         inner: &mut AppStateInner,
         sample_rate: u32,
         capabilities: &Arc<Capabilities>,
     ) {
+        self.publish_receipt(inner, sample_rate, capabilities, false);
+    }
+
+    fn publish_receipt(
+        self,
+        inner: &mut AppStateInner,
+        sample_rate: u32,
+        capabilities: &Arc<Capabilities>,
+        validated: bool,
+    ) {
         if self.sample_rate == sample_rate
             && self == Self::capture(inner)
             && !capabilities.native_outputs.is_empty()
         {
-            inner.route_facts = Some(PreparedRouteFacts {
+            inner.route_facts = Some(Arc::new(PreparedRouteFacts {
                 stamp: self,
                 capabilities: Arc::clone(capabilities),
-            });
+                validated,
+            }));
         }
+    }
+}
+
+/// Pair the prepared project with its stamp in the same state capture.
+pub(crate) struct RouteFactsSource {
+    stamp: RouteFactsStamp,
+    project: authored::Project,
+}
+
+impl RouteFactsSource {
+    pub(crate) fn capture(inner: &AppStateInner) -> Option<Self> {
+        Some(Self {
+            stamp: RouteFactsStamp::capture(inner),
+            project: inner.authored.as_ref()?.project.clone(),
+        })
+    }
+
+    pub(crate) fn project(&self) -> &authored::Project {
+        &self.project
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        state: &AppState,
+        sample_rate: u32,
+        root: Option<&Path>,
+    ) -> Result<Arc<Capabilities>, String> {
+        let capabilities = Arc::new(oc_engine::authored_routes::capabilities(
+            &self.project,
+            sample_rate,
+            root,
+        )?);
+        oc_engine::authored_routes::validate_captured(&self.project, &capabilities)?;
+        self.stamp
+            .publish_receipt(&mut state.lock_inner(), sample_rate, &capabilities, true);
+        Ok(capabilities)
     }
 }
 
@@ -100,15 +148,15 @@ impl RouteFactsStamp {
 pub(crate) struct PreparedRouteFacts {
     stamp: RouteFactsStamp,
     capabilities: Arc<Capabilities>,
+    validated: bool,
 }
 
 impl PreparedRouteFacts {
-    fn for_current(inner: &AppStateInner, stamp: RouteFactsStamp) -> Option<&Arc<Capabilities>> {
+    fn for_current(inner: &AppStateInner, stamp: RouteFactsStamp) -> Option<&Arc<Self>> {
         inner
             .route_facts
             .as_ref()
             .filter(|facts| facts.stamp == stamp)
-            .map(|facts| &facts.capabilities)
     }
 }
 
@@ -116,7 +164,7 @@ impl PreparedRouteFacts {
 #[derive(Clone)]
 pub(crate) struct RouteFactsRead {
     stamp: RouteFactsStamp,
-    capabilities: Option<Arc<Capabilities>>,
+    receipt: Option<Arc<PreparedRouteFacts>>,
 }
 
 impl RouteFactsRead {
@@ -124,21 +172,35 @@ impl RouteFactsRead {
         let stamp = RouteFactsStamp::capture(inner);
         Self {
             stamp,
-            capabilities: PreparedRouteFacts::for_current(inner, stamp).cloned(),
+            receipt: PreparedRouteFacts::for_current(inner, stamp).cloned(),
         }
     }
 
     pub(crate) fn capabilities(&self) -> &Capabilities {
         static UNKNOWN: LazyLock<Capabilities> = LazyLock::new(Capabilities::default);
-        self.capabilities.as_deref().unwrap_or(&UNKNOWN)
+        self.receipt
+            .as_ref()
+            .map(|receipt| receipt.capabilities.as_ref())
+            .unwrap_or(&UNKNOWN)
+    }
+
+    /// Reuse native validation for a gain or level change on the same output.
+    /// The caller must keep the owner and output selector and recheck this
+    /// receipt at publication.
+    pub(crate) fn covers_mix_edit(
+        &self,
+        before: &authored::OutputMix,
+        after: &authored::OutputMix,
+    ) -> bool {
+        self.receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.validated)
+            && before.same_dependencies(after)
     }
 
     pub(crate) fn check(&self, inner: &AppStateInner) -> Result<(), Issue> {
         let stamp = RouteFactsStamp::capture(inner);
-        let same_facts = match (
-            &self.capabilities,
-            PreparedRouteFacts::for_current(inner, stamp),
-        ) {
+        let same_facts = match (&self.receipt, PreparedRouteFacts::for_current(inner, stamp)) {
             (Some(before), Some(now)) => Arc::ptr_eq(before, now),
             (None, None) => true,
             _ => false,

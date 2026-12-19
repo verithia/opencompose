@@ -90,34 +90,88 @@ fn creating_an_instrument_isolates_only_its_occurrence_in_one_undo() {
 }
 
 #[test]
-fn linked_reuse_keeps_the_existing_preset_and_all_of_its_effects() {
-    let (_dir, state) = opened(SONG);
-    let original = state
-        .lock_inner()
-        .authored
-        .as_ref()
-        .unwrap()
-        .project
-        .presets
-        .clone();
-    let snap = submit(
-        &state,
-        request(
-            &state,
-            "linked",
-            json!({"kind":"reuse","preset_id":original[0].id}),
+fn linked_and_inline_reuse_keep_the_existing_preset_and_all_of_its_effects() {
+    let unrelated = format!(
+        "@clip unrelated\n  - untouched | preset: OpenSynth\n{}",
+        "    D4 q // unrelated\n".repeat(256)
+    );
+    for (inline, song) in [
+        (false, SONG.to_owned()),
+        (
+            true,
+            SONG.replace(
+                "@clip phrase\n  - OpenSynth | preset: OpenSynth\n    C4 q\n@track keys\n  clip: phrase [0 - 1]\n  clip: phrase [1 - 2]\n",
+                "@track keys\n  @clip phrase [0 - 1]\n    - OpenSynth | preset: OpenSynth\n      C4 q // keep this note\n",
+            ),
         ),
-    )
-    .unwrap();
-    let project = snap.authored.unwrap().project;
-    assert_eq!(project.presets, original);
-    assert_eq!(project.clips.len(), 1);
-    let ClipContent::Instrument(clip) = &project.clips[0].content else {
-        panic!()
-    };
-    assert_eq!(clip.instruments.len(), 2);
-    assert_eq!(clip.instruments[1].name, "OpenSynth 2");
-    assert_eq!(clip.instruments[1].preset, original[0].name);
+    ] {
+        let source = format!("{song}{unrelated}").replace('\n', "\r\n");
+        let (_dir, state) = opened(&source);
+        let original = state
+            .lock_inner()
+            .authored
+            .as_ref()
+            .unwrap()
+            .project
+            .clone();
+        let previous = original.placed_clip_slot(0, 0, None).unwrap();
+        let previous = previous.get(&original).unwrap();
+        let ClipContent::Instrument(previous_score) = &previous.content else {
+            panic!("expected instrument clip");
+        };
+        let request = request(
+            &state,
+            if inline { "occurrence" } else { "linked" },
+            json!({"kind":"reuse","preset_id":original.presets[0].id}),
+        );
+        let work = oc_dsl::probe::scope();
+        let snap = submit(&state, request).unwrap();
+        assert_eq!(work.counts().renders, 0);
+        assert_eq!(work.counts().identity_walks, 0);
+        assert!(work.parsed_bytes() < unrelated.len(), "{:?}", work.counts());
+        drop(work);
+
+        let project = snap.authored.unwrap().project;
+        assert_eq!(project.presets, original.presets);
+        assert_eq!(project.clips.len(), if inline { 1 } else { 2 });
+        let definition = project.placed_clip_slot(0, 0, None).unwrap();
+        let ClipContent::Instrument(clip) = &definition.get(&project).unwrap().content else {
+            panic!()
+        };
+        assert_eq!(clip.instruments.len(), 2);
+        assert_eq!(clip.instruments[0], previous_score.instruments[0]);
+        assert_eq!(definition.id(), previous.id);
+        assert!(
+            project.tracks[0]
+                .placements
+                .iter()
+                .map(|placement| placement.id)
+                .eq(original.tracks[0].placements.iter().map(|placement| placement.id))
+        );
+        assert!(clip.instruments[1].id.0 > original.checked_last_id().unwrap());
+        assert_eq!(clip.instruments[1].name, "OpenSynth 2");
+        assert_eq!(clip.instruments[1].preset, original.presets[0].name);
+
+        let mut inner = state.lock_inner();
+        let edited = inner.dsl_source.to_string();
+        assert!(edited.ends_with(&unrelated.replace('\n', "\r\n")));
+        assert!(edited.starts_with("// Keep this comment\r\n"));
+        if inline {
+            assert!(edited.contains("C4 q // keep this note\r\n"));
+        }
+        // Verify the source roundtrip, then lower without a reuse cache
+        // using the live IDs that determine generated performance names.
+        let reference = Candidate::from_splice(project.clone(), edited.clone()).unwrap();
+        assert!(reference.document.playback_gap.is_none());
+        assert_eq!(&inner.project, reference.prepared_score());
+        let reopened = Candidate::parse(edited.clone()).unwrap();
+        assert!(reopened.document.playback_gap.is_none());
+        inner.undo_step().unwrap();
+        assert_eq!(inner.dsl_source, source);
+        inner.redo_step().unwrap();
+        assert_eq!(inner.dsl_source.as_str(), edited.as_str());
+        assert_eq!(&inner.project, reference.prepared_score());
+    }
 }
 
 #[test]
@@ -332,7 +386,11 @@ fn unplaced_definition_accepts_an_instrument_and_a_preset_change() {
 
 #[test]
 fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
-    let source = CHANGE.replace('\n', "\r\n");
+    let unrelated = format!(
+        "@clip unrelated\n  - untouched | preset: old\n{}",
+        "    D4 q // retain unrelated source\n".repeat(256)
+    );
+    let source = format!("{CHANGE}{unrelated}").replace('\n', "\r\n");
     let (_dir, state) = opened(&source);
     let mut expected = state
         .lock_inner()
@@ -342,7 +400,12 @@ fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
         .project
         .clone();
     let request = change_request(&state, "linked");
+    let work = oc_dsl::probe::scope();
     let updated = change(&state, request.clone()).unwrap();
+    assert_eq!(work.counts().identity_walks, 0);
+    assert_eq!(work.counts().renders, 0);
+    assert!(work.parsed_bytes() < unrelated.len(), "{:?}", work.counts());
+    drop(work);
     let ClipContent::Instrument(score) = &mut expected.clips[0].make_mut().content else {
         panic!()
     };
@@ -351,14 +414,13 @@ fn replace_preset_changes_only_the_reference_and_reopens_with_one_undo() {
     assert_eq!(updated, expected);
     assert_eq!(change(&state, request).unwrap_err().code, "clip.stale");
     let mut inner = state.lock_inner();
-    assert_eq!(
-        inner.dsl_source,
-        source.replace("second | preset: old", "second | preset: new")
-    );
+    let edited = source.replace("second | preset: old", "second | preset: new");
+    assert_eq!(inner.dsl_source, edited.as_str());
     assert_eq!(inner.undo.applied_level(), 1);
     inner.undo_step().unwrap();
     assert_eq!(inner.dsl_source, source);
     inner.redo_step().unwrap();
+    assert_eq!(inner.dsl_source, edited.as_str());
     expected.revision += 2;
     assert_eq!(inner.authored.as_ref().unwrap().project, expected);
 }
@@ -387,6 +449,7 @@ fn replace_preset_forks_one_clip_and_preserves_both_recipes_and_performance() {
     assert_eq!(parts[0].preset, "old");
     let mut expected = performance(&original, 0).instruments[1].clone();
     assert_ne!(parts[1].id, expected.id);
+    assert_ne!(parts[1].events[0].id, expected.events[0].id);
     expected.id = parts[1].id;
     expected.events[0].id = parts[1].events[0].id;
     expected.preset = "new".into();

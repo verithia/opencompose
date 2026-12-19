@@ -1,6 +1,6 @@
 //! Edit sampled audio at the placement the user selected. A repeated
 //! occurrence is isolated only when the edit actually changes its sound.
-use super::clip_scoped::{self, Base, Scope, definition, target};
+use super::clip_scoped::{self, Base, Scope, target};
 use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::authored::{ClipContent, ClipId, Interval, Level, PlacementId, SampleClip};
 use serde::Deserialize;
@@ -81,8 +81,10 @@ pub(super) async fn apply(
         request.base,
         clip_scoped::Target::request(request.placement_id, Some(request.clip_id), request.scope)?,
         "Edit sample settings",
-        move |project, id, _, _| {
-            let ClipContent::Sample(sample) = &mut definition(project, id)?.content else {
+        move |project, id, ids, _| {
+            let ClipContent::Sample(sample) =
+                &mut ids.selected_definition_mut(project, id)?.content
+            else {
                 return Err(target());
             };
             request.changes.update(sample);
