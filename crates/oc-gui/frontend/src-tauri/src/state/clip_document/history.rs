@@ -134,7 +134,11 @@ impl Replay {
         let before = current.integrity()?;
         let after = self.proof.as_ref()?;
         let ranges = super::local::ranges_between(before, after, owner, text, &self.source)?;
-        Some((owner, ranges))
+        Some(ScopedHint {
+            owner,
+            ranges,
+            placement_slot: None,
+        })
     }
 
     fn into_snapshot(self) -> Snapshot {
@@ -484,7 +488,7 @@ pub(super) fn apply_step(
     let mut proof = current.integrity().cloned();
     let (payload, _) = entry_parts(bytes)?;
     if let Some((hint, parts)) = delta::apply_local(payload, &mut project, text, &mut proof)? {
-        let owner = hint.0;
+        let owner = hint.owner;
         let next =
             Candidate::replay_scoped(current, text, project, ReplayText::Local(parts), Some(hint))?;
         return Ok((next, Some(owner)));
@@ -835,7 +839,7 @@ impl UndoStack {
                 next
             } else {
                 hint.take()
-                    .and_then(|(owner, _)| next.filter(|(recent, _)| owner == *recent))
+                    .and_then(|previous| next.filter(|recent| previous.owner == recent.owner))
             };
             first = false;
             Ok::<_, String>(())
@@ -850,7 +854,7 @@ impl UndoStack {
                 apply(&entry.inverse)?;
             }
         }
-        hint = hint.and_then(|(owner, _)| replay.hint_from(current, text, owner));
+        hint = hint.and_then(|hint| replay.hint_from(current, text, hint.owner));
         let candidate = Candidate::replay_scoped(
             current,
             text,

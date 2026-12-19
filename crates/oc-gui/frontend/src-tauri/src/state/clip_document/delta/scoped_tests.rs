@@ -97,18 +97,21 @@ fn local_history_only_hashes_the_track_and_keeps_its_exact_base_across_a_turn() 
     let (mut typed, mut text) = (a.0.clone(), a.1.to_owned());
     proof::probe::take_typed_bytes();
     let mut cached = Some(first);
-    let (_, applied_ranges) = apply_cached(&forward, &mut typed, &mut text, &mut cached)
+    let applied = apply_cached(&forward, &mut typed, &mut text, &mut cached)
         .unwrap()
         .unwrap();
-    assert_eq!(applied_ranges, ranges);
+    assert_eq!(applied.owner, owner);
+    assert_eq!(applied.ranges, ranges);
+    assert_eq!(applied.placement_slot, Some(0));
     assert_eq!((typed.clone(), text.as_str()), (b.0.clone(), b.1));
-    let (_, restored_ranges) = apply_cached(&inverse, &mut typed, &mut text, &mut cached)
+    let restored = apply_cached(&inverse, &mut typed, &mut text, &mut cached)
         .unwrap()
         .unwrap();
     assert_eq!(
-        restored_ranges,
+        restored.ranges,
         [(ranges[0].1.clone(), ranges[0].0.clone())]
     );
+    assert_eq!(restored.placement_slot, Some(0));
     assert_eq!((typed, text.as_str()), (a.0.clone(), a.1));
     assert_eq!(proof::probe::take_typed_bytes(), 2 * typed_bytes);
     assert_eq!(
@@ -423,11 +426,12 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
         assert!(apply_cached(&bad, &mut typed, &mut text, &mut cache).is_err());
         assert_eq!((&typed, text.as_str()), b);
         take_proof_work();
-        let (applied_owner, changed) = apply_cached(&forward, &mut typed, &mut text, &mut cache)
+        let applied = apply_cached(&forward, &mut typed, &mut text, &mut cache)
             .unwrap()
             .unwrap();
-        assert!(matches!(applied_owner, EditOwner::Tracks(0, 2)));
-        assert_eq!(changed, ranges);
+        assert!(matches!(applied.owner, EditOwner::Tracks(0, 2)));
+        assert_eq!(applied.ranges, ranges);
+        assert!(applied.placement_slot.is_none());
         assert_eq!((&typed, text.as_str()), a);
         verify_result(&forward, &typed, &text).unwrap();
         take_proof_work();

@@ -122,7 +122,7 @@ impl<'a> Checkpoints<'a> {
                 // In-memory redo entries have swapped directions.
                 &self.redo[self.redo.len() - 1 - (*at - cursor)].inverse
             };
-            owner = replay.apply(bytes)?.map(|(owner, _)| owner);
+            owner = replay.apply(bytes)?.map(|hint| hint.owner);
             *at += 1;
         }
         Ok((&replay.project, &replay.source, owner))

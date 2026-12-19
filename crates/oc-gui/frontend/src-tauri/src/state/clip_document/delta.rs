@@ -507,7 +507,7 @@ pub(super) fn apply_cached(
     project: &mut Project,
     source: &mut String,
     proof: &mut Option<Proof>,
-) -> Result<Option<(EditOwner, Vec<SourceEdit>)>> {
+) -> Result<Option<ScopedHint>> {
     if let Some((hint, changes)) = apply_local(bytes, project, source, proof)? {
         changes.apply(source);
         return Ok(Some(hint));
@@ -559,7 +559,13 @@ impl LocalSource {
     }
 }
 
-pub(super) type ScopedHint = (EditOwner, Vec<SourceEdit>);
+#[derive(Debug)]
+pub(super) struct ScopedHint {
+    pub(super) owner: EditOwner,
+    pub(super) ranges: Vec<SourceEdit>,
+    /// A checked single-position edit in a retained track layout.
+    pub(super) placement_slot: Option<usize>,
+}
 
 struct CheckedLocalEdit {
     staged: StagedEdit,
@@ -674,6 +680,7 @@ fn check_local_delta(
             Ok(text)
         })
         .collect::<Result<Vec<_>>>()?;
+    let placement = delta.project.single_placement();
     let staged = delta.project.stage(project)?;
     let next = proof
         .replay(project, &staged.declaration, &fragments)
@@ -681,10 +688,19 @@ fn check_local_delta(
     if next.edited_stamp(&staged.declaration)? != delta.to {
         return Err(INVALID.into());
     }
+    let placement_slot = placement.and_then(|(row, slot)| {
+        let before = project.tracks.get(row)?.placements.get(slot)?;
+        let after = staged.declaration.track(row)?.placements.get(slot)?;
+        (!same_placement(before, after)).then_some(slot)
+    });
     Ok(CheckedLocalEdit {
         staged,
         proof: next,
-        hint: (owner, ranges),
+        hint: ScopedHint {
+            owner,
+            ranges,
+            placement_slot,
+        },
         source: LocalSource { spans, fragments },
     })
 }

@@ -552,6 +552,24 @@ impl LocalEdit {
         }
     }
 
+    pub(super) fn single_placement(&self) -> Option<(usize, usize)> {
+        let DeclarationEdit::Track {
+            row,
+            edit:
+                TrackEdit {
+                    header: None,
+                    placements: Some(ListEdit::Edit { edits, .. }),
+                },
+        } = &self.declaration
+        else {
+            return None;
+        };
+        let [(slot, _)] = edits.as_slice() else {
+            return None;
+        };
+        Some((*row, *slot))
+    }
+
     pub(super) fn first_source_edits(&self) -> Option<usize> {
         match self.declaration {
             DeclarationEdit::Tracks {

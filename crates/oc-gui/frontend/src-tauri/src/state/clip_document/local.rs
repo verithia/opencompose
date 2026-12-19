@@ -352,7 +352,12 @@ impl Candidate {
         source: super::history::ReplayText,
         hint: Option<delta::ScopedHint>,
     ) -> Result<Self, String> {
-        if let Some((Owner::Tracks(a, b), ranges)) = &hint {
+        if let Some(delta::ScopedHint {
+            owner: Owner::Tracks(a, b),
+            ranges,
+            ..
+        }) = &hint
+        {
             if let Some(session) = &current.session
                 && let [first, second] = ranges.as_slice()
                 && let Some(left) = source.get(first.1.clone())
@@ -383,12 +388,16 @@ impl Candidate {
                 source.into_complete(text),
             );
         }
-        if let Some((owner, ranges)) = hint
+        if let Some(delta::ScopedHint {
+            owner,
+            ranges,
+            placement_slot,
+        }) = hint
             && let Some(session) = &current.session
             && let (Some(first), Some(last)) = (ranges.first(), ranges.last())
             && let Some(fragment) = source.get(first.1.start..last.1.end)
         {
-            let slot = match owner {
+            let slot = placement_slot.or_else(|| match owner {
                 Owner::Track(i) => current
                     .project
                     .tracks
@@ -401,7 +410,7 @@ impl Candidate {
                             .position(|(a, b)| !delta::same_placement(a, b))
                     }),
                 Owner::Bus(_) | Owner::Clip(_) | Owner::Tracks(..) => None,
-            };
+            });
             let patch = SourcePatch {
                 old: first.0.start..last.0.end,
                 replacement: fragment.to_owned(),
