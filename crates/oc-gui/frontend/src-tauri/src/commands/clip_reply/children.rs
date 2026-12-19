@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::Slots;
 use std::collections::HashMap;
 
+pub(super) mod automation;
 mod sequence;
 
 /// Destination, recursive edit, optional displaced source in the immutable base.
@@ -197,6 +198,13 @@ pub(super) fn change(before: &Value, after: Value) -> Option<Change> {
     }
 }
 
+/// The reference path for owners without a bounded typed refinement.
+pub(super) fn serialized<T: Serialize>(before: &T, after: &T) -> Option<Option<Change>> {
+    let a = serde_json::to_value(before).ok()?;
+    let b = serde_json::to_value(after).ok()?;
+    Some(change(&a, b))
+}
+
 impl Slots {
     pub(super) fn nested<'a, T: PartialEq + Serialize, K: Eq + std::hash::Hash>(
         old: &'a [T],
@@ -204,8 +212,18 @@ impl Slots {
         key: impl Fn(&'a T) -> K,
         same_wire: impl Fn(&T, &T) -> bool,
     ) -> Self {
+        Self::nested_refining(old, new, key, same_wire, serialized)
+    }
+
+    pub(super) fn nested_refining<'a, T: PartialEq + Serialize, K: Eq + std::hash::Hash>(
+        old: &'a [T],
+        new: &'a [T],
+        key: impl Fn(&'a T) -> K,
+        same_wire: impl Fn(&T, &T) -> bool,
+        refine: impl Fn(&T, &T) -> Option<Option<Change>>,
+    ) -> Self {
         Self::classify(old, new, key, same_wire, |slots, from, to| {
-            slots.refine(old, new, from, to)
+            slots.refine(old, new, from, to, &refine)
         })
     }
 
@@ -215,12 +233,13 @@ impl Slots {
         old: &'a [T],
         new: &'a [T],
         key: impl Fn(&'a T) -> K,
+        refine: impl Fn(&T, &T) -> Option<Option<Change>>,
     ) {
         let mut positions = None;
         let mut changed = std::mem::take(&mut self.changed);
         changed.retain(|&to| {
             let from = Self::source(old, &new[to], to, &key, &mut positions);
-            !self.refine(old, new, from, to)
+            !self.refine(old, new, from, to, &refine)
         });
         self.changed = changed;
         self.shifted.sort_unstable_by_key(|run| run.1);
@@ -232,19 +251,17 @@ impl Slots {
         new: &[T],
         from: Option<usize>,
         to: usize,
+        refine: &impl Fn(&T, &T) -> Option<Option<Change>>,
     ) -> bool {
         // A rename can change generated keys. When the length is unchanged,
         // the old row at this position can still serve as a base.
         let Some(from) = from.or_else(|| (old.len() == new.len()).then_some(to)) else {
             return false;
         };
-        let (Ok(a), Ok(b)) = (
-            serde_json::to_value(&old[from]),
-            serde_json::to_value(&new[to]),
-        ) else {
+        let Some(edit) = refine(&old[from], &new[to]) else {
             return false;
         };
-        if let Some(edit) = change(&a, b) {
+        if let Some(edit) = edit {
             self.edits
                 .push(Edit(to, edit, (from != to).then_some(from)));
         } else {

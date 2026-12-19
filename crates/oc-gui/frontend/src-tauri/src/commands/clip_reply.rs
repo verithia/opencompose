@@ -16,6 +16,26 @@ mod transport;
 pub(crate) use baseline::{PublicationBase, ScopedClipEdit};
 pub(super) use transport::decode_source_edits;
 
+fn automation_clip_change(
+    a: &Shared<oc_dsl::authored::ClipDefinition>,
+    b: &Shared<oc_dsl::authored::ClipDefinition>,
+) -> Option<Option<children::Change>> {
+    children::automation::clip(a, b).or_else(|| children::serialized(a, b))
+}
+
+fn same_clip_wire(
+    a: &Shared<oc_dsl::authored::ClipDefinition>,
+    b: &Shared<oc_dsl::authored::ClipDefinition>,
+) -> bool {
+    use oc_dsl::authored::ClipContent::Automation;
+    Shared::ptr_eq(a, b)
+        || if matches!((&a.content, &b.content), (Automation(_), Automation(_))) {
+            children::automation::same_clip(a, b)
+        } else {
+            same_clip(a, b)
+        }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct Patch {
     base: DocumentBase,
@@ -236,9 +256,12 @@ impl Patch {
                     EditOwner::Tracks(a, b) => columns.tracks.changed.extend([a, b]),
                     EditOwner::Clip(i) => {
                         columns.definitions.changed.push(i);
-                        columns
-                            .definitions
-                            .descend(&old.clips, &new.clips, |c| c.id);
+                        columns.definitions.descend(
+                            &old.clips,
+                            &new.clips,
+                            |c| c.id,
+                            automation_clip_change,
+                        );
                     }
                 }
                 columns
@@ -264,11 +287,12 @@ impl Patch {
                         |x| x.id,
                         |a, b| Shared::ptr_eq(a, b) || a.mix.same_spelling(&b.mix),
                     ),
-                    definitions: Slots::nested(
+                    definitions: Slots::nested_refining(
                         &old.clips,
                         &new.clips,
                         |x| x.id,
-                        |a, b| Shared::ptr_eq(a, b) || same_clip(a, b),
+                        same_clip_wire,
+                        automation_clip_change,
                     ),
                 }
             };

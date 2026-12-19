@@ -1,7 +1,7 @@
 //! Collections outside the owner tables may be as large as the notes
 //! themselves. Retain them from the stamped base or send a descendant edit.
 //! A field absent on either side stays in its native serde representation.
-use super::children::{Change, change};
+use super::children::{Change, automation, serialized};
 use oc_dsl::{ast, authored};
 use serde::Serialize;
 
@@ -13,11 +13,17 @@ impl Headers {
         self.0.is_empty()
     }
 
-    fn compare<T: Serialize>(&mut self, name: &'static str, old: &T, new: &T) {
+    fn compare<T: Serialize>(
+        &mut self,
+        name: &'static str,
+        old: &T,
+        new: &T,
+        refine: impl FnOnce(&T, &T) -> Option<Option<Change>>,
+    ) {
         if std::ptr::eq(old, new) {
             self.0.push((name, None));
-        } else if let (Ok(a), Ok(b)) = (serde_json::to_value(old), serde_json::to_value(new)) {
-            self.0.push((name, change(&a, b)));
+        } else if let Some(edit) = refine(old, new).or_else(|| serialized(old, new)) {
+            self.0.push((name, edit));
         }
     }
 }
@@ -25,12 +31,16 @@ impl Headers {
 // Use the same typed field list to compute, omit, and copy metadata.
 // The score properties' audio pool is always handled in its own column.
 macro_rules! headers {
-    ($compare:ident, $omit:ident, $copy:ident, $ty:ty, $($field:ident if $test:expr),+ $(,)?) => {
+    (@refine) => { |_, _| None };
+    (@refine $refine:path) => { $refine };
+    ($compare:ident, $omit:ident, $copy:ident, $ty:ty, $($field:ident if $test:expr $(=> $refine:path)?),+ $(,)?) => {
         impl Headers {
             pub(super) fn $compare(old: &$ty, new: &$ty) -> Self {
                 let mut headers = Self::default();
                 $(if ($test)(old) && ($test)(new) {
-                    headers.compare(stringify!($field), &old.$field, &new.$field);
+                    headers.compare(
+                        stringify!($field), &old.$field, &new.$field, headers!(@refine $($refine)?),
+                    );
                 })+
                 headers
             }
@@ -57,7 +67,7 @@ headers!(score, omit_score, copy_score, ast::Project,
     sections if |p: &ast::Project| !p.sections.is_empty(),
     markers if |p: &ast::Project| !p.markers.is_empty(),
     groups if |p: &ast::Project| !p.groups.is_empty(),
-    master if |p: &ast::Project| p.master.is_some(),
+    master if |p: &ast::Project| p.master.is_some() => automation::master,
     properties if |_: &ast::Project| true,
 );
 
