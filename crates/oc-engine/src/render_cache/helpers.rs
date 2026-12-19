@@ -437,6 +437,53 @@ pub(super) fn track_clip_fingerprint(
     )
 }
 
+/// Observe an authored path once within one fingerprint pass. Keep the
+/// version digest only, so it still excludes the absolute parent path.
+pub(super) struct ClipMediaVersions<'project, 'root> {
+    root: Option<&'root std::path::Path>,
+    versions: HashMap<&'project str, Option<u64>>,
+}
+
+impl<'project, 'root> ClipMediaVersions<'project, 'root> {
+    pub(super) fn new(root: Option<&'root std::path::Path>) -> Self {
+        Self {
+            root,
+            versions: HashMap::new(),
+        }
+    }
+
+    fn version(&mut self, file: &'project str) -> Option<u64> {
+        *self.versions.entry(file).or_insert_with(|| {
+            use std::hash::{Hash, Hasher};
+
+            let stamp = crate::audio_clip::resolve_path(file, self.root)
+                .and_then(|path| crate::media_cache::media_key(&path))
+                .ok()?
+                .version?;
+            let mut identity = std::hash::DefaultHasher::new();
+            stamp.hash(&mut identity);
+            Some(identity.finish())
+        })
+    }
+}
+
+/// Recheck a single track independently from the render cache's refresh.
+pub(super) fn fingerprint_with_clips(
+    project: &Project,
+    track: &oc_dsl::ast::Track,
+    sample_rate: u32,
+    root: Option<&std::path::Path>,
+    clips: &[&oc_dsl::ast::AudioClip],
+) -> u64 {
+    fingerprint_with_media(
+        project,
+        track,
+        sample_rate,
+        clips,
+        &mut ClipMediaVersions::new(root),
+    )
+}
+
 /// Content hash of one track's audio clips, including the frames the clock
 /// derives, the media stamp of each clip's file, and the preset that plays each
 /// of its musical containers.
@@ -444,12 +491,12 @@ pub(super) fn track_clip_fingerprint(
 /// A pattern's preset overrides the hosting track's preset, so it belongs to
 /// the track's cache key: a changed pattern preset must not reuse the audio
 /// rendered with the old instrument.
-pub(super) fn fingerprint_with_clips(
-    project: &Project,
+pub(super) fn fingerprint_with_media<'project>(
+    project: &'project Project,
     track: &oc_dsl::ast::Track,
     sample_rate: u32,
-    root: Option<&std::path::Path>,
-    clips: &[&oc_dsl::ast::AudioClip],
+    clips: &[&'project oc_dsl::ast::AudioClip],
+    media: &mut ClipMediaVersions<'project, '_>,
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     // Source content and inserts can change without changing lane count or a
@@ -506,7 +553,7 @@ pub(super) fn fingerprint_with_clips(
     let quality = crate::resample::render_quality(project);
     let mut hashed_vocal_clock = false;
     for clip in clips {
-        hash_audio_clip(&mut hash, clip, root);
+        hash_audio_clip(&mut hash, clip, media);
         // A different rung is different audio for this clip.
         hash_u64(&mut hash, u64::from(quality.step()));
         let tune = crate::vocal_tune::tune_for_clip(project, clip);
@@ -531,7 +578,7 @@ pub(super) fn fingerprint_with_clips(
             // A reference take is part of this clip's sound: if its media,
             // range or stretch changes, this clip has to re-bake.
             if let Some(reference) = crate::vocal_tune::reference_clip(project, tune) {
-                hash_audio_clip(&mut hash, reference, root);
+                hash_audio_clip(&mut hash, reference, media);
             }
         }
         // A harmony voice is part of this clip's audio, not a separate lane.
@@ -616,22 +663,19 @@ fn hash_position(hash: &mut u64, position: &oc_dsl::ast::BarBeat) {
     }
 }
 
-fn hash_audio_clip(hash: &mut u64, clip: &oc_dsl::ast::AudioClip, root: Option<&std::path::Path>) {
+fn hash_audio_clip<'project>(
+    hash: &mut u64,
+    clip: &'project oc_dsl::ast::AudioClip,
+    media: &mut ClipMediaVersions<'project, '_>,
+) {
     hash_bytes(hash, clip.name.as_bytes());
     hash_bytes(hash, clip.file.as_bytes());
-    // Exclude the absolute parent to allow a whole-folder move. The file
-    // identity and change clock also cover replacements with restored mtimes.
-    let version = crate::audio_clip::resolve_path(&clip.file, root)
-        .and_then(|path| crate::media_cache::media_key(&path))
-        .ok()
-        .and_then(|key| key.version);
-    match version {
+    // The file identity and change clock cover replacements with restored
+    // modification times. A full project move keeps the same identity.
+    match media.version(&clip.file) {
         Some(stamp) => {
-            use std::hash::{Hash, Hasher};
-            let mut identity = std::hash::DefaultHasher::new();
-            stamp.hash(&mut identity);
             hash_u64(hash, 1);
-            hash_u64(hash, identity.finish());
+            hash_u64(hash, stamp);
         }
         None => hash_u64(hash, 0),
     }
@@ -849,6 +893,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_paths_share_one_observation_and_refresh_with_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lead.wav");
+        std::fs::write(&path, b"first").unwrap();
+        let score = oc_dsl::parse(
+            r#"@project
+@audio_clip a [1:1 - 2:1] | track: left
+  file: "lead.wav"
+@audio_clip b [2:1 - 3:1] | track: right
+  file: "lead.wav"
+@track left | instrument: audio/clip
+@track right | instrument: audio/clip
+"#,
+        )
+        .unwrap();
+        let clips = clips_by_track(&score);
+        let mut media = ClipMediaVersions::new(Some(root.path()));
+        let before = std::array::from_fn::<_, 2, _>(|index| {
+            let track = &score.tracks[index];
+            fingerprint_with_media(
+                &score,
+                track,
+                48_000,
+                &clips[track.name.as_str()],
+                &mut media,
+            )
+        });
+        assert_eq!(media.versions.len(), 1);
+        assert_ne!(before[0], before[1], "placements keep their own identity");
+
+        let mut cache = RenderCache::new();
+        cache.set_resource_root(Some(root.path().to_path_buf()));
+        cache.refresh_clip_fingerprints(&score, 48_000);
+        assert_eq!(cache.track_clip_fingerprints, before);
+
+        let replacement = root.path().join("new.wav");
+        std::fs::write(&replacement, b"second").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        cache.refresh_clip_fingerprints(&score, 48_000);
+        for (index, track) in score.tracks.iter().enumerate() {
+            assert_ne!(cache.track_clip_fingerprints[index], before[index]);
+            assert_eq!(
+                cache.track_clip_fingerprints[index],
+                track_clip_fingerprint(&score, track, 48_000, Some(root.path()))
+            );
+        }
     }
 
     #[test]

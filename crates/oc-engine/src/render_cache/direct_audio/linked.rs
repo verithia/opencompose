@@ -30,6 +30,10 @@ fn eligible(clip: &AudioClip) -> bool {
         && (clip.tempo_follow || clip.stretch != 1.0)
 }
 
+fn independent_windows(clip: &AudioClip) -> bool {
+    eligible(clip) || blocks::eligible(clip)
+}
+
 struct TapeSource<'a> {
     native: ClipPcm,
     native_rate: u32,
@@ -94,6 +98,44 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A placement beginning after the requested window still needs source
+    /// validation. An unprocessed source needs no playback PCM until a later
+    /// render or width witness actually overlaps it.
+    pub(super) fn try_skip_future(&self, clip: &AudioClip) -> Result<bool, String> {
+        if independent_windows(clip) {
+            // Independent transformed windows already skipped disjoint media.
+            return Ok(true);
+        }
+        // Without tempo-follow or warp, the plan doesn't depend on the
+        // source length. Use a nonempty length so an empty-media bypass
+        // cannot qualify a clip that needs whole-source processing.
+        if clip.tempo_follow
+            || !clip.warp_markers.is_empty()
+            || !crate::stretch::resolve(self.project, clip, self.rate, 1)
+                .is_ok_and(|plan| plan.is_bypass())
+        {
+            return Ok(false);
+        }
+        self.cancel.check()?;
+        let frames = audio_clip::validate_disjoint_media(
+            self.media,
+            clip,
+            self.rate,
+            self.root,
+            self.cancel,
+        )?;
+        // The ranged mix can reject lengths outside its tape frame domain.
+        // Let it make the same decision as an overlapping mix.
+        if u32::try_from(frames).is_err() {
+            return Ok(false);
+        }
+        let offset = (clip.offset_seconds * f64::from(self.rate)).round() as usize;
+        if offset < frames {
+            audio_clip::stereo_offset_frames(clip, self.rate)?;
+        }
+        Ok(true)
+    }
+
     pub(super) fn mix(
         &self,
         buffer: &mut [f32],
@@ -103,7 +145,7 @@ impl<'a> Reader<'a> {
         if clip.muted {
             return Ok(());
         }
-        let transformed = eligible(clip) || blocks::eligible(clip);
+        let transformed = independent_windows(clip);
         if transformed {
             let (from, length) = audio_clip::range_frames(self.project, clip, self.rate)
                 .map_err(|error| format!("audio clip '{}': {error}", clip.name))?;

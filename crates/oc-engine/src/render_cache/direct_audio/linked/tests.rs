@@ -144,6 +144,62 @@ fn cold_integer_wav_seeks_decode_only_native_windows_and_match_the_full_mix() {
 }
 
 #[test]
+fn future_plain_media_validates_without_materializing_playback_pcm() {
+    use crate::clip_pcm::RANGED_WAV_READS;
+
+    let project = project();
+    let clip = project.audio_clip(0).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("tape.wav");
+    let media = MediaCache::new(None, 8 << 20, 0);
+    let reader = Reader {
+        windows: Default::default(),
+        shared: &Shared::new(1, 0),
+        media: &media,
+        derived: &DerivedCache::new(None, 8 << 20, 0),
+        project: &project,
+        rate: RATE,
+        root: Some(root.path()),
+        cancel: Default::default(),
+    };
+
+    assert!(reader.try_skip_future(clip).is_err());
+    integer_wave(&path, RATE, 2, 16, 8000);
+    RANGED_WAV_READS.with(|reads| reads.set(0));
+    assert!(reader.try_skip_future(clip).unwrap());
+    assert_eq!(RANGED_WAV_READS.with(Cell::get), 0);
+    assert_eq!(media.stats().decoded_frames, 0);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 4).unwrap();
+    assert!(reader.try_skip_future(clip).is_err());
+
+    // Float PCM uses packet validation instead of the ranged WAV header.
+    // Neither path decodes the source into a playback cache entry.
+    sample(root.path(), RATE);
+    assert!(reader.try_skip_future(clip).unwrap());
+    assert_eq!(media.stats().decoded_frames, 0);
+    let mut invalid_crop = clip.clone();
+    invalid_crop.source_slice = Some(AudioSourceSlice {
+        range: Some(SourceRange {
+            start: ExactDecimal::new(9, 0).unwrap(),
+            end: ExactDecimal::new(10, 0).unwrap(),
+        }),
+        reverse: false,
+    });
+    assert!(
+        reader
+            .try_skip_future(&invalid_crop)
+            .unwrap_err()
+            .contains("source_range")
+    );
+    let (start, _) = audio_clip::range_frames(&project, clip, RATE).unwrap();
+    let mut output = [0.0; 128];
+    reader.mix(&mut output, start, clip).unwrap();
+    assert!(output.iter().any(|&value| value != 0.0));
+    assert!(media.stats().decoded_frames > 0);
+}
+
+#[test]
 fn direct_integer_wav_defers_stale_metadata_lengths_to_the_decoder() {
     let project = project();
     let root = tempfile::tempdir().unwrap();

@@ -127,13 +127,14 @@ impl RenderCache {
         }
         let root = self.resource_root.clone();
         let clips = clips_by_track(project);
+        let mut media = ClipMediaVersions::new(root.as_deref());
         for (index, track) in project.tracks.iter().enumerate() {
-            let fingerprint = fingerprint_with_clips(
+            let fingerprint = fingerprint_with_media(
                 project,
                 track,
                 sample_rate,
-                root.as_deref(),
                 clips.get(track.name.as_str()).map_or(&[], Vec::as_slice),
+                &mut media,
             );
             if self.track_clip_fingerprints[index] != fingerprint {
                 self.track_clip_fingerprints[index] = fingerprint;
