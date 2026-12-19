@@ -89,9 +89,9 @@ shorthand rules inside a prepared score.
 - A clip shorter than its media plays the start of the media up to the clip
   end. A clip longer than its media is silent after the media ends. A
   `stretch:` value outside `0.25`–`4.0` is refused.
-- You cannot split a clip that uses `tempo_follow: true`, because each half
-  would derive a different ratio from the same media. Set an explicit
-  `stretch:` first.
+- When you split or trim a score audio clip with `tempo_follow: true`,
+  OpenCompose keeps its current timing by turning tempo follow off and
+  saving the original playback ratio as `stretch:`.
 - Stretched media that does not fit the in-memory derived-media budget
   (256 MiB by default, set with `OCP_DERIVED_CACHE_MEMORY_BYTES`) spills to
   the derived-media cache on disk. The load fails when the disk cache cannot

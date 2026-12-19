@@ -55,6 +55,16 @@ pub(crate) fn still_names_directory(root: &Path, original: &File) -> bool {
         == Some(identity)
 }
 
+/// Check the directory and its regular file entry against retained ownership.
+pub(crate) fn still_names_media_file(path: &Path, parent: &File, identity: FileIdentity) -> bool {
+    path.parent()
+        .is_some_and(|directory| still_names_directory(directory, parent))
+        && open_regular_no_follow(path)
+            .ok()
+            .and_then(|current| identity_of(&current).ok().flatten())
+            == Some(identity)
+}
+
 /// The resource directory and storage key observed when the document adopts its path.
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectOrigin {

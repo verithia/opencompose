@@ -27,6 +27,73 @@ fn complete(state: &AppState, value: &Value) -> Result<Value, SampleCommandError
 }
 
 #[test]
+fn local_add_refuses_a_project_folder_replaced_before_or_during_source_resolution() {
+    for during_resolution in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let moved = temp.path().join("moved");
+        let source = temp.path().join("hit.wav");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(&source, wave()).unwrap();
+        let state = authored_state(&project.join("song.ocp"), "@track Paper\n");
+        let replace = || {
+            std::fs::rename(&project, &moved).unwrap();
+            std::fs::create_dir(&project).unwrap();
+        };
+        if !during_resolution {
+            replace();
+        }
+        let error = prepare(&state, Some("Paper"), None, || {
+            assert!(
+                during_resolution,
+                "a stale folder must refuse before source resolution"
+            );
+            replace();
+            Ok(Input::Local(source))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, Some("project_media_unavailable"));
+        assert!(!project.join("media").exists());
+        assert!(!moved.join("media").exists());
+        let inner = state.lock_inner();
+        assert!(
+            inner.authored.as_ref().unwrap().project.tracks[0]
+                .placements
+                .is_empty()
+        );
+        assert!(inner.undo.undo_entries().is_empty());
+    }
+}
+
+#[test]
+fn local_add_refuses_publication_and_keeps_foreign_media_at_the_replaced_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let moved = temp.path().join("moved");
+    let source = temp.path().join("hit.wav");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(&source, wave()).unwrap();
+    let state = authored_state(&project.join("song.ocp"), "@track Paper\n");
+    let staged = prepare(&state, Some("Paper"), None, || Ok(Input::Local(source))).unwrap();
+    let relative = Path::new(local::PROJECT_DIR).join("hit.wav");
+    std::fs::rename(&project, &moved).unwrap();
+    let foreign = project.join(&relative);
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    // Even the same inode at the new path is a different directory entry.
+    std::fs::hard_link(moved.join(relative), &foreign).unwrap();
+    let error = complete(&state, &staged).unwrap_err();
+    assert_eq!(error.code, Some("project_media_unavailable"));
+    assert_eq!(std::fs::read(foreign).unwrap(), wave());
+    let inner = state.lock_inner();
+    assert!(
+        inner.authored.as_ref().unwrap().project.tracks[0]
+            .placements
+            .is_empty()
+    );
+    assert!(inner.undo.undo_entries().is_empty());
+}
+
+#[test]
 fn local_add_commits_an_authored_placement_and_preserves_the_existing_source() {
     let project = tempfile::tempdir().unwrap();
     let library = tempfile::tempdir().unwrap();

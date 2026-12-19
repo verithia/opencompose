@@ -700,6 +700,90 @@ fn a_refused_placement_reports_the_saved_wav_path() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_replaced_project_folder_refuses_a_new_take() {
+    let dir = TempDir::new("record-replaced-root-before-start");
+    let (state, _) = state(&dir);
+    let root = dir.path().join("project");
+    let original_root = dir.path().join("original");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut inner = state.lock_inner();
+    let path = root.join("song.ocp");
+    inner.project_origin = Some(crate::project_ownership::ProjectOrigin::capture(&path));
+    inner.file_path = Some(path);
+    inner.audio.recorder.armed = Some("vox".into());
+    std::fs::rename(&root, &original_root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    assert!(record::start_inner(&mut inner, RATE).is_err());
+    assert!(!inner.audio.recorder.recording());
+    assert!(!root.join("media").exists());
+    assert!(!original_root.join("media").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_project_folder_cannot_publish_or_delete_a_take_from_another_folder() {
+    for cancel in [false, true] {
+        let dir = TempDir::new("record-replaced-root-during-take");
+        let (state, backend) = state(&dir);
+        let root = dir.path().join("project");
+        let original_root = dir.path().join("original");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut inner = state.lock_inner();
+        let path = root.join("song.ocp");
+        inner.project_origin = Some(crate::project_ownership::ProjectOrigin::capture(&path));
+        inner.file_path = Some(path);
+        inner.audio.recorder.armed = Some("vox".into());
+        record::start_inner(&mut inner, RATE).unwrap();
+
+        let relative_take = "media/take-vox-1.wav";
+        std::fs::rename(&root, &original_root).unwrap();
+        std::fs::create_dir_all(root.join("media")).unwrap();
+        let replacement = root.join(relative_take);
+        if cancel {
+            std::fs::hard_link(original_root.join(relative_take), &replacement).unwrap();
+        } else {
+            std::fs::write(&replacement, b"unrelated file").unwrap();
+        }
+        backend.push_input(&[0.25; 512], 1);
+
+        if cancel {
+            record::cancel_inner(&mut inner);
+        } else {
+            assert!(record::stop_inner(&mut inner).is_err());
+            let take = hound::WavReader::open(original_root.join(relative_take)).unwrap();
+            assert_eq!(take.len(), 512);
+        }
+        assert!(!inner.audio.recorder.recording());
+        assert!(inner.project.audio_clips().is_empty());
+        assert!(inner.undo.undo_entries().is_empty());
+        if cancel {
+            assert!(replacement.is_file(), "cleanup preserves the hard link");
+        } else {
+            assert_eq!(std::fs::read(replacement).unwrap(), b"unrelated file");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_recording_does_not_follow_a_media_directory_symlink() {
+    let dir = TempDir::new("record-media-symlink");
+    let elsewhere = TempDir::new("record-media-symlink-target");
+    let (state, _) = state(&dir);
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::create_dir_all(elsewhere.path()).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), dir.path().join("media")).unwrap();
+    let mut inner = state.lock_inner();
+    inner.audio.recorder.armed = Some("vox".into());
+
+    assert!(record::start_inner(&mut inner, RATE).is_err());
+    assert!(!inner.audio.recorder.recording());
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn replacing_or_moving_the_project_waits_for_the_active_take() {
     use crate::commands::project::{

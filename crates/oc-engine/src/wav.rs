@@ -262,33 +262,70 @@ pub fn write_stereo_f32_wav(
     samples: &[f32],
     sample_rate: u32,
 ) -> Result<(), String> {
+    validate_stereo_f32_wav(samples, sample_rate)?;
     let path = path.as_ref();
+    let write = || {
+        let file = std::fs::File::create(path)?;
+        write_stereo_f32_wav_into(file, samples, sample_rate)
+    };
+    write().map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Write float WAV samples through a newly created staging file.
+pub fn write_stereo_f32_wav_to_file(
+    file: &mut std::fs::File,
+    samples: &[f32],
+    sample_rate: u32,
+) -> Result<(), String> {
+    validate_stereo_f32_wav(samples, sample_rate)?;
+    write_stereo_f32_wav_into(file, samples, sample_rate).map_err(|error| error.to_string())
+}
+
+fn validate_stereo_f32_wav(samples: &[f32], sample_rate: u32) -> Result<(), String> {
     if !samples.len().is_multiple_of(2) {
         return Err("bounce samples must be interleaved stereo".into());
     }
     if sample_rate == 0 {
         return Err("bounce sample rate must be non-zero".into());
     }
+    Ok(())
+}
+
+fn write_stereo_f32_wav_into(
+    file: impl io::Write + Seek,
+    samples: &[f32],
+    sample_rate: u32,
+) -> hound::Result<()> {
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate,
         bits_per_sample: 32,
         sample_format: hound::SampleFormat::Float,
     };
-    let mut writer = hound::WavWriter::create(path, spec)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut writer = hound::WavWriter::new(io::BufWriter::new(file), spec)?;
     for &sample in samples {
-        writer
-            .write_sample(sample)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+        writer.write_sample(sample)?;
     }
-    writer
-        .finalize()
-        .map_err(|error| format!("{}: {error}", path.display()))
+    writer.finalize()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn float_stereo_staging_handle_writes_the_same_wav_as_the_path_api() {
+        let directory = tempfile::tempdir().unwrap();
+        let by_path = directory.path().join("path.wav");
+        let by_handle = directory.path().join("handle.wav");
+        let samples = [1.25, -1.25, -0.0, 0.375];
+        super::write_stereo_f32_wav(&by_path, &samples, 48_000).unwrap();
+        let mut file = std::fs::File::create_new(&by_handle).unwrap();
+        super::write_stereo_f32_wav_to_file(&mut file, &samples, 48_000).unwrap();
+        assert_eq!(
+            std::fs::read(by_path).unwrap(),
+            std::fs::read(by_handle).unwrap()
+        );
+    }
+
     #[test]
     fn wav_block_conversion_leaves_padded_sample_width_to_the_general_decoder() {
         let mut source = std::io::Cursor::new(Vec::new());

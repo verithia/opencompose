@@ -29,6 +29,8 @@ use oc_sample::runtime::{LocalRuntime, ProviderRuntime};
 use oc_sample::store::{SampleReceipt, SampleStore};
 
 use crate::ai::credential_store::{self, KeyringSecrets};
+use crate::commands::shared::ProjectMedia;
+use crate::project_ownership::{open_directory_handle, still_names_directory};
 use crate::state::AppState;
 
 mod breaker;
@@ -54,6 +56,7 @@ const LOCAL_ID_PREFIX: &str = "local:";
 /// Most local files one agent search lists. The model reads the whole result,
 /// so a short list leaves room for the market rows.
 const AGENT_LOCAL_LIMIT: usize = 10;
+const PROJECT_MEDIA_UNAVAILABLE: &str = "project_media_unavailable";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct SearchArgs {
@@ -827,21 +830,41 @@ pub fn pull(
         request,
         &keys,
         &LocalRuntime::from_process_configuration(),
+        http_fetch,
     )
 }
 
-fn pull_with(
+fn pull_with<F: SampleFetch>(
     state: &AppState,
     request: &crate::agent_tools::sample::SamplePullArgs,
     keys: &Keys,
     runtime: &dyn ProviderRuntime,
+    fetch: impl FnOnce() -> Result<F, String>,
 ) -> Result<Value, String> {
     if request.id.trim().is_empty() {
         return Err("sample_pull needs an id from sample_search".into());
     }
+    let (project_media, document_start) = {
+        let inner = state.lock_inner();
+        (ProjectMedia::capture(&inner), inner.document_start)
+    };
+    let check_root = || {
+        {
+            let inner = state.lock_inner();
+            if inner.document_start != document_start || inner.file_path != project_media.path {
+                return Err(SampleError::refused(
+                    PROJECT_MEDIA_UNAVAILABLE,
+                    "The project changed while the sample was being prepared.",
+                ));
+            }
+        }
+        project_media
+            .destination_root()
+            .map_err(|message| SampleError::refused(PROJECT_MEDIA_UNAVAILABLE, message))
+    };
     if let Some(path) = local_path(request) {
         return pull_local(
-            project_root(state).as_deref(),
+            check_root,
             &crate::local_content::sample_search_roots(),
             path,
         );
@@ -855,34 +878,95 @@ fn pull_with(
         Ok(provider) => provider,
         Err(error) => return Ok(error.to_json()),
     };
-    let project_root = project_root(state);
-    let dir = match samples_dir(project_root.as_deref(), request.dest.as_deref()) {
+    let explicit_destination = request.dest.as_deref();
+    let project_path = project_media.path.as_deref();
+    let independent = is_independent_destination(explicit_destination, project_path);
+    let project_root = if independent {
+        None
+    } else {
+        match check_root() {
+            Ok(root) => root,
+            Err(error) => return Ok(error.to_json()),
+        }
+    };
+    let dir = match samples_dir(project_root, request.dest.as_deref()) {
         Ok(dir) => dir,
         Err(error) => return Ok(error.to_json()),
     };
-    let fetch = http_fetch()?;
+    let default_destination = request
+        .dest
+        .as_deref()
+        .is_none_or(|dest| dest.trim().is_empty());
+    let default_directory = std::cell::OnceCell::new();
+    let fetch = fetch()?;
     let item = match provider.resolve(request.id.trim(), &fetch) {
         Ok(item) => item,
         Err(error @ SampleError::Refused { .. }) => return Ok(error.to_json()),
         Err(error) => return Err(error.message().to_string()),
     };
     let store = SampleStore::new(&dir);
-    let receipt = match pull_item(
+    let receipt = match pull_item_with(
         &store,
         &item,
         &fetch,
         request.accept_licence,
         keys.freesound_token(),
+        crate::commands::freesound_oauth::refresh_access_token,
+        || {
+            if is_independent_destination(explicit_destination, project_path) != independent {
+                return Err(SampleError::refused(
+                    PROJECT_MEDIA_UNAVAILABLE,
+                    "The sample destination changed while the sample was being prepared.",
+                ));
+            }
+            if !independent
+                && let Some(root) = check_root()?
+                && default_destination
+            {
+                let unavailable = || {
+                    SampleError::refused(
+                        PROJECT_MEDIA_UNAVAILABLE,
+                        "The project sample folder changed or is inaccessible.",
+                    )
+                };
+                if let Some(original) = default_directory.get() {
+                    if dir.parent().and_then(open_directory_handle).is_none()
+                        || !still_names_directory(&dir, original)
+                    {
+                        return Err(unavailable());
+                    }
+                } else {
+                    let directory = local::media_directory(root, Path::new(SAMPLES_SUBDIR))
+                        .map_err(|_| unavailable())?;
+                    let original = open_directory_handle(&directory).ok_or_else(unavailable)?;
+                    let _ = default_directory.set(original);
+                }
+            }
+            Ok(())
+        },
     ) {
         Ok(receipt) => receipt,
         Err(error @ SampleError::Refused { .. }) => return Ok(error.to_json()),
         Err(error) => return Err(error.message().to_string()),
     };
-    Ok(pulled_json(
-        &receipt,
-        project_root.as_deref(),
-        provider.as_ref(),
-    ))
+    Ok(pulled_json(&receipt, project_root, provider.as_ref()))
+}
+
+fn is_independent_destination(destination: Option<&str>, project_path: Option<&Path>) -> bool {
+    destination.is_some_and(|destination| {
+        let destination = Path::new(destination.trim());
+        destination.is_absolute()
+            && !project_path.and_then(Path::parent).is_some_and(|root| {
+                destination.starts_with(root)
+                    || root.canonicalize().is_ok_and(|root| {
+                        destination.ancestors().any(|ancestor| {
+                            ancestor
+                                .canonicalize()
+                                .is_ok_and(|path| path.starts_with(&root))
+                        })
+                    })
+            })
+    })
 }
 
 /// The path a pull names when it asks for a file from this computer.
@@ -901,7 +985,11 @@ fn local_path(request: &crate::agent_tools::sample::SamplePullArgs) -> Option<&s
 /// `media/local-samples`, the same copy the panel's Add makes. Only an audio
 /// file inside a searched folder is accepted, so the agent cannot read an
 /// arbitrary file through this path.
-fn pull_local(project_root: Option<&Path>, roots: &[PathBuf], path: &str) -> Result<Value, String> {
+fn pull_local<'a>(
+    check_root: impl Fn() -> Result<Option<&'a Path>, SampleError>,
+    roots: &[PathBuf],
+    path: &str,
+) -> Result<Value, String> {
     let refusal = |error: local::LocalSampleError| match error.refusal {
         Some(refusal) => Ok(SampleError::refused(refusal.code(), error.message).to_json()),
         None => Err(error.message),
@@ -910,14 +998,25 @@ fn pull_local(project_root: Option<&Path>, roots: &[PathBuf], path: &str) -> Res
         Ok(source) => source,
         Err(error) => return refusal(error),
     };
-    let Some(root) = project_root else {
-        return Ok(SampleError::refused(
-            "project_unsaved",
-            "Save the project first: a sample needs a media folder.",
-        )
-        .to_json());
+    let root = match check_root() {
+        Ok(Some(root)) => root,
+        Ok(None) => {
+            return Ok(SampleError::refused(
+                "project_unsaved",
+                "Save the project first: a sample needs a media folder.",
+            )
+            .to_json());
+        }
+        Err(error) => return Ok(error.to_json()),
     };
-    let copy = match local::copy_into_project(&source, root) {
+    let copy = match local::copy_with_credit_checked(&source, root, None, || {
+        check_root().map(|_| ()).map_err(|error| {
+            local::LocalSampleError::refused(
+                local::LocalSampleRefusal::DestinationUnavailable,
+                error.message(),
+            )
+        })
+    }) {
         Ok(copy) => copy,
         Err(error) => return refusal(error),
     };
@@ -925,6 +1024,9 @@ fn pull_local(project_root: Option<&Path>, roots: &[PathBuf], path: &str) -> Res
         Ok(accepted) => accepted.path().to_owned(),
         Err(error) => return refusal(error),
     };
+    if let Err(error) = check_root() {
+        return Ok(error.to_json());
+    }
     copy.keep();
     let media_path = copied
         .strip_prefix(root)
@@ -966,9 +1068,15 @@ pub(crate) fn pull_item(
     accept_licence: bool,
     token: Option<&str>,
 ) -> Result<SampleReceipt, SampleError> {
-    pull_item_with(store, item, fetch, accept_licence, token, || {
-        crate::commands::freesound_oauth::refresh_access_token()
-    })
+    pull_item_with(
+        store,
+        item,
+        fetch,
+        accept_licence,
+        token,
+        crate::commands::freesound_oauth::refresh_access_token,
+        || Ok(()),
+    )
 }
 
 fn pull_item_with(
@@ -978,34 +1086,28 @@ fn pull_item_with(
     accept_licence: bool,
     token: Option<&str>,
     refresh: impl Fn() -> Result<String, String>,
+    check_destination: impl Fn() -> Result<(), SampleError>,
 ) -> Result<SampleReceipt, SampleError> {
+    let pull = |item, headers: &[(&str, &str)]| {
+        store.pull_with_headers_checked(item, fetch, accept_licence, headers, &check_destination)
+    };
     let token = token
         .map(str::trim)
         .filter(|token| !token.is_empty() && item.provider == "freesound");
     let Some(token) = token else {
-        return store.pull(item, fetch, accept_licence);
+        return pull(item, &[]);
     };
     let mut original = item.clone();
     original.download_url = freesound_original_url(&original.id);
     original.quality = Quality::Original;
     let bearer = format!("Bearer {token}");
-    let first = store.pull_with_headers(
-        &original,
-        fetch,
-        accept_licence,
-        &[("Authorization", &bearer)],
-    );
+    let first = pull(&original, &[("Authorization", &bearer)]);
     let original = match first {
         Ok(receipt) => return Ok(receipt),
         Err(error) if is_unauthorized(&error) => match refresh() {
             Ok(fresh) => {
                 let bearer = format!("Bearer {fresh}");
-                store.pull_with_headers(
-                    &original,
-                    fetch,
-                    accept_licence,
-                    &[("Authorization", &bearer)],
-                )
+                pull(&original, &[("Authorization", &bearer)])
             }
             Err(_) => Err(error),
         },
@@ -1013,10 +1115,12 @@ fn pull_item_with(
     };
     match original {
         Ok(receipt) => Ok(receipt),
+        Err(error) if error.code() == Some(PROJECT_MEDIA_UNAVAILABLE) => Err(error),
         Err(original_error) => {
             log::warn!("[samples] the Freesound original was refused; pulling the preview");
-            match store.pull(item, fetch, accept_licence) {
+            match pull(item, &[]) {
                 Ok(receipt) => Ok(receipt),
+                Err(error) if error.code() == Some(PROJECT_MEDIA_UNAVAILABLE) => Err(error),
                 Err(_) => Err(original_error),
             }
         }
@@ -1127,10 +1231,6 @@ fn samples_dir(project_root: Option<&Path>, dest: Option<&str>) -> Result<PathBu
             )),
         },
     }
-}
-
-fn project_root(state: &AppState) -> Option<PathBuf> {
-    crate::commands::project_root(&state.lock_inner())
 }
 
 /// Resolve one id through a named market, for the panel's preview and add.
@@ -1465,15 +1565,160 @@ mod tests {
         local_wav(&source);
         let project = folder.path().join("absent");
         let roots = [folder.path().to_path_buf()];
-        let result = pull_local(Some(&project), &roots, source.to_str().unwrap()).unwrap();
+        let result = pull_local(|| Ok(Some(&project)), &roots, source.to_str().unwrap()).unwrap();
         assert_eq!(result["status"], "refused");
         assert_eq!(result["code"], "project_media_unavailable");
         assert!(!result.to_string().contains("absent"));
         assert!(!project.exists());
         std::fs::create_dir(&project).unwrap();
-        let retry = pull_local(Some(&project), &roots, source.to_str().unwrap()).unwrap();
+        let retry = pull_local(|| Ok(Some(&project)), &roots, source.to_str().unwrap()).unwrap();
         assert_eq!(retry["status"], "ok");
         assert!(project.join("media/local-samples/sample.wav").is_file());
+    }
+
+    #[cfg(unix)]
+    struct PullFetch<F> {
+        audio: Vec<u8>,
+        during_download: F,
+    }
+
+    #[cfg(unix)]
+    impl<F: Fn() + Sync> SampleFetch for PullFetch<F> {
+        fn get(
+            &self,
+            url: &str,
+            _max_bytes: usize,
+        ) -> Result<oc_sample::provider::FetchResponse, oc_sample::provider::FetchError> {
+            let body = if url.ends_with("/audio/abc/") {
+                br#"{"id":"abc","title":"Snare","license":"cc0","license_version":"1.0","url":"https://example.org/snare.wav"}"#.to_vec()
+            } else if url == "https://example.org/snare.wav" {
+                (self.during_download)();
+                self.audio.clone()
+            } else {
+                panic!("unexpected sample request {url}");
+            };
+            Ok(oc_sample::provider::FetchResponse { status: 200, body })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_pull_refuses_a_replaced_project_folder_before_and_after_download() {
+        for (replace_early, use_absolute, redirected_media) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("session");
+            let source = temp.path().join("test.wav");
+            std::fs::create_dir(&root).unwrap();
+            local_wav(&source);
+            let state = AppState::new();
+            {
+                let mut inner = state.lock_inner();
+                let path = root.join("song.ocp");
+                inner.project_origin =
+                    Some(crate::project_ownership::ProjectOrigin::capture(&path));
+                inner.file_path = Some(path);
+            }
+            if replace_early {
+                std::fs::rename(&root, root.with_extension("original")).unwrap();
+                std::fs::create_dir(&root).unwrap();
+            } else if redirected_media {
+                let elsewhere = temp.path().join("elsewhere");
+                std::fs::create_dir(&elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, root.join("media")).unwrap();
+            }
+            let request = crate::agent_tools::sample::SamplePullArgs {
+                id: "openverse:abc".into(),
+                provider: None,
+                dest: use_absolute
+                    .then(|| root.join(SAMPLES_SUBDIR).to_string_lossy().into_owned()),
+                accept_licence: true,
+            };
+            let reply = pull_with(
+                &state,
+                &request,
+                &no_keys(),
+                &oc_sample::runtime::FixtureBuiltinRuntime,
+                || {
+                    assert!(!replace_early, "stale folders are refused before fetching");
+                    Ok(PullFetch {
+                        audio: std::fs::read(source).unwrap(),
+                        during_download: || {
+                            if !redirected_media {
+                                std::fs::rename(&root, root.with_extension("original")).unwrap();
+                                std::fs::create_dir(&root).unwrap();
+                            }
+                        },
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(reply["code"], PROJECT_MEDIA_UNAVAILABLE);
+            if redirected_media {
+                assert!(!temp.path().join("elsewhere/samples").exists());
+            } else {
+                assert!(!root.join("media").exists());
+            }
+            assert!(!root.with_extension("original").join("media").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_provider_pull_refuses_an_alias_that_moves_across_the_project_boundary() {
+        for initially_inside in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            let outside = temp.path().join("outside");
+            let alias = temp.path().join("alias");
+            let source = temp.path().join("test.wav");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&outside).unwrap();
+            local_wav(&source);
+            let state = AppState::new();
+            {
+                let mut inner = state.lock_inner();
+                let path = project.join("song.ocp");
+                inner.project_origin =
+                    Some(crate::project_ownership::ProjectOrigin::capture(&path));
+                inner.file_path = Some(path);
+            }
+            let (initial, replacement) = if initially_inside {
+                (&project, &outside)
+            } else {
+                (&outside, &project)
+            };
+            std::os::unix::fs::symlink(initial, &alias).unwrap();
+            let request = crate::agent_tools::sample::SamplePullArgs {
+                id: "openverse:abc".into(),
+                provider: None,
+                dest: Some(alias.join("downloads").to_string_lossy().into_owned()),
+                accept_licence: true,
+            };
+            let reply = pull_with(
+                &state,
+                &request,
+                &no_keys(),
+                &oc_sample::runtime::FixtureBuiltinRuntime,
+                || {
+                    Ok(PullFetch {
+                        audio: std::fs::read(source).unwrap(),
+                        during_download: || {
+                            std::fs::remove_file(&alias).unwrap();
+                            std::os::unix::fs::symlink(replacement, &alias).unwrap();
+                        },
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(reply["code"], PROJECT_MEDIA_UNAVAILABLE);
+            assert!(!project.join("downloads").exists());
+            assert!(!outside.join("downloads").exists());
+        }
     }
 
     #[test]
@@ -1485,7 +1730,7 @@ mod tests {
         let roots = [folder.path().to_path_buf()];
         let path = source.to_string_lossy().into_owned();
 
-        let value = pull_local(Some(project.path()), &roots, &path).unwrap();
+        let value = pull_local(|| Ok(Some(project.path())), &roots, &path).unwrap();
         assert_eq!(value["status"], "ok");
         assert_eq!(value["provider"], LOCAL_PROVIDER);
         assert_eq!(value["media_path"], "media/local-samples/Snare-Tight.wav");
@@ -1530,10 +1775,15 @@ mod tests {
         local_wav(&inside);
         let roots = [folder.path().to_path_buf()];
 
-        let value = pull_local(Some(project.path()), &roots, &outside.to_string_lossy()).unwrap();
+        let value = pull_local(
+            || Ok(Some(project.path())),
+            &roots,
+            &outside.to_string_lossy(),
+        )
+        .unwrap();
         assert_eq!(value["status"], "refused");
         assert_eq!(value["code"], "outside_folders");
-        let value = pull_local(None, &roots, &inside.to_string_lossy()).unwrap();
+        let value = pull_local(|| Ok(None), &roots, &inside.to_string_lossy()).unwrap();
         assert_eq!(value["code"], "project_unsaved");
         assert!(!project.path().join("media").exists());
     }
@@ -2153,6 +2403,7 @@ mod tests {
             false,
             Some("fresh"),
             || Ok("fresh".into()),
+            || Ok(()),
         )
         .unwrap();
 
@@ -2178,6 +2429,7 @@ mod tests {
             false,
             Some("revoked"),
             || panic!("a 403 is not a reason to refresh"),
+            || Ok(()),
         )
         .unwrap();
 
@@ -2201,6 +2453,7 @@ mod tests {
             false,
             Some("stale"),
             || Ok("fresh".into()),
+            || Ok(()),
         )
         .unwrap();
 

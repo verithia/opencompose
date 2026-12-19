@@ -12,6 +12,7 @@
 //! as they were.
 
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,12 +22,15 @@ use oc_host::clap_instance::ClapInstance;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::project_ownership::{
+    identity_of, open_directory_handle, publish_new_name, still_names_media_file, withdraw_if,
+};
 use crate::state::{AppState, AppStateInner, UndoEdit, UndoScope};
 
-use super::render::{fork_offline_plugin_instances, move_into_place};
+use super::render::fork_offline_plugin_instances;
 use super::sections::{parse_position, position_text};
 use super::shared::{
-    ProjectSnapshot, project_root, resync_with_undo, snapshot as project_snapshot,
+    ProjectMedia, ProjectSnapshot, resync_with_undo, snapshot as project_snapshot,
 };
 
 /// Folder a bounce writes into, relative to the project file.
@@ -120,35 +124,72 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A media file that exists under its final name only once published.
 pub(crate) struct PendingMedia {
     path: PathBuf,
-    published: bool,
+    directory: File,
+    file: File,
+    committed: bool,
 }
 
 impl PendingMedia {
-    fn new(dir: &Path, name: &str) -> Result<Self, String> {
+    fn new(path: &Path, project_media: &ProjectMedia) -> Result<Self, String> {
+        let dir = path.parent().ok_or("the media path has no parent")?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("the media path has no file name")?;
+        project_media.destination_root()?;
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("create {}: {error}", dir.display()))?;
+        let directory = open_directory_handle(dir)
+            .ok_or_else(|| format!("The media folder is unavailable: {}", dir.display()))?;
+        project_media.destination_root()?;
         let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".{name}.{}-{serial}.tmp", std::process::id()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(Self {
-            path: dir.join(format!(".{name}.{}-{serial}.tmp", std::process::id())),
-            published: false,
+            path,
+            directory,
+            file,
+            committed: false,
         })
     }
 
-    fn write(&self, samples: &[f32], sample_rate: u32) -> Result<(), String> {
-        oc_engine::wav::write_stereo_f32_wav(&self.path, samples, sample_rate)
+    fn owns_file(&self, path: &Path) -> bool {
+        let Some(identity) = identity_of(&self.file).ok().flatten() else {
+            return false;
+        };
+        still_names_media_file(path, &self.directory, identity)
     }
 
-    fn publish(&mut self, target: &Path) -> Result<(), String> {
-        move_into_place(&self.path, target)?;
-        self.published = true;
+    fn verify(&self, project_media: &ProjectMedia) -> Result<(), String> {
+        project_media.destination_root()?;
+        if !self.owns_file(&self.path) {
+            return Err("The media folder or staged file changed during rendering.".into());
+        }
         Ok(())
+    }
+
+    fn write(&mut self, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+        oc_engine::wav::write_stereo_f32_wav_to_file(&mut self.file, samples, sample_rate)
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+
+    fn publish(&mut self, target: &Path, project_media: &ProjectMedia) -> Result<(), String> {
+        self.verify(project_media)?;
+        publish_new_name(&self.path, target)
+            .map_err(|error| format!("failed to publish '{}': {error}", target.display()))?;
+        self.path = target.to_path_buf();
+        self.verify(project_media)
     }
 }
 
 impl Drop for PendingMedia {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = std::fs::remove_file(&self.path);
+        if !self.committed {
+            let _ = withdraw_if(&self.path, |path| self.owns_file(path));
         }
     }
 }
@@ -183,7 +224,7 @@ pub(crate) struct BounceSnapshot {
     pub(crate) gain_envelope: bool,
     pub(crate) sample_rate: u32,
     pub(crate) soundfont_path: PathBuf,
-    pub(crate) resource_root: Option<PathBuf>,
+    project_media: ProjectMedia,
     pub(crate) plugin_instances: HashMap<String, ClapInstance>,
     pub(crate) content_epoch: u64,
     pub(crate) cancel: oc_engine::render_cancel::CancelToken,
@@ -215,7 +256,7 @@ pub(crate) struct ConsolidateSnapshot {
     pub(crate) replaced: usize,
     pub(crate) sample_rate: u32,
     pub(crate) soundfont_path: PathBuf,
-    pub(crate) resource_root: Option<PathBuf>,
+    project_media: ProjectMedia,
     pub(crate) plugin_instances: HashMap<String, ClapInstance>,
     pub(crate) content_epoch: u64,
     pub(crate) cancel: oc_engine::render_cancel::CancelToken,
@@ -324,8 +365,10 @@ pub(crate) fn capture_bounce_snapshot_with(
     tail: BounceTail,
 ) -> Result<BounceSnapshot, String> {
     let inner = state.lock_inner();
-    let root =
-        project_root(&inner).ok_or("Save the project first: a bounce needs a media folder.")?;
+    let project_media = ProjectMedia::capture(&inner);
+    let root = project_media
+        .destination_root()?
+        .ok_or("Save the project first: a bounce needs a media folder.")?;
     let from = parse_position(from)?;
     let to = parse_position(to)?;
     let clock = ProjectClock::new(&inner.project.properties)?;
@@ -372,7 +415,7 @@ pub(crate) fn capture_bounce_snapshot_with(
             track_index,
             sample_rate,
             &plugins.instances,
-            Some(&root),
+            project_media.destination_root()?,
         )?,
     };
     let inner = state.lock_inner();
@@ -493,7 +536,7 @@ pub(crate) fn capture_bounce_snapshot_with(
         gain_envelope,
         sample_rate,
         soundfont_path,
-        resource_root: Some(root),
+        project_media,
         plugin_instances: plugins.instances,
         content_epoch: inner.content_epoch,
         cancel: plugins.native_job.cancel_token(),
@@ -508,7 +551,9 @@ pub(crate) fn capture_consolidate_snapshot(
     clip_indices: Vec<usize>,
 ) -> Result<ConsolidateSnapshot, String> {
     let inner = state.lock_inner();
-    let root = project_root(&inner)
+    let project_media = ProjectMedia::capture(&inner);
+    let root = project_media
+        .destination_root()?
         .ok_or("Save the project first: a consolidate needs a media folder.")?;
     if clip_indices.is_empty() {
         return Err("Consolidate needs at least one audio clip.".into());
@@ -660,7 +705,7 @@ pub(crate) fn capture_consolidate_snapshot(
         replaced: indices.len(),
         sample_rate,
         soundfont_path,
-        resource_root: Some(root),
+        project_media,
         plugin_instances: plugins.instances,
         content_epoch: inner.content_epoch,
         cancel: plugins.native_job.cancel_token(),
@@ -744,7 +789,7 @@ pub(crate) fn render_bounce(mut snapshot: BounceSnapshot) -> Result<RenderedBoun
         &snapshot.soundfont_path,
         snapshot.sample_rate,
         &mut snapshot.plugin_instances,
-        snapshot.resource_root.as_deref(),
+        &snapshot.project_media,
         &snapshot.track,
         snapshot.from_beat,
         snapshot.render_to_beat,
@@ -773,7 +818,7 @@ pub(crate) fn render_consolidate(
         &snapshot.soundfont_path,
         snapshot.sample_rate,
         &mut snapshot.plugin_instances,
-        snapshot.resource_root.as_deref(),
+        &snapshot.project_media,
         &snapshot.track,
         snapshot.from_frame,
         snapshot.to_frame,
@@ -797,7 +842,7 @@ fn stage_media(
     soundfont_path: &Path,
     sample_rate: u32,
     plugin_instances: &mut HashMap<String, ClapInstance>,
-    resource_root: Option<&Path>,
+    project_media: &ProjectMedia,
     track: &str,
     from_beat: f64,
     to_beat: f64,
@@ -812,7 +857,7 @@ fn stage_media(
         soundfont_path,
         sample_rate,
         plugin_instances,
-        resource_root,
+        project_media,
         track,
         from_frame,
         to_frame,
@@ -827,7 +872,7 @@ fn stage_media_frames(
     soundfont_path: &Path,
     sample_rate: u32,
     plugin_instances: &mut HashMap<String, ClapInstance>,
-    resource_root: Option<&Path>,
+    project_media: &ProjectMedia,
     track: &str,
     from_frame: u64,
     to_frame: u64,
@@ -849,7 +894,7 @@ fn stage_media_frames(
             end_sample: to_frame,
         },
         oc_engine::render::RenderOptions {
-            resource_root,
+            resource_root: project_media.destination_root()?,
             cancel: Some(cancel.clone()),
             ..oc_engine::render::RenderOptions::new(
                 sample_rate,
@@ -861,24 +906,10 @@ fn stage_media_frames(
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
     }
     let frames = samples.len() / 2;
-    let (dir, name) = media_target(path)?;
-    let media = PendingMedia::new(&dir, &name)?;
+    let mut media = PendingMedia::new(path, project_media)?;
+    media.verify(project_media)?;
     media.write(&samples, sample_rate)?;
     Ok((media, frames))
-}
-
-/// Folder and file name the staged media publishes under.
-fn media_target(path: &Path) -> Result<(PathBuf, String), String> {
-    let dir = path
-        .parent()
-        .ok_or("the bounce media path has no parent")?
-        .to_path_buf();
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("the bounce media path has no file name")?
-        .to_string();
-    Ok((dir, name))
 }
 
 // ============================================================================
@@ -899,19 +930,20 @@ pub(crate) fn publish_bounce(
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
     }
     if inner.content_epoch != snapshot.content_epoch {
-        return Err(format!(
-            "the project changed during the bounce; nothing was published and {} was removed.",
-            snapshot.media
-        ));
+        return Err("the project changed during the bounce; nothing was published.".into());
     }
-    media.publish(&snapshot.path)?;
     let report = bounce_report(&snapshot, frames);
+    if inner.file_path != snapshot.project_media.path {
+        return Err("The project path changed during rendering; retry.".into());
+    }
+    media.publish(&snapshot.path, &snapshot.project_media)?;
     let old = std::mem::replace(&mut inner.project, snapshot.next);
     resync_with_undo(
         inner,
         old,
         UndoEdit::new("bounce track", UndoScope::Project),
     )?;
+    media.committed = true;
     Ok(BounceResult {
         project: project_snapshot(inner),
         report,
@@ -941,12 +973,8 @@ pub(crate) fn publish_consolidate(
         return Err(oc_engine::render_cancel::CANCELLED_MESSAGE.into());
     }
     if inner.content_epoch != snapshot.content_epoch {
-        return Err(format!(
-            "the project changed during the consolidate; nothing was published and {} was removed.",
-            snapshot.media
-        ));
+        return Err("the project changed during the consolidate; nothing was published.".into());
     }
-    media.publish(&snapshot.path)?;
     let report = format!(
         "Consolidated {} audio clip{} on '{}' into {} ({:.2}s, {} frames at {} Hz); one clip replaces them over {} to {}.",
         snapshot.replaced,
@@ -959,12 +987,17 @@ pub(crate) fn publish_consolidate(
         position_text(&snapshot.from),
         position_text(&snapshot.to),
     );
+    if inner.file_path != snapshot.project_media.path {
+        return Err("The project path changed during rendering; retry.".into());
+    }
+    media.publish(&snapshot.path, &snapshot.project_media)?;
     let old = std::mem::replace(&mut inner.project, snapshot.next);
     resync_with_undo(
         inner,
         old,
         UndoEdit::new("consolidate clips", UndoScope::Project),
     )?;
+    media.committed = true;
     Ok(ConsolidateResult {
         project: project_snapshot(inner),
         report,

@@ -8,6 +8,7 @@ license.workspace = true
 description = "Sample marketplace client: provider seam, licence rule and local store"
 
 [dependencies]
+same-file = "1.0.6"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

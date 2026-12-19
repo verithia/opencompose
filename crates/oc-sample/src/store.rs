@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -162,6 +163,19 @@ impl SampleStore {
         accept_licence: bool,
         extra: &[(&str, &str)],
     ) -> Result<SampleReceipt, SampleError> {
+        self.pull_with_headers_checked(item, fetch, accept_licence, extra, || Ok(()))
+    }
+
+    /// Check the caller's destination authority after downloading, before
+    /// creating the destination and again before publishing the staged files.
+    pub fn pull_with_headers_checked(
+        &self,
+        item: &SampleItem,
+        fetch: &dyn SampleFetch,
+        accept_licence: bool,
+        extra: &[(&str, &str)],
+        check_destination: impl Fn() -> Result<(), SampleError>,
+    ) -> Result<SampleReceipt, SampleError> {
         if item.license.needs_notice() && !accept_licence {
             return Err(SampleError::refused(
                 "licence_notice",
@@ -203,24 +217,40 @@ impl SampleStore {
             )
         })?;
 
+        check_destination()?;
         fs::create_dir_all(&self.dir).map_err(|error| {
             SampleError::failed(format!(
                 "failed to create '{}': {error}",
                 self.dir.display()
             ))
         })?;
-        // Keep naming, publication and the receipt update in one critical section.
-        let _guard = INDEX_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _lock = self.lock_index()?;
-        let mut samples = self.receipts()?;
         let dir = fs::canonicalize(&self.dir).map_err(|error| {
             SampleError::failed(format!(
                 "failed to resolve '{}': {error}",
                 self.dir.display()
             ))
         })?;
+        let directory = directory_handle(&dir).map_err(store_io)?;
+        let check_store = || {
+            check_destination()?;
+            if fs::canonicalize(&self.dir).ok().as_deref() == Some(dir.as_path())
+                && directory_handle(&dir).is_ok_and(|current| current == directory)
+            {
+                Ok(())
+            } else {
+                Err(store_io(io::Error::other(
+                    "the sample store directory changed",
+                )))
+            }
+        };
+        // Keep naming, publication and the receipt update in one critical section.
+        let _guard = INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_store()?;
+        let store = Self::new(&dir);
+        let _lock = store.lock_index()?;
+        let mut samples = store.receipts()?;
         let suggested = self.file_name(item);
         let suggested_extension = extension(&suggested).unwrap();
         let compatible = match detected {
@@ -274,7 +304,8 @@ impl SampleStore {
             schema: SIDECAR_SCHEMA.to_string(),
             sample: receipt.clone(),
         };
-        let stage = StagedPull::new(&dir).map_err(store_io)?;
+        check_store()?;
+        let mut stage = StagedPull::new(&dir).map_err(store_io)?;
         stage.write("audio", &bytes).map_err(store_io)?;
         stage
             .write("sidecar", &json_document(&sidecar)?)
@@ -282,10 +313,11 @@ impl SampleStore {
         stage
             .write("index", &json_document(&index)?)
             .map_err(store_io)?;
+        check_store()?;
         stage.publish(
             &target,
             &sidecar_path(&dir, &receipt.file),
-            &self.index_path(),
+            &store.index_path(),
         )?;
         Ok(receipt)
     }
@@ -317,12 +349,6 @@ impl SampleStore {
     /// holds it; dropping the handle releases it.
     fn lock_index(&self) -> Result<fs::File, SampleError> {
         let path = self.dir.join(INDEX_LOCK_FILE);
-        fs::create_dir_all(&self.dir).map_err(|error| {
-            SampleError::failed(format!(
-                "failed to create '{}': {error}",
-                self.dir.display()
-            ))
-        })?;
         let file = fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -371,15 +397,6 @@ fn verify_declared(
     Ok(())
 }
 
-fn write_part(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
 fn store_io(error: io::Error) -> SampleError {
     SampleError::failed(format!("sample publication failed: {error}"))
 }
@@ -401,6 +418,15 @@ fn sidecar_path(dir: &Path, file: &str) -> PathBuf {
 /// the commit point; rollback removes only the two paths this pull created.
 struct StagedPull {
     dir: PathBuf,
+    directory: Handle,
+    files: Vec<(&'static str, Handle)>,
+}
+
+fn directory_handle(path: &Path) -> io::Result<Handle> {
+    if !fs::symlink_metadata(path)?.file_type().is_dir() {
+        return Err(io::Error::other("the sample directory is not a directory"));
+    }
+    Handle::from_path(path)
 }
 
 impl StagedPull {
@@ -417,18 +443,58 @@ impl StagedPull {
                 std::process::id()
             ));
             match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self { dir }),
+                Ok(()) => {
+                    return Ok(Self {
+                        directory: directory_handle(&dir)?,
+                        dir,
+                        files: Vec::new(),
+                    });
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
         }
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        write_part(&self.dir.join(name), bytes)
+    fn write(&mut self, name: &'static str, bytes: &[u8]) -> io::Result<()> {
+        self.check_directory()?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(name))?;
+        let identity = Handle::from_file(file.try_clone()?)?;
+        self.files.push((name, identity));
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn check_directory(&self) -> io::Result<()> {
+        if directory_handle(&self.dir)? != self.directory {
+            return Err(io::Error::other("the staged sample directory changed"));
+        }
+        Ok(())
+    }
+
+    fn rollback_file(&self, name: &str, path: &Path) {
+        if self.check_directory().is_ok()
+            && self
+                .files
+                .iter()
+                .any(|(part, identity)| *part == name && still_names_file(path, identity))
+        {
+            let _ = fs::remove_file(path);
+        }
     }
 
     fn publish(&self, audio: &Path, sidecar: &Path, index: &Path) -> Result<(), SampleError> {
+        self.check_directory().map_err(store_io)?;
+        if self
+            .files
+            .iter()
+            .any(|(part, identity)| !still_names_file(&self.dir.join(part), identity))
+        {
+            return Err(store_io(io::Error::other("a staged sample file changed")));
+        }
         fs::hard_link(self.dir.join("audio"), audio).map_err(|error| {
             SampleError::failed(format!(
                 "failed to publish sample audio without replacing '{}': {error}",
@@ -436,15 +502,15 @@ impl StagedPull {
             ))
         })?;
         if let Err(error) = fs::hard_link(self.dir.join("sidecar"), sidecar) {
-            let _ = fs::remove_file(audio);
+            self.rollback_file("audio", audio);
             return Err(SampleError::failed(format!(
                 "failed to publish sample credit without replacing '{}': {error}",
                 sidecar.display()
             )));
         }
         if let Err(error) = fs::rename(self.dir.join("index"), index) {
-            let _ = fs::remove_file(sidecar);
-            let _ = fs::remove_file(audio);
+            self.rollback_file("sidecar", sidecar);
+            self.rollback_file("audio", audio);
             return Err(store_io(error));
         }
         Ok(())
@@ -453,8 +519,22 @@ impl StagedPull {
 
 impl Drop for StagedPull {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if self.check_directory().is_ok() {
+            for (part, identity) in &self.files {
+                let path = self.dir.join(part);
+                if still_names_file(&path, identity) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
+}
+
+fn still_names_file(path: &Path, identity: &Handle) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+        && Handle::from_path(path).is_ok_and(|current| current == *identity)
 }
 
 /// File stem without the audio extension, so the sidecar sorts beside the file.
@@ -648,6 +728,71 @@ mod tests {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
         bytes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_publication_keeps_an_unrelated_replacement_staging_directory() {
+        let temp = TempDir::new("replace-staged-sample");
+        let dir = temp.path().join("samples");
+        let store = SampleStore::new(&dir);
+        let replacement = std::cell::OnceCell::new();
+        let result = store.pull_with_headers_checked(
+            &item(License::public_domain()),
+            &fetch(&wave(&[0, 1000, -1000])),
+            false,
+            &[],
+            || {
+                let stage = fs::read_dir(&dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .map(Result::unwrap)
+                    .find(|entry| entry.file_name().to_string_lossy().ends_with(".part"));
+                if let Some(stage) = stage {
+                    let name = stage.file_name();
+                    fs::rename(&dir, temp.path().join("original")).unwrap();
+                    let stage = dir.join(name);
+                    fs::create_dir_all(&stage).unwrap();
+                    let sentinel = stage.join("unrelated");
+                    fs::write(&sentinel, b"sentinel").unwrap();
+                    replacement.set(sentinel).unwrap();
+                    return Err(SampleError::refused(
+                        "destination_changed",
+                        "Folder replaced.",
+                    ));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().code(), Some("destination_changed"));
+        assert_eq!(
+            fs::read(replacement.into_inner().unwrap()).unwrap(),
+            b"sentinel"
+        );
+        assert!(!store.index_path().exists());
+        assert!(!temp.path().join("original").join(INDEX_FILE).exists());
+    }
+
+    #[test]
+    fn dropping_staged_media_leaves_unrelated_entries_in_the_same_directory() {
+        let temp = TempDir::new("foreign-staged-entry");
+        let mut stage = StagedPull::new(temp.path()).unwrap();
+        stage.write("audio", &wave(&[0, 1])).unwrap();
+        stage.write("sidecar", b"{}").unwrap();
+        let detached = temp.path().join("detached");
+        fs::rename(stage.dir.join("sidecar"), &detached).unwrap();
+        let replacement = stage.dir.join("sidecar");
+        fs::write(&replacement, b"replacement").unwrap();
+        let sentinel = stage.dir.join("unrelated");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        let audio = stage.dir.join("audio");
+
+        drop(stage);
+
+        assert!(!audio.exists());
+        assert_eq!(fs::read(replacement).unwrap(), b"replacement");
+        assert_eq!(fs::read(sentinel).unwrap(), b"sentinel");
     }
 
     #[test]
@@ -1051,7 +1196,7 @@ mod tests {
         let existing = temp.path().join("existing.wav");
         fs::write(&existing, b"previous audio").unwrap();
         {
-            let stage = StagedPull::new(temp.path()).unwrap();
+            let mut stage = StagedPull::new(temp.path()).unwrap();
             stage.write("audio", &wave(&[0, 1])).unwrap();
             stage.write("sidecar", b"{}").unwrap();
             stage.write("index", b"{}").unwrap();
@@ -1073,7 +1218,7 @@ mod tests {
         fs::write(&sidecar, b"prior credit").unwrap();
         fs::write(&index, b"prior index").unwrap();
         {
-            let stage = StagedPull::new(temp.path()).unwrap();
+            let mut stage = StagedPull::new(temp.path()).unwrap();
             stage.write("audio", &wave(&[0, 1])).unwrap();
             stage.write("sidecar", b"{}").unwrap();
             stage.write("index", b"{}").unwrap();

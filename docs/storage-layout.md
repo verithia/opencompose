@@ -111,6 +111,17 @@ project in another folder cannot establish that the samples belong to it.
 If the original folder could not be identified, keep the editor open and
 preserve your edits before reopening the project with folder access.
 
+Sample imports, agent pulls into the project, audio recording, bounce,
+consolidate, and aligned stem imports check that the project folder still
+belongs to the open document before using it as a destination. Edits that
+place new media also check the destination before adding it to the project.
+When the agent pulls a sample to the default destination, OpenCompose checks
+the folder again after downloading and refuses a redirected media directory.
+An aligned stem import in an agent batch checks again when the batch commits.
+If the folder changes during the operation, restore the original folder
+before retrying. A staged file can remain in the moved folder when OpenCompose
+can no longer verify its path.
+
 The edit history has no lock of its own, because only the process that holds
 the project lock opens its history. A sweep, or a manual removal of another
 project's history, note or recovery copies, takes that project's lock first and
