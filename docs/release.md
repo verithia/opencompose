@@ -139,6 +139,16 @@ self-contained bundles have a 150 MiB budget instead:
   WebKitGTK and their dependencies. The `.deb` uses the system's copies through
   package dependencies instead.
 
+The `.deb` also depends on the system ALSA runtime for `libasound.so.2`.
+Install it through your package manager to resolve `libasound2t64` or
+`libasound2`, depending on your distribution.
+
+Installing the `.deb` registers the `.ocp` MIME type and the OpenCompose
+desktop handler. The package depends on `shared-mime-info` and
+`desktop-file-utils` to refresh the MIME and desktop handler caches. Your
+existing default application choice takes precedence. Running the AppImage
+directly leaves desktop handler registration to your desktop integration tool.
+
 `scripts/check-bundle-size.sh --limit-mib N` enforces a budget; the packaging
 workflow runs it on both groups. Measure the bundles after every dependency or
 resource change.

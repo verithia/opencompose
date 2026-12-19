@@ -47,12 +47,23 @@ class ProjectFileAssociationTests(unittest.TestCase):
                 entry = root.find("m:mime-type", namespace)
                 self.assertEqual(entry.attrib["type"], self.association["mimeType"])
                 self.assertIn({"pattern": "*.ocp"}, [glob.attrib for glob in entry.findall("m:glob", namespace)])
-        self.assertIn("shared-mime-info", linux["deb"]["depends"])
+
+    def test_deb_requires_both_mime_and_desktop_handler_cache_updates(self):
+        dependencies = self.bundle["linux"]["deb"]["depends"]
+        self.assertIn("shared-mime-info", dependencies)
+        self.assertIn("desktop-file-utils", dependencies)
 
     def test_linux_launcher_passes_one_file_to_the_existing_open_handler(self):
         template = (TAURI / self.bundle["linux"]["deb"]["desktopTemplate"]).read_text()
         self.assertIn("Exec={{exec}} %f", template.splitlines())
         self.assertIn("MimeType={{mime_type}};", template.splitlines())
+
+
+class LinuxPackagingTests(unittest.TestCase):
+    def test_deb_requires_the_alsa_runtime_on_both_package_naming_schemes(self):
+        config = json.loads((TAURI / "tauri.conf.json").read_text())
+        dependencies = config["bundle"]["linux"]["deb"]["depends"]
+        self.assertIn("libasound2t64 | libasound2", dependencies)
 
 
 class TerminalPackageTests(unittest.TestCase):

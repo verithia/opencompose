@@ -76,7 +76,7 @@
     ],
     "linux": {
       "deb": {
-        "depends": ["shared-mime-info"],
+        "depends": ["shared-mime-info", "desktop-file-utils", "libasound2t64 | libasound2"],
         "desktopTemplate": "linux/opencompose.desktop",
         "files": {
           "/usr/share/mime/packages/com.opencompose.daw.xml": "linux/opencompose-mime.xml"
