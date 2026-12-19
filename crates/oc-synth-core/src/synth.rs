@@ -2071,6 +2071,9 @@ impl SynthPatch {
             self.set_fx_param(index, field, value);
             return true;
         }
+        if self.set_oscillator_work_param(name, value) {
+            return true;
+        }
         match name {
             "synth_version" => {}
             "osc.a.level" => self.oscillator_a_level = schema_dsp_clamp(name, value),
@@ -2086,7 +2089,6 @@ impl SynthPatch {
             "osc.a.warp2_var" => self.oscillator_a_warp2_var = schema_dsp_clamp(name, value),
             "osc.a.pan" => self.oscillator_a_pan = schema_dsp_clamp(name, value),
             "osc.a.semitones" => self.oscillator_a_semitones = value.clamp(-48.0, 48.0),
-            "osc.b.level" => self.oscillator_b_level = schema_dsp_clamp(name, value),
             "osc.b.semitones" => self.oscillator_b_semitones = schema_dsp_clamp(name, value),
             "osc.b.pulse_width" => self.oscillator_b_pulse_width = schema_dsp_clamp(name, value),
             "osc.b.wavetable_position" => {
@@ -2099,13 +2101,10 @@ impl SynthPatch {
             "osc.b.warp2_amount" => self.oscillator_b_warp2_amount = schema_dsp_clamp(name, value),
             "osc.b.warp2_var" => self.oscillator_b_warp2_var = schema_dsp_clamp(name, value),
             "osc.b.pan" => self.oscillator_b_pan = schema_dsp_clamp(name, value),
-            "osc.a.unison" => self.unison_voices = schema_discrete_index(name, value),
-            "osc.b.unison" => self.oscillator_b_unison = schema_discrete_index(name, value),
             "osc.a.detune" => self.detune_cents = schema_dsp_clamp(name, value),
             "osc.b.detune" => self.oscillator_b_detune_cents = schema_dsp_clamp(name, value),
             "osc.a.width" => self.stereo_width = schema_dsp_clamp(name, value),
             "osc.b.width" => self.oscillator_b_stereo_width = schema_dsp_clamp(name, value),
-            "osc.c.level" => self.oscillator_c_level = schema_dsp_clamp(name, value),
             "osc.c.semitones" => self.oscillator_c_semitones = schema_dsp_clamp(name, value),
             "osc.c.pulse_width" => self.oscillator_c_pulse_width = schema_dsp_clamp(name, value),
             "osc.c.wavetable_position" => {
@@ -2118,10 +2117,8 @@ impl SynthPatch {
             "osc.c.warp2_amount" => self.oscillator_c_warp2_amount = schema_dsp_clamp(name, value),
             "osc.c.warp2_var" => self.oscillator_c_warp2_var = schema_dsp_clamp(name, value),
             "osc.c.pan" => self.oscillator_c_pan = schema_dsp_clamp(name, value),
-            "osc.c.unison" => self.oscillator_c_unison = schema_discrete_index(name, value),
             "osc.c.detune" => self.oscillator_c_detune_cents = schema_dsp_clamp(name, value),
             "osc.c.width" => self.oscillator_c_stereo_width = schema_dsp_clamp(name, value),
-            "ring.level" => self.ring_mod_level = schema_dsp_clamp(name, value),
             "sub.level" => self.sub_level = schema_dsp_clamp(name, value),
             "sub.semitones" => self.sub_semitones = value.clamp(-48.0, 48.0),
             "sub.fine" | "sub.fine_cents" => self.sub_fine_cents = value.clamp(-100.0, 100.0),
@@ -2134,12 +2131,10 @@ impl SynthPatch {
             "amp.attack" | "attack" => self.attack = schema_dsp_clamp(name, value),
             "amp.decay" | "decay" => self.decay = schema_dsp_clamp(name, value),
             "amp.sustain" | "sustain" => self.sustain = schema_dsp_clamp(name, value),
-            "amp.release" | "release" => self.release = schema_dsp_clamp(name, value),
             "amp.curve" => self.amp_curve = schema_dsp_clamp(name, value),
             "amp.damping" => self.amp_damping = schema_dsp_clamp(name, value),
             "velocity.to_amp" => self.velocity_to_amp = schema_dsp_clamp(name, value),
             "unison.detune" | "detune" => self.detune_cents = schema_dsp_clamp(name, value),
-            "unison.voices" => self.unison_voices = schema_discrete_index(name, value),
             "unison.width" | "stereo_width" => self.stereo_width = schema_dsp_clamp(name, value),
             "filter.cutoff" | "cutoff" => self.filter_cutoff = schema_dsp_clamp(name, value),
             "filter.resonance" | "resonance" => self.filter_resonance = value.clamp(0.0, 1.0),
@@ -2345,6 +2340,39 @@ impl SynthPatch {
                     return false;
                 }
             }
+        }
+        true
+    }
+
+    /// Estimates oscillator lane-seconds for one gated note. Read only the
+    /// scalar controls used by the estimate, without preparing the full patch.
+    pub fn estimate_oscillator_work(params: &[(String, ParamValue)], gate_seconds: f64) -> f64 {
+        let mut patch = Self::default();
+        for (name, value) in params {
+            if let Some(value) = param_as_f64(value).filter(|value| value.is_finite()) {
+                patch.set_oscillator_work_param(name, value);
+            }
+        }
+        // The primary oscillator's phase loop runs even at zero level.
+        let lanes = patch.unison_voices
+            + usize::from(patch.oscillator_b_level > 0.0 || patch.ring_mod_level > 0.0)
+                * patch.oscillator_b_unison
+            + usize::from(patch.oscillator_c_level > 0.0) * patch.oscillator_c_unison;
+        (gate_seconds + patch.release) * lanes as f64
+    }
+
+    fn set_oscillator_work_param(&mut self, name: &str, value: f64) -> bool {
+        match name {
+            "osc.a.unison" | "unison.voices" => {
+                self.unison_voices = schema_discrete_index(name, value)
+            }
+            "osc.b.unison" => self.oscillator_b_unison = schema_discrete_index(name, value),
+            "osc.c.unison" => self.oscillator_c_unison = schema_discrete_index(name, value),
+            "osc.b.level" => self.oscillator_b_level = schema_dsp_clamp(name, value),
+            "osc.c.level" => self.oscillator_c_level = schema_dsp_clamp(name, value),
+            "ring.level" => self.ring_mod_level = schema_dsp_clamp(name, value),
+            "amp.release" | "release" => self.release = schema_dsp_clamp(name, value),
+            _ => return false,
         }
         true
     }

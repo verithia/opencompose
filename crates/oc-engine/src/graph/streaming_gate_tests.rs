@@ -29,6 +29,7 @@ fn gated_effect_graph(opt_out: bool) -> (AudioGraph, Arc<FakeControl>) {
 
 fn plain_graph(chain: EffectChain) -> AudioGraph {
     let mut graph = AudioGraph {
+        preset_effects: super::PresetEffects::SourceLanes,
         resource_root: None,
         track_chains: vec![chain],
         bus_chains: HashMap::new(),

@@ -46,6 +46,7 @@ const FIGURE: [(u8, u8); 6] = [
 ];
 /// One step is an eighth note; the figure spans three quarters.
 const STEP_QUARTERS: f64 = 0.5;
+const PROBE_TEMPO: f64 = 140.0;
 /// Below this cutoff the figure drops two octaves, between the two constants one.
 const LOW_CUTOFF_HZ: f64 = 500.0;
 /// At or above this cutoff the figure stays where it is.
@@ -207,11 +208,12 @@ pub fn prepare_parallel_with_options<'a>(
     presets: impl IntoIterator<Item = &'a PresetDef>,
     worker_options: crate::render_parallel::RenderWorkerOptions,
 ) {
-    let queue = TrimQueue::new(presets);
+    let mut queue = TrimQueue::new(presets);
     let workers = worker_options.workers().min(4).min(queue.pending.len());
     if workers < 2 {
         return;
     }
+    queue.prioritize_warmup(workers);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| queue.prepare(None));
@@ -220,8 +222,8 @@ pub fn prepare_parallel_with_options<'a>(
 }
 
 /// Use the same calibration identity and eligibility for live and offline
-/// preparation. Jobs keep the caller's priority order. A worker can start
-/// rendering as soon as all remaining probes have owners.
+/// preparation. Offline jobs keep the caller's priority order. A worker can
+/// start rendering as soon as all remaining probes have owners.
 #[derive(Default)]
 pub(crate) struct TrimQueue<'a> {
     pending: Vec<&'a PresetDef>,
@@ -251,6 +253,13 @@ impl<'a> TrimQueue<'a> {
         queue
     }
 
+    fn prioritize_warmup(&mut self, workers: usize) {
+        if workers >= 2 && self.pending.len() > workers {
+            self.pending
+                .sort_by_cached_key(|preset| std::cmp::Reverse(probe_work(preset)));
+        }
+    }
+
     /// Independent one-off jobs can measure their own gain without waiting
     /// for another track. A single cold key cannot be split across workers.
     pub(crate) fn can_overlap_repeats(&self) -> bool {
@@ -273,6 +282,14 @@ impl<'a> TrimQueue<'a> {
             trim_db(preset);
         }
     }
+}
+
+// Estimate oscillator lane time for the fixed probe. The release matters
+// because a note continues to use the oscillator lanes after its gate ends.
+fn probe_work(preset: &PresetDef) -> u64 {
+    let note_seconds = STEP_QUARTERS * 60.0 / PROBE_TEMPO;
+    (oc_synth::synth::SynthPatch::estimate_oscillator_work(&preset.params, note_seconds)
+        * 1_000_000.0) as u64
 }
 
 /// Whether the native probe can run without a project directory or hosted code.
@@ -352,7 +369,7 @@ fn probe_project(preset: &PresetDef, untrimmed: bool) -> Result<Project, String>
         "@project\n@track probe | instrument: synth/lead_square\n  @phrase figure [1:1 - 2:1]\n",
     )
     .map_err(|error| error.to_string())?;
-    probe.properties.tempo = 140.0;
+    probe.properties.tempo = PROBE_TEMPO;
     let mut probe_preset = preset.clone();
     if untrimmed {
         probe_preset
@@ -559,9 +576,37 @@ mod tests {
     }
 
     #[test]
+    fn native_warmup_prioritizes_competing_probes_and_keeps_ties_stable() {
+        let light = preset("osc.b.level: 0, osc.b.unison: 7, amp.release: 0.12s");
+        let wide = preset("osc.a.unison: 4, amp.release: 0.12s, output.gain: 0.53");
+        let tied = preset("unison.voices: 4, amp.release: 0.12s, output.gain: 0.61");
+        let long = preset("osc.b.level: 0.3, osc.b.unison: 2, amp.release: 1.6s");
+        let mut duplicate = long.clone();
+        duplicate.name = "duplicate".into();
+        let presets = [&light, &wide, &long, &tied, &duplicate];
+        let caller_order = [&light, &wide, &long, &tied];
+
+        for workers in [1, caller_order.len()] {
+            let mut queue = TrimQueue::new(presets);
+            queue.prioritize_warmup(workers);
+            assert_eq!(queue.pending, caller_order);
+        }
+
+        let mut queue = TrimQueue::new(presets);
+        queue.prioritize_warmup(2);
+        assert_eq!(queue.pending, [&long, &wide, &tied, &light]);
+        let cancel = crate::render_cancel::CancelToken::new();
+        assert_eq!(queue.claim(Some(&cancel)), Some(&long));
+        cancel.cancel();
+        assert_eq!(queue.claim(Some(&cancel)), None);
+        assert_eq!(queue.next.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn parallel_preparation_preserves_the_original_measurement() {
-        let first = preset("osc.a.level: 0.113, output.gain: 0.47");
-        let second = preset("osc.a.level: 0.321, output.gain: 0.37");
+        let first = preset("osc.a.level: 0.113, output.gain: 0.47, amp.release: 0.08s");
+        let second = preset("osc.a.level: 0.321, output.gain: 0.37, amp.release: 0.27s");
+        let third = preset("osc.a.level: 0.521, output.gain: 0.39, amp.release: 1.1s");
         let asset = preset(r#"wavetable.file: "./user-table.wav""#);
         let pinned = preset("output.loudness_trim_db: 1");
         let mut hosted = first.clone();
@@ -576,10 +621,24 @@ mod tests {
         assert!(!can_prepare_in_parallel(&asset));
         assert!(!can_prepare_in_parallel(&pinned));
         assert!(!can_prepare_in_parallel(&hosted));
+        let unique = [&first, &second, &third];
         let expected =
-            [&first, &second].map(|preset| trim_from_rms(measure_preset(preset, None).unwrap()));
-        prepare_parallel([&first, &second, &first, &asset, &pinned, &hosted]);
-        assert_eq!([trim_db(&first), trim_db(&second)], expected);
+            unique.map(|preset| trim_from_rms(measure_preset(preset, None).unwrap()).to_bits());
+        let keys = unique.map(preset_key);
+        {
+            let trims = TRIMS.lock().unwrap();
+            assert!(keys.iter().all(|key| !trims.contains_key(key)));
+        }
+        let workers = crate::render_parallel::RenderWorkerOptions::new(
+            std::num::NonZeroUsize::new(2).unwrap(),
+        );
+        prepare_parallel_with_options(
+            [&first, &second, &third, &first, &asset, &pinned, &hosted],
+            workers,
+        );
+        let trims = TRIMS.lock().unwrap();
+        let actual = keys.map(|key| trims[&key].get().copied().flatten().unwrap().to_bits());
+        assert_eq!(actual, expected);
     }
 
     #[test]

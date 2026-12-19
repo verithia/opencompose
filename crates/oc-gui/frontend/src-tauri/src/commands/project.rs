@@ -842,9 +842,9 @@ pub(crate) fn warm_preload_if_current(state: &AppState, revision: u64) -> bool {
     {
         return false;
     }
-    let project = inner.project.clone();
     let started = std::time::Instant::now();
-    inner.audio.preload_project(&project);
+    let inner = &mut *inner;
+    inner.audio.preload_project(&inner.project);
     log::info!(
         "gui: preload_project (behind the open) {:?}",
         started.elapsed()

@@ -174,6 +174,11 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   channel events.
 - **Instrument and media resolution** (`instruments`, `preset`, `media`): which
   preset a track ends up with, and which files a project needs.
+  `preset::resolve_cow` borrows a project with unique, inheritance-free
+  presets. It preserves root parameter order and duplicates within that
+  parameter list. Inheritance or repeated preset names produce an owned
+  projection using the first declaration for each name. Both resolution
+  APIs share the same overlay and report errors at the failing parent edge.
 
 ## Key types
 

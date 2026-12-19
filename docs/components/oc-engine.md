@@ -141,6 +141,18 @@ pass return an error if its PCM exceeds the budget.
 
 ## Offline graph execution
 
+Playback and cached rendering pass a borrowed project view to the mixer.
+Source lanes own preset inserts, and the mixer owns track, bus and master
+inserts. Full graph builds and hot chain patches use the same ownership rule.
+Ordinary offline graphs that receive dry track sources also process the preset
+inserts in the mixer.
+
+The cache resolves presets through the DSL's shared resolver before expanding
+score sections. Concrete presets on a project without sections let the cache
+borrow the original timeline. Inheritance or repeated sections can require an
+owned projection. Control links still read the same preset parameters and
+address slots in the track's own insert chain.
+
 The render cache prepares source audio before dispatch. A full mix can give
 its working track buffers to the same graph scheduler used for playback.
 Those buffers already contain the audio, so the scheduler adds no source
@@ -182,9 +194,18 @@ short destination must advance the same number of frames.
 A direct range render is eligible only when source clips can be summed
 without graph history. The pass shares converted blocks between placements,
 uses one checked header reader for cached PCM and shape validation, and checks
-earlier media even for a late seek. Cache entries include the opened file’s
+earlier media even for a late seek. Plain future placements need only the
+same checked source length and crop until they overlap a mix or width probe.
+The length check can use a qualified PCM header or inspect packets without
+preparing playback PCM. Cache entries include the opened file’s
 identity and change time so replacing a file with the same length and
 modification time cannot reuse stale samples.
+
+During one refresh, placements that reference the same authored file path
+share its version digest. Each placement still contributes its own timing,
+crop and processing settings. The direct pass checks the file versions again
+before publishing a reusable width result. A later refresh starts with an
+empty lookup table, including after a workspace move.
 
 For a cold packed 16-bit or 24-bit PCM WAV, the pass can seek directly to the
 native frames it needs after verifying the full data extent. The ordinary

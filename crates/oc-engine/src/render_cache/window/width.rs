@@ -119,7 +119,7 @@ pub(super) fn has_unisolated_clap(project: &Project, selected: &[usize]) -> Resu
     if !project.presets.iter().any(is_clap) {
         return Ok(false);
     }
-    let resolved = oc_dsl::preset::resolve(project)?;
+    let resolved = oc_dsl::preset::resolve_cow(project)?;
     let lanes = crate::source_lanes::plan(&resolved)?;
     Ok(lanes
         .tracks()

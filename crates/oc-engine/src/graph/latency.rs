@@ -61,9 +61,15 @@ pub(crate) fn track_chain_tail_seconds_with_resources(
         track,
         resource_root,
     )?;
+    let preset_effects = project.tracks[track]
+        .preset
+        .as_deref()
+        .and_then(|name| project.presets.iter().find(|preset| preset.name == name))
+        .map_or(&[][..], |preset| preset.effects.as_slice());
     let chain = super::build_track_chain(
         project,
         track,
+        preset_effects,
         super::ChainContext {
             sample_rate,
             mode: super::GraphBuildMode::BestEffort,

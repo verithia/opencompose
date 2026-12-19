@@ -304,6 +304,52 @@ fn owned_arrangement_load_installs_the_queued_score() {
 }
 
 #[test]
+fn score_interpretation_borrows_midi_and_preserves_mixed_performance_scheduling() {
+    let score = oc_dsl::parse(
+        r#"@project
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+@track score | preset: tone, instrument: synth/lead
+  @phrase notes [1:1 - 2:1]
+    C4 q
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        score_without_performance(&score),
+        Cow::Borrowed(borrowed) if std::ptr::eq(borrowed, &score)
+    ));
+    let mixed = oc_dsl::parse(
+        r#"@project
+@preset tone | source: builtin, plugin: "builtin.open_synth"
+@track score | preset: tone, instrument: synth/lead
+  @phrase notes [1:1 - 2:1]
+    C4 q
+@track played | preset: tone, instrument: synth/lead
+  performance: { @0 ch0 note_on 60 90; @1 ch0 note_off 60 0; }
+"#,
+    )
+    .unwrap();
+    let Cow::Owned(midi) = score_without_performance(&mixed) else {
+        panic!("a mixed project needs a score-only projection");
+    };
+    assert_eq!(midi.tracks[0], mixed.tracks[0]);
+    assert!(midi.tracks[1].performance.is_none());
+    assert!(mixed.tracks[1].performance.is_some());
+
+    let mut state = RenderState::new(8_000);
+    state.load_project(&mixed, PathBuf::new()).unwrap();
+    assert!(
+        state
+            .events
+            .iter()
+            .any(|event| is_musical_event(&event.event))
+    );
+    assert!(state.events.iter().all(|event| event.track_index == 0));
+    assert!(state.performance_events[0].is_empty());
+    assert_eq!(state.performance_events[1].len(), 2);
+}
+
+#[test]
 fn performance_stream_preserves_schedule_and_seek_history() {
     use super::*;
     let project = oc_dsl::parse(r#"@project

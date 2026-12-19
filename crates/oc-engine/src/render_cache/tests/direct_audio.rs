@@ -199,6 +199,35 @@ fn direct_clip_windows_keep_late_stereo_witness_and_latency_fallback() {
     }
 }
 
+#[test]
+fn direct_clip_initial_mono_window_uses_a_future_stereo_asset() {
+    let root = tempfile::tempdir().unwrap();
+    window_sample(root.path(), 32_000, 0.25, usize::MAX);
+    std::fs::rename(root.path().join("voice.wav"), root.path().join("mono.wav")).unwrap();
+    window_sample(root.path(), 32_000, 0.25, 0);
+    let mut project = direct_clip_project(false);
+    for clip in project.tracks[0].audio_clips_mut().take(2) {
+        clip.file = "mono.wav".into();
+    }
+
+    let mut reference = RenderCache::new();
+    reference.set_resource_root(Some(root.path().into()));
+    let full = reference
+        .render_full(&project, Path::new("unused.sf2"), 8000, &mut HashMap::new())
+        .unwrap();
+    let mut cache = RenderCache::new();
+    cache.set_resource_root(Some(root.path().into()));
+    let result = sample_window(&mut cache, &project, 0, 1000).unwrap();
+    assert_eq!(result.audio, full[..2000]);
+    assert!(result.audio.iter().any(|&sample| sample != 0.0));
+    assert_eq!(cache.render_counters().direct_clip_mix_frames, 9000);
+    assert_eq!(cache.render_counters().full_render_calls, 0);
+
+    project.tracks[0].audio_clips_mut().nth(2).unwrap().muted = true;
+    let mono = sample_window(&mut cache, &project, 0, 1000).unwrap();
+    assert_ne!(mono.audio, result.audio);
+}
+
 fn sample_window(
     cache: &mut RenderCache,
     project: &Project,

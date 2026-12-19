@@ -131,6 +131,11 @@ patch's own loudness, in the instrument, and every render path shares the law.
   full parameter list and effect chain. Two patches that share parameters and
   differ by one effect get their own measurement. Eligible self-contained
   patches also reuse exact calibration results across launches.
+- **Project warmup.** When several workers share more distinct unprepared
+  native patches than can start together, the longest estimated probes start
+  first. The estimate uses resolved oscillator unison and envelope release.
+  This reduces the chance of a long probe holding up the final batch. Ties keep
+  project priority, and all workers use the same calibration figure and cache.
 - **Application.** The trim rides in the built-in parameter path as
   `output.loudness_trim_db` and scales the patch's master gain when the patch is
   loaded. The document is untouched: `output.gain` and the DSL source stay as

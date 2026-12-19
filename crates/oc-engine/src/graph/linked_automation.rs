@@ -517,6 +517,48 @@ mod tests {
     }
 
     #[test]
+    fn source_owned_preset_effects_preserve_inherited_macro_links_during_a_mixer_patch() {
+        let source = SOURCE
+            .replace(
+                "@track feeder",
+                r#"@preset macro_base
+  source: builtin
+  plugin: "builtin.open_synth"
+  params: {macro.8: 0.25}
+  effects:
+    - gain: factor=0.125
+@preset controls
+  extends: macro_base
+@track feeder"#,
+            )
+            .replace("lane(feeder, \"fx1.factor\")", "macro(8, controls)");
+        let mut project = oc_dsl::parse(&source).unwrap();
+        project.tracks[1].preset = Some("controls".into());
+        let mut graph = AudioGraph::try_from_view_with_live_inputs(
+            crate::graph::GraphProject::streaming(&project),
+            RATE,
+            &[],
+            None,
+            GraphLiveInputs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            render(&mut graph, &project, 0, 16, 1),
+            [0.03125, -0.046875].repeat(16)
+        );
+        let mut edited = project.clone();
+        edited.presets[0].params[0].1 = ParamValue::Number(0.75);
+        assert_eq!(
+            graph.patch_chains(&project, &edited, None, false).unwrap(),
+            ChainPatch::Patched { chains: 2 },
+        );
+        assert_eq!(
+            render(&mut graph, &edited, 16, 16, 1),
+            [0.09375, -0.015625].repeat(16)
+        );
+    }
+
+    #[test]
     fn named_preset_macro_controls_an_editable_track_and_bus_mix() {
         let source = SOURCE
             .replace(

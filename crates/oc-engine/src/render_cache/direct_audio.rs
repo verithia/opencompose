@@ -79,6 +79,7 @@ impl Pass<'_> {
             shared,
         );
         let mut bounds = Vec::with_capacity(clips.len());
+        let after = self.start.saturating_add(self.frames as u64);
         let mut last = start;
         for clip in clips {
             if clip.muted {
@@ -101,6 +102,9 @@ impl Pass<'_> {
                     self.root,
                     cancellation.unwrap_or_default(),
                 )?;
+                continue;
+            }
+            if from >= after && reader.try_skip_future(clip)? {
                 continue;
             }
             reader.mix(&mut samples, start, clip)?;
@@ -131,17 +135,12 @@ impl Pass<'_> {
         if width == SourceWidth::Mono
             && known.is_none()
             && audible
-            && !reader.proves_musical_mono(
-                &bounds,
-                start,
-                self.start.saturating_add(self.frames as u64),
-            )?
+            && !reader.proves_musical_mono(&bounds, start, after)?
         {
             // The direct graph has no inserts, routes or tails. Check both
             // sides with the same crop and tape reader, in original mix
             // order. A clip in isolation is insufficient: the difference
             // between its channels can cancel against another clip.
-            let after = self.start.saturating_add(self.frames as u64);
             'sides: for (mut cursor, stop) in [(0, start), (after, last)] {
                 while cursor < stop {
                     if render_cancel::stopped(self.cancel) {

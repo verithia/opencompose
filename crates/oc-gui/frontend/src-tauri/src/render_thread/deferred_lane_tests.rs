@@ -160,6 +160,14 @@ fn a_note_edit_keeps_loading_the_lanes_it_reuses() {
         deferred.generation, generation,
         "a build in flight stays valid"
     );
+    assert_eq!(
+        deferred.project.tracks[1].phrases, edited.tracks[1].phrases,
+        "the detached project reflects the latest edit"
+    );
+    assert_eq!(
+        deferred.tracks[1].phrases, edited.tracks[1].phrases,
+        "the pending lane uses the edited phrase"
+    );
     assert!(!deferred.blocks(4 * u64::from(RATE), 6 * u64::from(RATE)));
     assert!(deferred.blocks(6 * u64::from(RATE), 6 * u64::from(RATE) + 1));
     assert_eq!(load_next(&mut state), 1);
@@ -169,6 +177,11 @@ fn a_note_edit_keeps_loading_the_lanes_it_reuses() {
 fn only_the_render_worker_defers_lanes() {
     let project = later_lane_project(3);
     let state = loaded(&project, false);
+    assert!(state.deferred.is_none());
+    assert_eq!(instantiations(&state), 2);
+
+    let opening = later_lane_project(1);
+    let state = loaded(&opening, true);
     assert!(state.deferred.is_none());
     assert_eq!(instantiations(&state), 2);
 }

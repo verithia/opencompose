@@ -1630,20 +1630,35 @@ pub(crate) fn validate_earlier_media(
     root: Option<&Path>,
     cancellation: crate::clip_pcm::ClipCancellation<'_>,
 ) -> Result<(), String> {
-    validate_mix(clip)?;
-    let path = media_path(clip, root)?;
-    let frames = crate::media_cache::shared()
-        .earlier_clip_frames(&path, rate, clip, cancellation)
-        .map_err(|error| {
-            error.context(format!(
-                "audio clip '{}': cannot decode {}",
-                clip.name,
-                path.display()
-            ))
-        })?;
+    let frames =
+        validate_disjoint_media(crate::media_cache::shared(), clip, rate, root, cancellation)?;
     crate::stretch::resolve(project, clip, rate, frames)?;
     stereo_offset_frames(clip, rate)?;
     Ok(())
+}
+
+/// Check source length and placement input without requiring playback PCM.
+#[cfg(feature = "plugin-host")]
+pub(crate) fn validate_disjoint_media(
+    media: &crate::media_cache::MediaCache,
+    clip: &AudioClip,
+    rate: u32,
+    root: Option<&Path>,
+    cancellation: crate::clip_pcm::ClipCancellation<'_>,
+) -> Result<usize, String> {
+    validate_mix(clip)?;
+    let path = media_path(clip, root)?;
+    media
+        .earlier_clip_frames(&path, rate, clip, cancellation)
+        .map_err(|error| {
+            error
+                .context(format!(
+                    "audio clip '{}': cannot decode {}",
+                    clip.name,
+                    path.display()
+                ))
+                .into()
+        })
 }
 
 #[cfg(test)]

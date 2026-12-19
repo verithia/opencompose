@@ -1339,6 +1339,27 @@ pub(crate) fn split_source_lanes(project: &Project) -> Result<(Project, Vec<usiz
     Ok((plan.project.into_owned(), plan.targets))
 }
 
+// Native performance is scheduled separately, so the MIDI interpreter reads
+// only the score portions of the lanes.
+fn score_without_performance(project: &Project) -> Cow<'_, Project> {
+    if project
+        .tracks
+        .iter()
+        .all(|track| track.performance.is_none())
+    {
+        return Cow::Borrowed(project);
+    }
+    let mut score = project.clone();
+    for track in &mut score.tracks {
+        track.performance = None;
+    }
+    Cow::Owned(score)
+}
+
+fn lane_note_spans(events: &[MidiEvent], indices: &[usize]) -> deferred_lanes::NoteSpans {
+    deferred_lanes::NoteSpans::of(indices.iter().map(|&index| &events[index]))
+}
+
 /// Note-bearing sources keep their instrument; a clip-only track does not need one.
 fn is_musical_event(event: &MidiMessage) -> bool {
     matches!(
@@ -1846,8 +1867,8 @@ impl RenderState {
         let worker_options = crate::gui_settings::load().worker_options();
         self.worker_options = worker_options;
         let preset_definitions = &project.presets;
-        let resolved = oc_dsl::preset::resolve(project)?;
-        let project = &resolved;
+        let resolved = oc_dsl::preset::resolve_cow(project)?;
+        let project = resolved.as_ref();
         // A pattern's preset overrides its host track's preset for its clips.
         // Refuse a reference the project does not declare instead of streaming
         // the track's instrument as a silent fallback.
@@ -1917,11 +1938,8 @@ impl RenderState {
         if source_tracks.iter().any(|&target| !keep_source(target)) {
             // Only a pruned project needs a second score to preserve the end
             // of muted lanes. Interpret the complete score before reindexing.
-            let mut score_project = source_project.clone();
-            for track in &mut score_project.tracks {
-                track.performance = None;
-            }
-            pruned_score_end = interpret::try_interpret(&score_project, &settings)?
+            let score_project = score_without_performance(&source_project);
+            pruned_score_end = interpret::try_interpret(score_project.as_ref(), &settings)?
                 .last()
                 .map_or(0, |event| event.time_samples);
             let retained: Vec<_> = source_project
@@ -1941,7 +1959,6 @@ impl RenderState {
             track.mix.solo = false;
         }
         self.source_tracks = source_tracks;
-        let mut score_project = source_project.clone();
         self.performance_events = Vec::with_capacity(source_project.tracks.len());
         for (lane, track) in source_project.tracks.iter().enumerate() {
             let commands = if let Some(timeline) = &track.performance {
@@ -1966,10 +1983,12 @@ impl RenderState {
                 Vec::new()
             };
             self.performance_events.push(commands);
-            score_project.tracks[lane].performance = None;
         }
         self.performance_cursors = vec![0; source_project.tracks.len()];
-        self.events = interpret::try_interpret(&score_project, &settings)?;
+        self.events = interpret::try_interpret(
+            score_without_performance(&source_project).as_ref(),
+            &settings,
+        )?;
         self.events.retain(|event| {
             source_project.tracks[event.track_index]
                 .performance
@@ -2020,15 +2039,6 @@ impl RenderState {
 
         // Reset cursors
         self.track_event_cursors = vec![0; source_project.tracks.len()];
-        let spans: Vec<_> = self
-            .events_by_track
-            .iter()
-            .map(|indices| {
-                deferred_lanes::NoteSpans::of(indices.iter().map(|&index| &self.events[index]))
-            })
-            .collect();
-        let lane_project = Arc::new(project.clone());
-        let lane_tracks = Arc::new(source_project.tracks.clone());
         let silent_lanes: Vec<_> = source_project
             .tracks
             .iter()
@@ -2058,9 +2068,8 @@ impl RenderState {
 
         // The bar weighs hosted plugins by what they cost to prepare; the mixer
         // carries only each track's own effects (see the graph build below).
-        let effect_units =
-            oc_engine::graph::hosted_effect_count(&oc_engine::graph::graph_document(project))
-                * crate::build_progress::HOSTED_EFFECT_UNITS;
+        let effect_units = oc_engine::graph::GraphProject::streaming(project).hosted_effect_count()
+            * crate::build_progress::HOSTED_EFFECT_UNITS;
         let mut lane_units_done = 0;
 
         // Recreate for each project version: changed SoundFonts and residual
@@ -2071,21 +2080,20 @@ impl RenderState {
             self.renderers.clear();
             self.source_chains.clear();
             self.source_specs.clear();
-            let mut deferred = deferred_lanes::DeferredLanes::new(
-                self.lane_generation,
-                Arc::clone(&lane_project),
-                Arc::new(preset_definitions.clone()),
-                Arc::clone(&lane_tracks),
-                spans.clone(),
-            );
+            let mut presets_by_name = HashMap::with_capacity(project.presets.len());
+            for preset in &project.presets {
+                presets_by_name
+                    .entry(preset.name.as_str())
+                    .or_insert(preset);
+            }
             let lane_presets: Vec<_> = source_project
                 .tracks
                 .iter()
                 .map(|track| {
-                    project
-                        .presets
-                        .iter()
-                        .find(|p| Some(&p.name) == track.preset.as_ref())
+                    track
+                        .preset
+                        .as_deref()
+                        .and_then(|name| presets_by_name.get(name).copied())
                 })
                 .collect();
             let calibration_presets: Vec<_> = source_project
@@ -2105,22 +2113,44 @@ impl RenderState {
                     if pinned { None } else { *preset }
                 })
                 .collect();
-            let later: Vec<bool> = source_project
+            let mut deferred_spans = None;
+            let later: Vec<_> = source_project
                 .tracks
                 .iter()
                 .zip(&lane_presets)
                 .enumerate()
-                .map(|(lane_index, (track, preset))| {
-                    defer_from.is_some_and(|cursor| {
-                        !silent_lanes[lane_index]
+                .map(|(lane, (track, preset))| {
+                    let Some(cursor) = defer_from.filter(|_| {
+                        !reuse.keeps_dormant(lane)
+                            && !silent_lanes[lane]
                             && track.performance.is_none()
                             && oc_engine::block_source::hosts_plugin(*preset)
-                            && deferred.spans[lane_index]
-                                .distance(cursor, None)
-                                .is_none_or(|distance| distance >= defer_window)
-                    })
+                    }) else {
+                        return false;
+                    };
+                    let spans = lane_note_spans(&self.events, &self.events_by_track[lane]);
+                    let later = spans
+                        .distance(cursor, None)
+                        .is_none_or(|distance| distance >= defer_window);
+                    if later {
+                        let deferred_spans = deferred_spans.get_or_insert_with(|| {
+                            vec![deferred_lanes::NoteSpans::default(); lane_presets.len()]
+                        });
+                        deferred_spans[lane] = spans;
+                    }
+                    later
                 })
                 .collect();
+            // Only a deferred lane hands owned build inputs to another thread.
+            let mut deferred = deferred_spans.map(|spans| {
+                deferred_lanes::DeferredLanes::new(
+                    self.lane_generation,
+                    Arc::new(project.clone()),
+                    Arc::new(preset_definitions.clone()),
+                    Arc::new(source_project.tracks.clone()),
+                    spans,
+                )
+            });
             let lane_units: usize = lane_presets
                 .iter()
                 .map(|preset| {
@@ -2158,7 +2188,7 @@ impl RenderState {
                         // A silent stand-in holds the lane's place; rendering
                         // waits for the real instrument before its first note.
                         let key = deferred_lanes::latency_key(preset, track, self.sample_rate);
-                        deferred.defer(
+                        deferred.as_mut().expect("deferred lane plan").defer(
                             lane_index,
                             key,
                             self.lane_latencies.reserve(key, self.sample_rate),
@@ -2220,7 +2250,7 @@ impl RenderState {
                 }
                 Ok(())
             })?;
-            self.deferred = (deferred.remaining() > 0).then_some(deferred);
+            self.deferred = deferred;
         } else {
             let pending = self.deferred.as_ref().map_or(0, |lanes| lanes.remaining());
             progress.plan(
@@ -2276,9 +2306,24 @@ impl RenderState {
         self.dsp_cursor = 0;
         self.rendered_ahead.clear();
         if let Some(deferred) = &mut self.deferred {
-            deferred.spans = spans;
-            deferred.project = lane_project;
-            deferred.tracks = lane_tracks;
+            if matches!(reuse, source_reuse::SourceReuse::All) {
+                // The existing plan keeps its generation and latency reservations,
+                // but pending builds need the edited events and project.
+                deferred.spans = self
+                    .events_by_track
+                    .iter()
+                    .enumerate()
+                    .map(|(lane, indices)| {
+                        if deferred.is_pending(lane) {
+                            lane_note_spans(&self.events, indices)
+                        } else {
+                            deferred_lanes::NoteSpans::default()
+                        }
+                    })
+                    .collect();
+                deferred.project = Arc::new(project.clone());
+                deferred.tracks = Arc::new(source_project.tracks);
+            }
             deferred.attach_progress(progress);
             self.publish_lane_progress();
         }
@@ -2335,9 +2380,8 @@ impl RenderState {
         self.plan_source_delays(project)?;
         // Preset effects run on the pattern lanes; the graph's chains carry only
         // each track's own effects, exactly as an in-place chain patch does.
-        let mixer_project = oc_engine::graph::graph_document(project);
-        self.graph = Some(AudioGraph::try_from_project_with_live_inputs(
-            &mixer_project,
+        self.graph = Some(AudioGraph::try_from_view_with_live_inputs(
+            oc_engine::graph::GraphProject::streaming(project),
             self.sample_rate,
             &self.track_latency_plan,
             self.root.as_deref(),
@@ -2517,8 +2561,8 @@ impl RenderState {
         }
         self.soundfont_path = soundfont_path;
         let authored = project;
-        let resolved = oc_dsl::preset::resolve(project)?;
-        let project = &resolved;
+        let resolved = oc_dsl::preset::resolve_cow(project)?;
+        let project = resolved.as_ref();
         let audible = oc_engine::graph::audible_tracks(project);
         let missing: Vec<usize> = audible
             .iter()
@@ -2533,9 +2577,10 @@ impl RenderState {
             graph.apply_send_state(project);
             graph.set_master_gain_db(project.master.as_ref().map_or(0.0, |m| m.volume_db));
         }
-        self.project = Some(project.clone());
         // A send added or retargeted by the mixer changes what lanes capture.
-        self.sync_aux_plan(project)?;
+        let aux_result = self.sync_aux_plan(project);
+        self.project = Some(resolved.into_owned());
+        aux_result?;
         self.prepare_streaming()?;
         if missing.is_empty() {
             return Ok(MixerOutcome::Patched);
@@ -2546,7 +2591,7 @@ impl RenderState {
         // history preroll instead of silently dropping those commands.
         if missing
             .iter()
-            .any(|&index| project.tracks[index].performance.is_some())
+            .any(|&index| authored.tracks[index].performance.is_some())
         {
             let end = self.play_end_frame;
             self.load_project(authored, self.soundfont_path.clone())?;
@@ -2573,17 +2618,17 @@ impl RenderState {
             return Ok(ChainOutcome::Reloaded);
         }
         self.soundfont_path = soundfont_path.clone();
-        let resolved = oc_dsl::preset::resolve(project)?;
+        let resolved = oc_dsl::preset::resolve_cow(project)?;
         let previous = self
             .project
-            .clone()
+            .as_ref()
             .ok_or_else(|| "No project loaded".to_string())?;
         // A running transport fades the change; a stopped one applies it at
         // once, so the next press renders the new value from its first sample.
         let fade = self.playing || self.paused;
         let patched = self.graph.as_mut().unwrap().patch_chains(
-            &previous,
-            &resolved,
+            previous,
+            resolved.as_ref(),
             self.touch.as_ref(),
             fade,
         )?;
@@ -2596,7 +2641,7 @@ impl RenderState {
                 return Ok(ChainOutcome::Reloaded);
             }
         };
-        self.project = Some(resolved);
+        self.project = Some(resolved.into_owned());
         self.prepare_streaming()?;
         Ok(ChainOutcome::Patched { chains })
     }
@@ -3617,8 +3662,8 @@ fn build_lanes(
     worker_options: oc_engine::render_parallel::RenderWorkerOptions,
 ) -> Result<Vec<BuiltLane>, String> {
     let preset_definitions = &project.presets;
-    let resolved = oc_dsl::preset::resolve(project)?;
-    let project = &resolved;
+    let resolved = oc_dsl::preset::resolve_cow(project)?;
+    let project = resolved.as_ref();
     let settings = InterpretSettings {
         sample_rate,
         ..Default::default()
