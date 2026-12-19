@@ -1020,6 +1020,7 @@ fn clip_command(name: &str) -> bool {
                 | "transport_mute"
                 | "transport_unmute"
                 | "render_offline"
+                | "begin_audio_export"
                 | "render_audio"
                 | "render_stems"
                 | "cancel_export"

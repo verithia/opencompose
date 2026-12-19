@@ -19,6 +19,7 @@ use std::path::Path;
 use oc_dsl::ast::{ExportContainer, Project, SampleFormat};
 
 use crate::analysis;
+use crate::render_cancel::{self, CancelToken};
 use crate::render_warnings;
 
 /// Lowest sample rate the sampler accepts, matching the render flags.
@@ -225,17 +226,30 @@ pub struct EncodeReport {
 /// The peak is what the mix reached; `clipped` is true only when the selected
 /// depth cannot represent it and the writer clamps it.
 pub fn measure(samples: &[f32], depth: SampleFormat) -> EncodeReport {
-    let peak = samples
-        .iter()
-        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    measure_with_checkpoint(samples, depth, &|| Ok(()))
+        .expect("the default encode measurement does not stop")
+}
+
+fn measure_with_checkpoint(
+    samples: &[f32],
+    depth: SampleFormat,
+    checkpoint: &dyn Fn() -> Result<(), String>,
+) -> Result<EncodeReport, String> {
+    let mut peak = 0.0_f32;
+    for block in samples.chunks(8_192) {
+        checkpoint()?;
+        peak = block
+            .iter()
+            .fold(peak, |peak, sample| peak.max(sample.abs()));
+    }
     let above_full_scale = peak > 1.0;
-    EncodeReport {
+    Ok(EncodeReport {
         frames: samples.len() / 2,
         pre_clamp_peak_dbfs: linear_to_dbfs(f64::from(peak)),
-        pre_clamp_true_peak_dbfs: analysis::true_peak_dbfs(samples),
+        pre_clamp_true_peak_dbfs: analysis::true_peak_dbfs_with_checkpoint(samples, checkpoint)?,
         above_full_scale,
         clipped: above_full_scale && depth.is_integer(),
-    }
+    })
 }
 
 /// Encode `samples` into `path` and report what the mix did before quantisation.
@@ -249,36 +263,66 @@ pub fn encode_to_file(
     spec: &EncodeSpec,
     samples: &[f32],
 ) -> Result<EncodeReport, String> {
+    encode_to_file_with_cancel(path, spec, samples, None)
+}
+
+/// Encode to the caller's staging path, polling cancellation during measurement
+/// and writing. The caller owns staging cleanup and publication.
+pub fn encode_to_file_with_cancel(
+    path: &Path,
+    spec: &EncodeSpec,
+    samples: &[f32],
+    cancel: Option<&CancelToken>,
+) -> Result<EncodeReport, String> {
+    encode_with_checkpoint(path, spec, samples, &|| {
+        if render_cancel::stopped(cancel) {
+            return Err(render_cancel::cancelled());
+        }
+        Ok(())
+    })
+}
+
+fn encode_with_checkpoint(
+    path: &Path,
+    spec: &EncodeSpec,
+    samples: &[f32],
+    checkpoint: &dyn Fn() -> Result<(), String>,
+) -> Result<EncodeReport, String> {
+    checkpoint()?;
     spec.validate()?;
-    let report = measure(samples, spec.depth());
+    let report = measure_with_checkpoint(samples, spec.depth(), checkpoint)?;
     if report.pre_clamp_peak_dbfs > CLIP_REFUSAL_MARGIN_DB {
         return Err(format!(
             "the mix reaches {:+.2} dBFS, more than {CLIP_REFUSAL_MARGIN_DB:.0} dB above full scale; export refused (lower the master fader or add a `loudness:` target)",
             report.pre_clamp_peak_dbfs
         ));
     }
+    checkpoint()?;
     match spec.container {
         ExportContainer::Wav => {
             let mut encoder = WavEncoder::open(path, spec)?;
-            encoder.write(samples)?;
+            encoder.write_with_checkpoint(samples, checkpoint)?;
+            checkpoint()?;
             encoder.finish()?;
         }
         ExportContainer::Flac => {
             let mut encoder = FlacEncoder::open(path, spec)?;
-            encoder.write(samples)?;
+            encoder.write_with_checkpoint(samples, checkpoint)?;
+            checkpoint()?;
             encoder.finish()?;
         }
         ExportContainer::Mp3 => {
             #[cfg(feature = "mp3")]
             {
                 let mut encoder = mp3::Mp3Encoder::open(path, spec)?;
-                encoder.write(samples)?;
-                encoder.finish()?;
+                encoder.write_with_checkpoint(samples, checkpoint)?;
+                encoder.finish_with_checkpoint(checkpoint)?;
             }
             #[cfg(not(feature = "mp3"))]
             return Err(mp3::NO_MP3_ENCODER.into());
         }
     }
+    checkpoint()?;
     if report.clipped {
         render_warnings::push(format!(
             "{} reaches {:+.2} dBFS before quantisation and was clipped at full scale; lower the level or add a `loudness:` target",
@@ -348,6 +392,150 @@ pub trait AudioEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_spec() -> EncodeSpec {
+        let project = oc_dsl::parse("@project").expect("test project parses");
+        EncodeSpec::for_project(&project, 48_000)
+    }
+
+    #[test]
+    fn encoding_checks_cancellation_before_opening_the_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("existing.wav");
+        std::fs::write(&path, b"prior output").unwrap();
+        let spec = test_spec();
+        let token = CancelToken::new();
+        token.cancel();
+
+        let error =
+            encode_to_file_with_cancel(&path, &spec, &[0.25, -0.25], Some(&token)).unwrap_err();
+        assert_eq!(error, render_cancel::CANCELLED_MESSAGE);
+        assert_eq!(std::fs::read(path).unwrap(), b"prior output");
+    }
+
+    #[test]
+    fn encoding_checks_cancellation_when_measuring_true_peak() {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mix.wav");
+        let spec = test_spec();
+        let samples = vec![0.25; 16_384];
+        let checks = Cell::new(0);
+        // Admission and the two PCM peak blocks finish. Cancel between two
+        // true-peak blocks, before encoder preparation can touch the path.
+        let error = encode_with_checkpoint(&path, &spec, &samples, &|| {
+            let seen = checks.get() + 1;
+            checks.set(seen);
+            if seen == 5 {
+                Err(render_cancel::cancelled())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, render_cancel::CANCELLED_MESSAGE);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn encoding_checks_cancellation_after_writing_audio_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let containers = [
+            ExportContainer::Wav,
+            ExportContainer::Flac,
+            #[cfg(feature = "mp3")]
+            ExportContainer::Mp3,
+        ];
+        let mut random = 137_u32;
+        let samples: Vec<f32> = (0..96_018)
+            .map(|_| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (random >> 16) as f32 / 65_536.0 - 0.5
+            })
+            .collect();
+        for container in containers {
+            let mut spec = test_spec();
+            spec.container = container;
+            spec.wav.dither = container == ExportContainer::Wav;
+            spec.wav.depth = SampleFormat::I16;
+            let partial = directory
+                .path()
+                .join(format!("partial.{}", spec.extension()));
+            let complete = directory
+                .path()
+                .join(format!("complete.{}", spec.extension()));
+            let error = encode_with_checkpoint(&partial, &spec, &samples, &|| {
+                if std::fs::metadata(&partial).is_ok_and(|metadata| metadata.len() >= 8_192) {
+                    return Err(render_cancel::cancelled());
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error, render_cancel::CANCELLED_MESSAGE, "{container:?}");
+            encode_to_file(&complete, &spec, &samples).unwrap();
+            let partial_size = std::fs::metadata(partial).unwrap().len();
+            let complete_size = std::fs::metadata(complete).unwrap().len();
+            assert!(
+                partial_size >= 8_192 && partial_size < complete_size,
+                "{container:?}: {partial_size} of {complete_size} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn uncancelled_token_preserves_file_bytes_and_measurements() {
+        let directory = tempfile::tempdir().unwrap();
+        let containers = [
+            ExportContainer::Wav,
+            ExportContainer::Flac,
+            #[cfg(feature = "mp3")]
+            ExportContainer::Mp3,
+        ];
+        let samples: Vec<f32> = (0..24_620)
+            .map(|index| (index as f32 * 0.031).sin() * 0.4)
+            .collect();
+        for container in containers {
+            let mut spec = test_spec();
+            spec.container = container;
+            spec.wav.dither = container == ExportContainer::Wav;
+            spec.wav.depth = SampleFormat::I24;
+            let reference = directory
+                .path()
+                .join(format!("reference.{}", spec.extension()));
+            let actual = directory
+                .path()
+                .join(format!("actual.{}", spec.extension()));
+            match container {
+                ExportContainer::Wav => {
+                    let mut encoder = WavEncoder::open(&reference, &spec).unwrap();
+                    encoder.write(&samples).unwrap();
+                    encoder.finish().unwrap();
+                }
+                ExportContainer::Flac => {
+                    let mut encoder = FlacEncoder::open(&reference, &spec).unwrap();
+                    encoder.write(&samples).unwrap();
+                    encoder.finish().unwrap();
+                }
+                ExportContainer::Mp3 => {
+                    #[cfg(feature = "mp3")]
+                    {
+                        let mut encoder = Mp3Encoder::open(&reference, &spec).unwrap();
+                        encoder.write(&samples).unwrap();
+                        encoder.finish().unwrap();
+                    }
+                }
+            }
+            let report =
+                encode_to_file_with_cancel(&actual, &spec, &samples, Some(&CancelToken::new()))
+                    .unwrap();
+            assert_eq!(report, measure(&samples, spec.depth()));
+            assert_eq!(
+                std::fs::read(actual).unwrap(),
+                std::fs::read(reference).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn a_sample_rate_outside_the_sampler_range_is_refused_with_the_range() {

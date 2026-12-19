@@ -487,6 +487,7 @@ pub(crate) fn render_to_wav_with_options_and_cache(
     if options.sample_rate != spec.sample_rate {
         return Err("Render and encoder sample rates must match".into());
     }
+    let cancel = options.cancel.clone();
     let (audio, _cache) = render_full_for_export_with_options_and_cache(
         project,
         soundfont_path,
@@ -496,7 +497,7 @@ pub(crate) fn render_to_wav_with_options_and_cache(
     )
     .map_err(|error| error.to_string())?;
     let write_start = std::time::Instant::now();
-    let report = encode::encode_to_file(output_path, &spec, &audio)?;
+    let report = encode::encode_to_file_with_cancel(output_path, &spec, &audio, cancel.as_ref())?;
     crate::stage_log::push("wav write", write_start);
     Ok(report)
 }
@@ -1617,11 +1618,6 @@ fn unique_stem_name(base: String, used: &mut HashSet<String>) -> String {
     }
 }
 
-fn level_fields(samples: &[f32], sample_rate: u32) -> (f64, f64, Option<f64>) {
-    let levels = analysis::measure_stereo_interleaved(samples, sample_rate);
-    (levels.peak_dbfs, levels.rms_dbfs, levels.integrated_lufs)
-}
-
 /// Optional manifest metering; disabling it does not change exported PCM.
 #[derive(Debug, Clone, Copy)]
 pub struct StemManifestOptions {
@@ -1647,14 +1643,30 @@ impl Default for StemManifestOptions {
     }
 }
 
+type StemLevels = (Option<f64>, Option<f64>, Option<f64>);
+
 impl StemManifestOptions {
-    fn levels(&self, samples: &[f32], sample_rate: u32) -> (Option<f64>, Option<f64>, Option<f64>) {
-        if self.analyze_levels {
-            let (peak, rms, lufs) = level_fields(samples, sample_rate);
-            (Some(peak), Some(rms), lufs)
-        } else {
-            (None, None, None)
+    fn levels(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        cancel: Option<&crate::render_cancel::CancelToken>,
+    ) -> Result<StemLevels, String> {
+        if !self.analyze_levels {
+            return Ok((None, None, None));
         }
+        let stopped = || crate::render_cancel::stopped(cancel);
+        let levels = analysis::measure_stereo_interleaved_cancellable(
+            samples,
+            sample_rate,
+            analysis::ComparisonCancellation::new(&stopped),
+        )
+        .map_err(|_| crate::render_cancel::cancelled())?;
+        Ok((
+            Some(levels.peak_dbfs),
+            Some(levels.rms_dbfs),
+            levels.integrated_lufs,
+        ))
     }
 }
 
@@ -1669,14 +1681,31 @@ pub fn write_stems_export(
     export: &StemsExport,
     spec: EncodeSpec,
 ) -> Result<std::path::PathBuf, String> {
-    write_stems_export_with_options(
+    write_stems_export_with_cancel(project, dir, song, export, spec, None)
+}
+
+/// Write the mix, stems and manifest with cooperative cancellation before publication.
+pub fn write_stems_export_with_cancel(
+    project: &Project,
+    dir: &Path,
+    song: &str,
+    export: &StemsExport,
+    spec: EncodeSpec,
+    cancel: Option<&crate::render_cancel::CancelToken>,
+) -> Result<std::path::PathBuf, String> {
+    write_stems_export_batch_with_cancel(
         project,
         dir,
         song,
         export,
         spec,
-        StemManifestOptions::default(),
+        StemPublicationOptions {
+            manifest: StemManifestOptions::default(),
+            mix_output: None,
+        },
+        cancel,
     )
+    .map(|receipt| receipt.manifest)
 }
 
 /// Write an export with explicit, optional manifest level analysis.
@@ -1712,6 +1741,18 @@ pub fn write_stems_export_batch(
     spec: EncodeSpec,
     publication: StemPublicationOptions<'_>,
 ) -> Result<StemPublicationReceipt, String> {
+    write_stems_export_batch_with_cancel(project, dir, song, export, spec, publication, None)
+}
+
+fn write_stems_export_batch_with_cancel(
+    project: &Project,
+    dir: &Path,
+    song: &str,
+    export: &StemsExport,
+    spec: EncodeSpec,
+    publication: StemPublicationOptions<'_>,
+    cancel: Option<&crate::render_cancel::CancelToken>,
+) -> Result<StemPublicationReceipt, String> {
     write_stem_buffers(
         project,
         dir,
@@ -1723,7 +1764,7 @@ pub fn write_stems_export_batch(
             .map(|stem| Ok(std::borrow::Cow::Borrowed(stem))),
         spec,
         publication,
-        None,
+        cancel,
     )
 }
 
@@ -1759,7 +1800,8 @@ fn write_stem_buffers<'a>(
     let mut used = HashSet::new();
     used.insert(format!("{song}-mix"));
     let mix_file = format!("{song}-mix.{extension}");
-    let mix_report = encode::encode_to_file(&dir.join(&mix_file), &spec, &export.mix)?;
+    let mix_report =
+        encode::encode_to_file_with_cancel(&dir.join(&mix_file), &spec, &export.mix, cancel)?;
     let frames = export.mix.len() / 2;
     let mut stems = Vec::with_capacity(export.stems.len());
     for stem in buffers {
@@ -1783,9 +1825,9 @@ fn write_stem_buffers<'a>(
         // FLAC refuses dither, so the seed is inert there; WAV stems keep
         // decorrelated noise across the set.
         let stem_spec = spec.with_dither_seed(encode::seed_for_name(spec.wav.dither_seed, &base));
-        encode::encode_to_file(&dir.join(&file), &stem_spec, &stem.samples)?;
+        encode::encode_to_file_with_cancel(&dir.join(&file), &stem_spec, &stem.samples, cancel)?;
         let (peak_dbfs, rms_dbfs, integrated_lufs) =
-            options.levels(&stem.samples, export.sample_rate);
+            options.levels(&stem.samples, export.sample_rate, cancel)?;
         stems.push(StemManifest {
             file,
             name: stem.name.clone(),
@@ -1802,7 +1844,8 @@ fn write_stem_buffers<'a>(
             integrated_lufs,
         });
     }
-    let (peak_dbfs, rms_dbfs, integrated_lufs) = options.levels(&export.mix, export.sample_rate);
+    let (peak_dbfs, rms_dbfs, integrated_lufs) =
+        options.levels(&export.mix, export.sample_rate, cancel)?;
     let loudness = export.loudness.as_ref();
     let manifest = StemsManifest {
         format: "opencompose-stems-v1",

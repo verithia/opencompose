@@ -62,7 +62,24 @@ impl AudioEncoder for WavEncoder {
     }
 
     fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        self.write_with_checkpoint(samples, &|| Ok(()))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        self.writer.finalize().map_err(|error| error.to_string())
+    }
+}
+
+impl WavEncoder {
+    pub(super) fn write_with_checkpoint(
+        &mut self,
+        samples: &[f32],
+        checkpoint: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         for (index, &sample) in samples.iter().enumerate() {
+            if index.is_multiple_of(8_192) {
+                checkpoint()?;
+            }
             let frame = (index / self.channels) as u64;
             let channel = (index % self.channels) as u64;
             match self.options.depth {
@@ -103,10 +120,6 @@ impl AudioEncoder for WavEncoder {
             }
         }
         Ok(())
-    }
-
-    fn finish(self) -> Result<(), String> {
-        self.writer.finalize().map_err(|error| error.to_string())
     }
 }
 

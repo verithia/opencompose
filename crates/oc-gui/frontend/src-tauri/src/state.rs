@@ -42,6 +42,8 @@ use crate::midi_live::MidiLive;
 // Undo system — patch-based, scoped, gesture-driven
 // ============================================================================
 
+mod audio_export;
+pub(crate) use audio_export::{AudioExport, ExportAdmission};
 mod automation_history;
 pub(crate) mod clip_document;
 mod history_journal;
@@ -1189,11 +1191,7 @@ pub struct AppState {
     pub range_cache_hold: Mutex<Option<RangeCacheEntry>>,
     /// Narrow agent windows per project revision; an agent-session property.
     pub window_guard: Mutex<crate::window_guard::WindowGuard>,
-    /// Set by the export dialog's Cancel; checkpoints between render stages read
-    /// the token of the export that is current and drop its staged file instead
-    /// of publishing it. Each export claims its own token, so a Cancel never
-    /// stops an export that is already running beside it.
-    export_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    audio_exports: Arc<Mutex<audio_export::AudioExports>>,
     /// Receipts remain owned by actual native workers, independently of awaiters.
     pub(crate) native_jobs: Arc<crate::native_jobs::NativeJobs>,
 }
@@ -1364,26 +1362,6 @@ impl AppState {
     /// The agent window counter; locked per admission, never over a render.
     pub fn window_guard(&self) -> MutexGuard<'_, crate::window_guard::WindowGuard> {
         self.window_guard.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Claim the cancel token for the export that starts now.
-    ///
-    /// The token is fresh, so a request that arrived after the previous export
-    /// finished cannot stop this one. A later export replaces the slot; the
-    /// token an earlier export still holds stays untouched.
-    pub fn begin_export_cancel(&self) -> Arc<AtomicBool> {
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.export_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&cancel));
-        cancel
-    }
-
-    /// The dialog's Cancel: the current export stops at its next checkpoint and
-    /// drops its staged file. Safe from any thread; no document lock is taken.
-    pub fn request_export_cancel(&self) {
-        let slot = self.export_cancel.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cancel) = slot.as_ref() {
-            cancel.store(true, Ordering::SeqCst);
-        }
     }
 
     fn lock_range_cache(&self) -> MutexGuard<'_, Option<RangeCacheEntry>> {
@@ -1906,7 +1884,7 @@ impl AppState {
             range_cache: Mutex::new(None),
             range_cache_hold: Mutex::new(None),
             window_guard: Mutex::new(crate::window_guard::WindowGuard::default()),
-            export_cancel: Mutex::new(None),
+            audio_exports: Arc::default(),
             native_jobs: Arc::new(crate::native_jobs::NativeJobs::default()),
             audition: Arc::clone(&audition),
             ab: crate::ab_audition::AbController::new(),

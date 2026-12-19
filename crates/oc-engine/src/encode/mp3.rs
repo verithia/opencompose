@@ -201,8 +201,9 @@ pub struct Mp3Encoder {
 #[cfg(feature = "mp3")]
 impl Mp3Encoder {
     /// Write every packet the encoder has produced so far.
-    fn drain(&mut self) -> Result<(), String> {
+    fn drain(&mut self, checkpoint: &dyn Fn() -> Result<(), String>) -> Result<(), String> {
         loop {
+            checkpoint()?;
             match self.encoder.next_packet() {
                 Ok(packet) => self
                     .file
@@ -242,20 +243,59 @@ impl AudioEncoder for Mp3Encoder {
     }
 
     fn write(&mut self, interleaved_f32: &[f32]) -> Result<(), String> {
+        let mut samples = Vec::new();
+        self.push(interleaved_f32, &mut samples, &|| Ok(()))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        self.finish_with_checkpoint(&|| Ok(()))
+    }
+}
+
+#[cfg(feature = "mp3")]
+impl Mp3Encoder {
+    pub(super) fn write_with_checkpoint(
+        &mut self,
+        interleaved_f32: &[f32],
+        checkpoint: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Layer III frames share one codec and reservoir across pushes.
+        // Split on input frame boundaries so an incomplete last sample keeps
+        // the whole-mix behavior.
+        let mut samples = Vec::new();
+        for block in interleaved_f32.chunks(1_152 * 4 * usize::from(self.channels)) {
+            checkpoint()?;
+            self.push(block, &mut samples, checkpoint)?;
+        }
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        interleaved_f32: &[f32],
+        samples: &mut Vec<i16>,
+        checkpoint: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         self.written = true;
         // Layer III takes 16-bit PCM; the mix reaches it on the same integer
         // grid a 16-bit WAV writes.
-        let samples: Vec<i16> = interleaved_f32
-            .iter()
-            .map(|sample| quantise(*sample, SampleFormat::I16) as i16)
-            .collect();
+        samples.clear();
+        samples.extend(
+            interleaved_f32
+                .iter()
+                .map(|sample| quantise(*sample, SampleFormat::I16) as i16),
+        );
         self.encoder
-            .push_pcm_s16(&samples, self.channels, self.sample_rate)
+            .push_pcm_s16(samples, self.channels, self.sample_rate)
             .map_err(|error| format!("{}: {error}", self.path.display()))?;
-        self.drain()
+        self.drain(checkpoint)
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    pub(super) fn finish_with_checkpoint(
+        mut self,
+        checkpoint: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        checkpoint()?;
         // An empty mix still writes a stream a player accepts: pushing nothing
         // fixes the header, and the encoder emits its minimum two frames.
         if !self.written {
@@ -264,7 +304,8 @@ impl AudioEncoder for Mp3Encoder {
                 .map_err(|error| format!("{}: {error}", self.path.display()))?;
         }
         self.encoder.finish();
-        self.drain()?;
+        self.drain(checkpoint)?;
+        checkpoint()?;
         // The first frame carried the tag placeholder; it is the same length, so
         // the completed Info/Xing tag goes over it in place and the file plays
         // back gapless with a correct duration.

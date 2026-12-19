@@ -1256,15 +1256,31 @@ pub struct LevelMetrics {
 /// Buffers shorter than 400 ms or silent across every gating block report
 /// `integrated_lufs = None`; peaks and RMS stay valid.
 pub fn measure_stereo_interleaved(samples: &[f32], sample_rate: u32) -> LevelMetrics {
+    measure_stereo_interleaved_cancellable(samples, sample_rate, ComparisonCancellation::default())
+        .expect("the default level measurement does not stop")
+}
+
+pub(crate) fn measure_stereo_interleaved_cancellable(
+    samples: &[f32],
+    sample_rate: u32,
+    cancel: ComparisonCancellation<'_>,
+) -> Result<LevelMetrics, &'static str> {
+    cancel.check()?;
     let frames = samples.len() / 2;
     let mut channels: Vec<Vec<f64>> = (0..2).map(|_| Vec::with_capacity(frames)).collect();
-    for (index, &sample) in samples.iter().take(frames * 2).enumerate() {
-        channels[index % 2].push(f64::from(sample));
+    for block in samples[..frames * 2].chunks(8_192) {
+        cancel.check()?;
+        for (index, &sample) in block.iter().enumerate() {
+            channels[index % 2].push(f64::from(sample));
+        }
     }
-    level_metrics(&AudioBuffer {
-        sample_rate,
-        channels,
-    })
+    level_metrics_cancellable(
+        &AudioBuffer {
+            sample_rate,
+            channels,
+        },
+        cancel,
+    )
 }
 
 use oc_dsp::limiter::{TRUE_PEAK_PHASES, TRUE_PEAK_TAPS, TruePeakDetector, true_peak_coefficients};
@@ -1295,12 +1311,23 @@ fn true_peak_channel_peak(channel: &[f64], coeffs: &[f64]) -> f64 {
 /// 4x polyphase true-peak estimate in dBFS for interleaved stereo samples.
 /// It runs the limiter's own detector, so both report the same number.
 pub fn true_peak_dbfs(samples: &[f32]) -> f64 {
+    true_peak_dbfs_with_checkpoint(samples, &|| Ok(()))
+        .expect("the default true-peak measurement does not stop")
+}
+
+pub(crate) fn true_peak_dbfs_with_checkpoint(
+    samples: &[f32],
+    checkpoint: &dyn Fn() -> Result<(), String>,
+) -> Result<f64, String> {
     let mut detector = TruePeakDetector::new();
     let mut peak = 0.0_f64;
-    for frame in samples.chunks_exact(2) {
-        peak = peak.max(detector.peak(frame[0], frame[1]));
+    for block in samples.chunks(8_192) {
+        checkpoint()?;
+        for frame in block.chunks_exact(2) {
+            peak = peak.max(detector.peak(frame[0], frame[1]));
+        }
     }
-    db(peak)
+    Ok(db(peak))
 }
 
 /// True-peak estimate for a decoded buffer of any channel count.

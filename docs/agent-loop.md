@@ -1265,8 +1265,8 @@ wins, and the older export returns the superseded error without publishing.
   and a rollback restores the pre-transaction value. A render whose snapshot key
   no longer matches is dropped with
   `project changed during render (content key A -> B); result not published`.
-* **Generation.** `AppStateInner::render_generation` is bumped when a render
-  starts. Publishing requires the current value to equal the render's ticket;
+* **Generation.** `AppStateInner::render_generation` is bumped when a prepared
+  render is admitted. Publishing requires the current value to equal the render's ticket;
   an older render that finishes later returns
   `render superseded by a newer render; result not published` and cannot
   overwrite the newer render's output or cache.
@@ -1279,6 +1279,16 @@ wins, and the older export returns the superseded error without publishing.
 The arguments and the `{"path": ...}` result are unchanged, and a clean full
 export seeds `range_cache` under the same content key that `render_range` reads,
 so a following window of the same state is a cache hit.
+
+### Desktop export ownership
+
+The export dialog reserves a request identity before starting the render.
+Progress and Cancel refer to that identity through preparation, rendering and
+staged encoding. Reserving an identity leaves an active export in place.
+A newer request supersedes it after successful preparation. Cancel and
+publication claim the same authority, so a late Cancel returns false once
+publication has started. A native-job receipt remains live through staging
+cleanup or publication, allowing shutdown to track work after synthesis ends.
 
 ## 6. Plugin programs and state
 

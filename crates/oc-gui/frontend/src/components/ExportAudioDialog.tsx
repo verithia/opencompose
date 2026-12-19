@@ -29,7 +29,9 @@ import {
   mp3BitrateFor,
   mp3BitratesFor,
   type ExportPhase,
+  type ExportProgress,
   type ExportScope,
+  type RenderAudioRequest,
   type RenderAudioResult,
   type WritableContainer,
 } from "../types/export";
@@ -99,8 +101,18 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [confirmReplace, setConfirmReplace] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
-  // A close during a render asks the worker to stop, then closes once it has.
+  let dismissed = false;
+  let abandonStart = false;
+  let activeExportId: string | null = null;
+  // Once render starts, closing waits for its authoritative outcome.
   let closeWhenStopped = false;
+
+  onCleanup(() => {
+    dismissed = true;
+    if (activeExportId && !cancelling()) {
+      void api.cancelExport(activeExportId).catch(() => {});
+    }
+  });
 
   const running = () => page() === "rendering";
   const song = () => stemSlug(store.project.name ?? "", "untitled");
@@ -310,11 +322,13 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     return null;
   });
 
-  const canExport = () => !busy() && !running() && validation() === null;
+  const canExport = () => !dismissed && !busy() && !running() && validation() === null;
 
   const chooseFile = async () => {
+    if (dismissed || busy()) return;
     try {
       const { save } = await import("@tauri-apps/plugin-dialog");
+      if (dismissed) return;
       const chosen = await save({
         defaultPath: suggestedName(),
         filters: [
@@ -329,34 +343,35 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
           },
         ],
       });
-      if (typeof chosen === "string" && chosen) {
+      if (!dismissed && !busy() && typeof chosen === "string" && chosen) {
         setPath(chosen);
         setConfirmReplace(false);
         setError(null);
       }
     } catch (cause) {
-      setError(i18n.t("export.audio.chooseFailed", { error: String(cause) }));
+      if (!dismissed) setError(i18n.t("export.audio.chooseFailed", { error: String(cause) }));
     }
   };
 
   const chooseFolder = async () => {
+    if (dismissed || busy()) return;
     try {
       const { open } = await import("@tauri-apps/plugin-dialog");
+      if (dismissed) return;
       const chosen = await open({ directory: true, multiple: false });
-      if (typeof chosen === "string" && chosen) {
+      if (!dismissed && !busy() && typeof chosen === "string" && chosen) {
         setFolder(chosen);
         exportAudioStore.setStemFolder(chosen);
         setConfirmReplace(false);
         setError(null);
       }
     } catch (cause) {
-      setError(i18n.t("export.audio.chooseFailed", { error: String(cause) }));
+      if (!dismissed) setError(i18n.t("export.audio.chooseFailed", { error: String(cause) }));
     }
   };
 
   /** Write the choices where they survive a reload: the project and this device. */
-  const persist = async () => {
-    const chosen = currentDefaults();
+  const persist = async (chosen: ExportDefaults) => {
     saveLastUsedExport(chosen);
     try {
       await store.setExportSettings(exportSettingsFor(chosen));
@@ -365,95 +380,118 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     }
   };
 
-  const run = async () => {
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    props.onClose();
+  };
+
+  const renderRequest = (chosen: ExportDefaults): Omit<RenderAudioRequest, "export_id"> => ({
+    scope: scope(),
+    output_path: scope() === "mix" ? (path() ?? undefined) : undefined,
+    directory: scope() === "stems" ? (folder() ?? undefined) : undefined,
+    stem_name: scope() === "stems" ? stemName() || undefined : undefined,
+    options: {
+      container: chosen.container,
+      depth: chosen.depth,
+      dither: chosen.dither,
+      flac_level: chosen.container === "flac" ? chosen.flacLevel : undefined,
+      mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
+      mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
+      sample_rate: chosen.sampleRate,
+      resample: chosen.resample,
+      normalise: chosen.normalise ?? false,
+    },
+  });
+
+  const run = async (request: Omit<RenderAudioRequest, "export_id">, format: WritableContainer) => {
+    if (dismissed) return;
     setConfirmReplace(false);
-    setBusy(true);
     setResult(null);
     setError(null);
     setCancelled(false);
     setPhase("rendering");
     setFraction(0);
     setCancelling(false);
+    abandonStart = false;
     setPage("rendering");
     try {
-      const chosen = currentDefaults();
-      const rendered = await store.renderAudio({
-        scope: scope(),
-        output_path: scope() === "mix" ? (path() ?? undefined) : undefined,
-        directory: scope() === "stems" ? (folder() ?? undefined) : undefined,
-        stem_name: scope() === "stems" ? stemName() || undefined : undefined,
-        options: {
-          container: chosen.container,
-          depth: chosen.depth,
-          dither: chosen.dither,
-          flac_level: chosen.container === "flac" ? chosen.flacLevel : undefined,
-          mp3_bitrate: chosen.container === "mp3" && chosen.mp3Vbr == null ? chosen.mp3Bitrate : undefined,
-          mp3_vbr: chosen.container === "mp3" ? (chosen.mp3Vbr ?? undefined) : undefined,
-          sample_rate: chosen.sampleRate,
-          resample: chosen.resample,
-          normalise: normalise() && normaliseEnabled(),
-        },
-      });
+      const exportId = await api.beginAudioExport();
+      if (dismissed || abandonStart) {
+        // The reservation arrived after the dialog stopped owning this render.
+        await api.cancelExport(exportId);
+        if (!dismissed) setPage("options");
+        return;
+      }
+      activeExportId = exportId;
+      const rendered = await store.renderAudio({ ...request, export_id: exportId });
+      if (dismissed) return;
       setResult(rendered);
+      setError(null);
       setPage("finished");
     } catch (cause) {
-      const message = describeFailure(cause, container());
-      setError(message);
+      if (dismissed) return;
+      setError(describeFailure(cause, format));
       setCancelled(cause instanceof RenderAudioError && cause.code === "cancelled");
       setPage("options");
     } finally {
-      setPhase(null);
-      setCancelling(false);
-      setBusy(false);
-      if (closeWhenStopped) {
+      activeExportId = null;
+      if (!dismissed) {
+        setPhase(null);
+        setCancelling(false);
+        const shouldClose = closeWhenStopped && cancelled();
         closeWhenStopped = false;
-        props.onClose();
+        if (shouldClose) dismiss();
       }
     }
   };
 
-  const start = async () => {
+  const submit = async (checkTarget: boolean) => {
     if (!canExport()) return;
     const chosenTarget = destination();
     if (!chosenTarget) return;
+    const chosen = currentDefaults();
+    const request = renderRequest(chosen);
     setError(null);
     setBusy(true);
     try {
-      const exists = await api.exportTargetExists(chosenTarget);
-      if (exists) {
-        setConfirmReplace(true);
-        return;
+      if (checkTarget) {
+        const exists = await api.exportTargetExists(chosenTarget);
+        if (dismissed) return;
+        if (exists) {
+          setConfirmReplace(true);
+          return;
+        }
       }
-      await persist();
-      await run();
+      await persist(chosen);
+      await run(request, chosen.container);
     } catch (cause) {
-      setError(describeFailure(cause, container()));
+      if (!dismissed) setError(describeFailure(cause, chosen.container));
     } finally {
-      setBusy(false);
-    }
-  };
-
-  const replace = async () => {
-    if (busy()) return;
-    setBusy(true);
-    try {
-      await persist();
-      await run();
-    } catch (cause) {
-      setError(describeFailure(cause, container()));
-      setPage("options");
-    } finally {
-      setBusy(false);
+      if (!dismissed) setBusy(false);
     }
   };
 
   const cancel = async () => {
-    if (!running() || cancelling()) return;
+    if (dismissed || !running() || cancelling()) return;
     setCancelling(true);
+    setError(null);
+    const exportId = activeExportId;
+    if (exportId === null) {
+      abandonStart = true;
+      return;
+    }
     try {
-      await api.cancelExport();
+      const accepted = await api.cancelExport(exportId);
+      if (!dismissed && activeExportId === exportId && !accepted) {
+        closeWhenStopped = false;
+        setCancelling(false);
+      }
     } catch (cause) {
+      if (dismissed || activeExportId !== exportId) return;
+      closeWhenStopped = false;
       setError(describeFailure(cause, container()));
+      setCancelling(false);
     }
   };
 
@@ -463,19 +501,17 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     try {
       await api.revealExport(published.path);
     } catch (cause) {
-      setError(i18n.t("export.audio.revealFailed", { error: String(cause) }));
+      if (!dismissed) setError(i18n.t("export.audio.revealFailed", { error: String(cause) }));
     }
   };
 
   const close = () => {
-    if (running()) {
-      // Closing during a render is a cancel: stop the worker first, then close
-      // when its invoke settles.
+    if (activeExportId !== null) {
       closeWhenStopped = true;
-      if (!cancelling()) void cancel();
+      void cancel();
       return;
     }
-    props.onClose();
+    dismiss();
   };
 
   const phaseLabel = () => {
@@ -499,27 +535,25 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
     void api
       .exportCapabilities()
       .then((capabilities) => {
+        if (dismissed) return;
         setMp3Available(capabilities?.mp3 === true);
         const rates = capabilities?.mp3_sample_rates;
         if (Array.isArray(rates) && rates.length > 0) setMp3Rates(rates);
       })
-      .catch(() => setMp3Available(false));
+      .catch(() => {
+        if (!dismissed) setMp3Available(false);
+      });
   });
 
   let stopListening: (() => void) | null = null;
   onMount(() => {
-    void listen(PROGRESS_EVENT, (event) => {
-      const payload = event.payload as {
-        phase?: ExportPhase;
-        fraction?: number;
-      } | null;
-      if (payload?.phase) {
-        setPhase(payload.phase);
-        setFraction(payload.phase === "cancelled" ? 0 : (payload.fraction ?? 0));
-        if (payload.phase === "cancelled") setCancelled(true);
-      }
+    void listen<ExportProgress>(PROGRESS_EVENT, ({ payload }) => {
+      if (dismissed || activeExportId === null || payload?.export_id !== activeExportId) return;
+      setPhase(payload.phase);
+      setFraction(payload.phase === "cancelled" ? 0 : payload.fraction);
     }).then((unlisten) => {
-      stopListening = unlisten;
+      if (dismissed) unlisten();
+      else stopListening = unlisten;
     });
     onCleanup(() => {
       stopListening?.();
@@ -558,7 +592,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
           </button>
         </header>
 
-        <div class="midi-dialog-body export-audio-body">
+        <div class="midi-dialog-body export-audio-body" inert={page() === "options" && busy()}>
           <Show when={page() === "options"}>
             <section class="export-audio-section">
               <div class="midi-field-label">{i18n.t("export.audio.scope")}</div>
@@ -891,7 +925,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
                   <button class="midi-btn export-audio-keep" onClick={() => setConfirmReplace(false)}>
                     {i18n.t("export.audio.cancel")}
                   </button>
-                  <button class="midi-btn midi-btn-primary export-audio-replace" onClick={replace}>
+                  <button class="midi-btn midi-btn-primary export-audio-replace" onClick={() => void submit(false)}>
                     {i18n.t("export.audio.replace")}
                   </button>
                 </div>
@@ -988,7 +1022,7 @@ export function ExportAudioDialog(props: ExportAudioDialogProps) {
               </button>
               <button
                 class="midi-btn midi-btn-primary export-audio-confirm"
-                onClick={start}
+                onClick={() => void submit(true)}
                 disabled={!canExport()}
                 {...useTooltip(() => validation() ?? i18n.t("export.audio.export"))}
               >

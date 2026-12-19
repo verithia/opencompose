@@ -236,6 +236,7 @@ describe("renderAudio", () => {
     invokeMock.mockClear();
 
     const result = await store.renderAudio({
+      export_id: "export-1",
       scope: "mix",
       output_path: "/tmp/mix.wav",
       options: {
@@ -250,6 +251,7 @@ describe("renderAudio", () => {
 
     const request = getLastCallArgs("render_audio")?.request as Record<string, unknown>;
     expect(request).toEqual({
+      export_id: "export-1",
       scope: "mix",
       output_path: "/tmp/mix.wav",
       options: {
@@ -274,6 +276,7 @@ describe("renderAudio", () => {
     invokeMock.mockClear();
 
     await store.renderAudio({
+      export_id: "export-1",
       scope: "stems",
       directory: "/tmp/stems",
       stem_name: "take 2",
@@ -298,6 +301,7 @@ describe("renderAudio", () => {
 
     await expect(
       store.renderAudio({
+        export_id: "export-1",
         scope: "mix",
         output_path: "/tmp/mix.wav",
         options: { container: "wav", depth: "i16", dither: false, sample_rate: 44_100 },

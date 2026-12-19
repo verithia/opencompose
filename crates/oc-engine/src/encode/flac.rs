@@ -4,7 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use flacenc::component::BitRepr;
-use flacenc::error::Verify;
+use flacenc::error::{SourceError, Verify};
+use flacenc::source::{Fill, Source};
 
 pub use oc_dsl::ast::SampleFormat;
 use oc_dsl::ast::{DEFAULT_FLAC_LEVEL, MAX_FLAC_LEVEL, MIN_FLAC_LEVEL};
@@ -74,38 +75,13 @@ impl AudioEncoder for FlacEncoder {
     }
 
     fn write(&mut self, interleaved_f32: &[f32]) -> Result<(), String> {
-        if self.written {
-            return Err(format!(
-                "{}: the FLAC encoder writes one stream per file; the whole mix must arrive in one call",
-                self.path.display()
-            ));
-        }
-        self.written = true;
-        let samples: Vec<i32> = interleaved_f32
-            .iter()
-            .map(|sample| quantise(*sample, self.options.depth))
-            .collect();
-        let stream = encode_stream(&samples, self.options, self.channels, self.sample_rate)?;
-        let mut sink = flacenc::bitsink::ByteSink::new();
-        stream
-            .write(&mut sink)
-            .map_err(|error| format!("FLAC bitstream: {error}"))?;
-        self.file
-            .write_all(sink.as_slice())
-            .map_err(|error| format!("{}: {error}", self.path.display()))
+        self.write_with_checkpoint(interleaved_f32, &|| Ok(()))
     }
 
     fn finish(mut self) -> Result<(), String> {
         // A render that produced no frames still writes a valid empty stream.
         if !self.written {
-            let stream = encode_stream(&[], self.options, self.channels, self.sample_rate)?;
-            let mut sink = flacenc::bitsink::ByteSink::new();
-            stream
-                .write(&mut sink)
-                .map_err(|error| format!("FLAC bitstream: {error}"))?;
-            self.file
-                .write_all(sink.as_slice())
-                .map_err(|error| format!("{}: {error}", self.path.display()))?;
+            self.write(&[])?;
         }
         self.file
             .into_inner()
@@ -115,24 +91,130 @@ impl AudioEncoder for FlacEncoder {
     }
 }
 
-/// Encode one interleaved integer mix into a FLAC stream.
+impl FlacEncoder {
+    pub(super) fn write_with_checkpoint(
+        &mut self,
+        interleaved_f32: &[f32],
+        checkpoint: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.written {
+            return Err(format!(
+                "{}: the FLAC encoder writes one stream per file; the whole mix must arrive in one call",
+                self.path.display()
+            ));
+        }
+        self.written = true;
+        let stream = encode_stream(
+            interleaved_f32,
+            self.options,
+            self.channels,
+            self.sample_rate,
+            checkpoint,
+        )?;
+        let mut sink = flacenc::bitsink::ByteSink::new();
+        checkpoint()?;
+        // Write the finalized STREAMINFO followed by the same frames in order.
+        // FLAC frames are byte-aligned, so one sink can be reused for each frame.
+        flacenc::component::Stream::with_stream_info(stream.stream_info().clone())
+            .write(&mut sink)
+            .map_err(|error| format!("FLAC bitstream: {error}"))?;
+        self.write_bytes(sink.as_slice())?;
+        for index in 0..stream.frame_count() {
+            checkpoint()?;
+            sink.clear();
+            stream
+                .frame(index)
+                .expect("index is within the FLAC stream")
+                .write(&mut sink)
+                .map_err(|error| format!("FLAC bitstream: {error}"))?;
+            self.write_bytes(sink.as_slice())?;
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.file
+            .write_all(bytes)
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+}
+
+struct FlacSource<'a> {
+    remaining: &'a [f32],
+    frames: usize,
+    channels: usize,
+    depth: SampleFormat,
+    sample_rate: usize,
+    block: Vec<i32>,
+    checkpoint: &'a dyn Fn() -> Result<(), String>,
+    stopped: Option<String>,
+}
+
+impl Source for FlacSource<'_> {
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    fn bits_per_sample(&self) -> usize {
+        usize::from(self.depth.bits_per_sample())
+    }
+
+    fn sample_rate(&self) -> usize {
+        self.sample_rate
+    }
+
+    fn read_samples<F: Fill>(
+        &mut self,
+        block_size: usize,
+        dest: &mut F,
+    ) -> Result<usize, SourceError> {
+        if let Err(error) = (self.checkpoint)() {
+            self.stopped = Some(error);
+            return Err(SourceError::from_unknown());
+        }
+        let count = self.remaining.len().min(block_size * self.channels);
+        let block = &self.remaining[..count];
+        self.block.clear();
+        self.block
+            .extend(block.iter().map(|sample| quantise(*sample, self.depth)));
+        dest.fill_interleaved(&self.block)?;
+        let frames = count / self.channels;
+        self.remaining = &self.remaining[frames * self.channels..];
+        Ok(frames)
+    }
+
+    fn len_hint(&self) -> Option<usize> {
+        Some(self.frames)
+    }
+}
+
+/// Encode one interleaved mix with cancellation between FLAC frames.
 fn encode_stream(
-    samples: &[i32],
+    samples: &[f32],
     options: FlacOptions,
     channels: usize,
     sample_rate: u32,
+    checkpoint: &dyn Fn() -> Result<(), String>,
 ) -> Result<flacenc::component::Stream, String> {
     let config = config_for(options.level)
         .into_verified()
         .map_err(|(_, error)| format!("FLAC encoder configuration: {error}"))?;
-    let source = flacenc::source::MemSource::from_samples(
-        samples,
+    let mut source = FlacSource {
+        remaining: samples,
+        frames: samples.len() / channels,
         channels,
-        usize::from(options.depth.bits_per_sample()),
-        sample_rate as usize,
-    );
-    let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|error| format!("FLAC encoding failed: {error}"))?;
+        depth: options.depth,
+        sample_rate: sample_rate as usize,
+        block: Vec::with_capacity(config.block_size * channels),
+        checkpoint,
+        stopped: None,
+    };
+    let result = flacenc::encode_with_fixed_block_size(&config, &mut source, config.block_size);
+    let mut stream = result.map_err(|error| {
+        source
+            .stopped
+            .unwrap_or_else(|| format!("FLAC encoding failed: {error}"))
+    })?;
     // Every frame uses the frame-number sequence, so the stream is fixed-block
     // even when the last frame is short. The encoder lowers the minimum to the
     // short frame; a strict reader then sees a variable-block stream carrying
@@ -318,6 +400,37 @@ mod tests {
     }
 
     #[test]
+    fn frame_by_frame_output_matches_the_full_stream_bitstream() {
+        for level in [0, 5, 8] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("mix.flac");
+            let spec = spec(SampleFormat::I24, level);
+            let mix = mix();
+            let quantised: Vec<_> = mix
+                .iter()
+                .map(|&sample| quantise(sample, spec.flac.depth))
+                .collect();
+            let config = config_for(level).into_verified().unwrap();
+            let source = flacenc::source::MemSource::from_samples(&quantised, 2, 24, RATE as usize);
+            let mut stream =
+                flacenc::encode_with_fixed_block_size(&config, source, config.block_size).unwrap();
+            stream
+                .stream_info_mut()
+                .set_block_sizes(config.block_size, config.block_size)
+                .unwrap();
+            let mut reference = flacenc::bitsink::ByteSink::new();
+            stream.write(&mut reference).unwrap();
+
+            encode_to_file(&path, &spec, &mix).unwrap();
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                reference.as_slice(),
+                "level {level}"
+            );
+        }
+    }
+
+    #[test]
     fn the_streaminfo_state_and_the_frame_count_match_the_mix() {
         let mix = mix();
         let options = FlacOptions {
@@ -325,11 +438,7 @@ mod tests {
             level: 5,
         };
         let config = config_for(options.level);
-        let samples: Vec<i32> = mix
-            .iter()
-            .map(|sample| quantise(*sample, SampleFormat::I24))
-            .collect();
-        let stream = encode_stream(&samples, options, 2, RATE).expect("the stream encodes");
+        let stream = encode_stream(&mix, options, 2, RATE, &|| Ok(())).expect("the stream encodes");
         let mut sink = flacenc::bitsink::ByteSink::new();
         stream.write(&mut sink).unwrap();
         assert_eq!(

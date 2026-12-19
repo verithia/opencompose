@@ -116,7 +116,7 @@ pub fn render_stems_to_files(
         ));
     };
     let publication = receipt.map_err(|error| {
-        if render_cancel::stopped(cancel.as_ref()) {
+        if error == render_cancel::CANCELLED_MESSAGE {
             RenderError::Cancelled
         } else {
             RenderError::Message(error)

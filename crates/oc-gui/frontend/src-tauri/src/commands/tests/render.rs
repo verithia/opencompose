@@ -2005,6 +2005,7 @@ fn the_dialog_options_reach_the_written_file() {
     let dir = output_dir("dialog-options");
     let output = dir.join("mix.wav");
     let request = RenderAudioRequest {
+        export_id: None,
         scope: ExportScope::Mix,
         output_path: Some(output.display().to_string()),
         directory: None,
@@ -2083,6 +2084,7 @@ fn a_float_export_above_full_scale_is_not_reported_as_clipped() {
     let render = |depth: SampleFormat, name: &str| {
         let output = dir.join(name);
         let request = RenderAudioRequest {
+            export_id: None,
             scope: ExportScope::Mix,
             output_path: Some(output.display().to_string()),
             directory: None,
@@ -2134,6 +2136,7 @@ fn a_flac_export_writes_a_lossless_file_at_the_chosen_depth() {
     let dir = output_dir("flac-options");
     let output = dir.join("mix.flac");
     let request = RenderAudioRequest {
+        export_id: None,
         scope: ExportScope::Mix,
         output_path: Some(output.display().to_string()),
         directory: None,
@@ -2179,6 +2182,7 @@ fn an_mp3_export_writes_an_mp3_file_at_the_chosen_bitrate() {
     let dir = output_dir("mp3-options");
     let output = dir.join("mix.mp3");
     let request = RenderAudioRequest {
+        export_id: None,
         scope: ExportScope::Mix,
         output_path: Some(output.display().to_string()),
         directory: None,
@@ -2235,6 +2239,7 @@ fn conflicting_mp3_rate_options_refuse_before_replacing_the_mix() {
     let result = tauri::async_runtime::block_on(crate::commands::render::render_mix_off_thread(
         &state,
         RenderAudioRequest {
+            export_id: None,
             scope: ExportScope::Mix,
             output_path: Some(output.display().to_string()),
             directory: None,
@@ -2420,7 +2425,7 @@ fn a_cancelled_flac_export_leaves_no_file() {
         "the staged file is FLAC"
     );
 
-    state.request_export_cancel();
+    state.request_export_cancel(None);
     let checkpoint = crate::commands::render::cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
     assert!(matches!(
@@ -2453,28 +2458,21 @@ fn two_exports_have_independent_cancel_tokens() {
     use crate::commands::render::{ExportOverrides, capture_offline_snapshot};
 
     let state = render_state();
-    let first = capture_offline_snapshot(&state, None, &ExportOverrides::default())
-        .unwrap()
-        .cancel
-        .expect("the export claims a token");
-    let second = capture_offline_snapshot(&state, None, &ExportOverrides::default())
-        .unwrap()
-        .cancel
-        .expect("the export claims a token");
+    let overrides = ExportOverrides::default();
+    let first_snapshot = capture_offline_snapshot(&state, None, &overrides).unwrap();
+    let first = first_snapshot.cancel.as_ref().unwrap();
+    let second_snapshot = capture_offline_snapshot(&state, None, &overrides).unwrap();
+    let second = second_snapshot.cancel.as_ref().unwrap();
 
-    state.request_export_cancel();
-
+    assert!(state.request_export_cancel(None));
     assert!(second.is_cancelled(), "the current export is cancelled");
     assert!(
         !first.is_cancelled(),
         "an earlier export keeps its own token and its staged file"
     );
 
-    // A later export starts clean even though the previous request stands.
-    let third = capture_offline_snapshot(&state, None, &ExportOverrides::default())
-        .unwrap()
-        .cancel
-        .expect("the export claims a token");
+    let third_snapshot = capture_offline_snapshot(&state, None, &overrides).unwrap();
+    let third = third_snapshot.cancel.as_ref().unwrap();
     assert!(!third.is_cancelled(), "a new export starts uncancelled");
     assert!(
         second.is_cancelled(),
@@ -2667,7 +2665,7 @@ fn a_cancelled_export_leaves_no_file_at_all() {
         .cancel
         .clone()
         .expect("the export claims a cancel token");
-    state.request_export_cancel();
+    state.request_export_cancel(None);
     let checkpoint = cancel_checkpoint(cancel);
     let error = match stage_offline_render(
         snapshot,
@@ -2722,7 +2720,7 @@ fn a_cancelled_export_leaves_no_file_at_all() {
         "{pending:?}"
     );
 
-    state.request_export_cancel();
+    state.request_export_cancel(None);
     let checkpoint = cancel_checkpoint(cancel);
     let error = checkpoint("publishing").unwrap_err();
     assert!(matches!(
@@ -2790,6 +2788,7 @@ fn disconnected_authored_track_survives_stem_exports_without_reaching_the_mix() 
     let folder = dir.path().join("dialog");
     std::fs::create_dir(&folder).unwrap();
     let request = RenderAudioRequest {
+        export_id: None,
         scope: ExportScope::Stems,
         output_path: None,
         directory: Some(folder.display().to_string()),
@@ -2855,6 +2854,7 @@ fn the_stem_set_takes_the_dialog_options_and_the_stem_name() {
     let state = render_state();
     let dir = output_dir("dialog-stems");
     let request = RenderAudioRequest {
+        export_id: None,
         scope: ExportScope::Stems,
         output_path: None,
         directory: Some(dir.display().to_string()),
