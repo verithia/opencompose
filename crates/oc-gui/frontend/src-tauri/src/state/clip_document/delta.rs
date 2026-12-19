@@ -32,6 +32,11 @@ const INVALID: &str = "Invalid clip history delta";
 type Result<T> = std::result::Result<T, String>;
 type Stamp = [u8; 32];
 
+#[cfg(test)]
+thread_local! {
+    static FRAGMENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn check_watermark(watermark: u64) -> Result<()> {
     const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
     // The desktop represents IDs as numbers. Leave room for every identity in one edit.
@@ -120,16 +125,22 @@ impl<'a> TextEdit<&'a str> {
 }
 
 impl<T: AsRef<str>> TextEdit<T> {
-    fn apply(self, text: &mut String) -> Result<()> {
+    fn checked_end(&self, text: &str, cursor: usize, limit: usize) -> Result<usize> {
         let end = self.start.checked_add(self.removed).ok_or(INVALID)?;
+        if self.start < cursor || end > limit || text.get(self.start..end).is_none() {
+            return Err(INVALID.into());
+        }
+        Ok(end)
+    }
+
+    fn apply(self, text: &mut String) -> Result<()> {
+        let end = self.checked_end(text, 0, text.len())?;
         let length = text
             .len()
             .checked_sub(self.removed)
             .and_then(|n| n.checked_add(self.insert.as_ref().len()))
             .ok_or(INVALID)?;
-        if text.get(self.start..end).is_none()
-            || length > SourceLimits::default().document.max_encoded_bytes
-        {
+        if length > SourceLimits::default().document.max_encoded_bytes {
             return Err(INVALID.into());
         }
         text.replace_range(self.start..end, self.insert.as_ref());
@@ -151,32 +162,37 @@ fn apply_text(edits: Vec<TextEdit<impl AsRef<str>>>, source: &mut String) -> Res
     let mut cursor = 0;
     let mut length = source.len();
     for edit in &edits {
-        let end = edit.start.checked_add(edit.removed).ok_or(INVALID)?;
-        if edit.start < cursor || source.get(edit.start..end).is_none() {
-            return Err(INVALID.into());
-        }
+        cursor = edit.checked_end(source, cursor, source.len())?;
         length = length
             .checked_sub(edit.removed)
             .and_then(|n| n.checked_add(edit.insert.as_ref().len()))
             .ok_or(INVALID)?;
-        cursor = end;
     }
     if length > SourceLimits::default().document.max_encoded_bytes {
         return Err(INVALID.into());
     }
-    if edits.is_empty() {
-        return Ok(());
+    if !edits.is_empty() {
+        *source = compose_text(&edits, source, 0..source.len(), length);
     }
+    Ok(())
+}
+
+/// Assemble a checked fragment directly from the borrowed source.
+fn compose_text(
+    edits: &[TextEdit<impl AsRef<str>>],
+    source: &str,
+    span: Range<usize>,
+    length: usize,
+) -> String {
     let mut text = String::with_capacity(length);
-    cursor = 0;
+    let mut cursor = span.start;
     for edit in edits {
         text.push_str(&source[cursor..edit.start]);
         text.push_str(edit.insert.as_ref());
         cursor = edit.start + edit.removed;
     }
-    text.push_str(&source[cursor..]);
-    *source = text;
-    Ok(())
+    text.push_str(&source[cursor..span.end]);
+    text
 }
 
 #[derive(Deserialize, Serialize)]
@@ -632,21 +648,18 @@ fn check_local_delta(
     let spans = proof.ranges(owner).ok_or(INVALID)?;
     let count = delta.text.len();
     let first = delta.project.first_source_edits().unwrap_or(count);
-    if count > MAX_TEXT_EDITS || first > count {
+    if count > MAX_TEXT_EDITS || first > count || (spans.len() == 1 && first != count) {
         return Err(INVALID.into());
     }
-    let mut edits = delta.text.into_iter();
+    let (left, right) = delta.text.split_at(first);
     let mut ranges = Vec::with_capacity(count);
-    let mut groups = Vec::with_capacity(spans.len());
     let (mut removed, mut added) = (0, 0);
-    for (span, count) in spans.iter().zip([first, count - first]) {
+    let mut lengths = [0; 2];
+    for ((span, edits), length) in spans.iter().zip([left, right]).zip(&mut lengths) {
         let mut cursor = span.start;
-        let mut group = Vec::with_capacity(count);
-        for mut edit in edits.by_ref().take(count) {
-            let end = edit.start.checked_add(edit.removed).ok_or(INVALID)?;
-            if edit.start < cursor || end > span.end {
-                return Err(INVALID.into());
-            }
+        let (prior_removed, prior_added) = (removed, added);
+        for edit in edits {
+            let end = edit.checked_end(source, cursor, span.end)?;
             let new_start = edit
                 .start
                 .checked_sub(removed)
@@ -655,15 +668,15 @@ fn check_local_delta(
             let new_end = new_start.checked_add(edit.insert.len()).ok_or(INVALID)?;
             ranges.push((edit.start..end, new_start..new_end));
             cursor = end;
-            edit.start -= span.start;
             removed += edit.removed;
             added = added.checked_add(edit.insert.len()).ok_or(INVALID)?;
-            group.push(edit);
         }
-        groups.push(group);
-    }
-    if edits.next().is_some() {
-        return Err(INVALID.into());
+        *length = source
+            .get(span.clone())
+            .and_then(|fragment| fragment.len().checked_sub(removed - prior_removed))
+            .and_then(|len| len.checked_add(added - prior_added))
+            .filter(|len| *len <= SourceLimits::default().document.max_encoded_bytes)
+            .ok_or(INVALID)?;
     }
     if source
         .len()
@@ -675,13 +688,15 @@ fn check_local_delta(
     }
     let fragments = spans
         .iter()
-        .zip(groups)
-        .map(|(span, group)| {
-            let mut text = source.get(span.clone()).ok_or(INVALID)?.to_owned();
-            apply_text(group, &mut text)?;
-            Ok(text)
+        .zip([left, right])
+        .zip(lengths)
+        .map(|((span, edits), length)| {
+            let text = compose_text(edits, source, span.clone(), length);
+            #[cfg(test)]
+            FRAGMENT_BYTES.set(FRAGMENT_BYTES.get() + text.len());
+            text
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     let placement = delta.project.single_placement();
     let staged = delta.project.stage(project)?;
     let next = proof

@@ -388,10 +388,29 @@ fn same_clip_content(a: &ClipContent, b: &ClipContent) -> bool {
         _ => a == b,
     }
 }
+#[cfg(test)]
+thread_local! {
+    static INLINE_BODY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_inline_body_comparisons() -> usize {
+    INLINE_BODY_COMPARISONS.replace(0)
+}
+
+fn same_inline_clip(a: &Shared<ClipDefinition>, b: &Shared<ClipDefinition>) -> bool {
+    if Shared::ptr_eq(a, b) {
+        return true;
+    }
+    #[cfg(test)]
+    INLINE_BODY_COMPARISONS.set(INLINE_BODY_COMPARISONS.get() + 1);
+    same_clip(a, b)
+}
+
 pub(crate) fn same_placement(a: &Placement, b: &Placement) -> bool {
     same_placement_header(a, b)
         && match (&a.content, &b.content) {
-            (PlacedContent::Inline(a), PlacedContent::Inline(b)) => same_clip(a, b),
+            (PlacedContent::Inline(a), PlacedContent::Inline(b)) => same_inline_clip(a, b),
             _ => a.content == b.content,
         }
 }
@@ -722,7 +741,7 @@ impl PlacementEdit {
     fn between(a: &Placement, b: &Placement) -> Self {
         let body = match (&a.content, &b.content) {
             (PlacedContent::Inline(a), PlacedContent::Inline(b)) => {
-                (!same_clip(a, b)).then(|| PlacementBody::Inline(ClipEdit::between(a, b)))
+                (!same_inline_clip(a, b)).then(|| PlacementBody::Inline(ClipEdit::between(a, b)))
             }
             (a, b) => (a != b).then(|| PlacementBody::Replace(b.clone())),
         };

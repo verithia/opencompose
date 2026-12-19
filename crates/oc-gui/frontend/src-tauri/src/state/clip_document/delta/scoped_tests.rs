@@ -472,3 +472,125 @@ fn cross_track_history_reuses_intervening_declarations_in_both_directions() {
         assert_eq!((&typed, text.as_str()), b);
     }
 }
+
+#[test]
+fn scoped_distant_edits_materialize_only_the_replacement_owner() {
+    let retained = "    D4 q // retained 🎵 source\r\n".repeat(256);
+    let previous_notes = format!("    C4 q // old 🎸\r\n{retained}    E4 q\r\n");
+    let next_notes = format!("    F4 q // 変更 🎹\r\n{retained}    G4 q // new tail\r\n");
+    let source = fixture().replace("    C4 q\r\n", &previous_notes);
+    let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let (next, _) = refresh(&initial, &previous_notes, &next_notes);
+    let owner = EditOwner::Clip(0);
+    let before = (initial.project(), initial.text());
+    let after = (next.project(), next.text());
+    let original = Proof::new(before.0, &initial).unwrap();
+    let revised = original.revise(after.0, &initial, &next, owner).unwrap();
+    let ranges = source_edits(before.1, after.1);
+    assert!(ranges.len() >= 2);
+    let EncodedPair {
+        forward, inverse, ..
+    } = local_pair(
+        before,
+        after,
+        &ranges,
+        owner,
+        (&original, &revised),
+        PairMode::Journal,
+    )
+    .unwrap()
+    .unwrap();
+    let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
+    let mut cached = Some(original.clone());
+
+    FRAGMENT_BYTES.set(0);
+    let mut bad = decode_local(&forward).unwrap();
+    bad.text[0].start = before.1.find("old 🎸").unwrap() + "old ".len() + 1;
+    assert!(check_local_delta(bad, &typed, &text, &original).is_err());
+
+    let mut bad = decode_local(&forward).unwrap();
+    bad.text.resize_with(MAX_TEXT_EDITS + 1, || TextEdit {
+        start: 0,
+        removed: 0,
+        insert: String::new(),
+    });
+    assert!(check_local_delta(bad, &typed, &text, &original).is_err());
+
+    let mut stale = typed.clone();
+    stale.clips[0].make_mut().color = Some("blue".into());
+    assert_eq!(
+        apply_cached(&forward, &mut stale, &mut text, &mut cached).unwrap_err(),
+        "Clip history base changed"
+    );
+    assert_eq!(text, before.1);
+    assert_eq!(FRAGMENT_BYTES.replace(0), 0);
+
+    let hint = apply_cached(&forward, &mut typed, &mut text, &mut cached)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint.ranges, ranges);
+    assert_eq!((&typed, text.as_str()), after);
+    assert_eq!(
+        FRAGMENT_BYTES.replace(0),
+        revised.range(owner).unwrap().len()
+    );
+    apply_cached(&inverse, &mut typed, &mut text, &mut cached).unwrap();
+    assert_eq!((&typed, text.as_str()), before);
+    assert_eq!(
+        FRAGMENT_BYTES.replace(0),
+        original.range(owner).unwrap().len()
+    );
+}
+
+#[test]
+fn scoped_placement_history_skips_retained_inline_bodies() {
+    let neighbor = format!(
+        "  @clip neighbor [8 - 12]\r\n    - pad | preset: p\r\n{}",
+        "      G4 q // retained sibling 🎵\r\n".repeat(2_000)
+    );
+    let source = fixture().replace("// exact tail", &format!("{neighbor}// exact tail"));
+    let initial = OwnedEditSession::open(&source, Default::default()).unwrap();
+    let (reader, ranges) = refresh(&initial, "[0 - 4]", "[1 - 5]");
+    let mut next = initial.project().clone();
+    next.tracks[1].make_mut().placements[0].pass =
+        reader.project().tracks[1].placements[0].pass.clone();
+    let owner = EditOwner::Track(1);
+    let before = (initial.project(), initial.text());
+    let after = (&next, reader.text());
+    let original = Proof::new(before.0, &initial).unwrap();
+    let revised = original.revise(after.0, &initial, &reader, owner).unwrap();
+
+    subtrees::take_inline_body_comparisons();
+    let EncodedPair {
+        forward, inverse, ..
+    } = local_pair(
+        before,
+        after,
+        &ranges,
+        owner,
+        (&original, &revised),
+        PairMode::Journal,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(subtrees::take_inline_body_comparisons(), 0);
+
+    let (mut typed, mut text) = (before.0.clone(), before.1.to_owned());
+    let mut cached = Some(original);
+    for (bytes, expected) in [(&forward, after), (&inverse, before)] {
+        let hint = apply_cached(bytes, &mut typed, &mut text, &mut cached)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hint.placement_slot, Some(0));
+        assert_eq!((&typed, text.as_str()), expected);
+    }
+    assert_eq!(subtrees::take_inline_body_comparisons(), 0);
+
+    let detached_source = source.replacen("G4 q", "D4 q", 1);
+    let detached = OwnedEditSession::open(&detached_source, Default::default()).unwrap();
+    assert!(!same_placement(
+        &before.0.tracks[1].placements[1],
+        &detached.project().tracks[1].placements[1],
+    ));
+    assert_eq!(subtrees::take_inline_body_comparisons(), 1);
+}
