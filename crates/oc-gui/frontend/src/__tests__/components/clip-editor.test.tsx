@@ -1833,6 +1833,70 @@ it("discards stale drags and resizes the gate without changing onset or pitch", 
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
 
+it.each(["move", "resize"] as const)("avoids a layout read when an in-view pointer %s settles", async change => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  const viewport = key.closest<HTMLElement>(".ce-roll")!;
+  const height = vi.fn(() => 100);
+  Object.defineProperties(viewport, { clientHeight: { get: height }, clientWidth: { value: 400 } });
+  fireEvent.click(key);
+  expect(height).toHaveBeenCalledTimes(1);
+  height.mockClear();
+
+  const reply = fixture(2);
+  const hit = reply.authored.project.clips[0].content.Instrument.instruments[1].events[0];
+  if (!("Hits" in hit.kind)) throw new Error("Expected a kit hit");
+  if (change === "move") Object.assign(hit, {
+    position: { exact: { musical: { num: 1, den: 2 } } },
+  });
+  else hit.kind.Hits.performance = { ...hit.kind.Hits.performance, duration: { num: 1, den: 1 } };
+  invokeMock.mockResolvedValueOnce(reply);
+  const down = { pointerId: 1, button: 0, clientX: 46, clientY: 10 };
+  const release = { pointerId: 1, clientX: 96, clientY: 10 };
+  fireEvent.pointerDown(change === "resize" ? key.querySelector(".ce-resize")! : key, down);
+  fireEvent.pointerMove(window, release);
+  fireEvent.pointerUp(window, release);
+  expect(edits()).toHaveLength(1);
+  await waitFor(() => expect(store.documentRevision()).toBe(2));
+  expect(key).toHaveAttribute("aria-pressed", "true");
+  expect(height).not.toHaveBeenCalled();
+
+  viewport.scrollTop = 120;
+  fireEvent.keyDown(key, { key: "Home" });
+  expect(height).toHaveBeenCalledTimes(1);
+  expect(viewport.scrollTop).toBe(0);
+});
+
+it.each(["key", "time"] as const)("reveals an off-screen same-ID note after an accepted keyboard %s shift", async kind => {
+  render(() => <ClipEditor />);
+  const { key } = drumsBoard();
+  const viewport = key.closest<HTMLElement>(".ce-roll")!;
+  const height = vi.fn(() => 100);
+  Object.defineProperties(viewport, { clientHeight: { get: height }, clientWidth: { value: 100 } });
+  Object.defineProperties(key, {
+    offsetTop: { get: () => store.documentRevision() === 2 && kind === "key" ? 180 : 0 },
+    offsetLeft: { get: () => store.documentRevision() === 2 && kind === "time" ? 180 : 0 },
+    offsetHeight: { value: 20 }, offsetWidth: { value: 20 },
+  });
+  fireEvent.click(key);
+  height.mockClear();
+
+  const reply = fixture(2);
+  const hit = reply.authored.project.clips[0].content.Instrument.instruments[1].events[0];
+  if (!("Hits" in hit.kind)) throw new Error("Expected a kit hit");
+  if (kind === "key") hit.kind.Hits.pads = ["Hat"];
+  else Object.assign(hit, { position: { exact: { musical: { num: 1, den: 4 } } } });
+  let publish!: (snapshot: ReturnType<typeof fixture>) => void;
+  invokeMock.mockImplementationOnce(() => new Promise(resolve => { publish = resolve; }));
+  fireEvent.keyDown(key, { key: kind === "key" ? "ArrowDown" : "ArrowRight", shiftKey: kind === "time" });
+  expect(edits()).toHaveLength(1);
+  expect(height).not.toHaveBeenCalled();
+  publish(reply);
+  await waitFor(() => expect(height).toHaveBeenCalledTimes(1));
+  expect(key).toHaveAttribute("aria-pressed", "true");
+  expect(kind === "key" ? viewport.scrollTop : viewport.scrollLeft).toBeGreaterThan(100);
+});
+
 it("inserts mapped kit notes as pitches and keeps pad names on the grid", async () => {
   const snap = fixture(2);
   const drums = snap.authored.project.clips[0].content.Instrument.instruments[1];

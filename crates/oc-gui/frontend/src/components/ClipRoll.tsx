@@ -305,18 +305,26 @@ export function ClipRoll(props: Props) {
     cancel?.();
     for (const job of queue.splice(0)) job.done(false);
   });
-  createEffect(() => {
-    const note = selected();
-    // Empty parts open at the same pad or pitch as Insert.
-    const row = note ? undefined : roll().indices.get(defaultLane());
-    if (!note && row == null) return;
+  // Auto-reveal follows the note identity, not its current geometry. When
+  // no note is selected, the insertion lane defines the initial scroll.
+  const revealNote = createMemo(() => selected() ? selectedKey() : undefined);
+  const revealLane = createMemo(() => revealNote() === undefined ? roll().indices.get(defaultLane()) : undefined);
+  const revealPart = createMemo(() => props.part.id);
+  let revealObserver: ResizeObserver | undefined;
+  function stopReveal() {
+    revealObserver?.disconnect();
+    revealObserver = undefined;
+  }
+  function revealTarget(key: string | undefined, row?: number) {
+    stopReveal();
+    if (key === undefined && row == null) return;
     const reveal = () => {
       const height = viewport.clientHeight, width = viewport.clientWidth - grid.offsetLeft;
       if (height <= 0 || width <= 0) return false;
       const target = row == null ? active() : lanes.children.item(row);
       if (!(target instanceof HTMLElement)) return false;
-      const top = target.offsetTop, left = note ? target.offsetLeft : 0;
-      const span = note ? target.offsetWidth : 0;
+      const top = target.offsetTop, left = key === undefined ? 0 : target.offsetLeft;
+      const span = key === undefined ? 0 : target.offsetWidth;
       if (top < viewport.scrollTop || top + target.offsetHeight > viewport.scrollTop + height)
         viewport.scrollTop = Math.max(0, top - Math.max(0, height - target.offsetHeight) / 2);
       if (left < viewport.scrollLeft || left + span > viewport.scrollLeft + width)
@@ -326,17 +334,23 @@ export function ClipRoll(props: Props) {
     // In the compact editor a part can change while the roll is display:none.
     // Wait for its first usable layout only. Later resizes respect manual scroll.
     if (reveal() || typeof ResizeObserver === "undefined") return;
-    let waiting = true;
     const observer = new ResizeObserver(() => {
-      if (waiting && reveal()) stop();
+      if (revealObserver === observer && reveal()) stopReveal();
     });
-    function stop() {
-      waiting = false;
-      observer.disconnect();
-    }
+    revealObserver = observer;
     observer.observe(viewport);
-    onCleanup(stop);
-  });
+  }
+  onCleanup(stopReveal);
+  createEffect(on([revealNote, revealLane, revealPart, generation], ([key, row]) => revealTarget(key, row)));
+
+  function navigateTo(note: Note) {
+    const key = soundKey(note);
+    const alreadySelected = key === revealNote();
+    select(note);
+    focusNote();
+    // Home or End can deliberately reveal an already selected note.
+    if (alreadySelected) revealTarget(key);
+  }
   // Authored order survives occurrence isolation even when identities change.
   // A split leaves the untouched members before the moved members. Follow
   // actual published group sizes, including unsplit pitch-only gestures.
@@ -523,9 +537,12 @@ export function ClipRoll(props: Props) {
     if (!notes.length || editBlocked()) return;
     const division = gridDivision(), den = BigInt(division);
     const later = resolve(notes);
+    const key = revealNote(), editGeneration = generation(), part = revealPart();
+    let before: Note | undefined;
     void submit(() => {
       const current = later();
       if (!current) return;
+      if (kind !== "velocity" && key !== undefined) before = current.find(note => soundKey(note) === key);
       const { lanes, indices } = roll();
       if (kind === "key") {
         const edits = [];
@@ -547,6 +564,14 @@ export function ClipRoll(props: Props) {
       const delta = combineQuarters({ num: BigInt(Math.round(target * division)), den }, anchor.exactStart, -1n);
       if (!delta.num || current.some(n => n.start + Number(delta.num) / Number(delta.den) < -1e-9)) return;
       return settle(current.map(note => ({ note, patch: { start: quarterText(combineQuarters(note.exactStart, delta), den) } })));
+    }).then(ok => {
+      // Keyboard motion follows the selected note after publication. A new
+      // selection or part already has its own reveal, and pointer edits do
+      // not take this path.
+      if (!ok || !before || editGeneration !== generation() || part !== revealPart() || !viewport.isConnected) return;
+      const after = selected();
+      if (after && soundKey(after) === key && (before.lane !== after.lane || before.start !== after.start))
+        revealTarget(key);
     });
   }
   function copy(picked: Note[]) {
@@ -622,10 +647,7 @@ export function ClipRoll(props: Props) {
     } else if (key === "Insert") beginInsert();
     else if (!editKey(event, note)) {
       const next = key === "Home" ? 0 : key === "End" ? notes.length - 1 : index + direction;
-      if (notes[next]) {
-        select(notes[next]);
-        focusNote();
-      }
+      if (notes[next]) navigateTo(notes[next]);
     }
   }
   function cell(x: number, y: number) {
@@ -663,8 +685,7 @@ export function ClipRoll(props: Props) {
       const notes = roll().notes;
       const edge = e.key === "Home" || e.key === "ArrowRight" ? notes[0] : e.key === "End" || e.key === "ArrowLeft" ? notes.at(-1) : undefined;
       if (command || e.altKey || e.shiftKey || e.target !== grid || !edge) return;
-      select(edge);
-      focusNote();
+      navigateTo(edge);
     }
     e.stopPropagation();
     e.preventDefault();
