@@ -31,6 +31,55 @@ fn staged(input: &Candidate, edit: LabelEdit) -> Candidate {
 }
 
 #[test]
+fn installed_clip_rename_reuses_the_original_parser_index_and_verifies_the_result() {
+    use oc_dsl::probe;
+
+    let source = SONG.replace('\n', "\r\n");
+    let input = Candidate::parse(source.clone()).unwrap();
+    let clip = input.document.project.clips[0].id;
+    let edit = LabelEdit::ClipName {
+        id: clip,
+        name: "Bridge | 1".into(),
+    };
+    let renamed = source
+        .replace("@clip song", r#"@clip "Bridge | 1""#)
+        .replace("clip: song", r#"clip: "Bridge | 1""#);
+    let work = probe::scope();
+    for (source, expected, session, parses) in [
+        (
+            source.clone(),
+            renamed.clone(),
+            input.document.session.as_ref(),
+            2,
+        ),
+        (source.clone(), renamed.clone(), None, 3),
+        (
+            format!("// new source prefix\r\n{source}"),
+            format!("// new source prefix\r\n{renamed}"),
+            input.document.session.as_ref(),
+            3,
+        ),
+    ] {
+        let next = edit
+            .stage(input.document.project.clone(), &source, session)
+            .unwrap()
+            .unwrap();
+        if probe::ENABLED {
+            let counts = work.take();
+            assert_eq!(counts.parses, parses, "{counts:?}");
+        }
+        assert_eq!(next.source.as_str(), expected.as_str());
+        assert_eq!(next.document.project.clips[0].id, clip);
+        let parsed = oc_dsl::authored::parse_document(&next.source).unwrap();
+        assert_eq!(
+            oc_dsl::authored::serialize(&parsed.project),
+            oc_dsl::authored::serialize(&next.document.project)
+        );
+        work.take();
+    }
+}
+
+#[test]
 fn oversized_label_input_is_refused_before_staging() {
     let song = Candidate::parse(SONG.into()).unwrap();
     let id = song.document.project.tracks[0].id;

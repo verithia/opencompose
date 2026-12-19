@@ -64,6 +64,127 @@ impl DefinitionSlot {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClipMixSlot {
+    Main(usize),
+    Output(usize),
+    Sample,
+}
+
+#[derive(Clone, Copy)]
+enum RouteOwner {
+    Bus(usize),
+    Clip(DefinitionSlot, ClipMixSlot),
+}
+
+impl RouteOwner {
+    fn mix_mut(self, project: &mut Project) -> Option<&mut OutputMix> {
+        match self {
+            Self::Bus(bus) => Some(&mut project.buses.get_mut(bus)?.make_mut().mix),
+            Self::Clip(slot, output) => match (&mut slot.get_mut(project)?.content, output) {
+                (ClipContent::Instrument(clip), ClipMixSlot::Main(i)) => {
+                    clip.instruments.get_mut(i)?.main_mix.as_mut()
+                }
+                (ClipContent::Instrument(clip), ClipMixSlot::Output(i)) => {
+                    Some(&mut clip.outputs.get_mut(i)?.mix)
+                }
+                (ClipContent::Sample(clip), ClipMixSlot::Sample) => Some(&mut clip.mix),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RouteSlot {
+    owner: RouteOwner,
+    index: usize,
+}
+
+impl RouteSlot {
+    fn get_mut(self, project: &mut Project) -> Option<&mut Route> {
+        let AuthoredRoutes::Explicit(routes) = &mut self.owner.mix_mut(project)?.routes else {
+            return None;
+        };
+        routes.get_mut(self.index)
+    }
+
+    fn visit_mix(owner: RouteOwner, mix: &OutputMix, visit: &mut impl FnMut(Self, &Route)) {
+        if let AuthoredRoutes::Explicit(routes) = &mix.routes {
+            for (index, route) in routes.iter().enumerate() {
+                visit(Self { owner, index }, route);
+            }
+        }
+    }
+
+    fn visit_clip(slot: DefinitionSlot, clip: &ClipContent, visit: &mut impl FnMut(Self, &Route)) {
+        match clip {
+            ClipContent::Automation(_) => {}
+            ClipContent::Sample(clip) => {
+                Self::visit_mix(
+                    RouteOwner::Clip(slot, ClipMixSlot::Sample),
+                    &clip.mix,
+                    visit,
+                );
+            }
+            ClipContent::Instrument(clip) => {
+                for (i, instrument) in clip.instruments.iter().enumerate() {
+                    if let Some(mix) = &instrument.main_mix {
+                        Self::visit_mix(RouteOwner::Clip(slot, ClipMixSlot::Main(i)), mix, visit);
+                    }
+                }
+                for (i, output) in clip.outputs.iter().enumerate() {
+                    Self::visit_mix(
+                        RouteOwner::Clip(slot, ClipMixSlot::Output(i)),
+                        &output.mix,
+                        visit,
+                    );
+                }
+            }
+        }
+    }
+
+    fn visit_buses(project: &Project, visit: &mut impl FnMut(Self, &Route)) {
+        for (i, bus) in project.buses.iter().enumerate() {
+            Self::visit_mix(RouteOwner::Bus(i), &bus.mix, visit);
+        }
+    }
+}
+
+enum ClipReference {
+    Definition(DefinitionSlot),
+    Route(RouteSlot),
+    ControlSource(usize),
+    ControlTarget(usize, usize),
+}
+
+impl ClipReference {
+    fn symbol_mut(self, project: &mut Project) -> Option<&mut String> {
+        match self {
+            Self::Definition(slot) => match &mut slot.get_mut(project)?.content {
+                ClipContent::Automation(clip) => address_symbol(&mut clip.target),
+                ClipContent::Sample(clip) => clip.tune.as_mut()?.reference.as_mut(),
+                ClipContent::Instrument(_) => None,
+            },
+            Self::Route(slot) => match &mut slot.get_mut(project)?.destination {
+                RouteDestination::Sidechain {
+                    owner: SidechainOwner::Clip { clip, .. },
+                    ..
+                } => Some(clip),
+                _ => None,
+            },
+            Self::ControlSource(index) => {
+                let ControlTapAddress::Clip { clip, .. } =
+                    &mut project.controls.sources[index].from;
+                Some(clip)
+            }
+            Self::ControlTarget(link, index) => {
+                address_symbol(&mut project.controls.links[link].targets[index].target)
+            }
+        }
+    }
+}
+
 pub(super) fn reserve_name(bytes: &mut usize, copies: usize, new: &str) -> Result<(), RenameError> {
     let needed = copies.checked_mul(new.len()).ok_or(RenameError::Limit)?;
     *bytes = bytes.checked_sub(needed).ok_or(RenameError::Limit)?;
@@ -83,44 +204,41 @@ impl Project {
         bytes: &mut usize,
     ) -> Result<(), RenameError> {
         let revision = self.next_revision(new)?;
-        let all = || self.tracks.iter().flat_map(|track| &track.placements);
-        let old = all()
-            .find(|p| p.id == id)
-            .ok_or(RenameError::Missing)?
-            .name
-            .clone();
-        if old.as_deref() == Some(new) {
+        let (row, slot) = self.placement_slot(id).ok_or(RenameError::Missing)?;
+        let old = self.tracks[row].placements[slot].name.as_deref();
+        if old == Some(new) {
             return Ok(());
         }
-        let mut occupied = all().any(|p| p.id != id && p.name.as_deref() == Some(new));
-        let mut copies = 1;
-        self.visit_routes(|r| {
-            if let Some(RouteScope::Placement(name)) = &r.scope {
+        let mut occupied = self
+            .tracks
+            .iter()
+            .flat_map(|track| &track.placements)
+            .any(|p| p.id != id && p.name.as_deref() == Some(new));
+        let mut references = Vec::new();
+        let mut visit = |slot, route: &Route| {
+            if let Some(RouteScope::Placement(name)) = &route.scope {
                 occupied |= name == new;
-                copies += usize::from(old.as_ref() == Some(name));
+                if old == Some(name.as_str()) {
+                    references.push(slot);
+                }
             }
-        });
+        };
+        for (slot, clip) in self.definition_slots() {
+            RouteSlot::visit_clip(slot, &clip.content, &mut visit);
+        }
+        RouteSlot::visit_buses(self, &mut visit);
         if occupied {
             return Err(RenameError::Duplicate);
         }
-        reserve_name(bytes, copies, new)?;
-        for row in &mut self.tracks {
-            if row.placements.iter().any(|p| p.id == id) {
-                for p in &mut row.make_mut().placements {
-                    if p.id == id {
-                        p.name = Some(new.into())
-                    }
-                }
-            }
-        }
-        if let Some(old) = old {
-            self.visit_routes(|route| {
-                if let Some(RouteScope::Placement(symbol)) = &mut route.scope
-                    && *symbol == old
-                {
-                    new.clone_into(symbol)
-                }
-            });
+        reserve_name(bytes, 1 + references.len(), new)?;
+        self.tracks[row].make_mut().placements[slot].name = Some(new.into());
+        for slot in references {
+            let Some(RouteScope::Placement(name)) =
+                &mut slot.get_mut(self).expect("checked route slot").scope
+            else {
+                unreachable!("checked placement scope");
+            };
+            new.clone_into(name);
         }
         self.revision = revision;
         Ok(())
@@ -139,87 +257,99 @@ impl Project {
     ) -> Result<(), RenameError> {
         let revision = self.next_revision(new)?;
         let mut old = None;
-        for c in self.definitions() {
-            if c.id == id {
-                old = Some(c.name.clone())
-            } else if c.name == new {
+        for (slot, clip) in self.definition_slots() {
+            if clip.id == id {
+                old = Some((slot, clip.name.as_str()));
+            } else if clip.name == new {
                 return Err(RenameError::Duplicate);
             }
         }
-        let old = old.ok_or(RenameError::Missing)?;
+        let (definition, old) = old.ok_or(RenameError::Missing)?;
         if old == new {
             return Ok(());
         }
         // A declaration must not capture another use's unresolved symbol.
         let mut occupied = false;
-        let mut copies = 1;
-        for placement in self.tracks.iter().flat_map(|track| &track.placements) {
-            if let PlacedContent::Shared(reference) = &placement.content {
-                occupied |= reference.name == new;
-                copies += usize::from(reference.id == Some(id));
+        let mut placements = Vec::new();
+        for (row, track) in self.tracks.iter().enumerate() {
+            for (slot, placement) in track.placements.iter().enumerate() {
+                if let PlacedContent::Shared(reference) = &placement.content {
+                    occupied |= reference.name == new;
+                    if reference.id == Some(id) {
+                        placements.push((row, slot));
+                    }
+                }
             }
         }
-        self.visit_clip_references(|symbol| {
+        let mut references = Vec::new();
+        self.clip_references(|reference, symbol| {
             occupied |= symbol == new;
-            copies += usize::from(*symbol == old);
+            if symbol == old {
+                references.push(reference);
+            }
         });
         if occupied {
             return Err(RenameError::Duplicate);
         }
-        reserve_name(bytes, copies, new)?;
-        for c in self.definitions_mut() {
-            if c.id == id {
-                new.clone_into(&mut c.make_mut().name)
-            }
+        reserve_name(bytes, 1 + placements.len() + references.len(), new)?;
+        // Checked slots are stable because this edit changes names in place.
+        new.clone_into(&mut definition.get_mut(self).expect("checked clip slot").name);
+        for (row, slot) in placements {
+            let PlacedContent::Shared(reference) =
+                &mut self.tracks[row].make_mut().placements[slot].content
+            else {
+                unreachable!("checked shared clip reference");
+            };
+            new.clone_into(&mut reference.name);
         }
-        for p in self.placements_mut() {
-            if let PlacedContent::Shared(r) = &mut p.content
-                && r.id == Some(id)
-            {
-                new.clone_into(&mut r.name)
-            }
+        for reference in references {
+            new.clone_into(reference.symbol_mut(self).expect("checked clip reference"));
         }
-        self.visit_clip_references(|symbol| {
-            if *symbol == old {
-                new.clone_into(symbol)
-            }
-        });
         self.revision = revision;
         Ok(())
     }
 
-    pub(super) fn visit_clip_references(&mut self, mut visit: impl FnMut(&mut String)) {
-        for c in self.definitions_mut() {
-            if matches!(c.content, ClipContent::Instrument(_)) {
-                continue;
-            }
-            let reference = match &mut c.make_mut().content {
-                ClipContent::Automation(a) => address_symbol(&mut a.target),
-                ClipContent::Sample(s) => s.tune.as_mut().and_then(|t| t.reference.as_mut()),
-                ClipContent::Instrument(_) => None,
-            };
-            if let Some(symbol) = reference {
-                visit(symbol)
-            }
-        }
-        for source in &mut self.controls.sources {
-            let ControlTapAddress::Clip { clip, .. } = &mut source.from;
-            visit(clip)
-        }
-        for target in self.controls.links.iter_mut().flat_map(|l| &mut l.targets) {
-            if let Some(symbol) = address_symbol(&mut target.target) {
-                visit(symbol)
-            }
-        }
-        self.visit_routes(|route| {
+    pub(super) fn visit_clip_references(&self, mut visit: impl FnMut(&str)) {
+        self.clip_references(|_, name| visit(name));
+    }
+
+    fn clip_references(&self, mut visit: impl FnMut(ClipReference, &str)) {
+        fn route_ref(slot: RouteSlot, route: &Route, visit: &mut impl FnMut(ClipReference, &str)) {
             if let RouteDestination::Sidechain {
                 owner: SidechainOwner::Clip { clip, .. },
                 ..
-            } = &mut route.destination
+            } = &route.destination
             {
-                visit(clip)
+                visit(ClipReference::Route(slot), clip);
             }
-        });
+        }
+        for (slot, definition) in self.definition_slots() {
+            let name = match &definition.content {
+                ClipContent::Automation(clip) => clip.target.clip_name(),
+                ClipContent::Sample(clip) => {
+                    clip.tune.as_ref().and_then(|t| t.reference.as_deref())
+                }
+                ClipContent::Instrument(_) => None,
+            };
+            if let Some(name) = name {
+                visit(ClipReference::Definition(slot), name);
+            }
+            RouteSlot::visit_clip(slot, &definition.content, &mut |slot, route| {
+                route_ref(slot, route, &mut visit);
+            });
+        }
+        RouteSlot::visit_buses(self, &mut |slot, route| route_ref(slot, route, &mut visit));
+        for (i, source) in self.controls.sources.iter().enumerate() {
+            let ControlTapAddress::Clip { clip, .. } = &source.from;
+            visit(ClipReference::ControlSource(i), clip);
+        }
+        for (i, link) in self.controls.links.iter().enumerate() {
+            for (j, target) in link.targets.iter().enumerate() {
+                if let Some(clip) = target.target.clip_name() {
+                    visit(ClipReference::ControlTarget(i, j), clip);
+                }
+            }
+        }
     }
 
     fn next_revision(&self, name: &str) -> Result<u64, RenameError> {
@@ -234,16 +364,33 @@ impl Project {
     }
 
     pub(super) fn definition_handles(&self) -> impl Iterator<Item = &Shared<ClipDefinition>> {
-        self.clips.iter().chain(
-            self.tracks
-                .iter()
-                .flat_map(|t| &t.placements)
-                .filter_map(|p| match &p.content {
-                    PlacedContent::Inline(c) => Some(c),
-                    _ => None,
-                }),
-        )
+        self.definition_slots().map(|(_, clip)| clip)
     }
+
+    fn definition_slots(&self) -> impl Iterator<Item = (DefinitionSlot, &Shared<ClipDefinition>)> {
+        self.clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| (DefinitionSlot::TopLevel { index, id: clip.id }, clip))
+            .chain(self.tracks.iter().enumerate().flat_map(|(row, track)| {
+                track
+                    .placements
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(slot, placement)| match &placement.content {
+                        PlacedContent::Inline(clip) => Some((
+                            DefinitionSlot::Inline {
+                                row,
+                                slot,
+                                id: clip.id,
+                            },
+                            clip,
+                        )),
+                        _ => None,
+                    })
+            }))
+    }
+
     /// Every definition handle. Copying happens only where a caller
     /// writes, but reaching an inline definition copies its track row.
     pub(super) fn definitions_mut(&mut self) -> impl Iterator<Item = &mut Shared<ClipDefinition>> {
@@ -328,12 +475,6 @@ impl Project {
         definition.get_mut(self)
     }
 
-    /// Every placement. Each track row is copied if another project shares it.
-    pub(super) fn placements_mut(&mut self) -> impl Iterator<Item = &mut Placement> {
-        self.tracks
-            .iter_mut()
-            .flat_map(|t| &mut t.make_mut().placements)
-    }
     pub(super) fn visit_routes(&mut self, mut visit: impl FnMut(&mut Route)) {
         self.route_lists(|routes| routes.iter_mut().for_each(&mut visit))
     }

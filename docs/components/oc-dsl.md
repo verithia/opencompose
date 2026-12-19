@@ -101,6 +101,14 @@ The crate owns the [clip language](../manual/dsl.md), editing operations and the
   `probe` counts whole-document parses, validations, walks, copies, renders,
   lowerings, rebuilt performances and checked score tracks in debug builds
   so tests can bound an edit's work.
+- **Clip renaming.** `Project::rename_clip` reads declaration and placement
+  slots, sidechain routes, tuning references, automation targets and control
+  links before changing the document. It rejects duplicate names, capture
+  of unresolved uses and excessive name expansion. The apply pass changes
+  only the recorded slots, so unrelated tracks, clips and buses retain
+  their shared handles. Placement renaming uses the same route walker to
+  locate sends scoped to that placement. Reference discovery still spans
+  the document.
 - **Reused lowering.** `Checked::reusing` hands `prepare` the instrument
   performances an earlier preparation built. A performance is reused only
   when its placement values and exact pass, clip and preset handles and

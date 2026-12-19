@@ -1,8 +1,8 @@
 //! A label edit preserves declaration order. Pair the original and canonical
 //! owners by ordinal, using each parser's IDs only in its own source map.
 use super::{
-    ClipContent, Issue, Line, Patch, dependencies, insert, line, missing, parse_document,
-    render_splices, track_block,
+    ClipContent, Issue, Line, Patch, dependencies, insert, line, missing, render_splices,
+    track_block,
 };
 use oc_dsl::authored::{Document, PlacedContent, scan_source};
 
@@ -56,8 +56,8 @@ pub(crate) fn track_metadata(
     super::SourcePatch::new(source, changes).ok_or_else(missing)
 }
 
-pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> {
-    let old = parse_document(source)?;
+pub(crate) fn labels(old: &Document<'_>, new: &Document<'_>) -> Result<String, Issue> {
+    let source = old.source.text;
     let canonical = new.source.text;
     let mut changes = Vec::new();
     let mut renamed_placement = None;
@@ -71,7 +71,7 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
             if !renamed && p.name == q.name {
                 continue;
             }
-            let a = line(&old, p.id.0)?;
+            let a = line(old, p.id.0)?;
             let b = line(new, q.id.0)?;
             if renamed {
                 let (symbol, _) = a.placement_tokens().ok_or_else(missing)?;
@@ -93,7 +93,7 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
         }
     }
     for (c, d) in old.project.definitions().zip(new.project.definitions()) {
-        let a = line(&old, c.id.0)?;
+        let a = line(old, c.id.0)?;
         let b = line(new, d.id.0)?;
         if c.name != d.name {
             let name = |row: &Line<'_>| {
@@ -142,7 +142,7 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
         .zip(&new.project.placement_groups)
     {
         if renamed_placement.is_some_and(|id| g.members.contains(&id)) {
-            let a = line(&old, g.id.0)?;
+            let a = line(old, g.id.0)?;
             let b = line(new, h.id.0)?;
             changes.push(property(a, b, "members", canonical)?);
         }
@@ -190,6 +190,6 @@ pub(crate) fn labels(source: &str, new: &Document<'_>) -> Result<String, Issue> 
             }
         }
     }
-    dependencies(&old, new, &mut changes)?;
+    dependencies(old, new, &mut changes)?;
     render_splices(source, changes)
 }

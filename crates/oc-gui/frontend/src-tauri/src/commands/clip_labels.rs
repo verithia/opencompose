@@ -11,7 +11,7 @@ use crate::state::{
         splice::{labels, track_metadata},
     },
 };
-use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId};
+use oc_dsl::authored::{ClipId, PlacementId, Project, RenameError, TrackId, parse_document};
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -157,8 +157,13 @@ fn stage_label(
     edit: impl FnOnce(&mut Project) -> Result<(bool, Option<usize>), Issue>,
 ) -> Result<Option<Candidate>, Issue> {
     let revision = project.revision;
-    let session =
-        session.filter(|s| s.readback(source).is_some() && s.last_id_for(&project).is_some());
+    let (session, reader) = session
+        .and_then(|session| {
+            let reader = session.readback(source)?;
+            session.last_id_for(&project)?;
+            Some((session, reader))
+        })
+        .unzip();
     let (changed, track_index) = edit(&mut project)?;
     if !changed {
         return Ok(None);
@@ -167,7 +172,6 @@ fn stage_label(
         .checked_add(1)
         .ok_or_else(|| rename(RenameError::Revision))?;
     let candidate = if let Some(index) = track_index {
-        let reader = session.and_then(|s| s.readback(source));
         let text = track_metadata(source, reader, &project.tracks[index], index)?;
         if let Some(session) = session
             && let Some(next) = Candidate::from_subtree(
@@ -183,7 +187,15 @@ fn stage_label(
         Candidate::from_splice_reusing(project, session.map(|s| &**s), text.render(source))?
     } else {
         Candidate::from_edit_reusing(project, session.map(|s| &**s), |canonical| {
-            labels(source, canonical)
+            if let Some(reader) = reader {
+                // The reader retains its own parser IDs, independent of the edited session IDs.
+                reader
+                    .clone()
+                    .with_document(|original| labels(original, canonical))
+                    .1
+            } else {
+                labels(&parse_document(source)?, canonical)
+            }
         })?
     };
     Ok(Some(candidate))

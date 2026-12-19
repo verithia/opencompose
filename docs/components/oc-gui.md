@@ -120,6 +120,20 @@ publication check rejects a new playback gap.
 
 ## Desktop edit publications
 
+A piano roll erase can remove an event, keep a rest to advance the cursor or
+preserve a chord with fewer members. For an inferred clip, the editor uses
+`InstrumentClip::visit_event_ends` to check whether a generated rest sets the
+clip length. A successful note edit reports the sorted pre-edit indices of
+removed events as `retired_event_slots`. This lets the roll follow a surviving
+note across placement isolation when its ID changes. Selection and queued
+gestures share this mapping. A missing or ambiguous target stops the gesture.
+
+Clip renaming can affect several owners. The editor reuses the original
+syntax tree only when the installed reader matches the source and the
+session covers the project. Cold edits parse that source. Both paths check
+the rewritten source against the edited project and refresh playback because
+clip names can appear in generated track keys.
+
 `commands::clip_reply` builds `EditReply` for desktop mutations, history steps
 and attached agent updates.
 An edit can carry changed subtrees of the authored document and its playback
