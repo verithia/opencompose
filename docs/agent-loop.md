@@ -1282,7 +1282,7 @@ so a following window of the same state is a cache hit.
 
 ### Desktop export ownership
 
-The export dialog reserves a request identity before invoking `render_audio`.
+The export dialog reserves a request identity before starting the render.
 Progress and Cancel refer to that identity through preparation, rendering and
 staged encoding. Reserving an identity leaves an active export in place.
 A newer request supersedes it after successful preparation. Cancel and
