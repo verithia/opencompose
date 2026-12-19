@@ -153,6 +153,37 @@ const settled = async (revision: number) => {
   await new Promise(resolve => setTimeout(resolve));
 };
 
+it("uses one clip heading for the roll tools and exposes secondary controls through a disclosure", () => {
+  const { container, grid } = board();
+  const header = container.querySelector<HTMLElement>(".ce-heading")!;
+  expect(header.querySelector("strong")).toHaveTextContent("Theme");
+  const tools = within(header);
+  const draw = tools.getByRole("button", { name: "Draw tool" });
+  const select = tools.getByRole("button", { name: "Select tool" });
+  expect(screen.getAllByRole("button", { name: "Draw tool" })).toEqual([draw]);
+  expect(tools.getByRole("combobox", { name: "Grid" })).toHaveValue("4");
+  const zoom = header.querySelector('[data-zoom="time-in"]');
+  expect(zoom).toBeInTheDocument();
+  expect(container.querySelector(".ce-performance header")).toBeNull();
+  fireEvent.click(select);
+  expect(grid).toHaveFocus();
+  expect(select).toHaveAttribute("aria-pressed", "true");
+  fireEvent.keyDown(grid, { key: "d" });
+  expect(draw).toHaveAttribute("aria-pressed", "true");
+
+  const options = tools.getByRole("button", { name: "Piano roll options" });
+  const secondary = header.querySelector(".ce-roll-secondary")!;
+  expect(options).toHaveAttribute("aria-controls", secondary.id);
+  expect(options).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(options);
+  expect(options).toHaveAttribute("aria-expanded", "true");
+  expect(secondary).toHaveAttribute("data-expanded", "true");
+  expect(header.querySelectorAll('[data-zoom="time-in"]')).toHaveLength(1);
+  expect(secondary.querySelector('[data-zoom="time-in"]')).toBe(zoom);
+  expect(tools.getByLabelText("MIDI channel")).toBeVisible();
+  expect(requests).toHaveLength(0);
+});
+
 it("never falls back to the first note when nothing is selected", async () => {
   const { grid } = board();
   expect(pressed(grid)).toEqual([]);

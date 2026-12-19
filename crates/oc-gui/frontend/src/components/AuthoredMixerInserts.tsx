@@ -2,6 +2,7 @@ import { batch, createEffect, createMemo, createSignal, For, Show } from "solid-
 import { createStore, reconcile } from "solid-js/store";
 import { editMixerNode, type AuthoredInsert, type MixerNode } from "../stores/api";
 import { outputPortRequests, staleOutputMapping, useOutputPorts } from "../stores/clipOutputPorts";
+import type { DraftReader } from "../stores/documentAdmission";
 import { terminalEditing } from "../stores/externalProjectChanges";
 import { i18n } from "../stores/i18n";
 import { store } from "../stores/project";
@@ -39,8 +40,8 @@ function tapLabel(edge: AuthoredMixerEdge) {
   return t(edge.route.tap === "pre" ? "routing.pre" : edge.route.tap === "pre_fx" ? "clipEditor.preFx" : "routing.post");
 }
 
-const blocked = () => terminalEditing() || store.documentLoadPending || store.documentDecisionActive()
-  || !!store.dslDraft() || store.clipEditBlocked();
+const blocked = (owner?: DraftReader) => terminalEditing() || store.documentLoadPending || store.documentDecisionActive()
+  || !!store.dslDraft() || store.clipEditBlocked(owner);
 
 /** Mixer refusals arrive as typed codes; the message text is never parsed. */
 function issueText(reason: unknown) {
@@ -53,14 +54,14 @@ function Fader(props: {
   label: string;
   gain?: Level;
   output?: boolean;
-  capture: () => (db: number) => Promise<unknown>;
+  capture: (owner?: DraftReader) => (db: number) => Promise<boolean>;
 }) {
   return <div class="authored-mixer-fader">
-    <ParameterKnob label={props.label} value={clipLevelDb(props.gain)} disabled={blocked()}
+    <ParameterKnob label={props.label} value={clipLevelDb(props.gain)} disabled={false} draftBlocked={blocked} center={0}
       range={props.output ? CLIP_CONTROLS.outputGainDb : CLIP_CONTROLS.sendLevelDb}
       format={db => db === clipLevelDb(props.gain) ? level(props.gain) : level(db === undefined ? undefined : { Db: db })}
-      capture={() => {
-        const commit = props.capture();
+      capture={owner => {
+        const commit = props.capture(owner);
         return db => db === undefined ? undefined : commit(db);
       }} />
   </div>;
@@ -138,20 +139,22 @@ export function AuthoredMixerInserts() {
     edge: edge ?? (nodes().get(node)?.owner ? undefined : incoming().get(node)?.[0]?.id),
   });
 
-  function capture(owner: MixerNode, edge?: AuthoredMixerEdge) {
+  function capture(owner: MixerNode, draft?: DraftReader, edge?: AuthoredMixerEdge) {
     const current = store.captureDocumentAuthority();
     const revision = store.documentRevision();
     const input = edge && { source: edge.source, index: edge.index };
     const endpoint = edge?.to;
     return async (db: number) => {
-      if (!current() || blocked() || (edge && routing().edges.get(edge.id)?.to !== endpoint)) return;
+      if (!current() || blocked(draft) || (edge && routing().edges.get(edge.id)?.to !== endpoint)) return false;
       try {
-        await store.scopedEdit(revision, base => editMixerNode(base, { node: owner,
-          change: input ? { kind: "input", ...input, db } : { kind: "gain", db } }));
+        return await store.scopedEdit(revision, base => editMixerNode(base, { node: owner,
+          change: input ? { kind: "input", ...input, db } : { kind: "gain", db } }), draft);
       } catch (error) {
-        if (!current()) return;
-        if (staleOutputMapping(error)) portFacts.invalidate();
-        store.setError(issueText(error));
+        if (current()) {
+          if (staleOutputMapping(error)) portFacts.invalidate();
+          store.setError(issueText(error));
+        }
+        return false;
       }
     };
   }
@@ -176,7 +179,7 @@ export function AuthoredMixerInserts() {
             <div class="authored-mixer-output">
               <h3>{t("mixer.outputLevel")}</h3>
               <Fader label={t("mixer.outputFader", { name: channel(node) })} gain={node.gain}
-                output capture={() => capture(owner())} />
+                output capture={draft => capture(owner(), draft)} />
             </div>
           }</Show>
           <Show when={node.kind !== "output" || incoming().has(node.id)}>
@@ -192,7 +195,7 @@ export function AuthoredMixerInserts() {
                     <strong>{name(input())}</strong>
                     <small>{description()}</small>
                     <Show when={node.owner} fallback={<output aria-label={t("mixer.authoredSendLevel")}>{level(edge.route.level)}</output>}>{owner =>
-                      <Fader label={`${name(input())} · ${description()}`} gain={edge.route.level} capture={() => capture(owner(), edge)} />
+                      <Fader label={`${name(input())} · ${description()}`} gain={edge.route.level} capture={draft => capture(owner(), draft, edge)} />
                     }</Show>
                   </div>;
                 }}

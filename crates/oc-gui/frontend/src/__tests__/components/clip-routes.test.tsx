@@ -302,7 +302,6 @@ it("shows and submits linked ownership after a named clip loses its other placem
   doc.authored.project.tracks[0].placements.pop();
   store.applyPreviewSnapshot(doc);
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
-  expect(screen.getByText("Shared clip · 1 placement")).toBeVisible();
   fireEvent.click(add());
   expect(screen.getByRole("dialog")).toHaveAccessibleDescription("Shared clip · 1 placement");
   search("room");
@@ -318,6 +317,23 @@ it("removes the implicit master without submitting a replacement", () => {
   expect(remove).toHaveAttribute("title", remove.getAttribute("aria-label"));
   fireEvent.click(remove);
   expect(requests()[0].action).toEqual({ kind: "remove", index: 0 });
+});
+
+it("centers unity for the output and its send while wheel edits stay in dB", async () => {
+  const snapshot = fixture(11);
+  snapshot.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = 0;
+  store.applyPreviewSnapshot(snapshot);
+  const gain = button(/^Level · out1$/);
+  const send = button(/^Send level to Master$/);
+  for (const dial of [gain, send]) {
+    expect(dial).toHaveAccessibleDescription("0 dB");
+    expect(dial.parentElement?.style.getPropertyValue("--dial-position")).toBe("0.5");
+  }
+  edit = async () => fixture(12);
+  fireEvent.wheel(send, { deltaY: -1 });
+  await waitFor(() => expect(requests()).toMatchObject([
+    { action: { kind: "level", index: 0, db: CLIP_CONTROLS.sendLevelDb.step } },
+  ]));
 });
 
 it("edits the output gain separately from its implicit Master send and restores dial focus", async () => {
@@ -379,7 +395,7 @@ it("commits a bus dial once on release outside the row and discards canceled ges
   expect(send).toHaveAttribute("aria-expanded", "false");
   pointer(send, "pointerdown", 4, 80);
   pointer(window, "pointermove", 4, 100);
-  expect(send).toHaveAccessibleDescription("-9 dB");
+  expect(send).toHaveAccessibleDescription("-15 dB");
   pointer(window, "pointercancel", 4, 100);
   expect(send).toHaveAccessibleDescription("0 dB");
   expect(requests()).toEqual([]);
@@ -392,20 +408,21 @@ it("commits a bus dial once on release outside the row and discards canceled ges
 
   edit = async () => {
     const doc = fixture(11);
-    Object.assign(doc.authored.project.clips[0].content.Instrument.outputs[1].mix.routes.Explicit[0], { level: { Db: -9 } });
+    Object.assign(doc.authored.project.clips[0].content.Instrument.outputs[1].mix.routes.Explicit[0], { level: { Db: -1.5 } });
     return doc;
   };
   pointer(send, "pointerdown", 6, 80);
-  pointer(window, "pointermove", 6, 100);
+  pointer(window, "pointermove", 6, 100, { shiftKey: true });
+  expect(send).toHaveAccessibleDescription("-1.5 dB");
   expect(requests()).toEqual([]);
   pointer(window, "pointerup", 6, 100);
   await waitFor(() => {
     expect(send).not.toBeInTheDocument();
     expect(button(/^Send level to Bus · Room$/)).toHaveFocus();
   });
-  expect(button(/^Send level to Bus · Room$/)).toHaveAccessibleDescription("-9 dB");
+  expect(button(/^Send level to Bus · Room$/)).toHaveAccessibleDescription("-1.5 dB");
   expect(requests()).toMatchObject([{ placement_id: 2, output_id: 34, scope: "occurrence",
-    action: { kind: "level", index: 0, db: -9 } }]);
+    action: { kind: "level", index: 0, db: -1.5 } }]);
 });
 
 it("keeps the submitted output reserved across port navigation and an empty dock", async () => {
@@ -1079,4 +1096,85 @@ it("does not expose an editable effect chain when two groups resolve to the same
   const verified = effectChainLookup(ports, () => 2);
   expect(verified(named)).toBeUndefined();
   expect(verified(numbered)).toBeUndefined();
+});
+
+it("toggles the audio strip without remounting its chosen output or send controls", async () => {
+  fireEvent.click(button(/^out3/));
+  const toggle = button(/^Compact audio output$/);
+  const gain = button(/^Level · out3$/);
+  const send = button(/^Send level to Bus · Room$/);
+  const output = screen.getByRole("region", { name: "Audio output" });
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(toggle).toHaveAttribute("title", "Expand audio output");
+  expect(toggle).toHaveTextContent(/^Output$/);
+  expect(output).toHaveAttribute("data-compact");
+  expect(button(/^Level · out3$/)).toBe(gain);
+  expect(button(/^Send level to Bus · Room$/)).toBe(send);
+  expect(button(/^out3/)).toHaveAttribute("aria-pressed", "true");
+  expect(requests()).toEqual([]);
+  fireEvent.click(add());
+  expect(await screen.findByRole("combobox", { name: "Connection target" })).toBeVisible();
+  key("Escape");
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(output).not.toHaveAttribute("data-compact");
+  expect(button(/^Level · out3$/)).toBe(gain);
+});
+
+it("does not discard an exact output draft when toggling the strip", async () => {
+  const toggle = button(/^Compact audio output$/);
+  const gain = button(/^Level · out1$/);
+  gain.focus();
+  fireEvent.keyDown(gain, { key: "F2" });
+  const value = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  fireEvent.input(value, { target: { value: "-23.5" } });
+  expect(toggle).toHaveAttribute("aria-disabled", "true");
+  fireEvent.pointerDown(toggle);
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "false");
+  expect(value).toHaveValue(-23.5);
+  expect(value).toHaveFocus();
+  expect(requests()).toEqual([]);
+  fireEvent.keyDown(value, { key: "Escape" });
+  expect(toggle).toHaveAttribute("aria-disabled", "false");
+  fireEvent.click(toggle);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+});
+
+it("keeps an exact output gain editable after refusal and commits it on retry", async () => {
+  const toggle = button(/^Compact audio output$/);
+  fireEvent.click(toggle);
+  const gain = button(/^Level · out1$/);
+  let refuse!: (cause: { code: string; message: string }) => void;
+  edit = () => new Promise((_, reject) => { refuse = reject; });
+  gain.focus();
+  fireEvent.keyDown(gain, { key: "F2" });
+  const value = await screen.findByRole("spinbutton", { name: "Level · out1" });
+  fireEvent.input(value, { target: { value: "-19.25" } });
+  fireEvent.keyDown(value, { key: "Enter" });
+  await waitFor(() => expect(requests()).toHaveLength(1));
+  expect(value).toHaveAttribute("readonly");
+  refuse({ code: "clip.target", message: "Output temporarily unavailable" });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Output temporarily unavailable");
+  expect(value).not.toHaveAttribute("readonly");
+  expect(value).toHaveValue(-19.25);
+  expect(value).toHaveFocus();
+  expect(toggle).toHaveAttribute("aria-disabled", "true");
+
+  edit = async () => {
+    const doc = fixture(11);
+    doc.authored.project.clips[0].content.Instrument.instruments[0].main_mix.gain.Db = -19.25;
+    return doc;
+  };
+  fireEvent.keyDown(value, { key: "Enter" });
+  await waitFor(() => expect(button(/^Level · out1$/)).toHaveAccessibleDescription("-19.25 dB"));
+  expect(requests().map(request => request.action)).toEqual([
+    { kind: "gain", db: -19.25 }, { kind: "gain", db: -19.25 },
+  ]);
+  expect(toggle).toHaveAttribute("aria-pressed", "true");
+  expect(toggle).toHaveAttribute("aria-disabled", "false");
+  expect(screen.queryByRole("spinbutton", { name: "Level · out1" })).toBeNull();
 });

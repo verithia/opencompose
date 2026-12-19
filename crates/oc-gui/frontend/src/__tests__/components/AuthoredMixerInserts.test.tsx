@@ -205,6 +205,7 @@ it("routes shared instrument outputs once and edits every fader through the mixe
     const before = store.documentRevision();
     fireEvent.keyDown(dial, { key });
     await waitFor(() => expect(store.documentRevision()).toBe(before + 1));
+    await waitFor(() => expect(store.clipEditBlocked()).toBe(false));
     expect(edits().at(-1)).toMatchObject(expected);
   };
   await store.initProject();
@@ -235,16 +236,35 @@ it("routes shared instrument outputs once and edits every fader through the mixe
   expect(invokeMock.mock.calls.some(([command]) => command === "clip_edit_output")).toBe(false);
   await step(inputs.getByRole("button", { name: /Phrase · Voice · Aux keys · POST/ }), "ArrowLeft", { change: {
     kind: "input", source: { kind: "instrument", clip_id: 3, instrument_id: 13, output_id: 30 }, index: 0, db: -4.5 } });
-  await step(inputs.getByRole("button", { name: /Return · out1 · POST/ }), "ArrowLeft", {
+  const returnFader = inputs.getByRole("button", { name: /Return · out1 · POST/ });
+  const outputFader = screen.getByRole("button", { name: "Room output fader" });
+  for (const fader of [returnFader, outputFader]) {
+    expect(fader.parentElement?.style.getPropertyValue("--dial-position")).toBe("0.5");
+  }
+  await step(returnFader, "ArrowLeft", {
     node: { kind: "bus", bus_id: 8 }, change: { kind: "input", source: { kind: "bus", bus_id: 9 }, index: 0, db: -0.5 } });
-  await step(screen.getByRole("button", { name: "Room output fader" }), "ArrowRight", {
+  await step(outputFader, "ArrowRight", {
     node: { kind: "bus", bus_id: 8 }, change: { kind: "gain", db: 0.5 } });
 
   // A typed refusal is localized from its code, never from its message.
   refuse = true;
-  fireEvent.keyDown(screen.getByRole("button", { name: "Room output fader" }), { key: "ArrowRight" });
+  fireEvent.doubleClick(outputFader);
+  const field = screen.getByRole("spinbutton", { name: "Room output fader" });
+  fireEvent.input(field, { target: { value: "-8.125" } });
+  expect(returnFader).toBeDisabled();
+  const before = edits().length;
+  fireEvent.keyDown(returnFader, { key: "ArrowRight" });
+  expect(edits()).toHaveLength(before);
+  fireEvent.keyDown(field, { key: "Enter" });
   await waitFor(() => expect(store.error()).toBe("Choose a level within the fader's range."));
+  expect(field).toHaveValue(-8.125);
+  expect(returnFader).toBeDisabled();
   refuse = false;
+  await waitFor(() => expect(field).not.toHaveAttribute("readonly"));
+  fireEvent.keyDown(field, { key: "Enter" });
+  await waitFor(() => expect(field).not.toBeInTheDocument());
+  expect(edits().at(-1)).toMatchObject({ change: { kind: "gain", db: -8.125 } });
+  expect(returnFader).toBeEnabled();
 
   fireEvent.change(channel, { target: { value: "master" } });
   const masterInputs = within(screen.getByRole("region", { name: "Incoming streams" }));

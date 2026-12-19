@@ -37,10 +37,33 @@
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border);
 }
-.ce-heading > *, .ce-switch > *, .ce-body header > * { flex: none; }
-.ce-heading select, .ce-heading strong { max-width: 22em; overflow: hidden; text-overflow: ellipsis; }
-.ce-heading button { margin-left: auto; background: var(--bg-primary); }
-.ce-switch, .ce-active { display: none; }
+.ce-switch > *, .ce-body header > * { flex: none; }
+.ce-heading { min-width: 0; flex-wrap: wrap; overflow: visible; gap: 4px 8px; }
+.ce-identity, .ce-roll-primary, .ce-roll-actions {
+  display: flex; align-items: center; gap: 4px;
+}
+.ce-identity { min-width: 0; max-width: 100%; }
+.ce-identity strong, .ce-identity select, .ce-active {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+.ce-identity strong { max-width: min(22ch, 26cqw); }
+.ce-identity select { max-width: min(13em, 29cqw); }
+.ce-identity .ce-occurrence { max-width: min(25em, 31cqw); }
+.ce-roll-toolbar-host, .ce-roll-toolbar-host > div, .ce-roll-controls, .ce-roll-secondary { display: contents; }
+.ce-roll-primary { flex: none; }
+.ce-roll-actions { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+.ce-roll-actions select { max-width: 9em; }
+.ce-roll-actions label { display: flex; align-items: center; gap: 4px; }
+.clip-editor .ce-roll-overflow, .ce-switch { display: none; }
+.ce-edit-source { margin-inline-start: auto; }
+@container (max-width: 1220px) {
+  .clip-editor .ce-roll-overflow { display: inline-block; }
+  .ce-roll-actions { display: none; }
+  .ce-roll-secondary[data-expanded] .ce-roll-actions {
+    display: flex; flex-basis: 100%; justify-content: flex-start;
+    padding-top: 4px; border-top: 1px solid var(--border);
+  }
+}
 .ce-workspace {
   display: grid;
   grid-template-columns: 11em minmax(0, 1fr);
@@ -61,7 +84,7 @@
 .ce-body.ce-media { grid-template-columns: minmax(0, 1fr); }
 .ce-body section { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--border); }
 .ce-body header { font-weight: 600; min-height: 32px; padding: 3px 4px; gap: 4px; }
-.ce-body .ce-performance > header > button { padding: 2px 4px; min-width: 22px; min-height: 22px; }
+.clip-editor .ce-roll-primary button { padding: 2px 4px; min-width: 22px; min-height: 22px; }
 .ce-body .ce-parts > header {
   line-height: 1.1;
   font-size: var(--font-size-xs);
@@ -121,7 +144,6 @@
 .ce-outputs .ce-list { flex: 0 1 auto; min-height: 26px; max-height: 48%; }
 .ce-mix, .ce-details { overflow: auto; padding: 6px 8px; overflow-wrap: anywhere; line-height: 1.5; }
 .ce-mix strong { display: block; margin-top: 4px; color: var(--text-secondary); }
-.ce-body .ce-performance header { font-size: 11px; gap: 5px; }
 .ce-performance footer { border-top: 1px solid var(--border); }
 .ce-zoom { display: flex; gap: 2px; align-items: center; }
 .clip-editor .ce-zoom button { min-width: 22px; min-height: 22px; padding: 1px 4px; }
@@ -178,8 +200,19 @@
    and all navigation choices still reachable from the two compact strips. */
 @container (max-width: 850px) {
   .ce-switch { display: flex; gap: 4px; }
-  .ce-active { display: inline; }
-  .ce-heading select, .ce-heading strong { max-width: 12em; }
+  .ce-active { flex: 1 1 auto; }
+  .ce-roll-primary select { max-width: 6.5em; }
+  .ce-roll-secondary { display: none; }
+  .ce-roll-secondary:is([data-expanded], :focus-within) {
+    display: flex; flex: 0 0 100%; min-width: 0; flex-wrap: wrap;
+    gap: 4px; padding-top: 4px; border-top: 1px solid var(--border);
+  }
+  .ce-roll-secondary[data-expanded] .ce-roll-actions {
+    flex: 0 1 auto; padding: 0; border: 0;
+  }
+  .clip-editor:not([data-column=roll]):not([data-column=outputs]:has(.ce-outputs[data-compact])) .ce-roll-toolbar-host {
+    display: none;
+  }
   .ce-workspace { grid-template-columns: minmax(0, 1fr); }
   .ce-clips { grid-row: 3; }
   .clip-editor[data-column=clips] .ce-body { display: none; }
@@ -189,12 +222,14 @@
   .clip-editor:not([data-column=outputs]) .ce-outputs,
   .clip-editor:not([data-column=roll]) :is(.ce-performance, .ce-details) { display: none; }
 }
+@container (max-width: 650px) {
+  .ce-identity .ce-occurrence { max-width: min(11em, 25cqw); }
+}
 @container (max-height: 190px) {
   .ce-heading, .ce-switch { padding-block: 1px; }
   .ce-workspace { grid-template-rows: auto auto minmax(112px, 1fr); }
 }
 
-.ce-performance header select { max-width: 9em; }
 .ce-note-fields, .ce-note-fields label {
   display: flex;
   align-items: center;

@@ -6,6 +6,7 @@ import { i18n } from "../stores/i18n";
 import { clipEditTarget, type ClipScope } from "../stores/projectApi";
 import { store } from "../stores/project";
 import { terminalEditing } from "../stores/externalProjectChanges";
+import { hasClipDraft } from "../stores/documentAdmission";
 import { clipContentInfo, clipInfo, level, port, positionLabel, routes, type Sample } from "../utils/clipInfo";
 import { clipEffectName, effectChainLookup, effectPortNeedsProof, indexEffectPorts, isNamedPort, outputs, portKey, type NamedPort, type Output, type Part, type Preset, type Score } from "../utils/clipMusic";
 import { projectClock } from "../utils/projectClock";
@@ -160,7 +161,21 @@ export function ClipEditor() {
   }));
   const sampleKey = createMemo(() => kind() === "sample" && `${sourceKey()}/${store.documentRevision()}`);
   const [column, setColumn] = createSignal<"clips" | "parts" | "outputs" | "roll">("roll");
+  const [compactOutputs, setCompactOutputs] = createSignal(false);
   let editor!: HTMLDivElement;
+  let outputToggle: HTMLButtonElement | undefined;
+  createEffect(() => {
+    if (!hasClipDraft()) return;
+    const guard = (event: PointerEvent) => {
+      if (!(event.target instanceof Node) || !outputToggle?.contains(event.target)) return;
+      // Leave the draft focused. Its ordinary outside-pointer listener is on document.
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener("pointerdown", guard, true);
+    onCleanup(() => window.removeEventListener("pointerdown", guard, true));
+  });
+  let rollToolbar!: HTMLDivElement;
   // WebKit can focus the panel on mouse down before delivering a button
   // click. Switching columns then hides the very button being activated.
   onMount(() => {
@@ -189,7 +204,8 @@ export function ClipEditor() {
     else picker.open(placement, scope(), part);
   }
   const useLabel = (use: NonNullable<ReturnType<typeof current>>) =>
-    [use.row.name, use.item.label, positionLabel(clock(), use.item.start)].join(" · ");
+    [use.item.label === use.item.clipName ? "" : use.item.label, use.row.name,
+      positionLabel(clock(), use.item.start)].filter(Boolean).join(" · ");
   createEffect(() => {
     const pick = saved(), voice = selected(), out = output();
     if (voice && out && (pick?.placement !== placementId() || pick?.clip !== clipId() ||
@@ -202,21 +218,25 @@ export function ClipEditor() {
     if (!hasContent()) setColumn("clips");
     else if (!score() && column() !== "clips") setColumn("roll");
   });
-  createEffect(() => {
-    column();
-    selected();
-    output();
-    // Wait until the panel lays out the selected part and output. Scrolling
-    // the individual list keeps the timeline in place.
+  function revealList(section: "ce-parts" | "ce-outputs") {
+    const button = editor.querySelector<HTMLElement>(`.${section} .ce-list button[aria-pressed=true]`);
+    const list = button?.closest<HTMLElement>(".ce-list");
+    if (!list?.clientHeight || !button) return;
+    const y = button.getBoundingClientRect().top - list.getBoundingClientRect().top;
+    if (y < 0 || y + button.offsetHeight > list.clientHeight) list.scrollTop += y - list.clientHeight / 2;
+  }
+  createEffect(on([column, selected, output, compactOutputs], ([tab, part, port, compact], before) => {
+    const changedTab = tab !== before?.[0];
+    const changedCompact = compact !== before?.[3];
+    const showPart = part !== before?.[1] || (changedTab && !changedCompact);
+    const showOutput = port !== before?.[2] || changedTab || changedCompact;
+    // Wait for the active layout and keep the other column's scroll position.
     const frame = requestAnimationFrame(() => {
-      for (const button of editor.querySelectorAll<HTMLElement>(":is(.ce-parts,.ce-outputs) .ce-list button[aria-pressed=true]")) {
-        const list = button.closest<HTMLElement>(".ce-list")!;
-        const y = button.getBoundingClientRect().top - list.getBoundingClientRect().top;
-        if (y < 0 || y + button.offsetHeight > list.clientHeight) list.scrollTop += y - list.clientHeight / 2;
-      }
+      if (showPart) revealList("ce-parts");
+      if (showOutput) revealList("ce-outputs");
     });
     onCleanup(() => cancelAnimationFrame(frame));
-  });
+  }));
 
   return <div ref={editor} class="clip-editor" inert={terminalEditing()} aria-busy={terminalEditing()}
     data-column={column()} tabIndex={-1} role="region" aria-label={t("clipEditor.title")}>
@@ -224,42 +244,41 @@ export function ClipEditor() {
     <div class="ce-workspace">
     <OpenedClips clock={clock()} reveal={reveal} />
     <div class="ce-heading">
-      <Show when={item()} fallback={<Show when={definition()} fallback={<span>{t("clipEditor.empty")}</span>}>
-        {clip => <>
-          <strong title={clip().name}>{clip().name}</strong>
-          <span>{t("clipEditor.shared")} · {t("clipEditor.uses", { n: uses().length })}</span>
-          <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
-        </>}
-      </Show>}>{p => <>
-        <strong title={p().clipName}>{p().clipName}</strong>
-        <span>{!p().shared ? t("clipEditor.single") : uses().length === 1 ? t("clipEditor.linkedOne")
-          : t("clipEditor.shared") + " · " + t("clipEditor.uses", { n: uses().length })}</span>
-        <Show when={uses().length > 1} fallback={<span>{useLabel(current()!)}</span>}>
-          <select aria-label={t("dsl.placement")}
-            ref={select => createEffect(() => {
-              // An authored snapshot rebuilds these options even when the selected ID stays the same.
-              uses();
-              select.value = String(p().id);
-            })}
-            disabled={!store.canSelectPlacement()}
-            onChange={e => {
-              const id = Number(e.currentTarget.value);
-              if (store.selectPlacement(id)) reveal(id);
-              else e.currentTarget.value = String(p().id);
-            }}>
-            <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}</For>
-          </select>
+      <div class="ce-identity">
+        <Show when={hasContent()} fallback={<span>{t("clipEditor.empty")}</span>}>
+          <strong title={clipName()}>{clipName()}</strong>
         </Show>
-        <Show when={uses().length > 1 && (selected() || kind() === "sample" || kind() === "automation")}>
-          <select aria-label={t("clipEditor.scope")} value={scope()}
-            onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
-            <option value="occurrence">{t("clipEditor.single")}</option>
-            <option value="linked">{t("clipEditor.linked", { n: uses().length })}</option>
-          </select>
-        </Show>
-        <Show when={selected()}>{voice => <span class="ce-active">{voice().part.name} · {portName(output()!)}</span>}</Show>
-      </>}</Show>
-      <Show when={hasContent()}><button type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button></Show>
+        <Show when={item()}>{p => <>
+          <Show when={uses().length > 1 && (selected() || kind() === "sample" || kind() === "automation")}>
+            <select aria-label={t("clipEditor.scope")} value={scope()}
+              onChange={e => setScope(e.currentTarget.value === "linked" ? "linked" : "occurrence")}>
+              <option value="occurrence">{t("clipEditor.single")}</option>
+              <option value="linked">{t("clipEditor.linked", { n: uses().length })}</option>
+            </select>
+          </Show>
+          <Show when={uses().length > 1}>
+            <select class="ce-occurrence" aria-label={t("dsl.placement")} title={current() ? useLabel(current()!) : undefined}
+              ref={select => createEffect(() => {
+                // Rebuilt options need the selected ID even when it stays the same.
+                uses();
+                select.value = String(p().id);
+              })}
+              disabled={!store.canSelectPlacement()}
+              onChange={e => {
+                const id = Number(e.currentTarget.value);
+                if (store.selectPlacement(id)) reveal(id);
+                else e.currentTarget.value = String(p().id);
+              }}>
+              <For each={uses()}>{(use, index) => <option value={use.item.id}>{index() + 1} · {useLabel(use)}</option>}
+              </For>
+            </select>
+          </Show>
+        </>}</Show>
+      </div>
+      <div class="ce-roll-toolbar-host" ref={rollToolbar} />
+      <Show when={hasContent() && !selected()}>
+        <button class="ce-edit-source" type="button" onClick={showClipSource}>{t("arrangement.editSource")}</button>
+      </Show>
     </div>
     <div class="ce-switch">
       <button aria-pressed={column() === "clips"} onClick={() => setColumn("clips")}>{t("clipEditor.opened")}</button>
@@ -268,6 +287,7 @@ export function ClipEditor() {
         <button aria-pressed={column() === "outputs"} onClick={() => setColumn("outputs")}>{t("clipEditor.output")}</button>
       </Show>
       <Show when={hasContent()}><button aria-pressed={column() === "roll"} onClick={() => setColumn("roll")}>{t("clipEditor.source")}</button></Show>
+      <Show when={selected()}>{voice => <span class="ce-active" title={voice().part.name}>{voice().part.name}</span>}</Show>
     </div>
     <div class="ce-body" classList={{ "ce-media": !score() }}>
       <Show when={score()} fallback={
@@ -331,10 +351,25 @@ export function ClipEditor() {
             <ClipHostedControls placement={placement().id} clip={placement().clipId} instrument={selected()!.part.id} />
           }</Show>
         </section>
-        <section class="ce-outputs" aria-label={t("clipEditor.output")}>
-          <header>{t("clipEditor.output")}</header>
+        <section class="ce-outputs" aria-label={t("clipEditor.output")} data-compact={compactOutputs() ? "" : undefined}>
+          <header class="ce-output-heading">
+            <button ref={outputToggle} type="button" class="ce-output-toggle" aria-label={t("clipEditor.compactOutput")}
+              aria-pressed={compactOutputs()} aria-disabled={hasClipDraft()}
+              title={t(hasClipDraft() ? "project.finishDraft" : compactOutputs() ? "clipEditor.expandOutput" : "clipEditor.compactOutput")}
+              onClick={() => {
+                if (hasClipDraft()) return;
+                // Keep the disclosure visible when the narrow layout returns to a single column.
+                if (compactOutputs()) setColumn("outputs");
+                setCompactOutputs(value => !value);
+              }}>
+              <span>{t(compactOutputs() ? "clipEditor.outputShort" : "clipEditor.output")}</span>
+              <span aria-hidden="true" class="ce-output-chevron" />
+            </button>
+          </header>
           <Show when={(selected()?.ports.length ?? 0) > 1} fallback={
-            <Show when={output()}>{out => <div class="ce-single">{portName(out())} · {level(out().mix.gain)}</div>}</Show>
+            <Show when={output()}>{out => <div class="ce-single" title={portName(out())}>
+              <span>{portName(out())}</span><span> · {level(out().mix.gain)}</span>
+            </div>}</Show>
           }>
             <div class="ce-list" onKeyDown={navigate}>
               <For each={selected()?.ports.map(out => portKey(out.selector))}>{(key, index) => {
@@ -359,7 +394,7 @@ export function ClipEditor() {
             </button>
           </div>
         </Show>
-        <Show when={selected()}>{voice => <ClipRoll target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
+        <Show when={selected()}>{voice => <ClipRoll toolbarHost={rollToolbar} showSource={showClipSource} target={editTarget()!} part={voice().part} preset={voice().preset} step={score()?.step}
           clock={clock()} origin={origin()} length={length()} placement={item() && { id: item()!.id, start: item()!.start, end: item()!.end }} />}</Show>
       </Show>
     </div>

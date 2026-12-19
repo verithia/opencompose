@@ -624,7 +624,7 @@ it("explains why a captured placement is inactive after its hosted source change
 it("keeps one local performance and its note selection across audio outputs", () => {
   render(() => <><ClipEditor /><TooltipLayer /></>);
   const roll = screen.getByRole("group", { name: "Piano roll" });
-  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
   expect(within(roll).getAllByRole("button", { name: / · Clip position / })).toHaveLength(3);
   expect(button(/^D4 · Clip position 1q · 0.5q · MIDI channel 7/)).toBeVisible();
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowRight" });
@@ -638,7 +638,7 @@ it("keeps one local performance and its note selection across audio outputs", ()
   expect(output).toHaveTextContent("Reverb → Trim");
   expect(output).toHaveTextContent("Room · 80% · PRE FX");
   expect(output).toHaveTextContent("Pan 0.25");
-  expect(within(roll).getByLabelText("MIDI channel")).toHaveValue("6");
+  expect(screen.getByLabelText("MIDI channel")).toHaveValue("6");
   expect(key).toHaveAttribute("aria-pressed", "true");
   expect(screen.getAllByRole("group", { name: "Piano roll" })).toHaveLength(1);
 });
@@ -670,7 +670,8 @@ it("uses real kit lanes and keeps the chosen named port across refresh, remount 
 
 it("navigates definitions and individual occurrences without an edit, and retains source access", () => {
   render(() => <ClipEditor />);
-  expect(screen.getByText(/Shared clip · Placements · 2/)).toBeVisible();
+  expect(screen.queryByText(/Shared clip · Placements · 2/)).toBeNull();
+  expect(screen.getByLabelText("Edit scope")).toHaveDisplayValue("All 2 placements");
   const clips = screen.getByRole("region", { name: "Opened clips" });
   expect(within(clips).queryByRole("button", { name: "Sweep" })).toBeNull();
   store.selectPlacement(8);
@@ -972,6 +973,7 @@ it("updates navigation labels in every locale without changing selections", () =
     i18n.setLocale(locale);
     expect(screen.getByRole("region", { name: i18n.t("clipEditor.title") })).toBeVisible();
     expect(screen.getByRole("group", { name: i18n.t("clipEditor.drums") })).toHaveTextContent("Hat");
+    expect(screen.getByRole("button", { name: i18n.t("clipEditor.rollOptions") })).toHaveAttribute("aria-expanded", "false");
     expect(button(/^Groove/)).toHaveAttribute("aria-pressed", "true");
   }
 });
@@ -1003,6 +1005,7 @@ it("keeps the shared placement picker on the selected occurrence after a snapsho
   expect(store.selectedPlacementId()).toBe(4);
   expect(placement()).toHaveValue("4");
   expect(placement()).toHaveDisplayValue(/Second pass/);
+  expect(placement()).toHaveAttribute("title", expect.stringContaining("Second pass"));
 
   store.applyPreviewSnapshot({ ...fixture(3), dsl_source: "undone" });
   expect(store.selectedPlacementId()).toBe(4);
@@ -2098,9 +2101,9 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
   const { container } = render(() => <ClipEditor />);
   for (const drums of [false, true]) {
     if (drums) fireEvent.click(button(/^Groove/));
-    const panel = screen.getByRole("group", { name: drums ? "Drum roll" : "Piano roll" });
+    const heading = container.querySelector(".ce-heading")!;
     const zoom = (action: string) => {
-      const control = panel.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
+      const control = heading.querySelector<HTMLButtonElement>('[data-zoom="' + action + '"]')!;
       expect(control).toHaveAccessibleName();
       control.focus();
       fireEvent.click(control, { detail: 1 });
@@ -2130,7 +2133,7 @@ it("offers keyboard-accessible time and row controls on both rolls without writi
     expect(note).toHaveFocus();
     expect(dispatchKeydown(new KeyboardEvent("keydown", { key: " ", code: "Space" }))).toBe(true);
     zoom("fit");
-    const fit = panel.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!;
+    const fit = heading.querySelector<HTMLButtonElement>('[data-zoom="fit"]')!;
     fit.focus();
     fireEvent.click(fit);
     expect(fit).toHaveFocus();

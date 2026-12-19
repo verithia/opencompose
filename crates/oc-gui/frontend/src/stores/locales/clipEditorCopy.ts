@@ -112,6 +112,7 @@ const rows = {
   "clipEditor.instruments": ["Inst", "乐器", "樂器", "楽器", "Instrumentos"],
   "clipEditor.instrumentCount": ["Instruments · {n}", "乐器 · {n}", "樂器 · {n}", "楽器 · {n}", "Instrumentos · {n}"],
   "clipEditor.preFx": ["PRE FX", "效果前", "效果前", "FX 前", "PRE FX"],
+  "clipEditor.rollOptions": ["Piano roll options", "钢琴卷帘选项", "鋼琴捲簾選項", "ピアノロールのオプション", "Opciones del piano roll"],
   "clipEditor.scope": ["Edit scope", "编辑范围", "編輯範圍", "編集範囲", "Ámbito de edición"],
   "clipEditor.linked": ["All {n} placements", "全部 {n} 处", "全部 {n} 處", "全 {n} 配置", "Las {n} instancias"],
   "clipEditor.insert": ["Insert note", "插入音符", "插入音符", "音符を挿入", "Insertar nota"],
@@ -124,6 +125,9 @@ const rows = {
   "clipEditor.channel": ["MIDI channel", "MIDI 通道", "MIDI 通道", "MIDI チャンネル", "Canal MIDI"],
   "clipEditor.outputs": ["{n} outputs", "{n} 个输出", "{n} 個輸出", "{n} 出力", "{n} salidas"],
   "clipEditor.output": ["Audio output", "音频输出", "音訊輸出", "オーディオ出力", "Salida de audio"],
+  "clipEditor.outputShort": ["Output", "输出", "輸出", "出力", "Salida"],
+  "clipEditor.compactOutput": ["Compact audio output", "压缩音频输出栏", "縮窄音訊輸出欄", "オーディオ出力欄を縮小", "Compactar salida de audio"],
+  "clipEditor.expandOutput": ["Expand audio output", "展开音频输出栏", "展開音訊輸出欄", "オーディオ出力欄を展開", "Expandir salida de audio"],
   "clipEditor.main": ["Main", "主输出", "主輸出", "メイン", "Principal"],
   "clipEditor.singleOf": [
     "This occurrence only (of {n})", "仅此处（共 {n} 处）", "僅此處（共 {n} 處）",

@@ -38,6 +38,8 @@ export interface ParameterKnobProps {
   fallback?: number;
   format: (value: number | undefined) => string;
   range: ClipControlRange;
+  /** Optional neutral value at the midpoint of a linear dial. */
+  center?: number;
   disabled: boolean;
   /** Exact entry may submit an empty field to clear the setting. */
   clearable?: boolean;
@@ -82,8 +84,8 @@ export function ParameterKnob(props: ParameterKnobProps) {
   });
   onCleanup(gesture.dispose);
   if (props.interruptOn) createEffect(on(props.interruptOn, gesture.interrupt, { defer: true }));
-  const position = () => parameterPosition(props.range, current());
-  const fromPosition = (raw: number) => parameterFromPosition(props.range, raw);
+  const position = () => parameterPosition(props.range, current(), props.center);
+  const fromPosition = (raw: number) => parameterFromPosition(props.range, raw, props.center);
   const step = (key: string) => {
     const next = knobKeyValue(props.range, current(), key);
     if (next === null) return false;

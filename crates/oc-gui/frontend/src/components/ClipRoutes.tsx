@@ -47,15 +47,16 @@ type Intent = ReturnType<typeof stamp> & { index?: number; target: ClipEditTarge
 const pending = store.clipMenuPending;
 
 function ClipLevel(props: {
-  label: string; level?: Level; disabled: boolean; scope: ClipEditTarget["scope"]; focus: string;
-  captureCommit: () => (db: number) => Promise<boolean>;
+  label: string; level?: Level; scope: ClipEditTarget["scope"]; focus: string;
+  draftBlocked: (owner?: DraftReader) => boolean;
+  captureCommit: (owner?: DraftReader) => (db: number) => Promise<boolean>;
 }) {
   return <div class="cr-level" data-clip-level={props.focus}>
-    <ParameterKnob label={props.label} value={clipLevelDb(props.level)} disabled={props.disabled}
-      range={props.focus === "gain" ? CLIP_CONTROLS.outputGainDb : CLIP_CONTROLS.sendLevelDb}
+    <ParameterKnob label={props.label} value={clipLevelDb(props.level)} disabled={false}
+      draftBlocked={props.draftBlocked} center={0} range={props.focus === "gain" ? CLIP_CONTROLS.outputGainDb : CLIP_CONTROLS.sendLevelDb}
       format={db => db === clipLevelDb(props.level) ? level(props.level) : level(db === undefined ? undefined : { Db: db })}
-      interruptOn={() => props.scope} capture={() => {
-        const commit = props.captureCommit();
+      interruptOn={() => props.scope} capture={owner => {
+        const commit = props.captureCommit(owner);
         return db => db === undefined ? undefined : commit(db);
       }} />
   </div>;
@@ -164,9 +165,9 @@ export function ClipRoutes(props: Props) {
       return false;
     }
   }
-  function captureLevel(action: (db: number) => OutputAction) {
+  function captureLevel(action: (db: number) => OutputAction, owner?: DraftReader) {
     const target = { ...stamp(), target: props.target };
-    return (db: number) => change(action(db), target);
+    return (db: number) => change(action(db), target, target.target, owner);
   }
   function captureEffect(scope: ClipEditTarget["scope"], owner?: DraftReader) {
     const target = { ...stamp(), target: props.target };
@@ -179,7 +180,8 @@ export function ClipRoutes(props: Props) {
     <div class="cr-output-level">
       <strong>{t("routing.level")}</strong>
       <ClipLevel label={t("routing.level") + " · " + port(output.selector)} level={output.mix.gain}
-        focus="gain" scope={props.target.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "gain", db }))} />
+        focus="gain" scope={props.target.scope} draftBlocked={levelBlocked}
+        captureCommit={owner => captureLevel(db => ({ kind: "gain", db }), owner)} />
     </div>
     <div class="cr-heading">
       <strong>{t("clipEditor.routes")}</strong>
@@ -201,7 +203,8 @@ export function ClipRoutes(props: Props) {
           <span>{name()}</span><span class="cr-send-details"> · {sendDetails(send)}</span>
         </button>
         <ClipLevel label={t("mixer.sendLevel", { target: name() })} level={send.level} focus={String(at())}
-          scope={props.target.scope} disabled={levelBlocked()} captureCommit={() => captureLevel(db => ({ kind: "level", index: at(), db }))} />
+          scope={props.target.scope} draftBlocked={levelBlocked}
+          captureCommit={owner => captureLevel(db => ({ kind: "level", index: at(), db }), owner)} />
         <button type="button" class="cr-remove" aria-label={remove()} title={remove()} disabled={blocked()}
           onClick={() => void change({ kind: "remove", index: at() })}>
           <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor"
@@ -211,17 +214,19 @@ export function ClipRoutes(props: Props) {
         </button>
       </div>;
     }}</For>
-    <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
-    <strong>{t("clip.info.effects")}</strong>
-    <ClipEffects output={output} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
-      fxScope={props.fxScope} setFxScope={props.setFxScope} fx={props.fx} refreshPorts={props.refreshPorts} />
-    <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
-      return <details class="cr-hosted-insert">
-        <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
-        <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
-          clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, output_id: output.id, effect_id: effect.id }} />
-      </details>;
-    }}</For>
+    <div class="cr-extra">
+      <Show when={output.mix.pan != null}><div>{pan(output.mix.pan!)}</div></Show>
+      <strong>{t("clip.info.effects")}</strong>
+      <ClipEffects output={output} preset={props.preset} target={props.target} disabled={levelBlocked} capture={captureEffect}
+        fxScope={props.fxScope} setFxScope={props.setFxScope} fx={props.fx} refreshPorts={props.refreshPorts} />
+      <For each={props.hostPlacement === undefined ? [] : hostedInserts()}>{effect => {
+        return <details class="cr-hosted-insert">
+          <summary>{effect.label ?? effect.plugin} · {effect.slot + 1}</summary>
+          <InsertAutomationControls plugin={effect.plugin} authored={{ kind: "clip", placement_id: props.hostPlacement!,
+            clip_id, instrument_id: output.instrument, preset_id: props.preset!.id!, output_id: output.id, effect_id: effect.id }} />
+        </details>;
+      }}</For>
+    </div>
     <Show when={!intent() && error()}><p role="alert">{error()}</p></Show>
     <Show when={intent()} keyed>{selection =>
       <RoutePicker {...props} project={source.project as RouteProject} label={label()} active={current} intent={selection}

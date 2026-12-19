@@ -1,6 +1,7 @@
 import { focusEditorSelection } from "../utils/editorFocus";
+import { Portal } from "solid-js/web";
 import { createRollZoom } from "./ClipRollZoom";
-import { createEffect, createMemo, createSelector, createSignal, For, Index, on, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSelector, createSignal, createUniqueId, For, Index, on, onCleanup, Show, untrack } from "solid-js";
 import { createRollGestures, fraction, quarterText, settle, soundKey, type Build, type Lane } from "./ClipRollGestures";
 import { createClipRollGrid } from "./ClipRollGrid";
 import "./ClipRoll.css";
@@ -36,6 +37,8 @@ type Copied = { pitch?: number; pad?: string; offset: QuarterFraction; duration:
 let clipboard: Copied[] = [];
 
 interface Props {
+  toolbarHost: HTMLElement;
+  showSource: () => void;
   target: ClipEditTarget;
   part: Part;
   preset?: Preset;
@@ -242,6 +245,10 @@ export function ClipRoll(props: Props) {
   let lanes!: HTMLDivElement;
   let grid!: HTMLDivElement;
   let add!: HTMLButtonElement;
+  let toolbar!: HTMLDivElement;
+  let overflowButton!: HTMLButtonElement;
+  const [overflow, setOverflow] = createSignal(false);
+  const overflowId = createUniqueId();
   const gestures = createRollGestures<Note>({
     grid: () => grid, roll, scope, cell, highlight, chosen, moveKey, resolve,
     eraseHitTest() {
@@ -305,7 +312,11 @@ export function ClipRoll(props: Props) {
   const defaultLane = () => roll().pads[0] ?? 60;
   // Roving focus follows the selection; with none, Tab reaches the grid.
   const active = () => viewport.querySelector<HTMLButtonElement>(".ce-key[tabindex='0']");
-  const focusNote = () => (active() ?? add ?? grid)?.focus({ preventScroll: true });
+  function focusNote() {
+    const target = active() ?? add;
+    target?.focus({ preventScroll: true });
+    if (!target || document.activeElement !== target) grid?.focus({ preventScroll: true });
+  }
   createEffect(on(context, () => insert(undefined)));
   createEffect(on(scope, () => cancel?.(), { defer: true }));
   createEffect(() => { if (terminalEditing()) cancel?.(); });
@@ -391,6 +402,7 @@ export function ClipRoll(props: Props) {
     let latest = before;
     const opener = document.activeElement;
     const panel = viewport.closest(".ce-performance");
+    const ownsFocus = (element: Element | null) => panel?.contains(element) || toolbar?.contains(element);
     let restore = false;
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
@@ -399,8 +411,8 @@ export function ClipRoll(props: Props) {
         // a submitted field can also move focus to the document body.
         latest = context();
         const focused = document.activeElement;
-        restore = !!panel?.contains(focused) || (focused === document.body &&
-          !!opener?.matches(":disabled") && !!panel?.contains(opener));
+        restore = !!ownsFocus(focused) || (focused === document.body &&
+          !!opener?.matches(":disabled") && !!ownsFocus(opener));
         return next;
       }, owner);
       if (!ok) return false;
@@ -744,46 +756,63 @@ export function ClipRoll(props: Props) {
   });
   const fields = createMemo(() => ({ owner: context(), data: insertion() ?? selected(), insert: !!insertion(), reset: reset() }));
   return <section class="ce-performance" role="group" aria-label={title()}>
-    <header><strong>{title()}</strong>
-      <For each={["draw", "select"] as const}>{mode => {
-        const label = () => t(mode === "draw" ? "pianoroll.drawTool" : "pianoroll.selectTool");
-        const hint = () => t(mode === "draw" ? "clipEditor.drawToolHint" : "clipEditor.selectToolHint", { key: TOOL_KEYS[mode] });
-        return <button type="button" class="ce-tool" aria-label={label()} title={hint()} aria-keyshortcuts={TOOL_KEYS[mode]}
-          aria-pressed={gestures.tool() === mode} onClick={() => chooseTool(mode)}>
-          <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <path d={mode === "draw" ? "M2 12l1-3 7-7 2 2-7 7-3 1zM8 4l2 2" : "M2 1l4.5 12 1.5-4.5L12.5 7 2 1z"}
-              stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-          </svg>
-          <kbd aria-hidden="true">{TOOL_KEYS[mode]}</kbd>
-        </button>;
-      }}</For>
-      <select aria-label={t("menu.grid.grid")} value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
-        <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
-      </select>
-      <button type="button" aria-pressed={inspecting()} disabled={!!insertion() || hasClipDraft()}
-        onClick={() => setInspecting(v => !v)}>{t("clipEditor.noteDetails")}</button>
-      <zoom.Controls />
-      <span>{props.part.name}</span>
-      <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={mutationBlocked()} value={props.part.midi_channel ?? ""}
-        onChange={e => {
-          const channel = Number(e.currentTarget.value) || null;
-          e.currentTarget.value = String(props.part.midi_channel ?? "");
-          void commit({ action: "channel", channel });
-        }}>
-        <option value="">{t("clipEditor.default")}</option>
-        <For each={Array.from({ length: 16 }, (_, i) => i + 1)}>{n => <option value={n}>{n}</option>}</For>
-      </select></label>
-      <Show when={props.part.transpose}>{shift =>
-        <span>{t("clip.info.transpose")} {fmt(shift().semitones + (shift().cents ?? 0) / 100)}</span>}
-      </Show>
-      <Show when={!insertion()}>
-        <button ref={add} type="button" disabled={mutationBlocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
-        <Show when={selected()}>{note =>
-          <button type="button" disabled={mutationBlocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
-            {t("clipEditor.deleteEvent")}</button>}
-        </Show>
-      </Show>
-    </header>
+    <Portal mount={props.toolbarHost}>
+      <div class="ce-roll-controls" ref={toolbar} on:keydown={event => {
+        if (event.key === "Escape" && overflow() && overflowButton.getClientRects().length) {
+          event.preventDefault();
+          event.stopPropagation();
+          setOverflow(false);
+          overflowButton.focus({ preventScroll: true });
+        }
+      }}>
+        <div class="ce-roll-primary">
+          <For each={["draw", "select"] as const}>{mode => {
+            const label = () => t(mode === "draw" ? "pianoroll.drawTool" : "pianoroll.selectTool");
+            const hint = () => t(mode === "draw" ? "clipEditor.drawToolHint" : "clipEditor.selectToolHint", { key: TOOL_KEYS[mode] });
+            return <button type="button" class="ce-tool" aria-label={label()} title={hint()} aria-keyshortcuts={TOOL_KEYS[mode]}
+              aria-pressed={gestures.tool() === mode} onClick={() => chooseTool(mode)}>
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d={mode === "draw" ? "M2 12l1-3 7-7 2 2-7 7-3 1zM8 4l2 2" : "M2 1l4.5 12 1.5-4.5L12.5 7 2 1z"}
+                  stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+              </svg>
+              <kbd aria-hidden="true">{TOOL_KEYS[mode]}</kbd>
+            </button>;
+          }}</For>
+          <select aria-label={t("menu.grid.grid")} value={gridDivision()} onChange={e => setGridDivision(Number(e.currentTarget.value))}>
+            <For each={GRID_OPTIONS}>{option => <option value={option.value}>{gridOptionLabel(option)}</option>}</For>
+          </select>
+          <button ref={overflowButton} type="button" class="ce-roll-overflow" aria-label={t("clipEditor.rollOptions")}
+            title={t("clipEditor.rollOptions")} aria-controls={overflowId} aria-expanded={overflow()} onClick={() => setOverflow(open => !open)}>…</button>
+        </div>
+        <div id={overflowId} class="ce-roll-secondary" data-expanded={overflow() || undefined}>
+          <zoom.Controls />
+          <div class="ce-roll-actions" onFocusIn={() => setOverflow(true)}>
+            <button type="button" aria-pressed={inspecting()} disabled={!!insertion() || hasClipDraft()}
+              onClick={() => setInspecting(v => !v)}>{t("clipEditor.noteDetails")}</button>
+            <label>{t("clipEditor.channel")} <select aria-label={t("clipEditor.channel")} disabled={mutationBlocked()} value={props.part.midi_channel ?? ""}
+              onChange={e => {
+                const channel = Number(e.currentTarget.value) || null;
+                e.currentTarget.value = String(props.part.midi_channel ?? "");
+                void commit({ action: "channel", channel });
+              }}>
+              <option value="">{t("clipEditor.default")}</option>
+              <For each={Array.from({ length: 16 }, (_, i) => i + 1)}>{n => <option value={n}>{n}</option>}</For>
+            </select></label>
+            <Show when={props.part.transpose}>{shift =>
+              <span>{t("clip.info.transpose")} {fmt(shift().semitones + (shift().cents ?? 0) / 100)}</span>}
+            </Show>
+            <Show when={!insertion()}>
+              <button ref={add} type="button" disabled={mutationBlocked()} onClick={() => beginInsert()}>{t("clipEditor.insert")}</button>
+              <Show when={selected()}>{note =>
+                <button type="button" disabled={mutationBlocked()} onClick={() => void commit({ action: "delete", event_id: note().event })}>
+                  {t("clipEditor.deleteEvent")}</button>}
+              </Show>
+            </Show>
+            <button type="button" onClick={() => props.showSource()}>{t("arrangement.editSource")}</button>
+          </div>
+        </div>
+      </div>
+    </Portal>
     <div class="ce-roll" ref={viewport} onKeyDown={shortcuts} tabIndex={-1} style={{ "--ce-height": zoom.height() }}>
       <div class="ce-board" style={zoom.board()}>
         <div class="ce-ruler-corner" aria-hidden="true" />
