@@ -294,7 +294,10 @@ export const clipTrackSolo = (base: ClipBase, track: number, enabled: boolean) =
 
 export const editClipNote = (base: ClipBase, target: ClipEditTarget, instrument_id: number, change: ClipNoteChange) => {
   const address = target.scope === "definition" ? target : { placement_id: target.placement_id, scope: target.scope };
-  return invoke<EditReply>("clip_notes", { base, request: { ...address, instrument_id, change } });
+  return invoke<EditReply & {
+    /** Sorted pre-edit slots of events physically removed from this instrument. */
+    retired_event_slots?: number[];
+  }>("clip_notes", { base, request: { ...address, instrument_id, change } });
 };
 
 export const movePlacement = (placement: number, track: number, start: string, expectedRevision: number) =>

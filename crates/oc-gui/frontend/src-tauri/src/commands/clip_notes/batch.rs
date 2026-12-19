@@ -240,9 +240,9 @@ pub(super) fn apply(
     step: StepMode,
     inferred: bool,
     ids: &mut Ids,
-) -> Result<(), Issue> {
+) -> Result<NoteRetirements, Issue> {
     if changes.is_empty() {
-        return Ok(());
+        return Ok(NoteRetirements::default());
     }
     let mut edits = HashMap::<usize, Members>::new();
     let mut inserts = Vec::new();
@@ -268,6 +268,7 @@ pub(super) fn apply(
         }
     }
 
+    let mut deleted = NoteRetirements::default();
     let mut original = mem::take(events).into_iter().enumerate().peekable();
     let mut cursor = Some(Rational::zero());
     let mut aligned = true;
@@ -304,8 +305,16 @@ pub(super) fn apply(
             }
             event.kind = EventKind::Rest { duration };
             event.channel = None;
+            if inferred {
+                deleted.rests.push(GeneratedRest {
+                    staged: events.len(),
+                    original: index,
+                });
+            }
             events.push(event);
             aligned = true;
+        } else if next.is_empty() {
+            deleted.slots.push(index);
         } else {
             for (member_group, variant) in next.drain(..).enumerate() {
                 let mut position = variant.position;
@@ -348,5 +357,5 @@ pub(super) fn apply(
             pitch, pad, &start, &duration, velocity, ids,
         )?);
     }
-    Ok(())
+    Ok(deleted)
 }

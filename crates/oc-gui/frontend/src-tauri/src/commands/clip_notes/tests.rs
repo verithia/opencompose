@@ -858,3 +858,290 @@ fn installed_definition_note_gesture_retains_playback_only_without_placement_use
         }
     }
 }
+
+#[test]
+fn repeated_draw_resize_erase_does_not_leave_redundant_inferred_rests() {
+    let original = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line
+  - Bell | preset: p
+    C4 q // bell
+    E4 q
+  - Pad | preset: p
+    [C3 G3] w // extent
+@track row
+  clip: line [0 - 4], name: a
+  clip: line [4 - 8], name: b
+"#;
+    for newline in ["\n", "\r\n"] {
+        let original = original.replace('\n', newline);
+        let mut project = authored::parse(&original).unwrap();
+        let mut source = original.clone();
+        for batch in [false, true, false, true] {
+            let inserted = run(
+            project,
+            &source,
+            Scope::Linked,
+            json!({"action":"insert", "start":"1q", "duration":"1q", "pitch":55, "velocity":80}),
+        )
+        .unwrap()
+        .unwrap();
+            let event_id = first(&inserted.document.project).events[2].id;
+            let resized = run(
+                inserted.document.project,
+                &inserted.source,
+                Scope::Linked,
+                json!({"action":"batch", "changes":[
+                    {"action":"update", "event_id":event_id, "member":0, "duration":"3/2q"}
+                ]}),
+            )
+            .unwrap()
+            .unwrap();
+            let erase = if batch {
+                json!({"action":"batch", "changes":[{"action":"delete", "event_id":event_id, "member":0}]})
+            } else {
+                json!({"action":"delete", "event_id":event_id})
+            };
+            let deleted = run(
+                resized.document.project,
+                &resized.source,
+                Scope::Linked,
+                erase,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(first(&deleted.document.project).events.len(), 2);
+            assert_eq!(
+                deleted.source.len(),
+                original.len(),
+                "batch deletion: {batch}"
+            );
+            assert_eq!(deleted.source.as_str(), original, "batch deletion: {batch}");
+            assert_eq!(
+                deleted
+                    .document
+                    .project
+                    .definitions()
+                    .next()
+                    .unwrap()
+                    .extent()
+                    .unwrap(),
+                Extent::Musical(gate("4q").unwrap())
+            );
+            project = deleted.document.project;
+            source = deleted.source.to_string();
+        }
+    }
+
+    let project = authored::parse(original).unwrap();
+    let event_id = first(&project).events[1].id;
+    let replaced = run(
+        project,
+        original,
+        Scope::Linked,
+        json!({"action":"batch", "changes":[
+            {"action":"delete", "event_id":event_id, "member":0},
+            {"action":"insert", "start":"1q", "duration":"1q", "pitch":55, "velocity":80},
+            {"action":"insert", "start":"2q", "duration":"1q", "pitch":57, "velocity":80}
+        ]}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        replaced.source.lines().count(),
+        original.lines().count() + 1
+    );
+    assert!(replaced.source.lines().all(|line| !line.trim().is_empty()));
+    assert_eq!(first(&replaced.document.project).events.len(), 3);
+
+    let commented = original.replace(
+        "    E4 q\n",
+        "    E4 q\n    @1q G3 3/2q // preserve this note comment\n",
+    );
+    let project = authored::parse(&commented).unwrap();
+    let event_id = first(&project).events[2].id;
+    let deleted = run(
+        project,
+        &commented,
+        Scope::Linked,
+        json!({"action":"delete", "event_id":event_id}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!deleted.source.contains("rest"));
+    assert!(deleted.source.contains("// preserve this note comment"));
+
+    let only_note = original.replace("    E4 q\n", "");
+    let project = authored::parse(&only_note).unwrap();
+    let event_id = first(&project).events[0].id;
+    let deleted = run(
+        project,
+        &only_note,
+        Scope::Linked,
+        json!({"action":"delete", "event_id":event_id}),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(first(&deleted.document.project).events.is_empty());
+    assert_eq!(
+        deleted
+            .document
+            .project
+            .definitions()
+            .next()
+            .unwrap()
+            .extent()
+            .unwrap(),
+        Extent::Musical(gate("4q").unwrap())
+    );
+    assert!(deleted.source.contains("// bell"));
+}
+
+#[test]
+fn generated_rests_keep_sequential_onsets_and_the_only_inferred_extent() {
+    let source = SONG.replace("    rest q\n    D4 q", "    @2q D4 q // until end");
+    let project = authored::parse(&source).unwrap();
+    let events = &first(&project).events;
+    let changes = json!({"action":"batch", "changes":[
+        {"action":"delete", "event_id":events[0].id, "member":0},
+        {"action":"delete", "event_id":events[0].id, "member":1},
+        {"action":"delete", "event_id":events[2].id, "member":0}
+    ]});
+    let deleted = run(project, &source, Scope::Linked, changes)
+        .unwrap()
+        .unwrap();
+    let events = &first(&deleted.document.project).events;
+    assert!(matches!(events[0].kind, EventKind::Rest { .. }));
+    assert!(matches!(events[1].kind, EventKind::Controller(_)));
+    assert!(events[1].position.is_none());
+    assert!(matches!(events[2].kind, EventKind::Rest { .. }));
+    assert_eq!(events[2].position, Some(position("2q").unwrap()));
+    assert!(deleted.source.contains("// until end"));
+    assert_eq!(
+        deleted
+            .document
+            .project
+            .definitions()
+            .next()
+            .unwrap()
+            .extent()
+            .unwrap(),
+        Extent::Musical(gate("3q").unwrap())
+    );
+}
+
+#[test]
+fn mixed_batch_keeps_only_the_rest_that_defines_the_extent() {
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line | step: q
+  - Bell | preset: p
+    @0q C4 q
+    D4 q
+    @2q E4 q
+    @3q F4 q // clip extent
+    @3q G4 q // tied end
+@track row
+  clip: line [0 - 4], name: a
+"#;
+    let project = authored::parse(source).unwrap();
+    let events = &first(&project).events;
+    let retained = events[3].id;
+    let changes = [0, 1, 3, 4]
+        .map(|index| json!({"action":"delete", "event_id":events[index].id, "member":0}));
+    let deleted = run(
+        project,
+        source,
+        Scope::Linked,
+        json!({"action":"batch", "changes":changes}),
+    )
+    .unwrap()
+    .unwrap();
+    let events = &first(&deleted.document.project).events;
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].position, Some(position("2q").unwrap()));
+    assert!(matches!(events[0].kind, EventKind::Notes { .. }));
+    assert_eq!(events[1].id, retained);
+    assert!(matches!(events[1].kind, EventKind::Rest { .. }));
+    assert!(deleted.source.contains("// clip extent"));
+    assert!(deleted.source.contains("// tied end"));
+    assert_eq!(
+        deleted
+            .document
+            .project
+            .definitions()
+            .next()
+            .unwrap()
+            .extent()
+            .unwrap(),
+        Extent::Musical(gate("4q").unwrap())
+    );
+}
+
+#[test]
+fn note_reply_carries_retired_event_slots_in_plain_and_packed_edits() {
+    use crate::commands::{clip_reply::EditReply, install_clip_project};
+
+    let source = r#"@preset p | source: builtin, plugin: "builtin.open_synth"
+@clip line | step: q
+  - Bell | preset: p
+    @0q [C4 D4] q
+    @1q E4 q
+    @2q F4 q
+    @3q G4 q
+@track row
+  clip: line [0 - 4], name: a
+  clip: line [4 - 8], name: b
+"#;
+    let state = AppState::new();
+    let directory = tempfile::tempdir().unwrap();
+    let (base, before, request) = {
+        let mut inner = state.lock_inner();
+        inner.audio.set_automatic_preload(false);
+        let before = install_clip_project(
+            &mut inner,
+            directory.path().join("Note.ocp"),
+            Candidate::parse(source.into()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let project = &before.authored.as_ref().unwrap().project;
+        let instrument = first(project);
+        let changes = [0, 1, 3].map(|slot| batch::MemberChange::Delete {
+            event_id: instrument.events[slot].id,
+            member: 0,
+        });
+        let request = NoteRequest {
+            placement_id: Some(project.tracks[0].placements[0].id),
+            clip_id: Some(project.clips[0].id),
+            instrument_id: instrument.id,
+            scope: Scope::Occurrence,
+            change: Change::Batch {
+                changes: changes.into(),
+            },
+        };
+        (Base::capture(&inner), before, request)
+    };
+    let note = tauri::async_runtime::block_on(apply(&state, base, request)).unwrap();
+    let plain = serde_json::to_value(&note).unwrap();
+    assert!(plain.get("packed_edit").is_none());
+    // The chord retains a member and the last slot retains a rest for the extent.
+    assert_eq!(plain["retired_event_slots"], json!([1]));
+    assert_eq!(plain["revision"], before.revision + 1);
+    let unchanged = serde_json::to_value(NoteReply {
+        edit: before.clone().into(),
+        retired_event_slots: Vec::new(),
+    })
+    .unwrap();
+    assert!(unchanged.get("retired_event_slots").is_none());
+
+    let mut after = before.clone();
+    after
+        .dsl_source
+        .push_str(&"// Repeat a source note.\n".repeat(2_048));
+    let packed = serde_json::to_value(NoteReply {
+        edit: EditReply::between(base, &before, after),
+        retired_event_slots: note.retired_event_slots,
+    })
+    .unwrap();
+    assert!(packed["packed_edit"].is_object());
+    assert_eq!(packed["retired_event_slots"], json!([1]));
+}

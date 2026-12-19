@@ -478,6 +478,31 @@ pub(super) async fn edit_staged<Permit>(
     + 'static,
     check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
 ) -> Result<EditReply, Issue> {
+    let (reply, ()) = edit_staged_with_result(
+        state,
+        base,
+        label,
+        move |project, session, source, root| Ok((stage(project, session, source, root)?, ())),
+        check_dependencies,
+    )
+    .await?;
+    Ok(reply)
+}
+
+pub(super) async fn edit_staged_with_result<Permit, T: Send + 'static>(
+    state: &AppState,
+    base: Base,
+    label: &'static str,
+    stage: impl FnOnce(
+        Project,
+        Option<&ClipSession>,
+        &str,
+        Option<&Path>,
+    ) -> Result<(Option<Candidate>, T), Issue>
+    + Send
+    + 'static,
+    check_dependencies: impl FnOnce(&AppStateInner) -> Result<Permit, Issue>,
+) -> Result<(EditReply, T), Issue> {
     let (project, session, source, root) = {
         let inner = state.lock_inner();
         base.check(&inner)?;
@@ -489,11 +514,12 @@ pub(super) async fn edit_staged<Permit>(
             project_root(&inner),
         )
     };
-    let next = run_blocking(move || Ok(stage(project, session.as_ref(), &source, root.as_deref())))
-        .await
-        .map_err(publication)??;
+    let (next, result) =
+        run_blocking(move || Ok(stage(project, session.as_ref(), &source, root.as_deref())))
+            .await
+            .map_err(publication)??;
     let mut inner = state.lock_inner();
     base.check(&inner)?;
     let _permit = check_dependencies(&inner)?;
-    base.publish(&mut inner, next, label)
+    Ok((base.publish(&mut inner, next, label)?, result))
 }

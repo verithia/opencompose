@@ -254,9 +254,13 @@ export function ClipRoll(props: Props) {
     eraseHitTest() {
       // Overlapping notes erase in paint order. Keep the gesture's starting addresses.
       const notes = notesByKey();
-      return (x, y) => {
-        const hit = grid.ownerDocument.elementFromPoint(x, y)?.closest<HTMLElement>(".ce-key[data-note-key]");
-        if (hit && grid.contains(hit)) return notes.get(hit.dataset.noteKey!);
+      const events = props.part.events;
+      return {
+        hit(x: number, y: number) {
+          const hit = grid.ownerDocument.elementFromPoint(x, y)?.closest<HTMLElement>(".ce-key[data-note-key]");
+          if (hit && grid.contains(hit)) return notes.get(hit.dataset.noteKey!);
+        },
+        resolve: (marked: Note[]) => resolve(marked, events),
       };
     },
     blocked: editBlocked, stale: () => hardBlocked() || foreignWrite() || store.documentDecisionActive(),
@@ -396,6 +400,37 @@ export function ClipRoll(props: Props) {
     }
     return roll().notes.filter(n => picked.get(n.event)?.has(n.member));
   }
+  type EventList = Part["events"];
+  // A queued gesture holds its original event list. Sparse transitions let
+  // it cross accepted edits without retaining unrelated document history.
+  const transitions = new WeakMap<EventList, { events: EventList; retired: readonly number[] }>();
+  function publishedNote(from: EventList, note: Note): Note | undefined {
+    const current = notesByKey();
+    const direct = current.get(soundKey(note));
+    if (direct) return direct;
+    let slot = note.eventSlot;
+    if (from[slot]?.id !== note.event) return;
+    const target = props.part.events;
+    while (from !== target) {
+      const transition = transitions.get(from);
+      if (!transition) return;
+      const { retired, events } = transition;
+      let low = 0, high = retired.length;
+      while (low < high) {
+        const mid = low + Math.floor((high - low) / 2);
+        if (retired[mid] < slot) low = mid + 1;
+        else high = mid;
+      }
+      if (retired[low] === slot) return;
+      slot -= low;
+      const event = events[slot];
+      if (!event || memberCount(event) !== note.count) return;
+      from = events;
+    }
+    const event = target[slot];
+    return event && current.get(soundKey({ event: event.id, member: note.member, count: note.count }));
+  }
+
   async function commit(change: ClipNoteChange, owner?: DraftReader, mayRevealMotion?: () => boolean) {
     if (blocked() || store.documentDecisionActive()) return false;
     const before = context();
@@ -404,9 +439,11 @@ export function ClipRoll(props: Props) {
     const panel = viewport.closest(".ce-performance");
     const ownsFocus = (element: Element | null) => panel?.contains(element) || toolbar?.contains(element);
     let restore = false;
+    let retired: number[] = [];
     try {
       const ok = await store.scopedEdit(before.revision, async base => {
         const next = await editClipNote(base, before.target, before.part.id, change);
+        retired = next.retired_event_slots ?? [];
         // Capture focus before publication replaces the key buttons. Disabling
         // a submitted field can also move focus to the document body.
         latest = context();
@@ -425,25 +462,28 @@ export function ClipRoll(props: Props) {
       const note = latest.note;
       const prior = latest.part.events;
       const events = props.part.events;
-      const inserted = change.action === "batch" && change.changes.every(op => op.action === "insert") ? change.changes.length : 0;
-      if (inserted) {
+      const samePart = latest.part.id === before.part.id;
+      const inserted = !samePart ? 0 : change.action === "batch" ? change.changes.filter(op => op.action === "insert").length
+        : Number(change.action === "insert");
+      const retiredSlots = samePart ? retired : [];
+      // An event split adds another slot without retiring its original slot.
+      // Only edits accounted for by the retirement list and trailing inserts
+      // can be projected by ordinal when occurrence isolation changes IDs.
+      if (events !== prior && events.length === prior.length - retiredSlots.length + inserted)
+        transitions.set(prior, { events, retired: retiredSlots });
+      if (change.action === "batch" && inserted === change.changes.length && inserted) {
         // A batch appends its inserts in request order after every other event.
         const added = new Set(events.slice(-inserted).map(event => event.id));
         highlight(roll().notes.filter(n => added.has(n.event)));
-      } else if (latest === before && change.action === "batch") {
+      } else if (latest === before && change.action === "batch" && change.changes.every(op => op.action === "update")) {
         highlight(movedSelection(latest.part, change));
       } else if (latest === before && change.action === "insert") {
         const added = events.at(-1);
         if (added) select({ event: added.id, member: 0, count: memberCount(added) });
       } else if (note) {
-        const deleted = deletedEvents(change, latest.part);
-        let index = note.eventSlot;
-        // Delete either leaves rests in place or removes whole events.
-        if (deleted.size && events.length === prior.length - deleted.size)
-          index -= prior.slice(0, index).filter(e => deleted.has(e.id)).length;
-        const event = events[index];
-        if (!deleted.has(note.event) && event && memberCount(event) === note.count)
-          select({ event: event.id, member: note.member, count: note.count });
+        const published = publishedNote(prior, note);
+        if (published) select(published);
+        else setPick(undefined);
       }
       insert(undefined);
       if (restore && (document.activeElement === opener || document.activeElement === document.body)) focusNote();
@@ -460,70 +500,43 @@ export function ClipRoll(props: Props) {
       return false;
     }
   }
-  function deletedEvents(change: ClipNoteChange, part: Part) {
-    if (change.action === "delete") return new Set([change.event_id]);
-    const members = new Map<number, number>();
-    if (change.action !== "batch" || change.changes.some(op => op.action !== "delete")) return new Set<number>();
-    for (const op of change.changes) if (op.action === "delete") members.set(op.event_id, (members.get(op.event_id) ?? 0) + 1);
-    return new Set(part.events.filter(e => members.get(e.id) === memberCount(e))
-      .map(e => e.id));
-  }
   // Each build reads the roll when its turn comes, so a queued gesture lands
   // on the notes as the earlier edit published them. A refused edit drops
   // the gestures queued behind it, whose premise no longer holds.
-  let sending = 0, sentAt = 0;
+  let sending = false;
   function submit(build: Build, mayRevealMotion?: () => boolean) {
     return new Promise<boolean>(done => {
       queue.push({ build, mayRevealMotion, done });
       pump();
     });
   }
-  // A build is sent once the previous edit has published, even while that
-  // edit still restores its selection. A refused edit publishes nothing, so
-  // the queue waits for its answer and then drops what was built on it.
+  // Settle the previous edit's slot transition before building another edit.
+  // A refusal drops the gestures queued behind it.
   function pump() {
-    while (queue.length && !store.clipMenuPending() && (!sending || store.documentRevision() !== sentAt)) {
+    while (queue.length && !store.clipMenuPending() && !sending) {
       const job = queue.shift()!;
       // A gesture started meanwhile does not hold back the edits before it.
       const change = hardBlocked() || hasClipDraft(dragDraft) ? undefined : job.build();
       if (!change) { job.done(false); continue; }
-      sending++;
-      sentAt = store.documentRevision();
+      sending = true;
       setBusy(true);
       void commit(change, dragDraft, job.mayRevealMotion).then(ok => {
         job.done(ok);
         if (!ok) for (const rest of queue.splice(0)) rest.done(false);
-        if (--sending === 0) setBusy(false);
+        sending = false;
+        setBusy(false);
         pump();
       });
     }
   }
   createEffect(on(() => store.clipMenuPending(), pending => { if (!pending && queue.length) queueMicrotask(pump); }));
-  // Events retain their IDs, but deleting or splitting a chord can shift its
-  // member ordinals. An ordinal is safe only with unchanged membership.
-  // Isolating a placement copies events in order under a new part ID.
-  function resolve(notes: Note[]) {
-    const part = props.part;
-    const partId = part.id, eventCount = part.events.length;
-    // A held eraser can have captured its notes before an earlier edit was
-    // published. Only re-index when their source slots no longer match.
-    let slots: Map<number, number> | undefined;
-    if (notes.some(note => part.events[note.eventSlot]?.id !== note.event)) {
-      const refreshed = new Map<number, number>();
-      part.events.forEach((event, index) => refreshed.set(event.id, index));
-      slots = refreshed;
-    }
+  function resolve(notes: Note[], from = props.part.events) {
+    const capturedGeneration = generation();
     return () => {
-      const current = notesByKey(), events = props.part.events;
-      const copied = props.part.id !== partId && events.length === eventCount;
+      if (capturedGeneration !== generation()) return;
       const found: Note[] = [];
       for (const note of notes) {
-        let match = current.get(soundKey(note));
-        if (!match && copied) {
-          const slot = slots ? slots.get(note.event) : note.eventSlot;
-          const event = slot === undefined ? undefined : events[slot];
-          if (event) match = current.get(soundKey({ event: event.id, member: note.member, count: note.count }));
-        }
+        const match = publishedNote(from, note);
         if (!match) return;
         found.push(match);
       }

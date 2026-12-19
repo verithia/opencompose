@@ -40,23 +40,7 @@ impl ClipDefinition {
                     duration.checked_mul(stretch)?.checked_div(speed)?,
                 ));
             }
-            ClipContent::Instrument(clip) => {
-                for instrument in &clip.instruments {
-                    let mut cursor = Rational::zero();
-                    for event in &instrument.events {
-                        let Some(start) = local_start(event.position.as_ref(), cursor) else {
-                            return Ok(Extent::PlacementDependent);
-                        };
-                        let Some(duration) = event.duration() else {
-                            cursor = advance(clip.step, start, start)?;
-                            continue;
-                        };
-                        let end = start.checked_add(duration)?;
-                        latest = latest.max(end);
-                        cursor = advance(clip.step, start, end)?;
-                    }
-                }
-            }
+            ClipContent::Instrument(clip) => return clip.visit_event_ends(|_, _, _| {}),
             ClipContent::Automation(clip) => {
                 let mut cursor = Rational::zero();
                 for point in &clip.points {
@@ -66,6 +50,35 @@ impl ClipDefinition {
                     latest = latest.max(start);
                     cursor = advance(clip.step, start, start)?;
                 }
+            }
+        }
+        Ok(Extent::Musical(latest))
+    }
+}
+
+impl InstrumentClip {
+    /// Visit each duration-bearing event's end in clip-local quarters, with
+    /// its instrument and event indices, and return the inferred extent.
+    /// A dependent extent or error may leave the visitor with a partial scan.
+    pub fn visit_event_ends(
+        &self,
+        mut visit: impl FnMut(usize, usize, Rational),
+    ) -> Result<Extent, UnitError> {
+        let mut latest = Rational::zero();
+        for (part, instrument) in self.instruments.iter().enumerate() {
+            let mut cursor = Rational::zero();
+            for (index, event) in instrument.events.iter().enumerate() {
+                let Some(start) = local_start(event.position.as_ref(), cursor) else {
+                    return Ok(Extent::PlacementDependent);
+                };
+                let Some(duration) = event.duration() else {
+                    cursor = advance(self.step, start, start)?;
+                    continue;
+                };
+                let end = start.checked_add(duration)?;
+                latest = latest.max(end);
+                visit(part, index, end);
+                cursor = advance(self.step, start, end)?;
             }
         }
         Ok(Extent::Musical(latest))

@@ -4,14 +4,14 @@ use crate::state::{AppState, clip_document::Issue};
 use oc_dsl::{
     ast::Pitch,
     authored::{
-        ClipContent, ClipId, EventId, EventKind, InstrumentEvent, InstrumentId, MidiChannel,
-        Performance, PlacementId, Project, StepMode,
+        ClipContent, ClipId, EventId, EventKind, Extent, InstrumentClip, InstrumentEvent,
+        InstrumentId, MidiChannel, Performance, PlacementId, Project, StepMode,
     },
     midi,
     position::{Position, PositionContext, parse_event_duration, parse_position},
     units::Rational,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 mod batch;
 
@@ -23,6 +23,15 @@ pub struct NoteRequest {
     instrument_id: InstrumentId,
     scope: Scope,
     change: Change,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NoteReply {
+    #[serde(flatten)]
+    edit: super::clip_reply::EditReply,
+    /// Pre-edit ordinals whose events have no surviving slot, excluding retained rests.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    retired_event_slots: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -163,8 +172,91 @@ fn pin_successor(events: &[InstrumentEvent], step: StepMode) -> Result<Position,
     Ok(Position::from_quarters(cursor))
 }
 
+#[derive(Clone, Copy)]
+struct GeneratedRest {
+    staged: usize,
+    original: usize,
+}
+
+#[derive(Default)]
+struct NoteRetirements {
+    rests: Vec<GeneratedRest>,
+    slots: Vec<usize>,
+}
+
+// Work backwards through generated rests so a removed follower never claims
+// the cursor. A retained implicit follower still needs the preceding cursor.
+fn removable_rests(
+    events: &[InstrumentEvent],
+    rests: &[GeneratedRest],
+    keep: Option<usize>,
+) -> Vec<GeneratedRest> {
+    let mut removable = Vec::<GeneratedRest>::new();
+    for &rest in rests.iter().rev() {
+        let next = rest.staged + 1;
+        if keep != Some(rest.staged)
+            && (removable.last().is_some_and(|rest| rest.staged == next)
+                || events
+                    .get(next)
+                    .is_none_or(|event| event.position.is_some()))
+        {
+            removable.push(rest);
+        }
+    }
+    removable
+}
+
+fn prune_generated_rests(body: &mut InstrumentClip, part: usize, deleted: &mut NoteRetirements) {
+    let rests = &deleted.rests;
+    let events = &body.instruments[part].events;
+    let mut removable = removable_rests(events, rests, None);
+    if removable.is_empty() {
+        return;
+    }
+    let mut optional = removable.iter().rev().map(|rest| rest.staged).peekable();
+    let mut survivor_end = Rational::zero();
+    let mut latest_rest: Option<(usize, Rational)> = None;
+    let extent = body.visit_event_ends(|instrument, index, end| {
+        if instrument == part && optional.next_if_eq(&index).is_some() {
+            if latest_rest.is_none_or(|(_, latest)| end > latest) {
+                latest_rest = Some((index, end));
+            }
+        } else {
+            survivor_end = survivor_end.max(end);
+        }
+    });
+    if !matches!(extent, Ok(Extent::Musical(_))) {
+        return;
+    }
+    if let Some((index, end)) = latest_rest
+        && end > survivor_end
+    {
+        // A rest that defines the extent may also depend on earlier rests.
+        removable = removable_rests(events, rests, Some(index));
+    }
+    let mut index = 0;
+    body.instruments[part].events.retain(|_| {
+        let rest = removable.pop_if(|rest| rest.staged == index);
+        index += 1;
+        if let Some(rest) = rest {
+            deleted.slots.push(rest.original);
+        }
+        rest.is_none()
+    });
+}
+
 impl NoteRequest {
+    #[cfg(test)]
     fn apply(self, project: &mut Project, clip: ClipId, ids: &mut Ids) -> Result<(), Issue> {
+        self.apply_with_retirements(project, clip, ids).map(|_| ())
+    }
+
+    fn apply_with_retirements(
+        self,
+        project: &mut Project,
+        clip: ClipId,
+        ids: &mut Ids,
+    ) -> Result<Vec<usize>, Issue> {
         // Copying changes every identity, never the order of parts or events.
         let ClipContent::Instrument(original) = &ids.original_definition(project)?.content else {
             return Err(target());
@@ -194,15 +286,18 @@ impl NoteRequest {
         };
         let instrument = body.instruments.get_mut(part).ok_or_else(target)?;
         let events = &mut instrument.events;
+        let mut deleted = NoteRetirements::default();
         match self.change {
-            Change::Batch { changes } => batch::apply(
-                events,
-                changes,
-                batch.ok_or_else(target)?,
-                body.step,
-                inferred,
-                ids,
-            )?,
+            Change::Batch { changes } => {
+                deleted = batch::apply(
+                    events,
+                    changes,
+                    batch.ok_or_else(target)?,
+                    body.step,
+                    inferred,
+                    ids,
+                )?
+            }
             Change::Channel { channel } => instrument.midi_channel = channel,
             Change::Insert {
                 pitch,
@@ -223,8 +318,15 @@ impl NoteRequest {
                 if inferred || events.get(at + 1).is_some_and(|e| e.position.is_none()) {
                     events[at].kind = EventKind::Rest { duration };
                     events[at].channel = None;
+                    if inferred {
+                        deleted.rests.push(GeneratedRest {
+                            staged: at,
+                            original: at,
+                        });
+                    }
                 } else {
                     events.remove(at);
+                    deleted.slots.push(at);
                 }
             }
             Change::Update {
@@ -279,7 +381,8 @@ impl NoteRequest {
                 events[at] = event;
             }
         }
-        Ok(())
+        prune_generated_rests(body, part, &mut deleted);
+        Ok(deleted.slots)
     }
 }
 
@@ -288,7 +391,7 @@ pub async fn clip_notes(
     state: tauri::State<'_, AppState>,
     base: Base,
     request: NoteRequest,
-) -> Result<super::clip_reply::EditReply, Issue> {
+) -> Result<NoteReply, Issue> {
     apply(&state, base, request).await
 }
 
@@ -296,7 +399,7 @@ pub(super) async fn apply(
     state: &AppState,
     base: Base,
     request: NoteRequest,
-) -> Result<super::clip_reply::EditReply, Issue> {
+) -> Result<NoteReply, Issue> {
     let label = match &request.change {
         Change::Insert { .. } => "Insert clip note",
         Change::Delete { .. } => "Delete clip event",
@@ -304,14 +407,27 @@ pub(super) async fn apply(
         Change::Batch { .. } => "Edit clip notes",
         Change::Channel { .. } => "Instrument MIDI channel",
     };
-    clip_scoped::edit(
+    let target =
+        clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope)?;
+    let (edit, retired_event_slots) = clip_scoped::edit_staged_with_result(
         state,
         base,
-        clip_scoped::Target::request(request.placement_id, request.clip_id, request.scope)?,
         label,
-        move |project, id, ids, _| request.apply(project, id, ids),
+        move |project, session, source, _| {
+            let mut retired = Vec::new();
+            let next = clip_scoped::stage(project, session, source, target, |doc, id, ids| {
+                retired = request.apply_with_retirements(doc, id, ids)?;
+                Ok(())
+            })?;
+            Ok((next, retired))
+        },
+        |_| Ok(()),
     )
-    .await
+    .await?;
+    Ok(NoteReply {
+        edit,
+        retired_event_slots,
+    })
 }
 
 #[cfg(test)]

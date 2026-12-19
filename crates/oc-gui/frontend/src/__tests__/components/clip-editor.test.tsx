@@ -1271,6 +1271,7 @@ it("keeps an inline placement local and a sole reference attached to its named d
   store.setSelectedPlacementId(4);
   expect(screen.queryByLabelText("Edit scope")).toBeNull();
   fireEvent.keyDown(button(/^C4 ·/), { key: "ArrowUp" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toMatchObject({ placement_id: 4, instrument_id: 10, scope: "linked" });
   await waitFor(() => expect(store.documentRevision()).toBe(5));
 });
@@ -1308,9 +1309,10 @@ it("publishes one scoped chord edit and restores the selected member after isola
 });
 
 function delayNoteEdit() {
-  let finish!: (snap: ReturnType<typeof fixture>) => void;
+  type NoteReply = ReturnType<typeof fixture> & { retired_event_slots?: number[] };
+  let finish!: (snap: NoteReply) => void;
   invokeMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  return async (next = fixture(2, true)) => {
+  return async (next: NoteReply = fixture(2, true)) => {
     finish(next);
     await waitFor(() => {
       expect(store.documentRevision()).toBe(2);
@@ -1368,6 +1370,7 @@ it.each([false, true])("keeps later note navigation and Delete on the focused ev
   expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toEqual({ placement_id: 3, instrument_id: copy ? 110 : 10,
     scope: copy ? "occurrence" : "linked", change: { action: "delete", event_id: copy ? 122 : 22 } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
@@ -1390,11 +1393,76 @@ it.each([true, false])("keeps later navigation when a pending deletion retains a
   const events = content.Inline.content.Instrument.instruments[0].events;
   if (keepRest) Object.assign(events[0], { kind: { Rest: { duration: half } } });
   else events.shift();
-  await finish(next);
+  await finish({ ...next, retired_event_slots: keepRest ? undefined : [0] });
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
   expect(edits()[1].request.change).toEqual({ action: "delete", event_id: 122 });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
+});
+
+it.each([false, true])("keeps the surviving note after mixed erase and occurrence isolation (queued=%s)", async queued => {
+  const initial = fixture();
+  const anchor = (num: number) => ({ bar: 1, beat: 1, subdivision: 0,
+    exact: { anchored: false, has_time: false, musical: { num, den: 2 }, time: { mantissa: 0, scale: 0 } } });
+  const addedNote = (id: number, note: "F" | "G", num: number): clipMusic.Part["events"][number] =>
+    ({ id, position: anchor(num), kind: { Notes: { pitches: [{ note, accidental: "Natural", octave: 4 }], performance } } });
+  const source = initial.authored.project.clips[0].content.Instrument.instruments[0].events as clipMusic.Part["events"];
+  source[1].position = anchor(1);
+  source.push(addedNote(24, "F", 3), addedNote(25, "G", 4));
+  store.applyPreviewSnapshot(initial);
+  const { grid, at } = noteBoard();
+  localScope();
+  for (const [name, q, midi] of [["C", 0.1, 60], ["E", 0.1, 64], ["G", 2.1, 67]] as const)
+    fireEvent.pointerDown(button(new RegExp("^" + name + "4 ·")), { button: 0, ctrlKey: true, ...at(q, midi) });
+  expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(3);
+  type Reply = ReturnType<typeof fixture> & { retired_event_slots?: number[] };
+  let finish!: (next: Reply) => void;
+  let finishQueued!: (next: Reply) => void;
+  const fallback = invokeMock.getMockImplementation()!;
+  invokeMock.mockImplementation(async (cmd, args) => {
+    if (cmd !== "clip_notes") return fallback(cmd, args);
+    if (!finish) return new Promise(resolve => { finish = resolve; });
+    return new Promise(resolve => { finishQueued = resolve; });
+  });
+  fireEvent.keyDown(grid, { key: "Delete" });
+  expect(edits()[0].request.change).toMatchObject({ action: "batch", changes: [
+    { action: "delete", event_id: 20, member: 0 }, { action: "delete", event_id: 20, member: 1 },
+    { action: "delete", event_id: 25, member: 0 },
+  ] });
+  const survivor = button(/^D4 ·/);
+  fireEvent.click(survivor);
+  survivor.focus();
+  if (queued) {
+    fireEvent.pointerDown(survivor, { button: 2, ...at(1.1, 62) });
+    fireEvent.pointerUp(window, at(1.1, 62));
+  }
+  expect(edits()).toHaveLength(1);
+
+  const next = fixture(2, true);
+  const content = next.authored.project.tracks[0].placements[0].content;
+  if (!("Inline" in content && "Instrument" in content.Inline.content)) throw new Error("Expected instrument fixture");
+  const copied = content.Inline.content.Instrument.instruments[0].events as clipMusic.Part["events"];
+  copied.shift();
+  copied[0].position = anchor(1);
+  copied.push(addedNote(124, "F", 3), { id: 125, position: anchor(4), kind: { Rest: { duration: half } } });
+  finish({ ...next, retired_event_slots: [0] });
+  await waitFor(() => expect(button(/^D4 ·/)).toHaveFocus());
+  expect(button(/^D4 ·/)).toHaveAttribute("aria-pressed", "true");
+  expect(button(/^F4 ·/)).toHaveAttribute("aria-pressed", "false");
+  if (queued) {
+    await waitFor(() => expect(edits()).toHaveLength(2));
+    expect(edits()[1].request).toMatchObject({ instrument_id: 110,
+      change: { action: "delete", event_id: 122 } });
+    const final = structuredClone(next);
+    const target = final.authored.project.tracks[0].placements[0].content;
+    if (!("Inline" in target && "Instrument" in target.Inline.content)) throw new Error("Expected instrument fixture");
+    target.Inline.content.Instrument.instruments[0].events.splice(1, 1);
+    finishQueued({ ...final, revision: 3, content_epoch: 3, retired_event_slots: [1] });
+    await waitFor(() => expect(store.documentRevision()).toBe(3));
+    expect(screen.queryByRole("button", { name: /^D4 ·/ })).toBeNull();
+  } else {
+    expect(edits()).toHaveLength(1);
+  }
 });
 
 it("returns focus to Insert after deleting the last drum event", async () => {
@@ -1439,6 +1507,7 @@ it("remaps a note chosen on a different instrument before the placement becomes 
   await finish();
   expect(button(/^D4 ·/)).toHaveFocus();
   fireEvent.keyDown(document.activeElement!, { key: "Delete" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request).toMatchObject({ instrument_id: 110, change: { action: "delete", event_id: 122 } });
   await waitFor(() => expect(store.documentRevision()).toBe(3));
 });
@@ -2609,6 +2678,7 @@ it("marquees chord members, moves as one batch and erases the selected group onl
   await waitFor(() => expect(store.documentRevision()).toBe(2));
   await waitFor(() => expect(grid.querySelectorAll(".ce-key[aria-pressed=true]")).toHaveLength(2));
   fireEvent.keyDown(grid, { key: "Backspace" });
+  await waitFor(() => expect(edits()).toHaveLength(2));
   expect(edits()[1].request.change).toEqual({ action: "batch", changes: [
     { action: "delete", event_id: 20, member: 0 }, { action: "delete", event_id: 20, member: 1 },
   ] });

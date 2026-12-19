@@ -845,6 +845,10 @@ on it.
   length or its left edge to trim its start. Right-click or right-drag over
   notes to erase them. Shift-click a note to add or remove it.
 
+Erasing a note can leave a rest in the clip source to keep later notes in
+place or preserve the clip’s inferred length. If the timing depends on the
+placement, the editor keeps the rest. Existing rests stay intact.
+
 Keys act on the whole selection: **↑**/**↓** transpose, **Shift+↑**/**↓**
 change velocity and **Shift+←**/**→** move by one grid step. **Delete** removes
 the selection, **Mod+A** selects all notes and **Esc** clears the selection.

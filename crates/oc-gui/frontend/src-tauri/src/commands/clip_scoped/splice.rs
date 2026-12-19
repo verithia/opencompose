@@ -377,7 +377,7 @@ impl Changes {
                 }
                 Change::Remove(i, j) => {
                     let prev = old_line(before.instruments[i].events[j].id.0)?;
-                    (span(prev), String::new())
+                    (remove_event(source, prev, newline, edits), String::new())
                 }
                 Change::Preset(i) => {
                     let prev = old_line(before.instruments[i].id.0)?;
@@ -464,6 +464,47 @@ fn line<'a>(doc: &'a Document<'_>, id: u64) -> Result<&'a Line<'a>, Issue> {
 
 fn span(line: &Line<'_>) -> Range<usize> {
     line.span.start()..line.span.end()
+}
+
+fn remove_event(
+    source: &str,
+    line: &Line<'_>,
+    newline: &str,
+    edits: &mut [(Range<usize>, String)],
+) -> Range<usize> {
+    let token = span(line);
+    let indent = margin(source, line);
+    let suffix = source[token.end..]
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
+    if !indent
+        .bytes()
+        .chain(suffix.bytes())
+        .all(|byte| matches!(byte, b' ' | b'\t'))
+    {
+        return token;
+    }
+    let end = token.end + suffix.len();
+    if let Some((anchor, text)) = edits.last_mut()
+        && *anchor == (token.start..token.start)
+        && let Some(inserted) = text
+            .strip_suffix(indent)
+            .and_then(|text| text.strip_suffix(newline))
+    {
+        // The last insertion before this event can occupy the event's line.
+        text.truncate(inserted.len());
+        return token.start..end;
+    }
+    // Keep an insertion anchored at this line's end independent of deletion.
+    let line_start = token.start - indent.len();
+    let previous = &source[..line_start];
+    let preceding_break = if previous.ends_with("\r\n") {
+        2
+    } else {
+        usize::from(previous.ends_with(['\r', '\n']))
+    };
+    line_start - preceding_break..end
 }
 
 fn block<'a>(source: &'a str, line: &Line<'_>) -> &'a str {
