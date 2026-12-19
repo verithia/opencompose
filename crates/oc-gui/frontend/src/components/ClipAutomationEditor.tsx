@@ -91,6 +91,16 @@ function encode(value: AuthoredAutomationValue, text: string): AuthoredAutomatio
     ? numeric.encode(n) : undefined;
 }
 
+// WebKit exposes a normalized value while it holds an incomplete decimal
+// in its editor. Reassigning that value would discard the decimal separator
+// and move the caret. Only synchronize a real external change.
+function bindDraftValue(input: HTMLInputElement, value: () => string) {
+  createEffect(() => {
+    const next = value();
+    if (input.value !== next) input.value = next;
+  });
+}
+
 function fieldsFor(point: TimedAnchor | undefined, source: AuthoredAutomationValue, position: string): Fields {
   const curve = point?.bezier ? "bezier" : point?.curve ?? "linear";
   const frequency = frequencyOf(source);
@@ -476,7 +486,7 @@ export function ClipAutomationEditor(props: Props) {
         </label>
         <Show when={scalar(current().source) || "Symbol" in current().source || "Text" in current().source || "Ratio" in current().source}>
           <label>{t("clipEditor.automationValue")}{scalar(current().source)?.unit ? ` (${scalar(current().source)?.unit})` : ""}
-            <Show when={"Bool" in current().source} fallback={<input value={displayedValue(current())}
+            <Show when={"Bool" in current().source} fallback={<input ref={input => bindDraftValue(input, () => displayedValue(current()))}
               disabled={current().fields.silent}
               onFocus={() => setValueFocused(true)} onBlur={() => setValueFocused(false)}
               type={scalar(current().source) ? "number" : "text"} step="any" onInput={e => update("value", e.currentTarget.value)} />}>
@@ -492,8 +502,8 @@ export function ClipAutomationEditor(props: Props) {
         </Show>
         <Show when={frequencyOf(current().source)}>{frequency =>
           <label>{t("clipEditor.automationFrequency")} ({"Hertz" in frequency() ? "Hz" : "kHz"})
-            <input type="number" min={0} step="any" value={current().fields.frequency}
-              onInput={e => update("frequency", e.currentTarget.value)} />
+            <input type="number" min={0} step="any"
+              ref={input => bindDraftValue(input, () => current().fields.frequency)} onInput={e => update("frequency", e.currentTarget.value)} />
           </label>
         }</Show>
         <label>{t("device.automation.curve")}
@@ -504,7 +514,7 @@ export function ClipAutomationEditor(props: Props) {
         </label>
         <Show when={current().fields.curve === "smooth" || current().fields.curve === "exponential"}>
           <label>{t(current().fields.curve === "smooth" ? "device.automation.tension" : "device.automation.curvature")}
-            <input type="number" step="any" value={current().fields.shaping}
+            <input type="number" step="any" ref={input => bindDraftValue(input, () => current().fields.shaping)}
               min={current().fields.curve === "smooth" ? 0 : AUTOMATION_CURVES.curvature.min}
               max={current().fields.curve === "smooth" ? 1 : AUTOMATION_CURVES.curvature.max}
               aria-invalid={!shapeFor(current().fields)} onInput={e => update("shaping", e.currentTarget.value)} />

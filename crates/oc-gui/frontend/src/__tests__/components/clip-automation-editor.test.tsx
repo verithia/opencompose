@@ -66,6 +66,25 @@ beforeEach(async () => {
 });
 afterEach(cleanup);
 
+it("does not rewrite a native number draft when WebKit normalizes the partial decimal", async () => {
+  const field = input("Anchor value (dB)") as HTMLInputElement;
+  fireEvent.focus(field);
+  fireEvent.input(field, { target: { value: "0" } });
+  const assign = vi.spyOn(field, "value", "set");
+  try {
+    // WebKit keeps "0." in its editor while the DOM value remains "0".
+    fireEvent.input(field, { inputType: "insertText", data: "." });
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    assign.mockRestore();
+  }
+  fireEvent.input(field, { target: { value: "0.75" } });
+  fireEvent.click(button("Apply"));
+  await waitFor(() => expect(requests()[0]?.change).toEqual({
+    action: "update", point_id: 10, value: { Level: { Db: .75 } },
+  }));
+});
+
 it("inspects graphic anchors and applies position, unit-preserving value and curve as one linked edit", async () => {
   expect(screen.getByRole("group", { name: "Automation curve" })).toBeVisible();
   const first = button("Anchor at 0q");
