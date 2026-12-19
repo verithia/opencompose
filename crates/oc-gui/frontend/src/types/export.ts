@@ -107,6 +107,7 @@ export interface ExportCapabilities {
 }
 
 export interface RenderAudioRequest {
+  export_id: string;
   scope: ExportScope;
   /** Target file for the mix scope. */
   output_path?: string;
@@ -140,7 +141,8 @@ export interface RenderAudioResult {
 
 /** One `export-progress` event. */
 export interface ExportProgress {
-  generation: number;
+  export_id: string;
+  generation?: number;
   phase: ExportPhase;
   /** The same stage as `phase`, for consumers that read a named stage. */
   stage: string;

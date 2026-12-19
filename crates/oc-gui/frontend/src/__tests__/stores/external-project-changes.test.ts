@@ -727,7 +727,7 @@ describe("playback across external document replacement", () => {
     const pending = store.play();
     let finish!: () => void;
     invokeMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
-    const render = store.renderAudio({ scope: "mix", options: {} });
+    const render = store.renderAudio({ export_id: "export-1", scope: "mix", options: {} });
     replace();
     release(playing);
     await pending;

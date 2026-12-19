@@ -379,7 +379,7 @@ it("keeps an unverified authored sidechain selectable until current port facts b
   const chain = within(screen.getByRole("region", { name: "Effects Chain" }));
   expect(chain.getByText("Named duck")).toBeInTheDocument();
 
-  const rendering = store.renderAudio({ scope: "mix", options: {} });
+  const rendering = store.renderAudio({ export_id: "export-1", scope: "mix", options: {} });
   expect(read).toBe(2);
   releaseRender();
   await rendering;

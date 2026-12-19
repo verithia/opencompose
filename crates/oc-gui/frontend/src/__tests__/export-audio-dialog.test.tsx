@@ -19,7 +19,7 @@ import {
   saveDialogMock,
 } from "./setup";
 import type { ExportSettings, Project, ProjectSnapshot, Track } from "../types/project";
-import type { ExportPhase, RenderAudioResult } from "../types/export";
+import type { ExportProgress, RenderAudioResult } from "../types/export";
 import { MP3_SAMPLE_RATES } from "../types/export";
 
 // jsdom does not expose Web Storage in this environment; the dialog only needs a map.
@@ -49,6 +49,7 @@ if (!window.localStorage) {
 type Handler = (args: Record<string, unknown>) => unknown;
 
 const MIX_PATH = "/tmp/mix.wav";
+const EXPORT_ID = "export-1";
 
 function result(overrides: Partial<RenderAudioResult> = {}): RenderAudioResult {
   return {
@@ -68,6 +69,16 @@ function result(overrides: Partial<RenderAudioResult> = {}): RenderAudioResult {
     clipped: false,
     ...overrides,
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  return { promise, resolve, reject };
 }
 
 interface SnapshotOptions {
@@ -97,7 +108,9 @@ function backend(handlers: Record<string, Handler>, project: ProjectSnapshot) {
     if (handler) return handler(args);
     if (command === "export_capabilities") return { mp3: true };
     if (command === "export_target_exists") return false;
-    if (command === "cancel_export" || command === "reveal_export") return undefined;
+    if (command === "begin_audio_export") return EXPORT_ID;
+    if (command === "cancel_export") return true;
+    if (command === "reveal_export") return undefined;
     if (command === "set_export_settings") {
       // Keep the rest of the project, including a declared loudness target.
       const applied = snapshot({
@@ -331,9 +344,9 @@ describe("audio export dialog", () => {
     });
 
     const handler = (listen as Mock).mock.calls.at(-1)?.[1] as
-      | ((event: { payload: { phase: ExportPhase } }) => void)
+      | ((event: { payload: Pick<ExportProgress, "export_id" | "phase" | "fraction"> }) => void)
       | undefined;
-    handler!({ payload: { phase: "encoding" } });
+    handler!({ payload: { export_id: EXPORT_ID, phase: "encoding", fraction: 0 } });
     await settle();
     expect(view.container.querySelector(".export-audio-phase")?.textContent).toBe(
       i18n.t("export.audio.phaseEncodingFlac"),
@@ -704,10 +717,10 @@ describe("audio export dialog", () => {
     );
 
     const handler = (listen as Mock).mock.calls.at(-1)?.[1] as
-      | ((event: { payload: { phase: ExportPhase } }) => void)
+      | ((event: { payload: Pick<ExportProgress, "export_id" | "phase" | "fraction"> }) => void)
       | undefined;
     expect(handler).toBeTruthy();
-    handler!({ payload: { phase: "encoding" } });
+    handler!({ payload: { export_id: EXPORT_ID, phase: "encoding", fraction: 0 } });
     await settle();
     expect(view.container.querySelector(".export-audio-phase")?.textContent).toBe(
       i18n.t("export.audio.phaseEncoding"),
@@ -717,6 +730,7 @@ describe("audio export dialog", () => {
     fireEvent.click(cancel);
     await settle();
     expect(invokeMock.mock.calls.filter(([command]) => command === "cancel_export")).toHaveLength(1);
+    expect(getLastCallArgs("cancel_export")).toEqual({ exportId: EXPORT_ID });
     expect(cancel.textContent).toBe(i18n.t("export.audio.cancelling"));
     expect(cancel.disabled).toBe(true);
     expect(view.container.querySelector(".export-audio-cancel-note")?.textContent).toBe(
@@ -768,6 +782,146 @@ describe("audio export dialog", () => {
     expect(
       view.container.querySelector<HTMLElement>(".export-audio-error")?.dataset.cancelled,
     ).toBe("true");
+  });
+
+  it.each(["export_target_exists", "set_export_settings"])(
+    "does not start rendering when dismissed during %s",
+    async (command) => {
+      const project = snapshot();
+      await load(project);
+      saveDialogMock.mockResolvedValue(MIX_PATH);
+      const onClose = vi.fn();
+      const view = render(() => <ExportAudioDialog scope="mix" onClose={onClose} />);
+      await settle();
+      fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+      await settle();
+
+      const pending = deferred<boolean | ProjectSnapshot>();
+      const begin = vi.fn();
+      const renderAudio = vi.fn();
+      backend({
+        [command]: () => pending.promise,
+        begin_audio_export: begin,
+        render_audio: renderAudio,
+      }, project);
+      fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+      await settle();
+      expect(getLastCallArgs(command)).toBeDefined();
+      expect(view.container.querySelector<HTMLElement>(".export-audio-body")?.inert).toBe(true);
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledOnce();
+      pending.resolve(command === "export_target_exists" ? false : project);
+      await settle();
+
+      expect(begin).not.toHaveBeenCalled();
+      expect(renderAudio).not.toHaveBeenCalled();
+      if (command === "export_target_exists") expect(getLastCallArgs("set_export_settings")).toBeUndefined();
+    },
+  );
+
+  it.each(["close", "cancel", "unmount"])("abandons the export ID after %s while starting", async (action) => {
+    const project = snapshot();
+    await load(project);
+    saveDialogMock.mockResolvedValue(MIX_PATH);
+    const onClose = vi.fn();
+    const view = render(() => <ExportAudioDialog scope="mix" onClose={onClose} />);
+    await settle();
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    const reserved = deferred<string>();
+    const cancel = vi.fn(() => true);
+    const renderAudio = vi.fn();
+    backend({ begin_audio_export: () => reserved.promise, cancel_export: cancel, render_audio: renderAudio }, project);
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+
+    const beginCall = invokeMock.mock.calls.find(([command]) => command === "begin_audio_export");
+    expect(beginCall?.[1]).toBeUndefined();
+    if (action === "unmount") view.unmount();
+    else fireEvent.click(view.container.querySelector(`.export-audio-${action}`)!);
+    expect(cancel).not.toHaveBeenCalled();
+
+    reserved.resolve(EXPORT_ID);
+    await settle();
+    expect(renderAudio).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledExactlyOnceWith({ exportId: EXPORT_ID });
+    if (action === "close") expect(onClose).toHaveBeenCalledOnce();
+    if (action === "cancel") expect(view.container.querySelector(".export-audio-confirm")).toBeTruthy();
+  });
+
+  it("allows a failed close cancellation to be retried and shows a completed export when it is too late", async () => {
+    const project = snapshot();
+    await load(project);
+    saveDialogMock.mockResolvedValue(MIX_PATH);
+    const onClose = vi.fn();
+    const view = render(() => <ExportAudioDialog scope="mix" onClose={onClose} />);
+    await settle();
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    const rendering = deferred<RenderAudioResult>();
+    const cancel = vi.fn(() => false).mockRejectedValueOnce(new Error("IPC unavailable"));
+    backend({ render_audio: () => rendering.promise, cancel_export: cancel }, project);
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+
+    expect(getLastCallArgs("render_audio")?.request).toMatchObject({ export_id: EXPORT_ID });
+    const close = view.container.querySelector(".export-audio-close")!;
+    fireEvent.click(close);
+    await settle();
+    expect(view.container.querySelector(".export-audio-error")?.textContent).toContain("IPC unavailable");
+    expect(view.container.querySelector<HTMLButtonElement>(".export-audio-cancel")!.disabled).toBe(false);
+    fireEvent.click(close);
+    await settle();
+    expect(cancel.mock.calls).toEqual([[{ exportId: EXPORT_ID }], [{ exportId: EXPORT_ID }]]);
+    expect(view.container.querySelector<HTMLButtonElement>(".export-audio-cancel")!.disabled).toBe(false);
+
+    rendering.resolve(result());
+    await settle();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(view.container.querySelector(".export-audio-finished")).toBeTruthy();
+  });
+
+  it("ignores a previous export's progress and late cancel failure during a retry", async () => {
+    const project = snapshot();
+    await load(project);
+    saveDialogMock.mockResolvedValue(MIX_PATH);
+    const view = await mountDialog();
+    fireEvent.click(view.container.querySelector(".export-audio-choose")!);
+    await settle();
+    const first = deferred<RenderAudioResult>();
+    const second = deferred<RenderAudioResult>();
+    const pendingCancel = deferred<boolean>();
+    const begin = vi.fn(() => "next-export").mockReturnValueOnce(EXPORT_ID);
+    const renderAudio = vi.fn(() => second.promise).mockReturnValueOnce(first.promise);
+    const cancel = vi.fn(() => Promise.resolve(true)).mockReturnValueOnce(pendingCancel.promise);
+    backend({ begin_audio_export: begin, render_audio: renderAudio, cancel_export: cancel }, project);
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+    fireEvent.click(view.container.querySelector(".export-audio-cancel")!);
+    first.reject({ code: "cancelled", message: "First export stopped" });
+    await settle();
+    fireEvent.click(view.container.querySelector(".export-audio-confirm")!);
+    await settle();
+
+    const handler = (listen as Mock).mock.calls.at(-1)![1];
+    handler({ payload: { export_id: EXPORT_ID, phase: "done", fraction: 1 } });
+    expect(view.container.querySelector(".export-audio-phase")?.textContent).toBe(
+      i18n.t("export.audio.phaseRendering"),
+    );
+    handler({ payload: { export_id: "next-export", phase: "encoding", fraction: 0.5 } });
+    expect(view.container.querySelector(".export-audio-phase")?.textContent).toBe(
+      i18n.t("export.audio.phaseEncoding"),
+    );
+
+    fireEvent.click(view.container.querySelector(".export-audio-cancel")!);
+    pendingCancel.reject(new Error("Old IPC failure"));
+    await settle();
+    expect(getLastCallArgs("cancel_export")).toEqual({ exportId: "next-export" });
+    expect(view.container.querySelector<HTMLButtonElement>(".export-audio-cancel")!.disabled).toBe(true);
+    expect(view.container.querySelector(".export-audio-error")).toBeNull();
+    second.reject({ code: "cancelled", message: "Second export stopped" });
+    await settle();
   });
 
   it("reports the finished file, its size, its peak and the clipped flag", async () => {

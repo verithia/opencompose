@@ -124,7 +124,8 @@ export async function renderAudio(request: RenderAudioRequest): Promise<RenderAu
     throw new RenderAudioError(code, message);
   }
 }
-export const cancelExport = () => invoke<void>("cancel_export");
+export const beginAudioExport = () => invoke<string>("begin_audio_export");
+export const cancelExport = (exportId: string) => invoke<boolean>("cancel_export", { exportId });
 export const exportTargetExists = (path: string) =>
   invoke<boolean>("export_target_exists", { path });
 /** Containers this build can encode; the dialog disables the rest. */

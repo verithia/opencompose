@@ -721,6 +721,7 @@ pub fn run_with_options(path: Option<String>, diag: DiagOptions) {
             commands::preview_saved_audition,
             commands::open_saved_audition_render,
             commands::render_stems,
+            commands::begin_audio_export,
             commands::render_audio,
             commands::cancel_export,
             commands::export_target_exists,

@@ -17,7 +17,7 @@ use oc_engine::render::StemGroups;
 use oc_engine::render_cache::RenderCache;
 use oc_host::clap_instance::ClapInstance;
 
-use crate::state::{AppState, clip_document::RouteFactsSource};
+use crate::state::{AppState, AudioExport, ExportAdmission, clip_document::RouteFactsSource};
 
 mod range_files;
 mod range_rows;
@@ -47,9 +47,10 @@ pub(crate) struct OfflineRenderSnapshot {
     pub(crate) cancel: Option<oc_engine::render_cancel::CancelToken>,
     /// Where the engine reports completed source tracks.
     pub(crate) progress: Option<oc_engine::render_cancel::ProgressCallback>,
+    export: Arc<AudioExport>,
     // MUST remain last: Rust drops fields in declaration order. Native owners
     // and progress closures retire before shutdown observes this job as finished.
-    _native_job: crate::native_jobs::NativeJobGuard,
+    native_job: Arc<crate::native_jobs::NativeJobGuard>,
 }
 
 /// Per-call export choices layered over the project's `export:` block.
@@ -198,6 +199,8 @@ pub enum ExportScope {
 #[serde(rename_all = "snake_case")]
 pub struct RenderAudioRequest {
     pub scope: ExportScope,
+    #[serde(default)]
+    pub export_id: Option<String>,
     /// Target file for the mix scope.
     #[serde(default)]
     pub output_path: Option<String>,
@@ -243,6 +246,7 @@ pub const EXPORT_PROGRESS_EVENT: &str = "export-progress";
 #[derive(Debug, Clone, Serialize)]
 /// Progress event emitted during export.
 pub struct ExportProgressEvent {
+    pub export_id: String,
     pub generation: u64,
     pub phase: ExportPhase,
     /// The same stage as `phase`, named for progress consumers that read a stage.
@@ -409,12 +413,15 @@ fn fork_offline_plugin_instances_with_cancel(
 }
 
 /// Snapshot inputs and claim this render's generation; never renders.
+#[cfg(test)]
 pub(crate) fn capture_offline_snapshot(
     state: &AppState,
     pre_roll: Option<f64>,
     overrides: &ExportOverrides,
 ) -> Result<OfflineRenderSnapshot, String> {
-    capture_export_snapshot(state, pre_roll, overrides, ExportScope::Mix)
+    let export = state.claim_audio_export(None)?;
+    capture_export_snapshot(state, pre_roll, overrides, ExportScope::Mix, export)
+        .map_err(String::from)
 }
 
 fn capture_export_snapshot(
@@ -422,15 +429,19 @@ fn capture_export_snapshot(
     pre_roll: Option<f64>,
     overrides: &ExportOverrides,
     scope: ExportScope,
-) -> Result<OfflineRenderSnapshot, String> {
-    // This owner precedes the document guard, so refusal drops the guard before
-    // any native instance. Move instances only into the infallible final result.
+    export: Arc<AudioExport>,
+) -> Result<OfflineRenderSnapshot, ExportError> {
+    let token = export.token();
+    check_export_cancel(Some(&token), "preparation")?;
+    // Keep the native owners alive until any document guard has dropped.
     let plugins = fork_offline_plugin_instances_with_cancel(
         state,
-        state.begin_export_cancel(),
+        export.flag(),
         overrides.sample_rate,
         OfflinePurpose::Export(scope),
-    )?;
+    );
+    check_export_cancel(Some(&token), "preparation")?;
+    let plugins = plugins?;
     let mut inner = state.lock_inner();
     plugins.validate(&inner)?;
     let mut project = plugins.project.unwrap_or_else(|| inner.project.clone());
@@ -439,9 +450,9 @@ fn capture_export_snapshot(
     oc_engine::encode::validate_sample_rate(sample_rate)?;
     let soundfont_path = inner.audio.soundfont_path.clone().unwrap_or_default();
     let content_epoch = inner.content_epoch;
-    // Each render claims its own token; a Cancel for another export cannot stop
-    // this one or drop its staged file.
-    let cancel = plugins.native_job.cancel_token();
+    export
+        .admit()
+        .map_err(|error| export_admission_error(error, "preparation"))?;
     let generation = inner.begin_offline_render();
     Ok(OfflineRenderSnapshot {
         worker_options: crate::gui_settings::load().worker_options(),
@@ -454,9 +465,10 @@ fn capture_export_snapshot(
         pre_roll: pre_roll.unwrap_or(0.0),
         content_epoch,
         generation,
-        cancel: Some(cancel),
+        cancel: Some(token),
         progress: None,
-        _native_job: plugins.native_job,
+        export,
+        native_job: Arc::new(plugins.native_job),
     })
 }
 
@@ -606,6 +618,8 @@ pub(crate) struct StagedRender {
     cancel: Option<oc_engine::render_cancel::CancelToken>,
     report: EncodeReport,
     frames: usize,
+    export: Arc<AudioExport>,
+    _native_job: Arc<crate::native_jobs::NativeJobGuard>,
 }
 
 impl StagedRender {
@@ -614,6 +628,9 @@ impl StagedRender {
         let inner = state.lock_inner();
         check_export_cancel(self.cancel.as_ref(), "publishing")?;
         check_publish_guard(&inner, self.content_epoch, self.generation)?;
+        self.export
+            .begin_publish()
+            .map_err(|error| export_admission_error(error, "publishing"))?;
         self.pending.publish(&self.output)?;
         if !self.cache.is_dirty() {
             state.store_range_cache_locked(
@@ -630,6 +647,7 @@ impl StagedRender {
 /// Report a phase and its completed fraction to the window, when one listens.
 fn progress_reporter(
     app: Option<tauri::AppHandle>,
+    export_id: String,
     generation: u64,
 ) -> Arc<dyn Fn(ExportPhase, f32) + std::marker::Send + std::marker::Sync> {
     let started = Instant::now();
@@ -638,6 +656,7 @@ fn progress_reporter(
             let _ = app.emit(
                 EXPORT_PROGRESS_EVENT,
                 ExportProgressEvent {
+                    export_id: export_id.clone(),
                     generation,
                     phase,
                     stage: phase.stage().to_string(),
@@ -710,6 +729,28 @@ impl ExportError {
     }
 }
 
+fn export_admission_error(error: ExportAdmission, phase: &str) -> ExportError {
+    match error {
+        ExportAdmission::Cancelled => ExportError::cancelled(phase),
+        ExportAdmission::Superseded => {
+            ExportError::Failed("audio export superseded by a newer request".into())
+        }
+    }
+}
+
+// The engine encoder's adapter uses a canonical marker. Filesystem and other
+// diagnostics remain failures, even when their text contains "cancelled".
+fn export_encoding_error(
+    error: String,
+    failure: impl FnOnce(String) -> ExportError,
+) -> ExportError {
+    if error == oc_engine::render_cancel::CANCELLED_MESSAGE {
+        ExportError::cancelled("encoding")
+    } else {
+        failure(error)
+    }
+}
+
 fn check_export_cancel(
     cancel: Option<&oc_engine::render_cancel::CancelToken>,
     phase: &str,
@@ -741,6 +782,9 @@ where
 {
     let content_epoch = snapshot.content_epoch;
     let generation = snapshot.generation;
+    // The stage owns these until success, refusal or cleanup on shutdown.
+    let native_job = Arc::clone(&snapshot.native_job);
+    let export = Arc::clone(&snapshot.export);
     let cancel = snapshot.cancel.clone();
     let output = PathBuf::from(output_path);
     let spec = resolve_export_options(&snapshot.project, snapshot.sample_rate, overrides)?;
@@ -756,8 +800,17 @@ where
     let frames = audio.len() / usize::from(spec.channels.max(1));
     progress(ExportPhase::Encoding, 0.0);
     checkpoint("encoding")?;
-    let report = oc_engine::encode::encode_to_file(&pending.path, &spec, &audio)
-        .map_err(|error| format!("failed to write '{}': {error}", output.display()))?;
+    let report = oc_engine::encode::encode_to_file_with_cancel(
+        &pending.path,
+        &spec,
+        &audio,
+        cancel.as_ref(),
+    )
+    .map_err(|error| {
+        export_encoding_error(error, |error| {
+            ExportError::Failed(format!("failed to write '{}': {error}", output.display()))
+        })
+    })?;
     // A stop that arrived while the encoder wrote drops the staged file.
     check_export_cancel(cancel.as_ref(), "encoding")?;
     Ok(StagedRender {
@@ -770,6 +823,8 @@ where
         cancel,
         report,
         frames,
+        export,
+        _native_job: native_job,
     })
 }
 
@@ -852,7 +907,8 @@ where
     if let Err(error) = crate::autosave::save_now(state) {
         log::warn!("autosave before render: {error}");
     }
-    let snapshot = capture_export_snapshot(state, pre_roll, overrides, scope)?;
+    let export = state.claim_audio_export(None)?;
+    let snapshot = capture_export_snapshot(state, pre_roll, overrides, scope, export)?;
     tauri::async_runtime::spawn_blocking(move || work(snapshot))
         .await
         .map_err(|error| format!("Render task failed: {error}"))?
@@ -944,6 +1000,8 @@ struct StagedStems {
     content_epoch: u64,
     generation: u64,
     cancel: Option<oc_engine::render_cancel::CancelToken>,
+    export: Arc<AudioExport>,
+    _native_job: Arc<crate::native_jobs::NativeJobGuard>,
 }
 
 impl StagedStems {
@@ -951,6 +1009,9 @@ impl StagedStems {
         let inner = state.lock_inner();
         check_export_cancel(self.cancel.as_ref(), "publishing")?;
         check_publish_guard(&inner, self.content_epoch, self.generation)?;
+        self.export
+            .begin_publish()
+            .map_err(|error| export_admission_error(error, "publishing"))?;
         self.output
             .publish("stems.json", None)
             .map(|_| ())
@@ -963,16 +1024,23 @@ pub(crate) fn render_stems_snapshot(
     snapshot: OfflineRenderSnapshot,
     staging: &Path,
 ) -> Result<StemsSummary, String> {
-    render_stems_snapshot_with(snapshot, staging, None, &ExportOverrides::default())
-        .map_err(String::from)
+    render_stems_snapshot_with(
+        snapshot,
+        staging,
+        None,
+        &ExportOverrides::default(),
+        &|_, _| {},
+    )
+    .map_err(String::from)
 }
 
 /// The same render with the dialog's stem name and export choices.
-pub(crate) fn render_stems_snapshot_with(
+fn render_stems_snapshot_with(
     snapshot: OfflineRenderSnapshot,
     staging: &Path,
     stem_name: Option<&str>,
     overrides: &ExportOverrides,
+    progress: &dyn Fn(ExportPhase, f32),
 ) -> Result<StemsSummary, ExportError> {
     let song = stem_name
         .map(str::to_string)
@@ -981,6 +1049,7 @@ pub(crate) fn render_stems_snapshot_with(
         .unwrap_or_else(|| "untitled".into());
     let spec = resolve_export_options(&snapshot.project, snapshot.sample_rate, overrides)?;
     let mut plugin_instances = snapshot.plugin_instances;
+    let cancel = snapshot.cancel.clone();
     let export = oc_engine::render::render_with_stem_groups(
         &snapshot.project,
         &snapshot.soundfont_path,
@@ -997,8 +1066,18 @@ pub(crate) fn render_stems_snapshot_with(
         snapshot.stem_groups.as_ref(),
     )
     .map_err(ExportError::from)?;
+    progress(ExportPhase::Encoding, 0.0);
+    check_export_cancel(cancel.as_ref(), "encoding")?;
     let report = oc_engine::encode::measure(&export.mix, spec.depth());
-    oc_engine::render::write_stems_export(&snapshot.project, staging, &song, &export, spec)?;
+    oc_engine::render::write_stems_export_with_cancel(
+        &snapshot.project,
+        staging,
+        &song,
+        &export,
+        spec,
+        cancel.as_ref(),
+    )
+    .map_err(|error| export_encoding_error(error, ExportError::Failed))?;
     let mut files = staged_file_names(staging)?;
     // The mix comes first so the finished page can name it without a search.
     let mix_prefix = format!("{song}-mix.");
@@ -1066,10 +1145,11 @@ where
         content_epoch: snapshot.content_epoch,
         generation: snapshot.generation,
         cancel: snapshot.cancel.clone(),
+        export: Arc::clone(&snapshot.export),
+        _native_job: Arc::clone(&snapshot.native_job),
     };
     progress(ExportPhase::Rendering, 0.0);
     let summary = render(snapshot, staged.output.path())?;
-    progress(ExportPhase::Encoding, 0.0);
     checkpoint("encoding")?;
     Ok((staged, summary))
 }
@@ -1147,11 +1227,20 @@ pub(crate) async fn render_mix_off_thread(
     request: RenderAudioRequest,
     app: Option<tauri::AppHandle>,
 ) -> Result<RenderAudioResult, ExportError> {
+    let export = state.claim_audio_export(request.export_id.as_deref())?;
+    check_export_cancel(Some(&export.token()), "preparation")?;
     let output_path = request.output_path.clone().ok_or_else(|| {
         "the mix scope needs an output path; choose where the file goes".to_string()
     })?;
     let overrides = request.options;
-    let mut snapshot = capture_offline_snapshot(state, request.pre_roll, &overrides)?;
+    let mut snapshot = capture_export_snapshot(
+        state,
+        request.pre_roll,
+        &overrides,
+        ExportScope::Mix,
+        export,
+    )?;
+    let export_id = snapshot.export.id();
     let generation = snapshot.generation;
     let cancel = snapshot
         .cancel
@@ -1159,9 +1248,10 @@ pub(crate) async fn render_mix_off_thread(
         .ok_or_else(|| "the export did not claim a cancel token".to_string())?;
     let staged = {
         let app = app.clone();
+        let export_id = export_id.clone();
         let target = output_path.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let progress = progress_reporter(app, generation);
+            let progress = progress_reporter(app, export_id, generation);
             snapshot.progress = Some(engine_progress(Arc::clone(&progress)));
             let checkpoint = cancel_checkpoint(cancel);
             let result = stage_offline_render(
@@ -1180,7 +1270,7 @@ pub(crate) async fn render_mix_off_thread(
         .await
         .map_err(|error| format!("Render task failed: {error}"))??
     };
-    let progress = progress_reporter(app, generation);
+    let progress = progress_reporter(app, export_id, generation);
     let report = staged.report;
     let frames = staged.frames;
     let spec = staged.spec;
@@ -1205,14 +1295,22 @@ pub(crate) async fn render_stem_set_off_thread(
     request: RenderAudioRequest,
     app: Option<tauri::AppHandle>,
 ) -> Result<RenderAudioResult, ExportError> {
+    let export = state.claim_audio_export(request.export_id.as_deref())?;
+    check_export_cancel(Some(&export.token()), "preparation")?;
     let directory = request
         .directory
         .clone()
         .ok_or_else(|| "the stems scope needs a folder; choose where the set goes".to_string())?;
     let overrides = request.options;
     let stem_name = request.stem_name.clone();
-    let mut snapshot =
-        capture_export_snapshot(state, request.pre_roll, &overrides, ExportScope::Stems)?;
+    let mut snapshot = capture_export_snapshot(
+        state,
+        request.pre_roll,
+        &overrides,
+        ExportScope::Stems,
+        export,
+    )?;
+    let export_id = snapshot.export.id();
     let generation = snapshot.generation;
     let cancel = snapshot
         .cancel
@@ -1220,9 +1318,10 @@ pub(crate) async fn render_stem_set_off_thread(
         .ok_or_else(|| "the export did not claim a cancel token".to_string())?;
     let (staged, summary) = {
         let app = app.clone();
+        let export_id = export_id.clone();
         let target = directory.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let progress = progress_reporter(app, generation);
+            let progress = progress_reporter(app, export_id, generation);
             snapshot.progress = Some(engine_progress(Arc::clone(&progress)));
             let checkpoint = cancel_checkpoint(cancel);
             let name = stem_name;
@@ -1231,8 +1330,14 @@ pub(crate) async fn render_stem_set_off_thread(
                 Path::new(&target),
                 &*progress,
                 &checkpoint,
-                move |snapshot, staging| {
-                    render_stems_snapshot_with(snapshot, staging, name.as_deref(), &overrides)
+                |snapshot, staging| {
+                    render_stems_snapshot_with(
+                        snapshot,
+                        staging,
+                        name.as_deref(),
+                        &overrides,
+                        &*progress,
+                    )
                 },
             );
             if matches!(&result, Err(ExportError::Cancelled(_))) {
@@ -1243,7 +1348,7 @@ pub(crate) async fn render_stem_set_off_thread(
         .await
         .map_err(|error| format!("Render task failed: {error}"))??
     };
-    let progress = progress_reporter(app, generation);
+    let progress = progress_reporter(app, export_id, generation);
     progress(ExportPhase::Publishing, 0.0);
     let result = staged.publish(state);
     if matches!(&result, Err(ExportError::Cancelled(_))) {
@@ -1298,10 +1403,16 @@ pub fn reveal_export(path: String) -> Result<(), String> {
     crate::diagnostics::reveal_in_file_manager(&path)
 }
 
-/// Ask the running export to stop at its next checkpoint.
+/// Reserve an identity so Cancel can reach setup before the render invoke.
 #[tauri::command]
-pub fn cancel_export(state: State<'_, AppState>) {
-    state.request_export_cancel();
+pub fn begin_audio_export(state: State<'_, AppState>) -> Result<String, String> {
+    state.reserve_audio_export()
+}
+
+/// Ask the named export to stop before publication.
+#[tauri::command]
+pub fn cancel_export(export_id: Option<String>, state: State<'_, AppState>) -> bool {
+    state.request_export_cancel(export_id.as_deref())
 }
 
 /// Agent range render: a window in seconds or bars, plus an optional track
@@ -2521,6 +2632,58 @@ mod native_job_lifetime_tests {
         drop(snapshot);
         assert!(observed.load(Ordering::Acquire));
         assert_eq!(registry.active(), 0);
+    }
+
+    #[test]
+    fn keyed_audio_export_cancel_before_snapshot_never_starts_native_work() {
+        let state = AppState::new();
+        let export_id = state.reserve_audio_export().unwrap();
+        assert!(state.request_export_cancel(Some(&export_id)));
+        let request = RenderAudioRequest {
+            export_id: Some(export_id.clone()),
+            scope: ExportScope::Mix,
+            output_path: Some("unreachable.wav".into()),
+            directory: None,
+            stem_name: None,
+            pre_roll: None,
+            options: ExportOverrides::default(),
+        };
+        assert!(matches!(
+            tauri::async_runtime::block_on(render_mix_off_thread(&state, request, None)),
+            Err(ExportError::Cancelled(_))
+        ));
+        assert_eq!(state.native_jobs.active(), 0);
+        assert_eq!(state.lock_inner().render_generation, 0);
+        assert!(!state.request_export_cancel(Some(&export_id)));
+    }
+
+    #[test]
+    fn native_jobs_track_staged_audio_until_shutdown_cleanup() {
+        let state = AppState::new();
+        let overrides = ExportOverrides::default();
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("mix.wav");
+        std::fs::write(&target, b"existing export").unwrap();
+        let snapshot = capture_offline_snapshot(&state, None, &overrides).unwrap();
+        let staged = stage_offline_render(
+            snapshot,
+            target.to_str().unwrap(),
+            &overrides,
+            &|_, _| {},
+            &|_| Ok(()),
+            |_| Ok((vec![0.0; 64], RenderCache::new())),
+        )
+        .unwrap();
+        assert_eq!(state.native_jobs.active(), 1);
+        state.close_audio_exports();
+        state.native_jobs.close_and_cancel();
+        assert!(matches!(
+            staged.publish(&state),
+            Err(ExportError::Cancelled(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing export");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(state.native_jobs.active(), 0);
     }
 
     #[test]

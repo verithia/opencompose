@@ -36,20 +36,20 @@ impl ClapRuntime {
     }
 
     pub(crate) fn shutdown<R: Runtime>(app: &AppHandle<R>) {
-        let Ok(executor) = ClapMainExecutor::registered() else {
-            return;
-        };
         let native_jobs = app.try_state::<crate::state::AppState>().map(|state| {
+            state.close_audio_exports();
             let jobs = Arc::clone(&state.native_jobs);
             jobs.close_and_cancel();
             jobs
         });
+        let Ok(executor) = ClapMainExecutor::registered() else {
+            return;
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         if let Err(error) = executor.begin_shutdown() {
             log::warn!("CLAP shutdown admission: {error}");
         }
         let retired = app.try_state::<crate::state::AppState>().map(|state| {
-            state.request_export_cancel();
             state.audition.cancel_all();
             let mut inner = state.lock_inner();
             inner.open_clap_editors.clear();
